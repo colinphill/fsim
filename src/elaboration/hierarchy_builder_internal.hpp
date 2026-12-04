@@ -578,6 +578,26 @@ private:
     };
     bool lower_compiled_vhdl_binding_formal_conversions(
         CompiledVhdlBindingConversionContext context);
+    // The formal conversions `f(s) => d` of an instance's own port map
+    // (`context.conversions`; IEEE 1076-2019 6.5.7.1), lowered once the
+    // instance exists: the port `s` of the instantiated entity keeps its own
+    // signal (for a component instance, the entity port `selected_rule`'s
+    // binding map or the default binding, 7.3.3, associates with the local
+    // `s`), and drives `d` with `f(s)`; an inout port's effective value is
+    // its actual's (14.7.3.3).
+    bool lower_compiled_vhdl_instance_formal_conversions(
+        CompiledVhdlBindingConversionContext context,
+        const semantic::vhdl::ComponentConfiguration* selected_rule,
+        const semantic::vhdl::Unit* target_entity);
+    // The elements of the formal conversions `conversions` of one port map,
+    // lowered with `lowerer`, whose signals bind each converted port: each
+    // element drives its actual, an inout port's effective value first.
+    // `label` names the instance or block in diagnostics.
+    bool lower_compiled_vhdl_port_map_conversions(Lowerer& lowerer,
+        const semantic::SpecializedHirUnit& specialization,
+        std::span<const semantic::vhdl::Association* const> conversions,
+        std::string_view path, const semantic::vhdl::Unit& owner,
+        std::string_view label, semantic::SourceSpanId source);
 
     struct CompiledVhdlPortActual {
         SignalId signal { };
@@ -1388,7 +1408,8 @@ private:
     // simulation cycle as their sources change. Each returns false when
     // the occurrence is not such a conversion or cannot be lowered so.
     bool lower_compiled_vhdl_formal_conversion(Lowerer& lowerer,
-        semantic::StatementId statement, std::string_view path,
+        semantic::ExpressionId target, semantic::ExpressionId value,
+        bool effective, std::string_view path,
         const semantic::vhdl::Unit& owner);
     // Installs a lowered conversion of a formal's value as its
     // destination's conversion program: the resolver of an unresolved
@@ -3395,7 +3416,9 @@ private:
     void apply_compiled_vhdl_timing_annotations(const std::string& path,
         const semantic::vhdl::Unit& entity,
         std::vector<semantic::SpecializedHirActualIdentity>& actuals);
-    std::vector<semantic::SpecializedHirActualIdentity>
+    // None when a generic has no value (FSIM-ELAB-GENERIC-012 reported):
+    // the root is not elaborated further.
+    std::optional<std::vector<semantic::SpecializedHirActualIdentity>>
     compiled_vhdl_root_generic_actuals(const semantic::vhdl::Unit& root);
     [[nodiscard]] std::vector<semantic::SpecializedHirActualIdentity>
     compiled_systemverilog_root_parameter_actuals(

@@ -364,36 +364,39 @@ std::optional<RegisterId> Lowerer::lower_hir_assertion_control_call(
 }
 
 RegisterId Lowerer::lower_assertion_control_read(const std::uint32_t type,
-    const std::uint32_t directive, const std::string_view name)
+    const std::uint32_t directive, const HirAssertionControlName& name)
 {
-    auto description = std::to_string(type) + "|" + std::to_string(directive)
-        + "|" + std::string { name };
-    const auto found = std::ranges::find(assertion_control_sites_, description);
-    const auto site = static_cast<std::uint32_t>(
-        found - assertion_control_sites_.begin());
-    if (found == assertion_control_sites_.end()) {
-        assertion_control_sites_.push_back(description);
+    ProcessAssertionControls::Site key { type, directive, name.blocks,
+        name.label };
+    const auto [found, inserted] = assertion_control_site_numbers_.try_emplace(
+        key, static_cast<std::uint32_t>(assertion_control_site_numbers_.size()));
+    if (inserted) {
+        auto& sites = hir_process_assertion_controls().sites;
+        if (sites.size() != found->second) {
+            throw std::logic_error {
+                "assertion control sites are numbered out of order"
+            };
+        }
+        sites.push_back(std::move(key));
     }
     SvaOperation operation;
     operation.kind = SvaKind::control;
-    operation.site = site;
-    operation.plan = std::move(description);
+    operation.site = found->second;
     operation.result = allocate_register(32U, frontend::ValueDomain::Bit2);
     const auto result = operation.result;
     process_.operations.emplace_back(std::move(operation));
     return result;
 }
 
-std::string Lowerer::hir_assertion_control_name(
+ProcessAssertionControls& Lowerer::hir_process_assertion_controls()
+{
+    return hir_assertion_controls_;
+}
+
+HirAssertionControlName Lowerer::hir_assertion_control_name(
     const std::string_view label) const
 {
-    std::string result;
-    const auto append = [&](const std::string_view part) {
-        if (!result.empty()) {
-            result += '.';
-        }
-        result += part;
-    };
+    HirAssertionControlName result;
     // The task or function and the named blocks around the assertion.
     if (active_hir_callable_
         && *active_hir_callable_ < hir_callable_frames_.size()
@@ -402,25 +405,133 @@ std::string Lowerer::hir_assertion_control_name(
             hir_callable_frames_[*active_hir_callable_].declaration);
         if (declaration && declaration->systemverilog != nullptr
             && !declaration->systemverilog->name.empty()) {
-            append(declaration->systemverilog->name);
+            result.blocks.push_back(declaration->systemverilog->name);
         }
     }
-    for (std::size_t index = 0; index < hir_named_blocks_.size(); ++index) {
-        const auto& block = hir_named_blocks_[index];
-        // A process named by its outermost block already ends with it (as
-        // hir_scope_hierarchy).
-        if (index == 0U && result.empty() && hierarchy_.size() > block.size()
-            && hierarchy_.ends_with(block)
-            && hierarchy_[hierarchy_.size() - block.size() - 1U] == '.') {
-            continue;
-        }
-        append(block);
-    }
-    // `blocks.label`: an unlabelled assertion (empty label) has no name a
-    // list item can select, but the scopes above it still do (20.11).
-    result += '.';
-    result += label;
+    // The process's scope is its instance or generate block, never a block
+    // of its own: every named block is a component (9.3.5).
+    result.blocks.insert(result.blocks.end(), hir_named_blocks_.begin(),
+        hir_named_blocks_.end());
+    // An unlabelled assertion (empty label) has no name a list item can
+    // select, but the scopes above it still do (20.11).
+    result.label = std::string { label };
     return result;
+}
+
+bool Lowerer::hir_assertion_control_list_items(
+    const std::span<const semantic::sv::TaskAssociation> arguments,
+    const std::string_view task,
+    std::vector<ProcessAssertionControls::Item>& items)
+{
+    const auto& occurrences = design_.occurrences_;
+    for (const auto& argument : arguments) {
+        const auto reject = [&] {
+            report("FSIM-ELAB-SVASSERT-005",
+                std::string { task }
+                    + " list items must name scopes or assertions (IEEE "
+                      "1800-2023 20.11)",
+                hir_source_span(argument.source));
+            return false;
+        };
+        const auto expression = argument.actual
+            ? specialized_hir_unit_->find_expression(*argument.actual)
+            : std::nullopt;
+        const auto* const name
+            = expression ? expression->systemverilog : nullptr;
+        if (name == nullptr
+            || (name->kind != semantic::sv::ExpressionKind::name
+                && name->kind != semantic::sv::ExpressionKind::index)) {
+            return reject();
+        }
+        // The components as analysis recorded them (gate BE H3): a dotted
+        // name or selects over one (`u[1].blk.a`), else one simple name.
+        semantic::sv::HierarchicalName reference;
+        if (name->hierarchical) {
+            reference = *name->hierarchical;
+        } else {
+            // One name, or an element of an instance array or loop generate
+            // with no member after it (`g[1]`, `u[0][1]`): its selects,
+            // outermost last.
+            const semantic::sv::Expression* base = name;
+            std::vector<semantic::ExpressionId> selects;
+            while (base->kind == semantic::sv::ExpressionKind::index
+                && base->operands.size() == 2U) {
+                selects.insert(selects.begin(), base->operands[1]);
+                const auto operand
+                    = specialized_hir_unit_->find_expression(base->operands[0]);
+                if (!operand || operand->systemverilog == nullptr) {
+                    return reject();
+                }
+                base = operand->systemverilog;
+            }
+            if (base->kind != semantic::sv::ExpressionKind::name
+                || base->hierarchical || !base->referenced_name
+                || base->referenced_name->spelling.empty()) {
+                return reject();
+            }
+            reference.components.push_back(
+                { *base->referenced_name, std::move(selects) });
+        }
+        const auto indices = hir_hierarchical_component_indices(reference);
+        if (!indices || reference.components.empty()) {
+            return reject();
+        }
+        ProcessAssertionControls::Item item;
+        for (std::size_t position = 0U; position < reference.components.size();
+             ++position) {
+            if (!item.text.empty()) {
+                item.text += '.';
+            }
+            item.text += reference.components[position].name.spelling;
+            for (const auto index : (*indices)[position]) {
+                item.text += '[' + std::to_string(index) + ']';
+            }
+        }
+        // The longest leading components that name a scope of the
+        // hierarchy (an instance or generate block, 23.6), looked up as a
+        // hierarchical name is (23.8); the rest name blocks, a task or
+        // function, or an assertion below it.
+        // A named block's or task's own storage scope (block_scope,
+        // callable) is no base: controls name blocks and tasks below the
+        // process's instance or generate block.
+        std::size_t named = reference.components.size();
+        std::optional<OccurrenceId> base;
+        for (; named != 0U; --named) {
+            base = hir_hierarchical_prefix_occurrence(
+                reference, named, *indices);
+            if (base) {
+                const auto kind = occurrences.at(*base).kind;
+                if (kind == OccurrenceKind::root
+                    || kind == OccurrenceKind::instance
+                    || kind == OccurrenceKind::generate_block
+                    || kind == OccurrenceKind::package) {
+                    break;
+                }
+                base.reset();
+            }
+        }
+        if (base) {
+            item.bases.push_back(*base);
+        } else {
+            // No leading component names an instance or generate block:
+            // the names are searched below the calling scope, then the
+            // scopes around it (23.8).
+            for (auto scope = occurrence_; scope;
+                 scope = occurrences.at(*scope).parent) {
+                item.bases.push_back(*scope);
+            }
+        }
+        for (std::size_t position = base ? named : 0U;
+             position < reference.components.size(); ++position) {
+            // A block, task or assertion takes no select.
+            if (!(*indices)[position].empty()) {
+                return reject();
+            }
+            item.names.push_back(reference.components[position].name.spelling);
+        }
+        items.push_back(std::move(item));
+    }
+    return true;
 }
 
 InstructionIndex Lowerer::emit_assertion_control_gate(

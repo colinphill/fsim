@@ -1044,6 +1044,9 @@ void Interpreter::Impl::compose_assign_force(
     const SignalId signal_id,
     const AssignLayer& layer)
 {
+    // Forcing, assigning or releasing writes values a ranged commit's
+    // record does not describe (commit_slice_in_place).
+    ranged_signal_commits.erase(signal_id);
     auto value = layer.value;
     auto mask = layer.mask;
     if (layer.force_mask) {
@@ -1118,6 +1121,9 @@ void Interpreter::Impl::deassign_slice(
     const std::size_t width,
     const SignalChangeOrigin origin)
 {
+    // Forcing, assigning or releasing writes values a ranged commit's
+    // record does not describe (commit_slice_in_place).
+    ranged_signal_commits.erase(signal_id);
     if (package_static_initialization_active) {
         throw std::logic_error {
             "package static startup cannot deassign a signal slice"
@@ -1166,6 +1172,9 @@ void Interpreter::Impl::release_slice(
     const SignalChangeOrigin origin,
     const bool port_segment)
 {
+    // Forcing, assigning or releasing writes values a ranged commit's
+    // record does not describe (commit_slice_in_place).
+    ranged_signal_commits.erase(signal_id);
     if (package_static_initialization_active) {
         throw std::logic_error {
             "package static startup cannot release a signal slice force"
@@ -2755,10 +2764,29 @@ void Interpreter::Impl::initialize_vhdl_resolutions()
         refresh_direct_signal_planes(signal_id);
     };
     std::vector<SignalId> converted;
-    // An inout formal's driving value starts at its drivers' initial value.
+    // An inout formal's driving value starts at its drivers' initial values
+    // (IEEE 1076-2008 14.7.3.4). A conversion driver of the formal (the
+    // composed route of a formal associated with it, an inner formal's
+    // driving value) is one of them, its program over its sources' initial
+    // values, so it runs first; a chain of formals repeats until it settles.
+    std::vector<SignalId> mirrored;
     for (const auto& [signal_id, resolver] : vhdl_resolvers) {
         if (resolver.driving_mirror) {
+            mirrored.push_back(signal_id);
+        }
+    }
+    std::ranges::sort(mirrored);
+    for (std::size_t pass { }; pass <= mirrored.size(); ++pass) {
+        bool changed { };
+        for (const auto signal_id : mirrored) {
+            const auto mirror = *vhdl_resolvers.at(signal_id).driving_mirror;
+            const auto before = signals[mirror].initial_value;
+            run_vhdl_conversion_drivers(signal_id, true);
             publish_vhdl_formal_driving_value(signal_id, true);
+            changed = changed || signals[mirror].initial_value != before;
+        }
+        if (!changed) {
+            break;
         }
     }
     // A conversion driver starts at its program's result over its sources'
@@ -4078,10 +4106,155 @@ void Interpreter::Impl::commit_slice(
             "SimIR scalar signals do not support partial assignment"
         };
     }
+    if (commit_slice_in_place(signal_id, value, offset, origin)) {
+        return;
+    }
     auto updated = insert_value(
         driven_values[signal_id], value, offset);
     stage_selected_signal_transaction(signal_id, offset, value.width());
     commit(signal_id, std::move(updated), origin);
+    note_whole_signal_commit(signal_id);
+}
+
+bool Interpreter::Impl::ranged_commit_eligible(const SignalId signal_id) const
+{
+    const auto& signal = signals[signal_id];
+    return !signal.event_variable
+        && !(signal_id < signal_container_aggregate_aliases.size()
+            && signal_container_aggregate_aliases[signal_id])
+        && !forced_values[signal_id]
+        && driven_values[signal_id].owned_plane_serial() != 0U
+        && signal.initial_value.owned_plane_serial() != 0U
+        && signal_last_values[signal_id].owned_plane_serial() != 0U
+        && signal.initial_value.width() == driven_values[signal_id].width()
+        && signal_last_values[signal_id].width()
+            == driven_values[signal_id].width()
+        && signal.initial_value.is_logic9()
+            == driven_values[signal_id].is_logic9()
+        && signal_last_values[signal_id].is_logic9()
+            == driven_values[signal_id].is_logic9();
+}
+
+void Interpreter::Impl::note_whole_signal_commit(const SignalId signal_id)
+{
+    // A whole commit publishes the driven value: the current value equals
+    // it, and the last value is the one before, which may differ anywhere.
+    // commit() publishes a copy of the driven value: one storage, unless
+    // the current value was already equal and kept.
+    if (!ranged_commit_eligible(signal_id)
+        || (signals[signal_id].initial_value.owned_plane_serial()
+                != driven_values[signal_id].owned_plane_serial()
+            && signals[signal_id].initial_value
+                != driven_values[signal_id])) {
+        ranged_signal_commits.erase(signal_id);
+        return;
+    }
+    ranged_signal_commits.insert_or_assign(signal_id,
+        RangedSignalCommit {
+            driven_values[signal_id].owned_plane_serial(),
+            signals[signal_id].initial_value.owned_plane_serial(),
+            signal_last_values[signal_id].owned_plane_serial(),
+            0U,
+            driven_values[signal_id].width(),
+        });
+}
+
+bool Interpreter::Impl::commit_slice_in_place(
+    const SignalId signal_id,
+    PackedLogic4& value,
+    const std::size_t offset,
+    const SignalChangeOrigin origin)
+{
+    const auto found = ranged_signal_commits.find(signal_id);
+    if (found == ranged_signal_commits.end()) {
+        return false;
+    }
+    auto& driven = driven_values[signal_id];
+    auto& signal = signals[signal_id];
+    auto& current = signal.initial_value;
+    auto& last = signal_last_values[signal_id];
+    const auto recorded = found->second;
+    if (!ranged_commit_eligible(signal_id)
+        || recorded.driven_serial != driven.owned_plane_serial()
+        || recorded.current_serial != current.owned_plane_serial()
+        || recorded.last_serial != last.owned_plane_serial()
+        || value.width() == 0U || offset > driven.width()
+        || value.width() > driven.width() - offset) {
+        ranged_signal_commits.erase(found);
+        return false;
+    }
+    value = coerce_value_kind(std::move(value), signal.value_kind);
+    if (value.is_logic9() != driven.is_logic9()) {
+        ranged_signal_commits.erase(found);
+        return false;
+    }
+    // As commit() does with the whole value: the driven value takes the
+    // slice; unforced, the current value is the driven one (both were
+    // equal), published with its transaction and, when it changed, its
+    // event (the last value is the current one before it).
+    stage_selected_signal_transaction(signal_id, offset, value.width());
+    const auto width = value.width();
+    const bool stored_changed = driven.extract_bits(offset, width) != value;
+    if (stored_changed) {
+        driven.insert_bits(value, offset);
+        note_aggregate_leaf_stored_change(signal_id);
+        if (stored_signal_change_hook) {
+            stored_signal_change_hook(signal_id, scheduler.now());
+        }
+    }
+    {
+        const std::array<SignalId, 1U> changed_signals { signal_id };
+        auto reference_refresh
+            = prepare_container_value_reference_refresh(changed_signals);
+        ActiveContainerReferenceRefresh active_refresh;
+        begin_container_value_reference_refresh(
+            active_refresh, changed_signals, reference_refresh);
+        const auto finish_refresh
+            = [this](ActiveContainerReferenceRefresh* frame) noexcept {
+                  end_container_value_reference_refresh(*frame);
+              };
+        const std::unique_ptr<ActiveContainerReferenceRefresh,
+            decltype(finish_refresh)> refresh_scope(
+            &active_refresh, finish_refresh);
+        note_signal_transaction(signal_id, true, origin);
+        if (current.extract_bits(offset, width) == value) {
+            synchronize_container_value_references(
+                changed_signals, reference_refresh);
+        } else {
+            // The last value equals the current one outside the recorded
+            // bits: those make it the current value before this event.
+            last.insert_bits(
+                current.extract_bits(recorded.offset, recorded.width),
+                recorded.offset);
+            current.insert_bits(value, offset);
+            ranged_signal_commits.insert_or_assign(signal_id,
+                RangedSignalCommit {
+                    driven.owned_plane_serial(),
+                    current.owned_plane_serial(),
+                    last.owned_plane_serial(),
+                    offset,
+                    width,
+                });
+            const auto first_word = offset / 64U;
+            refresh_direct_signal_plane_words(signal_id, first_word,
+                (offset + width - 1U) / 64U - first_word + 1U);
+            synchronize_container_value_references(
+                changed_signals, reference_refresh);
+            publish_value_change(signal_id, true, origin);
+        }
+    }
+    if (const auto again = ranged_signal_commits.find(signal_id);
+        again != ranged_signal_commits.end()) {
+        // An unchanged current value keeps the recorded bits; the driven
+        // value's storage may have been detached by its write.
+        again->second.driven_serial = driven.owned_plane_serial();
+    }
+    if (stored_changed) {
+        publish_container_signal_aliases(signal_id, origin);
+    }
+    mark_switch_network_dirty(signal_id);
+    refresh_switch_network();
+    return true;
 }
 
 void Interpreter::Impl::commit_driver_slice(

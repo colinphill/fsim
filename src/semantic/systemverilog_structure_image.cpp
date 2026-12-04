@@ -31,17 +31,15 @@ namespace {
         if (reference.target.target.valid()) {
             return hir.find_type(reference.target.target);
         }
-        auto spelling = std::string_view { reference.target.spelling };
-        if (const auto cut = spelling.rfind("::");
-            cut != std::string_view::npos) {
-            spelling.remove_prefix(cut + 2U);
-        }
-        if (spelling.empty()) {
+        // The written name's own identifier (gate BE R5: its components,
+        // never its split spelling).
+        const auto path = type_target_path(reference);
+        if (path.empty() || path.last().empty()) {
             return nullptr;
         }
         // The only type of this name (none when 0 or 2+), indexed by the
         // Hir (gate BD2 E1: no scan).
-        return hir.unique_type_named(spelling);
+        return hir.unique_type_named(path.last());
     }
 
     // The bits of a packed value of `type` outside any structure.

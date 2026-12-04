@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_report.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/coverage_options.hpp"
 
 #include <algorithm>
@@ -14,7 +15,8 @@ std::string logical_bin_identity(
     const SystemVerilogCovergroupDeclaration& declaration,
     const SystemVerilogCoverageDeclaration& item,
     const SystemVerilogCoverageBin& bin) {
-  return declaration.canonical_identity + "::" + item.name + "." + bin.name;
+  return coverage_bin_identity(
+      declaration.canonical_identity, item.name, bin.name);
 }
 
 SystemVerilogCoverageBinReport coverpoint_bin_report(
@@ -24,9 +26,8 @@ SystemVerilogCoverageBinReport coverpoint_bin_report(
     const SystemVerilogCoverageBinHit* hit,
     const std::string_view runtime_identity) {
   SystemVerilogCoverageBinReport report;
-  report.identity = std::string{runtime_identity} + "::"
-      + (hit ? hit->identity
-             : logical_bin_identity(declaration, item, bin));
+  report.identity = coverage_instance_identity(runtime_identity,
+      hit ? hit->identity : logical_bin_identity(declaration, item, bin));
   report.source_name = bin.source_name;
   report.kind = bin.kind;
   report.weight = bin.weight;
@@ -46,9 +47,9 @@ SystemVerilogCoverageBinReport cross_bin_report(
     const SystemVerilogCoverageCrossBinState* state,
     const std::string_view runtime_identity) {
   SystemVerilogCoverageBinReport report;
-  report.identity = std::string{runtime_identity} + "::"
-      + (state ? state->identity
-               : logical_bin_identity(declaration, item, *bin));
+  report.identity = coverage_instance_identity(runtime_identity,
+      state ? state->identity
+            : logical_bin_identity(declaration, item, *bin));
   report.source_name = bin ? bin->source_name : "$auto";
   report.kind = bin ? bin->kind : SystemVerilogCoverageBinKind::Regular;
   report.weight = state ? state->weight : bin->weight;
@@ -220,8 +221,8 @@ SystemVerilogCoverageTypeReport build_systemverilog_coverage_report(
       SystemVerilogCoverageItemReport item_report;
       item_report.coverage_declaration_index = item.declaration_index;
       item_report.kind = item.kind;
-      item_report.identity = instance->runtime_identity + "::"
-          + item_percentage.identity;
+      item_report.identity = coverage_instance_identity(
+          instance->runtime_identity, item_percentage.identity);
       item_report.coverage = item_percentage.coverage;
       const auto item_index = item_percentage.coverage_declaration_index;
       item_report.comment = instance_options.items[item_index].comment;

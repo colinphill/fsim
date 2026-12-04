@@ -224,11 +224,23 @@ void test_systemverilog_vpi_io_diagnostics_and_teardown() {
               == SystemVerilogVpiIoError::InvalidSeverity
           && io.vlog(oversized)
               == SystemVerilogVpiIoError::StringTooLong
-          && io.open_mcd("../escape.log").error
+          && io.open_mcd("").error
               == SystemVerilogVpiIoError::InvalidPath
           && io.open_file_descriptor("bad.log", "r").error
               == SystemVerilogVpiIoError::InvalidMode,
       "VPI I/O malformed format, severity, path, mode, or bound was accepted");
+
+  // An operating-system file name (IEEE 1800-2023 38.24; owner 12-02, gate
+  // BE NGF 56): an absolute name, `..` included, opens the file it names.
+  std::filesystem::create_directories(root.path / "nested");
+  const auto absolute = io.open_mcd(
+      (root.path / "nested" / ".." / "absolute.log").string());
+  require_vpi_io(
+      absolute && io.write(absolute.value, "absolute")
+              == SystemVerilogVpiIoError::None
+          && io.close(absolute.value) == SystemVerilogVpiIoError::None
+          && read_vpi_io_file(root.path / "absolute.log") == "absolute",
+      "VPI I/O absolute output name was not opened");
 
   const auto owned = io.open_mcd("owned.log");
   require_vpi_io(

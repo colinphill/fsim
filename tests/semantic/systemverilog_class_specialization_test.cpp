@@ -232,8 +232,8 @@ struct FixtureBuilder {
             sv::class_declaration_identity(owner),
             sv::ClassVisibility::public_access, { }, false, false,
             false, true, source, origin });
-        owner.composed_constraints.push_back(
-            { name, identity, { }, false, true, true });
+        owner.composed_constraints.push_back({ name, identity, { },
+            sv::class_declaration_identity(owner), { }, false, true, true });
     }
 
     void covergroup(sv::ClassDeclaration& owner, const std::string& name)
@@ -535,7 +535,7 @@ void test_rejections()
         auto fixture = make_fixture();
         auto& classes = fixture.design.mutable_systemverilog().mutable_classes();
         classes[0].base = sv::ClassRelation {
-            "Derived", "work::pkg::Derived", { }, { }, { },
+            "Derived", { }, "work::pkg::Derived", { }, { }, { },
             classes[0].source, classes[0].origin, { }
         };
         classes[0].base_declaration_identity = "work::pkg::Derived";

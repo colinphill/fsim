@@ -1773,6 +1773,7 @@ void VhdlParser::parse_subtype_declaration(DesignUnit &unit, const Token &start,
                ++index) {
             auto &alias = unit.type_aliases[index];
             alias.span.end = alias.span.begin;
+            alias.vhdl_range_record = true;
           }
           expect_keyword("subtype", true, "FSIM-VHDL-PARSE-134");
         }

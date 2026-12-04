@@ -529,10 +529,8 @@ void restore_fires_no_start_callbacks(const fsim::project::Config& config,
 // process (vhpi_create of a process or a driver of no process) or a host
 // driver (IEEE 1076-2019 20.9, 23.6). The engine journals both and the
 // reset's twin makes them again, so neither refuses a reset. A run restored
-// from a file holds what the saved run created without that journal (the
-// note is saved in app.control), so it is refused (FSIM-SAVE-0018). A reset
-// source is not installed here, so only the restored run's refusal names the
-// structure.
+// from a file journals them again from the file's "host.foreign_plan"
+// section, so it does not refuse a reset either (gate BE NGF 5).
 void reset_refused_for_foreign_structure(const fsim::project::Config& config,
     const fsim::app::SimulationEngine engine,
     const std::filesystem::path& state) {
@@ -554,7 +552,8 @@ void reset_refused_for_foreign_structure(const fsim::project::Config& config,
   driver_run->add_foreign_driver(0, *signal);
   assert(!created(driver_run->reset_refusal()));
 
-  // Saved in app.control: a restored run keeps the refusal.
+  // The file carries the journal: a restored run keeps it, and so it can be
+  // saved and restored again with it.
   static_cast<void>(driver_run->run(7));
   assert(driver_run->save_state(state, false).ok);
   auto restored = make_simulation(config, engine);
@@ -564,8 +563,18 @@ void reset_refused_for_foreign_structure(const fsim::project::Config& config,
     std::cerr << result.error << '\n';
   }
   assert(result.ok);
-  assert(created(restored->reset_refusal()));
-  assert(restored->reset_refusal().find("a driver created") != std::string::npos);
+  assert(!created(restored->reset_refusal()));
+  assert(restored->save_state(state, false).ok);
+  auto again = make_simulation(config, engine);
+  assert(again->restore_state(state).ok);
+  assert(!created(again->reset_refusal()));
+
+  // The same for a driver owner process made after start.
+  static_cast<void>(owner_run->run(9));
+  assert(owner_run->save_state(state, false).ok);
+  auto restored_owner = make_simulation(config, engine);
+  assert(restored_owner->restore_state(state).ok);
+  assert(!created(restored_owner->reset_refusal()));
 }
 
 }  // namespace

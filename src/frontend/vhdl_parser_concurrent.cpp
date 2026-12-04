@@ -18,16 +18,18 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
   result.else_scope = result.then_scope;
   // `[alternative_label :] condition generate ... [end [alternative_label];]`
   // (IEEE 1076-2008 11.8): each branch may have its own label and end.
-  const auto alternative_label = [&]() {
+  const auto alternative_label = [&]() -> std::string {
     if (at(TokenKind::Identifier) && at(TokenKind::Colon, 1)) {
       (void)require_vhdl_standard(
           current(),
           VhdlStandard::Vhdl2008,
           "if-generate alternative labels",
           "remove the alternative label");
+      const auto written = advance();
       advance();
-      advance();
+      return vhdl_name(written.text);
     }
+    return { };
   };
   const auto parse_branch = [&](GenerateBody& body) {
     const ExternalAliasRegion external_alias_region{*this};
@@ -49,7 +51,7 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
           "FSIM-VHDL-PARSE-061");
     }
   };
-  alternative_label();
+  result.vhdl_alternative_label = alternative_label();
   result.condition = parse_expression();
   expect_keyword("generate", true, "FSIM-VHDL-PARSE-056");
   parse_branch(result.then_body);
@@ -62,10 +64,11 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
         "if-generate alternatives",
         "use separate VHDL-93 if-generate statements");
     GenerateRegion alternative;
+    alternative.vhdl_elsif = true;
     alternative.then_scope = result.then_scope;
     alternative.vhdl_label_spelling = result.vhdl_label_spelling;
     alternative.else_scope = result.then_scope;
-    alternative_label();
+    alternative.vhdl_alternative_label = alternative_label();
     alternative.condition = parse_expression();
     expect_keyword("generate", true, "FSIM-VHDL-PARSE-057");
     parse_branch(alternative.then_body);
@@ -79,7 +82,7 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
         VhdlStandard::Vhdl2008,
         "if-generate alternatives",
         "use separate VHDL-93 if-generate statements");
-    alternative_label();
+    tail->vhdl_else_alternative_label = alternative_label();
     expect_keyword("generate", true, "FSIM-VHDL-PARSE-057");
     parse_branch(tail->else_body);
   }
@@ -222,13 +225,15 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
           "FSIM-VHDL-SEM-018",
           "an others case-generate alternative must be last");
     }
-    // `when [alternative_label :] choices =>` (IEEE 1076-2008 11.8); the
-    // `alternative_label : when` order is also accepted. Without a label
-    // the alternative is named by the generate label.
+    // `when [alternative_label :] choices =>` (IEEE 1076-2008 11.8).
+    // Without a label the alternative is named by the generate label. The
+    // `alternative_label : when` order is no VHDL syntax: it is reported,
+    // and parsed on to recover.
     if (match_keyword("when", true)) {
       if (at(TokenKind::Identifier) && at(TokenKind::Colon, 1)) {
         const auto written_label = advance();
         alternative.scope = vhdl_name(written_label.text);
+        alternative.vhdl_alternative_label = alternative.scope;
         alternative.vhdl_scope_spelling = vhdl_written_spelling(written_label);
         advance();
       } else {
@@ -236,17 +241,16 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
         alternative.vhdl_scope_spelling = vhdl_written_spelling(label);
       }
     } else {
-      if (!(at(TokenKind::Identifier)
-            && at(TokenKind::Colon, 1)
-            && keyword("when", 2, true))) {
-        error(
-            current(),
-            "FSIM-VHDL-PARSE-070",
-            "a case-generate alternative must start with 'when'");
-      }
+      error(
+          current(),
+          "FSIM-VHDL-PARSE-070",
+          "a case-generate alternative must start with 'when'; an "
+          "alternative label follows it ('when label : choices =>', IEEE "
+          "1076-2008 11.8)");
       const auto alternative_label =
           expect_identifier("case-generate alternative label");
       alternative.scope = vhdl_name(alternative_label.text);
+      alternative.vhdl_alternative_label = alternative.scope;
       alternative.vhdl_scope_spelling =
           vhdl_written_spelling(alternative_label);
       expect(
@@ -407,93 +411,9 @@ GenerateRegion VhdlParser::parse_vhdl_static_block(
       std::move(associations.parameter_overrides);
   result.block_ports = std::move(interface.ports);
   result.block_port_map = std::move(associations.connections);
-  // `f(o) => x` converts an output port's value for its actual (IEEE
-  // 1076-2008 6.5.7.1): the port stays unassociated and the block drives
-  // `x` with `f(o)`. An inout port also takes its effective value from the
-  // actual, through the actual part's function in `f(o) => g(x)`. The
-  // parser grouped such associations under `f`.
-  {
-    std::vector<PortConnection> kept;
-    for (auto& connection : result.block_port_map) {
-      const auto& group = connection.value;
-      const auto port_named = [&](const std::string_view name) {
-        return std::ranges::find_if(result.block_ports,
-            [&](const SignalDeclaration& port) { return port.name == name; });
-      };
-      const bool convertible = connection.port
-          && port_named(*connection.port) == result.block_ports.end()
-          && group.kind == ExpressionKind::Aggregate
-          && group.marker == support::ExpressionMarker::vhdl_formal_subelements
-          && !group.operands.empty()
-          && group.aggregate_choice_expressions.size()
-              == group.operands.size()
-          && std::ranges::all_of(group.aggregate_choice_expressions,
-              [&](const std::vector<Expression>& choices) {
-                if (choices.size() != 1U
-                    || choices.front().kind != ExpressionKind::Identifier) {
-                  return false;
-                }
-                const auto port = port_named(choices.front().text);
-                return port != result.block_ports.end()
-                    && (port->direction == PortDirection::Output
-                        || port->direction == PortDirection::Inout
-                        || port->direction == PortDirection::Buffer);
-              });
-      if (!convertible) {
-        kept.push_back(std::move(connection));
-        continue;
-      }
-      for (std::size_t index{}; index < group.operands.size(); ++index) {
-        const auto& formal = group.aggregate_choice_expressions[index].front();
-        const auto& actual = group.operands[index];
-        // The block itself reads the port to convert it.
-        if (const auto port = port_named(formal.text);
-            port != result.block_ports.end()) {
-          if (port->direction == PortDirection::Inout) {
-            Expression actual_name = actual;
-            if (actual.kind == ExpressionKind::Call
-                && actual.operands.size() == 1U
-                && actual.operands.front().kind == ExpressionKind::Identifier
-                && actual.marker == support::ExpressionMarker::none) {
-              actual_name = actual.operands.front();
-            }
-            Statement in;
-            in.kind = StatementKind::Assignment;
-            in.assignment_kind = AssignmentKind::Continuous;
-            in.target = formal;
-            in.value = actual;
-            in.span = connection.span;
-            in.label = "fsim__formal_effective_" + formal.text;
-            in.formal_conversion = support::VhdlFormalConversion::effective;
-            result.then_body.concurrent_statements.push_back(std::move(in));
-            Statement out;
-            out.kind = StatementKind::Assignment;
-            out.assignment_kind = AssignmentKind::Continuous;
-            out.target = std::move(actual_name);
-            out.value = Expression { ExpressionKind::Call, *connection.port,
-                { formal }, actual.span };
-            out.span = connection.span;
-            out.label = "fsim__formal_conversion_" + formal.text;
-            out.formal_conversion = support::VhdlFormalConversion::driving;
-            result.then_body.concurrent_statements.push_back(std::move(out));
-            continue;
-          }
-          port->direction = PortDirection::Buffer;
-        }
-        Statement out;
-        out.kind = StatementKind::Assignment;
-        out.assignment_kind = AssignmentKind::Continuous;
-        out.target = group.operands[index];
-        out.value = Expression { ExpressionKind::Call, *connection.port,
-            { formal }, group.operands[index].span };
-        out.span = connection.span;
-        out.label = "fsim__formal_conversion_" + formal.text;
-        out.formal_conversion = support::VhdlFormalConversion::driving;
-        result.then_body.concurrent_statements.push_back(std::move(out));
-      }
-    }
-    result.block_port_map = std::move(kept);
-  }
+  // `f(o) => x` (IEEE 1076-2008 6.5.7.1) stays the group of `f` the port
+  // map parsed; name analysis decides by the block's ports that it converts
+  // the port `o`, and elaboration lowers the conversion.
   (void)parse_vhdl_generate_declarations(
       result.then_body,
       VhdlComponentDeclarationRegion::Block);
@@ -1435,228 +1355,6 @@ void VhdlParser::parse_vhdl_generic_map(
       "')' after generic map",
       "FSIM-VHDL-PARSE-055");
   (void)start;
-}
-
-void VhdlParser::rewrite_vhdl_formal_conversions(DesignUnit& unit,
-    const std::vector<DesignUnit>* const entities) {
-  // The value of an output formal reaches its actual through the
-  // conversion function; an inout formal also receives the actual's value,
-  // converted by the actual part's function when there is one. The parser
-  // grouped `f(a) => x, f(b) => y` as subelements of a port `f`.
-  std::size_t counter{};
-  const auto same_vhdl_name = [](const std::string_view left,
-                                 const std::string_view right) {
-    return std::ranges::equal(left, right, [](const char a, const char b) {
-      return std::tolower(static_cast<unsigned char>(a))
-          == std::tolower(static_cast<unsigned char>(b));
-    });
-  };
-  for (auto& instance : unit.instances) {
-    // The formal ports of a component instance come from its component
-    // declaration; those of an entity instance, after every unit is parsed,
-    // from an entity of the same design file.
-    std::vector<VhdlComponentPort> ports;
-    std::vector<std::pair<std::string, Expression>> generic_actuals;
-    if (instance.vhdl_component_instance && entities == nullptr) {
-      const auto component = std::ranges::find_if(
-          unit.vhdl_component_declarations,
-          [&](const VhdlComponentDeclaration& declaration) {
-            const auto separator = instance.unit_name.find_last_of('.');
-            const auto simple_name = std::string_view { instance.unit_name }
-                                         .substr(separator == std::string::npos
-                                                     ? 0U
-                                                     : separator + 1U);
-            return declaration.name == simple_name;
-          });
-      if (component == unit.vhdl_component_declarations.end()) {
-        continue;
-      }
-      ports = component->ports;
-    } else if (!instance.vhdl_component_instance && entities != nullptr) {
-      auto entity_name = instance.unit_name.substr(
-          0U, instance.unit_name.find('('));
-      if (const auto dot = entity_name.rfind('.');
-          dot != std::string::npos) {
-        entity_name = entity_name.substr(dot + 1U);
-      }
-      const auto entity = std::ranges::find_if(*entities,
-          [&](const DesignUnit& candidate) {
-            return candidate.kind == UnitKind::VhdlEntity
-                && candidate.name == entity_name;
-          });
-      if (entity == entities->end()) {
-        continue;
-      }
-      for (const auto& port : entity->ports) {
-        VhdlComponentPort view;
-        view.name = port.name;
-        view.type = port.type;
-        view.direction = port.direction;
-        view.default_value = port.default_value;
-        ports.push_back(std::move(view));
-      }
-      // The formal's index constraints may name the entity's generics,
-      // which denote this instance's generic actuals (IEEE 1076-2008
-      // 6.5.6.3); the implicit signal below is declared in the instantiating
-      // scope, where only those actuals are visible.
-      std::size_t positional{};
-      for (const auto& generic : entity->parameters) {
-        if (generic.kind != ParameterKind::Value) {
-          ++positional;
-          continue;
-        }
-        const ParameterOverride* actual = nullptr;
-        for (const auto& candidate : instance.parameter_overrides) {
-          if (candidate.name && same_vhdl_name(*candidate.name, generic.name)) {
-            actual = &candidate;
-          }
-        }
-        if (actual == nullptr && positional < instance.parameter_overrides.size()
-            && !instance.parameter_overrides[positional].name) {
-          actual = &instance.parameter_overrides[positional];
-        }
-        ++positional;
-        if (actual != nullptr && !actual->default_box && !actual->type_value
-            && actual->value.kind != ExpressionKind::Invalid) {
-          generic_actuals.emplace_back(generic.name, actual->value);
-        } else if (generic.default_value.kind != ExpressionKind::Invalid) {
-          generic_actuals.emplace_back(generic.name, generic.default_value);
-        }
-      }
-    } else {
-      continue;
-    }
-    const auto port_named = [&](const std::string_view name) {
-      return std::ranges::find_if(ports,
-          [&](const VhdlComponentPort& port) { return port.name == name; });
-    };
-    std::vector<PortConnection> rewritten;
-    for (auto& connection : instance.connections) {
-      const auto& group = connection.value;
-      const auto convertible = connection.port
-          && port_named(*connection.port) == ports.end()
-          && group.kind == ExpressionKind::Aggregate
-          && group.marker == support::ExpressionMarker::vhdl_formal_subelements
-          && !group.operands.empty()
-          && group.aggregate_choice_expressions.size() == group.operands.size()
-          && std::ranges::all_of(group.aggregate_choice_expressions,
-              [&](const std::vector<Expression>& choices) {
-                if (choices.size() != 1U
-                    || choices.front().kind != ExpressionKind::Identifier) {
-                  return false;
-                }
-                const auto port = port_named(choices.front().text);
-                return port != ports.end()
-                    && (port->direction == PortDirection::Output
-                        || port->direction == PortDirection::Inout
-                        || port->direction == PortDirection::Buffer);
-              });
-      if (!convertible) {
-        rewritten.push_back(std::move(connection));
-        continue;
-      }
-      const auto conversion = *connection.port;
-      for (std::size_t index{}; index < group.operands.size(); ++index) {
-        const auto port = port_named(group.aggregate_choice_expressions[index].front().text);
-        const auto& actual = group.operands[index];
-        const auto span = actual.span;
-        Expression actual_name = actual;
-        std::optional<std::string> actual_conversion;
-        if (actual.kind == ExpressionKind::Call && actual.operands.size() == 1U
-            && actual.operands.front().kind == ExpressionKind::Identifier
-            && actual.marker == support::ExpressionMarker::none) {
-          actual_conversion = actual.text;
-          actual_name = actual.operands.front();
-        }
-        const auto implicit_suffix = instance.name + "_"
-            + std::to_string(counter++);
-        const auto implicit = "fsim__formal_conversion_" + implicit_suffix;
-        SignalDeclaration signal;
-        signal.name = implicit;
-        signal.vhdl_formal_conversion_signal = true;
-        signal.type = port->type;
-        // The port's subtype is copied from the entity, where its type mark
-        // was written and is resolved; it is not a name of this unit.
-        signal.type.vhdl_written_type_mark.clear();
-        // The instance statement declares the implicit signal (IEEE
-        // 1076-1993 4.3.2): it is visible from the start of the statement,
-        // before the port map that names it.
-        signal.span = instance.span;
-        signal.span.end = instance.span.begin;
-        // The converted port's driving value starts at its default (IEEE
-        // 1076-1993 4.3.2, 12.6.1).
-        signal.default_value = port->default_value;
-        // Its default is written for the instance: names in it are visible
-        // where the instance statement declares the signal.
-        const auto at_instance = [&](const auto& self, Expression& node) -> void {
-          node.span = signal.span;
-          for (auto& operand : node.operands) {
-            self(self, operand);
-          }
-        };
-        if (signal.default_value) {
-          at_instance(at_instance, *signal.default_value);
-        }
-        if (!generic_actuals.empty()) {
-          const auto substitute = [&](const auto& self, Expression& node) -> void {
-            if (node.kind == ExpressionKind::Identifier) {
-              for (const auto& [name, value] : generic_actuals) {
-                if (same_vhdl_name(node.text, name)) {
-                  node = value;
-                  return;
-                }
-              }
-            }
-            for (auto& operand : node.operands) {
-              self(self, operand);
-            }
-          };
-          for (auto& constraint : signal.type.vhdl_array_constraints) {
-            substitute(substitute, constraint.left);
-            substitute(substitute, constraint.right);
-          }
-          if (signal.default_value) {
-            substitute(substitute, *signal.default_value);
-          }
-        }
-        unit.signals.push_back(std::move(signal));
-        const Expression implicit_name { ExpressionKind::Identifier, implicit, { }, span };
-        PortConnection formal;
-        formal.port = port->name;
-        formal.value = implicit_name;
-        formal.span = connection.span;
-        rewritten.push_back(std::move(formal));
-        // An inout formal's effective value is its actual, converted by
-        // the actual part's function; its driving value reaches the actual
-        // through the formal part's function (IEEE 1076-2008 6.5.7.1,
-        // 14.7.3.2, 14.7.3.3). Elaboration lowers both to same-cycle
-        // conversion programs, the effective one first.
-        if (port->direction == PortDirection::Inout) {
-          Statement in;
-          in.kind = StatementKind::Assignment;
-          in.assignment_kind = AssignmentKind::Continuous;
-          in.target = implicit_name;
-          in.value = actual_conversion
-              ? Expression { ExpressionKind::Call, *actual_conversion, { actual_name }, span }
-              : actual_name;
-          in.span = span;
-          in.label = "fsim__formal_effective_" + implicit_suffix;
-          in.formal_conversion = support::VhdlFormalConversion::effective;
-          unit.concurrent_statements.push_back(std::move(in));
-        }
-        Statement out;
-        out.kind = StatementKind::Assignment;
-        out.assignment_kind = AssignmentKind::Continuous;
-        out.target = actual_name;
-        out.value = Expression { ExpressionKind::Call, conversion, { implicit_name }, span };
-        out.span = span;
-        out.label = implicit;
-        out.formal_conversion = support::VhdlFormalConversion::driving;
-        unit.concurrent_statements.push_back(std::move(out));
-      }
-    }
-    instance.connections = std::move(rewritten);
-  }
 }
 
 PortConnection VhdlParser::parse_vhdl_port_connection() {

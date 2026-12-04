@@ -817,6 +817,10 @@ private:
         std::unordered_set<std::uint32_t> class_value_parameters;
         std::unordered_set<std::uint32_t> class_members;
         std::unordered_set<std::uint32_t> class_scopes;
+        // Each class method's own identifier by its canonical identity
+        // (gate BE R5: identities are never split).
+        std::unordered_map<std::string_view, std::string_view>
+            method_names_by_identity;
         std::unordered_map<std::string_view,
             std::vector<const semantic::sv::Unit*>> modules_by_name;
         // Enumeration literal declarations by scope.

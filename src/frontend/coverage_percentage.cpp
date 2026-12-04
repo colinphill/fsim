@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_percentage.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/coverage_options.hpp"
 
 #include <algorithm>
@@ -84,7 +85,8 @@ namespace {
         SystemVerilogCoverageDeclarationPercentage result;
         result.coverage_declaration_index = item.declaration_index;
         result.kind = item.kind;
-        result.identity = declaration.canonical_identity + "::" + item.name;
+        result.identity = coverage_member_identity(
+            declaration.canonical_identity, item.name);
 
         // An item's coverage is the share of its bins covered (19.11.1,
         // 19.11.2): each bin counts once; the item's weight applies only in

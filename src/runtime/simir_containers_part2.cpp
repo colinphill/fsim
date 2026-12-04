@@ -331,6 +331,26 @@ void Interpreter::Impl::write_container_object_member_value(
     write_container_object_value(id, replacement, process, origin);
 }
 
+void Interpreter::Impl::write_container_object_member_part_value(
+    const ContainerObjectId id,
+    const PackedLogic4& index,
+    const bool signed_index,
+    const bool linear_index,
+    const std::span<const std::uint32_t> members,
+    const PackedLogic4& value,
+    const PackedLogic4& base,
+    const DynamicPartIndex& selection,
+    const ProcessId process,
+    const InstructionIndex instruction,
+    const SignalChangeOrigin origin)
+{
+    auto replacement = read_container_object_value(id);
+    apply_container_aggregate_member(replacement, index, signed_index,
+        linear_index, members, value, process, instruction, &base,
+        &selection);
+    write_container_object_value(id, replacement, process, origin);
+}
+
 void Interpreter::Impl::write_container_object_path_value(
     const ContainerObjectId id,
     const std::span<const ContainerPathLevel> levels,
@@ -365,7 +385,8 @@ void Interpreter::Impl::write_container_object_path_value(
     }
     if (!members.empty()) {
         apply_container_aggregate_member(*selected, index, signed_index,
-            linear_index, members, value, process, instruction);
+            linear_index, members, value, process, instruction, base,
+            selection);
         write_container_object_value(id, replacement, process, origin);
         return;
     }

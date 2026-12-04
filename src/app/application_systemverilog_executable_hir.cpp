@@ -180,16 +180,18 @@ namespace {
                 }
             };
 
-            // `p::x` (26.3): the parts of the written name, interned once.
-            const auto qualifier = result.spelling.rfind("::");
-            if (qualifier != std::string::npos) {
+            // `p::x` (26.3): the parts of the written name, from the
+            // parser's identifiers.
+            if (result.components.size() > 1U) {
+                support::ScopedName qualifier;
+                for (std::size_t position { };
+                     position + 1U < result.components.size(); ++position) {
+                    qualifier.components.push_back(
+                        result.components[position].spelling);
+                }
                 append_declarations(
-                    support::systemverilog_symbol(
-                        std::string_view { result.spelling }.substr(
-                            0U, qualifier)),
-                    support::systemverilog_symbol(
-                        std::string_view { result.spelling }.substr(
-                            qualifier + 2U)));
+                    support::systemverilog_symbol(support::spelled(qualifier)),
+                    result.components.back().symbol);
                 return true;
             }
 
@@ -278,10 +280,11 @@ namespace {
         [[nodiscard]] std::optional<std::vector<semantic::DeclarationId>>
         enclosing_block_member(
             const std::string_view spelling,
-            const semantic::ScopeId scope)
+            const semantic::ScopeId scope,
+            const bool scoped)
         {
-            if (spelling.find('.') == std::string_view::npos
-                || spelling.find("::") != std::string_view::npos
+            // A name written with `::` (its identifiers) is no block path.
+            if (scoped || spelling.find('.') == std::string_view::npos
                 || spelling.find_first_of("[(") != std::string_view::npos) {
                 return std::nullopt;
             }
@@ -349,16 +352,21 @@ namespace {
                 named.begin(), named.end());
         }
 
+        // `components`: the identifiers of a name written with `::`
+        // (sv::Name::components), else none.
         [[nodiscard]] sv::Name name(
             const std::string_view spelling,
             const frontend::SourceSpan& span,
             const semantic::ScopeId scope,
-            const std::uint64_t source_order = 0U)
+            const std::uint64_t source_order = 0U,
+            std::vector<sv::ScopeComponent> components = { })
         {
             auto result = systemverilog_hir_detail::systemverilog_name(
                 std::string { spelling }, source(span));
             result.source_order = source_order;
-            if (const auto bound = enclosing_block_member(spelling, scope)) {
+            result.components = std::move(components);
+            if (const auto bound = enclosing_block_member(
+                    spelling, scope, !result.components.empty())) {
                 // The bound name is the block's own declaration.
                 result.spelling = std::string {
                     spelling.substr(spelling.rfind('.') + 1U) };
@@ -420,7 +428,8 @@ namespace {
                 return;
             }
             auto item = name(*spelling, input.span, scope,
-                input.systemverilog_source_order);
+                input.systemverilog_source_order,
+                systemverilog_hir_detail::systemverilog_scope_components(input));
             auto& target = output.item_member->components.front().name;
             target.selected = item.selected;
             target.overloads = std::move(item.overloads);
@@ -692,6 +701,7 @@ namespace {
             output.kind = sv::ExpressionKind::class_method_call;
             output.class_identity = declaration->canonical_identity;
             output.class_member_identity = method->canonical_identity;
+            output.marker_member = method->name;
             output.class_checked = true;
             output.referenced_name.reset();
         }
@@ -958,6 +968,7 @@ namespace {
             output.text.clear();
             output.marker = support::ExpressionMarker::sv_property;
             output.marker_argument = property->canonical_identity;
+            output.marker_member = property->name;
             output.class_identity = access->declaration->canonical_identity;
             output.class_member_identity = property->canonical_identity;
             output.class_checked = true;
@@ -1138,6 +1149,9 @@ namespace {
             systemverilog_hir_detail::set_systemverilog_call_result(output, input);
             output.marker = input.marker;
             output.marker_argument = input.marker_argument;
+            output.marker_member = input.marker_member;
+            output.nominal_components = systemverilog_hir_detail::
+                systemverilog_nominal_components(input);
             output.builtin_method = input.builtin_method;
             output.member_call = systemverilog_hir_detail::
                 systemverilog_member_call(input, expression_source);
@@ -1153,7 +1167,11 @@ namespace {
                     && input.marker == support::ExpressionMarker::none)) {
                 output.referenced_name = name(
                     input.text, input.span, scope,
-                    input.systemverilog_source_order);
+                    input.systemverilog_source_order,
+                    systemverilog_hir_detail::systemverilog_scope_components(
+                        input));
+                output.referenced_name->selects_member = systemverilog_hir_detail::
+                    systemverilog_scope_selects_member(input.name_components);
                 // `C::T` in C: T itself (IEEE 1800-2023 8.23, 8.25.1),
                 // resolved through the class's scope; the final name
                 // resolution keeps it (Name::class_scoped).
@@ -1186,7 +1204,8 @@ namespace {
                 // not a member select of it (IEEE 1800-2017 23.9).
                 if (input.kind == frontend::ExpressionKind::Identifier
                     && output.referenced_name->selected
-                    && enclosing_block_member(input.text, scope)) {
+                    && enclosing_block_member(input.text, scope,
+                        frontend::expression_scoped(input))) {
                     output.text = input.text.substr(
                         input.text.rfind('.') + 1U);
                 } else {
@@ -1203,11 +1222,18 @@ namespace {
                 && input.systemverilog_cast_target
                     == support::SystemVerilogCastTarget::named) {
                 // A cast to a named type `T'(e)` names T (6.24.1).
+                // The parser's identifiers of a scoped target (`p::t'(e)`).
+                std::vector<sv::ScopeComponent> components;
+                for (const auto& component : input.name_components) {
+                    components.push_back({ component.name,
+                        support::systemverilog_symbol(component.name) });
+                }
                 output.referenced_name = name(
                     input.marker_argument,
                     input.span,
                     scope,
-                    input.systemverilog_source_order);
+                    input.systemverilog_source_order,
+                    std::move(components));
             }
             // A function named without parentheses is a call with no
             // arguments (IEEE 1800-2017 13.4.1), except inside its own body,
@@ -1475,6 +1501,13 @@ namespace {
                 }
                 if (!scoped) {
                     output.signal_name = expression(name, scope, parent);
+                } else if (!output.expression
+                    && !systemverilog_hir_detail::systemverilog_scope_selects_member(
+                        input.signal_components)) {
+                    // A scoped name (`@(pkg::e)`): the name as an
+                    // expression of its identifiers, so analysis selects
+                    // its declaration as for a simple name (gate BE R5).
+                    output.simple_name = expression(name, scope, parent);
                 }
             }
             return output;
@@ -1644,14 +1677,14 @@ namespace {
 
         [[nodiscard]] semantic::TypeId find_type(
             const semantic::ScopeId scope,
-            const std::string_view spelling,
+            const support::ScopedName& spelling,
             const std::uint64_t source_order = 0U) const noexcept
         {
             // An anonymous type has no name; an empty spelling names nothing.
             if (spelling.empty()) {
                 return { };
             }
-            // The written name, split once and interned (IEEE 1800-2023 5.6).
+            // The written name's identifiers, interned (IEEE 1800-2023 5.6).
             const auto written = systemverilog_hir_detail::systemverilog_type_name(spelling);
             auto visible_scope = std::optional { scope };
             while (visible_scope) {
@@ -1734,20 +1767,25 @@ namespace {
                     && input.systemverilog_class_parameter_actuals.empty()
                 ? systemverilog_hir_detail::
                       find_enclosing_systemverilog_class_type(model_, hir_,
-                          model_symbols_, scope, input.named_type)
+                          model_symbols_, scope, frontend::named_type_name(input))
                 : semantic::TypeId { };
             output.target = {
                 input.named_type.empty() ? semantic::TypeId { }
                     : class_scoped_member.valid()
                     ? class_scoped_member
-                    : find_type(scope, input.named_type,
+                    : find_type(scope, frontend::named_type_name(input),
                           input.systemverilog_source_order),
                 source(input.named_type.empty() ? fallback : input.named_type_span),
                 // Written inside C, `C::t` is the member t itself.
                 class_scoped_member.valid()
-                    ? spelling.substr(spelling.rfind("::") + 2U)
+                    ? frontend::named_type_name(input).last()
                     : spelling
             };
+            if (!class_scoped_member.valid()
+                && frontend::named_type_scoped(input)) {
+                output.target_components
+                    = frontend::named_type_name(input).components;
+            }
             output.named = !input.named_type.empty();
             // A std package class is a named type (IEEE 1800-2023 9.7, 15.3,
             // 15.4, 8.30); its kind travels whether or not the name is kept. A
@@ -1954,7 +1992,7 @@ namespace {
                     if (!converted.target.target.valid()
                         && member.nested_types.empty()) {
                         converted.target.target = find_type(
-                            scope, member.spelling);
+                            scope, support::scoped_name(member.spelling));
                     }
                     definition.members.push_back({ member.name,
                         support::SymbolId { },
@@ -2024,7 +2062,7 @@ namespace {
                 self.value_form = sv::TypeForm::class_handle;
                 self.class_identity = sv::class_declaration_identity(owner);
                 self.target.source = operand_source;
-                self.target.spelling = owner.name;
+                sv::set_type_target_identifier(self, owner.name);
                 for (const auto& parameter : owner.parameters) {
                     sv::ActualAssociation actual;
                     actual.formal = parameter.name;
@@ -2374,7 +2412,11 @@ namespace {
                 input.condition, child_scope, statement_origin);
             output.task = name(
                 input.task_name, input.span, child_scope,
-                input.systemverilog_source_order);
+                input.systemverilog_source_order,
+                systemverilog_hir_detail::systemverilog_task_scope_components(
+                    input));
+            output.task.selects_member = systemverilog_hir_detail::
+                systemverilog_scope_selects_member(input.task_name_components);
             output.task_marker = input.task_marker;
             output.task_marker_argument = input.task_marker_argument;
             output.task_call_kind = input.task_marker
@@ -2431,6 +2473,9 @@ namespace {
                 frontend::Expression call;
                 call.kind = frontend::ExpressionKind::Call;
                 call.text = input.task_name;
+                // The parser's identifiers (`p::f(1);`): the text is never
+                // split (gate BE R5).
+                call.name_components = input.task_name_components;
                 call.span = input.span;
                 call.systemverilog_source_order
                     = input.systemverilog_source_order;

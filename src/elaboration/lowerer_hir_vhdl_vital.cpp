@@ -1722,18 +1722,25 @@ std::string Lowerer::hir_vital_static_string(
     }
     const auto expression = specialized_hir_unit_->find_expression(
         *expression_id);
-    if (!expression || expression->vhdl == nullptr
-        || expression->vhdl->kind
-            != semantic::vhdl::ExpressionKind::string_literal
-        || !expression->vhdl->decoded_string) {
-        report(std::string { code },
-            std::string { label } + " formal '" + std::string { formal }
-                + "' requires a static string literal",
-            hir_expression_span(*expression_id, { }));
-        valid = false;
-        return std::string { fallback };
+    if (expression && expression->vhdl != nullptr
+        && expression->vhdl->kind
+            == semantic::vhdl::ExpressionKind::string_literal
+        && expression->vhdl->decoded_string) {
+        return *expression->vhdl->decoded_string;
     }
-    return *expression->vhdl->decoded_string;
+    // A globally static string (IEEE 1076-2008 9.4.3) such as the
+    // `InstancePath & "/cell"` of a VITAL model's HeaderMsg: its value in
+    // this specialization.
+    if (const auto value
+        = specialized_hir_unit_->evaluate_string_expression(*expression_id)) {
+        return *value;
+    }
+    report(std::string { code },
+        std::string { label } + " formal '" + std::string { formal }
+            + "' requires a static string",
+        hir_expression_span(*expression_id, { }));
+    valid = false;
+    return std::string { fallback };
 }
 
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_vital_truth_table_value(
@@ -1885,22 +1892,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_vital_truth_table_value(
             operand_span(*data_expression));
         return std::nullopt;
     }
+    // A VitalTruthSymbolType value, by its position in VitalTableSymbolType
+    // (a named constant decodes as its value, not its name).
     const auto symbol = [&](const semantic::ExpressionId id)
         -> std::optional<char> {
-        const auto value = specialized_hir_unit_->find_expression(id);
-        if (!value || value->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        auto text = std::string_view { value->vhdl->text };
-        if (text.size() >= 3U && text.front() == '\''
-            && text.back() == '\'') {
-            text.remove_prefix(1U);
-            text.remove_suffix(1U);
-        }
-        return text.size() == 1U
-            ? std::optional { static_cast<char>(std::toupper(
-                  static_cast<unsigned char>(text.front()))) }
-            : std::nullopt;
+        return vital_detail::vital_table_symbol(hir_constant_integer(id));
     };
     const auto boolean = [&](const bool value) {
         const auto result

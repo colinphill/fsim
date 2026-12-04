@@ -62,7 +62,7 @@ Lowerer::hir_vhdl_shaped_call_profile(
                 && hir_vhdl_function_name(expression_id)))
         || expression->vhdl->predefined_attribute
         || expression->vhdl->marker != support::ExpressionMarker::none
-        || expression->vhdl->text.starts_with('@')) {
+        || !hir_vhdl_call_text_unmarked(expression->vhdl->text)) {
         return std::nullopt;
     }
     // A NUMERIC_STD or NUMERIC_BIT function of run-time length is computed

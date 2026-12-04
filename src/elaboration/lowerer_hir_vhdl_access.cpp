@@ -596,6 +596,54 @@ bool Lowerer::is_hir_vhdl_access_expression(
         });
 }
 
+// Whether `source` is the predefined "=" or "/=" of STD.TEXTIO.LINE whose
+// operands both have access values (IEEE 1076-2008 9.2.3, 16.4): two LINE
+// values are equal when they designate the same object or are both null,
+// never when their designated strings are equal. An operand has an access
+// value when it is null, a LINE view, an allocator or a call (decided before
+// either is evaluated); a LINE no view holds (a VHDL-93 shared variable,
+// held as its string) has none.
+bool Lowerer::hir_vhdl_line_access_equality(
+    const semantic::vhdl::Expression& source) const
+{
+    if (source.kind != semantic::vhdl::ExpressionKind::binary
+        || source.operands.size() != 2U
+        || !hir_vhdl_access_equality(source)) {
+        return false;
+    }
+    const auto null_literal = [&](const semantic::ExpressionId id) {
+        const auto operand = specialized_hir_unit_->find_expression(id);
+        return operand && operand->vhdl != nullptr
+            && operand->vhdl->marker == support::ExpressionMarker::vhdl_null;
+    };
+    const auto textio_line = [&](const semantic::ExpressionId id) {
+        const auto subtype = hir_vhdl_expression_subtype(id);
+        return subtype
+            && compiler_owned_textio_line_type(*specialized_hir_unit_,
+                *subtype, hir_process_scope_,
+                hir_vhdl_named_type(*specialized_hir_unit_, *subtype,
+                    semantic::vhdl::TypeForm::access));
+    };
+    const auto has_access_value = [&](const semantic::ExpressionId id) {
+        if (null_literal(id)) {
+            return true;
+        }
+        const auto operand = specialized_hir_unit_->find_expression(id);
+        if (!operand || operand->vhdl == nullptr) {
+            return false;
+        }
+        if (operand->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && !hir_vhdl_function_name(id)) {
+            const auto* line = hir_vhdl_line_bounds(id);
+            return line != nullptr && line->handle.has_value();
+        }
+        return operand->vhdl->kind == semantic::vhdl::ExpressionKind::call;
+    };
+    return (textio_line(source.operands[0]) || textio_line(source.operands[1]))
+        && has_access_value(source.operands[0])
+        && has_access_value(source.operands[1]);
+}
+
 void Lowerer::load_hir_vhdl_shared_access_heaps()
 {
     if (specialized_hir_unit_ == nullptr) {
@@ -1740,8 +1788,6 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                 && operand->vhdl->marker
                     == support::ExpressionMarker::vhdl_null;
         };
-        // A STD.TEXTIO LINE is held as its string; null is the empty
-        // value (IEEE 1076-2008 16.4).
         const auto textio_line = [&](const semantic::ExpressionId id) {
             const auto subtype = hir_vhdl_expression_subtype(id);
             return subtype
@@ -1750,6 +1796,31 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                     hir_vhdl_named_type(*specialized_hir_unit_, *subtype,
                         semantic::vhdl::TypeForm::access));
         };
+        if (hir_vhdl_line_access_equality(source)) {
+            const auto lhs = lower_hir_vhdl_line_handle(source.operands[0]);
+            const auto rhs = lhs
+                ? lower_hir_vhdl_line_handle(source.operands[1])
+                : std::nullopt;
+            if (!lhs || !rhs) {
+                return std::nullopt;
+            }
+            {
+                const auto equal = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(Binary {
+                    BinaryOperator::case_equal, equal, *lhs, *rhs });
+                if (semantic::vhdl::applied_operator(source).operation
+                    == semantic::vhdl::PredefinedOperation::eq) {
+                    return equal;
+                }
+                const auto different = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(UnaryNot { different, equal });
+                return different;
+            }
+        }
+        // A LINE no view holds (a shared variable of VHDL-93, held as its
+        // string): null is the empty value.
         for (std::size_t side { }; side < 2U; ++side) {
             if (!null_literal(source.operands[1U - side])
                 || !textio_line(source.operands[side])) {
@@ -2507,7 +2578,7 @@ bool Lowerer::is_hir_vhdl_access_assignment(
     if ((target->vhdl->kind == semantic::vhdl::ExpressionKind::index
             || target->vhdl->kind == semantic::vhdl::ExpressionKind::call)
         && target->vhdl->marker == support::ExpressionMarker::none
-        && !target->vhdl->text.starts_with('@')
+        && hir_vhdl_call_text_unmarked(target->vhdl->text)
         && hir_dereferenced_name(*specialized_hir_unit_, *target->vhdl)) {
         // The prefix's expression subtype is already the designated one;
         // its declaration names the access type.
@@ -2542,7 +2613,7 @@ bool Lowerer::is_hir_vhdl_access_assignment(
                         == support::ExpressionMarker::vhdl_member
                     || (target->vhdl->marker
                             == support::ExpressionMarker::none
-                        && !target->vhdl->text.starts_with('@')))))) {
+                        && hir_vhdl_call_text_unmarked(target->vhdl->text)))))) {
         if (const auto access_value = hir_dereferenced_access_value(
                 *specialized_hir_unit_, *target->vhdl)) {
             const auto access_subtype = hir_vhdl_expression_subtype(
@@ -2674,7 +2745,7 @@ const Lowerer::HirVhdlStringFormalBounds* Lowerer::hir_vhdl_line_bounds(
 }
 
 Lowerer::HirVhdlStringFormalBounds Lowerer::allocate_hir_vhdl_line_bounds(
-    const StringRegisterId line)
+    const StringRegisterId line, const std::optional<std::size_t> owner)
 {
     if (const auto found = hir_vhdl_line_bounds_.find(line);
         found != hir_vhdl_line_bounds_.end()) {
@@ -2683,15 +2754,313 @@ Lowerer::HirVhdlStringFormalBounds Lowerer::allocate_hir_vhdl_line_bounds(
     HirVhdlStringFormalBounds bounds;
     bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
     bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+    bounds.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
     hir_vhdl_line_bounds_.emplace(line, bounds);
+    hir_vhdl_line_view_owners_.insert_or_assign(line, owner);
     return bounds;
+}
+
+const Lowerer::HirVhdlLineHeap& Lowerer::hir_vhdl_line_heap()
+{
+    if (!hir_vhdl_line_heap_) {
+        // Keyed by handle (32-bit, two-state), as the access heaps are.
+        const auto keyed = [&](ContainerType type) {
+            type.associative = true;
+            type.index_width = 32U;
+            type.two_state_indices = true;
+            return allocate_container_register(std::move(type));
+        };
+        ContainerType texts;
+        texts.element_kind = ContainerElementKind::String;
+        texts.element_width = 1U;
+        texts.two_state = true;
+        ContainerType lefts;
+        lefts.element_width = 32U;
+        lefts.two_state = true;
+        lefts.signed_elements = true;
+        ContainerType descendings;
+        descendings.element_width = 1U;
+        descendings.two_state = true;
+        HirVhdlLineHeap heap;
+        heap.texts = keyed(std::move(texts));
+        heap.lefts = keyed(std::move(lefts));
+        heap.descendings = keyed(std::move(descendings));
+        hir_vhdl_line_heap_ = heap;
+    }
+    return *hir_vhdl_line_heap_;
+}
+
+bool Lowerer::hir_vhdl_line_heap_container(
+    const ContainerRegisterId container) const
+{
+    return hir_vhdl_line_heap_
+        && (container == hir_vhdl_line_heap_->texts
+            || container == hir_vhdl_line_heap_->lefts
+            || container == hir_vhdl_line_heap_->descendings);
+}
+
+RegisterId Lowerer::issue_hir_vhdl_line_object(const StringRegisterId text,
+    const RegisterId left, const RegisterId descending)
+{
+    const auto heap = hir_vhdl_line_heap();
+    // One past the greatest live handle: a new object never takes the
+    // handle of a live one; a handle whose object was deallocated may be
+    // issued again (using it is erroneous, 5.4.3).
+    // TraverseContainer writes its key operand: a register of its own.
+    const auto last = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(
+        LoadConstant { last, unsigned_value(0U, 32U) });
+    const auto found = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(TraverseContainer {
+        found, heap.texts, last, ContainerTraversal::last, false });
+    const auto one
+        = load_constant(unsigned_value(1U, 32U), frontend::ValueDomain::Bit2);
+    const auto handle = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::add_unsigned, handle, last, one });
+    process_.operations.emplace_back(ContainerStringWrite {
+        heap.texts, handle, text, false, false, false, { } });
+    const auto signed32 = register_width(left) == 32U
+        ? left : resize_register(left, 32U, true);
+    process_.operations.emplace_back(ContainerWrite {
+        heap.lefts, handle, signed32, false });
+    process_.operations.emplace_back(ContainerWrite {
+        heap.descendings, handle, descending, false });
+    return handle;
+}
+
+void Lowerer::erase_hir_vhdl_line_object(const RegisterId handle)
+{
+    const auto heap = hir_vhdl_line_heap();
+    // Deleting a key that is absent (null, or already deallocated) leaves
+    // the heap unchanged.
+    process_.operations.emplace_back(DeleteContainer {
+        heap.texts, handle, false });
+    process_.operations.emplace_back(DeleteContainer {
+        heap.lefts, handle, false });
+    process_.operations.emplace_back(DeleteContainer {
+        heap.descendings, handle, false });
+}
+
+void Lowerer::publish_hir_vhdl_line_view(const StringRegisterId line)
+{
+    const auto found = hir_vhdl_line_bounds_.find(line);
+    if (found == hir_vhdl_line_bounds_.end() || !found->second.handle) {
+        return;
+    }
+    const auto handle = *found->second.handle;
+    const auto heap = hir_vhdl_line_heap();
+    // Only an existing object takes the change: a write through a null or
+    // deallocated LINE never creates one.
+    const auto exists = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(ContainerExists {
+        exists, heap.texts, handle, false });
+    const auto live = resize_register(exists, 1U, false);
+    const auto branch = static_cast<InstructionIndex>(
+        process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        live, 0U, 0U, UnknownBranchPolicy::error });
+    const auto write = static_cast<InstructionIndex>(
+        process_.operations.size());
+    process_.operations.emplace_back(ContainerStringWrite {
+        heap.texts, handle, line, false, false, false, { } });
+    const auto finish = static_cast<InstructionIndex>(
+        process_.operations.size());
+    process_.operations[branch] = Branch {
+        live, write, finish, UnknownBranchPolicy::error };
+    reload_hir_vhdl_line_views(line);
+}
+
+void Lowerer::reload_hir_vhdl_line_views(
+    const std::optional<StringRegisterId> except)
+{
+    if (hir_vhdl_line_bounds_.empty()) {
+        return;
+    }
+    // The frames whose views the running code names: the frame being
+    // lowered and those lexically enclosing it; the process's views when
+    // the code is the process's or a callable declared inside it.
+    std::vector<std::size_t> frames;
+    bool process_views = !active_hir_callable_.has_value();
+    if (active_hir_callable_) {
+        std::optional<std::size_t> frame = active_hir_callable_;
+        while (frame && *frame < hir_callable_frames_.size()) {
+            frames.push_back(*frame);
+            frame = hir_enclosing_callable_frame(
+                hir_callable_frames_[*frame]);
+        }
+        if (specialized_hir_unit_ != nullptr && hir_process_scope_.valid()) {
+            const auto& scopes = specialized_hir_unit_->design().semantics
+                                     .scopes();
+            auto scope = std::optional { hir_callable_frames_
+                    [*active_hir_callable_].scope };
+            while (scope && scope->valid() && scope->value() < scopes.size()) {
+                if (*scope == hir_process_scope_) {
+                    process_views = true;
+                    break;
+                }
+                scope = scopes[scope->value()].parent;
+            }
+        }
+    }
+    // A stable order: the map's iteration order is not.
+    std::vector<std::pair<StringRegisterId, HirVhdlStringFormalBounds>> views;
+    for (const auto& [view, bounds] : hir_vhdl_line_bounds_) {
+        if (!bounds.handle || (except && view == *except)) {
+            continue;
+        }
+        const auto owner = hir_vhdl_line_view_owners_.find(view);
+        const auto frame = owner != hir_vhdl_line_view_owners_.end()
+            ? owner->second : std::nullopt;
+        if (frame ? std::ranges::find(frames, *frame) != frames.end()
+                  : process_views) {
+            views.emplace_back(view, bounds);
+        }
+    }
+    if (views.empty()) {
+        return;
+    }
+    std::ranges::sort(views, { },
+        [](const auto& entry) { return entry.first; });
+    const auto heap = hir_vhdl_line_heap();
+    for (const auto& [view, bounds] : views) {
+        const auto exists = allocate_register(32U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(ContainerExists {
+            exists, heap.texts, *bounds.handle, false });
+        const auto live = resize_register(exists, 1U, false);
+        const auto branch = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            live, 0U, 0U, UnknownBranchPolicy::error });
+        const auto load = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations.emplace_back(ContainerStringRead {
+            view, heap.texts, *bounds.handle, false, false, false, { } });
+        process_.operations.emplace_back(ContainerRead {
+            bounds.left, heap.lefts, *bounds.handle, false });
+        process_.operations.emplace_back(ContainerRead {
+            bounds.descending, heap.descendings, *bounds.handle, false });
+        const auto finish = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations[branch] = Branch {
+            live, load, finish, UnknownBranchPolicy::error };
+    }
+}
+
+void Lowerer::reload_hir_vhdl_line_views_after_call(
+    const HirCallableFrame& callee)
+{
+    if (hir_vhdl_line_bounds_.empty() || specialized_hir_unit_ == nullptr) {
+        return;
+    }
+    // A LINE formal hands the callee an access value (4.2.2.1).
+    bool reaches = std::ranges::any_of(callee.string_arguments,
+        [&](const StringRegisterId argument) {
+            return hir_vhdl_line_bounds_.contains(argument);
+        });
+    // A callable declared inside the process or the running frame names
+    // their LINE objects (12.1).
+    const auto& all_scopes = specialized_hir_unit_->design().semantics
+                                 .scopes();
+    if (!reaches && callee.scope.valid()
+        && callee.scope.value() < all_scopes.size()) {
+        std::vector<semantic::ScopeId> enclosing;
+        if (hir_process_scope_.valid()) {
+            enclosing.push_back(hir_process_scope_);
+        }
+        for (auto frame = active_hir_callable_;
+             frame && *frame < hir_callable_frames_.size();
+             frame = hir_enclosing_callable_frame(
+                 hir_callable_frames_[*frame])) {
+            enclosing.push_back(hir_callable_frames_[*frame].scope);
+        }
+        const auto& scopes = all_scopes;
+        for (auto scope = scopes[callee.scope.value()].parent;
+             !reaches && scope && scope->valid()
+             && scope->value() < scopes.size();
+             scope = scopes[scope->value()].parent) {
+            reaches = std::ranges::find(enclosing, *scope) != enclosing.end();
+        }
+    }
+    if (reaches) {
+        reload_hir_vhdl_line_views(std::nullopt);
+    }
+}
+
+void Lowerer::emit_hir_vhdl_line_null_check(
+    const semantic::ExpressionId prefix)
+{
+    const auto* line = hir_vhdl_line_bounds(prefix);
+    if (line == nullptr || !line->handle) {
+        return;
+    }
+    const auto handle = *line->handle;
+    const auto expression = specialized_hir_unit_->find_expression(prefix);
+    const auto span = expression && expression->vhdl != nullptr
+        ? hir_source_span(expression->vhdl->source)
+        : frontend::SourceSpan { };
+    const auto exists = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(ContainerExists {
+        exists, hir_vhdl_line_heap().texts, handle, false });
+    process_.operations.emplace_back(Assert {
+        resize_register(exists, 1U, false),
+        "VHDL LINE dereference of a null or deallocated access value",
+        AssertionSeverity::failure,
+        runtime_source_location(span),
+        runtime::simir::RunTimeCheck::null_access,
+    });
+}
+
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_line_handle(
+    const semantic::ExpressionId expression_id)
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    if (expression->vhdl->marker == support::ExpressionMarker::vhdl_null) {
+        return load_constant(
+            unsigned_value(0U, 32U), frontend::ValueDomain::Bit2);
+    }
+    if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+        const auto* line = hir_vhdl_line_bounds(expression_id);
+        return line != nullptr ? line->handle : std::nullopt;
+    }
+    // An allocator or a call returning LINE: its value's access value.
+    const auto text = expression->vhdl->marker
+                == support::ExpressionMarker::vhdl_new_qualified
+            || expression->vhdl->marker == support::ExpressionMarker::vhdl_new
+        ? lower_hir_vhdl_line_value(expression_id)
+        : lower_hir_string_expression(expression_id);
+    if (!text) {
+        return std::nullopt;
+    }
+    const auto found = hir_vhdl_line_value_bounds_.find(expression_id.value());
+    if (found == hir_vhdl_line_value_bounds_.end() || !found->second.handle) {
+        return std::nullopt;
+    }
+    const auto handle = *found->second.handle;
+    hir_vhdl_line_value_bounds_.erase(found);
+    return handle;
 }
 
 void Lowerer::store_hir_vhdl_line_bounds(
     const HirVhdlStringFormalBounds& target,
-    const std::optional<semantic::ExpressionId> value)
+    const std::optional<semantic::ExpressionId> value,
+    const StringRegisterId text)
 {
     std::optional<HirVhdlStringFormalBounds> source;
+    const auto null_value = [&] {
+        const auto expression = value
+            ? specialized_hir_unit_->find_expression(*value)
+            : std::nullopt;
+        return !value
+            || (expression && expression->vhdl != nullptr
+                && expression->vhdl->marker
+                    == support::ExpressionMarker::vhdl_null);
+    }();
     if (value) {
         if (const auto found = hir_vhdl_line_value_bounds_.find(value->value());
             found != hir_vhdl_line_value_bounds_.end()) {
@@ -2714,9 +3083,24 @@ void Lowerer::store_hir_vhdl_line_bounds(
         process_.operations.emplace_back(
             CopyRegister { target.descending, descending });
     }
+    if (!target.handle) {
+        return;
+    }
+    // The access value (10.6.2.1): the value's, 0 for null. A LINE value
+    // no LINE object or allocator gives (a call of a function whose result
+    // is no LINE view) designates a new object holding the value.
+    const auto handle = source && source->handle ? *source->handle
+        : null_value
+        ? load_constant(unsigned_value(0U, 32U), frontend::ValueDomain::Bit2)
+        : issue_hir_vhdl_line_object(text, target.left, target.descending);
+    if (handle != *target.handle) {
+        process_.operations.emplace_back(
+            CopyRegister { *target.handle, handle });
+    }
 }
 
-void Lowerer::allocate_hir_vhdl_line_frame_bounds(HirCallableFrame& frame)
+void Lowerer::allocate_hir_vhdl_line_frame_bounds(
+    HirCallableFrame& frame, const std::size_t frame_index)
 {
     if (specialized_hir_unit_ == nullptr) {
         return;
@@ -2735,10 +3119,13 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(HirCallableFrame& frame)
                 *declaration->vhdl->subtype, declaration->vhdl->scope)) {
             continue;
         }
-        const auto bounds
-            = allocate_hir_vhdl_line_bounds(frame.string_arguments[index]);
+        // The formal's view belongs to the frame's activation (the frame is
+        // stored at `frame_index` once allocated).
+        const auto bounds = allocate_hir_vhdl_line_bounds(
+            frame.string_arguments[index], frame_index);
         frame.invocation_registers.push_back(bounds.left);
         frame.invocation_registers.push_back(bounds.descending);
+        frame.invocation_registers.push_back(*bounds.handle);
     }
     const auto callable = specialized_hir_unit_->find_declaration(
         frame.declaration);
@@ -2752,8 +3139,10 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(HirCallableFrame& frame)
         bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
         bounds.descending
             = allocate_register(1U, frontend::ValueDomain::Bit2);
+        bounds.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
         frame.invocation_registers.push_back(bounds.left);
         frame.invocation_registers.push_back(bounds.descending);
+        frame.invocation_registers.push_back(*bounds.handle);
         frame.vhdl_line_result_bounds = bounds;
     }
 }
@@ -2761,38 +3150,81 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(HirCallableFrame& frame)
 void Lowerer::finish_hir_vhdl_line_bounds(
     const semantic::StatementId statement_id)
 {
-    const bool handled = std::exchange(hir_vhdl_line_call_handled_, false);
+    auto native_actuals = std::exchange(hir_vhdl_line_native_actuals_, { });
+    if (specialized_hir_unit_ == nullptr) {
+        hir_vhdl_line_value_bounds_.clear();
+        return;
+    }
     const auto statement = !hir_vhdl_line_bounds_.empty()
             && specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_statement(statement_id)
         : std::nullopt;
-    const auto whole_line = [&](const semantic::ExpressionId id) {
+    // The view a LINE name holds, or none.
+    const auto whole_line = [&](const semantic::ExpressionId id)
+        -> std::optional<StringRegisterId> {
         const auto expression = specialized_hir_unit_->find_expression(id);
-        return expression && expression->vhdl != nullptr
-                && expression->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::name
-            ? hir_vhdl_line_bounds(id)
-            : nullptr;
+        if (!expression || expression->vhdl == nullptr
+            || expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::name
+            || hir_vhdl_line_bounds(id) == nullptr) {
+            return std::nullopt;
+        }
+        const auto declaration = hir_referenced_declaration(id);
+        const auto binding = declaration
+            ? hir_string_binding(*declaration, hir_process_scope_, true)
+            : std::nullopt;
+        return binding && binding->kind == HirStringBindingKind::local
+            ? binding->local : std::nullopt;
     };
     if (statement && statement->vhdl != nullptr) {
         const auto& source = *statement->vhdl;
         if (source.kind == semantic::vhdl::StatementKind::variable_assignment
             && source.target && source.value) {
-            // The LINE takes the value's designated object (10.6.2.1).
-            if (const auto* target = whole_line(*source.target)) {
-                const auto copy = *target;
-                store_hir_vhdl_line_bounds(copy, *source.value);
-            }
-        } else if (source.kind
-                == semantic::vhdl::StatementKind::procedure_call
-            && !handled) {
-            for (const auto& argument : source.procedure_arguments) {
-                if (const auto* line = whole_line(argument.actual)) {
-                    const auto copy = *line;
-                    store_hir_vhdl_line_bounds(copy, std::nullopt);
+            if (const auto target = whole_line(*source.target)) {
+                // The LINE takes the value's access value and designated
+                // object's bounds (10.6.2.1).
+                const auto copy = hir_vhdl_line_bounds_.at(*target);
+                store_hir_vhdl_line_bounds(copy, *source.value, *target);
+            } else {
+                // An assignment into the designated object (`l(i)`, a
+                // slice, `l.all`): its root prefix is the LINE (8.3-8.5).
+                auto root = *source.target;
+                for (auto expression = specialized_hir_unit_->find_expression(
+                         root);
+                     expression && expression->vhdl != nullptr
+                     && expression->vhdl->kind
+                         != semantic::vhdl::ExpressionKind::name
+                     && !expression->vhdl->operands.empty();
+                     expression = specialized_hir_unit_->find_expression(
+                         root)) {
+                    root = expression->vhdl->operands.front();
+                }
+                if (root != *source.target) {
+                    if (const auto line = whole_line(root)) {
+                        publish_hir_vhdl_line_view(*line);
+                    }
                 }
             }
         }
+    }
+    // A TEXTIO procedure gives its LINE a new designated object (16.4: the
+    // line READ, WRITE, READLINE and WRITELINE leave), 1, ascending; the
+    // old object is deallocated.
+    for (const auto actual : native_actuals) {
+        const auto line = whole_line(actual);
+        if (!line) {
+            continue;
+        }
+        const auto bounds = hir_vhdl_line_bounds_.at(*line);
+        process_.operations.emplace_back(CopyRegister { bounds.left,
+            load_integer(1, 32U, frontend::ValueDomain::Integer) });
+        process_.operations.emplace_back(CopyRegister { bounds.descending,
+            load_integer(0, 1U, frontend::ValueDomain::Bit2) });
+        const auto renewed = issue_hir_vhdl_line_object(
+            *line, bounds.left, bounds.descending);
+        erase_hir_vhdl_line_object(*bounds.handle);
+        process_.operations.emplace_back(
+            CopyRegister { *bounds.handle, renewed });
     }
     hir_vhdl_line_value_bounds_.clear();
 }
@@ -2878,6 +3310,9 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
                 operand, context ? &*context : nullptr);
         }
         if (text) {
+            // The allocator creates the designated object (9.3.7).
+            bounds.handle = issue_hir_vhdl_line_object(
+                *text, bounds.left, bounds.descending);
             hir_vhdl_line_value_bounds_.insert_or_assign(
                 expression_id.value(), bounds);
         }
@@ -2917,8 +3352,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
     process_.operations.emplace_back(CopyRegister { bounds.descending,
         load_integer(range->descending ? 1 : 0, 1U,
             frontend::ValueDomain::Bit2) });
-    hir_vhdl_line_value_bounds_.insert_or_assign(
-        expression_id.value(), bounds);
     StringMethod fill;
     fill.operation = runtime::simir::StringMethodOperator::vhdl_string_fill;
     fill.string_destination = allocate_string_register();
@@ -2926,6 +3359,10 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_line_value(
     fill.first = *count;
     fill.second = load_integer(0, 32U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(fill);
+    bounds.handle = issue_hir_vhdl_line_object(
+        fill.string_destination, bounds.left, bounds.descending);
+    hir_vhdl_line_value_bounds_.insert_or_assign(
+        expression_id.value(), bounds);
     return fill.string_destination;
 }
 
@@ -3321,7 +3758,7 @@ Lowerer::locate_hir_vhdl_access_write_part(
     const bool indexed = node.kind == semantic::vhdl::ExpressionKind::index
         || (node.kind == semantic::vhdl::ExpressionKind::call
             && node.marker == support::ExpressionMarker::none
-            && !node.text.starts_with('@'));
+            && hir_vhdl_call_text_unmarked(node.text));
     // An element of an array the read selection model selects (8.4): its
     // offset and run-time indices within the value of its root, the object
     // an access value designates or a part of one.
@@ -3633,7 +4070,7 @@ std::optional<bool> Lowerer::lower_hir_vhdl_access_part_assignment(
     const bool indexed = node.kind == semantic::vhdl::ExpressionKind::index
         || (node.kind == semantic::vhdl::ExpressionKind::call
             && node.marker == support::ExpressionMarker::none
-            && !node.text.starts_with('@'));
+            && hir_vhdl_call_text_unmarked(node.text));
     const bool sliced = node.kind == semantic::vhdl::ExpressionKind::slice;
     const bool selected = node.kind == semantic::vhdl::ExpressionKind::call
         && node.marker == support::ExpressionMarker::vhdl_member;
@@ -3834,6 +4271,25 @@ bool Lowerer::lower_hir_vhdl_access_assignment(
                 *line_binding->local, *value });
             return true;
         }
+    }
+    // LINE := LINE copies the access value (10.6.2.1): the target's view
+    // takes the source's designated object; finish_hir_vhdl_line_bounds
+    // copies the handle and bounds.
+    if (line_binding && line_binding->kind == HirStringBindingKind::local
+        && line_binding->local && assigned_line
+        && assigned_line->vhdl != nullptr
+        && assigned_line->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        && hir_vhdl_line_bounds(*statement->vhdl->target) != nullptr
+        && hir_vhdl_line_bounds(*statement->vhdl->value) != nullptr) {
+        const auto value = lower_hir_string_expression(*statement->vhdl->value);
+        if (!value) {
+            return false;
+        }
+        if (*value != *line_binding->local) {
+            process_.operations.emplace_back(CopyStringRegister {
+                *line_binding->local, *value });
+        }
+        return true;
     }
     const auto member = hir_vhdl_member_selection(
         *statement->vhdl->target);
@@ -4194,10 +4650,23 @@ bool Lowerer::lower_hir_vhdl_access_deallocation(
             ? hir_string_binding(*declaration_id, hir_process_scope_, true)
             : std::nullopt;
         line && line->local) {
-        // DEALLOCATE of a std.textio LINE leaves it null (IEEE 1076-2008
-        // 5.4.3); a line is held as a runtime string, so it becomes empty.
+        // DEALLOCATE of a std.textio LINE: its designated object ceases to
+        // exist and the LINE becomes null (IEEE 1076-2008 5.4.3); the view of
+        // null is empty, 1, ascending. Other LINEs designating the object
+        // keep a deallocated access value.
         process_.operations.emplace_back(
             LoadStringConstant { *line->local, std::string { } });
+        if (const auto bounds = hir_vhdl_line_bounds_.find(*line->local);
+            bounds != hir_vhdl_line_bounds_.end() && bounds->second.handle) {
+            const auto view = bounds->second;
+            erase_hir_vhdl_line_object(*view.handle);
+            process_.operations.emplace_back(LoadConstant {
+                *view.handle, unsigned_value(0U, 32U) });
+            process_.operations.emplace_back(CopyRegister { view.left,
+                load_integer(1, 32U, frontend::ValueDomain::Integer) });
+            process_.operations.emplace_back(CopyRegister { view.descending,
+                load_integer(0, 1U, frontend::ValueDomain::Bit2) });
+        }
         return true;
     }
     const auto binding = declaration_id

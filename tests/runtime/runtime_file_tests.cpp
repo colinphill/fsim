@@ -1152,18 +1152,73 @@ void test_simir_text_files()
             }
         };
 
-    expect_failure(
-        { LoadStringConstant { 0, "../escape.txt" },
-            LoadStringConstant { 1, "w" },
+    // A file name is an operating-system name (IEEE 1800-2023 21.3.1,
+    // IEEE 1076-2019 5.5.2; owner 12-02, gate BE NGF 56): an absolute name
+    // and a relative one through `..` reach a file outside the workspace.
+    TestDirectory outside { "simir-files-outside" };
+    {
+        std::ofstream outside_file(outside.path / "outside.txt");
+        outside_file << "outside line\n";
+    }
+    const auto read_first_line = [&](const std::string& name) {
+        Interpreter reader;
+        reader.set_file_root(files.path);
+        const auto line = reader.add_string_object({ "outside-line", { } });
+        Process candidate;
+        candidate.id = 0;
+        candidate.name = "outside_file_reader";
+        candidate.register_count = 3;
+        candidate.string_register_count = 4;
+        candidate.operations = {
+            LoadStringConstant { 0, name },
+            LoadStringConstant { 1, "r" },
+            LoadStringConstant { 2, "" },
             FileOpen { 0, 0, 1 },
-            Halt { } },
-        "escapes the manifest root");
-    expect_failure(
-        { LoadStringConstant { 0, files.path.string() },
+            FileReadLine { 1, 0, 2, 0, FileReadKind::line },
+            WriteStringObject { line, 2 },
+            FileClose { 0 },
+            Halt { }
+        };
+        (void)reader.add_process(std::move(candidate));
+        require(reader.run().status == RunStatus::completed,
+            "a file outside the workspace is opened");
+        return reader.string_object_value(line);
+    };
+    require(read_first_line((outside.path / "outside.txt").string())
+            == "outside line\n",
+        "an absolute file name reads the file it names");
+    const auto through_parent = std::filesystem::path { ".." }
+        / outside.path.filename() / "outside.txt";
+    if (std::filesystem::canonical(outside.path.parent_path())
+        == std::filesystem::canonical(files.path.parent_path())) {
+        require(read_first_line(through_parent.string()) == "outside line\n",
+            "a relative name through `..` reads the file it names");
+    }
+    // A relative name needs a workspace to be relative to.
+    {
+        Interpreter rootless;
+        Process candidate;
+        candidate.id = 0;
+        candidate.name = "rootless_relative_open";
+        candidate.register_count = 2;
+        candidate.string_register_count = 2;
+        candidate.operations = {
+            LoadStringConstant { 0, "relative.txt" },
             LoadStringConstant { 1, "r" },
             FileOpen { 0, 0, 1 },
-            Halt { } },
-        "manifest-root-relative");
+            Halt { }
+        };
+        (void)rootless.add_process(std::move(candidate));
+        try {
+            (void)rootless.run();
+            require(false, "a relative name without a workspace must fail");
+        } catch (const InterpreterError& error) {
+            require(std::string_view { error.what() }.find(
+                        "no configured workspace")
+                    != std::string_view::npos,
+                "a relative name without a workspace names the reason");
+        }
+    }
     const auto expect_systemverilog_open_failure_returns_zero =
         [&](const std::string_view path, const std::string_view mode) {
             Interpreter unable_to_open;

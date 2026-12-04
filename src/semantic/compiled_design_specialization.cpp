@@ -572,8 +572,11 @@ std::optional<std::string> parse_systemverilog_string_identity(
         || parsed.ptr != count.data() + count.size()) {
         return std::nullopt;
     }
-    const auto hexadecimal = remainder.substr(
+    // Later fields (a VHDL actual's `;shape=` index ranges, 6.5.6.2)
+    // follow the digits.
+    auto hexadecimal = remainder.substr(
         separator_offset + separator.size());
+    hexadecimal = hexadecimal.substr(0U, hexadecimal.find(';'));
     if (hexadecimal.size() % 2U != 0U
         || byte_count != hexadecimal.size() / 2U) {
         return std::nullopt;
@@ -610,6 +613,19 @@ std::optional<std::string> parse_systemverilog_string_identity(
 namespace {
 
 using support::normalized_library;
+
+// The identifiers an expression names: a SystemVerilog expression's (gate
+// BE R5); a VHDL expression's text as one identifier.
+template <typename Expression>
+[[nodiscard]] support::ScopedName written_systemverilog_path(
+    const Expression& expression)
+{
+    if constexpr (std::is_same_v<Expression, sv::Expression>) {
+        return sv::expression_path(expression);
+    } else {
+        return support::scoped_name(expression.text);
+    }
+}
 
 // Whether `subtype` denotes STD.STANDARD's STRING (16.3): its written mark's
 // stored identity (12.3), followed through retained subtype and alias
@@ -2632,6 +2648,110 @@ public:
             (*text)[static_cast<std::size_t>(*offset)]));
     }
 
+    // `G(i)` of a one-dimensional generic array G whose elements are of an
+    // integer or physical type (IEEE 1076-2008 5.2.3, 5.2.4; TIME, so a
+    // VITAL timing generic of VitalDelayArrayType, IEEE 1076.4-2000 5.2.7)
+    // whose actual this specialization holds as its value's bits: the
+    // stored elaborated bits (an SDF-annotated generic, 5.2.7.3.3), or those
+    // of a composite actual identity. The bits are the elements, the
+    // leftmost first, each of length / element-count two's complement bits,
+    // most significant first. None otherwise.
+    [[nodiscard]] std::optional<std::int64_t> vhdl_generic_array_element(
+        const DeclarationId id, const vhdl::Declaration& generic,
+        const vhdl::Expression& indexed)
+    {
+        using Kind = vhdl::TypeIdentity::Kind;
+        const auto& type = indexed.type;
+        const auto integer_or_physical = [&] {
+            if (type.kind == Kind::standard) {
+                return type.standard == support::StandardDeclaration::time
+                    || type.standard == support::StandardDeclaration::integer;
+            }
+            if (type.kind != Kind::declared || !type.declared.valid()) {
+                return false;
+            }
+            const auto definition = unit_.find_type(type.declared);
+            return definition && definition->vhdl != nullptr
+                && (definition->vhdl->form == vhdl::TypeForm::physical
+                    || (definition->vhdl->scalar_type
+                        && !definition->vhdl->floating_type));
+        };
+        const auto* const actual
+            = unit_.specialization().actual_identities.find(id);
+        if (actual == nullptr || !integer_or_physical()) {
+            return std::nullopt;
+        }
+        std::string_view bits;
+        if (actual->vhdl_elaborated_bits) {
+            bits = *actual->vhdl_elaborated_bits;
+        } else {
+            constexpr std::string_view prefix { "vhdlcomposite-v1;" };
+            constexpr std::string_view marker { ";value=" };
+            const std::string_view identity { actual->identity };
+            const auto at = identity.rfind(marker);
+            if (!identity.starts_with(prefix)
+                || at == std::string_view::npos) {
+                return std::nullopt;
+            }
+            // The bits end where a later field (`;shape=`) begins.
+            bits = identity.substr(at + marker.size());
+            bits = bits.substr(0U, bits.find(';'));
+        }
+        if (bits.empty()
+            || bits.find_first_not_of("01") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const auto declared = actual->vhdl_elaborated_subtype
+            ? actual->vhdl_elaborated_subtype
+            : vhdl_declaration_subtype(generic);
+        const auto effective = declared
+            ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                  *declared, generic.scope)
+            : std::nullopt;
+        if (!effective) {
+            return std::nullopt;
+        }
+        const vhdl::RangeConstraint* index_range = nullptr;
+        for (const auto& constraint : effective->constraints) {
+            if (constraint.kind != vhdl::RangeKind::array_index) {
+                continue;
+            }
+            if (index_range != nullptr) {
+                return std::nullopt;
+            }
+            index_range = &constraint;
+        }
+        const auto bounds = index_range != nullptr
+            ? vhdl_evaluated_array_range(*index_range)
+            : std::nullopt;
+        const auto count = bounds ? vhdl_array_range_width(*bounds)
+                                  : std::nullopt;
+        if (!count || *count == 0U || bits.size() % *count != 0U) {
+            return std::nullopt;
+        }
+        const auto width = bits.size() / *count;
+        const auto index = evaluate(indexed.operands.back());
+        if (width == 0U || width > 64U || !index) {
+            return std::nullopt;
+        }
+        const auto offset = bounds->descending
+            ? checked_subtract(bounds->left, *index)
+            : checked_subtract(*index, bounds->left);
+        if (!offset || *offset < 0
+            || static_cast<std::uint64_t>(*offset) >= *count) {
+            return std::nullopt;
+        }
+        std::uint64_t word { };
+        const auto first = static_cast<std::size_t>(*offset) * width;
+        for (std::size_t bit { }; bit < width; ++bit) {
+            word = (word << 1U) | (bits[first + bit] == '1' ? 1U : 0U);
+        }
+        if (width < 64U && (word >> (width - 1U)) != 0U) {
+            word |= ~std::uint64_t { } << width;
+        }
+        return std::bit_cast<std::int64_t>(word);
+    }
+
     // `C(i)` of a one-dimensional constant array C with an aggregate value
     // and a static index range (IEEE 1076-2008 9.4.2).
     [[nodiscard]] std::optional<std::int64_t>
@@ -2673,13 +2793,30 @@ public:
             return character;
         }
         const auto constant = unit_.find_declaration(*constant_id);
-        if (!constant || constant->vhdl == nullptr
-            || constant->vhdl->form != vhdl::DeclarationForm::constant
-            || !constant->vhdl->initializer || !constant->vhdl->subtype) {
+        if (!constant || constant->vhdl == nullptr || !constant->vhdl->subtype
+            || (constant->vhdl->form != vhdl::DeclarationForm::constant
+                && constant->vhdl->form
+                    != vhdl::DeclarationForm::generic_constant)) {
             return std::nullopt;
         }
-        const auto aggregate = unit_.find_expression(
-            *constant->vhdl->initializer);
+        // A generic's value is its actual's (IEEE 1076-2008 6.5.6.2): the
+        // value the instantiating region, or the SDF annotation of a VITAL
+        // timing generic (IEEE 1076.4-2000 5.2.7.3.3), gave it at
+        // elaboration; its default only where that is the actual.
+        if (constant->vhdl->form == vhdl::DeclarationForm::generic_constant) {
+            if (const auto element = vhdl_generic_array_element(
+                    *constant_id, *constant->vhdl, indexed)) {
+                return element;
+            }
+        }
+        const auto value_expression
+            = constant->vhdl->form == vhdl::DeclarationForm::generic_constant
+            ? vhdl_value_expression(*constant_id, *constant->vhdl)
+            : constant->vhdl->initializer;
+        if (!value_expression) {
+            return std::nullopt;
+        }
+        const auto aggregate = unit_.find_expression(*value_expression);
         if (!aggregate || aggregate->vhdl == nullptr
             || aggregate->vhdl->kind != vhdl::ExpressionKind::aggregate) {
             return std::nullopt;
@@ -2748,8 +2885,37 @@ public:
                     || chosen->vhdl->marker
                         == support::ExpressionMarker::vhdl_others_choice) {
                     others = association.value;
-                } else if (chosen->vhdl->kind != vhdl::ExpressionKind::slice
-                    && evaluate(choice) == index) {
+                    continue;
+                }
+                // A discrete range choice (`8 to 9`) chooses every index in
+                // it (IEEE 1076-2008 9.3.3.3).
+                if ((chosen->vhdl->kind == vhdl::ExpressionKind::binary
+                        || chosen->vhdl->kind == vhdl::ExpressionKind::slice)
+                    && chosen->vhdl->operands.size() == 2U
+                    && chosen->vhdl->range_direction
+                        != vhdl::WrittenRangeDirection::none) {
+                    const auto low_bound = evaluate(chosen->vhdl->operands[0]);
+                    const auto high_bound = evaluate(chosen->vhdl->operands[1]);
+                    if (!low_bound || !high_bound) {
+                        return std::nullopt;
+                    }
+                    const bool descending = chosen->vhdl->range_direction
+                        == vhdl::WrittenRangeDirection::downto;
+                    const auto low = descending ? *high_bound : *low_bound;
+                    const auto high = descending ? *low_bound : *high_bound;
+                    if (*index >= low && *index <= high) {
+                        return evaluate(association.value);
+                    }
+                    continue;
+                }
+                // A choice not evaluated here (a subtype indication, a
+                // 'RANGE name) may choose the index: the element is not
+                // folded rather than taken from `others`.
+                const auto chosen_value = evaluate(choice);
+                if (!chosen_value) {
+                    return std::nullopt;
+                }
+                if (*chosen_value == *index) {
                     return evaluate(association.value);
                 }
             }
@@ -8887,14 +9053,20 @@ private:
                     && std::ranges::find(
                            callable->vhdl->children, declaration_id)
                         != callable->vhdl->children.end();
-                if (is_local_array) {
-                    auto stored = call_frames_.back().vhdl_values.find(
-                        declaration_id);
-                    if (stored == call_frames_.back().vhdl_values.end()
-                        || stored->second.kind
-                            != VhdlConstantValue::Kind::array) {
-                        return false;
-                    }
+                auto stored = is_local_array
+                    ? call_frames_.back().vhdl_values.find(declaration_id)
+                    : call_frames_.back().vhdl_values.end();
+                if (is_local_array
+                    && stored == call_frames_.back().vhdl_values.end()) {
+                    return false;
+                }
+                // A local held as an array of element values is updated in
+                // place; a local held packed (a BIT_VECTOR or
+                // STD_LOGIC_VECTOR variable) takes the element through the
+                // packed update below, as a slice target does (IEEE
+                // 1076-2019 10.6.2.1: an indexed name designates one element).
+                if (is_local_array
+                    && stored->second.kind == VhdlConstantValue::Kind::array) {
                     const auto& element_subtype
                         = *stored->second.array_element_subtype;
                     if (integer_element_subtype
@@ -9424,10 +9596,13 @@ private:
         return std::nullopt;
     }
 
+    // `path`: a SystemVerilog name's identifiers (gate BE R5); else
+    // `name` is one identifier.
     [[nodiscard]] std::optional<DeclarationId> find_actual_declaration(
         const std::string_view name, const ScopeId use_scope,
         const bool systemverilog,
-        const std::uint64_t source_order = 0U) const
+        const std::uint64_t source_order = 0U,
+        const support::ScopedName* const path = nullptr) const
     {
         const CompiledDesignResolver resolver { unit_ };
         if (systemverilog) {
@@ -9437,7 +9612,8 @@ private:
                         view.systemverilog->form);
             };
             return resolver.resolve_systemverilog(
-                name, use_scope, actual, false, std::nullopt, source_order)
+                path != nullptr ? *path : support::scoped_name(std::string { name }),
+                use_scope, actual, false, std::nullopt, source_order)
                 .unique();
         }
         note_unstored_spelling(
@@ -9454,7 +9630,7 @@ private:
 
     [[nodiscard]] std::optional<DeclarationId>
     find_systemverilog_package_declaration(
-        const std::string_view name, const ScopeId lookup_scope,
+        const support::ScopedName& name, const ScopeId lookup_scope,
         const std::uint64_t source_order = 0U) const
     {
         return CompiledDesignResolver { unit_ }
@@ -9538,15 +9714,17 @@ private:
             const auto source_order = record.referenced_name
                 ? record.referenced_name->source_order
                 : 0U;
+            const auto record_path = sv::expression_path(record);
             if (const auto declaration = find_actual_declaration(
-                    record.text, record.scope, true, source_order)) {
+                    record.text, record.scope, true, source_order,
+                    &record_path)) {
                 return finish(
                     evaluate_systemverilog_unbounded_declaration(
                         *declaration));
             }
             if (const auto declaration
                 = find_systemverilog_package_declaration(
-                    record.text, record.scope, source_order)) {
+                    record_path, record.scope, source_order)) {
                 return finish(
                     evaluate_systemverilog_unbounded_declaration(
                         *declaration));
@@ -11567,7 +11745,8 @@ private:
               };
         return CompiledDesignResolver { unit_ }
             .resolve_systemverilog(
-                expression.text, expression.scope, function, false)
+                sv::expression_path(expression), expression.scope, function,
+                false)
             .unique();
     }
 
@@ -11855,11 +12034,13 @@ private:
         if (result.methods.empty()) {
             return std::nullopt;
         }
-        auto root = prefix;
-        if (const auto scope = root.rfind("::");
-            scope != std::string_view::npos) {
-            root.remove_prefix(scope + 2U);
+        // The variable's identifiers (`e`, `p::e`; gate BE R5) and its own
+        // identifier.
+        const auto root_name = sv::root_path(name, prefix);
+        if (root_name.empty()) {
+            return std::nullopt;
         }
+        const std::string_view root { root_name.last() };
         auto declaration = result.methods.size() == 1U
             ? expression_declaration(name.id)
             : std::nullopt;
@@ -11871,7 +12052,7 @@ private:
                   };
             declaration = CompiledDesignResolver { unit_ }
                               .resolve_systemverilog(
-                                  prefix, name.scope, object, false)
+                                  root_name, name.scope, object, false)
                               .unique();
         }
         const auto view = declaration
@@ -14912,12 +15093,13 @@ private:
                     const auto source_order = expression.referenced_name
                         ? expression.referenced_name->source_order
                         : 0U;
+                    const auto prefix_path = sv::root_path(expression, prefix);
                     auto declaration = find_actual_declaration(
                         prefix, expression.scope, systemverilog,
-                        source_order);
+                        source_order, &prefix_path);
                     if (!declaration) {
                         declaration = find_systemverilog_package_declaration(
-                            prefix, expression.scope, source_order);
+                            prefix_path, expression.scope, source_order);
                     }
                     if (declaration) {
                         const auto selected
@@ -14941,9 +15123,10 @@ private:
                 }
                 return std::uint64_t { 0U };
             }();
+            const auto written = written_systemverilog_path(expression);
             if (const auto declaration = find_actual_declaration(
                     expression.text, expression.scope, systemverilog,
-                    source_order)) {
+                    source_order, systemverilog ? &written : nullptr)) {
                 // A member of a structure parameter (`P.m`) is not the
                 // whole parameter's value.
                 const auto selected = unit_.find_declaration(*declaration);
@@ -14977,7 +15160,7 @@ private:
             }
             if (const auto declaration
                 = find_systemverilog_package_declaration(
-                    expression.text, expression.scope, source_order)) {
+                    written, expression.scope, source_order)) {
                 return evaluate_declaration(*declaration);
             }
             if (const auto hierarchy = hierarchy_identities_.find(
@@ -15017,10 +15200,12 @@ private:
                     = operand->systemverilog->referenced_name
                     ? operand->systemverilog->referenced_name->source_order
                     : 0U;
+                const auto operand_path
+                    = sv::expression_path(*operand->systemverilog);
                 const auto declaration = find_actual_declaration(
                     operand->systemverilog->text,
                     operand->systemverilog->scope, systemverilog,
-                    source_order);
+                    source_order, &operand_path);
                 if (!declaration) {
                     return std::nullopt;
                 }
@@ -15743,14 +15928,15 @@ private:
                 }
                 return std::uint64_t { 0U };
             }();
+            const auto written = written_systemverilog_path(expression);
             if (const auto declaration = find_actual_declaration(
                     expression.text, expression.scope, systemverilog,
-                    source_order)) {
+                    source_order, systemverilog ? &written : nullptr)) {
                 return evaluate_string_declaration(*declaration);
             }
             if (const auto declaration
                 = find_systemverilog_package_declaration(
-                    expression.text, expression.scope, source_order)) {
+                    written, expression.scope, source_order)) {
                 return evaluate_string_declaration(*declaration);
             }
             return std::nullopt;
@@ -15937,6 +16123,32 @@ private:
     std::shared_ptr<const detail::ResolutionMemo::VhdlBlockGenericActuals>
         block_generic_actuals_;
 
+    // An actual's identity read as an integral value and as a string, once
+    // per unit (ResolutionMemo::parsed_actuals).
+    [[nodiscard]] detail::ResolutionMemo::ParsedActual parsed_actual(
+        const SpecializedHirActualIdentity& actual) const
+    {
+        auto& memo = unit_.resolution_memo();
+        {
+            detail::SharedCacheLock lock { memo.mutex };
+            if (const auto found
+                = memo.parsed_actuals.find(actual.declaration.value());
+                found != memo.parsed_actuals.end()
+                && found->second.source == &actual) {
+                return found->second;
+            }
+        }
+        detail::ResolutionMemo::ParsedActual parsed {
+            &actual,
+            parse_integral_identity(actual.identity),
+            parse_systemverilog_string_identity(actual.identity),
+        };
+        detail::SharedCacheLock lock { memo.mutex };
+        memo.parsed_actuals.insert_or_assign(
+            actual.declaration.value(), parsed);
+        return parsed;
+    }
+
     void ensure_actual(const DeclarationId declaration)
     {
         if (!resolved_actuals_.insert(declaration).second) {
@@ -15947,8 +16159,9 @@ private:
         if (actual == nullptr) {
             return;
         }
+        const auto parsed = parsed_actual(*actual);
         auto value = coerce_systemverilog_value(actual->declaration,
-            parse_integral_identity(actual->identity));
+            parsed.value);
         // An actual's identity holds a STD_ULOGIC '0' or '1' as its bit,
         // and any of the nine values as its one-element packed value; this
         // fold holds the position (16.7). A formal's parameter value is the
@@ -15997,8 +16210,7 @@ private:
             }
         }
         actuals_.emplace(actual->declaration, value);
-        string_actuals_.emplace(actual->declaration,
-            parse_systemverilog_string_identity(actual->identity));
+        string_actuals_.emplace(actual->declaration, parsed.string);
         if (actual->vhdl_packed_value) {
             actual_vhdl_packed_values_.emplace(
                 actual->declaration, *actual->vhdl_packed_value);
@@ -19484,6 +19696,12 @@ std::vector<AssociationActual> association_actuals(
             : instance.vhdl->port_map;
         result.reserve(actuals.size());
         for (const auto& actual : actuals) {
+            // `f(s) => d` (IEEE 1076-2019 6.5.7.1) associates no port here:
+            // the port `s` keeps its own signal, and elaboration drives `d`
+            // with `f(s)` once the instance exists.
+            if (actual.formal_conversion) {
+                continue;
+            }
             result.push_back({
                 actual.formal
                     ? std::optional<std::string_view> {
@@ -19526,11 +19744,11 @@ std::optional<sv::TypeReference> specialized_systemverilog_type_actual(
     }
     std::set<DeclarationId> visited;
     for (;;) {
-        const auto separator = result.target.spelling.rfind("::");
-        const auto name = separator == std::string::npos
-            ? std::string_view { result.target.spelling }
-            : std::string_view { result.target.spelling }.substr(
-                  separator + 2U);
+        // The written name's own identifier (gate BE R5).
+        const auto target_path = sv::type_target_path(result);
+        const auto name = target_path.empty()
+            ? std::string_view { }
+            : std::string_view { target_path.last() };
         const SpecializedHirActualIdentity* selected = nullptr;
         for (const auto& actual :
             parent->specialization().actual_identities) {
@@ -19605,11 +19823,13 @@ bool systemverilog_wildcard_object_form(
         || form == sv::DeclarationForm::variable;
 }
 
+// `name`: the actual's identifiers (a port's name, one identifier; gate
+// BE R5).
 std::optional<DeclarationId> systemverilog_wildcard_actual(
     const CompiledDesign& design,
     const SpecializedHirUnit& parent,
     ScopeId scope,
-    const std::string_view name)
+    const support::ScopedName& name)
 {
     const CompiledDeclarationPredicate object
         = [](const CompiledDeclarationView& candidate) {
@@ -20303,7 +20523,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     && !record->systemverilog->referenced_name->selected) {
                     binding.actual_declaration = systemverilog_wildcard_actual(
                         design, *parent, parent->scope(),
-                        record->systemverilog->referenced_name->spelling);
+                        sv::name_path(*record->systemverilog->referenced_name));
                 }
             }
             // A record generic whose actual names a constant or generic has
@@ -20543,7 +20763,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 }
                 const auto actual = systemverilog_wildcard_actual(
                     design, *parent, instance.systemverilog->scope,
-                    formals[index].name);
+                    support::scoped_name(std::string { formals[index].name }));
                 if (!actual) {
                     const auto formal = design.find_declaration(
                         formals[index].declaration);

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <optional>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <span>
 #include <string>
@@ -642,8 +643,11 @@ public:
     [[nodiscard]] std::span<const CompiledSystemVerilogClassMember>
     systemverilog_class_methods_with_profile(
         std::string_view profile_identity) const noexcept;
+    /// Whether some class's identity ends in the identifiers `suffix`
+    /// (`p::C` of `work::p::C`), at least one identifier shorter than it
+    /// (gate BE R5: identity_components, never a split identity).
     [[nodiscard]] bool systemverilog_class_identity_has_suffix(
-        std::string_view suffix) const noexcept;
+        const support::ScopedName& suffix) const;
     [[nodiscard]] bool systemverilog_resolved_type_reference(
         SourceSpanId source, std::string_view spelling) const noexcept;
     [[nodiscard]] std::optional<DeclarationId>
@@ -1105,7 +1109,7 @@ private:
             systemverilog_class_parameters;
         std::unordered_map<std::string, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_class_methods_by_profile;
-        std::unordered_set<std::string> systemverilog_class_identity_suffixes;
+        std::set<support::ScopedName> systemverilog_class_identity_suffixes;
         std::unordered_map<std::uint32_t, LookupPositions>
             systemverilog_classes_by_generate_owner;
 

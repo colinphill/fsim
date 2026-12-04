@@ -107,7 +107,8 @@ class ScopeObjects {
 // process) and the lexical identity its declarations resolve in.
 struct FunctionRegion {
   const std::vector<FunctionDeclaration>* functions{};
-  std::string lexical_identity;
+  // The region's lexical identity as identifiers (gate BE R5).
+  support::ScopedName lexical_path;
   // The package declaring them; none for a unit's own regions.
   const DesignUnit* package{};
 };
@@ -115,7 +116,9 @@ struct FunctionRegion {
 struct Scope {
   std::string library;
   std::string compilation_unit_identity;
-  std::string lexical_identity;
+  // The scope's lexical identity as identifiers (library, unit, enclosing
+  // scopes), walked outward by dropping the last (gate BE R5).
+  support::ScopedName lexical_path;
   const SystemVerilogClassDeclaration* class_owner{};
   ScopeObjects objects;
   // Module and interface instances of the enclosing unit, by instance name,
@@ -301,6 +304,9 @@ class Resolver final {
       std::string_view call, const Scope& scope) const;
   [[nodiscard]] const SystemVerilogClassDeclaration* find_class(
       std::string_view identity) const;
+  // The class whose identity is `path`.
+  [[nodiscard]] const SystemVerilogClassDeclaration* find_class(
+      const support::ScopedName& path) const;
   // Whether a handle of class `from` may be assigned to one of class `to`;
   // true when the relation cannot be determined.
   [[nodiscard]] bool class_assignable(
@@ -335,7 +341,7 @@ class Resolver final {
   void mark_dependent_task(Statement& statement, std::string name,
       Expression receiver, const Scope& scope);
   [[nodiscard]] Type resolve_alias_type(
-      Type type, std::string lexical_identity) const;
+      Type type, support::ScopedName lexical) const;
   // The class typedef a package import makes visible by its simple name
   // (IEEE 1800-2023 26.3, 6.18); null when no import, or more than one,
   // supplies it.
@@ -359,7 +365,7 @@ class Resolver final {
       const Type& type, std::string_view member, const Scope& scope) const;
   // A type actual named `name`: the class it names, else the name kept.
   [[nodiscard]] Type named_type_actual(
-      std::string_view name, const Scope& scope) const;
+      const support::ScopedName& name, const Scope& scope) const;
   // The value of a specialization's parameter or local parameter, with the
   // specialization's literal or named actuals substituted.
   // Replaces `C#(...)::name` value references in a module constant.
@@ -388,18 +394,22 @@ class Resolver final {
       const Type& selection);
   // `parsed` carries the selection's actuals as the parser read them; it
   // applies when its spelling is `spelling`.
+  // `name` is the selection's identifiers (`C`, `p::C`, `C::D`); `parsed`
+  // is the last `#(...)` the parser read in it, linked to the earlier ones
+  // (systemverilog_class_enclosing_selection), each named by the
+  // identifiers before it (gate BE R5).
   [[nodiscard]] std::optional<ClassSelection> resolve_class_selection(
-      std::string_view spelling, const Scope& scope,
+      const support::ScopedName& name, const Scope& scope,
       const Type* parsed = nullptr) const;
   // Whether a class scope prefix denotes a specialization: one with
   // actuals, the explicit default `C#()` or a typedef. The unadorned name
   // of a parameterized class names its members in the specialization the
   // code runs in instead (IEEE 1800-2023 8.25.1).
   [[nodiscard]] static bool selects_specialization(
-      std::string_view spelling, const ClassSelection& selection);
+      const support::ScopedName& name, const ClassSelection& selection);
   // The selection with the selected class's own actuals only.
   [[nodiscard]] std::optional<ClassSelection> resolve_own_class_selection(
-      std::string_view spelling, const Scope& scope,
+      const support::ScopedName& name, const Scope& scope,
       const Type* parsed) const;
   [[nodiscard]] Type canonicalize_selected_type(
       Type type, const Scope& scope) const;
@@ -421,10 +431,10 @@ class Resolver final {
   // qualified by the package (`P` -> `pkg::P`, 26.3).
   void anchor_alias_actuals(
       std::vector<SystemVerilogClassTypeActual>& actuals,
-      std::string_view declaring) const;
+      const support::ScopedName& declaring) const;
   [[nodiscard]] std::vector<SystemVerilogClassTypeActual>
   typedef_specialization_actuals(
-      std::string_view owner_name, const Scope& scope) const;
+      const support::ScopedName& owner_name, const Scope& scope) const;
   // Resolves class-scoped member types of a packed aggregate
   // (`struct packed { C#(1)::t f; }`) and re-lays it out.
   void resolve_class_scoped_members(Type& type, const Scope& scope) const;
@@ -445,7 +455,7 @@ class Resolver final {
   [[nodiscard]] static std::shared_ptr<const Type> selected_uvm_registry_type(
       const ClassSelection& selection);
   [[nodiscard]] std::vector<const SystemVerilogClassDeclaration*>
-  resolve_class_name(std::string_view spelling, const Scope& scope) const;
+  resolve_class_name(const support::ScopedName& name, const Scope& scope) const;
   // Drops the std process member marker of `process::m` when a class of
   // that name declared by the design is visible in `scope`.
   void release_hidden_process_member(
@@ -565,14 +575,25 @@ class Resolver final {
   std::vector<Diagnostic>& diagnostics_;
   std::map<std::string, SystemVerilogClassDeclaration*, std::less<>> classes_;
   std::map<std::string, const DesignUnit*, std::less<>> class_units_;
-  std::map<std::string, const Type*, std::less<>> class_aliases_;
+  // By identity: the classes, and each unit's, package's and class's
+  // typedefs (gate BE R5: keyed by identifiers).
+  std::map<support::ScopedName, SystemVerilogClassDeclaration*>
+      classes_by_path_;
+  std::map<support::ScopedName, const Type*> class_aliases_;
+  // The typedefs with unpacked dimensions in class_aliases_, by their own
+  // identifier: a compilation-unit typedef found by name alone.
+  std::map<std::string, std::vector<const Type*>, std::less<>>
+      container_aliases_by_name_;
+  // The classes of a compilation-unit scope ($unit, IEEE 1800-2023
+  // 3.12.1) and the classes nested in them.
+  std::set<const SystemVerilogClassDeclaration*> compilation_unit_classes_;
   // Each package (`library::name`): its name and its value parameters'
   // names, which a package typedef's actuals may name (26.3).
   struct PackageParameters {
     std::string name;
     std::set<std::string, std::less<>> values;
   };
-  std::map<std::string, PackageParameters, std::less<>> package_parameters_;
+  std::map<support::ScopedName, PackageParameters> package_parameters_;
   // The typedefs of the compilation-unit packages by library and name.
   std::map<std::pair<std::string, std::string>, std::vector<const Type*>>
       compilation_unit_aliases_;
@@ -582,8 +603,11 @@ class Resolver final {
   class_specialization_actuals(const Type& type);
   [[nodiscard]] std::optional<Expression> class_scoped_parameter_value(
       const Type& type, const Scope& scope) const;
+  // Records the typedef `path` in class_aliases_ (and, with unpacked
+  // dimensions, in container_aliases_by_name_).
+  void add_class_alias(support::ScopedName path, const Type& type);
   [[nodiscard]] const Type* container_alias(
-      std::string lexical, const std::string& named_type) const;
+      support::ScopedName lexical, const support::ScopedName& named_type) const;
   std::map<std::string, SystemVerilogClassMethod*, std::less<>> methods_;
   std::map<std::string, SystemVerilogClassDeclaration*, std::less<>>
       method_owners_;

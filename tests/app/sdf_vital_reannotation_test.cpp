@@ -356,7 +356,10 @@ LiveCaseResult run_live_case(
     interpreter->set_report_hook([&](auto, const std::string_view message,
                                      auto, const auto&, const auto time,
                                      auto) {
-        if (message == "live VITAL period violation" && time >= 6U)
+        // ReportViolation's text (IEEE 1076.4-2000 :10133) of a period
+        // violation after HeaderMsg.
+        if (message.starts_with("live VITAL period violation PERIOD ")
+            && time >= 6U)
             ++result.reports;
     });
     interpreter->start();

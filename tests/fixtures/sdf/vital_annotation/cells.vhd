@@ -23,8 +23,8 @@ entity vbuf is
   attribute VITAL_LEVEL0 of vbuf : entity is true;
 end entity;
 
-architecture vital_level1 of vbuf is
-  attribute VITAL_LEVEL1 of vital_level1 : architecture is true;
+architecture vital_behavior of vbuf is
+  attribute VITAL_LEVEL1 of vital_behavior : architecture is true;
   signal a_ipd : std_logic := 'U';
 begin
   WireDelay : block
@@ -69,8 +69,8 @@ entity vff is
   attribute VITAL_LEVEL0 of vff : entity is true;
 end entity;
 
-architecture vital_level1 of vff is
-  attribute VITAL_LEVEL1 of vital_level1 : architecture is true;
+architecture vital_behavior of vff is
+  attribute VITAL_LEVEL1 of vital_behavior : architecture is true;
   signal d_ipd : std_logic := 'U';
   signal clk_ipd : std_logic := 'U';
 begin
@@ -143,8 +143,8 @@ entity vdev is
   attribute VITAL_LEVEL0 of vdev : entity is true;
 end entity;
 
-architecture vital_level1 of vdev is
-  attribute VITAL_LEVEL1 of vital_level1 : architecture is true;
+architecture vital_behavior of vdev is
+  attribute VITAL_LEVEL1 of vital_behavior : architecture is true;
 begin
   VitalBehavior : process (a)
     variable z_zd : std_logic;

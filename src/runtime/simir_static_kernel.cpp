@@ -2916,6 +2916,10 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
             std::cerr << "fsim-kernel: verify_skipped reason=" << reason
                       << " members=" << count << '\n';
         }
+        if (verify_skipped_deopted_activations_ != 0U) {
+            std::cerr << "fsim-kernel: verify_skipped reason=deopted_activation"
+                      << " activations=" << verify_skipped_deopted_activations_ << '\n';
+        }
     }
     {
         // Two-state code: units that have it, runs that took it, members
@@ -2976,6 +2980,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                       << ' ' << generic[rank].second << '\n';
         }
     }
+    std::cerr << "fsim-kernel: operation-tier runs=" << profile_operation_tier_runs_
+              << " helper_steps=" << profile_operation_tier_steps_ << '\n';
     std::cerr << "fsim-kernel: activation_ms="
               << static_cast<double>(profile_activation_ns_) / 1e6
               << " native_runs=" << profile_native_calls_[4]
@@ -9464,6 +9470,7 @@ void Interpreter::Impl::StaticKernel::run_generic(const std::uint32_t member_ind
 std::uint32_t Interpreter::Impl::StaticKernel::run_generic_from(
     const std::uint32_t member_index, std::uint32_t pc, const std::uint32_t until)
 {
+    const HeldContainerLoan held_containers { *this, member_index };
     // Subprogram bodies may lie anywhere; the run ends at the wait (or the
     // halt of a process without sensitivity), or at `until`.
     const auto& member = members_[member_index];
@@ -9640,6 +9647,31 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
         [&] {
             using T = Op;
             if constexpr (std::is_same_v<T, DebugPoint>) {
+            } else if constexpr (std::is_same_v<T, SvaOperation>) {
+                if (op.kind != SvaKind::control) {
+                    fail(member_index, pc,
+                        "static kernel member contains an unsupported "
+                        "operation");
+                }
+                // An assertion control read (IEEE 1800-2023 20.11), as the
+                // compiled body's sva_sampled_load with aux 8 makes it: the
+                // word of site `site` of the member's process.
+                const auto index = std::size_t {
+                    member_index < sva_control_base_.size()
+                        ? sva_control_base_[member_index]
+                        : 0U } + op.site;
+                const std::uint64_t word = index < impl_.assertion_controls.size()
+                    ? static_cast<std::uint64_t>(
+                          static_cast<std::uint32_t>(
+                              impl_.assertion_controls[index]))
+                    : static_cast<std::uint64_t>(
+                          static_cast<std::uint32_t>(
+                              semantic::sva::control_default));
+                const std::uint64_t known { };
+                reg(op.result, pc) = Impl::coerce_value_kind(
+                    PackedLogic4::from_word_planes(32U,
+                        std::span { &word, 1U }, std::span { &known, 1U }),
+                    kind_of(op.result));
             } else if constexpr (std::is_same_v<T, LoadConstant>) {
                 reg(op.destination, pc) = Impl::coerce_value_kind(
                     op.value, kind_of(op.destination));

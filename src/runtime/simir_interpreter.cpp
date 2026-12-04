@@ -1974,7 +1974,7 @@ ProcessId Interpreter::Impl::add_process_program_impl(
         || has_registered_kind.template operator()<MailboxCreate, MailboxPut, MailboxGet,
             MailboxNum, DynamicEvent, SignalActive, SignalLastActive,
             SignalEvent, SignalLastValue, SignalLastEvent, SignalDriving,
-            SignalDrivingValue>();
+            SignalDrivingValue, VitalTimingCheck>();
     // Resolve only the signal operands here. Expanding a WaitOn copies its
     // edge vectors during registration, while OperationList::signal is
     // allocation-free and preserves per-instance signal identities.
@@ -2087,6 +2087,18 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             register_signal_selection(
                 registered.operations().signal(driving_value->signal),
                 driving_value->selection);
+        } else if (const auto* vital
+                   = operation_get_if<VitalTimingCheck>(&operation)) {
+            // The elements whose events a VITAL timing check reads.
+            register_signal_selection(vital->test_signal, vital->test_selection);
+            if (vital->reference_signal) {
+                register_signal_selection(
+                    *vital->reference_signal, vital->reference_selection);
+            }
+            if (vital->trigger_signal) {
+                register_signal_selection(
+                    *vital->trigger_signal, vital->trigger_selection);
+            }
         }
         const auto* wait = operation_get_if<WaitOn>(&operation);
         if (wait == nullptr) {
@@ -3796,8 +3808,11 @@ void Interpreter::reannotate_vital_timing(
             = process_operations[replacement.instruction];
         if (replacement.timing_check) {
             auto* check = operation_get_if<VitalTimingCheck>(&operation);
-            std::copy_n(replacement.values.begin(), 4U,
-                check->limits.begin());
+            // Nonnegative SDF ticks (checked when scheduled).
+            for (std::size_t index = 0; index < 4U; ++index) {
+                check->limits[index]
+                    = static_cast<std::int64_t>(replacement.values[index]);
+            }
             auto* const vital_state
                 = replacement.process->cold().vital_state.get();
             if (reset_timing_state && vital_state != nullptr) {
@@ -5150,7 +5165,7 @@ ProcessId Interpreter::add_foreign_driver_owner(const ProcessId model)
     Impl::ProcessState owner;
     owner.generation = impl.next_process_generation++;
     owner.id = id;
-    owner.cold().inherit_driver_owner_program(source.cold(), id);
+    owner.cold().inherit_driver_owner_program(source.cold(), model, id);
     owner.cold().design_process = source.cold().design_process;
     owner.cold().random_state = impl.static_process_random_state(id);
     owner.execution_phase = source.execution_phase;

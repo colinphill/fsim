@@ -308,7 +308,8 @@ std::optional<std::string> VerilogParser::import_interface_member(
     copy.span = anchor;
     rename_type(copy.type);
     unit.type_aliases.push_back(std::move(copy));
-    packed_typedef_types_.insert_or_assign(hidden, unit.type_aliases.back().type);
+    packed_typedef_types_.insert_or_assign(
+        support::scoped_name(hidden), unit.type_aliases.back().type);
   };
   const auto imported = [&](const std::string& hidden) {
     return std::ranges::any_of(unit.type_aliases,
@@ -331,7 +332,8 @@ std::optional<std::string> VerilogParser::import_interface_member(
     copy.span = anchor;
     rename_type(copy.type);
     unit.type_aliases.push_back(std::move(copy));
-    packed_typedef_types_.insert_or_assign(hidden, unit.type_aliases.back().type);
+    packed_typedef_types_.insert_or_assign(
+        support::scoped_name(hidden), unit.type_aliases.back().type);
     return hidden;
   };
   if (kind == InterfaceMemberKind::type) {

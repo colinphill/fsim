@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "simir_internal.hpp"
+#include "vhdl_time_text.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 
 #include <charconv>
@@ -9,21 +10,20 @@
 namespace fsim::runtime::simir {
 namespace {
 
-std::optional<std::size_t> direction(
-    const Logic9 previous,
-    const Logic9 current) noexcept {
-  const auto before = vital_x01_ordinal(previous);
-  const auto after = vital_x01_ordinal(current);
-  if (before == 1U && after == 2U) return 0U;
-  if (before == 2U && after == 1U) return 1U;
-  return std::nullopt;
-}
-
 bool no_vital_path_input_event(const SimulationTick age) noexcept {
   constexpr auto time_high = static_cast<SimulationTick>(
       std::numeric_limits<std::int64_t>::max());
   return age == time_high
       || age == std::numeric_limits<SimulationTick>::max();
+}
+
+// A nonnegative tick count as a signed VITAL TIME value; past TIME'HIGH it
+// stays at TIME'HIGH.
+std::int64_t vital_signed_tick(const SimulationTick value) noexcept {
+  return value >= static_cast<SimulationTick>(
+                      std::numeric_limits<std::int64_t>::max())
+      ? std::numeric_limits<std::int64_t>::max()
+      : static_cast<std::int64_t>(value);
 }
 
 bool too_soon(
@@ -87,6 +87,19 @@ PackedLogic4 vital_scalar(const Logic9 value) {
   PackedLogic4 result(1U);
   result.fill(value);
   return result;
+}
+
+// The std_ulogic "not" (IEEE 1164 not_table): a skew check's Trigger
+// toggle (`not (trigger)`).
+Logic9 vital_std_ulogic_not(const Logic9 value) {
+  switch (value) {
+  case Logic9::u: return Logic9::u;
+  case Logic9::zero:
+  case Logic9::l: return Logic9::one;
+  case Logic9::one:
+  case Logic9::h: return Logic9::zero;
+  default: return Logic9::x;
+  }
 }
 
 bool same_logic_value(
@@ -1438,7 +1451,9 @@ VitalMemoryVectorTimingResult evaluate_vital_memory_setup_hold(
                                              : entries[index];
     VitalTimingCheck operation;
     operation.kind = VitalTimingCheckKind::setup_hold;
-    operation.limits = entry.limits;
+    operation.limits = {vital_signed_tick(entry.limits[0]),
+        vital_signed_tick(entry.limits[1]), vital_signed_tick(entry.limits[2]),
+        vital_signed_tick(entry.limits[3])};
     operation.reference_edges = reference_edges;
     operation.check_enabled = entry.check_enabled;
     operation.enables = direction_enables;
@@ -1450,7 +1465,7 @@ VitalMemoryVectorTimingResult evaluate_vital_memory_setup_hold(
     static_cast<void>(entry.reference_delay);
     static_cast<void>(evaluate_vital_timing_check(
         operation, element_state, now, test_value, test_event,
-        reference_value, reference_event, false));
+        reference_value, reference_event));
     if (!element_state.last_violation) continue;
     result.violation = true;
     result.message_requested = result.message_requested || message_on;
@@ -1515,16 +1530,16 @@ VitalMemoryVectorTimingResult evaluate_vital_memory_period_pulse(
                                              : entries[bit];
     VitalTimingCheck operation;
     operation.kind = VitalTimingCheckKind::period_pulse;
-    operation.limits = {
-        entry.period, entry.pulse_width_high,
-        entry.pulse_width_low, 0U};
+    operation.limits = {vital_signed_tick(entry.period),
+        vital_signed_tick(entry.pulse_width_high),
+        vital_signed_tick(entry.pulse_width_low), 0};
     operation.check_enabled = entry.check_enabled;
     operation.x_on = x_on;
     operation.message_on = message_on;
     static_cast<void>(entry.test_delay);
     static_cast<void>(evaluate_vital_timing_check(
         operation, element_state, now, value, event,
-        Logic9::u, false, false));
+        Logic9::u, false));
     if (!element_state.last_violation) continue;
     result.violation = true;
     result.message_requested = result.message_requested || message_on;
@@ -1542,94 +1557,829 @@ std::size_t vital_x01z_class(const Logic9 value) noexcept {
   return value == Logic9::z ? 3U : vital_x01_ordinal(value);
 }
 
-// VitalSetupHoldCheck (IEEE 1076.4-2000 body 10355-10453, scalar test signal)
-// and VitalRecoveryRemovalCheck (10612-10717, the same machinery with the
-// limits (Recovery, 0, 0, Removal) active low or (0, Recovery, Removal, 0)
-// active high), over InternalTimingCheck (10177-10342). The check keeps its
-// own last values (TimingData.TestLast/RefLast) and recognizes reference
-// edges and test changes by comparing them with the values at this call, so a
-// call that is not made on a signal event (a polling process) sees every
-// change since the previous call, with NOW of this call as its time.
-Logic9 evaluate_vital_setup_hold(
-    const VitalTimingCheck& operation,
-    VitalTimingState& state,
-    const SimulationTick now,
+// The timing check procedures of the IEEE 1076.4-2000 package body,
+// followed statement by statement. TIME values are signed (the body's
+// PeriodData.Rise starts negative, report times subtract delays); a limit
+// of TIME'HIGH (an unconnected skew limit) is held as the largest TIME.
+using VitalTime = std::int64_t;
+constexpr VitalTime vital_time_high = std::numeric_limits<VitalTime>::max();
+
+VitalTime vital_time(const SimulationTick value) noexcept {
+  return value >= static_cast<SimulationTick>(vital_time_high)
+      ? vital_time_high
+      : static_cast<VitalTime>(value);
+}
+
+// TIME arithmetic of the body without wrapping: exact for every value a
+// design reaches; a sum past TIME'HIGH stays at TIME'HIGH (the body would
+// fail there; no conforming design gets there).
+VitalTime vital_add(const VitalTime left, const VitalTime right) noexcept {
+  const auto sum = static_cast<__int128>(left) + right;
+  if (sum > vital_time_high) return vital_time_high;
+  if (sum < std::numeric_limits<VitalTime>::min()) {
+    return std::numeric_limits<VitalTime>::min();
+  }
+  return static_cast<VitalTime>(sum);
+}
+
+VitalTime vital_sub(const VitalTime left, const VitalTime right) noexcept {
+  return vital_add(left, right == std::numeric_limits<VitalTime>::min()
+          ? vital_time_high
+          : -right);
+}
+
+// CheckKindType and CheckInfoType (:9160-9185).
+enum class VitalCheckKind : std::uint8_t {
+  setup,
+  hold,
+  recovery,
+  removal,
+  pulse_width,
+  period,
+};
+
+struct VitalCheckInfo {
+  bool violation{};
+  VitalCheckKind kind{VitalCheckKind::setup};
+  /// To_X01 ordinal: 0 'X', 1 '0', 2 '1'.
+  std::size_t state{};
+  VitalTime observed{};
+  VitalTime expected{};
+  VitalTime detected{};
+};
+
+// TEXTIO WRITE of a TIME (its default unit ns, IEEE 1076-2008 16.4).
+std::string vital_time_text(
+    const VitalTime value, const std::uint64_t resolution_femtoseconds) {
+  constexpr std::uint32_t nanoseconds = 2U;
+  return vhdl_time_unit_text(value, nanoseconds, resolution_femtoseconds);
+}
+
+// ReportViolation (:10133-10175) with HiLoStr (:9190) for CheckInfo.State.
+std::string vital_report_violation(
+    const std::string_view test_name,
+    const std::string_view reference_name,
+    const std::string_view header,
+    const VitalCheckInfo& info,
+    const std::uint64_t resolution_femtoseconds) {
+  static constexpr std::array<std::string_view, 6> kinds{
+      " SETUP ", " HOLD ", " RECOVERY ", " REMOVAL ", " PULSE WIDTH ",
+      " PERIOD "};
+  static constexpr std::array<std::string_view, 3> levels{
+      "  X ", " Low", "High"};
+  std::string message{header};
+  message += kinds[static_cast<std::size_t>(info.kind)];
+  message += levels[info.state];
+  message += " VIOLATION ON ";
+  message += test_name;
+  if (!reference_name.empty()) {
+    message += " WITH RESPECT TO ";
+    message += reference_name;
+  }
+  message += ";\n  Expected := ";
+  message += vital_time_text(info.expected, resolution_femtoseconds);
+  message += "; Observed := ";
+  message += vital_time_text(info.observed, resolution_femtoseconds);
+  message += "; At : ";
+  message += vital_time_text(info.detected, resolution_femtoseconds);
+  return message;
+}
+
+// InternalTimingCheck (:10177-10342). limits are (SetupHigh, SetupLow,
+// HoldHigh, HoldLow); delays (TestDelay, RefDelay), already at least 0.
+VitalCheckInfo vital_internal_timing_check(
+    const std::array<std::int64_t, 4>& limits,
+    const std::array<SimulationTick, 2>& delays,
     const Logic9 test,
-    const Logic9 reference) {
+    const VitalTime reference_time,
+    const bool reference_edge,
+    const VitalTime test_time,
+    const bool test_event,
+    bool& setup_enabled,
+    bool& hold_enabled,
+    const bool message_on) {
+  const VitalTime setup_high = limits[0];
+  const VitalTime setup_low = limits[1];
+  const VitalTime hold_high = limits[2];
+  const VitalTime hold_low = limits[3];
+  const auto test_delay = vital_time(delays[0]);
+  const auto reference_delay = vital_time(delays[1]);
+  VitalCheckInfo info;
+  if (reference_edge) {
+    if (setup_enabled) {
+      // Check SETUP constraint.
+      info.observed = vital_sub(reference_time, test_time);
+      info.state = vital_x01_ordinal(test);
+      VitalTime bc{};
+      switch (info.state) {
+        case 1U: info.expected = setup_low; bc = hold_high; break;
+        case 2U: info.expected = setup_high; bc = hold_low; break;
+        default:
+          info.expected = std::max(setup_high, setup_low);
+          bc = std::max(hold_high, hold_low);
+          break;
+      }
+      info.violation = info.observed < info.expected
+          && !(info.observed == bc && bc == 0);
+      info.kind = info.expected == 0 ? VitalCheckKind::hold
+                                     : VitalCheckKind::setup;
+      setup_enabled = false;
+    }
+  } else if (test_event) {
+    if (hold_enabled) {
+      // Check HOLD constraint.
+      info.observed = vital_sub(test_time, reference_time);
+      info.state = vital_x01_ordinal(test);
+      VitalTime bc{};
+      switch (info.state) {
+        case 1U:
+          info.expected = hold_high;
+          info.state = 2U;
+          bc = setup_low;
+          break;
+        case 2U:
+          info.expected = hold_low;
+          info.state = 1U;
+          bc = setup_high;
+          break;
+        default:
+          info.expected = std::max(hold_high, hold_low);
+          bc = std::max(setup_high, setup_low);
+          break;
+      }
+      info.violation = info.observed < info.expected
+          && !(info.observed == bc && bc == 0);
+      info.kind = info.expected == 0 ? VitalCheckKind::setup
+                                     : VitalCheckKind::hold;
+      hold_enabled = !info.violation;
+    }
+  }
+  // Adjust report values to account for internal model delays.
+  if (message_on && info.violation) {
+    const auto actual_observed = vital_sub(vital_sub(test_time, test_delay),
+        vital_sub(reference_time, reference_delay));
+    const auto bias = vital_sub(test_delay, reference_delay);
+    if (actual_observed < 0) {
+      // It should be a setup check.
+      if (info.kind == VitalCheckKind::hold) {
+        info.kind = VitalCheckKind::setup;
+        info.expected = info.state == 1U ? setup_low
+            : info.state == 2U ? setup_high
+                               : std::max(setup_high, setup_low);
+      }
+      info.observed = vital_sub(0, actual_observed);
+      info.expected = vital_add(info.expected, bias);
+      info.detected = vital_sub(reference_time, reference_delay);
+    } else {
+      // It should be a hold check.
+      if (info.kind == VitalCheckKind::setup) {
+        info.kind = VitalCheckKind::hold;
+        if (info.state == 1U) {
+          info.expected = hold_high;
+          info.state = 2U;
+        } else if (info.state == 2U) {
+          info.expected = hold_low;
+          info.state = 1U;
+        } else {
+          info.expected = std::max(hold_high, hold_low);
+        }
+      }
+      info.observed = actual_observed;
+      info.expected = vital_sub(info.expected, bias);
+      info.detected = vital_sub(test_time, test_delay);
+    }
+  }
+  return info;
+}
+
+// (SetupHigh, SetupLow, HoldHigh, HoldLow) as InternalTimingCheck takes
+// them: VitalRecoveryRemovalCheck passes (Recovery, 0, 0, Removal) active
+// low, else (0, Recovery, Removal, 0) (:10660-10680).
+std::array<std::int64_t, 4> vital_internal_limits(
+    const VitalTimingCheck& operation,
+    const std::array<std::int64_t, 4>& limits) noexcept {
+  if (operation.kind == VitalTimingCheckKind::setup_hold) {
+    return limits;
+  }
+  if (operation.active_low) {
+    return {limits[0], 0, 0, limits[1]};
+  }
+  return {0, limits[0], limits[1], 0};
+}
+
+// The report of a recovery/removal check names its kind (:10690-10697).
+void vital_recovery_kind(
+    const VitalTimingCheck& operation, VitalCheckInfo& info) noexcept {
+  if (operation.kind != VitalTimingCheckKind::recovery_removal) return;
+  info.kind = info.kind == VitalCheckKind::setup ? VitalCheckKind::recovery
+                                                 : VitalCheckKind::removal;
+}
+
+// VitalSetupHoldCheck with a std_ulogic test signal (:10355-10453) and
+// VitalRecoveryRemovalCheck (:10612-10717). The procedure keeps its own last
+// values (TimingData.TestLast/RefLast) and recognizes reference edges and
+// test changes by comparing them with the values at this call, so a call
+// that is not made on a signal event (a polling process) sees every change
+// since the previous call, with NOW of this call as its time.
+bool step_vital_setup_hold(
+    const VitalTimingCheck& operation,
+    const std::array<std::int64_t, 4>& limits,
+    const bool check_enabled,
+    VitalTimingState& state,
+    const VitalTime now,
+    const Logic9 test,
+    const Logic9 reference,
+    VitalTimingCheckStep& step,
+    const std::uint64_t resolution_femtoseconds) {
   if (!state.initialized) {
     // NotFirstFlag = FALSE: TestLast := To_X01(TestSignal), RefLast :=
-    // To_X01(RefSignal) (:10398-10402), and the call goes on: the reference
-    // compares equal (no edge), but TestEvent compares TestLast with
-    // To_X01Z(TestSignal) (:10414), so a 'Z' test signal is a test event of
-    // the first call.
+    // To_X01(RefSignal); TestEvent compares TestLast with
+    // To_X01Z(TestSignal), so a 'Z' test signal is a test event of the
+    // first call.
     state.initialized = true;
     const auto ordinal = vital_x01_ordinal(test);
     state.test = ordinal == 1U ? Logic9::zero
         : ordinal == 2U ? Logic9::one : Logic9::x;
     state.reference = reference;
   }
-  // Detect reference edges and record the time of the last edge (:10404-10412).
+  // Detect reference edges and record the time of the last edge.
   const bool reference_edge = vital_edge_symbol_matches(
       state.reference, reference, operation.reference_edges);
   state.reference = reference;
   if (reference_edge) {
-    state.reference_event = now;
+    state.reference_event = static_cast<SimulationTick>(now);
     state.setup_enabled = state.setup_enabled && operation.enables[1];
     state.hold_enabled = operation.enables[2];
   }
-  // Detect test (data) changes (:10414-10420): TestEvent := TestLast /=
-  // To_X01Z(TestSignal).
+  // Detect test (data) changes: TestEvent := TestLast /= To_X01Z(TestSignal).
   const bool test_event =
       vital_x01z_class(state.test) != vital_x01z_class(test);
   state.test = test;
   if (test_event) {
-    state.test_event = now;
+    state.test_event = static_cast<SimulationTick>(now);
     state.setup_enabled = operation.enables[0];
     state.hold_enabled = state.hold_enabled && operation.enables[3];
   }
-  state.last_violation = false;
-  if (!operation.check_enabled) return Logic9::zero;
+  if (!check_enabled) return false;
+  auto info = vital_internal_timing_check(vital_internal_limits(operation, limits),
+      operation.delays, test,
+      vital_time(state.reference_event.value_or(0)), reference_edge,
+      vital_time(state.test_event.value_or(0)), test_event,
+      state.setup_enabled, state.hold_enabled, operation.message_on);
+  if (!info.violation) return false;
+  vital_recovery_kind(operation, info);
+  if (operation.message_on) {
+    step.messages.push_back(vital_report_violation(operation.test_name,
+        operation.reference_name, operation.message, info,
+        resolution_femtoseconds));
+  }
+  return true;
+}
 
-  // (SetupHigh, SetupLow, HoldHigh, HoldLow) as InternalTimingCheck takes them.
-  std::array<SimulationTick, 4> limits{};
-  if (operation.kind == VitalTimingCheckKind::setup_hold) {
-    limits = operation.limits;
-  } else if (operation.active_low) {
-    limits = {operation.limits[0], 0, 0, operation.limits[1]};
-  } else {
-    limits = {0, operation.limits[0], operation.limits[1], 0};
+// The element of a vector test signal at position `index` of its range,
+// leftmost first, by its index value (Write (StrPtr1, i)).
+std::string vital_element_name(
+    const VitalTimingCheck& operation, const std::size_t index) {
+  const auto value = operation.test_descending
+      ? operation.test_left_index - static_cast<std::int64_t>(index)
+      : operation.test_left_index + static_cast<std::int64_t>(index);
+  return operation.test_name + "(" + std::to_string(value) + ")";
+}
+
+// VitalSetupHoldCheck with a std_logic_vector test signal (:10455-10610),
+// elements leftmost first. On a test event of an element the printed body
+// sets HoldEnA(i) from TimingData.HoldEn, which this overload never sets; a
+// misprint (owner ruling 11-21, Vivado xsim agrees): HoldEnA(i) is ANDed
+// with EnableHoldOnTest, as the scalar procedure's HoldEn is (:10419), so
+// the vector hold check runs.
+bool step_vital_setup_hold_vector(
+    const VitalTimingCheck& operation,
+    const std::array<std::int64_t, 4>& limits,
+    const bool check_enabled,
+    VitalTimingState& state,
+    const VitalTime now,
+    const std::vector<Logic9>& test,
+    const Logic9 reference,
+    VitalTimingCheckStep& step,
+    const std::uint64_t resolution_femtoseconds) {
+  const auto width = test.size();
+  if (!state.initialized) {
+    state.initialized = true;
+    state.test_last_elements.resize(width);
+    for (std::size_t index{}; index < width; ++index) {
+      const auto ordinal = vital_x01_ordinal(test[index]);
+      state.test_last_elements[index] = ordinal == 1U ? Logic9::zero
+          : ordinal == 2U ? Logic9::one : Logic9::x;
+    }
+    state.test_times.assign(width, std::nullopt);
+    state.setup_enables.assign(width, 0U);
+    state.hold_enables.assign(width, 0U);
+    state.reference = reference;
   }
-  const auto setup_high = limits[0];
-  const auto setup_low = limits[1];
-  const auto hold_high = limits[2];
-  const auto hold_low = limits[3];
-  const auto state_class = vital_x01_ordinal(test);
-  bool violation = false;
+  const bool reference_edge = vital_edge_symbol_matches(
+      state.reference, reference, operation.reference_edges);
+  state.reference = reference;
   if (reference_edge) {
-    if (state.setup_enabled) {
-      // :10196-10231; BC is the opposite (hold) limit for this level.
-      const auto observed = now - state.test_event.value_or(0);
-      const auto expected = state_class == 1U ? setup_low
-          : state_class == 2U ? setup_high : std::max(setup_high, setup_low);
-      const auto bc = state_class == 1U ? hold_high
-          : state_class == 2U ? hold_low : std::max(hold_high, hold_low);
-      violation = observed < expected && !(observed == bc && bc == 0);
-      state.setup_enabled = false;
-    }
-  } else if (test_event) {
-    if (state.hold_enabled) {
-      // :10236-10272.
-      const auto observed = now - state.reference_event.value_or(0);
-      const auto expected = state_class == 1U ? hold_high
-          : state_class == 2U ? hold_low : std::max(hold_high, hold_low);
-      const auto bc = state_class == 1U ? setup_low
-          : state_class == 2U ? setup_high : std::max(setup_high, setup_low);
-      violation = observed < expected && !(observed == bc && bc == 0);
-      state.hold_enabled = !violation;
+    state.reference_event = static_cast<SimulationTick>(now);
+    state.setup_enabled = state.setup_enabled && operation.enables[1];
+    state.hold_enables.assign(width, operation.enables[2] ? 1U : 0U);
+  }
+  std::vector<std::uint8_t> test_events(width, 0U);
+  for (std::size_t index{}; index < width; ++index) {
+    test_events[index] = vital_x01z_class(state.test_last_elements[index])
+            != vital_x01z_class(test[index])
+        ? 1U : 0U;
+    state.test_last_elements[index] = test[index];
+    if (test_events[index] != 0U) {
+      state.test_times[index] = static_cast<SimulationTick>(now);
+      state.setup_enables[index] = operation.enables[0] ? 1U : 0U;
+      state.hold_enables[index] =
+          state.hold_enables[index] != 0U && operation.enables[3] ? 1U : 0U;
+      state.test_time = static_cast<SimulationTick>(now);
     }
   }
-  state.last_violation = violation;
-  return violation && operation.x_on ? Logic9::x : Logic9::zero;
+  // Did the elements change all at the same time? Then one report names
+  // the vector.
+  bool changed_all_at_once = true;
+  for (std::size_t index{}; index < width; ++index) {
+    if (state.test_times[index] != state.test_time) {
+      changed_all_at_once = false;
+      break;
+    }
+  }
+  if (!check_enabled) return false;
+  bool violation = false;
+  for (std::size_t index{}; index < width; ++index) {
+    bool setup_enabled = state.setup_enables[index] != 0U;
+    bool hold_enabled = state.hold_enables[index] != 0U;
+    // TestTimeA(i) is TIME'LEFT before the element's first change.
+    const auto test_time = state.test_times[index]
+        ? vital_time(*state.test_times[index])
+        : std::numeric_limits<VitalTime>::min();
+    const auto info = vital_internal_timing_check(limits,
+        operation.delays, test[index],
+        vital_time(state.reference_event.value_or(0)), reference_edge,
+        test_time, test_events[index] != 0U, setup_enabled, hold_enabled,
+        operation.message_on);
+    state.setup_enables[index] = setup_enabled ? 1U : 0U;
+    state.hold_enables[index] = hold_enabled ? 1U : 0U;
+    if (!info.violation) continue;
+    violation = true;
+    if (!operation.message_on) continue;
+    if (changed_all_at_once && index == 0U) {
+      step.messages.push_back(vital_report_violation(
+          operation.test_name + "(...)", operation.reference_name,
+          operation.message, info, resolution_femtoseconds));
+    } else if (!changed_all_at_once) {
+      step.messages.push_back(vital_report_violation(
+          vital_element_name(operation, index), operation.reference_name,
+          operation.message, info, resolution_femtoseconds));
+    }
+  }
+  return violation;
+}
+
+// VitalPeriodPulseCheck (:10720-10848).
+bool step_vital_period_pulse(
+    const VitalTimingCheck& operation,
+    const std::array<std::int64_t, 4>& limits,
+    const bool check_enabled,
+    VitalTimingState& state,
+    const VitalTime now,
+    const Logic9 test,
+    VitalTimingCheckStep& step,
+    const std::uint64_t resolution_femtoseconds) {
+  const VitalTime period = limits[0];
+  const VitalTime pulse_high = limits[1];
+  const VitalTime pulse_low = limits[2];
+  const auto test_delay = vital_time(operation.delays[0]);
+  const auto ordinal = vital_x01_ordinal(test);
+  const auto test_value = ordinal == 1U ? Logic9::zero
+      : ordinal == 2U ? Logic9::one : Logic9::x;
+  if (!state.initialized) {
+    state.initialized = true;
+    const auto first = -std::max(period, std::max(pulse_high, pulse_low));
+    state.period_rise = first;
+    state.period_fall = first;
+    state.test = test_value;
+  }
+  // No violation possible if no test signal change.
+  if (state.test == test_value) return false;
+  constexpr auto symbol = [](const std::size_t position) {
+    return static_cast<std::uint16_t>(std::uint16_t{1U} << position);
+  };
+  // VitalEdgeSymbolType positions: 'P' 2, 'N' 3, 'p' 6, 'n' 7.
+  bool period_test = false;
+  VitalTime period_observed{};
+  if (vital_edge_symbol_matches(state.test, test_value, symbol(2U))) {
+    period_observed = vital_sub(now, state.period_rise);
+    state.period_rise = now;
+    period_test = true;
+  } else if (vital_edge_symbol_matches(state.test, test_value, symbol(3U))) {
+    period_observed = vital_sub(now, state.period_fall);
+    state.period_fall = now;
+    period_test = true;
+  }
+  VitalCheckInfo info;
+  bool pulse_test = false;
+  if (vital_edge_symbol_matches(state.test, test_value, symbol(6U))) {
+    info.observed = vital_sub(now, state.period_fall);
+    info.expected = pulse_low;
+    pulse_test = true;
+  } else if (vital_edge_symbol_matches(state.test, test_value, symbol(7U))) {
+    info.observed = vital_sub(now, state.period_rise);
+    info.expected = pulse_high;
+    pulse_test = true;
+  }
+  bool violation = false;
+  if (pulse_test && check_enabled
+      && info.observed < info.expected) {
+    violation = true;
+    if (operation.message_on) {
+      info.violation = true;
+      info.kind = VitalCheckKind::pulse_width;
+      info.detected = vital_sub(now, test_delay);
+      info.state = vital_x01_ordinal(state.test);
+      step.messages.push_back(vital_report_violation(operation.test_name,
+          {}, operation.message, info, resolution_femtoseconds));
+    }
+  }
+  if (period_test && check_enabled) {
+    info.observed = period_observed;
+    info.expected = period;
+    if (info.observed < info.expected) {
+      violation = true;
+      if (operation.message_on) {
+        info.violation = true;
+        info.kind = VitalCheckKind::period;
+        info.detected = vital_sub(now, test_delay);
+        info.state = vital_x01_ordinal(test_value);
+        step.messages.push_back(vital_report_violation(operation.test_name,
+            {}, operation.message, info, resolution_femtoseconds));
+      }
+    }
+  }
+  state.test = test_value;
+  return violation;
+}
+
+// Posedge and Negedge (:9215-9248), indexed by std_ulogic position.
+constexpr std::array<std::uint16_t, 9> vital_posedge_from{
+    0x088U, 0x088U, 0x1bbU, 0x000U, 0x088U, 0x088U, 0x1bbU, 0x000U, 0x088U};
+constexpr std::array<std::uint16_t, 9> vital_negedge_from{
+    0x044U, 0x044U, 0x000U, 0x177U, 0x044U, 0x044U, 0x000U, 0x177U, 0x044U};
+
+bool vital_posedge(const Logic9 last, const Logic9 value) noexcept {
+  return (vital_posedge_from[static_cast<std::size_t>(last)]
+          >> static_cast<std::size_t>(value) & 1U) != 0U;
+}
+
+bool vital_negedge(const Logic9 last, const Logic9 value) noexcept {
+  return (vital_negedge_from[static_cast<std::size_t>(last)]
+          >> static_cast<std::size_t>(value) & 1U) != 0U;
+}
+
+// The signal values and events a skew check call reads.
+struct VitalSkewSignals {
+  Logic9 signal1{};
+  Logic9 signal2{};
+  Logic9 last1{};
+  Logic9 last2{};
+  bool event1{};
+  bool event2{};
+  bool trigger_event{};
+  /// Signal1'LAST_EVENT and Signal2'LAST_EVENT.
+  VitalTime last_event1{};
+  VitalTime last_event2{};
+};
+
+// ReportSkewViolation (:10850-10875): the procedure's Signal1Name and
+// Signal2Name formals are `first` and `second`.
+std::string vital_report_skew(
+    const std::string_view first,
+    const std::string_view second,
+    const VitalTime limit,
+    const VitalTime time,
+    const std::string_view header,
+    const bool in_phase,
+    const bool certain,
+    const std::uint64_t resolution_femtoseconds) {
+  std::string message{header};
+  if (!certain) message += " POSSIBLE";
+  message += in_phase ? " IN PHASE " : " OUT OF PHASE ";
+  message += "SKEW VIOLATION ON ";
+  message += second;
+  if (!first.empty()) {
+    message += " WITH RESPECT TO ";
+    message += first;
+  }
+  message += ";\n At : ";
+  message += vital_time_text(time, resolution_femtoseconds);
+  message += "; Skew Limit : ";
+  message += vital_time_text(limit, resolution_femtoseconds);
+  return message;
+}
+
+// VitalInPhaseSkewCheck (:10877-11246) and VitalOutPhaseSkewCheck
+// (:11248-11600), statement by statement; the limits are (S1S2 rise, S2S1
+// rise, S1S2 fall, S2S1 fall) of the in-phase check and (S1S2RiseFall,
+// S2S1RiseFall, S1S2FallRise, S2S1FallRise) of the out-of-phase check.
+// The in-phase check's cancel branch assigns its local ExpectedType, not
+// SkewData's, and it ends a report with SkewData.ExpectedType := none, the
+// out-of-phase check with its local ReportType := none.
+bool step_vital_skew(
+    const VitalTimingCheck& operation,
+    const std::array<std::int64_t, 4>& limits,
+    const bool check_enabled,
+    VitalTimingState& state,
+    const VitalTime now,
+    const VitalSkewSignals& signals,
+    std::optional<VitalTime>& trigger_delay,
+    VitalTimingCheckStep& step,
+    const std::uint64_t resolution_femtoseconds) {
+  using Expected = VitalSkewExpected;
+  const bool in_phase = operation.kind == VitalTimingCheckKind::in_phase_skew;
+  const auto d1 = vital_time(operation.delays[0]);
+  const auto d2 = vital_time(operation.delays[1]);
+  const VitalTime l0 = limits[0];
+  const VitalTime l1 = limits[1];
+  const VitalTime l2 = limits[2];
+  const VitalTime l3 = limits[3];
+  const auto s1 = signals.signal1;
+  const auto s2 = signals.signal2;
+  auto& old = state.skew_old;
+  bool violation = false;
+  auto report_type = Expected::none;
+  VitalTime report_time{};
+  bool certain = true;
+  // now - a + b, and now + a - b, in the body's order.
+  const auto at = [&](const VitalTime minus, const VitalTime plus) {
+    return vital_add(vital_sub(now, minus), plus);
+  };
+  if (check_enabled) {
+    if (state.skew_expected != Expected::none) {
+      if (signals.trigger_event) {
+        report_type = state.skew_expected;
+        report_time = report_type == Expected::s1r
+                || report_type == Expected::s1f
+            ? vital_sub(now, d1)
+            : vital_sub(now, d2);
+        state.skew_expected = Expected::none;
+      } else if (signals.event1 || signals.event2) {
+        if (s1 != Logic9::x && s2 != Logic9::x) {
+          trigger_delay = 0;
+          if (!in_phase) state.skew_expected = Expected::none;
+        }
+      }
+    }
+    const auto expect = [&](const Expected type, const VitalTime delay) {
+      state.skew_expected = type;
+      trigger_delay = delay;
+    };
+    const auto reported = [&](const Expected type, const VitalTime time) {
+      report_type = type;
+      report_time = time;
+    };
+    if (in_phase) {
+      // l0 S1S2RiseRise, l1 S2S1RiseRise, l2 S1S2FallFall, l3 S2S1FallFall.
+      if (signals.event1 && signals.event2) {
+        if (s1 == s2) {
+          if (vital_posedge(signals.last1, s1)) {
+            if (vital_sub(d1, d2) >= l0) {
+              reported(Expected::s2r, at(d1, l0));
+            } else if (vital_sub(d2, d1) >= l1) {
+              reported(Expected::s1r, at(d2, l1));
+            }
+          } else if (vital_negedge(signals.last1, s1)) {
+            if (vital_sub(d1, d2) >= l2) {
+              reported(Expected::s2f, at(d1, l2));
+            } else if (vital_sub(d2, d1) >= l3) {
+              reported(Expected::s1f, at(d2, l3));
+            }
+          }
+        } else if (vital_posedge(signals.last1, s1)) {
+          if (d1 >= d2 && d2 > l3) {
+            reported(Expected::s1f, at(d2, l3));
+          } else if (d2 >= d1 && d1 > l0) {
+            reported(Expected::s2r, at(d1, l0));
+          } else if (d2 > d1) {
+            expect(Expected::s2r, vital_sub(vital_add(l0, d2), d1));
+          } else if (d1 > d2) {
+            expect(Expected::s1r, vital_sub(vital_add(l1, d1), d2));
+          } else if (l0 < l1) {
+            expect(Expected::s2r, l0);
+          } else {
+            expect(Expected::s1r, l1);
+          }
+        } else if (vital_negedge(signals.last1, s1)) {
+          if (d1 >= d2 && d2 > l1) {
+            reported(Expected::s1r, at(d2, l1));
+          } else if (d2 >= d1 && d1 > l2) {
+            reported(Expected::s2f, at(d1, l2));
+          } else if (d2 > d1) {
+            expect(Expected::s2f, vital_sub(vital_add(l2, d2), d1));
+          } else if (d1 > d2) {
+            expect(Expected::s1f, vital_sub(vital_add(l3, d1), d2));
+          } else if (l2 < l3) {
+            expect(Expected::s2f, l2);
+          } else {
+            expect(Expected::s1f, l3);
+          }
+        }
+      } else if (signals.event1) {
+        if (s1 != s2) {
+          if (vital_posedge(signals.last1, s1)) {
+            if (l0 > vital_sub(d1, d2)) {
+              expect(Expected::s2r, vital_sub(vital_add(l0, d2), d1));
+            } else {
+              reported(Expected::s2r, vital_sub(vital_add(now, l0), d1));
+            }
+          } else if (vital_negedge(signals.last1, s1)) {
+            if (l2 > vital_sub(d1, d2)) {
+              expect(Expected::s2f, vital_sub(vital_add(l2, d2), d1));
+            } else {
+              reported(Expected::s2f, vital_sub(vital_add(now, l2), d1));
+            }
+          }
+        } else if (vital_posedge(signals.last1, s1)) {
+          if (vital_sub(d1, l0) > vital_add(signals.last_event2, d2)
+              && vital_sub(vital_time(old[3]), d2) > at(d1, l0)) {
+            certain = false;
+            reported(Expected::s2r, vital_sub(vital_add(now, l0), d1));
+          }
+        } else if (vital_negedge(signals.last1, s1)) {
+          if (vital_sub(d1, l2) > vital_add(signals.last_event2, d2)
+              && vital_sub(vital_time(old[3]), d2) > at(d1, l2)) {
+            certain = false;
+            reported(Expected::s2f, vital_sub(vital_add(now, l2), d1));
+          }
+        }
+      } else if (signals.event2) {
+        if (s1 != s2) {
+          if (vital_posedge(signals.last2, s2)) {
+            if (l1 > vital_sub(d2, d1)) {
+              expect(Expected::s1r, vital_sub(vital_add(l1, d1), d2));
+            } else {
+              // s2r as printed (:11112).
+              reported(Expected::s2r, vital_sub(vital_add(now, l1), d2));
+            }
+          } else if (vital_negedge(signals.last2, s2)) {
+            if (l3 > vital_sub(d2, d1)) {
+              expect(Expected::s1f, vital_sub(vital_add(l3, d1), d2));
+            } else {
+              reported(Expected::s1f, vital_sub(vital_add(now, l3), d2));
+            }
+          }
+        } else if (vital_posedge(signals.last2, s2)) {
+          if (vital_sub(d2, l1) > vital_add(signals.last_event1, d1)
+              && vital_sub(vital_time(old[1]), d1) > at(d2, l1)) {
+            certain = false;
+            reported(Expected::s1r, vital_sub(vital_add(now, l1), d2));
+          }
+        } else if (vital_negedge(signals.last2, s2)) {
+          if (vital_sub(d2, l3) > vital_add(signals.last_event1, d1)
+              && vital_sub(vital_time(old[1]), d1) > at(d2, l3)) {
+            certain = false;
+            reported(Expected::s1f, vital_sub(vital_add(now, l3), d2));
+          }
+        }
+      }
+    } else {
+      // l0 S1S2RiseFall, l1 S2S1RiseFall, l2 S1S2FallRise, l3 S2S1FallRise.
+      if (signals.event1 && signals.event2) {
+        if (s1 != s2) {
+          if (vital_posedge(signals.last1, s1)) {
+            if (vital_sub(d1, d2) >= l0) {
+              reported(Expected::s2f, at(d1, l0));
+            } else if (vital_sub(d2, d1) >= l3) {
+              reported(Expected::s1r, at(d2, l3));
+            }
+          } else if (vital_negedge(signals.last1, s1)) {
+            if (vital_sub(d1, d2) >= l2) {
+              reported(Expected::s2r, at(d1, l2));
+            } else if (vital_sub(d2, d1) >= l1) {
+              reported(Expected::s1f, at(d2, l1));
+            }
+          }
+        } else if (vital_posedge(signals.last1, s1)) {
+          if (d1 >= d2 && d2 > l1) {
+            reported(Expected::s1f, at(d2, l1));
+          } else if (d2 >= d1 && d1 > l0) {
+            reported(Expected::s2f, at(d1, l0));
+          } else if (d1 > d2) {
+            expect(Expected::s1f, vital_sub(vital_add(l1, d1), d2));
+          } else if (d2 > d1) {
+            expect(Expected::s2f, vital_sub(vital_add(l0, d2), d1));
+          } else if (l1 < l0) {
+            expect(Expected::s1f, l1);
+          } else {
+            expect(Expected::s2f, l0);
+          }
+        } else if (vital_negedge(signals.last1, s1)) {
+          if (d1 >= d2 && d2 > l3) {
+            reported(Expected::s1r, at(d2, l3));
+          } else if (d2 >= d1 && d1 > l2) {
+            reported(Expected::s2r, at(d1, l2));
+          } else if (d1 > d2) {
+            expect(Expected::s1r, vital_sub(vital_add(l3, d1), d2));
+          } else if (d2 > d1) {
+            expect(Expected::s2r, vital_sub(vital_add(l2, d2), d1));
+          } else if (l3 < l2) {
+            expect(Expected::s1r, l3);
+          } else {
+            expect(Expected::s2r, l2);
+          }
+        }
+      } else if (signals.event1) {
+        if (s1 == s2) {
+          if (vital_posedge(signals.last1, s1)) {
+            if (l0 > vital_sub(d1, d2)) {
+              expect(Expected::s2f, vital_sub(vital_add(l0, d2), d1));
+            } else {
+              reported(Expected::s2f, at(d1, l0));
+            }
+          } else if (vital_negedge(signals.last1, s1)) {
+            if (l2 > vital_sub(d1, d2)) {
+              expect(Expected::s2r, vital_sub(vital_add(l2, d2), d1));
+            } else {
+              reported(Expected::s2r, at(d1, l2));
+            }
+          }
+        } else if (vital_posedge(signals.last1, s1)) {
+          if (vital_sub(d1, l0) > vital_add(signals.last_event2, d2)
+              && vital_sub(vital_time(old[3]), d2) > at(d1, l0)) {
+            certain = false;
+            reported(Expected::s2f, vital_sub(vital_add(now, l0), d1));
+          }
+        } else if (vital_negedge(signals.last1, s1)) {
+          if (vital_sub(d1, l2) > vital_add(signals.last_event2, d2)
+              && vital_sub(vital_time(old[3]), d2) > at(d1, l2)) {
+            certain = false;
+            reported(Expected::s2r, vital_sub(vital_add(now, l2), d1));
+          }
+        }
+      } else if (signals.event2) {
+        if (s1 == s2) {
+          if (vital_posedge(signals.last2, s2)) {
+            if (l1 > vital_sub(d2, d1)) {
+              expect(Expected::s1f, vital_sub(vital_add(l1, d1), d2));
+            } else {
+              reported(Expected::s1f, vital_sub(vital_add(now, l1), d2));
+            }
+          } else if (vital_negedge(signals.last2, s2)) {
+            if (l3 > vital_sub(d2, d1)) {
+              expect(Expected::s1r, vital_sub(vital_add(l3, d1), d2));
+            } else {
+              reported(Expected::s1r, vital_sub(vital_add(now, l3), d2));
+            }
+          }
+        } else if (vital_posedge(signals.last2, s2)) {
+          if (vital_sub(d2, l1) > vital_add(signals.last_event1, d1)
+              && vital_sub(vital_time(old[1]), d1) > at(d2, l1)) {
+            certain = false;
+            reported(Expected::s1f, vital_sub(vital_add(now, l1), d2));
+          }
+        } else if (vital_negedge(signals.last2, s2)) {
+          if (vital_sub(d2, l3) > vital_add(signals.last_event1, d1)
+              && vital_sub(vital_time(old[1]), d1) > at(d2, l3)) {
+            certain = false;
+            reported(Expected::s1r, vital_sub(vital_add(now, l3), d2));
+          }
+        }
+      }
+    }
+    if (report_type != Expected::none) {
+      if (operation.message_on) {
+        // s1r/s1f pass (Signal2Name, Signal1Name), s2r/s2f (Signal1Name,
+        // Signal2Name); the limit of the report type.
+        const bool first_signal = report_type == Expected::s1r
+            || report_type == Expected::s1f;
+        const auto limit = in_phase
+            ? (report_type == Expected::s1r ? l1
+                  : report_type == Expected::s1f ? l3
+                  : report_type == Expected::s2r ? l0 : l2)
+            : (report_type == Expected::s1r ? l3
+                  : report_type == Expected::s1f ? l1
+                  : report_type == Expected::s2r ? l2 : l0);
+        step.messages.push_back(vital_report_skew(
+            first_signal ? operation.reference_name : operation.test_name,
+            first_signal ? operation.test_name : operation.reference_name,
+            limit, report_time, operation.message, in_phase, certain,
+            resolution_femtoseconds));
+      }
+      violation = true;
+      if (in_phase) state.skew_expected = Expected::none;
+    }
+  }
+  if (signals.event1 && vital_time(old[0]) != now) {
+    old[1] = old[0];
+    old[0] = static_cast<SimulationTick>(now);
+  }
+  if (signals.event2 && vital_time(old[2]) != now) {
+    old[3] = old[2];
+    old[2] = static_cast<SimulationTick>(now);
+  }
+  return violation;
 }
 
 }  // namespace
@@ -1641,9 +2391,14 @@ Logic9 evaluate_vital_timing_check(
     const Logic9 test,
     const bool test_event,
     const Logic9 reference,
-    const bool reference_event,
-    const bool trigger_event) {
-  state.trigger_request.reset();
+    const bool reference_event) {
+  // The memory checks' limits are nonnegative (their entries hold ticks).
+  std::array<SimulationTick, 4> limits{};
+  for (std::size_t index{}; index < limits.size(); ++index) {
+    limits[index] = operation.limits[index] < 0
+        ? SimulationTick{}
+        : static_cast<SimulationTick>(operation.limits[index]);
+  }
   if (!operation.check_enabled) {
     state.last_violation = false;
     state.test = test;
@@ -1661,8 +2416,6 @@ Logic9 evaluate_vital_timing_check(
   }
 
   bool violation{};
-  const auto test_direction = direction(state.test, test);
-  const auto reference_direction = direction(state.reference, reference);
   const bool selected_reference_event = reference_event
       && vital_edge_symbol_matches(
           state.reference, reference, operation.reference_edges);
@@ -1684,51 +2437,19 @@ Logic9 evaluate_vital_timing_check(
         if (state.setup_enabled) {
           violation = violation || too_soon(
               state.test_event, now,
-              level_limit(test, operation.limits[0], operation.limits[1]));
+              level_limit(test, limits[0], limits[1]));
         }
         state.setup_enabled = false;
         state.reference_event = now;
       } else if (test_event) {
         if (state.hold_enabled) {
           const auto hold_limit = vital_x01_ordinal(test) == 1U
-              ? operation.limits[2]
+              ? limits[2]
               : vital_x01_ordinal(test) == 2U
-                  ? operation.limits[3]
-                  : std::max(operation.limits[2], operation.limits[3]);
+                  ? limits[3]
+                  : std::max(limits[2], limits[3]);
           violation = violation || too_soon(
               state.reference_event, now, hold_limit);
-        }
-        state.hold_enabled = !violation;
-        state.test_event = now;
-      }
-      break;
-    }
-    case VitalTimingCheckKind::recovery_removal: {
-      if (selected_reference_event) {
-        state.setup_enabled =
-            state.setup_enabled && operation.enables[1];
-        state.hold_enabled = operation.enables[2];
-      }
-      if (test_event) {
-        state.setup_enabled = operation.enables[0];
-        state.hold_enabled =
-            state.hold_enabled && operation.enables[3];
-      }
-      const bool inactive = operation.active_low
-          ? vital_x01_ordinal(test) == 2U
-          : vital_x01_ordinal(test) == 1U;
-      if (selected_reference_event) {
-        if (test_event) state.test_event = now;
-        if (state.setup_enabled && inactive) {
-          violation = violation || too_soon(
-              state.test_event, now, operation.limits[0]);
-        }
-        state.setup_enabled = false;
-        state.reference_event = now;
-      } else if (test_event) {
-        if (state.hold_enabled && inactive) {
-          violation = violation ||
-              too_soon(state.reference_event, now, operation.limits[1]);
         }
         state.hold_enabled = !violation;
         state.test_event = now;
@@ -1744,95 +2465,31 @@ Logic9 evaluate_vital_timing_check(
         const bool ends_high = (edges & (std::uint16_t{1U} << 7U)) != 0U;
         if (starts_high) {
           violation = violation || too_soon(
-              state.test_direction[0], now, operation.limits[0]);
+              state.test_direction[0], now, limits[0]);
           state.test_direction[0] = now;
         } else if (starts_low) {
           violation = violation || too_soon(
-              state.test_direction[1], now, operation.limits[0]);
+              state.test_direction[1], now, limits[0]);
           state.test_direction[1] = now;
         }
         if (ends_low) {
           violation = violation || too_soon(
-              state.test_direction[1], now, operation.limits[2]);
+              state.test_direction[1], now, limits[2]);
         } else if (ends_high) {
           violation = violation || too_soon(
-              state.test_direction[0], now, operation.limits[1]);
+              state.test_direction[0], now, limits[1]);
         }
         if (edges != 0U) state.test_event = now;
       }
       break;
     }
+    case VitalTimingCheckKind::recovery_removal:
     case VitalTimingCheckKind::in_phase_skew:
-    case VitalTimingCheckKind::out_phase_skew: {
-      const auto test_target = test_direction
-          ? std::optional<std::size_t>{*test_direction}
-          : std::nullopt;
-      const auto reference_target = reference_direction
-          ? std::optional<std::size_t>{2U + *reference_direction}
-          : std::nullopt;
-      if (test_target) state.skew_deadlines[*test_target].reset();
-      if (reference_target) {
-        state.skew_deadlines[*reference_target].reset();
-      }
-
-      if (trigger_event && state.scheduled_trigger
-          && now >= *state.scheduled_trigger) {
-        state.scheduled_trigger.reset();
-      }
-      for (auto& deadline : state.skew_deadlines) {
-        if (deadline && now >= *deadline) {
-          violation = true;
-          deadline.reset();
-        }
-      }
-
-      const bool opposite =
-          operation.kind == VitalTimingCheckKind::out_phase_skew;
-      const auto schedule = [&](const std::size_t target,
-                                const SimulationTick limit) {
-        if (limit == std::numeric_limits<SimulationTick>::max()) return;
-        const auto deadline = limit <=
-                std::numeric_limits<SimulationTick>::max() - now
-            ? now + limit
-            : std::numeric_limits<SimulationTick>::max();
-        state.skew_deadlines[target] = deadline;
-      };
-      if (test_direction) {
-        const auto selected = *test_direction;
-        const auto target_direction = opposite ? 1U - selected : selected;
-        const auto target = 2U + target_direction;
-        if (!reference_direction
-            || *reference_direction != target_direction) {
-          schedule(target, operation.limits[selected == 0U ? 0U : 2U]);
-        }
-        state.test_direction[selected] = now;
-        state.test_event = now;
-      }
-      if (reference_direction) {
-        const auto selected = *reference_direction;
-        const auto target_direction = opposite ? 1U - selected : selected;
-        const auto target = target_direction;
-        if (!test_direction || *test_direction != target_direction) {
-          schedule(target, operation.limits[selected == 0U ? 1U : 3U]);
-        }
-        state.reference_direction[selected] = now;
-        state.reference_event = now;
-      }
-
-      std::optional<SimulationTick> earliest;
-      for (const auto deadline : state.skew_deadlines) {
-        if (deadline && (!earliest || *deadline < *earliest)) {
-          earliest = deadline;
-        }
-      }
-      if (earliest
-          && (!state.scheduled_trigger
-              || *earliest < *state.scheduled_trigger)) {
-        state.scheduled_trigger = earliest;
-        state.trigger_request = earliest;
-      }
-      break;
-    }
+    case VitalTimingCheckKind::out_phase_skew:
+      // The VitalMemory timing checks are setup/hold and period/pulse
+      // checks; a call site's checks take step_vital_timing_check.
+      throw std::logic_error(
+          "VitalMemory timing checks are setup/hold or period/pulse checks");
   }
 
   state.test = test;
@@ -1846,52 +2503,68 @@ VitalTimingCheckStep step_vital_timing_check(
     VitalTimingState& state,
     const VitalTimingCheckInputs& inputs,
     const SimulationTick now,
-    const std::uint64_t delta) {
+    const std::uint64_t delta,
+    const std::uint64_t resolution_femtoseconds) {
   VitalTimingCheckStep step;
-  // An event of the current time that the check has not seen yet: the
-  // VITAL procedures compare event times, not delta cycles, so a test
-  // event one delta before the reference event is simultaneous with it.
-  const auto unseen_event = [&](
-      const std::optional<std::pair<SimulationTick, std::uint64_t>>& stamp,
-      auto& seen) {
-    if (!stamp || stamp->first != now || seen == stamp) {
-      return false;
-    }
-    seen = stamp;
-    return true;
+  const auto time = vital_time(now);
+  // Signal'EVENT: an event of this delta.
+  const auto event_now = [&](
+      const std::optional<std::pair<SimulationTick, std::uint64_t>>& stamp) {
+    return stamp && stamp->first == now && stamp->second == delta;
   };
-  const bool trigger_event = inputs.trigger_stamp
-      && inputs.trigger_stamp->first == now
-      && inputs.trigger_stamp->second == delta;
-  const bool pair_check = operation.kind == VitalTimingCheckKind::setup_hold
-      || operation.kind == VitalTimingCheckKind::recovery_removal;
-  // The setup/hold and recovery/removal procedures recognize edges and
-  // changes from the values they last saw, not from signal events (body
-  // :10398-10420), so a call made by a polling process works too.
-  if (pair_check) {
-    step.result = evaluate_vital_setup_hold(
-        operation, state, now, inputs.test, inputs.reference);
-  } else {
-    const bool test_event =
-        unseen_event(inputs.test_stamp, state.seen_test_event);
-    const bool reference_event = operation.reference_signal
-        && unseen_event(inputs.reference_stamp, state.seen_reference_event);
-    step.result = simir::evaluate_vital_timing_check(
-        operation,
-        state,
-        now,
-        inputs.test,
-        test_event,
-        inputs.reference,
-        reference_event,
-        operation.trigger_signal && trigger_event);
+  // Signal'LAST_EVENT: TIME'HIGH before the signal's first event.
+  const auto last_event = [&](
+      const std::optional<std::pair<SimulationTick, std::uint64_t>>& stamp) {
+    return stamp ? vital_sub(time, vital_time(stamp->first)) : vital_time_high;
+  };
+  bool violation = false;
+  std::optional<VitalTime> trigger_delay;
+  const bool enabled = operation.check_enabled && inputs.check_enabled;
+  const auto& limits = inputs.limits ? *inputs.limits : operation.limits;
+  switch (operation.kind) {
+    case VitalTimingCheckKind::setup_hold:
+    case VitalTimingCheckKind::recovery_removal:
+      violation = operation.test_width > 1U
+          ? step_vital_setup_hold_vector(operation, limits, enabled, state, time,
+                inputs.test_elements, inputs.reference, step,
+                resolution_femtoseconds)
+          : step_vital_setup_hold(operation, limits, enabled, state, time,
+                inputs.test,
+                inputs.reference, step, resolution_femtoseconds);
+      break;
+    case VitalTimingCheckKind::period_pulse:
+      violation = step_vital_period_pulse(operation, limits, enabled, state, time,
+          inputs.test, step, resolution_femtoseconds);
+      break;
+    case VitalTimingCheckKind::in_phase_skew:
+    case VitalTimingCheckKind::out_phase_skew: {
+      VitalSkewSignals signals;
+      signals.signal1 = inputs.test;
+      signals.signal2 = inputs.reference;
+      signals.last1 = inputs.test_last_value;
+      signals.last2 = inputs.reference_last_value;
+      signals.event1 = event_now(inputs.test_stamp);
+      signals.event2 = event_now(inputs.reference_stamp);
+      signals.trigger_event = operation.trigger_signal
+          && event_now(inputs.trigger_stamp);
+      signals.last_event1 = last_event(inputs.test_stamp);
+      signals.last_event2 = last_event(inputs.reference_stamp);
+      violation = step_vital_skew(operation, limits, enabled, state, time, signals,
+          trigger_delay, step, resolution_femtoseconds);
+      break;
+    }
   }
-  if (operation.trigger_signal && state.trigger_request) {
-    state.trigger_level = !state.trigger_level;
-    step.trigger_value = state.trigger_level ? Logic9::one : Logic9::zero;
-    step.trigger_delay = *state.trigger_request - now;
+  step.result = violation && operation.x_on ? Logic9::x : Logic9::zero;
+  if (operation.trigger_signal && trigger_delay) {
+    // `trigger <= TRANSPORT trigger AFTER 0 ns`, or `trigger <= TRANSPORT
+    // not (trigger) AFTER TriggerDelay` (:11229-11236); a delay past the
+    // last time a transaction can have is held there.
+    const auto latest = vital_sub(vital_time_high, time);
+    const auto delay = std::min(*trigger_delay, latest);
+    step.trigger_value = delay == 0 ? inputs.trigger
+                                    : vital_std_ulogic_not(inputs.trigger);
+    step.trigger_delay = static_cast<SimulationTick>(delay);
   }
-  step.report = state.last_violation && operation.message_on;
   return step;
 }
 
@@ -1900,15 +2573,57 @@ VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
   VitalTimingCheckInputs inputs;
   const auto reference_signal =
       operation.reference_signal.value_or(operation.test_signal);
-  inputs.test = get_signal(operation.test_signal)
-                    .initial_value.get_logic9(operation.test_offset);
+  const auto& test_value = get_signal(operation.test_signal).initial_value;
+  inputs.test = test_value.get_logic9(operation.test_offset);
+  if (operation.test_width > 1U) {
+    // Leftmost first; the leftmost element is the most significant.
+    inputs.test_elements.resize(operation.test_width);
+    for (std::uint32_t index{}; index < operation.test_width; ++index) {
+      inputs.test_elements[index] = test_value.get_logic9(
+          operation.test_offset + operation.test_width - 1U - index);
+    }
+  }
   inputs.reference = get_signal(reference_signal)
                          .initial_value.get_logic9(operation.reference_offset);
-  inputs.test_stamp = signal_events[operation.test_signal];
-  inputs.reference_stamp = signal_events[reference_signal];
+  // The last event of the signal, or of the element an element actual
+  // selects (its selection history, registered at load).
+  const auto stamp = [&](const SignalId signal,
+                         const std::optional<SignalSelection>& selection)
+      -> std::optional<std::pair<SimulationTick, std::uint64_t>> {
+    if (!selection) {
+      return signal_events[signal];
+    }
+    const auto* const history = find_signal_selection_history(signal, *selection);
+    if (history == nullptr) {
+      throw std::invalid_argument(
+          "a VITAL timing check element has no selection history");
+    }
+    return history->last_event;
+  };
+  inputs.test_stamp = stamp(operation.test_signal, operation.test_selection);
+  inputs.reference_stamp = stamp(reference_signal,
+      operation.reference_signal ? operation.reference_selection
+                                 : operation.test_selection);
+  if (operation.kind == VitalTimingCheckKind::in_phase_skew
+      || operation.kind == VitalTimingCheckKind::out_phase_skew) {
+    // Signal1'LAST_VALUE and Signal2'LAST_VALUE: of the element an element
+    // actual selects, else of the scalar signal.
+    inputs.test_last_value = signal_last_value_attribute(
+        operation.test_signal, operation.test_selection)
+            .get_logic9(operation.test_selection ? 0U : operation.test_offset);
+    inputs.reference_last_value = signal_last_value_attribute(
+        reference_signal, operation.reference_selection)
+            .get_logic9(operation.reference_selection
+                    ? 0U
+                    : operation.reference_offset);
+  }
   if (operation.trigger_signal) {
-    (void)get_signal(*operation.trigger_signal);
-    inputs.trigger_stamp = signal_events[*operation.trigger_signal];
+    inputs.trigger = get_signal(*operation.trigger_signal)
+        .initial_value.get_logic9(operation.trigger_selection
+                ? operation.trigger_selection->offset
+                : 0U);
+    inputs.trigger_stamp
+        = stamp(*operation.trigger_signal, operation.trigger_selection);
   }
   return inputs;
 }
@@ -1921,23 +2636,39 @@ Logic9 Interpreter::Impl::execute_vital_timing_check(
       = get_process(process).cold().ensure_vital_state().timing[instruction];
   const auto now = scheduler.now();
   const auto delta = scheduler.delta();
-  const auto step = step_vital_timing_check(
-      operation, state, vital_timing_inputs(operation), now, delta);
-  if (step.trigger_value) {
-    PackedLogic4 trigger(1U);
-    trigger.fill(*step.trigger_value);
-    schedule_delayed_update(DelayedUpdateKind::whole, process,
-        *operation.trigger_signal, std::move(trigger), { }, 0U,
-        step.trigger_delay);
+  auto inputs = vital_timing_inputs(operation);
+  if (operation.check_enabled_register) {
+    // CheckEnabled as the process computed it for this call.
+    inputs.check_enabled = get_register(processes[process],
+        *operation.check_enabled_register).get(0) == Logic4::one;
   }
-  if (step.report && report_hook) {
-    report_hook(
-        process,
-        operation.message,
-        operation.severity,
-        operation.source,
-        now,
-        delta);
+  // The limits the process computed for this call.
+  for (std::size_t slot{}; slot < operation.limit_registers.size(); ++slot) {
+    if (const auto limit = operation.limit_registers[slot]) {
+      if (!inputs.limits) inputs.limits = operation.limits;
+      (*inputs.limits)[slot] = get_register(processes[process], *limit)
+                                   .known_signed_value()
+                                   .value_or(0);
+    }
+  }
+  const auto step = step_vital_timing_check(operation, state,
+      inputs, now, delta, time_format.resolution_femtoseconds);
+  if (step.trigger_value) {
+    // A transport transaction of the process's driver of Trigger (or of
+    // its element): it deletes the driver's later transactions.
+    schedule_projected_waveform(process, *operation.trigger_signal,
+        std::vector<ProjectedWaveformValue> {
+            { vital_scalar(*step.trigger_value), step.trigger_delay } },
+        operation.trigger_selection
+            ? std::optional<std::size_t> { operation.trigger_selection->offset }
+            : std::nullopt,
+        0U, ProjectedDelayMode::transport);
+  }
+  if (report_hook) {
+    for (const auto& message : step.messages) {
+      report_hook(process, message, operation.severity, operation.source,
+          now, delta);
+    }
   }
   return step.result;
 }

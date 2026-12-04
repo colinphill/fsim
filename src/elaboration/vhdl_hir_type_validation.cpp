@@ -3260,13 +3260,6 @@ private:
         if (!declaration.subtype) {
             return;
         }
-        // An implicit formal-conversion signal (6.5.7.1) copies an
-        // unconstrained formal's subtype; its bounds come from the
-        // association when the instance is elaborated (6.5.6.3), so analysis
-        // knows nothing to report.
-        if (analysis_ && declaration.formal_conversion_signal) {
-            return;
-        }
         const auto subtype = specialized_subtype(*declaration.subtype);
         // Legality belongs to the syntax-owned subtype indication.  The
         // effective subtype deliberately inherits constraints from named
@@ -3389,7 +3382,6 @@ private:
                 || (stored.form != Form::constant
                     && stored.form != Form::signal
                     && stored.form != Form::variable)
-                || (analysis_ && stored.formal_conversion_signal)
                 || !select(stored)) {
                 continue;
             }
@@ -13481,7 +13473,10 @@ private:
             if ((stored.form == Form::signal || stored.form == Form::variable)
                 && unconstrained_array_subtype(*stored.subtype)
                 && !return_identifier_subtype(*stored.subtype)
-                && !(analysis_ && stored.formal_conversion_signal)
+                // O'SUBTYPE is the fully constrained subtype of O (16.2.2):
+                // in a 4.4 / 4.9 copy the actual's open index ranges are
+                // O's, which elaboration takes (gate BE R5, NGF 129).
+                && !stored.subtype->object_subtype_prefix
                 && !(stored.initializer && unit_standard(stored.scope) == "2019")) {
                 report("FSIM-ELAB-VHARRAY-010",
                     "VHDL " + std::string { stored.form == Form::signal ? "signal" : "variable" }

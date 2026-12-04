@@ -481,7 +481,6 @@ class VhdlExecutableBuilder final {
     output.scope = enclosing_scope;
     output.kind = statement_kind(input);
     output.label = input.label;
-    output.formal_conversion = input.formal_conversion;
     output.source = statement_source;
     output.origin = statement_origin;
     auto child_scope = enclosing_scope;
@@ -976,13 +975,17 @@ class VhdlExecutableBuilder final {
     if (!input.else_scope.empty()
         || !input.else_body.processes.empty()
         || !input.else_body.concurrent_statements.empty()) {
-      const auto found = std::ranges::find_if(
-          output.nested, [&](const vh::GenerateRegion& candidate) {
-            return candidate.label == input.else_scope
-                || candidate.source == source(input.span);
-          });
+      // The else region the builder kept (else_branch): an elsif branch is
+      // that region itself, filled as a region (IEEE 1076-2008 11.8).
+      const auto found = std::ranges::find(
+          output.nested, true, &vh::GenerateRegion::else_branch);
       if (found != output.nested.end()) {
-        fill_generate_body(input.else_body, *found);
+        if (input.else_body.generate_regions.size() == 1U
+            && input.else_body.generate_regions.front().vhdl_elsif) {
+          fill_generate(input.else_body.generate_regions.front(), *found);
+        } else {
+          fill_generate_body(input.else_body, *found);
+        }
       }
     }
   }
@@ -1137,8 +1140,10 @@ class VhdlExecutableBuilder final {
       by_key.try_emplace(
           Key { scope.parent->value(), scope.source.value(),
               static_cast<std::uint32_t>(scope.role),
-              scope.role == semantic::ScopeRole::named ? scope.name
-                                                       : std::string { } },
+              scope.role == semantic::ScopeRole::named
+                      || scope.role == semantic::ScopeRole::generate_alternative
+                  ? scope.name
+                  : std::string { } },
           static_cast<std::uint32_t>(position));
     };
     for (auto position = scopes_indexed_; position < scopes.size(); ++position) {

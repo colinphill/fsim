@@ -916,6 +916,10 @@ private:
         /// not hold), copy-on-write as the reference's register file keeps
         /// it; null for the kernel's arrays. Empty when there is none.
         std::vector<SharedContainerValue> dynamic_containers;
+        /// The kernel holds this compiled member's reference-format
+        /// registers (commit_dynamic_containers): a run of its reference
+        /// operations borrows them (HeldContainerLoan).
+        bool holds_kernel_dynamic { };
         [[nodiscard]] bool dynamic_container(const ContainerRegisterId id) const
         {
             return id < dynamic_containers.size() && dynamic_containers[id];
@@ -3710,6 +3714,22 @@ private:
         ReferenceContainerScope& operator=(const ReferenceContainerScope&) = delete;
         ~ReferenceContainerScope();
     };
+    /// A run of a compiled member's reference operations (a VHDL process's
+    /// first run, generic mode, a deopt's resumption) on the containers the
+    /// kernel holds for it (Member::holds_kernel_dynamic): their values
+    /// become its reference-format registers while the loan lives and go
+    /// back to the kernel when it ends. Inactive when the member already
+    /// has them (an enclosing loan, a verify replay) or holds none.
+    struct HeldContainerLoan {
+        StaticKernel& kernel;
+        std::uint32_t member;
+        bool active { };
+        int exceptions { };
+        HeldContainerLoan(StaticKernel& owner, std::uint32_t index);
+        HeldContainerLoan(const HeldContainerLoan&) = delete;
+        HeldContainerLoan& operator=(const HeldContainerLoan&) = delete;
+        ~HeldContainerLoan();
+    };
     /// The first difference between the kernel's containers and the
     /// replay's reference-format registers, or empty.
     [[nodiscard]] std::string native_container_mismatch(const Member& member,
@@ -3782,6 +3802,12 @@ private:
         std::uint32_t member);
     /// Members skipped per reason, for the profile.
     std::map<std::string, std::uint32_t> verify_skipped_members_;
+    /// Compiled thread activations that deoptimized: their compiled prefix
+    /// is not replayed (the replay cannot tell which arrival at the deopt
+    /// point the compiled run made: a loop reaches it once per iteration,
+    /// and the reference suffix's bridged operations have no compiled
+    /// records), so the verify line counts them.
+    std::uint64_t verify_skipped_deopted_activations_ { };
     /// The effects a replayed activation has outside the kernel's slots,
     /// recorded as the compiled run makes them and as the shadowed reference
     /// replay would (host writes, delayed writes, and the results of
@@ -4583,6 +4609,11 @@ private:
     StaticKernelWriteQueue writes_;
     void push_write(const StaticKernelWrite& write);
     std::uint64_t profile_deopts_ { };
+    /// Runs of members' operation tiers (a member the compiled tier does not
+    /// take, e.g. dynamic_containers:type:vhdl_shaped) and the steps they ran
+    /// through a per-operation helper (inline steps are not counted).
+    std::uint64_t profile_operation_tier_runs_ { };
+    std::uint64_t profile_operation_tier_steps_ { };
     std::uint64_t profile_generic_runs_ { };
     /// FSIM_KERNEL_VERIFY: thread activations replayed on the reference.
     std::uint64_t verified_thread_runs_ { };

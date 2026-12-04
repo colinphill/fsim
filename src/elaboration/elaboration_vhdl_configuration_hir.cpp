@@ -620,11 +620,63 @@ std::optional<std::int64_t> configuration_static_integer(
     return static_integer(compiled, id, 0U);
 }
 
+std::optional<semantic::ScopeId> configuration_alternative_scope(
+    const semantic::CompiledDesign& compiled,
+    const semantic::vhdl::BlockConfiguration& block)
+{
+    // Analysis stores an alternative label as the declaration of the
+    // alternative's generate region (IEEE 1076-2008 3.4.2), whose nested
+    // scope is that region.
+    const auto* const index = block.generate_index
+        ? expression_for(compiled, *block.generate_index)
+        : nullptr;
+    if (index == nullptr || index->kind != semantic::vhdl::ExpressionKind::name
+        || !index->operands.empty()) {
+        return std::nullopt;
+    }
+    const auto* const declaration = named_declaration(compiled, *index);
+    if (declaration == nullptr
+        || declaration->form != semantic::vhdl::DeclarationForm::generated
+        || !declaration->nested_scope) {
+        return std::nullopt;
+    }
+    return declaration->nested_scope;
+}
+
+bool configuration_alternative_holds(
+    const semantic::CompiledDesign& compiled,
+    const semantic::ScopeId alternative,
+    const semantic::ScopeId scope)
+{
+    // The scope lies in the alternative's region and not in the region of a
+    // later alternative of the same if generate statement (an elsif or else
+    // part, a region of role generate_alternative directly inside it).
+    const auto& scopes = compiled.semantics.scopes();
+    std::optional<semantic::ScopeId> below;
+    for (auto current = scope; current.valid() && current.value() < scopes.size();) {
+        if (current == alternative) {
+            return !below
+                || scopes[below->value()].role
+                    != semantic::ScopeRole::generate_alternative;
+        }
+        const auto& record = scopes[current.value()];
+        if (!record.parent) {
+            break;
+        }
+        below = current;
+        current = *record.parent;
+    }
+    return false;
+}
+
 std::optional<std::vector<std::string>> configuration_block_scopes(
     const semantic::CompiledDesign& compiled,
     const semantic::vhdl::BlockConfiguration& block)
 {
-    if (!block.generate_index) {
+    if (!block.generate_index
+        || configuration_alternative_scope(compiled, block)) {
+        // An alternative label selects the statement's block, if that
+        // alternative is chosen (3.4.2; configuration_alternative_holds).
         return std::vector { block.block.spelling };
     }
     const auto* index = expression_for(compiled, *block.generate_index);

@@ -5,6 +5,7 @@
 #include "fsim/support/trace.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
+#include "fsim/frontend/token.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 
@@ -284,12 +285,15 @@ private:
             return literal(text);
         }
         if (std::isalpha(first) != 0 || text.front() == '_') {
-            // A possibly package-scoped name: the constant is that of the
-            // last component, resolved in the declaration's scope.
-            std::string_view name = text;
+            // A possibly package-scoped name (`W`, `p::W`; IEEE 1800-2023
+            // 26.3): its identifiers, the `::` tokens between them, resolved
+            // from the declaration's scope (gate BE R5).
+            support::ScopedName name { { std::string { text } } };
             ++position_;
-            while (peek() == "::" && position_ + 1U < tokens_.size()) {
-                name = peek(1U);
+            while (position_ + 1U < tokens_.size()
+                && tokens_[position_].kind
+                    == static_cast<std::uint16_t>(frontend::TokenKind::Scope)) {
+                name.components.emplace_back(peek(1U));
                 position_ += 2U;
             }
             return context_.constant ? context_.constant(name)
@@ -1126,22 +1130,14 @@ DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
                 = index->class_of(declaration->scope);
                 owner != nullptr) {
                 // The identity's units and classes after its library; a
-                // compilation unit ($unit) adds no name.
-                std::string_view identity { owner->canonical_identity };
-                if (const auto library = identity.find("::");
-                    library != std::string_view::npos) {
-                    identity.remove_prefix(library + 2U);
-                }
-                while (!identity.empty()) {
-                    const auto cut = identity.find("::");
-                    const auto component = identity.substr(0U, cut);
+                // compilation unit ($unit) adds no name (gate BE R5: the
+                // identity's identifiers, never its split text).
+                const auto identity = semantic::sv::class_identity_path(*owner);
+                for (const auto& component : identity.after(
+                         identity.scoped() ? 1U : 0U).components) {
                     if (!component.starts_with('$')) {
-                        base += std::string { component } + '_';
+                        base += component + '_';
                     }
-                    if (cut == std::string_view::npos) {
-                        break;
-                    }
-                    identity.remove_prefix(cut + 2U);
                 }
             }
         }

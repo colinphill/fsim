@@ -2,6 +2,7 @@
 #include "fsim/frontend/coverage_database_systemverilog.hpp"
 
 #include "fsim/support/identity128.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/support/sha256.hpp"
 
 #include <algorithm>
@@ -93,7 +94,7 @@ namespace {
         const auto& origin = coverpoint.origin_covergroup_identity.empty()
             ? declaration.canonical_identity
             : coverpoint.origin_covergroup_identity;
-        return origin + "::" + coverpoint.name + "." + bin.name;
+        return coverage_bin_identity(origin, coverpoint.name, bin.name);
     }
 
     SystemVerilogCoverageDatabaseResult fail(

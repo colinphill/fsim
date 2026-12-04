@@ -26,19 +26,12 @@ struct ClassEntry {
   const std::vector<SystemVerilogImport>* imports{};
   std::string library;
   std::string compilation_unit_identity;
+  // A class of a compilation-unit scope ($unit, IEEE 1800-2023 3.12.1).
+  bool compilation_unit_class{};
 };
 
 [[nodiscard]] std::string effective_library(const std::string_view library) {
   return library.empty() ? std::string{"work"} : std::string{library};
-}
-
-[[nodiscard]] bool ends_with_scope(
-    const std::string_view identity,
-    const std::string_view selected) {
-  return identity == selected
-      || (identity.size() > selected.size()
-          && identity.ends_with(selected)
-          && identity[identity.size() - selected.size() - 1U] == ':');
 }
 
 void diagnose(
@@ -56,41 +49,42 @@ void diagnose(
 
 void assign_class_identities(
     SystemVerilogClassDeclaration& declaration,
-    const std::string_view prefix,
+    const support::ScopedName& prefix,
     const std::string_view library,
     const std::string_view compilation_unit_identity,
     const std::vector<SystemVerilogImport>* imports,
-    std::vector<ClassEntry>& entries) {
+    std::vector<ClassEntry>& entries,
+    const bool compilation_unit_class = false) {
   declaration.library = effective_library(library);
   declaration.compilation_unit_identity = compilation_unit_identity;
-  declaration.canonical_identity = std::string{prefix};
-  if (!declaration.canonical_identity.empty()) {
-    declaration.canonical_identity += "::";
-  }
-  declaration.canonical_identity += declaration.name;
+  declaration.identity_path = prefix.child(declaration.name);
+  declaration.canonical_identity = support::spelled(declaration.identity_path);
   for (auto& method : declaration.methods) {
     method.library = declaration.library;
     method.compilation_unit_identity = declaration.compilation_unit_identity;
-    method.canonical_identity = declaration.canonical_identity
-        + "::" + method.name;
+    method.identity_path = declaration.identity_path.child(method.name);
+    method.canonical_identity = support::spelled(method.identity_path);
   }
   for (auto& constraint : declaration.constraints) {
-    constraint.canonical_identity = declaration.canonical_identity
-        + "::" + constraint.name;
+    constraint.identity_path =
+        declaration.identity_path.child(constraint.name);
+    constraint.canonical_identity = support::spelled(constraint.identity_path);
   }
   entries.push_back({
       &declaration,
       imports,
       declaration.library,
-      declaration.compilation_unit_identity});
+      declaration.compilation_unit_identity,
+      compilation_unit_class});
   for (auto& nested : declaration.nested_classes) {
     assign_class_identities(
         nested,
-        declaration.canonical_identity,
+        declaration.identity_path,
         declaration.library,
         declaration.compilation_unit_identity,
         imports,
-        entries);
+        entries,
+        compilation_unit_class);
   }
 }
 
@@ -100,22 +94,22 @@ void assign_class_identities(
       entries,
       {},
       [](const ClassEntry* entry) {
-        return entry->declaration->canonical_identity;
+        return entry->declaration->identity_path;
       });
   entries.erase(
       std::unique(
           entries.begin(),
           entries.end(),
           [](const ClassEntry* left, const ClassEntry* right) {
-            return left->declaration->canonical_identity
-                == right->declaration->canonical_identity;
+            return left->declaration->identity_path
+                == right->declaration->identity_path;
           }),
       entries.end());
   return entries;
 }
 
 [[nodiscard]] std::vector<ClassEntry*> resolve_name(
-    const std::string_view spelling,
+    const support::ScopedName& name,
     const ClassEntry& owner,
     std::vector<ClassEntry>& entries,
     const bool through_bases = true) {
@@ -137,48 +131,51 @@ void assign_class_identities(
     });
     return local.empty() ? matching(predicate) : local;
   };
-  if (spelling.find("::") != std::string_view::npos) {
+  if (name.empty()) {
+    return {};
+  }
+  // `p::C`, `C::N`: the class whose identity ends with the written
+  // identifiers (IEEE 1800-2023 8.23, 26.3).
+  if (name.scoped()) {
     return in_library([&](const ClassEntry& entry) {
-      return ends_with_scope(
-          entry.declaration->canonical_identity, spelling);
+      return entry.declaration->identity_path.ends_with(name);
     });
   }
+  const auto& spelling = name.last();
 
-  std::string lexical = owner.declaration->canonical_identity;
-  for (;;) {
+  // The enclosing scopes from the innermost outward.
+  for (auto lexical = owner.declaration->identity_path; !lexical.empty();
+       lexical = lexical.qualifier()) {
+    const auto selected = lexical.child(spelling);
     auto direct = matching([&](const ClassEntry& entry) {
-      return entry.declaration->canonical_identity
-          == lexical + "::" + std::string{spelling};
+      return entry.declaration->identity_path == selected;
     });
     if (!direct.empty()) {
       return direct;
     }
-    const auto separator = lexical.rfind("::");
-    if (separator == std::string::npos) {
+    if (!lexical.scoped()) {
       break;
     }
-    lexical.resize(separator);
   }
 
   // A nested class inherited from a base class (IEEE 1800-2017 8.13, 8.23).
-  std::set<std::string> visited;
+  std::set<support::ScopedName> visited;
   for (const ClassEntry* current = &owner;
        through_bases && current->declaration->base
-       && visited.insert(current->declaration->canonical_identity).second;) {
+       && visited.insert(current->declaration->identity_path).second;) {
     const auto& base = *current->declaration->base;
-    const auto bases = base.declaration_identity.empty()
-        ? resolve_name(base.name, *current, entries, false)
+    const auto bases = base.declaration_path.empty()
+        ? resolve_name(class_base_name(base), *current, entries, false)
         : matching([&](const ClassEntry& entry) {
-            return entry.declaration->canonical_identity
-                == base.declaration_identity;
+            return entry.declaration->identity_path == base.declaration_path;
           });
     if (bases.size() != 1U) {
       break;
     }
+    const auto selected =
+        bases.front()->declaration->identity_path.child(spelling);
     auto inherited = matching([&](const ClassEntry& entry) {
-      return entry.declaration->canonical_identity
-          == bases.front()->declaration->canonical_identity + "::"
-              + std::string{spelling};
+      return entry.declaration->identity_path == selected;
     });
     if (!inherited.empty()) {
       return inherited;
@@ -186,15 +183,15 @@ void assign_class_identities(
     current = bases.front();
   }
 
-  auto sibling = matching([&](const ClassEntry& entry) {
-    const auto& identity = owner.declaration->canonical_identity;
-    const auto separator = identity.rfind("::");
-    return separator != std::string::npos
-        && entry.declaration->canonical_identity
-            == identity.substr(0, separator + 2U) + std::string{spelling};
-  });
-  if (!sibling.empty()) {
-    return sibling;
+  if (owner.declaration->identity_path.scoped()) {
+    const auto selected =
+        owner.declaration->identity_path.qualifier().child(spelling);
+    auto sibling = matching([&](const ClassEntry& entry) {
+      return entry.declaration->identity_path == selected;
+    });
+    if (!sibling.empty()) {
+      return sibling;
+    }
   }
 
   if (owner.imports != nullptr) {
@@ -203,10 +200,9 @@ void assign_class_identities(
       if (!import.name.empty() && import.name != spelling) {
         continue;
       }
+      const support::ScopedName selected{{import.package, spelling}};
       auto candidates = in_library([&](const ClassEntry& entry) {
-        return ends_with_scope(
-            entry.declaration->canonical_identity,
-            import.package + "::" + std::string{spelling});
+        return entry.declaration->identity_path.ends_with(selected);
       });
       imported.insert(
           imported.end(), candidates.begin(), candidates.end());
@@ -224,8 +220,7 @@ void assign_class_identities(
         && entry.compilation_unit_identity
             == owner.compilation_unit_identity
         && entry.declaration->name == spelling
-        && entry.declaration->canonical_identity.starts_with(
-            entry.library + "::$unit");
+        && entry.compilation_unit_class;
   });
 }
 
@@ -278,12 +273,12 @@ void resolve_type(
   if (type.systemverilog_virtual_interface) {
     return;
   }
-  if (type.named_type.empty()
-      || (type.named_type.find("::") == std::string::npos
-          && shadowed_types.contains(type.named_type))) {
+  const auto type_name = named_type_name(type);
+  if (type_name.empty()
+      || (!type_name.scoped() && shadowed_types.contains(type_name.last()))) {
     return;
   }
-  auto candidates = resolve_name(type.named_type, owner, entries);
+  auto candidates = resolve_name(type_name, owner, entries);
   if (candidates.empty()) {
     return;
   }
@@ -307,21 +302,23 @@ void resolve_type(
     const Type* aliased = nullptr;
     for (const auto& unit : resolving_design->units) {
       if (unit.language != Language::SystemVerilog2017) continue;
-      const auto prefix =
-          effective_library(unit.library) + "::" + unit.name + "::";
+      const support::ScopedName prefix{
+          {effective_library(unit.library), unit.name}};
       for (const auto& alias : unit.type_aliases) {
-        if (prefix + alias.name
-            == forward->declaration->canonical_identity) {
+        if (prefix.child(alias.name)
+            == forward->declaration->identity_path) {
           aliased = &alias.type;
         }
       }
     }
-    if (aliased != nullptr && !aliased->named_type.empty()
-        && aliased->named_type != forward->declaration->name) {
-      auto completed = resolve_name(aliased->named_type, *forward, entries);
+    const auto aliased_name =
+        aliased == nullptr ? support::ScopedName{} : named_type_name(*aliased);
+    if (!aliased_name.empty()
+        && aliased_name != support::scoped_name(forward->declaration->name)) {
+      auto completed = resolve_name(aliased_name, *forward, entries);
       if (completed.size() == 1U
           && !completed.front()->declaration->is_forward_declaration) {
-        type.named_type = aliased->named_type;
+        set_named_type(type, aliased_name);
         copy_systemverilog_type_spelling(type, *aliased);
         type.systemverilog_class_parameter_actuals =
             aliased->systemverilog_class_parameter_actuals;
@@ -336,8 +333,7 @@ void resolve_type(
     }
   }
   type.systemverilog_class_name = type.named_type;
-  type.systemverilog_class_declaration =
-      candidates.front()->declaration->canonical_identity;
+  set_class_declaration(type, candidates.front()->declaration->identity_path);
 }
 
 // Resolves the parameter and type-alias types of one scope; returns the
@@ -447,39 +443,40 @@ void resolve_declaration_types(
     }
   }
   if (declaration.base) {
-    const bool deferred_type_parameter =
-        declaration.base->name.find("::") == std::string::npos
-        && shadowed_types.contains(declaration.base->name);
+    const auto base_name = class_base_name(*declaration.base);
+    const bool deferred_type_parameter = !base_name.empty()
+        && !base_name.scoped() && shadowed_types.contains(base_name.last());
       if (!deferred_type_parameter
           && declaration.base->declaration_identity.empty()) {
-      auto candidates =
-          resolve_name(declaration.base->name, owner, entries);
+      auto candidates = resolve_name(base_name, owner, entries);
       // A typedef of a class or of a specialization names that class and
       // its parameter values (IEEE 1800-2017 8.13, 6.18).
       if (candidates.empty() && resolving_design != nullptr
-          && declaration.base->name.find("::") == std::string::npos) {
+          && !base_name.empty() && !base_name.scoped()) {
         const Type* aliased = nullptr;
         for (const auto& unit : resolving_design->units) {
           if (unit.language != Language::SystemVerilog2017) continue;
-          const auto prefix =
-              effective_library(unit.library) + "::" + unit.name + "::";
+          const support::ScopedName prefix{
+              {effective_library(unit.library), unit.name}};
           const bool lexical =
-              declaration.canonical_identity.starts_with(prefix)
+              (declaration.identity_path.scoped()
+                  && declaration.identity_path.starts_with(prefix))
               || (unit.systemverilog_compilation_unit_package
                   && unit.compilation_unit_identity
                       == owner.compilation_unit_identity);
           if (!lexical) continue;
           for (const auto& alias : unit.type_aliases) {
-            if (alias.name == declaration.base->name) {
+            if (alias.name == base_name.last()) {
               aliased = &alias.type;
             }
           }
         }
-        if (aliased != nullptr && !aliased->named_type.empty()
-            && aliased->named_type != declaration.base->name) {
-          candidates = resolve_name(aliased->named_type, owner, entries);
+        const auto aliased_name = aliased == nullptr
+            ? support::ScopedName{} : named_type_name(*aliased);
+        if (!aliased_name.empty() && aliased_name != base_name) {
+          candidates = resolve_name(aliased_name, owner, entries);
           if (candidates.size() == 1U) {
-            declaration.base->name = aliased->named_type;
+            set_class_base_name(*declaration.base, aliased_name);
             if (declaration.base->parameter_actuals.empty()) {
               for (const auto& actual :
                    aliased->systemverilog_class_parameter_actuals) {
@@ -512,8 +509,8 @@ void resolve_declaration_types(
                 + "' is ambiguous in lexical/import scope",
             declaration.base->span);
       } else {
-        declaration.base->declaration_identity =
-            candidates.front()->declaration->canonical_identity;
+        set_class_base_declaration(*declaration.base,
+            candidates.front()->declaration->identity_path);
       }
     }
     for (auto& actual : declaration.base->parameter_actuals) {
@@ -529,7 +526,7 @@ void resolve_declaration_types(
   }
   for (auto& extended : declaration.extended_interfaces) {
     auto candidates = extended.declaration_identity.empty()
-        ? resolve_name(extended.name, owner, entries)
+        ? resolve_name(class_base_name(extended), owner, entries)
         : std::vector<ClassEntry*> {};
     if (!extended.declaration_identity.empty()) {
       // A compiled package environment already selected this identity.
@@ -549,8 +546,8 @@ void resolve_declaration_types(
               + "' is ambiguous in lexical/import scope",
           extended.span);
     } else {
-      extended.declaration_identity =
-          candidates.front()->declaration->canonical_identity;
+      set_class_base_declaration(extended,
+          candidates.front()->declaration->identity_path);
     }
     for (auto& actual : extended.parameter_actuals) {
       if (actual.type_actual) {
@@ -565,7 +562,7 @@ void resolve_declaration_types(
   }
   for (auto& implemented : declaration.implemented_interfaces) {
     auto candidates = implemented.declaration_identity.empty()
-        ? resolve_name(implemented.name, owner, entries)
+        ? resolve_name(class_base_name(implemented), owner, entries)
         : std::vector<ClassEntry*> {};
     if (!implemented.declaration_identity.empty()) {
       // Imported class declarations remain in compiled HIR.
@@ -585,8 +582,8 @@ void resolve_declaration_types(
               + "' is ambiguous in lexical/import scope",
           implemented.span);
     } else {
-      implemented.declaration_identity =
-          candidates.front()->declaration->canonical_identity;
+      set_class_base_declaration(implemented,
+          candidates.front()->declaration->identity_path);
     }
     for (auto& actual : implemented.parameter_actuals) {
       if (actual.type_actual) {
@@ -778,7 +775,7 @@ void resolve_process_types(
 
 void resolve_generate_body_types(
     GenerateBody& body,
-    const std::string& scope_path,
+    const support::ScopedName& scope_path,
     ClassEntry& owner,
     std::vector<ClassEntry>& entries,
     const std::set<std::string>& inherited_shadowed_types,
@@ -787,7 +784,7 @@ void resolve_generate_body_types(
 template <typename Regions>
 void resolve_generate_region_types(
     Regions& regions,
-    const std::string& scope_path,
+    const support::ScopedName& scope_path,
     ClassEntry& owner,
     std::vector<ClassEntry>& entries,
     const std::set<std::string>& shadowed_types,
@@ -810,7 +807,7 @@ void resolve_generate_region_types(
 
 void resolve_generate_body_types(
     GenerateBody& body,
-    const std::string& scope_path,
+    const support::ScopedName& scope_path,
     ClassEntry& unit_owner,
     std::vector<ClassEntry>& entries,
     const std::set<std::string>& inherited_shadowed_types,
@@ -819,10 +816,10 @@ void resolve_generate_body_types(
   // through its enclosing generate blocks to the unit (IEEE 1800-2017
   // 27.3); the block's classes are identified under that scope path.
   SystemVerilogClassDeclaration lexical_owner;
-  lexical_owner.canonical_identity = unit_owner.declaration->canonical_identity;
-  if (!scope_path.empty()) {
-    lexical_owner.canonical_identity += "::" + scope_path;
-  }
+  lexical_owner.identity_path =
+      unit_owner.declaration->identity_path.joined(scope_path);
+  lexical_owner.canonical_identity =
+      support::spelled(lexical_owner.identity_path);
   ClassEntry owner{
       &lexical_owner,
       unit_owner.imports,
@@ -859,8 +856,10 @@ void resolve_unit_types(
     std::vector<ClassEntry>& entries,
     std::vector<Diagnostic>& diagnostics) {
   SystemVerilogClassDeclaration lexical_owner;
-  lexical_owner.canonical_identity = effective_library(unit.library)
-      + "::" + unit.name;
+  lexical_owner.identity_path =
+      support::ScopedName{{effective_library(unit.library), unit.name}};
+  lexical_owner.canonical_identity =
+      support::spelled(lexical_owner.identity_path);
   ClassEntry owner{
       &lexical_owner,
       &unit.systemverilog_imports,
@@ -894,7 +893,8 @@ void resolve_unit_types(
   }
   migrate_class_signals(unit.signals, unit.variables, diagnostics);
   resolve_generate_region_types(
-      unit.generate_regions, std::string{}, owner, entries, shadowed_types,
+      unit.generate_regions, support::ScopedName{}, owner, entries,
+      shadowed_types,
       diagnostics);
 }
 
@@ -921,7 +921,7 @@ bool resolve_systemverilog_classes(
       continue;
     }
     const auto library = effective_library(unit.library);
-    const auto prefix = library + "::" + unit.name;
+    const support::ScopedName prefix{{library, unit.name}};
     for (auto& declaration : unit.systemverilog_classes) {
       assign_class_identities(
           declaration,
@@ -936,12 +936,12 @@ bool resolve_systemverilog_classes(
     for_each_generate_class(
         unit,
         [&](SystemVerilogClassDeclaration& declaration,
-            const std::string& scope_path,
+            const support::ScopedName& scope_path,
             const std::string& branch) {
           const auto first = entries.size();
           assign_class_identities(
               declaration,
-              scope_path.empty() ? prefix : prefix + "::" + scope_path,
+              prefix.joined(scope_path),
               library,
               unit.compilation_unit_identity,
               &unit.systemverilog_imports,
@@ -953,36 +953,39 @@ bool resolve_systemverilog_classes(
   }
   for (auto& declaration : design.systemverilog_classes) {
     const auto library = effective_library(declaration.library);
-    std::string prefix = library + "::$unit";
+    // `$unit`, or `$unit@<unit>` for one of several compilation units: one
+    // identifier (no reader takes it apart).
+    std::string compilation_unit = "$unit";
     if (!declaration.compilation_unit_identity.empty()) {
-      prefix += "@" + declaration.compilation_unit_identity;
+      compilation_unit += "@" + declaration.compilation_unit_identity;
     }
     assign_class_identities(
         declaration,
-        prefix,
+        support::ScopedName{{library, std::move(compilation_unit)}},
         library,
         declaration.compilation_unit_identity,
         &declaration.compilation_unit_imports,
-        entries);
+        entries,
+        true);
   }
 
-  std::map<std::string, std::size_t> identities;
-  std::set<std::string> alias_identities;
+  std::map<std::pair<support::ScopedName, std::string>, std::size_t>
+      identities;
+  std::set<support::ScopedName> alias_identities;
   for (const auto& unit : design.units) {
     if (unit.language != Language::SystemVerilog2017) {
       continue;
     }
-    const auto prefix =
-        effective_library(unit.library) + "::" + unit.name;
+    const support::ScopedName prefix{
+        {effective_library(unit.library), unit.name}};
     for (const auto& alias : unit.type_aliases) {
-      alias_identities.insert(prefix + "::" + alias.name);
+      alias_identities.insert(prefix.child(alias.name));
     }
   }
   for (auto& entry : entries) {
     auto& declaration = *entry.declaration;
     if (declaration.is_forward_declaration
-        && !alias_identities.contains(
-            declaration.canonical_identity)) {
+        && !alias_identities.contains(declaration.identity_path)) {
       diagnose(
           diagnostics,
           "FSIM-SV-CLASS-001",
@@ -995,9 +998,9 @@ bool resolve_systemverilog_classes(
     // the uniqueness key.
     const auto branch = generate_branches.find(&declaration);
     if (!identities.emplace(
-             declaration.canonical_identity + '\n'
-                 + (branch == generate_branches.end()
-                         ? std::string{} : branch->second),
+             std::pair{declaration.identity_path,
+                 branch == generate_branches.end()
+                     ? std::string{} : branch->second},
              1U).second) {
       diagnose(
           diagnostics,
@@ -1025,7 +1028,7 @@ bool resolve_systemverilog_classes(
     }
   }
 
-  std::set<std::string> linked_definitions;
+  std::set<support::ScopedName> linked_definitions;
   std::vector<SystemVerilogClassMethod*> method_definitions;
   method_definitions.reserve(
       design.systemverilog_class_method_definitions.size());
@@ -1048,19 +1051,19 @@ bool resolve_systemverilog_classes(
   }
   for (auto* definition_pointer : method_definitions) {
     auto& definition = *definition_pointer;
-    const auto separator = definition.name.rfind("::");
-    if (separator == std::string::npos) {
+    // `C::m`, `p::C::m` (IEEE 1800-2023 8.24): the owner's identifiers and
+    // the method's.
+    if (!definition.name_path.scoped()) {
       continue;
     }
-    const auto owner_name = definition.name.substr(0, separator);
-    const auto method_name = definition.name.substr(separator + 2U);
+    const auto owner_name = definition.name_path.qualifier();
+    const auto& method_name = definition.name_path.last();
     std::vector<ClassEntry*> owners;
     for (auto& entry : entries) {
       if (entry.library == effective_library(definition.library)
           && entry.compilation_unit_identity
               == definition.compilation_unit_identity
-          && ends_with_scope(
-              entry.declaration->canonical_identity, owner_name)) {
+          && entry.declaration->identity_path.ends_with(owner_name)) {
         owners.push_back(&entry);
       }
     }
@@ -1069,7 +1072,7 @@ bool resolve_systemverilog_classes(
       diagnose(
           diagnostics,
           "FSIM-SV-CLASS-006",
-          "out-of-block method owner '" + owner_name
+          "out-of-block method owner '" + support::spelled(owner_name)
               + "' is missing or ambiguous",
           definition.span);
       continue;
@@ -1081,8 +1084,9 @@ bool resolve_systemverilog_classes(
           return method.name == method_name && method.is_extern
               && method.arguments.size() == definition.arguments.size();
         });
-    const auto canonical =
-        owners.front()->declaration->canonical_identity + "::" + method_name;
+    const auto canonical_path =
+        owners.front()->declaration->identity_path.child(method_name);
+    const auto canonical = support::spelled(canonical_path);
     if (prototype == methods.end()) {
       diagnose(
           diagnostics,
@@ -1092,7 +1096,7 @@ bool resolve_systemverilog_classes(
           definition.span);
       continue;
     }
-    if (!linked_definitions.insert(canonical).second) {
+    if (!linked_definitions.insert(canonical_path).second) {
       diagnose(
           diagnostics,
           "FSIM-SV-CLASS-008",
@@ -1119,8 +1123,7 @@ bool resolve_systemverilog_classes(
       std::optional<std::string> unscoped;
       const auto scan = [&](const auto& self, const Type& type) -> void {
         if (unscoped) return;
-        if (!type.named_type.empty()
-            && type.named_type.find("::") == std::string::npos
+        if (!type.named_type.empty() && !named_type_scoped(type)
             && class_member(type.named_type)) {
           unscoped = type.named_type;
           return;
@@ -1143,8 +1146,10 @@ bool resolve_systemverilog_classes(
             "FSIM-SV-CLASS-034",
             "the return type of out-of-block definition '" + canonical
                 + "' names '" + *unscoped + "', which class '"
-                + owner_class.name + "' declares; write '" + owner_class.name
-                + "::" + *unscoped + "' (IEEE 1800-2023 8.24)",
+                + owner_class.name + "' declares; write '"
+                + support::spelled(
+                    support::scoped_name(owner_class.name).child(*unscoped))
+                + "' (IEEE 1800-2023 8.24)",
             definition.return_type.named_type.empty()
                 ? definition.span
                 : definition.return_type.named_type_span);
@@ -1210,6 +1215,8 @@ bool resolve_systemverilog_classes(
     *prototype = definition;
     prototype->uvm_role = uvm_role;
     prototype->name = method_name;
+    prototype->name_path = {};
+    prototype->identity_path = canonical_path;
     prototype->canonical_identity = canonical;
     prototype->visibility = visibility;
     prototype->is_static = is_static;
@@ -1238,9 +1245,9 @@ bool resolve_systemverilog_classes(
 }
 
 std::shared_ptr<const Type> systemverilog_class_scope_owner(
-    const Type& selection, std::string declaration_identity) {
+    const Type& selection, const support::ScopedName& declaration_identity) {
   auto owner = selection;
-  owner.systemverilog_class_declaration = std::move(declaration_identity);
+  set_class_declaration(owner, declaration_identity);
   return std::make_shared<const Type>(std::move(owner));
 }
 
@@ -1249,10 +1256,10 @@ static Type class_specialization_type(
     const SourceSpan& span) {
   Type result;
   set_systemverilog_type_name(result, specialization.name);
-  result.named_type = specialization.name;
+  set_named_type(result, support::scoped_name(specialization.name));
   result.named_type_span = span;
   result.systemverilog_class_name = specialization.name;
-  result.systemverilog_class_declaration = specialization.declaration_identity;
+  set_class_declaration(result, specialization.declaration_identity);
   result.systemverilog_class_parameter_actuals
       = systemverilog_class_specialization_actuals(specialization, span);
   return result;

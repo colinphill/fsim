@@ -68,8 +68,9 @@ struct DpiTypeContext {
     std::function<std::optional<std::int64_t>(semantic::ExpressionId)>
         evaluate;
     // The value of a named constant (a parameter or local parameter) of
-    // the declaration's scope, for an unpacked dimension spelled in tokens.
-    std::function<std::optional<std::int64_t>(std::string_view)> constant;
+    // the declaration's scope, for an unpacked dimension spelled in tokens:
+    // `W`, or `p::W` by its identifiers (gate BE R5).
+    std::function<std::optional<std::int64_t>(const support::ScopedName&)> constant;
     // The C typedef name of an unpacked structure type, unique per
     // SystemVerilog typedef: typedefs of equal layout share one structure
     // type but keep their own C names. `naming` is the typedef the

@@ -278,6 +278,38 @@ struct ProcessOccurrence {
     std::optional<HierarchyScopeId> scope;
 };
 
+/// The assertion controls of one design process (IEEE 1800-2023 20.11;
+/// gate BE R5, F-BE-ASSERTSCOPE-DATA): the names of its control sites below
+/// the process's scope, by the site number its control reads carry, and the
+/// lists of its assertion control task calls, by the number their requests
+/// carry, resolved to scopes.
+struct ProcessAssertionControls {
+    struct Site {
+        // Its assertion type (Table 20-6) and directive type (Table 20-7).
+        std::uint32_t type{};
+        std::uint32_t directive{};
+        // The task or function and the named blocks between the process's
+        // scope and the assertion, outermost first; the assertion's label
+        // (empty for an unlabelled one).
+        std::vector<std::string> blocks;
+        std::string label;
+    };
+    struct Item {
+        // The scopes the item is resolved from, nearest first (23.8).
+        std::vector<HierarchyScopeId> bases;
+        // The components below a base: named blocks, a task or function,
+        // an assertion's label.
+        std::vector<std::string> names;
+        // The item as written, for messages.
+        std::string text;
+    };
+    ProcessOccurrenceId process;
+    // The process's own name in its scope (a concurrent assertion's label).
+    std::string process_name;
+    std::vector<Site> sites;
+    std::vector<std::vector<Item>> lists;
+};
+
 struct Conversion {
     ConversionId id;
     ConversionKind kind{ConversionKind::ordinal_alias};
@@ -335,6 +367,8 @@ public:
     conversions() const noexcept;
     [[nodiscard]] const std::vector<Boundary>& boundaries() const noexcept;
     [[nodiscard]] const std::vector<HierarchyScope>& scopes() const noexcept;
+    [[nodiscard]] const std::vector<ProcessAssertionControls>&
+    assertion_controls() const noexcept;
 
     HierarchyPathId& mutable_top() noexcept;
     std::vector<HierarchyPathId>& mutable_roots() noexcept;
@@ -349,6 +383,7 @@ public:
     std::vector<Conversion>& mutable_conversions() noexcept;
     std::vector<Boundary>& mutable_boundaries() noexcept;
     std::vector<HierarchyScope>& mutable_scopes() noexcept;
+    std::vector<ProcessAssertionControls>& mutable_assertion_controls() noexcept;
 
     /// Validate dense IDs and every internal DesignIR relationship.
     [[nodiscard]] bool valid() const noexcept;
@@ -372,6 +407,7 @@ private:
     std::vector<Conversion> conversions_;
     std::vector<Boundary> boundaries_;
     std::vector<HierarchyScope> scopes_;
+    std::vector<ProcessAssertionControls> assertion_controls_;
 };
 
 } // namespace fsim::semantic::design

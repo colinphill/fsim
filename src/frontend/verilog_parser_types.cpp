@@ -240,7 +240,7 @@ Type VerilogParser::parse_systemverilog_aggregate_type(bool* const complete)
         if (!width && !member.nested_types.empty()
             && !member.nested_types.front().named_type.empty()) {
             const auto named = packed_typedef_types_.find(
-                member.nested_types.front().named_type);
+                named_type_name(member.nested_types.front()));
             if (named != packed_typedef_types_.end()) {
                 width = named->second.width();
             }
@@ -281,7 +281,7 @@ Type VerilogParser::parse_systemverilog_aggregate_type(bool* const complete)
                 auto width = member.width();
                 if (!width && !member.nested_types.empty()) {
                     const auto named = packed_typedef_types_.find(
-                        member.nested_types.front().named_type);
+                        named_type_name(member.nested_types.front()));
                     if (named != packed_typedef_types_.end()) {
                         width = named->second.width();
                     }
@@ -341,7 +341,7 @@ Type VerilogParser::parse_systemverilog_enum_type(
         // A base typedef already known as an integral type supplies the
         // enumeration's representation directly (6.19); otherwise the name
         // is resolved, and its legality checked, during elaboration.
-        const auto known = packed_typedef_types_.find(type.named_type);
+        const auto known = packed_typedef_types_.find(named_type_name(type));
         if (known != packed_typedef_types_.end()
             && !at(TokenKind::LeftBracket)
             && known->second.named_type.empty()
@@ -353,8 +353,8 @@ Type VerilogParser::parse_systemverilog_enum_type(
                 || known->second.domain == ValueDomain::Integer)) {
             type = known->second;
         } else {
-            type.systemverilog_enum_base_type = std::move(type.named_type);
-            type.named_type.clear();
+            type.systemverilog_enum_base_type = named_type_name(type);
+            set_named_type(type, { });
         }
         // enum_base_type ::= type_identifier [packed_dimension] (6.19).
         if (at(TokenKind::LeftBracket)) {
@@ -491,8 +491,8 @@ std::optional<Type> VerilogParser::parse_named_packed_array_type()
         return std::nullopt;
     }
     const auto found = packed_typedef_types_.find(qualified
-            ? current().text + "::" + current(2).text
-            : current().text);
+            ? support::ScopedName { { current().text, current(2).text } }
+            : support::scoped_name(current().text));
     if (found == packed_typedef_types_.end()) {
         return std::nullopt;
     }
@@ -522,14 +522,15 @@ std::optional<Type> VerilogParser::parse_named_packed_array_type()
                 element.systemverilog_builtin))) {
         return std::nullopt;
     }
-    const auto over = qualified ? current().text + "::" + current(2).text
-                                : current().text;
+    auto over = qualified
+        ? support::ScopedName { { current().text, current(2).text } }
+        : support::scoped_name(current().text);
     if (qualified) {
         index_ += 2U;
     }
     const auto name = advance();
     auto result = packed_array_of_type(std::move(element), name.span);
-    result.systemverilog_packed_over = over;
+    result.systemverilog_packed_over = std::move(over);
     return result;
 }
 
@@ -756,7 +757,7 @@ void VerilogParser::parse_typedef(
         type = parse_named_type();
         // A typedef of a structure or union typedef of this unit takes the
         // aggregate's own description (IEEE 1800-2017 6.18).
-        if (type.named_type.find("::") == std::string::npos) {
+        if (!named_type_scoped(type)) {
             const auto aliased = std::ranges::find(unit.type_aliases,
                 type.named_type, &TypeAliasDeclaration::name);
             if (aliased != unit.type_aliases.end()
@@ -764,7 +765,7 @@ void VerilogParser::parse_typedef(
                 // A packed array of an aggregate keeps the typedef whose
                 // shape it copies, for the VPI typespec chain (IEEE
                 // 1800-2023 37.25 details 1, 8).
-                auto over = std::move(type.named_type);
+                auto over = named_type_name(type);
                 const auto over_span = type.named_type_span;
                 const auto over_order = type.systemverilog_source_order;
                 type = aliased->type;
@@ -773,7 +774,7 @@ void VerilogParser::parse_typedef(
                 } else {
                     // The typedef renames the aggregate (6.18): it keeps
                     // the name it selects.
-                    type.named_type = std::move(over);
+                    set_named_type(type, over);
                     type.named_type_span = over_span;
                     type.systemverilog_source_order = over_order;
                 }
@@ -849,10 +850,11 @@ void VerilogParser::parse_typedef(
             "duplicate typedef declaration '" + name.text + "'");
         return;
     }
-    packed_typedef_types_.insert_or_assign(name.text, type);
+    packed_typedef_types_.insert_or_assign(
+        support::scoped_name(name.text), type);
     if (unit.kind == UnitKind::SystemVerilogPackage) {
         packed_typedef_types_.insert_or_assign(
-            unit.name + "::" + name.text, type);
+            support::ScopedName { { unit.name, name.text } }, type);
     }
     unit.type_aliases.push_back({ name.text,
         std::move(type),
@@ -915,23 +917,22 @@ void VerilogParser::parse_nettype(
 {
     auto type = parse_parameter_type();
     const auto name = expect_identifier("nettype name");
-    std::string resolution_function;
+    support::ScopedName resolution_path;
     if (match_keyword("with")) {
         const auto first = expect_identifier("nettype resolution function");
-        resolution_function = first.text;
-        bool qualified = false;
+        resolution_path.components.push_back(first.text);
         while (match(TokenKind::Scope)) {
-            qualified = true;
-            resolution_function += "::";
-            resolution_function += expect_identifier(
+            resolution_path.components.push_back(expect_identifier(
                 "selected nettype resolution function")
-                                       .text;
+                                                     .text);
         }
-        if (!qualified
+        if (!resolution_path.scoped()
             && unit.kind == UnitKind::SystemVerilogPackage) {
-            resolution_function = unit.name + "::" + resolution_function;
+            resolution_path.components.insert(
+                resolution_path.components.begin(), unit.name);
         }
     }
+    auto resolution_function = support::spelled(resolution_path);
     expect(
         TokenKind::Semicolon,
         "';' after nettype declaration",
@@ -971,6 +972,8 @@ void VerilogParser::parse_nettype(
         false
     };
     declaration.systemverilog_resolution_function = std::move(resolution_function);
+    declaration.systemverilog_resolution_function_path
+        = std::move(resolution_path);
     unit.type_aliases.push_back(std::move(declaration));
 }
 
@@ -1365,7 +1368,8 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
                         std::nullopt,
                         false
                     };
-                    index_type.named_type = left.text;
+                    // `[p::key_t]`: the parser's identifiers (gate BE R5).
+                    set_named_type(index_type, expression_scope_path(left));
                     index_type.named_type_span = left.span;
                     container.associative_index_type = std::make_shared<Type>(std::move(index_type));
                 } else if (left.kind != ExpressionKind::IntegerLiteral

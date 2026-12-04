@@ -2,6 +2,7 @@
 #include "fsim/runtime/packed_value.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <bit>
 #include <exception>
@@ -1077,6 +1078,23 @@ void PackedLogic4::ensure_unique_wide()
         return;
     }
     wide_storage() = std::make_shared<WideStorage>(*wide_storage());
+}
+
+std::uint64_t PackedLogic4::next_wide_storage_serial() noexcept
+{
+    static std::atomic<std::uint64_t> next { 1U };
+    return next.fetch_add(1U, std::memory_order_relaxed);
+}
+
+std::uint64_t PackedLogic4::owned_plane_serial() const noexcept
+{
+    // Inline planes live in the value itself; live-slot and snapshot planes
+    // are overwritten in place by assignment (copy_assign_slow).
+    if (uses_inline_storage() || has_external_planes() || plane_snapshot_
+        || !wide_storage()) {
+        return 0U;
+    }
+    return wide_storage()->serial;
 }
 
 bool PackedLogic4::try_assign_wide_logic4_word_planes_noalloc(

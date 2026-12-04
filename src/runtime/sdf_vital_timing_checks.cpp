@@ -116,7 +116,8 @@ namespace {
                 source.before_check_ticks[index]);
             const auto effective_limit = static_cast<std::uint64_t>(
                 *value->effective_check_ticks);
-            if (operation->limits[index] != source_limit) {
+            if (operation->limits[index]
+                != source.before_check_ticks[index]) {
                 diagnose(diagnostics, "FSIM-SDF-VITAL-CHECK-002",
                     "SDF VITAL timing-check source limit no longer matches its call",
                     source.source);
@@ -124,7 +125,7 @@ namespace {
             }
             scheduled.source_limits[index] = source_limit;
             scheduled.effective_limits[index] = effective_limit;
-            operation->limits[index] = effective_limit;
+            operation->limits[index] = *value->effective_check_ticks;
         }
         scheduled.check_enabled = operation->check_enabled;
         scheduled.enables = operation->enables;

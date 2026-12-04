@@ -21,6 +21,15 @@
 #include <unordered_set>
 
 namespace fsim::elaboration {
+
+bool hir_vhdl_call_text_unmarked(const std::string_view text)
+{
+    if (semantic::lookup_verify_enabled() && text.starts_with('@')) {
+        semantic::lookup_mismatch("hir_vhdl_call_text_unmarked");
+    }
+    return true;
+}
+
 namespace {
 
     using semantic::vhdl::ElementConstraint;
@@ -557,6 +566,34 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
             object = metadata_shape<HirVhdlShape>(layout);
         }
     }
+    // An object of O'SUBTYPE where O is of a formal generic type: in the
+    // 4.4 / 4.9 copy the actual's subtype leaves index ranges open, which
+    // are O's (IEEE 1076-2019 16.2.2: O'SUBTYPE is fully constrained). O is
+    // the copy's object analysis recorded (object_subtype_prefix).
+    if (!formal && (!object.complete() || object.ranges.empty())) {
+        const auto declared = specialized_hir_unit_ != nullptr
+            ? specialized_hir_unit_->find_declaration(declaration)
+            : std::nullopt;
+        const auto* prefix = declared && declared->vhdl != nullptr
+                && declared->vhdl->subtype
+                && declared->vhdl->subtype->object_subtype_prefix
+            ? &*declared->vhdl->subtype->object_subtype_prefix
+            : nullptr;
+        if (prefix != nullptr && prefix->selected
+            && *prefix->selected != declaration) {
+            if (auto shape
+                = hir_vhdl_object_shape(*prefix->selected, hir_process_scope_);
+                shape && shape->complete()
+                && shape->ranges.size() == dimensions) {
+                if (object.ranges.empty()) {
+                    object = std::move(*shape);
+                } else {
+                    complete_shape(object, *shape);
+                }
+                return object;
+            }
+        }
+    }
     // A constant whose subtype leaves index ranges open takes them from its
     // initial value (IEEE 1076-2008 6.4.2.2), as do signals and variables
     // in VHDL-2019 (6.4.2.3, 6.4.2.4).
@@ -655,8 +692,10 @@ bool Lowerer::hir_vhdl_null_value(
     if (!value || value->vhdl == nullptr) {
         return false;
     }
+    // A null string literal by its value, however it is written ("", %%,
+    // X"", 15.7, 15.8), never by its spelling (NGF 64).
     if (value->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal) {
-        return value->vhdl->text == "\"\"";
+        return value->vhdl->decoded_string && value->vhdl->decoded_string->empty();
     }
     // An aggregate whose named choices are all static null ranges has no
     // elements (IEEE 1076-2008 9.3.3.3).
@@ -908,11 +947,21 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
             && source.operands.size() == 2U);
     // A function call, with or without actuals, has its result's shape
     // (IEEE 1076-2008 10.13).
+    // An attribute name (16.2) is no function call: typing's record
+    // (predefined attribute, attribute interpretation), never a `'` in the
+    // call's text (NGF 64).
+    const bool attribute_call = source.predefined_attribute
+        || source.interpretation == semantic::vhdl::Interpretation::attribute;
+    if (semantic::lookup_verify_enabled() && source.kind == Kind::call
+        && source.text.find('\'') != std::string::npos && !attribute_call
+        && source.marker != support::ExpressionMarker::vhdl_qualified) {
+        semantic::lookup_mismatch("hir_vhdl_shape function_call attribute text");
+    }
     const bool function_call
         = (source.kind == Kind::call
               && source.marker == support::ExpressionMarker::none
-              && !source.text.starts_with('@')
-              && source.text.find('\'') == std::string::npos
+              && hir_vhdl_call_text_unmarked(source.text)
+              && !attribute_call
               && source.marker != support::ExpressionMarker::vhdl_qualified)
         || (source.kind == Kind::name && hir_vhdl_function_name(expression_id));
     const auto function_result = function_call

@@ -301,7 +301,6 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         vhdl_direction(input.direction),
         input.default_value);
     declaration(id).linkage = input.vhdl_linkage;
-    declaration(id).formal_conversion_signal = input.vhdl_formal_conversion_signal;
     declaration(id).guarded_kind = input.vhdl_guarded_kind;
     attach_interface_view(id, input, scope);
     return id;
@@ -479,6 +478,39 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
             output.kind = vh::AssociationKind::expression;
             output.expression = expression(input.value, scope, parent);
             break;
+        }
+        // `f(s) => d` parses as the individual-association group of a
+        // formal `f`, the same as `p(3 downto 2) => a(3 downto 2)` (IEEE
+        // 1076-2019 6.5.7.1): whether `f` converts the port `s` is known
+        // once the entity, component or block is (name analysis marks the
+        // association). The call `f(s)` the conversion lowers is built with
+        // the group, one per element whose choice is a simple name, in the
+        // port map of an instance, a binding indication or a block alike.
+        const auto& group = input.value;
+        if (input.port && input.kind == frontend::PortActualKind::Expression
+            && group.kind == frontend::ExpressionKind::Aggregate
+            && group.marker == support::ExpressionMarker::vhdl_formal_subelements
+            && !group.operands.empty()
+            && group.aggregate_choice_expressions.size() == group.operands.size()) {
+            std::vector<semantic::ExpressionId> calls;
+            for (const auto& choices : group.aggregate_choice_expressions) {
+                if (choices.size() != 1U
+                    || choices.front().kind != frontend::ExpressionKind::Identifier) {
+                    calls.clear();
+                    break;
+                }
+                const frontend::Expression call {
+                    frontend::ExpressionKind::Call, *input.port,
+                    { choices.front() }, input.span
+                };
+                const auto id = expression(call, scope, parent);
+                if (!id) {
+                    calls.clear();
+                    break;
+                }
+                calls.push_back(*id);
+            }
+            output.formal_conversion_calls = std::move(calls);
         }
         result.push_back(std::move(output));
     }
@@ -852,47 +884,6 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         input.configuration_name, input.span, scope);
     output.generic_map = associations(input.generic_map, scope, parent);
     output.port_map = associations(input.port_map, scope, parent);
-    // `f(s) => d` parses as the individual-association group of a formal
-    // `f`, the same as `p(3 downto 2) => a(3 downto 2)` (IEEE 1076-2019
-    // 6.5.7.1): whether `f` converts the entity port `s` is known once the
-    // entity is. The call `f(s)` the conversion lowers is built with the
-    // group, one per element whose choice is a simple name; name analysis
-    // marks the association.
-    for (std::size_t index = 0;
-         index < input.port_map.size() && index < output.port_map.size();
-         ++index) {
-        const auto& connection = input.port_map[index];
-        const auto& group = connection.value;
-        if (!connection.port
-            || connection.kind != frontend::PortActualKind::Expression
-            || group.kind != frontend::ExpressionKind::Aggregate
-            || group.marker
-                != support::ExpressionMarker::vhdl_formal_subelements
-            || group.operands.empty()
-            || group.aggregate_choice_expressions.size()
-                != group.operands.size()) {
-            continue;
-        }
-        std::vector<semantic::ExpressionId> calls;
-        for (const auto& choices : group.aggregate_choice_expressions) {
-            if (choices.size() != 1U
-                || choices.front().kind != frontend::ExpressionKind::Identifier) {
-                calls.clear();
-                break;
-            }
-            const frontend::Expression call {
-                frontend::ExpressionKind::Call, *connection.port,
-                { choices.front() }, connection.span
-            };
-            const auto id = expression(call, scope, parent);
-            if (!id) {
-                calls.clear();
-                break;
-            }
-            calls.push_back(*id);
-        }
-        output.port_map[index].formal_conversion_calls = std::move(calls);
-    }
     output.source = source(input.span);
     return output;
 }
@@ -1210,7 +1201,8 @@ void VhdlHirBuilder::add_generate_body(
 [[nodiscard]] vh::GenerateRegion VhdlHirBuilder::add_generate(
     const frontend::GenerateRegion& input,
     const semantic::ScopeId parent_scope,
-    const semantic::OriginId parent_origin)
+    const semantic::OriginId parent_origin,
+    const bool alternative_region)
 {
     const auto label = !input.then_scope.empty()
         ? input.then_scope
@@ -1229,7 +1221,9 @@ void VhdlHirBuilder::add_generate_body(
     output.declaration = declaration_id;
     output.scope = nested_scope(
         parent_scope, label, declaration_source, declaration_origin,
-        semantic::ScopeRole::named, input.vhdl_label_spelling);
+        alternative_region ? semantic::ScopeRole::generate_alternative
+                    : semantic::ScopeRole::named,
+        input.vhdl_label_spelling);
     switch (input.kind) {
     case frontend::GenerateKind::StaticBlock:
         output.kind = vh::GenerateKind::block;
@@ -1245,7 +1239,11 @@ void VhdlHirBuilder::add_generate_body(
         break;
     }
     output.label = input.then_scope;
-    output.alternative_label = input.else_scope;
+    // The alternative label written for this region's alternative (the
+    // then branch of an if or elsif region, the else part, a case
+    // alternative), which a block configuration names (IEEE 1076-2008 11.8,
+    // 3.4.2); empty when none is written.
+    output.alternative_label = input.vhdl_alternative_label;
     output.iterator = input.variable;
     if (output.kind == vh::GenerateKind::iterative && !input.variable.empty()) {
         output.parameter = add_generate_parameter(input.variable,
@@ -1305,17 +1303,24 @@ void VhdlHirBuilder::add_generate_body(
         || !input.else_body.constants.empty()
         || !input.else_body.signals.empty()
         || !input.else_body.generate_regions.empty()) {
+        // The else region is an alternative of this statement (11.8), named
+        // by its label (14.5.3): an elsif branch is that region itself, not
+        // a generate nested in an else branch.
+        const bool elsif = input.else_body.generate_regions.size() == 1U
+            && input.else_body.generate_regions.front().vhdl_elsif;
         frontend::GenerateRegion synthetic;
-        synthetic.kind = frontend::GenerateKind::StaticBlock;
-        synthetic.then_scope = input.else_scope.empty()
-            ? label + ".else"
-            : input.else_scope;
-        if (synthetic.then_scope == input.then_scope) {
+        if (!elsif) {
+            synthetic.kind = frontend::GenerateKind::StaticBlock;
+            synthetic.then_scope = label;
             synthetic.vhdl_label_spelling = input.vhdl_label_spelling;
+            synthetic.then_body = input.else_body;
+            synthetic.span = input.span;
+            synthetic.vhdl_alternative_label
+                = input.vhdl_else_alternative_label;
         }
-        synthetic.then_body = input.else_body;
-        synthetic.span = input.span;
-        auto else_region = add_generate(synthetic, output.scope, declaration_origin);
+        auto else_region = add_generate(
+            elsif ? input.else_body.generate_regions.front() : synthetic,
+            output.scope, declaration_origin, true);
         else_region.else_branch = true;
         output.nested.push_back(std::move(else_region));
     }
@@ -1340,16 +1345,17 @@ void VhdlHirBuilder::add_generate_body(
                 source(input_choice.span) });
         }
         output.alternatives.push_back(std::move(retained));
+        // The alternative's region, named by the generate statement's label
+        // (14.5.3): the alternative label stays on `retained`.
         frontend::GenerateRegion synthetic;
         synthetic.kind = frontend::GenerateKind::StaticBlock;
-        synthetic.then_scope = alternative.scope.empty()
-            ? label + ".alternative"
-            : alternative.scope;
-        synthetic.vhdl_label_spelling = alternative.vhdl_scope_spelling;
+        synthetic.then_scope = label;
+        synthetic.vhdl_label_spelling = input.vhdl_label_spelling;
         synthetic.then_body = alternative.body;
         synthetic.span = alternative.span;
+        synthetic.vhdl_alternative_label = alternative.vhdl_alternative_label;
         output.nested.push_back(add_generate(
-            synthetic, output.scope, declaration_origin));
+            synthetic, output.scope, declaration_origin, true));
     }
     declaration(declaration_id).children = output.declarations;
     return output;

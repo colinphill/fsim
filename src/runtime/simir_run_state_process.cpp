@@ -47,8 +47,6 @@ constexpr std::uint8_t kind_static = 1U;
 constexpr std::uint8_t kind_fork_child = 2U;
 constexpr std::uint8_t kind_driver_owner = 3U;
 
-constexpr std::string_view driver_owner_tag { ".$driver_owner[" };
-
 struct Tables {
     SharedTable<ProcessFrame> frames;
     SharedTable<CallableFrame> contexts;
@@ -318,20 +316,9 @@ void state_io(RunStateArchive& ar, ProcessState& state, Tables& tables)
     cold_io(ar, state.cold(), tables);
 }
 
-[[nodiscard]] std::optional<ProcessId> owner_model(Impl& impl, const ProcessState& state)
+[[nodiscard]] std::optional<ProcessId> owner_model(const ProcessState& state)
 {
-    const auto& name = state.program().name();
-    const auto at = name.rfind(driver_owner_tag);
-    if (at == std::string::npos) {
-        return std::nullopt;
-    }
-    const auto model_name = name.substr(0U, at);
-    for (ProcessId id = 0U; id < impl.processes.size(); ++id) {
-        if (id != state.id && impl.processes.program_view(id).name() == model_name) {
-            return id;
-        }
-    }
-    return std::nullopt;
+    return state.cold().driver_owner_model;
 }
 
 /// Whether the running table already holds the dynamic process the image
@@ -348,7 +335,7 @@ void state_io(RunStateArchive& ar, ProcessState& state, Tables& tables)
         return state->cold().fork_parent == link
             && state->cold().fork_site.value_or(0U) == site;
     }
-    return !state->cold().fork_parent && owner_model(impl, *state) == link;
+    return !state->cold().fork_parent && owner_model(*state) == link;
 }
 
 /// Creates a process that the saved run made after start.
@@ -388,7 +375,7 @@ bool create_dynamic(Impl& impl, const std::uint8_t kind, const ProcessId id,
         impl.register_static_sensitivity_cohort(id);
         return true;
     }
-    child.cold().inherit_driver_owner_program(source.cold(), id);
+    child.cold().inherit_driver_owner_program(source.cold(), parent_or_model, id);
     child.cold().design_process = source.cold().design_process;
     child.cold().program_storage().instance_program.name = name;
     if (replace) {
@@ -421,7 +408,7 @@ void chunk_io(RunStateArchive& ar, Impl& impl, Tables& tables,
                 link = *state->cold().fork_parent;
                 site = state->cold().fork_site.value_or(0U);
                 name = state->program().name();
-            } else if (const auto model = owner_model(impl, *state)) {
+            } else if (const auto model = owner_model(*state)) {
                 kind = kind_driver_owner;
                 link = *model;
                 name = state->program().name();

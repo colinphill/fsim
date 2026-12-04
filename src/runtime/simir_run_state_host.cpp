@@ -221,6 +221,8 @@ void signals_io(RunStateArchive& ar, Impl& impl)
     if (ar.loading() && ar.ok()) {
         // The kernel's flat copy of the sampled values follows them.
         impl.refresh_sampled_value_words();
+        // Values loaded are other storage: no ranged commit record holds.
+        impl.ranged_signal_commits.clear();
         // A compiled member's clocked read names its ring's planned start
         // (KOp::sva_sampled_load); a ring the saved run moved (a deeper
         // history allocated late) would read stale words.
@@ -672,6 +674,63 @@ void audit_host(const Impl& impl, const Findings& findings)
     FSIM_RS_IDLE("interp.pending_update", flags);
 }
 
+namespace {
+
+// The driver owner processes and drivers a foreign interface created
+// (vhpi_create, IEEE 1076-2019 23.6) as the plan steps that made them. The
+// image holds the processes and drivers themselves; a run restored from it
+// journals the steps as the saved run did, so a reset's twin makes them again
+// (replay_foreign_structure_onto, 20.9 c, d) instead of refusing the reset.
+// Each step: kind (0 owner, 1 driver), made after start, the owner's model
+// process or the driver's signal, and the owner.
+using ForeignPlanSteps = std::vector<
+    std::tuple<std::uint8_t, std::uint8_t, std::uint32_t, std::uint32_t>>;
+
+[[nodiscard]] ForeignPlanSteps foreign_plan_steps(const Impl& impl)
+{
+    using Kind = Impl::PlanStep::Kind;
+    ForeignPlanSteps steps;
+    for (const auto& step : impl.plan_journal) {
+        const std::uint8_t after = step.after_start ? 1U : 0U;
+        if (step.kind == Kind::foreign_driver_owner) {
+            steps.emplace_back(0U, after, step.foreign_model, step.foreign_owner);
+        } else if (step.kind == Kind::foreign_driver && !step.signals.empty()) {
+            steps.emplace_back(1U, after, step.signals.front(), step.foreign_owner);
+        }
+    }
+    return steps;
+}
+
+void foreign_plan_io(RunStateArchive& ar, Impl& impl)
+{
+    auto steps = ar.saving() ? foreign_plan_steps(impl) : ForeignPlanSteps { };
+    ar.io(steps);
+    if (!ar.loading() || !ar.ok()) {
+        return;
+    }
+    using Kind = Impl::PlanStep::Kind;
+    for (const auto& [kind, after, first, owner] : steps) {
+        if (kind > 1U || owner >= impl.processes.size()
+            || (kind == 0U && first >= impl.processes.size())) {
+            ar.fail("foreign plan: a step names no process of the image");
+            return;
+        }
+        Impl::PlanStep step;
+        step.after_start = after != 0U;
+        step.foreign_owner = owner;
+        if (kind == 0U) {
+            step.kind = Kind::foreign_driver_owner;
+            step.foreign_model = first;
+        } else {
+            step.kind = Kind::foreign_driver;
+            step.signals.push_back(first);
+        }
+        impl.plan_journal.push_back(std::move(step));
+    }
+}
+
+}  // namespace
+
 bool save_host(Impl& impl, RunStateImage& image, std::vector<std::string>& errors)
 {
     // Values the native publication path keeps only in the direct planes
@@ -689,6 +748,12 @@ bool save_host(Impl& impl, RunStateImage& image, std::vector<std::string>& error
              [&](RunStateArchive& ar) { objects_io(ar, impl); }, errors) && ok;
     ok = save_section(image, "host.pending", host_version,
              [&](RunStateArchive& ar) { pending_io(ar, impl); }, errors) && ok;
+    if (!foreign_plan_steps(impl).empty()) {
+        ok = save_section(image, "host.foreign_plan", foreign_plan_version,
+                 [&](RunStateArchive& ar) { foreign_plan_io(ar, impl); },
+                 errors)
+            && ok;
+    }
     return ok;
 }
 
@@ -704,6 +769,11 @@ bool restore_host(Impl& impl, const RunStateImage& image,
                    [&](RunStateArchive& ar) { objects_io(ar, impl); }, errors);
     ok = ok && load_section(image, "host.pending", host_version,
                    [&](RunStateArchive& ar) { pending_io(ar, impl); }, errors);
+    // Restored after the process sections, whose processes the steps name.
+    if (ok && image.find("host.foreign_plan") != nullptr) {
+        ok = load_section(image, "host.foreign_plan", foreign_plan_version,
+            [&](RunStateArchive& ar) { foreign_plan_io(ar, impl); }, errors);
+    }
     if (ok) {
         rebuild_derived(impl);
     }

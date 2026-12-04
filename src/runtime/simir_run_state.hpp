@@ -58,6 +58,8 @@ inline constexpr std::uint32_t scheduler_version = 1U;
 inline constexpr std::uint32_t host_version = 6U;
 inline constexpr std::uint32_t process_version = 2U;
 inline constexpr std::uint32_t kernel_version = 9U;
+/// "host.foreign_plan": the structure a foreign interface made.
+inline constexpr std::uint32_t foreign_plan_version = 1U;
 
 /// Processes per "host.processes.<n>" section (the unit $incsave compares).
 inline constexpr std::size_t process_chunk = 4096U;

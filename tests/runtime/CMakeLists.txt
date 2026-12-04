@@ -1178,6 +1178,18 @@ fsim_add_foreign_conformance_test(
   vpi-sdf-hier-event vpi foreign_vpi_sdf_hier_event.sv
   foreign_vpi_sdf_hier_event.expected "" fsim_foreign_vpi_hier_event_plugin ""
   OFF "" SDF foreign_vpi_sdf_hier_event.sdf)
+# The delays VPI reads for a port and its bits after SDF PORT records of the
+# port and of some of its bits, which apply in order (IEEE 1364-2005 16.3).
+add_library(fsim_foreign_vpi_sdf_port_bits_plugin SHARED
+  foreign_vpi_sdf_port_bits_plugin.c)
+fsim_configure_library(fsim_foreign_vpi_sdf_port_bits_plugin)
+target_link_libraries(fsim_foreign_vpi_sdf_port_bits_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vpi_sdf_port_bits_plugin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vpi-sdf-port-bits vpi foreign_vpi_sdf_port_bits.sv
+  foreign_vpi_sdf_port_bits.expected "" fsim_foreign_vpi_sdf_port_bits_plugin
+  "" OFF "" SDF foreign_vpi_sdf_port_bits.sdf)
 # A module input port delay put on a port no SDF annotation split: the first
 # put splits the port's net at a safe point, the second retimes the copy (IEEE
 # 1800-2023 38.32, IEEE 1364-2005 16.2.4), on a port and on a port bit.
@@ -3836,6 +3848,9 @@ foreach(FSIM_ENGINE IN ITEMS v4 interpreter)
       "gate.state=${FSIM_SAVE_RESTART_FIXTURES}/save_restart_gate_split.restart.expected")
   fsim_add_save_restart_test(reset-gate-split ${FSIM_ENGINE}
     reset_gate_split.sv reset_gate_split.expected TRACE_ONLY
+    COMMON_ARGS --vpi $<TARGET_FILE:fsim_foreign_vpi_save_gate_plugin>)
+  fsim_add_save_restart_test(reset-gate-slotted ${FSIM_ENGINE}
+    reset_gate_slotted.sv reset_gate_slotted.expected TRACE_ONLY
     COMMON_ARGS --vpi $<TARGET_FILE:fsim_foreign_vpi_save_gate_plugin>)
   fsim_add_save_restart_test(sva-attempts ${FSIM_ENGINE}
     save_restart_sva.sv save_restart_sva.expected

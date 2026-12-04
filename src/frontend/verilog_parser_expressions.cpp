@@ -29,7 +29,7 @@ std::string class_actual_type_spelling(const Type& type)
         return type.spelling;
     }
     if (type.systemverilog_class_parameter_actuals.empty()
-        || type.named_type.find("::") != std::string::npos) {
+        || named_type_scoped(type)) {
         return type.named_type;
     }
     auto spelling = type.named_type + "#(";
@@ -394,8 +394,8 @@ Expression VerilogParser::parse_lvalue()
                 expression.name_components.push_back({ selected.text,
                     separator.kind == TokenKind::Scope });
             }
-            expression.text += separator.kind == TokenKind::Scope ? "::" : ".";
-            expression.text += selected.text;
+            support::append_selected(expression.text, selected.text,
+                separator.kind == TokenKind::Scope);
             expression.span = cover(expression.span, selected.span);
         } else if (match(TokenKind::LeftBracket)) {
             Expression first = parse_expression();
@@ -1079,6 +1079,14 @@ Expression VerilogParser::parse_primary_impl()
         const auto name = advance();
         std::string canonical = name.text;
         std::vector<NameComponent> components { { name.text, false } };
+        // The identifiers read so far (`canonical` also spells actuals).
+        const auto written_path = [&] {
+            support::ScopedName path;
+            for (const auto& component : components) {
+                path.components.push_back(component.name);
+            }
+            return path;
+        };
         // `C#(args)` names a class specialization, also inside a scope
         // chain (`P::C#(args)::member`, IEEE 1800-2017 8.25.1).
         // The parsed actuals of the last `#(...)` in the chain.
@@ -1090,7 +1098,7 @@ Expression VerilogParser::parse_primary_impl()
             Instance actual_owner;
             parse_parameter_overrides(actual_owner, previous());
             auto selected = std::make_shared<Type>();
-            selected->named_type = canonical;
+            set_named_type(*selected, written_path());
             canonical += "#(";
             for (std::size_t index = 0;
                 index < actual_owner.parameter_overrides.size(); ++index) {
@@ -1127,8 +1135,8 @@ Expression VerilogParser::parse_primary_impl()
         };
         append_specialization();
         while (match(TokenKind::Scope)) {
-            canonical += "::";
-            const bool standard_member = canonical == "std::"
+            const bool standard_member = components.size() == 1U
+                && components.front().name == "std"
                 && at(TokenKind::Identifier)
                 && find_systemverilog_standard_package_declaration(
                        standard_revision_, current().text) != nullptr;
@@ -1137,8 +1145,13 @@ Expression VerilogParser::parse_primary_impl()
                 const auto constructor = advance();
                 auto typed = marked_expression(
                     support::ExpressionMarker::sv_new_typed,
-                    canonical.substr(0, canonical.size() - 2U), { },
-                    cover(name.span, constructor.span));
+                    canonical, { }, cover(name.span, constructor.span));
+                // The class's identifiers (`p::C` of `p::C::new`, `C` of
+                // `C#(7)::new`: the actuals are the selection's).
+                if (!components.empty()) {
+                    typed.name_components.assign(
+                        components.begin(), components.end());
+                }
                 if (match(TokenKind::LeftParen)) {
                     bool named { };
                     while (!at_end() && !at(TokenKind::RightParen)) {
@@ -1181,7 +1194,7 @@ Expression VerilogParser::parse_primary_impl()
             const auto& member = standard_member
                 ? advance()
                 : expect_identifier("package-scoped name");
-            canonical += member.text;
+            support::append_selected(canonical, member.text, true);
             components.push_back({ member.text, true });
             if (at(TokenKind::Hash) && at(TokenKind::LeftParen, 1)) {
                 append_specialization();
@@ -1189,7 +1202,8 @@ Expression VerilogParser::parse_primary_impl()
         }
         // `$unit::name` names a declaration of this file's compilation-unit
         // package (IEEE 1800-2017 3.12.1, 26.3).
-        if (canonical.starts_with("$unit::") && compilation_unit_package_) {
+        if (components.size() > 1U && components.front().name == "$unit"
+            && compilation_unit_package_) {
             (void)require_standard(
                 "predefined scope '$unit'",
                 StandardRevision::SystemVerilog2005,
@@ -1197,12 +1211,12 @@ Expression VerilogParser::parse_primary_impl()
                 "FSIM-SV-PARSE-349");
             canonical = compilation_unit_package_->name
                 + canonical.substr(std::string_view { "$unit" }.size());
+            components.front().name = compilation_unit_package_->name;
         }
-        if (canonical == "$unit" || canonical.starts_with("$unit::")
-            || canonical == "$root" || canonical.starts_with("$root::")
-            || canonical.starts_with("std::")
-            || canonical.starts_with("process::")
-            || canonical.starts_with("local::")) {
+        const auto& head = components.front().name;
+        if (head == "$unit" || head == "$root"
+            || (components.size() > 1U
+                && (head == "std" || head == "process" || head == "local"))) {
             (void)require_standard(
                 "predefined scope '" + canonical + "'",
                 StandardRevision::SystemVerilog2005,
@@ -1227,6 +1241,11 @@ Expression VerilogParser::parse_primary_impl()
                 --index_;
                 auto pattern = parse_primary();
                 pattern.nominal_type = canonical;
+                // The type's identifiers (`p::t'{...}`), for analysis.
+                if (!components.empty()) {
+                    pattern.name_components.assign(
+                        components.begin(), components.end());
+                }
                 return parse_postfix(std::move(pattern));
             }
             expect(
@@ -1259,6 +1278,11 @@ Expression VerilogParser::parse_primary_impl()
             if (cast.systemverilog_cast_target
                 == support::SystemVerilogCastTarget::named) {
                 cast.marker_argument = canonical;
+                // The target type's identifiers (`p::t'(e)`).
+                if (!components.empty()) {
+                    cast.name_components.assign(
+                        components.begin(), components.end());
+                }
             }
             return parse_postfix(std::move(cast));
         }
@@ -1277,11 +1301,10 @@ Expression VerilogParser::parse_primary_impl()
         // randomize function (IEEE 1800-2023 18.12), resolved here against
         // the std declaration.
         bool standard_randomize { };
-        if (std::string_view path { canonical }; path.starts_with("std::")
-            && path.find("::", 5U) == std::string_view::npos) {
+        if (components.size() == 2U && components.front().name == "std") {
             const auto* declaration
                 = find_systemverilog_standard_package_declaration(
-                    standard_revision_, path.substr(5U));
+                    standard_revision_, components.back().name);
             standard_randomize = declaration != nullptr
                 && declaration->kind
                     == SystemVerilogStandardPackageMemberKind::function;
@@ -1290,22 +1313,19 @@ Expression VerilogParser::parse_primary_impl()
         // (IEEE 1800-2023 9.7): the static method self, or a constant of
         // its state enum, resolved here against the std declaration.
         std::string_view process_member;
-        if (std::string_view path { canonical }; path.find("::")
-            != std::string_view::npos) {
-            if (path.starts_with("std::")) {
-                path.remove_prefix(5U);
-            }
-            const auto separator = path.find("::");
-            const auto* declaration = separator != std::string_view::npos
-                    && path.find("::", separator + 2U)
-                        == std::string_view::npos
-                ? find_systemverilog_standard_package_declaration(
-                      standard_revision_, path.substr(0U, separator))
-                : nullptr;
+        // `process::m` or `std::process::m`: the class, then the member.
+        const std::size_t class_position = components.size() == 3U
+                && components.front().name == "std"
+            ? 1U
+            : 0U;
+        if (components.size() == class_position + 2U) {
+            const auto* declaration
+                = find_systemverilog_standard_package_declaration(
+                    standard_revision_, components[class_position].name);
             if (declaration != nullptr
                 && declaration->standard_class
                     == support::SystemVerilogStandardClass::process) {
-                process_member = path.substr(separator + 2U);
+                process_member = components[class_position + 1U].name;
             }
         }
         if (const auto state
@@ -2288,8 +2308,10 @@ Expression VerilogParser::parse_primary_impl()
                     };
                 } else if (at(TokenKind::Identifier)
                     && at(TokenKind::LeftBrace, 1U)
-                    && (packed_typedef_types_.contains(current().text)
-                        || imported_member(current().text)
+                    && (packed_typedef_types_.contains(
+                        support::scoped_name(current().text))
+                        || imported_member(
+                               support::scoped_name(std::string{current().text}))
                             == SystemVerilogPackageMember::type)) {
                     // A user type as the slice size gives its width
                     // (IEEE 1800-2017 11.4.14).

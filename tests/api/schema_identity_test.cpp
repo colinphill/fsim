@@ -20,14 +20,14 @@ static_assert(fsim::library::kFormatVersion == 9);
 static_assert(fsim::library::kPortableSchemaVersion == 16);
 static_assert(fsim::library::kCompiledHirSchemaVersion == 15);
 static_assert(fsim::artifact::kDesignFormatVersion == 18);
-static_assert(fsim::app::kRuntimeStateSchema == 145);
+static_assert(fsim::app::kRuntimeStateSchema == 147);
 static_assert(fsim::app::kSemanticStateSchema == 9);
-static_assert(fsim::app::kDesignIrStateSchema == 24);
+static_assert(fsim::app::kDesignIrStateSchema == 25);
 static_assert(fsim::app::kCompiledHirBundleSchema == 15);
-static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 55);
+static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 56);
 static_assert(fsim::app::kSystemVerilogCoverageStateSchema == 10);
 static_assert(fsim::app::kSystemVerilogUvmStateSchema == 3);
-static_assert(fsim::app::kVhdlHirStateSchema == 38);
+static_assert(fsim::app::kVhdlHirStateSchema == 40);
 
 int main()
 {

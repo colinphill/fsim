@@ -253,34 +253,43 @@ void verify_suspension(
            "binary_scalar=1.25/23/0/8/8/8\n");
 }
 
-void verify_bad_path(
+// A file name is an operating-system name (IEEE 1800-2023 21.3.1; owner
+// 12-02, gate BE NGF 56): an absolute name outside the workspace, `..`
+// included, is opened as written; a name that cannot be opened returns 0.
+void verify_os_path(
     const fsim::project::Config& config,
     const std::filesystem::path& source,
     const fsim::app::SimulationEngine engine)
 {
+    const auto outside = std::filesystem::temp_directory_path()
+        / ("fsim-sv-os-path-"
+            + std::to_string(std::chrono::steady_clock::now()
+                                 .time_since_epoch()
+                                 .count()));
+    std::filesystem::create_directories(outside / "nested");
+    const auto written = (outside / "nested" / ".." / "os_path.txt").string();
     write_text(
         source,
-        R"(
-module file_top;
-  integer handle;
-  initial handle = $fopen("../escape.txt", "w");
-endmodule
-)");
+        "module file_top;\n"
+        "  integer handle, missing;\n"
+        "  initial begin\n"
+        "    handle = $fopen(\"" + written + "\", \"w\");\n"
+        "    $fdisplay(handle, \"outside %0d\", handle != 0);\n"
+        "    $fclose(handle);\n"
+        "    missing = $fopen(\"no_such_directory/x.txt\", \"r\");\n"
+        "    $display(\"missing=%0d\", missing);\n"
+        "  end\n"
+        "endmodule\n");
     fsim::diagnostic::Engine diagnostics;
     auto project = fsim::app::build_project(config, diagnostics);
     assert(project);
     fsim::app::Simulation simulation {
         std::move(*project), config.run.max_deltas, engine
     };
-    try {
-        static_cast<void>(simulation.run());
-        assert(false);
-    } catch (const std::exception& error) {
-        assert(
-            std::string { error.what() }.find(
-                "manifest root")
-            != std::string::npos);
-    }
+    static_cast<void>(simulation.run());
+    assert(read_text(outside / "os_path.txt") == "outside 1\n");
+    std::error_code ignored;
+    std::filesystem::remove_all(outside, ignored);
 }
 
 void verify_fstrobe_expression_diagnostic(
@@ -956,9 +965,9 @@ end architecture;
                "binary_scalar=1.25/23/0/8/8/8\n");
         assert(changed_source.keys != changed_input.keys);
         verify_fstrobe_expression_diagnostic(config, source);
-        verify_bad_path(
+        verify_os_path(
             config, source, fsim::app::SimulationEngine::interpreter);
-        verify_bad_path(
+        verify_os_path(
             config, source, fsim::app::SimulationEngine::compiled);
         static_cast<void>(verify_vhdl_file_objects(
             directory.path, vhdl_source, optimization,

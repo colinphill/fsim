@@ -181,6 +181,9 @@ struct SpecializedClassCovergroup {
 struct ClassSpecialization {
     ScopeId declaration_scope;
     std::string declaration_identity;
+    // The class's own identifier (ClassDeclaration::name): readers never
+    // split declaration_identity (gate BE R5).
+    std::string name;
     std::string specialization_identity;
     std::vector<SpecializedClassParameter> parameters;
     std::optional<SpecializedClassRelation> base;

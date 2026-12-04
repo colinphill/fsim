@@ -204,13 +204,6 @@ ParseResult VhdlParser::run()
             skip_to_semicolon();
         }
     }
-    // Formal conversion functions of entity instances (IEEE 1076-2008
-    // 6.5.7.1), now that the entities of this file are known.
-    for (auto& unit : design.units) {
-        if (unit.kind == UnitKind::VhdlArchitecture) {
-            rewrite_vhdl_formal_conversions(unit, &design.units);
-        }
-    }
     if (semantic::lookup_verify_enabled()) {
         for (auto& unit : design.units) {
             record_vhdl_verify_identifiers(unit, tokens_);
@@ -2149,7 +2142,6 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
         };
         apply_nested(apply_nested, unit.generate_regions, unit.signals);
     }
-    rewrite_vhdl_formal_conversions(unit);
     // Configuration specifications of nested blocks bind their instances by
     // label (IEEE 1076-2008 7.3).
     for (auto& specification : block_configuration_specifications_) {

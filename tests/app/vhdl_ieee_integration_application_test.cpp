@@ -936,8 +936,11 @@ architecture rtl of ieee_integration is
   signal vital_skew_signal1 : std_logic;
   signal vital_skew_signal2 : std_logic;
   signal vital_out_skew_signal2 : std_logic;
-  signal vital_in_skew_trigger : std_logic;
-  signal vital_out_skew_trigger : std_logic;
+  -- A skew check's Trigger toggles as `not (trigger)` (IEEE 1076.4-2000
+  -- package body): one left at 'U' never has an event, so no skew is
+  -- reported through it (be_r5_vhdl_vital_skew_trigger_states).
+  signal vital_in_skew_trigger : std_logic := '0';
+  signal vital_out_skew_trigger : std_logic := '0';
   signal vital_in_skew_seen : std_logic;
   signal vital_out_skew_seen : std_logic;
 begin
@@ -1402,7 +1405,9 @@ end architecture;
                         != nullptr;
                 }));
         }
-        assert(timing_operations >= 7U);
+        // One operation per call: the six calls of the fixture, a vector
+        // test signal's elements in one call (IEEE 1076.4-2000 :10455).
+        assert(timing_operations == 6U);
         const auto encoded = fsim::app::serialize_runtime_state(
             project->design, diagnostics);
         assert(encoded && !diagnostics.has_error());
@@ -1577,10 +1582,13 @@ end architecture;
         "signal test_signal : std_logic;",
         "checker : process(test_signal) "
         "variable violation : std_logic := '0'; "
-        "variable timing_data : VitalPeriodDataType := VitalPeriodDataInit; "
-        "begin VitalPeriodPulseCheck(Violation => violation, "
-        "PeriodData => timing_data, TestSignal => test_signal, "
-        "Period => -1 ns); end process;",
+        "variable timing_data : VitalTimingDataType := VitalTimingDataInit; "
+        "variable edge : VitalEdgeSymbolType := '/'; "
+        "begin VitalSetupHoldCheck(Violation => violation, "
+        "TimingData => timing_data, TestSignal => test_signal, "
+        "RefSignal => test_signal, RefTransition => edge); end process;",
+        // RefTransition is locally static (IEEE 1076.4-2000 6.7). A negative
+        // Period is a legal constraint (8.2), not this error.
         "FSIM-ELAB-VITAL-011");
     expect_vital_failure(
         "signal test_signal : std_logic;",

@@ -29,22 +29,6 @@ void vital_actual_gap(const char* site)
     }
 }
 
-std::optional<char> vital_state_symbol(
-    const semantic::vhdl::Expression& expression)
-{
-    auto text = expression.decoded_string
-        ? std::string_view { *expression.decoded_string }
-        : std::string_view { expression.text };
-    if (text.size() >= 3U && text.front() == '\'' && text.back() == '\'') {
-        text.remove_prefix(1U);
-        text.remove_suffix(1U);
-    }
-    if (text.size() != 1U) {
-        return std::nullopt;
-    }
-    return text.front();
-}
-
 } // namespace
 
 bool Lowerer::is_hir_vhdl_vital_state_table_call(
@@ -697,13 +681,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         auto row_match = bool_constant(true);
         RowErrors errors;
         for (std::size_t column { }; column < data_width; ++column) {
-            const auto symbol_expression
-                = specialized_hir_unit_->find_expression(
-                    row->vhdl->operands[column]);
-            const auto symbol = symbol_expression
-                    && symbol_expression->vhdl != nullptr
-                ? vital_state_symbol(*symbol_expression->vhdl)
-                : std::nullopt;
+            // The symbol's value, by its position in VitalTableSymbolType.
+            const auto symbol = vital_table_symbol(
+                hir_constant_integer(row->vhdl->operands[column]));
             if (symbol && *symbol == 'Z') {
                 errors.symbol_reached = row_match;
                 errors.bad_symbol = 'Z';
@@ -733,13 +713,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         for (std::size_t column { };
              column < num_states && !errors.symbol_reached; ++column) {
             const auto table_column = data_width + column;
-            const auto symbol_expression
-                = specialized_hir_unit_->find_expression(
-                    row->vhdl->operands[table_column]);
-            const auto symbol = symbol_expression
-                    && symbol_expression->vhdl != nullptr
-                ? vital_state_symbol(*symbol_expression->vhdl)
-                : std::nullopt;
+            // The symbol's value, by its position in VitalTableSymbolType.
+            const auto symbol = vital_table_symbol(
+                hir_constant_integer(row->vhdl->operands[table_column]));
             if (symbol && *symbol != 'X' && *symbol != '0' && *symbol != '1'
                 && *symbol != '-' && *symbol != 'B') {
                 errors.symbol_reached = row_match;
@@ -770,13 +746,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         for (std::size_t k { }; k < result_width && bad_output == 0; ++k) {
             const auto table_column = data_width + num_states
                 + (result_width - 1U - k);
-            const auto symbol_expression
-                = specialized_hir_unit_->find_expression(
-                    row->vhdl->operands[table_column]);
-            const auto symbol = symbol_expression
-                    && symbol_expression->vhdl != nullptr
-                ? vital_state_symbol(*symbol_expression->vhdl)
-                : std::nullopt;
+            // The symbol's value, by its position in VitalTableSymbolType.
+            const auto symbol = vital_table_symbol(
+                hir_constant_integer(row->vhdl->operands[table_column]));
             if (!symbol) {
                 report("FSIM-ELAB-VITAL-016",
                     "a VitalStateTable output column requires X, 0, 1, -, Z, "
@@ -795,13 +767,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         rows.push_back(errors);
         for (std::size_t output { }; output < result_width; ++output) {
             const auto table_column = data_width + num_states + output;
-            const auto symbol_expression
-                = specialized_hir_unit_->find_expression(
-                    row->vhdl->operands[table_column]);
-            const auto symbol = symbol_expression
-                    && symbol_expression->vhdl != nullptr
-                ? vital_state_symbol(*symbol_expression->vhdl)
-                : std::nullopt;
+            // The symbol's value, by its position in VitalTableSymbolType.
+            const auto symbol = vital_table_symbol(
+                hir_constant_integer(row->vhdl->operands[table_column]));
             RegisterId value { };
             if (bad_output != 0) {
                 value = logic_constant(runtime::Logic9::x);

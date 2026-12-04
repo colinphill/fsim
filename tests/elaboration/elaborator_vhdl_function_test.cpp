@@ -752,14 +752,12 @@ end architecture;
     const auto user_overload_candidates
         = user_overload_resolver.resolve_vhdl_callables(
             *user_overload_call.referenced_name, user_overload_call.scope);
-    // The package's own TO_INTEGER is a candidate beside NUMERIC_STD's
-    // (gate BD D2: real IEEE declarations). Use-clause homograph hiding
-    // (IEEE 1076-2019 12.4) that leaves NUMERIC_STD's TO_INTEGER(SIGNED)
-    // alone is gate BD D3's.
-    assert(user_overload_candidates.status
-            == fsim::semantic::CompiledResolutionStatus::unique
-        || user_overload_candidates.status
-            == fsim::semantic::CompiledResolutionStatus::ambiguous);
+    // The package's own TO_INTEGER(UNSIGNED) hides NUMERIC_STD's homograph
+    // (IEEE 1076-2019 12.4 a): within the immediate scope of a homograph a
+    // potentially visible declaration is not made directly visible), which
+    // leaves NUMERIC_STD's TO_INTEGER(SIGNED) beside it: exactly two
+    // candidates (NGF 88, gate BE R5).
+    assert(user_overload_candidates.candidates.size() == 2U);
     const auto own_candidate = std::ranges::find_if(
         user_overload_candidates.candidates, [&](const auto& candidate) {
             const auto declaration

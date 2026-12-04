@@ -26,6 +26,19 @@ std::optional<std::vector<std::string>> configuration_block_scopes(
     const semantic::CompiledDesign&,
     const semantic::vhdl::BlockConfiguration&);
 
+// The region of the alternative an if or case generate statement's block
+// configuration names by its alternative label (IEEE 1076-2008 3.4.2), none
+// for any other block configuration.
+std::optional<semantic::ScopeId> configuration_alternative_scope(
+    const semantic::CompiledDesign&,
+    const semantic::vhdl::BlockConfiguration&);
+
+// Whether `scope` lies in the body of the alternative whose region is
+// `alternative`: the block configuration naming it applies there (3.4.2).
+bool configuration_alternative_holds(
+    const semantic::CompiledDesign&, semantic::ScopeId alternative,
+    semantic::ScopeId scope);
+
 std::optional<std::vector<std::string>> configuration_occurrence_parts(
     const semantic::CompiledDesign&,
     const semantic::vhdl::Unit&,

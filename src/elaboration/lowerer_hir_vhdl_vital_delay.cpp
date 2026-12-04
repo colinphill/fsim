@@ -124,27 +124,22 @@ std::optional<VitalPrimitiveProcedure> vital_primitive_procedure(
     }
 }
 
+// The VitalGlitchKindType value at `position`: OnEvent, OnDetect,
+// VitalInertial, VitalTransport in declaration order (IEEE 1076.4-2000
+// VITAL_Timing).
 std::optional<VitalGlitchMode> vital_glitch_mode(
-    const semantic::vhdl::Expression& expression)
+    const std::optional<std::int64_t> position)
 {
-    const auto literal = vital_literal_name(expression);
-    if (!literal) {
+    if (!position) {
         return std::nullopt;
     }
-    const auto name = *literal;
-    if (equal_ignoring_ascii_case(name, "onevent")) {
-        return VitalGlitchMode::on_event;
+    switch (*position) {
+    case 0: return VitalGlitchMode::on_event;
+    case 1: return VitalGlitchMode::on_detect;
+    case 2: return VitalGlitchMode::inertial;
+    case 3: return VitalGlitchMode::transport;
+    default: return std::nullopt;
     }
-    if (equal_ignoring_ascii_case(name, "ondetect")) {
-        return VitalGlitchMode::on_detect;
-    }
-    if (equal_ignoring_ascii_case(name, "vitalinertial")) {
-        return VitalGlitchMode::inertial;
-    }
-    if (equal_ignoring_ascii_case(name, "vitaltransport")) {
-        return VitalGlitchMode::transport;
-    }
-    return std::nullopt;
 }
 
 } // namespace
@@ -386,25 +381,16 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         }
         const auto delay_expression = specialized_hir_unit_->find_expression(
             *expression);
+        // Positional elements lower one by one; an aggregate with choices
+        // (`others`, named transitions) is an ordinary value of the delay
+        // type and lowers through the general expression path below.
         if (delay_expression && delay_expression->vhdl != nullptr
             && delay_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::aggregate) {
-            if (delay_expression->vhdl->operands.size() != count
-                || delay_expression->vhdl->associations.size() != count
-                || std::ranges::any_of(
-                    delay_expression->vhdl->associations,
-                    [](const semantic::vhdl::AggregateAssociation& item) {
-                        return !item.choices.empty();
-                    })) {
-                report(
-                    "FSIM-ELAB-VITAL-020",
-                    "VITAL delay formal '" + std::string { formal }
-                        + "' requires exactly " + std::to_string(count)
-                        + " positional delay values",
-                    hir_expression_span(*expression, statement_span));
-                valid = false;
-                return std::nullopt;
-            }
+                == semantic::vhdl::ExpressionKind::aggregate
+            && delay_expression->vhdl->operands.size() == count
+            && delay_expression->vhdl->associations.size() == count
+            && std::ranges::all_of(delay_expression->vhdl->associations,
+                &semantic::vhdl::AggregateAssociation::positional)) {
             for (std::size_t index { }; index < count; ++index) {
                 const auto element = lower_hir_expression(
                     delay_expression->vhdl->operands[index], 64U);
@@ -458,12 +444,11 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         std::optional<std::uint32_t> input_element;
         const auto output = signal("outsig", 0U, &output_element);
         const auto input = signal("insig", 1U, &input_element);
-        if (output_element.has_value() != input_element.has_value()) {
-            report("FSIM-ELAB-VITAL-019",
-                std::string { name } + " requires both signals to be "
-                    "scalar or both to be an element of a bus",
-                statement_span);
-            valid = false;
+        // OutSig and InSig are each a std_ulogic signal (IEEE 1076.4-2000
+        // 6.4.2): either may be an element of a bus, independently of the
+        // other (`VitalWireDelay(clk_ipd, clk(0), tipd_clk(0))`).
+        if (output_element) {
+            operation.wire.edit().output_offset = output_element;
         }
         const auto delay_expression = actuals.find(
             signal_delay ? "dly" : "twire", 2U);
@@ -503,7 +488,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
             // prefix of the index and keeps the index.
             auto named = specialized_hir_unit_->find_expression(
                 *delay_expression);
-            if (named && named->vhdl != nullptr && output_element
+            if (named && named->vhdl != nullptr
                 && named->vhdl->kind
                     == semantic::vhdl::ExpressionKind::index
                 && named->vhdl->operands.size() == 2U) {
@@ -565,7 +550,6 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
                 process_.operations.emplace_back(
                     Extract { operation.source, bus, *input_element, 1U });
                 operation.wire.edit().input_offset = input_element;
-                operation.wire.edit().output_offset = output_element;
             } else {
                 process_.operations.emplace_back(
                     ReadSignal { operation.source, *input });
@@ -587,7 +571,15 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         ? VitalDelayShape::single
         : path_01 ? VitalDelayShape::delay01
                   : VitalDelayShape::delay01z;
-    const auto output = signal("outsignal", 0U);
+    // OutSignal may be one element of a bus (`VitalPathDelay01(Q(i), ...)`
+    // in a generate over the bus, or a vector port's element): the call
+    // drives that element only (IEEE 1076.4-2000 6.4.3; the wire record
+    // carries the element for every delay kind).
+    std::optional<std::uint32_t> path_output_element;
+    const auto output = signal("outsignal", 0U, &path_output_element);
+    if (path_output_element) {
+        operation.wire.edit().output_offset = path_output_element;
+    }
     const auto out_temp = actuals.find("outtemp", 3U);
     if (!out_temp) {
         report(
@@ -790,16 +782,12 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         operation.default_delays = *defaults;
     }
     if (const auto mode = actuals.find("mode", 6U)) {
-        const auto expression = specialized_hir_unit_->find_expression(
-            *mode);
-        const auto decoded = expression && expression->vhdl != nullptr
-            ? vital_glitch_mode(*expression->vhdl)
-            : std::nullopt;
+        const auto decoded = vital_glitch_mode(hir_constant_integer(*mode));
         if (!decoded) {
             report(
                 "FSIM-ELAB-VITAL-018",
                 "VITAL path Mode requires a static VitalGlitchKindType "
-                "literal",
+                "value",
                 hir_expression_span(*mode, statement_span));
             valid = false;
         } else {
@@ -809,16 +797,12 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
     operation.x_on = static_bool("xon", 7U, true);
     operation.message_on = static_bool("msgon", 8U, true);
     if (const auto severity = actuals.find("msgseverity", 9U)) {
-        const auto expression = specialized_hir_unit_->find_expression(
-            *severity);
-        const auto decoded = expression && expression->vhdl != nullptr
-            ? vital_severity(*expression->vhdl)
-            : std::nullopt;
+        const auto decoded = vital_severity(hir_constant_integer(*severity));
         if (!decoded) {
             report(
                 "FSIM-ELAB-VITAL-018",
                 "VITAL path MsgSeverity requires a static severity_level "
-                "literal",
+                "value",
                 hir_expression_span(*severity, statement_span));
             valid = false;
         } else {

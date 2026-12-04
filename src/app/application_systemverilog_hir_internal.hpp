@@ -497,22 +497,38 @@ struct SystemVerilogTypeName {
     support::SymbolId simple;
 };
 
+// The written type name `written` (`t`, `p::t`, `C::D::t`) interned: whole,
+// the qualifier before the last `::` and the last identifier, from its
+// identifiers (gate BE R5).
 [[nodiscard]] inline SystemVerilogTypeName systemverilog_type_name(
-    const std::string_view spelling)
+    const support::ScopedName& written)
 {
     SystemVerilogTypeName result;
-    if (spelling.empty()) {
+    if (written.empty()) {
         return result;
     }
-    result.whole = support::systemverilog_symbol(spelling);
-    const auto separator = spelling.rfind("::");
-    if (separator == std::string_view::npos) {
+    result.whole = support::systemverilog_symbol(support::spelled(written));
+    if (!written.scoped()) {
         result.simple = result.whole;
         return result;
     }
-    result.qualifier = support::systemverilog_symbol(spelling.substr(0U, separator));
-    result.simple = support::systemverilog_symbol(spelling.substr(separator + 2U));
+    result.qualifier
+        = support::systemverilog_symbol(support::spelled(written.qualifier()));
+    result.simple = support::systemverilog_symbol(written.last());
     return result;
+}
+
+// The written name of a type reference: target_components when it was
+// written with `::`, else its spelling as one identifier.
+[[nodiscard]] inline support::ScopedName systemverilog_type_reference_name(
+    const sv::TypeReference& type)
+{
+    if (!type.target_components.empty()) {
+        return support::ScopedName { type.target_components };
+    }
+    return type.target.spelling.empty()
+        ? support::ScopedName { }
+        : support::scoped_name(type.target.spelling);
 }
 
 // Model types by scope and interned name, and by source and name; Model
@@ -550,23 +566,17 @@ public:
             : std::span<const semantic::TypeId> { found->second };
     }
 
-    // The first package, in HIR order, that `reference` names from a unit
-    // of `library`: a package of that library with that name, or one
-    // spelled `library::package` (any library).
+    // The first package, in HIR order, that the identifier `reference`
+    // names from a unit of `library`: a package of that library with that
+    // name. An identifier is never split into a library and a package
+    // (gate BE R5: an escaped `\lib::p ` names no package of lib).
     [[nodiscard]] const sv::Unit* package(
         const support::SymbolId library, const support::SymbolId reference)
     {
         extend_units();
         const auto local = local_packages_.find(key(library.index(), reference));
-        const auto qualified = qualified_packages_.find(reference.index());
-        std::size_t position = hir_.units().size();
-        if (local != local_packages_.end()) {
-            position = local->second;
-        }
-        if (qualified != qualified_packages_.end()) {
-            position = std::min(position, qualified->second);
-        }
-        return position == hir_.units().size() ? nullptr : &hir_.units()[position];
+        return local == local_packages_.end() ? nullptr
+                                              : &hir_.units()[local->second];
     }
 
     // The Model value or instance named `name` that the semantic pass
@@ -647,15 +657,24 @@ public:
             : std::span<const std::size_t> { found->second };
     }
 
-    // The first HIR unit whose `library::name` (an empty library is "work")
-    // equals `qualified`; with `separator` '.' its `library.name`.
-    [[nodiscard]] std::size_t hir_unit_by_qualified_name(
-        const std::string_view qualified, const bool dotted = false)
+    // The first HIR unit `name` of `library` (an empty library is "work").
+    [[nodiscard]] std::size_t hir_unit_by_library_name(
+        const std::string_view library, const std::string_view name)
     {
         extend_hir_units();
-        const auto& map = dotted ? hir_units_.by_dotted : hir_units_.by_qualified;
-        const auto found = map.find(std::string { qualified });
-        return found == map.end() ? npos : found->second;
+        const auto found = hir_units_.by_qualified.find(
+            std::string { library } + '\0' + std::string { name });
+        return found == hir_units_.by_qualified.end() ? npos : found->second;
+    }
+
+    // The first HIR unit whose `library.name` (coverage owner identity)
+    // equals `dotted`.
+    [[nodiscard]] std::size_t hir_unit_by_dotted_name(
+        const std::string_view dotted)
+    {
+        extend_hir_units();
+        const auto found = hir_units_.by_dotted.find(std::string { dotted });
+        return found == hir_units_.by_dotted.end() ? npos : found->second;
     }
 
     // The first compilation-unit HIR unit of this library (an empty library
@@ -789,7 +808,7 @@ private:
                     .push_back(position);
             }
             by_scope[unit.scope.value()].push_back(position);
-            by_qualified.try_emplace(library + "::" + unit.name, position);
+            by_qualified.try_emplace(library + '\0' + unit.name, position);
             by_dotted.try_emplace(library + "." + unit.name, position);
             if (unit.kind == sv::UnitKind::compilation_unit) {
                 compilation_units.try_emplace(
@@ -875,7 +894,6 @@ private:
         const auto& units = hir_.units();
         if (units.size() < units_indexed_) {
             local_packages_.clear();
-            qualified_packages_.clear();
             units_indexed_ = 0U;
         }
         for (; units_indexed_ < units.size(); ++units_indexed_) {
@@ -887,9 +905,6 @@ private:
                 key(support::systemverilog_symbol(unit.library).index(),
                     support::systemverilog_symbol(unit.name)),
                 units_indexed_);
-            qualified_packages_.try_emplace(
-                support::systemverilog_symbol(unit.library + "::" + unit.name).index(),
-                units_indexed_);
         }
     }
 
@@ -899,7 +914,6 @@ private:
     std::unordered_map<std::uint64_t, std::vector<semantic::TypeId>> by_source_;
     std::size_t types_indexed_ { };
     std::unordered_map<std::uint64_t, std::size_t> local_packages_;
-    std::unordered_map<std::uint32_t, std::size_t> qualified_packages_;
     std::size_t units_indexed_ { };
     std::unordered_map<std::uint32_t, support::SymbolId> model_libraries_;
     std::unordered_map<RecordKey, semantic::ValueId, RecordKeyHash> values_;
@@ -936,7 +950,7 @@ private:
     const sv::Hir& hir,
     SystemVerilogModelSymbols& symbols,
     semantic::ScopeId scope,
-    std::string_view spelling,
+    const support::ScopedName& written,
     const std::unordered_map<std::uint32_t, support::SymbolId>* class_bodies
     = nullptr) noexcept;
 
@@ -958,6 +972,83 @@ private:
     result.symbol = support::systemverilog_symbol(spelling);
     result.spelling = std::move(spelling);
     result.source = source;
+    return result;
+}
+
+// The identifiers of a name written with `::` (`p::q::x`, `pkg::obj` of
+// `pkg::obj.m`; IEEE 1800-2023 8.23, 26.3) as the parser read them, up to
+// the last one written after `::`: sv::Name::components (gate BE R5). Empty
+// for a name written without `::`.
+[[nodiscard]] inline std::vector<sv::ScopeComponent>
+systemverilog_scope_components(const frontend::Expression& input)
+{
+    const auto& components = input.name_components;
+    std::size_t end { };
+    for (std::size_t position { }; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            end = position + 1U;
+        }
+    }
+    std::vector<sv::ScopeComponent> result;
+    result.reserve(end);
+    for (std::size_t position { }; position < end; ++position) {
+        result.push_back({ components[position].name,
+            support::systemverilog_symbol(components[position].name) });
+    }
+    return result;
+}
+
+// Whether members are selected after the `::`-written part of a name
+// (`pkg::obj.m`): sv::Name::selects_member (gate BE R5).
+template <typename Components>
+[[nodiscard]] bool systemverilog_scope_selects_member(const Components& components)
+{
+    std::size_t end { };
+    for (std::size_t position { }; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            end = position + 1U;
+        }
+    }
+    return end != 0U && end < components.size();
+}
+
+// The identifiers of a typed pattern's type or a named cast's target
+// written with `::` (`p::t'{...}`, `p::t'(x)`; the parser's
+// name_components): sv::Expression::nominal_components (gate BE R5).
+[[nodiscard]] inline std::vector<std::string> systemverilog_nominal_components(
+    const frontend::Expression& input)
+{
+    const bool typed_pattern = input.kind == frontend::ExpressionKind::Aggregate
+        && !input.nominal_type.empty();
+    const bool named_cast = input.marker == support::ExpressionMarker::sv_cast
+        && input.systemverilog_cast_target == support::SystemVerilogCastTarget::named;
+    std::vector<std::string> result;
+    if ((typed_pattern || named_cast) && input.name_components.size() > 1U) {
+        result.reserve(input.name_components.size());
+        for (const auto& component : input.name_components) {
+            result.push_back(component.name);
+        }
+    }
+    return result;
+}
+
+// The same for a task call's name (`p::C::t;`).
+[[nodiscard]] inline std::vector<sv::ScopeComponent>
+systemverilog_task_scope_components(const frontend::Statement& input)
+{
+    const auto& components = input.task_name_components;
+    std::size_t end { };
+    for (std::size_t position { }; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            end = position + 1U;
+        }
+    }
+    std::vector<sv::ScopeComponent> result;
+    result.reserve(end);
+    for (std::size_t position { }; position < end; ++position) {
+        result.push_back({ components[position].name,
+            support::systemverilog_symbol(components[position].name) });
+    }
     return result;
 }
 
@@ -1069,10 +1160,12 @@ systemverilog_scoped_item_spelling(const frontend::Expression& input)
     }
     std::string spelling;
     for (std::size_t position { }; position <= *item; ++position) {
-        if (position != 0U) {
-            spelling += components[position].scoped ? "::" : ".";
+        if (position == 0U) {
+            spelling += components[position].name;
+        } else {
+            support::append_selected(spelling, components[position].name,
+                components[position].scoped);
         }
-        spelling += components[position].name;
     }
     return spelling;
 }
@@ -1085,6 +1178,11 @@ systemverilog_scoped_item_spelling(const frontend::Expression& input)
 [[nodiscard]] inline support::SymbolId systemverilog_lookup_symbol(
     const sv::Name& name) noexcept
 {
+    // A name written with `::` is qualified: no scope declares its joined
+    // spelling (an escaped `\p::x ` is another identifier; gate BE R5).
+    if (!name.components.empty()) {
+        return { };
+    }
     const std::string_view spelling { name.spelling };
     if (spelling.starts_with('\\')) {
         const auto end = spelling.find_first_of(" \t\n\r\f\v");
@@ -1150,11 +1248,14 @@ private:
         semantic::SourceSpanId span,
         semantic::OriginId scope_origin,
         semantic::ScopeRole role = semantic::ScopeRole::named);
+    // `components`: the identifiers of a name written with `::` (gate BE
+    // R5), which no scope declares by its joined spelling.
     [[nodiscard]] sv::Name name(
         std::string_view spelling,
         const frontend::SourceSpan& span,
         semantic::ScopeId scope,
-        std::uint64_t source_order = 0U);
+        std::uint64_t source_order = 0U,
+        std::vector<sv::ScopeComponent> components = { });
     [[nodiscard]] std::optional<semantic::ExpressionId> expression(
         const frontend::Expression& input,
         semantic::ScopeId scope,
@@ -1163,7 +1264,7 @@ private:
         const frontend::Expression& expression) noexcept;
     [[nodiscard]] semantic::TypeId find_type(
         semantic::ScopeId scope,
-        std::string_view type_name,
+        const support::ScopedName& type_name,
         std::optional<semantic::SourceSpanId> exact_source = std::nullopt,
         std::uint64_t source_order = 0U)
         const noexcept;
@@ -1192,10 +1293,11 @@ private:
         std::string_view compilation_unit_identity,
         frontend::StandardRevision standard_revision,
         std::string_view compatibility_profile,
-        std::string_view canonical_parent);
+        const support::ScopedName& canonical_parent);
     [[nodiscard]] semantic::ScopeId class_parent_scope(
         const frontend::SystemVerilogClassDeclaration& input);
-    [[nodiscard]] std::string class_identity(
+    // The identifiers of the class's canonical identity (gate BE R5).
+    [[nodiscard]] support::ScopedName class_identity_path(
         const frontend::SystemVerilogClassDeclaration& input,
         semantic::ScopeId parent_scope) const;
     [[nodiscard]] sv::ClassRelation class_relation(
@@ -1454,6 +1556,8 @@ private:
     // class_scopes_ entries with that scope (the first of them in
     // class_scopes_ order).
     std::unordered_map<std::uint32_t, std::string> class_identity_by_scope_;
+    // A class's canonical identity -> its identifiers (gate BE R5).
+    std::unordered_map<std::string, support::ScopedName> class_identity_paths_;
     // The scope of a class body -> the canonical identity of the class it
     // extends, when the parser resolved it (IEEE 1800-2023 8.13).
     std::unordered_map<std::uint32_t, std::string> class_base_identity_by_scope_;

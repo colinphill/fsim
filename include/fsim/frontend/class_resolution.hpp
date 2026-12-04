@@ -25,7 +25,7 @@ namespace fsim::frontend {
 /// declaration identity. Consumers outside the frontend obtain the owner
 /// type here rather than reconstructing frontend types themselves.
 [[nodiscard]] std::shared_ptr<const Type> systemverilog_class_scope_owner(
-    const Type& selection, std::string declaration_identity);
+    const Type& selection, const support::ScopedName& declaration_identity);
 
 /// The marker of a built-in method called on an instance container class
 /// property (`obj.q.size()`, IEEE 1800-2023 7.5.1, 7.10.2, 7.12.3): the
@@ -37,14 +37,16 @@ namespace fsim::frontend {
 
 namespace generate_class_detail {
 
-[[nodiscard]] inline std::string join_scope(
-    const std::string& path, const std::string& label) {
+// The scope path of a generate block: its enclosing blocks' labels, then
+// its own when it has one.
+[[nodiscard]] inline support::ScopedName join_scope(
+    const support::ScopedName& path, const std::string& label) {
   if (label.empty()) return path;
-  return path.empty() ? label : path + "::" + label;
+  return path.child(label);
 }
 
 template <typename Body, typename Visitor>
-void visit_body(Body& body, const std::string& path,
+void visit_body(Body& body, const support::ScopedName& path,
     const std::string& branch, Visitor& visit);
 
 [[nodiscard]] inline std::string join_branch(
@@ -55,7 +57,7 @@ void visit_body(Body& body, const std::string& path,
 }
 
 template <typename Regions, typename Visitor>
-void visit_regions(Regions& regions, const std::string& path,
+void visit_regions(Regions& regions, const support::ScopedName& path,
     const std::string& branch, Visitor& visit) {
   for (std::size_t index = 0; index < regions.size(); ++index) {
     auto& region = regions[index];
@@ -75,11 +77,11 @@ void visit_regions(Regions& regions, const std::string& path,
 }
 
 template <typename Body, typename Visitor>
-void visit_body(Body& body, const std::string& path,
+void visit_body(Body& body, const support::ScopedName& path,
     const std::string& branch, Visitor& visit) {
   for (auto& declaration : body.systemverilog_classes) {
     if constexpr (std::is_invocable_v<Visitor&, decltype(declaration),
-                      const std::string&, const std::string&>) {
+                      const support::ScopedName&, const std::string&>) {
       visit(declaration, path, branch);
     } else {
       visit(declaration, path);
@@ -92,10 +94,10 @@ void visit_body(Body& body, const std::string& path,
 
 /// Calls `visit(declaration, scope_path)` for each class declared directly
 /// in a generate body of `unit` (IEEE 1800-2017 27.3, 8.2). `scope_path` is
-/// the chain of enclosing generate block labels joined by `::`, empty when
-/// the body adds no named scope. A class declared in a generate block is
-/// local to that block's scope, so its canonical identity is
-/// `library::unit::scope_path::name`, which lets lexical lookup from the
+/// the chain of enclosing generate block labels, empty when the body adds
+/// no named scope. A class declared in a generate block is local to that
+/// block's scope, so its identity is library, unit, scope_path and name,
+/// which lets lexical lookup from the
 /// block walk outward through the enclosing scopes. A visitor taking a
 /// third argument also receives the branch path: the arm chosen in each
 /// enclosing conditional or case generate region. Arms of one region are
@@ -104,7 +106,7 @@ void visit_body(Body& body, const std::string& path,
 template <typename Unit, typename Visitor>
 void for_each_generate_class(Unit& unit, Visitor&& visit) {
   generate_class_detail::visit_regions(
-      unit.generate_regions, std::string{}, std::string{}, visit);
+      unit.generate_regions, support::ScopedName{}, std::string{}, visit);
 }
 
 }  // namespace fsim::frontend

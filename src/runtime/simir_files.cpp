@@ -41,27 +41,11 @@ namespace {
 
     constexpr FileHandle file_descriptor_flag = UINT32_C(0x80000000);
 
-    // A file access the project root forbids: there is no root, or the name
-    // leaves it.
+    // A relative file name in a run with no workspace to resolve it in.
     class FileRootViolation final : public std::runtime_error {
     public:
         using std::runtime_error::runtime_error;
     };
-
-    [[nodiscard]] bool below_root(
-        const std::filesystem::path& root,
-        const std::filesystem::path& candidate)
-    {
-        auto root_part = root.begin();
-        auto candidate_part = candidate.begin();
-        for (; root_part != root.end(); ++root_part, ++candidate_part) {
-            if (candidate_part == candidate.end()
-                || *root_part != *candidate_part) {
-                return false;
-            }
-        }
-        return true;
-    }
 
     struct Mode {
         std::ios::openmode flags { };
@@ -194,11 +178,6 @@ FileHandle Interpreter::Impl::open_file_unchecked(
             "SimIR file-handle lifetime ceiling is exhausted"
         };
     }
-    if (file_root.empty()) {
-        throw FileRootViolation {
-            "SimIR file access has no configured project root"
-        };
-    }
     const bool multichannel = !requested_mode.has_value();
     const std::string_view mode_text = requested_mode.value_or("w");
     const auto mode = file_mode(mode_text);
@@ -208,52 +187,37 @@ FileHandle Interpreter::Impl::open_file_unchecked(
             + std::string { mode_text } + "'"
         };
     }
-    std::filesystem::path relative;
+    std::filesystem::path requested;
     try {
-        relative = fsim::support::path_from_utf8(path_text).lexically_normal();
+        requested = fsim::support::path_from_utf8(path_text).lexically_normal();
     } catch (const std::exception&) {
         throw std::runtime_error {
             "SimIR filename is not a valid UTF-8 path"
         };
     }
-    if (relative.empty() || relative.is_absolute()
-        || relative.has_root_name()) {
-        throw std::runtime_error {
-            "SimIR filename must be manifest-root-relative"
-        };
+    if (requested.empty()) {
+        throw std::runtime_error { "SimIR filename is empty" };
     }
-    for (const auto& component : relative) {
-        if (component == "..") {
+    // The name is an operating-system file name (IEEE 1800-2023 21.3.1,
+    // IEEE 1076-2019 5.5.2): an absolute one is used as written, `..`
+    // included (owner 12-02, gate BE NGF 56). A relative one is relative to
+    // the workspace, the run's file root, or for VHDL to the working
+    // directory STD.ENV.DIR_WORKINGDIR sets (16.5.6).
+    std::filesystem::path checked;
+    if (requested.is_absolute() || requested.has_root_name()) {
+        checked = requested;
+    } else {
+        if (file_root.empty()) {
             throw FileRootViolation {
-                "SimIR filename escapes the manifest root"
+                "SimIR file access has no configured workspace for the "
+                "relative name '" + std::string { path_text } + "'"
             };
         }
-    }
-    // A VHDL file name is relative to the working directory that
-    // STD.ENV.DIR_WORKINGDIR sets (IEEE 1076-2019 16.5.6).
-    const auto joined = (vhdl && !vhdl_working_directory.empty()
-                            ? vhdl_working_directory
-                            : file_root)
-        / relative;
-    std::error_code error;
-    auto checked = support::native_fs::weakly_canonical(
-        mode->readable && !mode->writable
-            ? joined
-            : joined.parent_path(),
-        error);
-    if (error) {
-        throw std::runtime_error {
-            "cannot resolve SimIR filename '"
-            + std::string { path_text } + "': " + error.message()
-        };
-    }
-    if (mode->writable) {
-        checked /= joined.filename();
-    }
-    if (!below_root(file_root, checked)) {
-        throw FileRootViolation {
-            "SimIR filename resolves outside the manifest root"
-        };
+        checked = ((vhdl && !vhdl_working_directory.empty()
+                           ? vhdl_working_directory
+                           : file_root)
+            / requested)
+                      .lexically_normal();
     }
 
     auto stream = std::make_unique<std::fstream>(

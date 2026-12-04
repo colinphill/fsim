@@ -212,9 +212,10 @@ enum class KOp : std::uint8_t {
     // constant_weak). Instructions name storage indices; analyses treat each
     // as one register.
     /// d = slot x (width bits; imm_a words per plane; aux 1: the register
-    /// has masks, cleared unless sub 1). sub 0: a Logic4 slot; sub 1: a
-    /// Logic9 slot, exact (all nine codes); sub 2: a Logic9 slot coerced to
-    /// a Logic4 register.
+    /// has masks, cleared unless sub 1). sub 0: a Logic4 slot, from its bit
+    /// offset (a wide static field read in place; 0 for the whole slot);
+    /// sub 1: a Logic9 slot, exact (all nine codes); sub 2: a Logic9 slot
+    /// coerced to a Logic4 register.
     wide_load,
     /// Registers d .. d + aux - 1 = x .. x + aux - 1, then imm_a registers
     /// from d + aux cleared (a Logic4 value's masks).
@@ -662,7 +663,7 @@ string_format_record(const StringMethod& method, const ValueKind value_kind,
     return operation == M::vhdl_integer_value || operation == M::vhdl_enumeration_value
         || operation == M::vhdl_physical_value || operation == M::atoreal
         || operation == M::vhdl_composite_element || operation == M::vhdl_character_element
-        || operation == M::vhdl_string_fill;
+        || operation == M::vhdl_string_fill || operation == M::vhdl_string_value;
 }
 
 /// The StringMethod format operations KOp::str format carries out.

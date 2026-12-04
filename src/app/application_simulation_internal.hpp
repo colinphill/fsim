@@ -392,8 +392,12 @@ struct Simulation::Impl {
         std::string message) const;
     // The class that declares `method`, a compilation-unit scope named
     // without its digest.
-    [[nodiscard]] static std::string randomize_callback_owner(
-        const semantic::sv::SpecializedClassMethod& method);
+    [[nodiscard]] std::string randomize_callback_owner(
+        const semantic::sv::SpecializedClassMethod& method) const;
+    // The unit that declares the declaration `declaration` (its scope's
+    // unit), nullptr when it has none.
+    [[nodiscard]] const semantic::Unit* declaring_unit(
+        semantic::DeclarationId declaration) const;
     // Run `name` (pre_randomize or post_randomize) of `target`'s class in
     // the class executor, if it has one (18.6.1).
     void run_randomize_callback(runtime::SystemVerilogClassHandle target,
@@ -438,8 +442,41 @@ struct Simulation::Impl {
         const runtime::SystemVerilogClassHandle handle,
         const std::string_view owner_identity) const;
 
-    [[nodiscard]] static std::pair<std::string_view, std::string_view>
-    static_property_parts(const std::string_view identity);
+    // The owner identity and own name of the static property `identity`
+    // a class service names, from the property records (gate BE R5: the
+    // identity is never split).
+    [[nodiscard]] std::pair<std::string_view, std::string_view>
+    static_property_parts(const std::string_view identity) const;
+    // Records the owner and name of each property of a class or
+    // specialization (static_property_parts' index): its canonical
+    // identity, and for a specialization the identity of its own storage of
+    // the property (`specialization::name`, IEEE 1800-2023 8.25).
+    template <typename Properties>
+    void note_static_property_names(const Properties& properties,
+        const std::string_view specialization = { }) const
+    {
+        for (const auto& property : properties) {
+            static_property_names.try_emplace(property.canonical_identity,
+                property.owner_identity, property.name);
+            if (!specialization.empty()) {
+                static_property_names.try_emplace(
+                    support::member_identity(specialization, property.name),
+                    std::string { specialization }, property.name);
+            }
+        }
+    }
+    struct StaticPropertyIdentityHash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(
+            const std::string_view identity) const noexcept
+        {
+            return std::hash<std::string_view> { }(identity);
+        }
+    };
+    mutable std::unordered_map<std::string,
+        std::pair<std::string, std::string>, StaticPropertyIdentityHash,
+        std::equal_to<>>
+        static_property_names;
     // The static storage a method of `handle`'s object uses for a static
     // property declared by `owner`: `specialization` when the class
     // executor selected one (a static method's, IEEE 1800-2023 8.25.1),
@@ -1681,6 +1718,10 @@ struct Simulation::Impl {
     /// Declares the delayed-load groups of the SDF net delays on `target`
     /// (the running interpreter, or the twin a reset builds).
     void register_foreign_net_delays(runtime::simir::Interpreter& target);
+    /// Gives the drivers of each SDF net delay record that retimes the copy
+    /// of an earlier split (SdfNetDelayInfo::retimed) the record's table for
+    /// its bits, in the order of the records (IEEE 1364-2005 16.3).
+    void install_retimed_net_delays();
     /// The fresh interpreter a reset takes the time-zero state from (IEEE
     /// 1800-2023 D.8): `fresh` is the design reloaded from its artifact,
     /// planned and configured as the running one was before start.
@@ -1781,12 +1822,17 @@ struct Simulation::Impl {
         // Its assertion type (Table 20-6) and directive type (Table 20-7).
         std::uint32_t type { };
         std::uint32_t directive { };
-        // Its hierarchical name (empty for an unlabelled immediate
-        // assertion or expect statement), the scope that holds it and the
-        // design instance around that scope.
-        std::string name;
-        std::string scope;
-        std::string instance;
+        // The DesignIR scope of its process (none for an immediate
+        // assertion the class executor runs), the task or function and
+        // named blocks between that scope and it, outermost first, and its
+        // label (empty for an unlabelled immediate assertion or expect
+        // statement): its name as data (gate BE R5).
+        std::optional<std::uint32_t> scope;
+        std::vector<std::string> blocks;
+        std::string label;
+        // The design instances from the top to its process's scope
+        // (21.7.1.2), 0 without a scope.
+        std::int64_t depth { };
         bool on { true };
         bool pass { true };
         bool vacuous { true };
@@ -1809,11 +1855,23 @@ struct Simulation::Impl {
     // The control word (sva::control_*) of an assertion's state.
     [[nodiscard]] static std::int64_t assertion_word(
         const AssertionControl& control) noexcept;
-    // The scopes a list item of an assertion control task can name: the
-    // design instances and the scopes holding assertions, with their
-    // enclosing scopes.
-    std::set<std::string, std::less<>> assertion_control_scopes;
-    std::set<std::string, std::less<>> assertion_control_instances;
+    // The assertions a list item of an assertion control task can name,
+    // by their process's scope and their blocks and label; the assertions
+    // below each named block or task, by the scope and the blocks down to
+    // it (none: those of the scope's processes).
+    using AssertionControlKey
+        = std::pair<std::uint32_t, std::vector<std::string>>;
+    std::map<AssertionControlKey, std::vector<std::size_t>>
+        assertion_control_names;
+    std::map<AssertionControlKey, std::vector<std::size_t>>
+        assertion_control_blocks;
+    // The DesignIR scopes below each scope, and the design instances from
+    // the top to each scope (21.7.1.2).
+    std::vector<std::vector<std::uint32_t>> assertion_control_children;
+    std::vector<std::int64_t> assertion_control_depths;
+    // The DesignIR assertion controls of each design process, by its
+    // runtime index.
+    std::unordered_map<std::uint32_t, std::size_t> assertion_control_tables;
     void build_assertion_controls();
     // Sets the control words of its sites from its state.
     void publish_assertion_control(std::size_t index);
@@ -1821,6 +1879,7 @@ struct Simulation::Impl {
     // integer arguments control_type, assertion_type, directive_type and
     // levels.
     void run_assertion_control(runtime::simir::ProcessId process,
+        runtime::simir::ProcessId design_process,
         const runtime::simir::AssertionControlRequest& request,
         const std::array<std::optional<std::int64_t>, 4>& arguments,
         SimulationTick time, std::uint64_t delta);

@@ -163,12 +163,14 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
         output.packed_range.reset();
         return;
     }
+    // `$bits(t)` of the named type, by its identifiers (gate BE R5).
+    frontend::Expression named { frontend::ExpressionKind::Identifier, { },
+        { }, input.named_type_span };
+    frontend::set_expression_scoped_name(named, frontend::named_type_name(input));
     output.packed_range = packed_range(
         frontend::flattened_packed_range_expression(declared, fallback,
             frontend::Expression { frontend::ExpressionKind::Call, "$bits",
-                { frontend::Expression { frontend::ExpressionKind::Identifier,
-                    input.named_type, { }, input.named_type_span } },
-                fallback }),
+                { std::move(named) }, fallback }),
         scope, parent);
 }
 
@@ -186,18 +188,19 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     const auto class_scoped_member = !input.named_type.empty()
             && input.systemverilog_class_parameter_actuals.empty()
         ? find_enclosing_systemverilog_class_type(model_, hir_,
-              model_symbols_, scope, input.named_type, &class_body_symbols_)
+              model_symbols_, scope, frontend::named_type_name(input),
+              &class_body_symbols_)
         : semantic::TypeId { };
     output.target = {
         class_scoped_member.valid() ? class_scoped_member
         : !input.named_type.empty() ? find_type(
-              scope, input.named_type, std::nullopt,
+              scope, frontend::named_type_name(input), std::nullopt,
               input.systemverilog_source_order)
         : !input.enumeration_literals.empty()
                 && !suppress_hidden_anonymous_enum_typedef_
             ? find_type(scope,
-                  frontend::anonymous_enumeration_type_name(
-                      input.enumeration_literals.front()), std::nullopt,
+                  support::scoped_name(frontend::anonymous_enumeration_type_name(
+                      input.enumeration_literals.front())), std::nullopt,
                   input.systemverilog_source_order)
         : !input.systemverilog_enum_base_type.empty()
             ? find_type(scope, input.systemverilog_enum_base_type,
@@ -205,9 +208,13 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
             : semantic::TypeId { },
         source(input.named_type.empty() ? fallback : input.named_type_span),
         class_scoped_member.valid()
-            ? spelling.substr(spelling.rfind("::") + 2U)
+            ? frontend::named_type_name(input).last()
             : spelling
     };
+    // Selected through C's scope, `C::t` is written as `t` there.
+    if (!class_scoped_member.valid() && frontend::named_type_scoped(input)) {
+        output.target_components = frontend::named_type_name(input).components;
+    }
     output.source_order = input.systemverilog_source_order;
     output.implicit = input.implicit_type;
     output.named = !input.named_type.empty();
@@ -292,10 +299,14 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     // The typedef the parser composed packed dimensions over (7.4.1).
     if (!input.systemverilog_packed_over.empty()) {
         output.composed_over = {
-            find_type(scope, input.systemverilog_packed_over, std::nullopt,
-                input.systemverilog_source_order),
-            source(fallback), input.systemverilog_packed_over
+            find_type(scope, input.systemverilog_packed_over,
+                std::nullopt, input.systemverilog_source_order),
+            source(fallback), support::spelled(input.systemverilog_packed_over)
         };
+        if (input.systemverilog_packed_over.scoped()) {
+            output.composed_over_components
+                = input.systemverilog_packed_over.components;
+        }
     }
     // An interface port array keeps its dimensions without a container
     // form: its elements are interface bindings, not stored values.
@@ -437,7 +448,7 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     const semantic::SourceSpanId span,
     const semantic::OriginId declaration_origin)
 {
-    auto id = find_type(scope, type_name, span);
+    auto id = find_type(scope, support::scoped_name(std::string { type_name }), span);
     if (!id.valid()) {
         id = model_.add_type(
             scope,
@@ -495,7 +506,8 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     suppress_hidden_anonymous_enum_typedef_ = false;
     // A typedef projected again into another scope (a class's typedefs
     // beside an inlined task's locals) declares its own type there.
-    auto type_id = find_type(scope, input.name, declaration(id).source);
+    auto type_id = find_type(
+        scope, support::scoped_name(input.name), declaration(id).source);
     if (!type_id.valid()
         || model_.types()[type_id.value()].scope != scope) {
         type_id = model_.add_type(scope, semantic::TypeKind::alias,
@@ -535,7 +547,9 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     output.resolution_function = input.systemverilog_resolution_function;
     if (!input.systemverilog_resolution_function.empty()) {
         frontend::Expression function { frontend::ExpressionKind::Identifier,
-            input.systemverilog_resolution_function, { }, input.span };
+            { }, { }, input.span };
+        frontend::set_expression_scoped_name(
+            function, input.systemverilog_resolution_function_path);
         output.resolution_function_name
             = expression(function, scope, declaration_origin);
     }
@@ -654,7 +668,7 @@ void SystemVerilogHirBuilder::add_packed_members(
         if (!converted.target.target.valid()
             && member.nested_types.empty()) {
             converted.target.target = find_type(
-                scope, member.spelling);
+                scope, support::scoped_name(member.spelling));
         }
         output.members.push_back({ member.name,
             support::SymbolId { },
@@ -763,7 +777,7 @@ template <typename Input>
     auto net = !port && systemverilog_net(input.type);
     if (!port && !net && !input.type.named_type.empty()) {
         const auto type_id = find_type(
-            scope, input.type.named_type, std::nullopt,
+            scope, frontend::named_type_name(input.type), std::nullopt,
             input.type.systemverilog_source_order);
         const auto* type = hir_.find_type(type_id);
         if (type != nullptr) {
@@ -1584,7 +1598,7 @@ template <typename Input>
             // The first unit whose `library.name` is the identity, from the
             // HIR unit index.
             if (const auto unit
-                = model_symbols_.hir_unit_by_qualified_name(owner_identity, true);
+                = model_symbols_.hir_unit_by_dotted_name(owner_identity);
                 unit != SystemVerilogModelSymbols::npos) {
                 return hir_.units()[unit].scope;
             }
@@ -1876,6 +1890,14 @@ template <typename Input>
         if (input_event.signal_components.size() >= 2U && !scoped) {
             name.name_components = input_event.signal_components;
             event.signal_name = expression(name, scope, output.origin);
+        } else if (scoped && !event.expression
+            && !systemverilog_hir_detail::systemverilog_scope_selects_member(
+                input_event.signal_components)) {
+            // A scoped name (`@(pkg::e)`): the name as an expression of its
+            // identifiers, so analysis selects its declaration as for a
+            // simple name (gate BE R5).
+            name.name_components = input_event.signal_components;
+            event.simple_name = expression(name, scope, output.origin);
         }
     }
     if (input.default_input_skew) {

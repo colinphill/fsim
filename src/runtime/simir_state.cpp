@@ -4265,6 +4265,32 @@ void Interpreter::Impl::publish_value_change(
     }
 }
 
+void Interpreter::Impl::refresh_direct_signal_plane_words(
+    const SignalId signal_id, const std::size_t first, const std::size_t count)
+{
+    const auto& value = signals[signal_id].initial_value;
+    if (value.width() <= 64U) {
+        refresh_direct_signal_planes(signal_id);
+        return;
+    }
+    const auto base = static_cast<std::size_t>(
+        direct_wide_signal_offsets[signal_id]) + first;
+    const auto copy = [&](const std::span<const std::uint64_t> plane,
+                          std::vector<std::uint64_t>& direct) {
+        std::ranges::copy(plane.subspan(first, count),
+            direct.begin() + static_cast<std::ptrdiff_t>(base));
+    };
+    if (value.is_logic9()) {
+        copy(value.logic9_plane_words(0U), direct_wide_signal_aval);
+        copy(value.logic9_plane_words(1U), direct_wide_signal_bval);
+        copy(value.logic9_plane_words(2U), direct_wide_signal_logic9_plane2);
+        copy(value.logic9_plane_words(3U), direct_wide_signal_logic9_plane3);
+        return;
+    }
+    copy(value.aval_words(), direct_wide_signal_aval);
+    copy(value.bval_words(), direct_wide_signal_bval);
+}
+
 void Interpreter::Impl::refresh_direct_signal_planes(
     const SignalId signal_id)
 {

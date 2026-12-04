@@ -52,11 +52,8 @@ enum class VitalTimingCheckKind : std::uint8_t {
           & selected_symbols) != 0U;
 }
 
-/// One intrinsic VITAL timing-check call site.
-///
-/// Signal delays are represented by ordinary elaborated VHDL 'delayed
-/// signals. The operation therefore receives already sampled signal IDs and
-/// contains only immutable check metadata; its instruction index supplies the
+/// One intrinsic VITAL timing-check call site: the signals it reads as
+/// passed and its constant actuals; its instruction index supplies the
 /// stable per-call state identity.
 struct VitalTimingCheck {
   RegisterId destination{};
@@ -66,17 +63,63 @@ struct VitalTimingCheck {
   std::optional<SignalId> reference_signal;
   std::uint32_t reference_offset{};
   std::optional<SignalId> trigger_signal;
-  std::array<SimulationTick, 4> limits{};
+  /// An element actual of a signal formal (`TestSignal => s(1)`, IEEE
+  /// 1076.4-2000 6.4; a static name, IEEE 1076-2008 6.5.7.1): the element
+  /// of the signal the check sees. Its events are that element's (the
+  /// interpreter's selection history), not the whole signal's; a Trigger
+  /// element is written in place. test_offset and reference_offset are
+  /// absolute positions in the signal either way. Set only where the
+  /// check reads events or writes the signal (a setup/hold or
+  /// recovery/removal check reads values only).
+  std::optional<SignalSelection> test_selection;
+  std::optional<SignalSelection> reference_selection;
+  std::optional<SignalSelection> trigger_selection;
+  /// The check's limits (SetupHigh, SetupLow, HoldHigh, HoldLow; Recovery,
+  /// Removal; Period, PulseWidthHigh, PulseWidthLow; the four skew limits)
+  /// in ticks, signed: VITAL timing constraints are TIME values and may be
+  /// negative (negative setup or hold, IEEE 1076.4-2000 8.2.1); TIME'HIGH
+  /// (an unconnected skew limit) is the largest value.
+  std::array<std::int64_t, 4> limits{};
+  /// A limit actual that is not static (a variable of the model): the
+  /// 64-bit TIME register the process computes before each call (IEEE
+  /// 1076-2008 4.2.2.2); it replaces that slot of `limits` at the call.
+  std::array<std::optional<RegisterId>, 4> limit_registers{};
+  /// TestDelay and RefDelay, or Signal1Delay and Signal2Delay: the bodies
+  /// use them in their arithmetic (InternalTimingCheck's report values, the
+  /// period check's detection time, the skew checks' expectations; IEEE
+  /// 1076.4-2000 package body :10177-10342, :10720-10848, :10877-11600).
+  std::array<SimulationTick, 2> delays{};
+  /// The elements of a VitalSetupHoldCheck test signal (the
+  /// std_logic_vector overload when more than one, :10455-10610), from the
+  /// rightmost at test_offset, and the index of its leftmost element and
+  /// its direction, which name an element in a report.
+  std::uint32_t test_width{1};
+  std::int64_t test_left_index{};
+  bool test_descending{};
   std::uint16_t reference_edges{0xffffU};
   bool active_low{};
   bool check_enabled{true};
+  /// A CheckEnabled actual that is not static (`CheckEnabled =>
+  /// (To_X01(GSR) = '0')`): the BOOLEAN register the process computes
+  /// before each call (an IN formal's actual is evaluated at each call,
+  /// IEEE 1076-2008 4.2.2.2); the check is enabled when both it and
+  /// check_enabled are TRUE.
+  std::optional<RegisterId> check_enabled_register;
   std::array<bool, 4> enables{true, true, true, true};
   bool x_on{true};
   bool message_on{true};
   AssertionSeverity severity{AssertionSeverity::warning};
+  /// HeaderMsg, and TestSignalName and RefSignalName (Signal1Name and
+  /// Signal2Name), of the reports (ReportViolation :10133,
+  /// ReportSkewViolation :10850).
   std::string message;
+  std::string test_name;
+  std::string reference_name;
   SourceLocation source;
 };
+
+/// SkewData.ExpectedType (VitalSkewExpectedType, IEEE 1076.4-2000 8.1.5).
+enum class VitalSkewExpected : std::uint8_t { none, s1r, s1f, s2r, s2f };
 
 struct VitalTimingState {
   bool initialized{};
@@ -87,17 +130,23 @@ struct VitalTimingState {
   Logic9 reference{Logic9::u};
   std::optional<SimulationTick> test_event;
   std::optional<SimulationTick> reference_event;
+  /// A VitalMemory period/pulse check's last rising and falling edges.
   std::array<std::optional<SimulationTick>, 2> test_direction;
-  std::array<std::optional<SimulationTick>, 2> reference_direction;
-  std::array<std::optional<SimulationTick>, 4> skew_deadlines;
-  std::optional<SimulationTick> scheduled_trigger;
-  std::optional<SimulationTick> trigger_request;
-  bool trigger_level{};
-  // The last test and reference events the check has seen, as
-  // (time, delta), so an earlier-delta event of the current time that did
-  // not wake the check (a 'DELAYED test signal) still counts.
-  std::optional<std::pair<SimulationTick, std::uint64_t>> seen_test_event;
-  std::optional<std::pair<SimulationTick, std::uint64_t>> seen_reference_event;
+  /// A vector VitalSetupHoldCheck's TimingData: TestLastA, TestTimeA (no
+  /// value: TIME'LEFT, as the allocator leaves it), SetupEnA, HoldEnA and
+  /// TestTime (:10455-10610).
+  std::vector<Logic9> test_last_elements;
+  std::vector<std::optional<SimulationTick>> test_times;
+  std::vector<std::uint8_t> setup_enables;
+  std::vector<std::uint8_t> hold_enables;
+  SimulationTick test_time{};
+  /// PeriodData.Rise and Fall (:10720-10848); they start negative.
+  std::int64_t period_rise{};
+  std::int64_t period_fall{};
+  /// SkewData: ExpectedType and Signal1Old1, Signal1Old2, Signal2Old1,
+  /// Signal2Old2.
+  VitalSkewExpected skew_expected{VitalSkewExpected::none};
+  std::array<SimulationTick, 4> skew_old{};
 };
 
 enum class VitalDelayKind : std::uint8_t { signal, wire, path, primitive };
@@ -779,38 +828,53 @@ struct VitalPrimitiveRuntimeValues {
     SimulationTick now);
 
 /// The signal values a timing check call sees: the test and reference
-/// elements and the last event (time, delta) of the test, reference and
-/// trigger signals.
+/// elements, the elements of a vector test signal (leftmost first), a skew
+/// check's Signal1 and Signal2 'LAST_VALUE, and the last event (time,
+/// delta) of the test, reference and trigger signals.
 struct VitalTimingCheckInputs {
   Logic9 test{Logic9::u};
   Logic9 reference{Logic9::u};
+  /// The Trigger element's value (a skew check writes `not Trigger`).
+  Logic9 trigger{Logic9::u};
+  std::vector<Logic9> test_elements;
+  Logic9 test_last_value{Logic9::u};
+  Logic9 reference_last_value{Logic9::u};
   std::optional<std::pair<SimulationTick, std::uint64_t>> test_stamp;
   std::optional<std::pair<SimulationTick, std::uint64_t>> reference_stamp;
   std::optional<std::pair<SimulationTick, std::uint64_t>> trigger_stamp;
+  /// The value of VitalTimingCheck::check_enabled_register at this call.
+  bool check_enabled{true};
+  /// The limits with VitalTimingCheck::limit_registers read at this call;
+  /// unset when every limit is static.
+  std::optional<std::array<std::int64_t, 4>> limits;
 };
 
 /// What one timing check call does: its result (the violation flag, 'X' or
-/// '0'), the next level of its trigger signal and the delay after which it
-/// takes it (a skew check's deadline), and whether it reports the violation
-/// (the operation's message and severity).
+/// '0'), the transport transaction it makes on its Trigger signal (value
+/// and delay: `not Trigger` after a skew check's TriggerDelay, or Trigger's
+/// own value after 0 ns, which cancels the pending one), and the reports
+/// it makes, in order, at the operation's severity.
 struct VitalTimingCheckStep {
   Logic9 result{Logic9::zero};
   std::optional<Logic9> trigger_value;
   SimulationTick trigger_delay{};
-  bool report{};
+  std::vector<std::string> messages;
 };
 
-/// One timing check call at (now, delta): VitalSetupHoldCheck and
-/// VitalRecoveryRemovalCheck from the values they last saw (IEEE 1076.4-2000
-/// body 10355-10453, 10612-10717, over InternalTimingCheck 10177-10342), the
-/// period/pulse-width and skew checks from the signal events
-/// (evaluate_vital_timing_check).
+/// One timing check call at (now, delta), as the IEEE 1076.4-2000 package
+/// body makes it: VitalSetupHoldCheck (:10355-10610) and
+/// VitalRecoveryRemovalCheck (:10612-10717) over InternalTimingCheck
+/// (:10177-10342), VitalPeriodPulseCheck (:10720-10848) from the values
+/// they last saw, VitalInPhaseSkewCheck and VitalOutPhaseSkewCheck
+/// (:10877-11600) from the signals' events of this delta. Report times are
+/// written in ns (TEXTIO, ticks of `resolution_femtoseconds`).
 [[nodiscard]] VitalTimingCheckStep step_vital_timing_check(
     const VitalTimingCheck& operation,
     VitalTimingState& state,
     const VitalTimingCheckInputs& inputs,
     SimulationTick now,
-    std::uint64_t delta);
+    std::uint64_t delta,
+    std::uint64_t resolution_femtoseconds);
 
 /// VitalDeclareMemory: the memory of a declaration with the text of its
 /// load file (`text`; ignored for an embedded load, which uses the

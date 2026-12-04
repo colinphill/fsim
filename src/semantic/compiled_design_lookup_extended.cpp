@@ -290,12 +290,12 @@ bool CompiledDesign::build_extended_lookup_section(
         // H10 (W4).
         for (std::uint32_t position { }; position < sv.classes().size(); ++position) {
             const auto& record = sv.classes()[position];
-            const std::string_view identity { record.canonical_identity };
-            for (std::size_t at { }; at + 1U < identity.size(); ++at) {
-                if (identity[at] == ':' && identity[at + 1U] == ':') {
-                    rebuilt.systemverilog_class_identity_suffixes.emplace(
-                        identity.substr(at));
-                }
+            // Every proper suffix of the identity's identifiers (gate BE
+            // R5: identity_components, never a split identity).
+            const support::ScopedName identity { record.identity_components };
+            for (std::size_t at { 1U }; at < identity.size(); ++at) {
+                rebuilt.systemverilog_class_identity_suffixes.insert(
+                    identity.after(at));
             }
             for (std::uint32_t member { }; member < record.methods.size(); ++member) {
                 if (!record.methods[member].profile_identity.empty()) {
@@ -887,8 +887,12 @@ bool CompiledDesign::build_extended_lookup_section(
             auto parent = scope.parent;
             while (parent) {
                 const auto found = scopes_by_id.find(parent->value());
+                // A VHDL generate alternative's region is part of its
+                // generate statement's block (IEEE 1076-2019 14.5.3).
                 if (found == scopes_by_id.end()
                     || (found->second->role != ScopeRole::named
+                        && found->second->role
+                            != ScopeRole::generate_alternative
                         && declaring.contains(parent->value()))) {
                     parent.reset();
                     break;
@@ -1317,10 +1321,10 @@ CompiledDesign::systemverilog_class_methods_with_profile(
 }
 
 bool CompiledDesign::systemverilog_class_identity_has_suffix(
-    const std::string_view suffix) const noexcept
+    const support::ScopedName& suffix) const
 {
     return lookup_section(LookupSection::systemverilog_classes).systemverilog_class_identity_suffixes
-        .contains(std::string { suffix });
+        .contains(suffix);
 }
 
 bool CompiledDesign::systemverilog_resolved_type_reference(

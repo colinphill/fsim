@@ -39,14 +39,14 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 145);
+    static_assert(app::kRuntimeStateSchema == 147);
     static_assert(app::kSemanticStateSchema == 9);
-    static_assert(app::kDesignIrStateSchema == 24);
+    static_assert(app::kDesignIrStateSchema == 25);
     static_assert(app::kCompiledHirBundleSchema == 15);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 55);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 56);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 38);
+    static_assert(app::kVhdlHirStateSchema == 40);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -590,7 +590,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 23; required schema 24")
+                       "found schema 24; required schema 25")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -605,7 +605,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 24")
+                       "found schema 3; required schema 25")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;

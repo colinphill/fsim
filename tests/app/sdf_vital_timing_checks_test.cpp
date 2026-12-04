@@ -3,6 +3,7 @@
 #include "fsim/app/sdf_vital_timing_checks.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -70,8 +71,8 @@ fsim::elaboration::ElaboratedDesign make_design()
         check.test_signal = 0U;
         if (check.kind != VitalTimingCheckKind::period_pulse)
             check.reference_signal = 1U;
-        check.limits = { 3U + index, 5U + index, 7U + index,
-            9U + index };
+        const auto offset = static_cast<std::int64_t>(index);
+        check.limits = { 3 + offset, 5 + offset, 7 + offset, 9 + offset };
         check.check_enabled = index != 1U;
         check.enables = { true, false, true, index != 3U };
         check.x_on = index != 4U;
@@ -226,7 +227,11 @@ void test_publication_state_and_violations()
     const auto* original_setup = operation_get_if<VitalTimingCheck>(
         &design.processes()[0].operations[0]);
     require(setup != nullptr && period != nullptr && original_setup != nullptr
-            && setup->limits == checks[0].effective_limits
+            && std::ranges::equal(setup->limits, checks[0].effective_limits,
+                [](const std::int64_t limit, const std::uint64_t effective) {
+                    return limit >= 0
+                        && static_cast<std::uint64_t>(limit) == effective;
+                })
             && original_setup->limits[0] == 3U
             && setup->limits[0] == 20U,
         "timing-check publication must rewrite only the copied design");
@@ -278,7 +283,13 @@ void test_publication_state_and_violations()
     interpreter.set_report_hook(
         [&](ProcessId, const std::string_view message, AssertionSeverity,
             const SourceLocation&, std::uint64_t, std::uint64_t) {
-            if (message == "annotated period/pulse violation")
+            // ReportViolation's text (IEEE 1076.4-2000 :10133): HeaderMsg,
+            // the pulse-width check of the high pulse from 5 to 10 (ticks
+            // of 1 fs), an unnamed test signal.
+            if (message.starts_with("annotated period/pulse violation"
+                    " PULSE WIDTH High VIOLATION ON ;\n  Expected := ")
+                && message.ends_with(
+                    "; Observed := 0.000005 ns; At : 0.00001 ns"))
                 ++reports;
         });
     interpreter.start();

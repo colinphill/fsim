@@ -127,7 +127,7 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
                 && expression->systemverilog->kind
                     == semantic::sv::ExpressionKind::name
             ? resolver.resolve_systemverilog_named_type(
-                  expression->systemverilog->text,
+                  semantic::sv::expression_path(*expression->systemverilog),
                   expression->systemverilog->scope).unique()
             : std::nullopt;
         const auto declaration = alias
@@ -140,7 +140,7 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
             // a variable declared with that name has it.
             semantic::sv::TypeReference named;
             named.target.target = *declaration->systemverilog->declared_type;
-            named.target.spelling = declaration->systemverilog->name;
+            semantic::sv::set_type_target_identifier(named, declaration->systemverilog->name);
             named.named = true;
             named_element = named;
             element = &*named_element;
@@ -157,11 +157,11 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
                 named_element = *element;
                 named_element->target.target
                     = *declaration->systemverilog->declared_type;
-                named_element->target.spelling = declaration->systemverilog->name;
+                semantic::sv::set_type_target_identifier(*named_element, declaration->systemverilog->name);
                 element = &*named_element;
                 semantic::sv::TypeReference named;
                 named.target.target = *declaration->systemverilog->declared_type;
-                named.target.spelling = declaration->systemverilog->name;
+                semantic::sv::set_type_target_identifier(named, declaration->systemverilog->name);
                 named.named = true;
                 identity_type = named;
             }
@@ -176,11 +176,12 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
             if (const auto* const named_class
                 = resolver
                       .resolve_systemverilog_class(
-                          expression->systemverilog->text,
+                          semantic::sv::expression_path(*expression->systemverilog),
                           expression->systemverilog->scope)
                       .unique()) {
                 semantic::sv::TypeReference named;
-                named.target.spelling = expression->systemverilog->text;
+                semantic::sv::set_type_target_path(
+                    named, semantic::sv::expression_path(*expression->systemverilog));
                 named.named = true;
                 named.value_form = semantic::sv::TypeForm::class_handle;
                 named.class_identity = named_class->canonical_identity;
@@ -200,7 +201,7 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
             : element->names_type()
                 && !semantic::sv::names_builtin_type(*element)
             ? resolver.resolve_systemverilog_named_type(
-                  element->target.spelling, hir_process_scope_).unique()
+                  semantic::sv::type_target_path(*element), hir_process_scope_).unique()
             : std::nullopt;
         const auto declaration = alias
             ? specialized_hir_unit_->find_declaration(*alias)
@@ -463,7 +464,8 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             && source.cast_target
                 == support::SystemVerilogCastTarget::named) {
             const auto selected = hir_systemverilog_named_type_declaration(
-                source.marker_argument, source.scope);
+                semantic::sv::nominal_path(source, source.marker_argument),
+                source.scope);
             const auto target = selected
                 ? specialized_hir_unit_->find_declaration(*selected)
                 : std::nullopt;
@@ -471,7 +473,7 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
                 && target->systemverilog->declared_type) {
                 semantic::sv::TypeReference type;
                 type.target.target = *target->systemverilog->declared_type;
-                type.target.spelling = target->systemverilog->name;
+                semantic::sv::set_type_target_identifier(type, target->systemverilog->name);
                 type.named = true;
                 declared = type;
             }

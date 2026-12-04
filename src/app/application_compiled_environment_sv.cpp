@@ -6,6 +6,7 @@
 #include "fsim/frontend/class_specialization_selection.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
@@ -101,7 +102,10 @@ struct SourceScope {
     std::vector<const support::RareVector<frontend::SystemVerilogImport>*>
         block_imports;
     std::string library { "work" };
+    // The enclosing class's canonical identity and its identifiers
+    // (gate BE R5); set together.
     std::string class_identity;
+    support::ScopedName class_path;
     std::map<std::string, ClassTypeView, std::less<>> objects;
     std::map<std::string, const frontend::Type*, std::less<>> aliases;
     std::set<std::string, std::less<>> local_classes;
@@ -138,6 +142,25 @@ std::vector<std::uint32_t> package_candidate_positions(
         });
 }
 
+// The part of a task call's name written with `::` (`p::C::t`), as
+// identifiers; the name alone when none is scoped (gate BE R5).
+[[nodiscard]] support::ScopedName task_name_path(const frontend::Statement& statement)
+{
+    const auto& components = statement.task_name_components;
+    std::size_t end = 0U;
+    for (std::size_t position = 1U; position < components.size(); ++position) {
+        if (components[position].scoped)
+            end = position + 1U;
+    }
+    if (end == 0U)
+        return statement.task_name.empty() ? support::ScopedName { }
+                                           : support::scoped_name(statement.task_name);
+    support::ScopedName path;
+    for (std::size_t position = 0U; position < end; ++position)
+        path.components.push_back(components[position].name);
+    return path;
+}
+
 class SourceEnvironment final {
 public:
     SourceEnvironment(const semantic::CompiledDesign& imported,
@@ -153,16 +176,18 @@ public:
         for (auto& unit : parsed.units) {
             if (unit.language != frontend::Language::SystemVerilog2017)
                 continue;
-            const auto prefix = std::string { effective_library(unit.library) }
-                + "::" + unit.name;
+            const support::ScopedName prefix { {
+                std::string { effective_library(unit.library) }, unit.name } };
             for (auto& declaration : unit.systemverilog_classes)
                 collect_class(declaration, prefix);
         }
         for (auto& declaration : parsed.systemverilog_classes) {
-            auto prefix = std::string { effective_library(declaration.library) }
-                + "::$unit";
+            // `library::$unit` (`$unit@cu`: one identifier).
+            support::ScopedName prefix { {
+                std::string { effective_library(declaration.library) }, "$unit" } };
             if (!declaration.compilation_unit_identity.empty())
-                prefix += "@" + declaration.compilation_unit_identity;
+                prefix.components.back()
+                    += "@" + declaration.compilation_unit_identity;
             collect_class(declaration, prefix);
         }
         // BD2 E1 R2: the compilation-unit classes by (library, compilation
@@ -339,7 +364,7 @@ private:
         // compatibility profiles (keyword/implicit-net/... switches) are refused.
         if (provider.compatibility_profile != consumer.verilog_compatibility_profile) {
             error("FSIM-FE-STANDARD-003", "compiled SystemVerilog package '"
-                + provider.library + "::" + provider.name
+                + support::member_identity(provider.library, provider.name)
                 + "' was analyzed with compatibility profile '"
                 + provider.compatibility_profile + "' but the importing unit uses '"
                 + consumer.verilog_compatibility_profile + "'", source);
@@ -357,8 +382,9 @@ private:
         }
     }
 
+    // `written` (`m`, `p::m`) by its identifiers (gate BE R5).
     template<typename Lookup>
-    auto visible(std::string_view spelling, const SourceScope& scope,
+    auto visible(const support::ScopedName& written, const SourceScope& scope,
         const frontend::SourceSpan& source, Lookup&& lookup,
         const std::uint64_t source_order = 0U)
     {
@@ -381,12 +407,16 @@ private:
                 }
             }
         };
-        const auto separator = spelling.rfind("::");
-        if (separator != std::string_view::npos) {
-            append(result, spelling.substr(0, separator),
-                spelling.substr(separator + 2U));
+        if (written.empty())
+            return result;
+        if (written.scoped()) {
+            // `p::m`: the package is one identifier; a longer qualifier
+            // (`p::C::m`) names no package member.
+            if (written.size() == 2U)
+                append(result, written.first(), written.last());
             return result;
         }
+        const std::string_view spelling { written.last() };
         const auto candidates_from = [&](const auto& imports)
             -> std::optional<Result> {
             Result candidates;
@@ -431,6 +461,15 @@ private:
         return result;
     }
 
+    // A compiled class's identifiers: identity_components, else its
+    // identity as one opaque identifier (a library compiled before them).
+    static support::ScopedName compiled_class_path(const sv::ClassDeclaration& declaration)
+    {
+        return declaration.identity_components.empty()
+            ? support::scoped_name(declaration.canonical_identity)
+            : support::ScopedName { declaration.identity_components };
+    }
+
     // The first imported class (table order) with this canonical identity.
     const sv::ClassDeclaration* imported_class(
         const std::string_view identity) const
@@ -443,22 +482,24 @@ private:
         return result;
     }
 
-    const sv::ClassDeclaration* named_class(std::string_view spelling,
+    // The compiled class `written` (`C`, `p::C`) names from `scope`.
+    const sv::ClassDeclaration* named_class(const support::ScopedName& written,
         const SourceScope& scope, const frontend::SourceSpan& source,
         const std::uint64_t source_order = 0U)
     {
+        const auto spelling = support::spelled(written);
         if (const auto* const found = imported_class(spelling))
             return found;
         if (scope.local_classes.contains(spelling))
             return nullptr;
-        auto found = visible(spelling, scope, source,
+        auto found = visible(written, scope, source,
             [&](auto library, auto package_name, auto member) {
                 return resolver_.resolve_systemverilog_package_class(
                     library, package_name, member).candidates;
             }, source_order);
         if (found.size() > 1U) {
             error("FSIM-SV-CLASS-004", "compiled class '"
-                + std::string { spelling } + "' is ambiguous in import scope", source);
+                + spelling + "' is ambiguous in import scope", source);
             return nullptr;
         }
         return found.empty() ? nullptr : found.front();
@@ -477,12 +518,12 @@ private:
         const auto view = compiled_type(type);
         if (view.identity.empty() || view.compiled == nullptr)
             return std::nullopt;
-        const auto* owner = named_class(view.identity, scope, source);
+        const auto* owner = imported_class(view.identity);
         if (owner == nullptr)
             return std::nullopt;
         frontend::SystemVerilogClassSelection result;
         result.name = owner->name;
-        result.declaration_identity = owner->canonical_identity;
+        result.declaration_identity = compiled_class_path(*owner);
         const auto& actuals = view.compiled->interface_parameter_actuals;
         for (std::size_t index { }; index < actuals.size(); ++index) {
             const auto& actual = actuals[index];
@@ -504,15 +545,16 @@ private:
             if (actual.kind == sv::ActualKind::expression && value != nullptr
                 && value->kind == sv::ExpressionKind::name
                 && formal != owner->parameters.end() && formal->type_parameter) {
-                const auto package_end = view.identity.rfind("::");
-                const auto* named = package_end == std::string::npos ? nullptr
-                    : named_class(view.identity.substr(0, package_end + 2U) + value->text,
-                          scope, source);
+                // The class of that name beside the owner (its package).
+                const auto owner_path = compiled_class_path(*owner);
+                const auto* named = !owner_path.scoped() ? nullptr
+                    : imported_class(support::spelled(
+                          owner_path.qualifier().child(value->text)));
                 if (named == nullptr || !named->parameters.empty())
                     return std::nullopt;
                 auto nested = std::make_shared<frontend::SystemVerilogClassSelection>();
                 nested->name = named->name;
-                nested->declaration_identity = named->canonical_identity;
+                nested->declaration_identity = compiled_class_path(*named);
                 converted.type = std::move(nested);
             } else if (actual.kind == sv::ActualKind::type && actual.type) {
                 auto nested = library_class_specialization(*actual.type, scope, source);
@@ -599,8 +641,11 @@ private:
                 continue;
             const auto specialization = library_class_specialization(
                 definition->systemverilog->base, scope, source);
-            if (specialization && library_registry(specialization->declaration_identity))
-                return specialization->declaration_identity;
+            if (const auto identity = specialization
+                        ? support::spelled(specialization->declaration_identity)
+                        : std::string { };
+                specialization && library_registry(identity))
+                return identity;
         }
         return { };
     }
@@ -636,23 +681,19 @@ private:
     // the registry's create or get method (`X::type_id::create`,
     // `X::type_id::get`, IEEE 1800-2023 6.18, 8.23, 8.25; IEEE 1800.2-2020
     // 8.2.4.2).
-    std::optional<RegistryCall> registry_call(std::string_view text,
+    std::optional<RegistryCall> registry_call(const support::ScopedName& written,
         const ClassOwnerSelection& selection,
         const SourceScope& scope, const frontend::SourceSpan& source)
     {
-        const auto member_separator = text.rfind("::");
-        if (member_separator == std::string_view::npos || member_separator == 0U)
+        // `X::T::m`: at least three identifiers.
+        if (written.size() < 3U)
             return std::nullopt;
-        const auto member = text.substr(member_separator + 2U);
-        const auto alias_separator = text.rfind("::", member_separator - 1U);
-        if (alias_separator == std::string_view::npos)
-            return std::nullopt;
-        const auto alias_name = text.substr(alias_separator + 2U,
-            member_separator - alias_separator - 2U);
-        const auto class_name = text.substr(0, alias_separator);
+        const auto& member = written.last();
+        const auto& alias_name = written.components[written.size() - 2U];
+        const auto class_name = written.qualifier().qualifier();
         const auto* const specialization = chain_first_specialization(selection);
         const auto name = specialization != nullptr
-            ? specialization->named_type : std::string { class_name };
+            ? frontend::named_type_name(*specialization) : class_name;
         RegistryCall result;
         const sv::ClassDeclaration* compiled { };
         const frontend::SystemVerilogClassDeclaration* local { };
@@ -662,16 +703,17 @@ private:
             result.canonical = local->canonical_identity;
         } else if (specialization == nullptr) {
             ClassOwnerSelection typedef_selection;
-            if (const auto alias = scope.aliases.find(name);
+            if (const auto alias = name.scoped() ? scope.aliases.end()
+                                                 : scope.aliases.find(name.last());
                 alias != scope.aliases.end()
                 && !alias->second->systemverilog_class_declaration.empty()) {
                 result.canonical = alias->second->systemverilog_class_declaration;
                 // The alias's type is carried without a copy; the parsed
                 // design that owns it outlives the call.
                 result.owner = ClassOwnerSelection { std::shared_ptr<void> { }, alias->second };
-                compiled = named_class(result.canonical, scope, source);
+                compiled = imported_class(result.canonical);
                 if (compiled == nullptr)
-                    local = source_class(result.canonical, scope);
+                    local = source_class_identity(result.canonical);
             } else if ((compiled = typedef_class(name, scope, source, &typedef_selection))
                        != nullptr) {
                 result.canonical = compiled->canonical_identity;
@@ -688,20 +730,23 @@ private:
             return std::nullopt;
         if (!result.owner && specialization != nullptr)
             result.owner = frontend::systemverilog_class_scope_owner(
-                *selection, result.canonical);
+                *selection, compiled != nullptr ? compiled_class_path(*compiled)
+                    : local != nullptr ? local->identity_path
+                    : support::scoped_name(result.canonical));
         return result;
     }
 
     // The class a typedef visible in `scope` names (IEEE 1800-2023 6.18),
     // with the selection a class scope through it makes: `typedef C#(4) T;
     // T::m()` selects C#(4) as `C#(4)::m()` does (8.23, 8.25.1).
-    const sv::ClassDeclaration* typedef_class(std::string_view spelling,
+    const sv::ClassDeclaration* typedef_class(const support::ScopedName& written,
         const SourceScope& scope, const frontend::SourceSpan& source,
         ClassOwnerSelection* selection = nullptr)
     {
-        if (spelling.find_first_of("#:") != std::string_view::npos)
+        // One identifier: the typedef's own name.
+        if (written.empty() || written.scoped())
             return nullptr;
-        const auto* named = named_declaration(spelling, scope, source);
+        const auto* named = named_declaration(written, scope, source);
         if (named == nullptr || !named->declared_type)
             return nullptr;
         const auto definition = imported_.find_type(*named->declared_type);
@@ -711,7 +756,8 @@ private:
             = library_class_specialization(definition->systemverilog->base, scope, source);
         if (!specialization)
             return nullptr;
-        const auto* owner = named_class(specialization->declaration_identity, scope, source);
+        const auto* owner
+            = imported_class(support::spelled(specialization->declaration_identity));
         if (owner != nullptr && selection != nullptr)
             *selection = frontend::systemverilog_class_specialization_owner(
                 *specialization, source);
@@ -725,18 +771,20 @@ private:
     // specialization the typedef denotes, as `C#(4)::m` does (8.25.1;
     // F-K-SV40); the typedef's type is that selection.
     std::pair<const sv::ClassDeclaration*, const frontend::Type*> source_typedef_class(
-        std::string_view spelling, const SourceScope& scope, const frontend::SourceSpan& source)
+        const support::ScopedName& written, const SourceScope& scope,
+        const frontend::SourceSpan& source)
     {
-        if (spelling.find('#') != std::string_view::npos)
+        (void)source;
+        if (written.empty())
             return { };
         const frontend::Type* type { };
-        if (const auto separator = spelling.rfind("::");
-            separator == std::string_view::npos) {
-            if (const auto alias = scope.aliases.find(spelling); alias != scope.aliases.end())
+        if (!written.scoped()) {
+            if (const auto alias = scope.aliases.find(written.last());
+                alias != scope.aliases.end())
                 type = alias->second;
-        } else if (separator != 0U) {
-            if (const auto* owner = source_class(spelling.substr(0, separator), scope)) {
-                const auto name = spelling.substr(separator + 2U);
+        } else {
+            if (const auto* owner = source_class(written.qualifier(), scope)) {
+                const auto& name = written.last();
                 for (const auto& alias : owner->type_aliases) {
                     if (alias.name == name) {
                         type = &alias.type;
@@ -747,16 +795,16 @@ private:
         }
         if (type == nullptr || type->systemverilog_class_declaration.empty())
             return { };
-        const auto* compiled = named_class(type->systemverilog_class_declaration, scope, source);
+        const auto* compiled = imported_class(type->systemverilog_class_declaration);
         return compiled != nullptr ? std::pair { compiled, type }
                                    : std::pair<const sv::ClassDeclaration*, const frontend::Type*> { };
     }
 
-    const sv::Declaration* named_declaration(std::string_view spelling,
+    const sv::Declaration* named_declaration(const support::ScopedName& written,
         const SourceScope& scope, const frontend::SourceSpan& source,
         const std::uint64_t source_order = 0U)
     {
-        const auto found = visible(spelling, scope, source,
+        const auto found = visible(written, scope, source,
             [&](auto library, auto package_name, auto member) {
                 return resolver_.resolve_systemverilog_package_member(
                     library, package_name, member).candidates;
@@ -767,34 +815,43 @@ private:
         return declaration ? declaration->systemverilog : nullptr;
     }
 
-    const frontend::SystemVerilogClassDeclaration* source_class(
-        std::string_view spelling, const SourceScope& scope) const
+    // The source class with this canonical identity.
+    const frontend::SystemVerilogClassDeclaration* source_class_identity(
+        const std::string_view identity) const
     {
-        const auto find = [&](const std::string& identity) {
-            const auto selected = source_classes_.find(identity);
-            return selected == source_classes_.end() ? nullptr : selected->second;
+        const auto selected = source_classes_.find(identity);
+        return selected == source_classes_.end() ? nullptr : selected->second;
+    }
+
+    // The source class `written` (`C`, `p::C`, `C::D`) names from `scope`,
+    // by identifiers (gate BE R5).
+    const frontend::SystemVerilogClassDeclaration* source_class(
+        const support::ScopedName& written, const SourceScope& scope) const
+    {
+        if (written.empty())
+            return nullptr;
+        const auto find = [&](const support::ScopedName& identity) {
+            return source_class_identity(support::spelled(identity));
         };
-        if (const auto* exact = find(std::string { spelling }))
+        const auto spelling = support::spelled(written);
+        if (const auto* exact = find(written))
             return exact;
-        if (spelling.find("::") != std::string_view::npos)
-            return find(scope.library + "::" + std::string { spelling });
-        auto lexical = scope.class_identity;
-        while (!lexical.empty()) {
-            if (const auto* selected = find(lexical + "::" + std::string { spelling }))
+        const support::ScopedName library { { scope.library } };
+        if (written.scoped())
+            return find(library.joined(written));
+        for (auto lexical = scope.class_path; !lexical.empty();
+             lexical = lexical.qualifier()) {
+            if (const auto* selected = find(lexical.joined(written)))
                 return selected;
-            const auto separator = lexical.rfind("::");
-            if (separator == std::string::npos)
-                break;
-            lexical.resize(separator);
         }
         if (scope.unit != nullptr) {
-            if (const auto* selected = find(scope.library + "::" + scope.unit->name
-                    + "::" + std::string { spelling }))
+            if (const auto* selected = find(
+                    library.child(scope.unit->name).joined(written)))
                 return selected;
-            auto unit_scope = scope.library + "::$unit";
+            std::string unit_scope = "$unit";
             if (!scope.unit->compilation_unit_identity.empty())
                 unit_scope += "@" + scope.unit->compilation_unit_identity;
-            if (const auto* selected = find(unit_scope + "::" + std::string { spelling }))
+            if (const auto* selected = find(library.child(unit_scope).joined(written)))
                 return selected;
         }
         // A class of a package of the source set an import makes visible
@@ -806,15 +863,14 @@ private:
             -> std::optional<const frontend::SystemVerilogClassDeclaration*> {
             for (const auto& import : imports) {
                 if (import.name == spelling)
-                    return find(scope.library + "::" + import.package + "::"
-                        + std::string { spelling });
+                    return find(library.child(import.package).joined(written));
             }
             const frontend::SystemVerilogClassDeclaration* selected { };
             for (const auto& import : imports) {
                 if (!import.name.empty())
                     continue;
-                const auto* candidate = find(scope.library + "::" + import.package
-                    + "::" + std::string { spelling });
+                const auto* candidate
+                    = find(library.child(import.package).joined(written));
                 if (candidate == nullptr)
                     continue;
                 if (selected != nullptr && selected != candidate)
@@ -846,18 +902,20 @@ private:
     // the innermost scope outwards, then the design unit's or compilation
     // unit's; an explicit import before the wildcard ones, and two wildcard
     // candidates are none (the name is ambiguous).
-    const frontend::Type* source_package_object(std::string_view spelling,
+    const frontend::Type* source_package_object(const support::ScopedName& written,
         const SourceScope& scope) const
     {
+        if (written.empty())
+            return nullptr;
         const auto find = [&](std::string_view package_name,
                               std::string_view name) -> const frontend::Type* {
             const auto found = source_package_objects_.find(scope.library + "\n"
                 + std::string { package_name } + "\n" + std::string { name });
             return found == source_package_objects_.end() ? nullptr : found->second;
         };
-        if (const auto separator = spelling.rfind("::");
-            separator != std::string_view::npos)
-            return find(spelling.substr(0, separator), spelling.substr(separator + 2U));
+        if (written.scoped())
+            return find(support::spelled(written.qualifier()), written.last());
+        const std::string_view spelling { written.last() };
         const auto imported = [&](const auto& imports)
             -> std::optional<const frontend::Type*> {
             for (const auto& import : imports) {
@@ -943,11 +1001,13 @@ private:
         }
         if (type.named_type.empty() || type.systemverilog_virtual_interface)
             return { &type, nullptr, type.systemverilog_class_declaration };
-        if (const auto alias = scope.aliases.find(type.named_type);
+        const auto written = frontend::named_type_name(type);
+        if (const auto alias = written.scoped() ? scope.aliases.end()
+                                                : scope.aliases.find(written.last());
             alias != scope.aliases.end()) {
             if (alias->second != &type) {
-                type.systemverilog_class_declaration
-                    = alias->second->systemverilog_class_declaration;
+                frontend::set_class_declaration(type,
+                    frontend::class_declaration_path(*alias->second));
                 // A typedef of a class specialization names that
                 // specialization (IEEE 1800-2017 8.25, 6.18).
                 if (type.systemverilog_class_parameter_actuals.empty()) {
@@ -955,14 +1015,14 @@ private:
                         = alias->second->systemverilog_class_parameter_actuals;
                 }
             }
-        } else if (const auto* source_declaration = source_class(type.named_type, scope)) {
+        } else if (const auto* source_declaration = source_class(written, scope)) {
             type.systemverilog_class_name = type.named_type;
-            type.systemverilog_class_declaration = source_declaration->canonical_identity;
-        } else if (const auto* class_declaration = named_class(type.named_type, scope,
+            frontend::set_class_declaration(type, source_declaration->identity_path);
+        } else if (const auto* class_declaration = named_class(written, scope,
                        type.named_type_span, type.systemverilog_source_order)) {
             type.systemverilog_class_name = type.named_type;
-            type.systemverilog_class_declaration = class_declaration->canonical_identity;
-        } else if (const auto* named = named_declaration(type.named_type,
+            frontend::set_class_declaration(type, compiled_class_path(*class_declaration));
+        } else if (const auto* named = named_declaration(written,
                        scope, type.named_type_span,
                        type.systemverilog_source_order)) {
             if (named->type)
@@ -1023,12 +1083,13 @@ private:
     }
 
     void collect_class(frontend::SystemVerilogClassDeclaration& declaration,
-        const std::string& prefix)
+        const support::ScopedName& prefix)
     {
-        declaration.canonical_identity = prefix + "::" + declaration.name;
+        declaration.identity_path = prefix.child(declaration.name);
+        declaration.canonical_identity = support::spelled(declaration.identity_path);
         source_classes_.emplace(declaration.canonical_identity, &declaration);
         for (auto& nested : declaration.nested_classes)
-            collect_class(nested, declaration.canonical_identity);
+            collect_class(nested, declaration.identity_path);
     }
 
     // The classes a source class extends or implements (IEEE 1800-2023
@@ -1038,12 +1099,15 @@ private:
         SourceScope scope)
     {
         scope.class_identity = declaration.canonical_identity;
+        scope.class_path = declaration.identity_path;
         const auto relation = [&](frontend::SystemVerilogClassBase& base) {
-            if (const auto* selected = named_class(base.name, scope, base.span))
-                base.declaration_identity = selected->canonical_identity;
-            else if (const auto* local = source_class(base.name, scope);
+            const auto written = frontend::class_base_name(base);
+            if (const auto* selected = named_class(written, scope, base.span))
+                frontend::set_class_base_declaration(
+                    base, compiled_class_path(*selected));
+            else if (const auto* local = source_class(written, scope);
                 local != nullptr && base.declaration_identity.empty())
-                base.declaration_identity = local->canonical_identity;
+                frontend::set_class_base_declaration(base, local->identity_path);
         };
         if (declaration.base)
             relation(*declaration.base);
@@ -1059,6 +1123,7 @@ private:
         SourceScope scope)
     {
         scope.class_identity = declaration.canonical_identity;
+        scope.class_path = declaration.identity_path;
         const auto relation = [&](frontend::SystemVerilogClassBase& base) {
             for (auto& actual : base.parameter_actuals) {
                 if (actual.type_actual)
@@ -1231,9 +1296,10 @@ private:
             return { };
         auto declaration = type->systemverilog_class_declaration;
         if (declaration.empty() && !type->named_type.empty()) {
-            if (const auto* local = source_class(type->named_type, scope))
+            const auto written = frontend::named_type_name(*type);
+            if (const auto* local = source_class(written, scope))
                 declaration = local->canonical_identity;
-            else if (const auto* compiled = named_class(type->named_type, scope, type->named_type_span))
+            else if (const auto* compiled = named_class(written, scope, type->named_type_span))
                 declaration = compiled->canonical_identity;
         }
         return { type, nullptr, std::move(declaration) };
@@ -1315,13 +1381,15 @@ private:
     // The package-level report functions (`uvm_info` outside a component)
     // report through the native report server for the root (IEEE
     // 1800.2-2020 F.3.2.3).
-    std::string uvm_report_intrinsic(std::string_view name, const SourceScope& scope,
-        const frontend::SourceSpan& source)
+    std::string uvm_report_intrinsic(const support::ScopedName& name,
+        const SourceScope& scope, const frontend::SourceSpan& source)
     {
+        if (name.empty())
+            return { };
         // A method of the enclosing class of that name is the one called.
-        if (name.find("::") == std::string_view::npos
+        if (!name.scoped()
             && !scope.class_identity.empty()
-            && method(scope.class_identity, name) != nullptr)
+            && method(scope.class_identity, name.last()) != nullptr)
             return { };
         const auto* declaration = named_declaration(name, scope, source);
         if (declaration == nullptr || !declaration->callable)
@@ -1396,12 +1464,12 @@ private:
             return { };
         }
         const auto& actual = selection->systemverilog_class_parameter_actuals.front();
-        const auto named = [&](const std::string& spelling) {
-            if (const auto* compiled = named_class(spelling, scope, source))
+        const auto named = [&](const support::ScopedName& written) {
+            if (const auto* compiled = named_class(written, scope, source))
                 return "class:" + compiled->canonical_identity;
-            if (const auto* local = source_class(spelling, scope))
+            if (const auto* local = source_class(written, scope))
                 return "class:" + local->canonical_identity;
-            return "packed:" + spelling;
+            return "packed:" + support::spelled(written);
         };
         std::string type;
         if (actual.type_actual) {
@@ -1415,9 +1483,11 @@ private:
                     == support::SystemVerilogBuiltinType::string)
                 type = "string";
             else
-                type = named(spelling);
+                type = named(selected.named_type.empty()
+                        ? support::scoped_name(selected.spelling)
+                        : frontend::named_type_name(selected));
         } else if (actual.value.kind == frontend::ExpressionKind::Identifier) {
-            type = named(actual.value.text);
+            type = named(frontend::expression_scope_path(actual.value));
         } else {
             return { };
         }
@@ -1515,7 +1585,7 @@ private:
             return { };
         if (input.marker == support::ExpressionMarker::sv_new
             && !expected.identity.empty()) {
-            if (const auto* owner = named_class(expected.identity, scope, input.span)) {
+            if (const auto* owner = imported_class(expected.identity)) {
                 if (owner->virtual_class || owner->interface_class)
                     error("FSIM-SV-CLASS-014", "cannot construct a virtual or interface class", input.span);
                 if (const auto* selected = method(owner->canonical_identity, "new")) {
@@ -1554,6 +1624,11 @@ private:
                 // span. No syntax is manufactured from a compiled declaration.
                 frontend::Expression receiver { frontend::ExpressionKind::Identifier,
                     input.text.substr(0, dot), { }, input.span };
+                // Its identifiers are the name's but the last member.
+                if (const auto& components = input.name_components;
+                    components.size() >= 3U && !components.back().scoped)
+                    receiver.name_components.assign(
+                        components.begin(), std::prev(components.end()));
                 const auto type = expression(receiver, scope);
                 if (!type.identity.empty()) {
                     const auto member = input.text.substr(dot + 1U);
@@ -1562,21 +1637,22 @@ private:
                     return bind_property(input, std::move(receiver), type, member, scope, false);
                 }
             }
-            const auto separator = input.text.rfind("::");
-            if (separator != std::string::npos) {
+            if (const auto written = frontend::expression_scope_path(input);
+                written.scoped()
+                && input.name_components.size() == written.size()) {
                 // `C#(8)::p` is the static property of that specialization,
                 // and `typedef C#(8) T; T::p` the same one (IEEE 1800-2023
                 // 6.18, 8.23, 8.25.1).
-                const auto owner_name = std::string_view { input.text }.substr(0, separator);
+                const auto owner_name = written.qualifier();
                 const auto* const specialization
                     = chain_first_specialization(input.systemverilog_class_selection);
                 ClassOwnerSelection owner_selection;
                 const auto* owner = named_class(specialization != nullptr
-                        ? std::string_view { specialization->named_type } : owner_name,
+                        ? frontend::named_type_name(*specialization) : owner_name,
                     scope, input.span);
                 if (owner != nullptr && specialization != nullptr) {
                     owner_selection = frontend::systemverilog_class_scope_owner(
-                        *input.systemverilog_class_selection, owner->canonical_identity);
+                        *input.systemverilog_class_selection, compiled_class_path(*owner));
                 } else if (owner == nullptr && specialization == nullptr) {
                     owner = typedef_class(owner_name, scope, input.span, &owner_selection);
                     if (owner == nullptr) {
@@ -1587,7 +1663,7 @@ private:
                     }
                 }
                 if (owner != nullptr) {
-                    const auto member = input.text.substr(separator + 2U);
+                    const auto member = written.last();
                     auto result = bind_property(input, { },
                         { nullptr, nullptr, owner->canonical_identity }, member, scope, true);
                     if (result.compiled != nullptr && owner_selection)
@@ -1605,11 +1681,18 @@ private:
                     return result;
             }
             // A package of the source set replaces a compiled one of its name.
-            if (const auto* type = source_package_object(input.text, scope))
-                return { type, nullptr, type->systemverilog_class_declaration };
-            if (const auto* declaration = named_declaration(input.text, scope, input.span)) {
-                if (declaration->type)
-                    return compiled_type(*declaration->type);
+            // A name with members selected after it (`p::o.m`) is not
+            // one package object.
+            if (input.name_components.size() <= 1U
+                || input.name_components.size()
+                    == frontend::expression_scope_path(input).size()) {
+                const auto written = frontend::expression_scope_path(input);
+                if (const auto* type = source_package_object(written, scope))
+                    return { type, nullptr, type->systemverilog_class_declaration };
+                if (const auto* declaration = named_declaration(written, scope, input.span)) {
+                    if (declaration->type)
+                        return compiled_type(*declaration->type);
+                }
             }
             return { };
         }
@@ -1708,14 +1791,14 @@ private:
             auto receiver = input.operands.front();
             return bind_property(input, std::move(receiver), operands.front(), member, scope, false);
         }
-        const auto separator = input.text.rfind("::");
+        const auto written = frontend::expression_scope_path(input);
         // `X::type_id::create(name, parent)` creates an X through the factory
         // registry the UVM utility macros declare (IEEE 1800.2-2020 8.2.4):
         // X is a class, a specialization or a typedef of either, whose
         // `type_id` typedef denotes a registry class of the verified UVM
         // library. Any other `type_id` is an ordinary class member.
         if (const auto registered = registry_call(
-                input.text, input.systemverilog_class_selection, scope, input.span)) {
+                written, input.systemverilog_class_selection, scope, input.span)) {
             // The registry's `get` answers its one registry object, the
             // class's type wrapper (IEEE 1800.2-2020 8.2.4.2.1).
             const bool get = registered->role == support::UvmRole::registry_get;
@@ -1730,15 +1813,15 @@ private:
             input.call_result_domain = frontend::ValueDomain::Bit2;
             return { nullptr, nullptr, get ? registered->registry : registered->canonical };
         }
-        if (separator != std::string::npos) {
+        if (written.scoped()) {
             // `C#(...)::m(...)` selects a specialization of class C (8.25.1).
-            const auto owner_name = std::string_view { input.text }.substr(0, separator);
+            const auto owner_name = written.qualifier();
+            const auto& member = written.last();
             const auto* const specialization
                 = chain_first_specialization(input.systemverilog_class_selection);
             if (const auto* owner = named_class(specialization != nullptr
-                        ? std::string_view { specialization->named_type } : owner_name,
+                        ? frontend::named_type_name(*specialization) : owner_name,
                     scope, input.span)) {
-                const auto member = input.text.substr(separator + 2U);
                 if (specialization != nullptr) {
                     if (auto intrinsic = uvm_database_intrinsic(*owner, member,
                             input.systemverilog_class_selection.get(), scope, input.span);
@@ -1769,21 +1852,21 @@ private:
                 if (specialization != nullptr
                     && registry_get(input, *owner, member,
                         frontend::systemverilog_class_scope_owner(
-                            *input.systemverilog_class_selection, owner->canonical_identity)))
+                            *input.systemverilog_class_selection,
+                            compiled_class_path(*owner))))
                     return { nullptr, nullptr, owner->canonical_identity };
                 auto result = bind_method(input, { nullptr, nullptr, owner->canonical_identity },
                     member, scope, true);
                 if (specialization != nullptr) {
                     input.systemverilog_class_owner = frontend::systemverilog_class_scope_owner(
-                        *input.systemverilog_class_selection, owner->canonical_identity);
+                        *input.systemverilog_class_selection, compiled_class_path(*owner));
                 }
                 return result;
             }
             // `typedef C#(4) T; T::f()` selects C#(4) (8.23, 8.25.1).
             if (ClassOwnerSelection aliased_selection;
-                const auto* aliased = typedef_class(
-                    owner_name, scope, input.span, &aliased_selection)) {
-                const auto member = input.text.substr(separator + 2U);
+                const auto* aliased = specialization != nullptr ? nullptr
+                    : typedef_class(owner_name, scope, input.span, &aliased_selection)) {
                 if (registry_get(input, *aliased, member, aliased_selection))
                     return { nullptr, nullptr, aliased->canonical_identity };
                 auto result = bind_method(input, { nullptr, nullptr, aliased->canonical_identity },
@@ -1792,9 +1875,10 @@ private:
                 return result;
             }
             // A typedef of the source naming a library class (F-K-SV40).
-            if (const auto [aliased, type] = source_typedef_class(owner_name, scope, input.span);
+            if (const auto [aliased, type] = specialization != nullptr
+                    ? std::pair<const sv::ClassDeclaration*, const frontend::Type*> { }
+                    : source_typedef_class(owner_name, scope, input.span);
                 aliased != nullptr) {
-                const auto member = input.text.substr(separator + 2U);
                 ClassOwnerSelection aliased_selection { std::shared_ptr<void> { }, type };
                 if (registry_get(input, *aliased, member, aliased_selection))
                     return { nullptr, nullptr, aliased->canonical_identity };
@@ -1807,12 +1891,12 @@ private:
             // registry specialization of the library (IEEE 1800.2-2020
             // 8.2.4.2.1, B.2.1); the alias's type is carried without a copy,
             // the parsed design that owns it outliving the call.
-            if (const auto alias = scope.aliases.find(owner_name);
+            if (const auto alias = owner_name.scoped() ? scope.aliases.end()
+                                                       : scope.aliases.find(owner_name.last());
                 alias != scope.aliases.end()
                 && library_registry(alias->second->systemverilog_class_declaration)) {
-                const auto member = input.text.substr(separator + 2U);
-                if (const auto* registry = named_class(
-                        alias->second->systemverilog_class_declaration, scope, input.span);
+                if (const auto* registry = imported_class(
+                        alias->second->systemverilog_class_declaration);
                     registry != nullptr
                     && registry_get(input, *registry, member,
                         ClassOwnerSelection { std::shared_ptr<void> { }, alias->second }))
@@ -1834,7 +1918,7 @@ private:
                     member, scope, selected->static_method);
             }
         }
-        if (auto intrinsic = uvm_report_intrinsic(input.text, scope, input.span);
+        if (auto intrinsic = uvm_report_intrinsic(written, scope, input.span);
             !intrinsic.empty()) {
             const bool query = intrinsic == "@uvm-report-enabled";
             const bool object = intrinsic == "@uvm-report-object";
@@ -1842,7 +1926,7 @@ private:
             // report macros call its methods.
             ClassTypeView result;
             if (object) {
-                if (const auto* declaration = named_declaration(input.text, scope, input.span))
+                if (const auto* declaration = named_declaration(written, scope, input.span))
                     result = compiled_type(declaration->callable->return_type);
             }
             mark_expression(input, support::ExpressionMarker::sv_static_method,
@@ -1852,7 +1936,7 @@ private:
             input.call_result_domain = frontend::ValueDomain::Bit2;
             return result;
         }
-        if (const auto* declaration = named_declaration(input.text, scope, input.span)) {
+        if (const auto* declaration = named_declaration(written, scope, input.span)) {
             if (declaration->callable)
                 return compiled_type(declaration->callable->return_type);
         }
@@ -1862,17 +1946,22 @@ private:
     void task(frontend::Statement& input, const SourceScope& scope)
     {
         const auto dot = input.task_name.rfind('.');
-        const auto separator = input.task_name.rfind("::");
+        const auto written = task_name_path(input);
         const sv::ClassMethod* selected { };
         frontend::Expression receiver;
         bool static_access = dot == std::string::npos;
         if (!static_access) {
             receiver = { frontend::ExpressionKind::Identifier,
                 input.task_name.substr(0, dot), { }, input.span };
+            // Its identifiers are the name's but the last member.
+            if (const auto& components = input.task_name_components;
+                components.size() >= 3U && !components.back().scoped)
+                receiver.name_components.assign(
+                    components.begin(), std::prev(components.end()));
             const auto type = expression(receiver, scope);
             if (!type.identity.empty())
                 selected = method(type.identity, std::string_view { input.task_name }.substr(dot + 1U));
-        } else if (const auto registered = registry_call(input.task_name,
+        } else if (const auto registered = registry_call(written,
                        input.systemverilog_task_class_selection, scope, input.span);
                    registered && registered->role == support::UvmRole::registry_create) {
             // `C#(3)::type_id::create(...);` discards the created handle
@@ -1881,6 +1970,8 @@ private:
             // 8.25, 6.22.1; IEEE 1800.2-2020 8.2.4.2).
             frontend::Expression call { frontend::ExpressionKind::Call,
                 input.task_name, { }, input.span };
+            call.name_components.assign(input.task_name_components.begin(),
+                input.task_name_components.end());
             for (const auto& argument : input.task_arguments)
                 call.operands.push_back(argument);
             for (const auto& name : input.task_argument_names)
@@ -1899,14 +1990,14 @@ private:
                 input.systemverilog_task_class_selection.reset();
                 return;
             }
-        } else if (separator != std::string::npos) {
+        } else if (written.scoped()) {
             // `C#(...)::m` selects a specialization of class C (8.25.1).
-            auto owner_name = std::string_view { input.task_name }.substr(0, separator);
+            const auto owner_name = written.qualifier();
             const auto* const specialization
                 = chain_first_specialization(input.systemverilog_task_class_selection);
-            const auto member = std::string_view { input.task_name }.substr(separator + 2U);
+            const auto& member = written.last();
             if (const auto* owner = named_class(specialization != nullptr
-                        ? std::string_view { specialization->named_type } : owner_name,
+                        ? frontend::named_type_name(*specialization) : owner_name,
                     scope, input.span)) {
                 if (specialization != nullptr) {
                     if (auto intrinsic = uvm_database_intrinsic(*owner, member,
@@ -1931,13 +2022,15 @@ private:
                         = support::ExpressionMarker::sv_static_call_selection;
                     selection.systemverilog_source_order = input.systemverilog_source_order;
                     selection.systemverilog_class_owner = frontend::systemverilog_class_scope_owner(
-                        *input.systemverilog_task_class_selection, owner->canonical_identity);
+                        *input.systemverilog_task_class_selection,
+                        compiled_class_path(*owner));
                     if (selection.systemverilog_class_owner)
                         input.value = std::move(selection);
                 }
             } else if (ClassOwnerSelection aliased_selection;
-                       const auto* aliased = typedef_class(
-                           owner_name, scope, input.span, &aliased_selection)) {
+                       const auto* aliased = specialization != nullptr ? nullptr
+                           : typedef_class(owner_name, scope, input.span,
+                               &aliased_selection)) {
                 selected = method(aliased->canonical_identity, member);
                 // `typedef C#(4) T; T::t();` runs the method in C#(4)
                 // (8.23, 8.25.1), as `C#(4)::t();` does above.
@@ -1962,8 +2055,8 @@ private:
             }
         }
         if (selected == nullptr) {
-            if (static_access && separator == std::string::npos) {
-                if (auto intrinsic = uvm_report_intrinsic(input.task_name, scope, input.span);
+            if (static_access && !written.scoped()) {
+                if (auto intrinsic = uvm_report_intrinsic(written, scope, input.span);
                     !intrinsic.empty())
                     mark_task(input, support::ExpressionMarker::sv_static_task,
                         std::move(intrinsic));
@@ -2043,7 +2136,8 @@ private:
         if (input.kind != frontend::StatementKind::TaskCall
             || input.task_arguments.size() > 1U)
             return;
-        const auto* declaration = named_declaration(input.task_name, scope, input.span);
+        const auto* declaration
+            = named_declaration(task_name_path(input), scope, input.span);
         if (declaration == nullptr || !declaration->callable
             || declaration->callable->function
             || declaration->uvm_role != support::UvmRole::run_test)
@@ -2102,8 +2196,9 @@ private:
             return;
         }
         frontend::UvmRunTestNames names;
-        names.phase_class = unit->name + "::" + phase->name;
-        names.component_class = unit->name + "::" + component->name;
+        names.phase_class = support::member_identity(unit->name, phase->name);
+        names.component_class
+            = support::member_identity(unit->name, component->name);
         constexpr std::array phase_roles {
             support::UvmRole::build_phase, support::UvmRole::connect_phase,
             support::UvmRole::end_of_elaboration_phase,
@@ -2236,10 +2331,10 @@ public:
         design_.refresh_lookup_indexes();
         for (auto& unit : units) {
             for (auto& import : unit.imports)
-                bind_package(import.package.spelling, unit, import.source, true);
+                bind_package(import.package, unit, import.source, true);
             for (auto& item : unit.exports) {
                 if (item.package.spelling != "*")
-                    bind_package(item.package.spelling, unit, item.source, true);
+                    bind_package(item.package, unit, item.source, true);
             }
         }
         for (auto& statement : statements) {
@@ -2251,8 +2346,7 @@ public:
                 continue;
             }
             for (auto& import : statement.imports) {
-                bind_package(
-                    import.package.spelling, *owner, import.source, true);
+                bind_package(import.package, *owner, import.source, true);
             }
         }
         for (auto& declaration : declarations) {
@@ -2418,24 +2512,29 @@ private:
         return unit ? unit->systemverilog : nullptr;
     }
 
-    const sv::Unit* package(const sv::Unit& owner, std::string_view spelling,
+    // The package `written` names (`p`, or `lib::p` as analysis bound it;
+    // gate BE R5: by identifiers).
+    const sv::Unit* package(const sv::Unit& owner, const support::ScopedName& written,
         semantic::SourceSpanId source, bool required)
     {
+        if (written.empty())
+            return nullptr;
+        const auto spelling = support::spelled(written);
         semantic::CompiledDesignResolver resolver { design_, owner.id };
-        if (const auto provider = resolver.find_systemverilog_package(owner.library, spelling))
+        if (const auto provider = resolver.find_systemverilog_package(owner.library, written))
             return provider->systemverilog;
-        if (spelling.find("::") != std::string_view::npos) {
+        if (written.scoped()) {
             if (required)
                 diagnostics_.error("FSIM-SV-PACKAGE-002", "compiled package '"
-                    + std::string { spelling } + "' was not found", source_span(source));
+                    + spelling + "' was not found", source_span(source));
             return nullptr;
         }
         const sv::Unit* selected { };
-        for (const auto position : package_candidate_positions(design_, spelling)) {
+        for (const auto position : package_candidate_positions(design_, written.last())) {
             const auto& candidate = design_.systemverilog_units()[position];
             if (selected != nullptr) {
                 diagnostics_.error("FSIM-SV-PACKAGE-001", "compiled package '"
-                    + std::string { spelling } + "' is ambiguous between libraries '"
+                    + spelling + "' is ambiguous between libraries '"
                     + selected->library + "' and '" + candidate.library + "'",
                     source_span(source));
                 return nullptr;
@@ -2444,39 +2543,85 @@ private:
         }
         if (selected == nullptr && required)
             diagnostics_.error("FSIM-SV-PACKAGE-002", "compiled package '"
-                + std::string { spelling } + "' was not found", source_span(source));
+                + spelling + "' was not found", source_span(source));
         return selected;
     }
 
-    void bind_package(std::string& spelling, const sv::Unit& owner,
+    // The package `written` names as analysis binds it: `lib::p`, the
+    // provider's effective library and name; none when no package.
+    std::optional<support::ScopedName> bound_package(
+        const support::ScopedName& written, const sv::Unit& owner,
         semantic::SourceSpanId source, bool required)
     {
-        const auto* provider = package(owner, spelling, source, required);
+        const auto* provider = package(owner, written, source, required);
         if (provider == nullptr)
-            return;
+            return std::nullopt;
         if (provider->compatibility_profile != owner.compatibility_profile) {
             diagnostics_.error("FSIM-FE-STANDARD-003", "compiled SystemVerilog package '"
-                + provider->library + "::" + provider->name
+                + support::member_identity(provider->library, provider->name)
                 + "' was analyzed with compatibility profile '"
                 + provider->compatibility_profile + "' but the referencing unit uses '"
                 + owner.compatibility_profile + "'", source_span(source));
         }
-        spelling = std::string { effective_library(provider->library) }
-            + "::" + provider->name;
+        return support::ScopedName { {
+            std::string { effective_library(provider->library) }, provider->name } };
     }
 
-    void qualify_member(std::string& spelling, const sv::Unit& owner,
+    // An import's or export's package: `lib::p` (its symbol stays the
+    // written name's, as before).
+    void bind_package(sv::Name& name, const sv::Unit& owner,
+        semantic::SourceSpanId source, bool required)
+    {
+        if (const auto bound = bound_package(sv::name_path(name), owner, source, required)) {
+            const auto symbol = name.symbol;
+            sv::set_name_path(name, *bound);
+            name.symbol = symbol;
+        }
+    }
+
+    // A package-qualified name `p::m` (`p::o.m`) as analysis binds it,
+    // `lib::p::m`; none when its qualifier names no package (a class scope,
+    // `p::C::m`) or it is already bound.
+    std::optional<support::ScopedName> qualified_path(
+        const support::ScopedName& path, const sv::Unit& owner,
         semantic::SourceSpanId source)
     {
-        const auto separator = spelling.rfind("::");
-        if (separator == std::string::npos)
+        if (!path.scoped())
+            return std::nullopt;
+        const auto qualifier = path.qualifier();
+        if (package(owner, qualifier, source, false) == nullptr)
+            return std::nullopt;
+        const auto bound = bound_package(qualifier, owner, source, false);
+        if (!bound || *bound == qualifier)
+            return std::nullopt;
+        return bound->child(path.last());
+    }
+
+    // A name's `::`-written part bound as qualified_path does; the members
+    // selected after it (`.m`) stay (gate BE R5: the library joins the
+    // front of the spelling, no text is split).
+    void qualify_member(sv::Name& name, const sv::Unit& owner,
+        semantic::SourceSpanId source)
+    {
+        const auto path = sv::scope_path(name);
+        const auto qualified = qualified_path(path, owner, source);
+        if (!qualified)
             return;
-        auto qualifier = spelling.substr(0, separator);
-        const auto* provider = package(owner, qualifier, source, false);
-        if (provider == nullptr)
+        // A written qualifier is one package identifier, so the bound path
+        // adds the library before it.
+        if (qualified->size() != path.size() + 1U)
             return;
-        bind_package(qualifier, owner, source, false);
-        spelling = qualifier + spelling.substr(separator);
+        name.spelling = support::member_identity(qualified->first(), name.spelling);
+        name.components.insert(name.components.begin(),
+            { qualified->first(), support::systemverilog_symbol(qualified->first()) });
+        name.library_qualified = true;
+    }
+
+    void qualify_member(sv::TypeReference& type, const sv::Unit& owner)
+    {
+        if (const auto qualified = qualified_path(
+                sv::type_target_path(type), owner, type.target.source))
+            sv::set_type_target_path(type, *qualified);
     }
 
     // What bind_name decided for one name (the sv-names census).
@@ -2624,7 +2769,7 @@ private:
             form += "/.member";
         } else if (spelling.find('.') != std::string::npos) {
             form += "/dotted";
-        } else if (spelling.find("::") != std::string::npos) {
+        } else if (!expression->referenced_name->components.empty()) {
             form += "/scoped";
         } else {
             form += "/simple";
@@ -2638,11 +2783,22 @@ private:
         const auto* unit = scope_unit(scope);
         if (unit == nullptr || name.spelling.empty() || name.spelling.starts_with('@'))
             return NameOutcome::skipped;
-        qualify_member(name.spelling, *unit, name.source);
+        // Verify mode: a name written with `::` reaches analysis with the
+        // parser's identifiers (gate BE R5); its spelling is never split, so
+        // one without them is looked up as a single identifier. Only an
+        // escaped identifier (5.6.1) holds `::` as one.
+        if (semantic::lookup_verify_enabled() && name.components.empty()
+            && !name.spelling.starts_with('\\')
+            && name.spelling.find("::") != std::string::npos) {
+            std::fprintf(stderr, "bind_name: '%s' written with '::' has no "
+                "identifiers\n", name.spelling.c_str());
+            semantic::lookup_mismatch("scoped name without identifiers");
+        }
+        qualify_member(name, *unit, name.source);
         semantic::CompiledDesignResolver resolver { design_, unit->id };
         if (!name.selected) {
             if (const auto formal = qualifier_type_parameter(
-                    name.spelling, scope, name.source_order, resolver)) {
+                    sv::scope_path(name), scope, name.source_order, resolver)) {
                 name.class_scoped = true;
                 name.qualifier.analyzed = true;
                 name.qualifier.type_parameter = *formal;
@@ -2674,7 +2830,7 @@ private:
             // A class name (`P #(C)`, IEEE 1800-2023 8.25) has no
             // declaration record: analysis stores the class's identity.
             if (const auto* selected = resolver
-                    .resolve_systemverilog_class(name.spelling, scope, false,
+                    .resolve_systemverilog_class(sv::name_path(name), scope, false,
                         name.source_order)
                     .unique()) {
                 name.selected_class = sv::class_declaration_identity(*selected);
@@ -2692,16 +2848,15 @@ private:
     // its qualifier (gate BD2 K3). The type parameter the first identifier
     // of a scoped spelling denotes; none for any other qualifier.
     std::optional<semantic::DeclarationId> qualifier_type_parameter(
-        const std::string_view spelling, const semantic::ScopeId scope,
+        const support::ScopedName& path, const semantic::ScopeId scope,
         const std::uint64_t source_order,
         const semantic::CompiledDesignResolver& resolver) const
     {
-        const auto separator = spelling.find("::");
-        if (separator == std::string_view::npos || separator == 0U)
+        if (!path.scoped())
             return std::nullopt;
         const auto qualifier = resolver
             .resolve_systemverilog_named_type(
-                spelling.substr(0, separator), scope, false, source_order)
+                std::string_view { path.first() }, scope, false, source_order)
             .unique();
         if (!qualifier)
             return std::nullopt;
@@ -2726,25 +2881,20 @@ private:
     {
         if (type.qualifier.analyzed)
             return;
-        const auto& spelling
-            = type.target.spelling.find("::") != std::string::npos
-            ? type.target.spelling
-            : type.composed_over.spelling;
-        const auto last = spelling.rfind("::");
-        if (last == std::string::npos) {
+        const auto target = sv::type_target_path(type);
+        const auto path = target.scoped() ? target : sv::composed_over_path(type);
+        if (!path.scoped()) {
             bind_type_parameter(type, scope, resolver);
             return;
         }
-        if (last == 0U)
-            return;
         type.qualifier.analyzed = true;
         type.qualifier.type_parameter = qualifier_type_parameter(
-            spelling, scope, type.source_order, resolver);
+            path, scope, type.source_order, resolver);
         // Through a type parameter, the class is the one its actual binds
         // (8.25.1): a class of the same name is hidden.
         if (type.qualifier.type_parameter)
             return;
-        const auto prefix = std::string_view { spelling }.substr(0, last);
+        const auto prefix = path.qualifier();
         if (const auto* selected = resolver
                 .resolve_systemverilog_class(
                     prefix, scope, false, type.source_order)
@@ -2784,19 +2934,71 @@ private:
             || type.target.spelling.empty() || !type.class_identity.empty()
             || type.implicit || sv::names_builtin_type(type))
             return;
+        const auto path = sv::type_target_path(type);
         const auto selected = resolver
             .resolve_systemverilog_named_type(
-                type.target.spelling, scope, false, type.source_order)
+                path, scope, false, type.source_order)
             .unique();
-        if (!selected)
-            return;
-        const auto declaration = design_.find_declaration(*selected);
+        const auto declaration = selected
+            ? design_.find_declaration(*selected)
+            : std::nullopt;
         if (!declaration || declaration->systemverilog == nullptr
             || declaration->systemverilog->form
-                != sv::DeclarationForm::type_parameter)
+                != sv::DeclarationForm::type_parameter) {
+            // In a class that extends its type parameter (`class C #(type
+            // B) extends B`), a name no enclosing scope declares is B's
+            // member `B::t` (IEEE 1800-2023 8.13), which each
+            // specialization resolves with its actual (8.25) - not the
+            // typedef B's default declares (gate BE R5 F-BE-06).
+            if (!path.scoped()) {
+                if (const auto base = dependent_base_parameter(scope,
+                        declaration && declaration->systemverilog != nullptr
+                            ? std::optional { declaration->systemverilog->scope }
+                            : std::nullopt)) {
+                    sv::set_type_target_path(
+                        type, support::scoped_name(*base).child(path.last()));
+                    bind_qualifier(type, scope, resolver);
+                }
+            }
             return;
+        }
         type.qualifier.analyzed = true;
         type.qualifier.type_parameter = *selected;
+    }
+
+    // The type parameter the class around `scope` extends (`class C #(type
+    // B) extends B`, IEEE 1800-2023 8.25) when a name found in `found` (a
+    // declaration's scope; none when the name is found nowhere) can only
+    // come from that base: no scope around `scope` declares it, and it is
+    // a member of no class around `scope` (a class member is never
+    // imported).
+    std::optional<std::string> dependent_base_parameter(
+        const semantic::ScopeId scope,
+        const std::optional<semantic::ScopeId> found) const
+    {
+        const auto& scopes = design_.semantics.scopes();
+        const sv::ClassDeclaration* owner { };
+        for (std::optional<semantic::ScopeId> current { scope };
+             current && current->valid() && current->value() < scopes.size();
+             current = scopes[current->value()].parent) {
+            if (found && *found == *current)
+                return std::nullopt;
+            if (owner == nullptr)
+                owner = design_.systemverilog_class_of_body_scope(*current);
+        }
+        if (owner == nullptr || !owner->base
+            || !owner->base->name_components.empty())
+            return std::nullopt;
+        if (found && design_.systemverilog_class_of_body_scope(*found) == nullptr)
+            return std::nullopt;
+        const auto parameter = std::ranges::find_if(owner->parameters,
+            [&](const sv::ClassParameter& candidate) {
+                return candidate.type_parameter
+                    && candidate.name == owner->base->name;
+            });
+        if (parameter == owner->parameters.end())
+            return std::nullopt;
+        return parameter->name;
     }
 
     // The qualifiers of a type reference analysis does not otherwise bind
@@ -2818,7 +3020,7 @@ private:
             && !type.qualifier.type_parameter && type.class_identity.empty()) {
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
-                        type.target.spelling, scope, false, type.source_order)
+                        sv::type_target_path(type), scope, false, type.source_order)
                     .unique()) {
                 const auto declaration = design_.find_declaration(*id);
                 if (declaration && declaration->systemverilog != nullptr
@@ -2858,16 +3060,17 @@ private:
         const auto* unit = scope_unit(expression.scope);
         if (unit == nullptr)
             return;
-        auto spelling = nominal;
-        qualify_member(spelling, *unit, expression.source);
+        auto path = sv::nominal_path(expression, nominal);
+        if (auto qualified = qualified_path(path, *unit, expression.source))
+            path = std::move(*qualified);
         semantic::CompiledDesignResolver resolver { design_, unit->id };
         // A type selected through a type parameter (`X::t'{...}`) has no
         // target until a specialization binds X (8.25.1).
-        if (qualifier_type_parameter(spelling, expression.scope, 0U, resolver))
+        if (qualifier_type_parameter(path, expression.scope, 0U, resolver))
             return;
         if (const auto id = resolver
                 .resolve_systemverilog_named_type(
-                    spelling, expression.scope, false, 0U)
+                    path, expression.scope, false, 0U)
                 .unique()) {
             const auto declaration = design_.find_declaration(*id);
             if (declaration && declaration->systemverilog != nullptr
@@ -2894,7 +3097,10 @@ private:
                                      std::optional<sv::TypeReference>& type) {
             const bool named = !tokens.empty()
                 && (tokens.size() == 1U
-                    || (tokens.size() == 3U && tokens[1].text == "::"))
+                    || (tokens.size() == 3U
+                        && tokens[1].kind
+                            == static_cast<std::uint16_t>(
+                                frontend::TokenKind::Scope)))
                 && !tokens.back().text.empty()
                 && tokens.back().builtin
                     == support::SystemVerilogBuiltinType::none
@@ -2903,8 +3109,10 @@ private:
             if (!named)
                 return;
             sv::TypeReference reference;
-            for (const auto& token : tokens)
-                reference.target.spelling += token.text;
+            // `t`, or `p::t` (the `::` token between two identifiers).
+            sv::set_type_target_path(reference, tokens.size() == 1U
+                    ? support::scoped_name(tokens.front().text)
+                    : support::ScopedName { { tokens.front().text, tokens.back().text } });
             reference.target.source = tokens.front().source;
             bind_type(reference, scope);
             type = std::move(reference);
@@ -2959,7 +3167,7 @@ private:
         const auto* unit = scope_unit(scope);
         if (unit == nullptr)
             return;
-        qualify_member(type.target.spelling, *unit, type.target.source);
+        qualify_member(type, *unit);
         semantic::CompiledDesignResolver resolver { design_, unit->id };
         bind_qualifier(type, scope, resolver);
         // A type parameter (`T`), or a name selected through one (`X::t`),
@@ -2972,10 +3180,11 @@ private:
         // name): checked even when the HIR builder already chose a target.
         if (type.names_type() && !sv::names_builtin_type(type)
             && !type.qualifier.type_parameter) {
+            const auto written = sv::type_target_path(type);
             const auto resolved = resolver.resolve_systemverilog_named_type(
-                type.target.spelling, scope, false, type.source_order);
+                written, scope, false, type.source_order);
             const auto classes = resolver.resolve_systemverilog_class(
-                type.target.spelling, scope, false, type.source_order);
+                written, scope, false, type.source_order);
             if (resolved.status == semantic::CompiledResolutionStatus::ambiguous
                 || classes.status == semantic::CompiledResolutionStatus::ambiguous
                 || (!resolved.candidates.empty() && !classes.candidates.empty())) {
@@ -2990,8 +3199,8 @@ private:
         if (!type.target.target.valid() && type.names_type()
             && !sv::names_builtin_type(type)
             && !type.qualifier.type_parameter) {
-            const auto resolved = resolver.resolve_systemverilog_named_type(type.target.spelling, scope, false,
-                type.source_order);
+            const auto resolved = resolver.resolve_systemverilog_named_type(
+                sv::type_target_path(type), scope, false, type.source_order);
             if (resolved.status == semantic::CompiledResolutionStatus::ambiguous) {
                 // Reported above.
             } else if (const auto id = resolved.unique()) {
@@ -3006,11 +3215,14 @@ private:
         if (!type.composed_over.target.valid()
             && !type.composed_over.spelling.empty()
             && !type.qualifier.type_parameter) {
-            qualify_member(type.composed_over.spelling, *unit,
-                type.composed_over.source);
+            if (const auto qualified = qualified_path(sv::composed_over_path(type),
+                    *unit, type.composed_over.source)) {
+                type.composed_over.spelling = support::spelled(*qualified);
+                type.composed_over_components = qualified->components;
+            }
             if (const auto id = resolver
                     .resolve_systemverilog_named_type(
-                        type.composed_over.spelling, scope, false,
+                        sv::composed_over_path(type), scope, false,
                         type.source_order)
                     .unique()) {
                 const auto declaration = design_.find_declaration(*id);
@@ -3022,8 +3234,8 @@ private:
             }
         }
         if (type.class_identity.empty()) {
-            const auto resolved = resolver.resolve_systemverilog_class(type.target.spelling, scope, false,
-                type.source_order);
+            const auto resolved = resolver.resolve_systemverilog_class(
+                sv::type_target_path(type), scope, false, type.source_order);
             if (const auto* declaration = resolved.unique()) {
                 type.class_identity = declaration->canonical_identity;
                 type.value_form = sv::TypeForm::class_handle;
@@ -3317,7 +3529,7 @@ private:
         }
         if (node.kind != sv::ExpressionKind::name
             || (node.referenced_name && node.referenced_name->selected)
-            || node.text.find("::") != std::string::npos)
+            || (node.referenced_name && !node.referenced_name->components.empty()))
             return std::nullopt;
         const auto segments = semantic::systemverilog_dotted_segments(node.text);
         if (segments.size() < 2U)

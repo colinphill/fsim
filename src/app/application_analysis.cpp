@@ -2023,6 +2023,17 @@ void install_compiled_class_specializations(
                     }
                 }
                 if (current.base) {
+                    // A base named by a type parameter (`extends B`) is
+                    // bound by each specialization (8.25): any name may be
+                    // its typedef.
+                    if (std::ranges::any_of(current.parameters,
+                            [&](const semantic::sv::ClassParameter& parameter) {
+                                return parameter.type_parameter
+                                    && current.base->name_components.empty()
+                                    && parameter.name == current.base->name;
+                            })) {
+                        return true;
+                    }
                     push_relation(*current.base);
                 }
                 for (const auto& relation : current.extended_interfaces) {

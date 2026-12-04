@@ -5,8 +5,11 @@
 # design reports with an expected trace.
 #
 # The trace holds the text of every VHDL report (the part after
-# "[FSIM-HDL-REPORT]: ") and every output line that starts with "TRACE ",
-# in the order the run prints them.
+# "[FSIM-HDL-REPORT]: "), the second line of a VITAL timing check's report
+# ("  Expected := ..." of ReportViolation, " At : ..." of
+# ReportSkewViolation, IEEE 1076.4-2000 package body :10133, :10850), and
+# every output line that starts with "TRACE ", in the order the run prints
+# them.
 #
 # FSIM_SOURCES lists the sources separated by "|", compiled one per step in
 # order; a VHDL source is compiled as VHDL-2008. FSIM_SDF lists the SDF files
@@ -15,8 +18,9 @@
 # FSIM_ELABORATE_MESSAGE, when set, is text a failing `fsim elaborate` must
 # report; the case ends there. FSIM_ELABORATE_WARNING, when set, lists texts
 # ("|"-separated) that a succeeding `fsim elaborate` must report. FSIM_SIMULATE_SDF lists SDF files given to
-# `fsim simulate` instead, with FSIM_SIMULATE_MESSAGE the text that failing
-# run must report. FSIM_DEBUG_COMMAND, when set, is Tcl text that `fsim debug`
+# `fsim simulate` too, which apply after the snapshot's (IEEE 1364-2005 16.3);
+# with FSIM_SIMULATE_MESSAGE that run must fail and report the text, else its
+# trace is compared. FSIM_DEBUG_COMMAND, when set, is Tcl text that `fsim debug`
 # evaluates on the elaborated snapshot instead of a simulation; its output
 # must contain FSIM_SIMULATE_MESSAGE and the case ends there.
 
@@ -136,7 +140,9 @@ if(DEFINED FSIM_SIMULATE_SDF AND NOT "${FSIM_SIMULATE_SDF}" STREQUAL "")
   endforeach()
   list(APPEND FSIM_SIMULATE_ARGUMENTS --sdf-root "${FSIM_SDF_ROOT}"
     --delay-mode "${FSIM_DELAY_MODE}")
-  set(FSIM_SIMULATE_STATUS 1)
+  if(DEFINED FSIM_SIMULATE_MESSAGE AND NOT "${FSIM_SIMULATE_MESSAGE}" STREQUAL "")
+    set(FSIM_SIMULATE_STATUS 1)
+  endif()
 endif()
 fsim_step(simulate ${FSIM_SIMULATE_STATUS} simulate ${FSIM_SIMULATE_ARGUMENTS})
 if(FSIM_SIMULATE_STATUS EQUAL 1)
@@ -151,15 +157,20 @@ if(FSIM_SIMULATE_STATUS EQUAL 1)
 endif()
 
 string(REPLACE "\r\n" "\n" FSIM_OUTPUT "${FSIM_STEP_OUTPUT}\n${FSIM_STEP_ERROR}")
+# A report's ';' would split the line list: it is held as a placeholder.
+string(REPLACE ";" "<fsim-semicolon>" FSIM_OUTPUT "${FSIM_OUTPUT}")
 string(REPLACE "\n" ";" FSIM_LINES "${FSIM_OUTPUT}")
 set(FSIM_TRACE "")
 foreach(FSIM_LINE IN LISTS FSIM_LINES)
   if(FSIM_LINE MATCHES "\\[FSIM-HDL-REPORT\\]: (.*)$")
     string(APPEND FSIM_TRACE "${CMAKE_MATCH_1}\n")
-  elseif(FSIM_LINE MATCHES "^TRACE ")
+  elseif(FSIM_LINE MATCHES "^TRACE "
+         OR FSIM_LINE MATCHES "^  Expected := "
+         OR FSIM_LINE MATCHES "^ At : ")
     string(APPEND FSIM_TRACE "${FSIM_LINE}\n")
   endif()
 endforeach()
+string(REPLACE "<fsim-semicolon>" ";" FSIM_TRACE "${FSIM_TRACE}")
 # The trace as run, for inspecting a difference without line wrapping.
 file(WRITE "${FSIM_WORK_DIR}/actual.trace" "${FSIM_TRACE}")
 file(READ "${FSIM_EXPECTED}" FSIM_EXPECTED_TRACE)

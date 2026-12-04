@@ -2379,9 +2379,9 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
             // The name's identifiers, as analysis records a selected name
             // (gate BE H3), each with its literal index (`g[1].t`, an
             // element of a generate loop or instance array, 23.6; gate BE
-            // H6); none once a specialization is in it.
+            // H6). A specialization's actuals (`C#(4)::t`) are not
+            // identifiers: the selection carries them (gate BE R5).
             support::RareVector<NameComponent> components;
-            const bool indexed = class_selection != nullptr;
             components.push_back({ std::string { start.text }, false });
             while (at(TokenKind::Scope) || at(TokenKind::Dot)
                 || skip_scope_index(0U)) {
@@ -2397,17 +2397,17 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
                     continue;
                 }
                 const auto separator = advance();
-                name += separator.kind == TokenKind::Scope ? "::" : ".";
                 const auto selected = keyword("new")
                     ? advance().text
                     : expect_identifier("selected task name").text;
-                name += selected;
+                support::append_selected(name, selected,
+                    separator.kind == TokenKind::Scope);
                 components.push_back({ std::string { selected },
                     separator.kind == TokenKind::Scope });
             }
             Statement statement;
             statement.kind = StatementKind::TaskCall;
-            if (!indexed && components.size() >= 2U) {
+            if (components.size() >= 2U) {
                 statement.task_name_components = std::move(components);
             }
             if (name == "$assertcontrol") {

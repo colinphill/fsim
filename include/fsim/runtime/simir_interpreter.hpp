@@ -118,12 +118,11 @@ public:
     using SvaActionFilter = std::function<std::uint32_t(ProcessId)>;
     /// One control site (IEEE 1800-2023 20.11): an assertion, expect
     /// statement or concurrent directive whose SvaKind::control reads of
-    /// `process` carry `site` and the description `type|directive|name`
-    /// (semantic::sva::control_on and the others).
+    /// `process` carry `site`. Its types and names are the design
+    /// process's DesignIR assertion controls, site `site` (gate BE R5).
     struct AssertionControlSite {
         ProcessId process { };
         std::uint32_t site { };
-        std::string description;
     };
     // Class callbacks receive the currently executing process. The next
     // identity is the owning static design process; runtime fork children

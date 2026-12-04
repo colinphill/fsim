@@ -482,6 +482,14 @@ sv::ConstraintExpression SystemVerilogHirBuilder::constraint_expression(
     sv::ConstraintExpression output;
     output.kind = constraint_kind(input);
     output.text = input.text;
+    // The identifiers of a name written with `::` (gate BE R5).
+    for (const auto& component :
+        systemverilog_hir_detail::systemverilog_scope_components(input)) {
+        output.name_components.push_back(component.spelling);
+    }
+    output.selects_member = !output.name_components.empty()
+        && systemverilog_hir_detail::systemverilog_scope_selects_member(
+            input.name_components);
     output.marker = input.marker;
     output.marker_argument = input.marker_argument;
     output.builtin_method = input.builtin_method;
@@ -600,15 +608,15 @@ semantic::ScopeId SystemVerilogHirBuilder::ensure_compilation_unit(
     const std::string_view compilation_unit_identity,
     const frontend::StandardRevision standard_revision,
     const std::string_view compatibility_profile,
-    const std::string_view canonical_parent)
+    const support::ScopedName& canonical_parent)
 {
-    const auto separator = canonical_parent.find("::");
-    const auto library = separator == std::string_view::npos
-        ? source_library
-        : canonical_parent.substr(0, separator);
-    const auto name = separator == std::string_view::npos
-        ? canonical_parent
-        : canonical_parent.substr(separator + 2U);
+    // `library::name` (`work::$unit@cu`), or the name alone.
+    const std::string_view library = canonical_parent.scoped()
+        ? std::string_view { canonical_parent.first() }
+        : source_library;
+    const auto name = support::spelled(canonical_parent.scoped()
+            ? canonical_parent.after(1U)
+            : canonical_parent);
     // BD2 E1 R2: the first compilation unit of (library, name), indexed.
     const auto existing
         = model_symbols_.hir_compilation_unit_position(library, name);
@@ -624,7 +632,7 @@ semantic::ScopeId SystemVerilogHirBuilder::ensure_compilation_unit(
         semantic::OriginKind::parsed,
         unit_source,
         std::nullopt,
-        std::string { canonical_parent });
+        support::spelled(canonical_parent));
     const auto unit_id = model_.add_unit(
         semantic::Language::system_verilog,
         semantic::UnitKind::systemverilog_compilation_unit,
@@ -654,21 +662,24 @@ semantic::ScopeId SystemVerilogHirBuilder::ensure_compilation_unit(
 semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
     const frontend::SystemVerilogClassDeclaration& input)
 {
-    const auto separator = input.canonical_identity.rfind("::");
-    if (separator == std::string::npos) {
+    const auto identity = input.identity_path.empty()
+        ? support::scoped_name(input.canonical_identity)
+        : input.identity_path;
+    if (!identity.scoped()) {
         throw std::logic_error {
             "SystemVerilog class has no canonical owner identity"
         };
     }
-    const auto parent = std::string_view { input.canonical_identity }
-                            .substr(0, separator);
-    if (const auto enclosing_class = class_scopes_.find(parent);
+    const auto parent = identity.qualifier();
+    if (const auto enclosing_class
+        = class_scopes_.find(support::spelled(parent));
         enclosing_class != class_scopes_.end()) {
         return enclosing_class->second;
     }
-    // BD2 E1 R2: the first unit whose `library::name` is the parent identity.
-    const auto enclosing_position
-        = model_symbols_.hir_unit_by_qualified_name(parent);
+    // BD2 E1 R2: the first unit `library::name` that is the parent.
+    const auto enclosing_position = parent.size() == 2U
+        ? model_symbols_.hir_unit_by_library_name(parent.first(), parent.last())
+        : SystemVerilogModelSymbols::npos;
     const auto enclosing_unit = enclosing_position
             == SystemVerilogModelSymbols::npos
         ? hir_.units().end()
@@ -751,7 +762,7 @@ semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
     return scope;
 }
 
-std::string SystemVerilogHirBuilder::class_identity(
+support::ScopedName SystemVerilogHirBuilder::class_identity_path(
     const frontend::SystemVerilogClassDeclaration& input,
     const semantic::ScopeId parent_scope) const
 {
@@ -759,14 +770,21 @@ std::string SystemVerilogHirBuilder::class_identity(
     // unit and compilation-unit declarations. Generate-local declarations
     // do not pass through that inventory, so derive their identity from the
     // semantic owner scope rather than retaining the parser-local label.
-    if (!input.canonical_identity.empty() && !input.library.empty())
-        return input.canonical_identity;
+    if (!input.canonical_identity.empty() && !input.library.empty()) {
+        return input.identity_path.empty()
+            ? support::scoped_name(input.canonical_identity)
+            : input.identity_path;
+    }
     // BD2 E1 R2: the first class_scopes_ entry (in key order) whose scope
     // is the parent: the smallest identity recorded for it.
     const auto enclosing_class
         = class_identity_by_scope_.find(parent_scope.value());
     if (enclosing_class != class_identity_by_scope_.end()) {
-        return enclosing_class->second + "::" + input.name;
+        const auto path = class_identity_paths_.find(enclosing_class->second);
+        return (path == class_identity_paths_.end()
+                       ? support::scoped_name(enclosing_class->second)
+                       : path->second)
+            .child(input.name);
     }
     const auto unit_id = scope_unit(parent_scope);
     const auto& unit = model_.units().at(unit_id.value());
@@ -778,13 +796,16 @@ std::string SystemVerilogHirBuilder::class_identity(
             scopes.push_back(current.name);
         scope = current.parent;
     }
-    std::string identity = unit.library.empty() ? "work" : unit.library;
-    identity += "::" + unit.name + "::";
+    // `library::unit::g1.g2.C`: the generate scope path and the class's
+    // name are one identifier of the identity.
+    std::string local;
     for (auto item = scopes.rbegin(); item != scopes.rend(); ++item) {
-        identity += std::string { *item } + '.';
+        local += std::string { *item } + '.';
     }
-    identity += input.name;
-    return identity;
+    local += input.name;
+    return support::ScopedName { { unit.library.empty() ? std::string { "work" }
+                                                        : unit.library,
+        unit.name, std::move(local) } };
 }
 
 sv::ClassRelation SystemVerilogHirBuilder::class_relation(
@@ -794,6 +815,9 @@ sv::ClassRelation SystemVerilogHirBuilder::class_relation(
 {
     sv::ClassRelation output;
     output.name = input.name;
+    if (const auto written = frontend::class_base_name(input); written.scoped()) {
+        output.name_components = written.components;
+    }
     output.declaration_identity = input.declaration_identity;
     output.source = source(input.span);
     output.origin = origin(output.source, parent, input.name);
@@ -845,27 +869,43 @@ void SystemVerilogHirBuilder::add_class(
         ? input.name
         : input.name.substr(generate_separator + 1U);
     output.symbol = support::systemverilog_symbol(output.name);
-    output.canonical_identity = class_identity(input, parent_scope);
+    {
+        auto identity = class_identity_path(input, parent_scope);
+        output.canonical_identity = support::spelled(identity);
+        output.identity_components = identity.components;
+        class_identity_paths_.insert_or_assign(
+            output.canonical_identity, std::move(identity));
+    }
     output.alternative_discriminator = alternative_discriminator;
     // BD2 E1 R2: the first class declared in the parent scope, indexed.
     const auto enclosing_class_position
         = model_symbols_.hir_class_by_scope(parent_scope);
     if (enclosing_class_position != SystemVerilogModelSymbols::npos) {
-        output.enclosing_identity = sv::class_declaration_identity(
-            hir_.classes()[enclosing_class_position]);
+        const auto& enclosing = hir_.classes()[enclosing_class_position];
+        output.enclosing_identity = sv::class_declaration_identity(enclosing);
+        // The discriminated identity of a generate alternative
+        // (class_declaration_identity) marks the class's own identifier.
+        output.enclosing_components = enclosing.identity_components;
+        if (!enclosing.alternative_discriminator.empty()
+            && !output.enclosing_components.empty()) {
+            output.enclosing_components.back() += "@alternative["
+                + enclosing.alternative_discriminator + "]";
+        }
     } else if (generate_owner) {
         // A class of a generate block is identified under the block's scope
         // path; its enclosing declaration is the unit (IEEE 1800-2017 27.3).
         const auto& unit = model_.units().at(
             scope_unit(parent_scope).value());
-        output.enclosing_identity = (unit.library.empty() ? "work"
-                                                          : unit.library)
-            + "::" + unit.name;
-    } else if (const auto separator
-        = output.canonical_identity.rfind("::");
-        separator != std::string::npos) {
-        output.enclosing_identity = output.canonical_identity.substr(
-            0, separator);
+        output.enclosing_components = {
+            unit.library.empty() ? std::string { "work" } : unit.library,
+            unit.name };
+        output.enclosing_identity = support::spelled(
+            support::ScopedName { output.enclosing_components });
+    } else if (output.identity_components.size() > 1U) {
+        output.enclosing_components.assign(output.identity_components.begin(),
+            std::prev(output.identity_components.end()));
+        output.enclosing_identity = support::spelled(
+            support::ScopedName { output.enclosing_components });
     }
     const auto owner_identity = sv::class_declaration_identity(output);
     output.generate_owner = generate_owner;
@@ -970,8 +1010,8 @@ void SystemVerilogHirBuilder::add_class(
         retained.name = property.declaration.name;
         retained.symbol = support::systemverilog_symbol(retained.name);
         retained.owner_identity = owner_identity;
-        retained.canonical_identity = owner_identity + "::"
-            + property.declaration.name;
+        retained.canonical_identity = support::member_identity(
+            owner_identity, property.declaration.name);
         retained.type = *retained_declaration.type;
         retained.initializer = retained_declaration.initializer;
         retained.visibility = class_visibility(property.visibility);
@@ -1008,7 +1048,7 @@ void SystemVerilogHirBuilder::add_class(
         retained.symbol = support::systemverilog_symbol(retained.name);
         retained.canonical_identity = method.canonical_identity.empty()
                 || !output.alternative_discriminator.empty()
-            ? owner_identity + "::" + method.name
+            ? support::member_identity(owner_identity, method.name)
             : method.canonical_identity;
         retained.owner_identity = owner_identity;
         retained.profile_identity = method_profile_identity(method);
@@ -1031,8 +1071,8 @@ void SystemVerilogHirBuilder::add_class(
     for (const auto& constraint : input.constraints) {
         sv::ClassConstraint retained;
         retained.name = constraint.name;
-        retained.canonical_identity = owner_identity + "::"
-            + constraint.name;
+        retained.canonical_identity
+            = support::member_identity(owner_identity, constraint.name);
         retained.owner_identity = owner_identity;
         retained.visibility = class_visibility(constraint.visibility);
         retained.static_constraint = constraint.is_static;
@@ -1060,7 +1100,8 @@ void SystemVerilogHirBuilder::add_class(
         output.nested_class_identities.push_back(
             sv::class_declaration_identity(
                 nested.canonical_identity.empty()
-                    ? output.canonical_identity + "::" + nested.name
+                    ? support::member_identity(
+                          output.canonical_identity, nested.name)
                     : nested.canonical_identity,
                 output.alternative_discriminator));
     }
@@ -1175,6 +1216,7 @@ void SystemVerilogHirBuilder::compose_constraints()
             sv::ComposedClassConstraint selected;
             selected.name = constraint.name;
             selected.selected_identity = constraint.canonical_identity;
+            selected.selected_owner = constraint.owner_identity;
             selected.mode_enabled = constraint.defined
                 && !constraint.pure && !constraint.external;
             const auto inherited = std::ranges::find(
@@ -1203,6 +1245,7 @@ void SystemVerilogHirBuilder::compose_constraints()
             }
             selected.overrides = true;
             selected.overridden_identity = inherited->selected_identity;
+            selected.overridden_owner = inherited->selected_owner;
             selected.override_legal = inherited_block == nullptr
                 || inherited_block->static_constraint
                     == constraint.static_constraint;

@@ -1051,6 +1051,12 @@ Lowerer::hir_vhdl_fixed_match_operand_range(
     if (auto range = hir_vhdl_fixed_operand_range_for(operand, other, true)) {
         return range;
     }
+    return hir_vhdl_fixed_null_range(operand);
+}
+
+std::optional<Lowerer::HirVhdlFixedRange> Lowerer::hir_vhdl_fixed_null_range(
+    const semantic::ExpressionId operand) const
+{
     auto subtype = hir_vhdl_expression_subtype(operand);
     if (!subtype) {
         return std::nullopt;
@@ -3959,6 +3965,62 @@ void Lowerer::emit_hir_vhdl_fixed_report(const RegisterId condition,
         severity, runtime_source_location(span) });
 }
 
+RegisterId Lowerer::lower_hir_vhdl_numeric_match_order(const RegisterId lhs,
+    const RegisterId rhs, const std::size_t width, const bool is_signed,
+    const bool less, const bool strict, const frontend::SourceSpan& span)
+{
+    using runtime::Logic9;
+    HirVhdlFixedKit kit { *this };
+    const auto logic = [&](const RegisterId value) {
+        if (register_domain(value) == frontend::ValueDomain::Logic9) {
+            return value;
+        }
+        const auto converted = allocate_register(
+            register_width(value), frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(CopyRegister { converted, value });
+        return converted;
+    };
+    const auto a = logic(lhs);
+    const auto b = logic(rhs);
+    // A '-' in either operand: the body reports it and returns 'X'
+    // (C.55: "'-' found in compare string", severity error).
+    std::optional<RegisterId> any_dash;
+    for (std::size_t index { }; index < width; ++index) {
+        const auto dash = kit.either(
+            kit.is(kit.bit(a, index), Logic9::dont_care),
+            kit.is(kit.bit(b, index), Logic9::dont_care));
+        any_dash = any_dash ? kit.either(*any_dash, dash) : dash;
+    }
+    const char* const spelling = less ? (strict ? "?<" : "?<=")
+                                      : (strict ? "?>" : "?>=");
+    if (any_dash) {
+        emit_hir_vhdl_fixed_report(kit.negate(*any_dash),
+            std::string { "NUMERIC_STD.\"" } + spelling
+                + "\": '-' found in compare string",
+            AssertionSeverity::error, span, false);
+    }
+    auto unknown = kit.either(kit.metavalue(a, width), kit.metavalue(b, width));
+    if (any_dash) {
+        unknown = kit.either(*any_dash, unknown);
+    }
+    const auto operation = less
+        ? (strict ? (is_signed ? BinaryOperator::less_signed
+                               : BinaryOperator::less_unsigned)
+                  : (is_signed ? BinaryOperator::less_equal_signed
+                               : BinaryOperator::less_equal_unsigned))
+        : (strict ? (is_signed ? BinaryOperator::greater_signed
+                               : BinaryOperator::greater_unsigned)
+                  : (is_signed ? BinaryOperator::greater_equal_signed
+                               : BinaryOperator::greater_equal_unsigned));
+    const auto compared = kit.bin(operation, kit.normalized(a, width),
+        kit.normalized(b, width), 1U, frontend::ValueDomain::Logic9);
+    const auto compared_flag = kit.flag();
+    process_.operations.emplace_back(CopyRegister { compared_flag, compared });
+    auto result = kit.pick(compared_flag, kit.state(Logic9::one),
+        kit.state(Logic9::zero), 1U, frontend::ValueDomain::Logic9);
+    return kit.pick_state(unknown, Logic9::x, result);
+}
+
 Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
     const semantic::ExpressionId expression_id) const
 {
@@ -3987,6 +4049,14 @@ Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
         return index < operands.size()
             && hir_vhdl_fixed_range(operands[index]).has_value();
     };
+    // An operation whose body defines the result of a null argument
+    // (reductions, FIND_*, IS_NEGATIVE, IS_X, STD_MATCH): the lowering
+    // implements it (fixed_operand's null_ok; F-K-V125).
+    const auto fixed_or_null = [&](const std::size_t index) {
+        return fixed(index)
+            || (index < operands.size()
+                && hir_vhdl_fixed_null_range(operands[index]).has_value());
+    };
     switch (native->name) {
     case Name::op_sll:
     case Name::op_srl:
@@ -4004,8 +4074,8 @@ Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
         if (operands.size() == 2U) {
             return fixed(0) || fixed(1) ? Kind::logical : Kind::none;
         }
-        return operands.size() == 1U && fixed(0) ? Kind::reduction
-                                                 : Kind::none;
+        return operands.size() == 1U && fixed_or_null(0) ? Kind::reduction
+                                                         : Kind::none;
     case Name::op_not:
         return operands.size() == 1U && fixed(0) ? Kind::logical_not
                                                  : Kind::none;
@@ -4028,21 +4098,26 @@ Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
     }
     case Name::find_leftmost:
     case Name::find_rightmost:
-        return operands.size() == 2U && fixed(0) ? Kind::find : Kind::none;
+        return operands.size() == 2U && fixed_or_null(0) ? Kind::find
+                                                         : Kind::none;
     case Name::is_negative:
-        return operands.size() == 1U && fixed(0) ? Kind::negative
-                                                 : Kind::none;
+        return operands.size() == 1U && fixed_or_null(0) ? Kind::negative
+                                                         : Kind::none;
     case Name::std_match:
-        return operands.size() == 2U && fixed(0) && fixed(1)
+        return operands.size() == 2U && fixed_or_null(0) && fixed_or_null(1)
             ? Kind::std_match
             : Kind::none;
     case Name::is_x:
-        return operands.size() == 1U && fixed(0) ? Kind::is_x : Kind::none;
+        return operands.size() == 1U && fixed_or_null(0) ? Kind::is_x
+                                                         : Kind::none;
     case Name::to_01:
     case Name::to_x01:
     case Name::to_x01z:
     case Name::to_ux01:
-        return fixed(0) ? Kind::map : Kind::none;
+        // Of a null argument the body returns a null array
+        // (`to_ufixed (To_X01 (to_sulv (arg)), arg'high, arg'low)`,
+        // :3288-3328; TO_01's NAUF/NASF).
+        return fixed_or_null(0) ? Kind::map : Kind::none;
     case Name::from_string:
     case Name::from_hstring:
     case Name::from_ostring:
@@ -4160,6 +4235,21 @@ Lowerer::hir_vhdl_fixed_misc_profile(
                 frontend::vhdl_predefined_integer_storage_width(
                     vhdl_integer_standard())),
             frontend::ValueDomain::Integer, true };
+    case Kind::map: {
+        // A null argument maps to a null array (no bits); any other has
+        // the argument's range (hir_vhdl_fixed_misc_range).
+        const auto expression = specialized_hir_unit_->find_expression(
+            expression_id);
+        const auto operand = expression->vhdl->operands.front();
+        if (!hir_vhdl_fixed_range(operand)) {
+            if (const auto null_range = hir_vhdl_fixed_null_range(operand)) {
+                return HirVhdlIntrinsicProfile { 0U,
+                    frontend::ValueDomain::Logic9,
+                    null_range->signed_value };
+            }
+        }
+        return std::nullopt;
+    }
     case Kind::to_vector: {
         // A STD_ULOGIC_VECTOR (ARG'LENGTH-1 downto 0) of the argument's
         // elements (fixed_generic_pkg-body :3125-3190).
@@ -4305,7 +4395,10 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
     const auto fixed_operand = [&](const std::size_t index,
                                    const bool null_ok = false)
         -> std::optional<Operand> {
-        const auto range = hir_vhdl_fixed_range(operands[index]);
+        auto range = hir_vhdl_fixed_range(operands[index]);
+        if (!range && null_ok) {
+            range = hir_vhdl_fixed_null_range(operands[index]);
+        }
         if (!range) {
             return std::nullopt;
         }
@@ -4810,9 +4903,19 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
         // TO_01 (s, XMAP): a metavalue anywhere gives XMAP everywhere, else
         // L and H become 0 and 1; TO_X01, TO_X01Z, TO_UX01 map each element
         // (:3236-3328, std_logic_1164-body).
-        const auto arg = fixed_operand(0U);
+        const auto arg = fixed_operand(0U, true);
         if (!arg) {
             return fail();
+        }
+        // A null argument: the result is a null array; the XMAP actual is
+        // still evaluated (IEEE 1076-2008 4.2.2.2, 9.3.4).
+        if (arg->width == 0U) {
+            if (operands.size() > 1U
+                && !lower_hir_vhdl_discarded_value(operands[1])) {
+                return fail();
+            }
+            return { true,
+                allocate_register(0U, frontend::ValueDomain::Logic9) };
         }
         if (name == Name::to_01) {
             RegisterId xmap = kit.state(Logic9::zero);

@@ -144,7 +144,9 @@ void execute_container_operation(const VhdlShaped&,
     const std::string_view* string_key = nullptr);
 
 // Update one member of an unpacked aggregate element of a container
-// value (index, then member path).
+// value (index, then member path). With `selection` (and its captured
+// `base`), `value` replaces only those bits of the packed leaf, as read
+// when the update is applied (IEEE 1800-2023 7.2.1, 10.4.2).
 void apply_container_aggregate_member(
     ContainerValue& target,
     const PackedLogic4& index,
@@ -153,6 +155,8 @@ void apply_container_aggregate_member(
     std::span<const std::uint32_t> members,
     const PackedLogic4& value,
     ProcessId process,
-    InstructionIndex instruction);
+    InstructionIndex instruction,
+    const PackedLogic4* base = nullptr,
+    const DynamicPartIndex* selection = nullptr);
 
 } // namespace fsim::runtime::simir

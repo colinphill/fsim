@@ -1,0 +1,11 @@
+#c port a rise=3000 fall=3000 off=3000
+#c bit 0 rise=3000 fall=3000 off=3000
+#c bit 1 rise=7000 fall=7000 off=7000
+#c bit 2 rise=7000 fall=7000 off=7000
+#c bit 3 rise=3000 fall=3000 off=3000
+#c t=3000 z1=0zz0
+#c t=7000 z1=0000
+#c t=13000 z1=1001
+#c t=17000 z1=1111
+#c t=43000 z1=0110
+#c t=47000 z1=0000

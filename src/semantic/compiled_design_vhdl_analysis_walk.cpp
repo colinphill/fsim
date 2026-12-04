@@ -3,8 +3,10 @@
 
 #include "fsim/support/symbol.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -532,6 +534,19 @@ private:
         formal_part(value);
         expression(value.expression);
         subtype(value.type, scope);
+        // The function or type mark of a formal conversion f(s) of an
+        // instance's or block's port map is a name visible at the map
+        // (6.5.7.1); whether `f` converts was decided with the target's
+        // ports (resolve_formals, resolve_block_formals). The ports `s` in
+        // the calls are bound by that decision.
+        if (value.formal_conversion) {
+            for (const auto id : value.formal_conversion_calls) {
+                auto* const call = expressions_.find(id);
+                if (call != nullptr && call->referenced_name) {
+                    emit(*call->referenced_name, scope, NameRole::conversion_function);
+                }
+            }
+        }
     }
 
     // 6.5.7.1: the front end makes the same group (marker
@@ -1073,12 +1088,107 @@ private:
             block_configuration(value, scope);
             return;
         }
+        if (value.generate_index) {
+            alternative_specification(*value.generate_index, *region);
+        }
         for (auto& component : value.components) {
             configured_component(component, scope, *region);
         }
         for (auto& nested : value.blocks) {
             configured_block(nested, scope, region);
         }
+    }
+
+    // 3.4.2: the generate specification of a block configuration whose
+    // block specification denotes an if or case generate statement (its
+    // region `statement`) is an alternative label of that statement. The
+    // label is found among the statement's alternatives by its symbol and
+    // stored as the declaration of the alternative's region (for the first
+    // condition of an if generate statement, the statement's own region),
+    // which elaboration compares with the chosen alternative. A label that
+    // names no alternative stays unresolved (elaboration reports it,
+    // FSIM-ELAB-VHCONFIG-010).
+    void alternative_specification(const ExpressionId id, const ScopeId statement)
+    {
+        auto* const node = expressions_.find(id);
+        if (node == nullptr || node->kind != vhdl::ExpressionKind::name
+            || !node->operands.empty() || !node->referenced_name) {
+            return;
+        }
+        const auto* const region = generate_region(statement);
+        if (region == nullptr
+            || (region->kind != vhdl::GenerateKind::conditional
+                && region->kind != vhdl::GenerateKind::selection)) {
+            return;
+        }
+        const auto parts = selected_parts(*node->referenced_name);
+        if (parts.size() != 1U) {
+            return;
+        }
+        std::optional<DeclarationId> chosen;
+        const auto consider = [&](const vhdl::GenerateRegion& alternative) {
+            if (!chosen && !alternative.alternative_label.empty()
+                && support::vhdl_symbol(alternative.alternative_label)
+                    == parts.front()) {
+                chosen = alternative.declaration;
+            }
+        };
+        if (region->kind == vhdl::GenerateKind::conditional) {
+            // The if part, each elsif part (the else region of the one
+            // before it) and the else part (11.8).
+            for (const auto* current = region; current != nullptr;) {
+                consider(*current);
+                const auto found = std::ranges::find(
+                    current->nested, true, &vhdl::GenerateRegion::else_branch);
+                if (found == current->nested.end()) {
+                    break;
+                }
+                if (found->kind != vhdl::GenerateKind::conditional) {
+                    consider(*found);
+                    break;
+                }
+                current = &*found;
+            }
+        } else if (region->nested.size() >= region->alternatives.size()) {
+            // One region per alternative, in their order, after any other
+            // nested region (the HIR builder's layout).
+            const auto first = region->nested.size() - region->alternatives.size();
+            for (auto position = first; position < region->nested.size(); ++position) {
+                consider(region->nested[position]);
+            }
+        }
+        auto& name = *node->referenced_name;
+        name.selected = chosen;
+        name.overloads.clear();
+        name.analyzed = chosen.has_value();
+    }
+
+    // The generate region whose scope is `scope`, of any unit (indexed
+    // once; the units' generate trees do not change while names are
+    // walked).
+    [[nodiscard]] const vhdl::GenerateRegion* generate_region(const ScopeId scope)
+    {
+        if (!generate_regions_) {
+            auto& index = generate_regions_.emplace();
+            std::vector<const vhdl::GenerateRegion*> pending;
+            for (const auto& unit : units_.table()) {
+                for (const auto& root : unit.generates) {
+                    pending.push_back(&root);
+                }
+            }
+            while (!pending.empty()) {
+                const auto* const region = pending.back();
+                pending.pop_back();
+                if (region->scope.valid()) {
+                    index.emplace(region->scope.value(), region);
+                }
+                for (const auto& nested : region->nested) {
+                    pending.push_back(&nested);
+                }
+            }
+        }
+        const auto found = generate_regions_->find(scope.value());
+        return found == generate_regions_->end() ? nullptr : found->second;
     }
 
     // The generate specification `id` of a block configuration (3.4.2). A
@@ -1229,6 +1339,9 @@ private:
     // (NameSite::declaration).
     std::optional<DeclarationId> subtype_owner_;
     Table<vhdl::Unit, UnitId> units_;
+    // generate_region's index: scope -> generate region of the HIR units.
+    std::optional<std::unordered_map<std::uint32_t, const vhdl::GenerateRegion*>>
+        generate_regions_;
     Table<vhdl::Declaration, DeclarationId> declarations_;
     Table<vhdl::TypeDefinition, TypeId> types_;
     Table<vhdl::Expression, ExpressionId> expressions_;

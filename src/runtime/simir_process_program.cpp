@@ -922,8 +922,10 @@ void Interpreter::Impl::ProcessColdState::inherit_fork_program(
 
 void Interpreter::Impl::ProcessColdState::inherit_driver_owner_program(
     const ProcessColdState& model,
+    const ProcessId model_id,
     const ProcessId owner_id)
 {
+    driver_owner_model = model_id;
     auto& storage = program_storage();
     storage.program_template = model.program_storage().program_template;
     storage.instance_program = model.program_storage().instance_program;

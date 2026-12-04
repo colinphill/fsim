@@ -1041,13 +1041,13 @@ end entity;
 architecture rtl of generated_vhdl_case_top is
 begin
   selection: case mode generate
-    zero: when 0 =>
+    when zero: 0 =>
       child: entity work.generated_vhdl_internal_leaf(rtl)
         generic map (
           value => 1
         )
         port map ();
-    selected: when 1 to 2 | 7 downto 5 =>
+    when selected: 1 to 2 | 7 downto 5 =>
       constant base_value : natural := 6;
       signal selected_value : unsigned(3 downto 0);
     begin
@@ -1057,13 +1057,13 @@ begin
           value => base_value + 1
         )
         port map ();
-    empty_choice: when 3 to 1 =>
+    when empty_choice: 3 to 1 =>
       child: entity work.generated_vhdl_internal_leaf(rtl)
         generic map (
           value => 15
         )
         port map ();
-    fallback: when others =>
+    when fallback: others =>
       child: entity work.generated_vhdl_internal_leaf(rtl)
         generic map (
           value => 3
@@ -1087,16 +1087,16 @@ end entity;
 architecture rtl of generated_vhdl_enum_case is
 begin
   selection: case mode generate
-    idle_choice: when idle =>
+    when idle_choice: idle =>
       observed <= to_unsigned(1, 4);
-    selected: when ready | 'Z' to done =>
+    when selected: ready | 'Z' to done =>
       signal selected_value : unsigned(3 downto 0);
     begin
       selected_value <= to_unsigned(9, 4);
       observed <= selected_value;
-    empty_range: when 'Z' downto done =>
+    when empty_range: 'Z' downto done =>
       observed <= to_unsigned(15, 4);
-    fallback: when others =>
+    when fallback: others =>
       observed <= to_unsigned(3, 4);
   end generate selection;
 end architecture;
@@ -1109,8 +1109,8 @@ entity generated_vhdl_enum_overlap is generic (mode : state_t := 'Z'); end;
 architecture rtl of generated_vhdl_enum_overlap is
 begin
   selection: case mode generate
-    first_choice: when ready to 'Z' =>
-    second_choice: when 'Z' to done =>
+    when first_choice: ready to 'Z' =>
+    when second_choice: 'Z' to done =>
   end generate selection;
 end architecture;
 library ieee;
@@ -1121,8 +1121,8 @@ end entity;
 architecture rtl of generated_vhdl_overlapping_ranges is
 begin
   selection: case 2 generate
-    first_choice: when 0 to 2 =>
-    second_choice: when 2 to 4 =>
+    when first_choice: 0 to 2 =>
+    when second_choice: 2 to 4 =>
   end generate selection;
 end architecture;
 
@@ -2025,7 +2025,7 @@ end architecture;
 
     const std::vector<fsim::elaboration::Binding>
         generated_vhdl_case_binding{
-            {"generated_vhdl_case_top.selected.child",
+            {"generated_vhdl_case_top.selection.child",
              "sv:work.generated_sv_internal_leaf",
              std::nullopt},
         };
@@ -2038,7 +2038,7 @@ end architecture;
     assert(generated_vhdl_case.design->specializations().size() == 2);
     assert(
         generated_vhdl_case.design->specializations()[1].instance
-        == "generated_vhdl_case_top.selected.child");
+        == "generated_vhdl_case_top.selection.child");
     assert((
         generated_vhdl_case.design->specializations()[1]
             .parameter_values
@@ -2046,10 +2046,10 @@ end architecture;
             {"VALUE", "7"}}));
     const auto generated_vhdl_case_q =
         generated_vhdl_case.design->find_signal(
-            "generated_vhdl_case_top.selected.child.q");
+            "generated_vhdl_case_top.selection.child.q");
     const auto generated_vhdl_case_local =
         generated_vhdl_case.design->find_signal(
-            "generated_vhdl_case_top.selected.selected_value");
+            "generated_vhdl_case_top.selection.selected_value");
     assert(generated_vhdl_case_q && generated_vhdl_case_local);
     auto generated_vhdl_case_interpreter =
         generated_vhdl_case.design->create_interpreter();
@@ -2076,7 +2076,7 @@ end architecture;
         generated_vhdl_enum_case.design->find_signal("observed");
     const auto generated_vhdl_enum_local =
         generated_vhdl_enum_case.design->find_signal(
-            "selected.selected_value");
+            "selection.selected_value");
     assert(generated_vhdl_enum_observed && generated_vhdl_enum_local);
     auto generated_vhdl_enum_interpreter =
         generated_vhdl_enum_case.design->create_interpreter();
@@ -2123,7 +2123,7 @@ entity generated_vhdl_enum_bad_choice is generic (mode : state_t := 'Z'); end;
 architecture rtl of generated_vhdl_enum_bad_choice is
 begin
   selection: case mode generate
-    invalid_choice: when missing_state =>
+    when invalid_choice: missing_state =>
   end generate selection;
 end architecture;
 )",
@@ -2154,7 +2154,7 @@ entity generated_vhdl_enum_wrong_domain is generic (mode : state_t := 'Z'); end;
 architecture rtl of generated_vhdl_enum_wrong_domain is
 begin
   selection: case mode generate
-    invalid_choice: when foreign_choice =>
+    when invalid_choice: foreign_choice =>
   end generate selection;
 end architecture;
 )",
@@ -2189,7 +2189,7 @@ end entity;
 architecture rtl of generated_vhdl_bad_range is
 begin
   selection: case 2 generate
-    invalid_choice: when 0 to missing_bound =>
+    when invalid_choice: 0 to missing_bound =>
   end generate selection;
 end architecture;
 )",

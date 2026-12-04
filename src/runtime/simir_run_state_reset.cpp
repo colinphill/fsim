@@ -129,6 +129,12 @@ bool Interpreter::replay_plan_onto(
         // initial ones (IEEE 1800-2023 D.8); the twin's drivers have the
         // run's ids (the grafts above check them).
         target.impl_->net_delay_overrides = impl_->net_delay_overrides;
+        // So are the delays put on gate and continuous assignment drivers
+        // whose writes have a delay slot (vpi_put_delays, acc_replace_delays,
+        // a live SDF DEVICE delay; IEEE 1800-2023 38.32): a gate is a process
+        // of the design, with the same id in the twin. A gate split into a
+        // slot by such a put is rebuilt by the split_gate_delay step above.
+        target.impl_->driver_delay_overrides = impl_->driver_delay_overrides;
     }
     return true;
 }

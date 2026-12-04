@@ -2583,7 +2583,7 @@ Lowerer::hir_systemverilog_value_type(
         auto declaration_id = hir_referenced_declaration(expression_id);
         if (!declaration_id && name_separator != std::string::npos) {
             declaration_id = resolver.resolve_systemverilog(
-                text.substr(0U, name_separator),
+                semantic::sv::root_path(source, text.substr(0U, name_separator)),
                 source.scope,
                 [](const semantic::CompiledDeclarationView& candidate) {
                     return candidate.systemverilog != nullptr
@@ -2861,16 +2861,15 @@ Lowerer::hir_systemverilog_enumeration_method(
                                   || candidate.systemverilog->form
                                       == semantic::sv::DeclarationForm::port);
                       };
-                auto prefix = std::string_view { source.text }.substr(
+                // The object the method is called on: the name's root
+                // (`o` of `o.m.first`, `P::o` of `P::o.m.first`; gate BE
+                // R5: the `::`-written part by its identifiers).
+                const auto prefix = std::string_view { source.text }.substr(
                     0U, separator);
-                if (const auto scope = prefix.rfind("::");
-                    prefix.find('.') != std::string_view::npos
-                    && (scope == std::string_view::npos
-                        || scope < prefix.find('.'))) {
-                    prefix = prefix.substr(0U, prefix.find('.'));
-                }
                 declaration_id = hir_resolver().resolve_systemverilog(
-                     prefix, source.scope, object, false)
+                     semantic::sv::root_path(
+                         source, prefix.substr(0U, prefix.find('.'))),
+                     source.scope, object, false)
                                      .unique();
             }
             const auto declaration = declaration_id
@@ -2879,10 +2878,19 @@ Lowerer::hir_systemverilog_enumeration_method(
             // Only a direct `variable.method`, or `P::variable.method` for a
             // package variable, or an enumeration member of a packed structure
             // variable (`s.m.name`, IEEE 1800-2017 6.19.5, 7.2).
+            // The root's own identifier and the members after it (`o.m` of
+            // `P::o.m`; gate BE R5: the `::`-written part by its
+            // identifiers, never the split text).
             auto root = std::string_view { source.text }.substr(0U, separator);
-            if (const auto scope = root.rfind("::");
-                scope != std::string_view::npos) {
-                root.remove_prefix(scope + 2U);
+            if (source.referenced_name
+                && !source.referenced_name->components.empty()) {
+                const auto scope = semantic::sv::written_scope_path(
+                    *source.referenced_name);
+                const auto written = support::spelled(scope);
+                if (scope.empty() || !root.starts_with(written)) {
+                    return std::nullopt;
+                }
+                root.remove_prefix(written.size() - scope.last().size());
             }
             if (const auto member_separator = root.find('.');
                 member_separator != std::string_view::npos) {
@@ -2915,7 +2923,9 @@ Lowerer::hir_systemverilog_enumeration_method(
             return hir_systemverilog_enumeration_profile(
                 std::move(result), *declaration_id);
         };
-        if (source.text.find("::") != std::string::npos) {
+        // A name written with `::` (gate BE R5: its components).
+        if (source.referenced_name
+            && !source.referenced_name->components.empty()) {
             return by_text();
         }
         // The data object and members analysis recorded (`e.name`,

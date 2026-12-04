@@ -639,6 +639,47 @@ end architecture;
             context_declaration, package_declaration },
         "FSIM-FE-VHORDER-008");
 
+    // IEEE 1076-2008 3.4.2: a block configuration of a case generate
+    // statement, or of an if generate statement whose first condition has
+    // an alternative label, names one of its alternative labels.
+    const auto alternative_source = [](const char* name, const char* items) {
+        return Source { name, "libb", std::string { R"(
+entity alternative_host is
+end entity;
+architecture rtl of alternative_host is
+begin
+  case_gen: case 1 generate
+    when chosen: 1 =>
+    when others =>
+  end generate;
+  if_gen: if first: true generate
+  else last: generate
+  end generate;
+end architecture;
+configuration alternative_configuration of alternative_host is
+  for rtl
+)" } + items + R"(
+  end for;
+end configuration;
+)" };
+    };
+    expect_code(directory.path, "case-generate-without-alternative",
+        { alternative_source("case_generate_without_alternative.vhd",
+            "    for case_gen end for;\n") },
+        "FSIM-FE-VHCONFIG-003");
+    expect_code(directory.path, "if-generate-without-alternative",
+        { alternative_source("if_generate_without_alternative.vhd",
+            "    for if_gen end for;\n") },
+        "FSIM-FE-VHCONFIG-003");
+    expect_code(directory.path, "unknown-alternative-label",
+        { alternative_source("unknown_alternative_label.vhd",
+            "    for case_gen (missing) end for;\n") },
+        "FSIM-FE-VHCONFIG-003");
+    expect_code(directory.path, "alternative-label-as-block",
+        { alternative_source("alternative_label_as_block.vhd",
+            "    for chosen end for;\n") },
+        "FSIM-FE-VHCONFIG-001");
+
     expect_code(
         directory.path,
         "duplicate-primary-unit",

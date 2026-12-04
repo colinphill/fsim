@@ -406,6 +406,41 @@ std::string class_declaration_identity(
         declaration.alternative_discriminator);
 }
 
+support::ScopedName class_identity_path(const ClassDeclaration& declaration)
+{
+    return declaration.identity_components.empty()
+        ? support::scoped_name(declaration.canonical_identity)
+        : support::ScopedName { declaration.identity_components };
+}
+
+support::ScopedName class_declaration_path(const ClassDeclaration& declaration)
+{
+    auto path = class_identity_path(declaration);
+    if (!declaration.alternative_discriminator.empty() && !path.empty()) {
+        path.components.back() += "@alternative["
+            + declaration.alternative_discriminator + "]";
+    }
+    return path;
+}
+
+support::ScopedName relation_name_path(const ClassRelation& relation)
+{
+    if (!relation.name_components.empty()) {
+        return support::ScopedName { relation.name_components };
+    }
+    return relation.name.empty() ? support::ScopedName { }
+                                 : support::scoped_name(relation.name);
+}
+
+support::ScopedName constraint_name_path(const ConstraintExpression& expression)
+{
+    if (!expression.name_components.empty() && !expression.selects_member) {
+        return support::ScopedName { expression.name_components };
+    }
+    return expression.text.empty() ? support::ScopedName { }
+                                   : support::scoped_name(expression.text);
+}
+
 bool class_parameter_has_default(const ClassParameter& parameter) noexcept
 {
     return parameter.type_parameter ? parameter.default_type.has_value()
@@ -1146,9 +1181,9 @@ std::string class_hir_error(const Model& semantics,
             }
         } else {
             const auto& owner = semantics.units()[scope.unit.value()];
-            const auto expected = std::string {
-                owner.library.empty() ? "work" : owner.library }
-                + "::" + owner.name;
+            const auto expected = support::spelled(support::ScopedName { {
+                owner.library.empty() ? std::string { "work" } : owner.library,
+                owner.name } });
             if (declaration.enclosing_identity != expected) {
                 return "SystemVerilog class enclosing unit is inconsistent";
             }
@@ -1170,22 +1205,24 @@ std::string class_hir_error(const Model& semantics,
     for (const auto& declaration : classes) {
         // A constraint inherited from a class outside this HIR (a catalog
         // projection of one class) is checked where that class is.
-        const auto known = [&](const std::string& constraint_identity) {
+        // `owner`: the class declaring the constraint (gate BE R5: never
+        // split from its identity).
+        const auto known = [&](const std::string& constraint_identity,
+                               const std::string& owner) {
             if (constraint_identities.contains(constraint_identity)) {
                 return true;
             }
-            const auto separator = constraint_identity.rfind("::");
-            return separator != std::string::npos
-                && !class_identities.contains(
-                    constraint_identity.substr(0U, separator));
+            return !owner.empty() && !class_identities.contains(owner);
         };
         std::set<std::string> composed;
         for (const auto& constraint : declaration.composed_constraints) {
             if (constraint.name.empty()
-                || !known(constraint.selected_identity)
+                || !known(constraint.selected_identity,
+                    constraint.selected_owner)
                 || !composed.insert(constraint.name).second
                 || (!constraint.overridden_identity.empty()
-                    && !known(constraint.overridden_identity))) {
+                    && !known(constraint.overridden_identity,
+                        constraint.overridden_owner))) {
                 return "SystemVerilog composed class constraint is invalid";
             }
         }
@@ -1774,6 +1811,7 @@ NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
     // spelling composes it again.
     if (!aggregate) {
         reference.composed_over = reference.target;
+        reference.composed_over_components = reference.target_components;
         reference.target.target = { };
         sv::set_builtin_type(reference,
             shape->four_state ? support::SystemVerilogBuiltinType::logic : support::SystemVerilogBuiltinType::bit);

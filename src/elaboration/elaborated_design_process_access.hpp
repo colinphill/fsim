@@ -234,6 +234,8 @@ public:
         to.systemc_object_owners_ = std::move(from.systemc_object_owners_);
         to.param_assign_occurrences_
             = std::move(from.param_assign_occurrences_);
+        to.process_assertion_controls_
+            = std::move(from.process_assertion_controls_);
         to.vhdl_shared_heap_storage_
             = std::move(from.vhdl_shared_heap_storage_);
         // Which names are lookup or storage names, not hierarchical ones:
@@ -259,6 +261,7 @@ public:
         design.process_owners_ = { };
         design.systemc_object_owners_ = { };
         design.param_assign_occurrences_ = { };
+        design.process_assertion_controls_ = { };
         design.vhdl_shared_heap_storage_ = { };
     }
     /// The occurrence each object was made in (gate BE H5), by object id;
@@ -310,6 +313,14 @@ public:
     param_assign_occurrences(const ElaboratedDesign& design) noexcept
     {
         return design.param_assign_occurrences_;
+    }
+    /// The assertion controls of each process that has any, by process
+    /// index (gate BE R5).
+    [[nodiscard]] static const std::unordered_map<std::uint32_t,
+        ProcessAssertionControls>&
+    process_assertion_controls(const ElaboratedDesign& design) noexcept
+    {
+        return design.process_assertion_controls_;
     }
     [[nodiscard]] static const std::vector<OccurrenceId>&
     specialization_occurrences(const ElaboratedDesign& design) noexcept

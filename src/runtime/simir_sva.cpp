@@ -103,11 +103,7 @@ void Interpreter::Impl::plan_assertion_controls(
             [&](const std::size_t, const Operation& operation) {
                 const auto& read = operation_get<SvaOperation>(operation);
                 for (; count <= read.site; ++count) {
-                    assertion_control_sites.push_back({ id, count, { } });
-                }
-                auto& site = assertion_control_sites[base + read.site];
-                if (site.description.empty()) {
-                    site.description = read.plan;
+                    assertion_control_sites.push_back({ id, count });
                 }
             });
         if (count != 0U) {

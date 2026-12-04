@@ -963,11 +963,13 @@ bool HierarchyBuilder::check_compiled_vhdl_instance_formals(
                                locals,
                            const std::string_view kind) {
         for (const auto& association : associations) {
-            if (!association.formal) {
+            // A formal conversion `f(s)` converts a local port analysis
+            // bound (6.5.7.1).
+            if (!association.formal || association.formal_conversion) {
                 continue;
             }
-            // A formal is a local, a slice or element of one, or a
-            // conversion of one (`f(x)`): one of its identifiers names it.
+            // A formal is a local, or a slice or element of one: one of its
+            // identifiers names it.
             const std::string_view spelling = association.formal->spelling;
             bool local { };
             if (association.formal->analyzed && association.formal->selected) {

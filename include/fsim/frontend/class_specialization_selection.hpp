@@ -24,7 +24,8 @@ struct SystemVerilogClassSelection {
         std::optional<std::string> decoded_string;
     };
     std::string name;
-    std::string declaration_identity;
+    // The class's identity as identifiers (gate BE R5).
+    support::ScopedName declaration_identity;
     std::vector<Actual> actuals;
 };
 

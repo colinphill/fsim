@@ -2422,19 +2422,23 @@ HierarchyBuilder::systemverilog_nettype_function(
               };
         // The function analysis selected for the nettype's `with` name
         // (6.6.7; gate BE H6). A scoped name (`with C::f`, `with $unit::f`)
-        // resolves by its text until the scoped-name rework (R5).
+        // resolves by its identifiers (gate BE R5).
+        const auto function_name = type->resolution_function_name
+            ? compiled_->find_expression(*type->resolution_function_name)
+            : std::nullopt;
+        const auto function_path
+            = function_name && function_name->systemverilog != nullptr
+            ? semantic::sv::expression_path(*function_name->systemverilog)
+            : support::scoped_name(type->resolution_function);
         const auto by_text = [&] {
             return resolver.resolve_systemverilog(
-                type->resolution_function, declaration->scope,
+                function_path, declaration->scope,
                 executable_function, false);
         };
         semantic::CompiledDeclarationResolution resolution;
-        if (type->resolution_function.find("::") != std::string::npos) {
+        if (function_path.scoped()) {
             resolution = by_text();
         } else {
-            const auto function_name = type->resolution_function_name
-                ? compiled_->find_expression(*type->resolution_function_name)
-                : std::nullopt;
             if (function_name && function_name->systemverilog != nullptr
                 && function_name->systemverilog->referenced_name
                 && function_name->systemverilog->referenced_name->selected) {
@@ -2460,15 +2464,10 @@ HierarchyBuilder::systemverilog_nettype_function(
         }
         // `with C::f`: a static function of class C or of a class it
         // extends (IEEE 1800-2023 6.6.7, 8.23).
-        if (const auto scoped = type->resolution_function.rfind("::");
-            resolution.candidates.empty()
-            && scoped != std::string::npos) {
+        if (resolution.candidates.empty() && function_path.scoped()) {
             const auto* owner = resolver.resolve_systemverilog_class(
-                std::string_view { type->resolution_function }.substr(
-                    0U, scoped),
-                declaration->scope, false).unique();
-            const auto member = std::string_view {
-                type->resolution_function }.substr(scoped + 2U);
+                function_path.qualifier(), declaration->scope, false).unique();
+            const std::string_view member { function_path.last() };
             std::vector<std::string_view> visited_classes;
             while (owner != nullptr && !result.function
                 && std::ranges::find(visited_classes,

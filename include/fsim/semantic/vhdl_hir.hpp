@@ -7,7 +7,6 @@
 #include "fsim/support/rare_vector.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_standard_package_form.hpp"
-#include "fsim/support/vhdl_formal_conversion.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_operator.hpp"
 #include "fsim/support/vhdl_reflection_declarations.hpp"
@@ -1042,11 +1041,6 @@ struct Statement {
     ScopeId scope;
     StatementKind kind { StatementKind::null_statement };
     std::string label;
-    // Whether the front end made the statement for a port association with
-    // a conversion function.
-    support::VhdlFormalConversion formal_conversion {
-        support::VhdlFormalConversion::none
-    };
     SourceSpanId source;
     OriginId origin;
     std::optional<ExpressionId> target;
@@ -1156,6 +1150,12 @@ struct SubtypeIndication {
     std::uint8_t resolution_depth { };
     std::optional<PredefinedAttribute> predefined_attribute;
     std::optional<ExpressionId> predefined_attribute_dimension;
+    /// The object O of an `O'SUBTYPE` whose subtype is a formal generic type
+    /// (IEEE 1076-2019 16.2.2: the fully constrained subtype of O): a 4.4 /
+    /// 4.9 copy maps the type to the actual's subtype, whose open index
+    /// ranges are then O'RANGE(d) of the copy's O. Analysis clears it once
+    /// it added them (VHDL HIR schema 39; gate BE R5).
+    std::optional<Name> object_subtype_prefix;
     std::vector<RangeConstraint> constraints;
     bool signed_value { };
     bool unconstrained { };
@@ -1306,6 +1306,11 @@ struct TypeDefinition {
     // With scalar_type: a floating type definition (5.2.5.1; else an
     // integer type definition, 5.2.3.1). The class of the declared type.
     bool floating_type { };
+    // The implicit range record type of a scalar type or subtype (IEEE
+    // 1076-2019 5.3.3.2), which the front end declares for `R'RECORD`: an
+    // object of it is a range expression (5.2.1) where a discrete range
+    // names it (VHDL HIR schema 39; gate BE R5).
+    bool range_record { };
     std::vector<DeclarationId> protected_members;
     std::vector<PhysicalUnit> physical_units;
     std::vector<PredefinedAttribute> attributes;
@@ -1375,14 +1380,15 @@ struct Association {
     std::optional<ExpressionId> expression;
     std::optional<SubtypeIndication> type;
     SourceSpanId source;
-    /// In the port map of a binding indication, a formal part `f(s)` whose
-    /// `f` is not a port of the bound entity converts the port `s` (IEEE
-    /// 1076-2019 6.5.7.1): the parser kept the association as the
-    /// individual-association group of a formal `f` (`expression`, with the
-    /// ports in its choices and the component's local ports in its
-    /// elements), and the linker's binding-map resolution, which knows the
-    /// entity, marks it. Elaboration then drives each local port with the
-    /// conversion in the implied block (14.5.4).
+    /// In the port map of an instance, a block or a binding indication, a
+    /// formal part `f(s)` whose `f` is not a port of the target converts the
+    /// port `s` (IEEE 1076-2019 6.5.7.1): the parser kept the association
+    /// as the individual-association group of a formal `f` (`expression`,
+    /// with the ports in its choices and the actuals in its elements), and
+    /// name analysis, which knows the target's ports, marks it and binds
+    /// the choices to the ports. The port keeps its own signal, and
+    /// elaboration drives each actual with the conversion (VHDL HIR schema
+    /// 40: instances and blocks too; no implicit signal or statement).
     bool formal_conversion { };
     /// One call `f(s)` per element of such a group, built with the group so
     /// the conversion has an expression to lower; empty when the group's
@@ -1554,10 +1560,6 @@ struct Declaration {
     bool linkage { };
     bool shared { };
     bool local { };
-    // A signal the parser declares for a port map formal part f(s) (IEEE
-    // 1076-2019 6.5.7.1): its subtype is that of its formal, whose type
-    // mark name analysis takes from the formal's declaration.
-    bool formal_conversion_signal { };
     // Present for an alias declaration. Protected method aliases are untyped,
     // so the target is retained independently from the optional subtype.
     std::optional<Name> alias_target;
@@ -1652,6 +1654,11 @@ struct GenerateRegion {
     ScopeId scope;
     GenerateKind kind { GenerateKind::conditional };
     std::string label;
+    /// The alternative label written for this region's alternative of an
+    /// if or case generate statement (the then part of an if or elsif
+    /// region, an else part, a case alternative; IEEE 1076-2008 11.8),
+    /// decoded; empty when none is written. A block configuration's
+    /// generate specification names it (3.4.2).
     std::string alternative_label;
     std::string iterator;
     /// The generate parameter's declaration (11.8) of an iterative region.

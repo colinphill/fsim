@@ -197,6 +197,7 @@ are no longer emitted.
 | `FSIM-FE-VHORDER-005` | error | A VHDL configuration declaration appears before its configured entity. |
 | `FSIM-FE-VHCONFIG-001` | error | A block configuration names a label that is not a block or generate statement of the configured architecture (IEEE 1076-2008 3.4.2). |
 | `FSIM-FE-VHCONFIG-002` | error | A block configuration nested in an explicitly bound component names an architecture other than the one selected by that binding (IEEE 1076-1993 1.3.1). |
+| `FSIM-FE-VHCONFIG-003` | error | A block configuration of an if or case generate statement has a generate specification that is not one of the statement's alternative labels, or has none where the statement is a case generate statement or an if generate statement whose first condition has an alternative label (IEEE 1076-2008 3.4.2). |
 | `FSIM-FE-VHORDER-006` | error | A VHDL configuration declaration or binding names an architecture that has not yet been analyzed. |
 | `FSIM-FE-VHORDER-007` | error | A VHDL entity binding names an entity that has not yet been analyzed. |
 | `FSIM-FE-VHORDER-008` | error | A VHDL configuration binding names a configuration that has not yet been analyzed. |
@@ -351,7 +352,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SDF-VALUE-005` | error | The exactly rounded SDF delay exceeds the simulator tick range. |
 | `FSIM-SDF-PLAN-001` | error | SDF target planning receives incomplete/stale IR, cell, mapping, summary, cell-type, language, count, or policy state. |
 | `FSIM-SDF-PLAN-002` | error | A resolved SDF annotation has no compatible elaborated timing target or has an empty/unsupported source or proposed value arity. |
-| `FSIM-SDF-PLAN-003` | error | Multiple resolved SDF annotations claim the same timing-target kind, identity, and construct ownership key. INTERCONNECT annotations are exempt: they apply in order of occurrence. |
+| `FSIM-SDF-PLAN-003` | error | Multiple resolved SDF annotations claim the same timing-target kind, identity, and construct ownership key. INTERCONNECT and PORT annotations are exempt: they apply in order of occurrence (a PORT record of some bits replaces an earlier one for those bits only, IEEE 1364-2005 16.3). |
 | `FSIM-SDF-PLAN-004` | error | SDF target planning exceeds its configured annotation, values-per-annotation, or identity-byte limit. |
 | `FSIM-SDF-VITAL-001` | error | An SDF construct that annotates a VITAL timing generic has no translation to a legal VHDL identifier: the generic name built by the VITAL SDF map (IEEE 1076.4-2000 5.2) or the port or condition it uses is not a basic identifier (an escaped identifier, a double or trailing underscore, an untranslatable condition operator). |
 | `FSIM-SDF-VITAL-002` | error | The generic name that the VITAL SDF map builds from an SDF entry is not declared by the entity of the annotated instance (IEEE 1076.4-2000 5.2). |
@@ -408,7 +409,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SDF-PATH-002` | error | An SDF IOPATH condition or edge qualifier is incompatible with its elaborated conditional/ifnone or edge-sensitive specify path. |
 | `FSIM-SDF-PATH-003` | error | An absolute IOPATH has an unsupported delay-list arity or an incremental IOPATH does not match the current source-delay profile. |
 | `FSIM-SDF-PATH-004` | error | SDF path application overflows simulator ticks or exceeds its configured path, value, or identity-byte limit. |
-| `FSIM-SDF-INTERCONNECT-001` | error | SDF net/port/device timing application receives an incomplete/stale plan, repeated target identity (other than an INTERCONNECT), or zero resource limit. |
+| `FSIM-SDF-INTERCONNECT-001` | error | SDF net/port/device timing application receives an incomplete/stale plan, repeated target identity (other than an INTERCONNECT or PORT), or zero resource limit. |
 | `FSIM-SDF-INTERCONNECT-002` | error | An INTERCONNECT, PORT, MIPD, NETDELAY, or DEVICE endpoint is missing, ambiguous, stale, directionally incompatible, or outside supported Verilog/SystemVerilog objects. |
 | `FSIM-SDF-INTERCONNECT-003` | error | A net/port/device annotation has no absolute/increment application mode or uses an unsupported transition-delay arity. |
 | `FSIM-SDF-INTERCONNECT-004` | error | SDF net/port/device timing application exceeds its configured target, endpoint, driver-owner, value, or identity-byte limit. |
@@ -583,7 +584,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-PARSE-067` | error | An iterative-generate end label does not match its opening label. |
 | `FSIM-VHDL-PARSE-068` | error | Expected `;` after an iterative generate. |
 | `FSIM-VHDL-PARSE-069` | error | Expected `generate` after a VHDL case-generate selector. |
-| `FSIM-VHDL-PARSE-070` | error | A case-generate alternative does not start with `when`. |
+| `FSIM-VHDL-PARSE-070` | error | A case-generate alternative does not start with `when` (an alternative label follows `when`, IEEE 1076-2008 11.8). |
 | `FSIM-VHDL-PARSE-071` | error | A case-generate alternative label or `when` introducer is malformed. |
 | `FSIM-VHDL-PARSE-072` | error | A case-generate alternative has no choice. |
 | `FSIM-VHDL-PARSE-073` | error | Expected `=>` after case-generate choices. |
@@ -1783,6 +1784,7 @@ scheduler.
 | `FSIM-ELAB-SVIFACE-010` | error | A parameterized virtual-interface view does not match the connected interface specialization identity. |
 | `FSIM-ELAB-SVIFACE-011` | error | A restricted modport actual is widened to a generic interface port or rebound to a different modport. |
 | `FSIM-ELAB-SVIFACE-012` | error | A virtual-interface assignment has a different interface specialization, widens a selected modport, rebinds it to another modport, or has a non-interface source; or an interface instance array (or a slice of one) is assigned to anything but an unpacked array of virtual interfaces of the same interface, specialization and shape. |
+| `FSIM-ELAB-SVIFACE-013` | error | A continuous assignment uses a component of an interface instance reached through a virtual interface (`assign x = vif.d;`, `assign vif.d = y;`, an element of an array of handles, a handle a class object holds, or a task or function called through one): IEEE 1800-2023 25.9 allows such components only in procedural statements. |
 | `FSIM-SV-SEM-031` | error | A SystemVerilog `break` or `continue` statement appears outside a procedural loop. |
 | `FSIM-SV-SEM-032` | error | A SystemVerilog `final` procedure contains a timing control or wait (`$finish` and `$stop` are allowed and end the simulation at once). |
 | `FSIM-SV-SEM-033` | error | A SystemVerilog `final` procedure contains a nonblocking assignment. |
@@ -2638,6 +2640,7 @@ scheduler.
 | `FSIM-ELAB-GENERIC-005` | error | A VHDL generic default constant expression cannot be evaluated. |
 | `FSIM-ELAB-GENERIC-008` | error | A generic value violates its bounded scalar subtype constraint, or a composite actual does not have the length of its constrained array formal. |
 | `FSIM-ELAB-GENERIC-011` | error | A top-level generic or parameter override (`--generic NAME=VALUE`) is not a value of the generic's subtype: for a VHDL generic a STRING, integer, real literal, physical literal (`1.5ns`, `3 cm`), enumeration or character literal, or a BIT or STD_ULOGIC array given as its characters, a string literal or a B, O or X bit string literal; for a SystemVerilog parameter an integer, a real literal or a quoted string. |
+| `FSIM-ELAB-GENERIC-012` | error | A generic constant of the top-level VHDL entity has no default expression and no `--generic NAME=VALUE` override (IEEE 1076-2008 6.5.6.2). |
 | `FSIM-ELAB-GENTYPE-001` | error | A required VHDL interface type generic has no associated subtype indication. |
 | `FSIM-ELAB-GENTYPE-002` | error | A VHDL interface type generic actual is not syntactically a subtype indication. |
 | `FSIM-ELAB-GENTYPE-003` | error | A VHDL interface type generic actual names a type that is not visible at the association. |

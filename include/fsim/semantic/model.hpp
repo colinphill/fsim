@@ -371,7 +371,13 @@ enum class ScopeRole : std::uint8_t {
     match,
     // An unlabeled process (9.2; IEEE 1076-2019 11.3).
     unnamed_process,
-    last = unnamed_process,
+    // The region of one alternative of a VHDL if or case generate statement
+    // (an else, elsif or case alternative; IEEE 1076-2019 11.8): its own
+    // declarative region, but no path element (16.2.5) and no label of its
+    // own; the generate statement's label names the block it elaborates to
+    // (14.5.3).
+    generate_alternative,
+    last = generate_alternative,
 };
 
 enum class UnitKind : std::uint8_t {

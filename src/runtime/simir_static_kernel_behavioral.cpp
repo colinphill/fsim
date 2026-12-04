@@ -6215,6 +6215,7 @@ void Interpreter::Impl::StaticKernel::run_thread(const std::uint32_t index)
                 const InterpretingScope scope { *this, member.compiled
                         ? InterpretedCause::generic_mode
                         : InterpretedCause::thread };
+                const HeldContainerLoan held_containers { *this, member_index };
                 if (behavioral_step(member_index, pc)) {
                     ++pc;
                 } else {
@@ -6379,6 +6380,14 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
     if (scratch().pending_deopt) {
         const auto deopt = *scratch().pending_deopt;
         scratch().pending_deopt.reset();
+        // Counted as a member's deoptimization is (handle_deopt).
+        ++interpreted_deopts_;
+        if (verify_before) {
+            ++verify_skipped_deopted_activations_;
+        }
+        if (profile_) {
+            ++profile_deopts_;
+        }
         // Every thread of this member continues on the reference evaluator:
         // move the compiled registers and this thread's stack into the
         // member's reference state.

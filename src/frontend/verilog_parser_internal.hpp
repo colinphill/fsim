@@ -856,13 +856,13 @@ class VerilogParser final : private detail::ParserBase {
 
   SystemVerilogClassDeclaration parse_class(
       const Token& start,
-      std::string enclosing_scope,
+      support::ScopedName enclosing_scope,
       bool virtual_class = false,
       bool interface_class = false);
 
   SystemVerilogClassDeclaration parse_class_forward_declaration(
       const Token& start,
-      std::string enclosing_scope);
+      support::ScopedName enclosing_scope);
 
   void add_class_declaration(
       std::vector<SystemVerilogClassDeclaration>& declarations,
@@ -882,7 +882,7 @@ class VerilogParser final : private detail::ParserBase {
       bool is_pure,
       bool is_final,
       bool is_extern,
-      std::string_view owner_identity);
+      const support::ScopedName& owner_identity);
 
   SystemVerilogClassMethod parse_class_out_of_block_method(
       const Token& start,
@@ -890,7 +890,7 @@ class VerilogParser final : private detail::ParserBase {
 
   SystemVerilogClassConstraint parse_class_constraint(
       const Token& start,
-      std::string_view owner_identity,
+      const support::ScopedName& owner_identity,
       SystemVerilogClassVisibility visibility,
       bool is_static,
       bool is_pure,
@@ -1097,8 +1097,10 @@ class VerilogParser final : private detail::ParserBase {
   // Whether `name` names a std package class that no value declared so
   // far in this unit hides (IEEE 1800-2023 26.7).
   [[nodiscard]] bool standard_class_name_visible(std::string_view name) const;
+  // What `name` (`t`, or `p::t`) names among the package members
+  // visible by import or package scope (gate BE R5: by identifiers).
   [[nodiscard]] SystemVerilogPackageMember imported_member(
-      std::string_view name) const;
+      const support::ScopedName& name) const;
   // Whether the identifier at `cursor` (`t` or `p::t`) is followed by a
   // packed dimension and names a package data type.
   [[nodiscard]] bool imported_packed_type_at(std::size_t cursor) const;
@@ -1474,7 +1476,9 @@ class VerilogParser final : private detail::ParserBase {
   bool unit_default_automatic_ = false;
   // Typedef data types by name, latest first, so `T [N:M]` can expand a
   // packed array of a named integral vector type (IEEE 1800-2017 7.4.1).
-  std::unordered_map<std::string, Type> packed_typedef_types_;
+  // By name: a typedef of this unit, and a package typedef also by its
+  // package-qualified name (gate BE R5: keyed by identifiers).
+  std::map<support::ScopedName, Type> packed_typedef_types_;
   [[nodiscard]] std::optional<Type> parse_named_packed_array_type();
   // Declares, in `unit`, the literals of anonymous enumerations parsed as
   // aggregate members since the last call (IEEE 1800-2017 6.19, 7.2).

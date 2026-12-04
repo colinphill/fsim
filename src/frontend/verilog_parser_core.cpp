@@ -255,7 +255,8 @@ ParseResult VerilogParser::run() {
             const auto owner = advance();
             advance();
             auto definition = parse_class_constraint(
-                start, owner.text, SystemVerilogClassVisibility::Public,
+                start, support::scoped_name(owner.text),
+                SystemVerilogClassVisibility::Public,
                 false, false, false);
             out_of_block_constraints_.emplace_back(
                 owner.text, std::move(definition));
@@ -382,7 +383,7 @@ ParseResult VerilogParser::run() {
                     "FSIM-SV-PARSE-348");
                 add_class_declaration(
                     design.systemverilog_classes,
-                    parse_class(previous(), "$unit", false, true),
+                    parse_class(previous(), support::scoped_name("$unit"), false, true),
                     interface_token);
             } else {
                 design.units.push_back(parse_scoped_unit(
@@ -418,7 +419,7 @@ ParseResult VerilogParser::run() {
             if (match_keyword("class")) {
                 add_class_declaration(
                     design.systemverilog_classes,
-                    parse_class(previous(), "$unit", true),
+                    parse_class(previous(), support::scoped_name("$unit"), true),
                     qualifier);
             } else {
                 error(
@@ -437,14 +438,14 @@ ParseResult VerilogParser::run() {
                 "FSIM-SV-PARSE-348");
             add_class_declaration(
                 design.systemverilog_classes,
-                parse_class(declaration, "$unit"),
+                parse_class(declaration, support::scoped_name("$unit")),
                 declaration);
         } else if (keyword("typedef") && keyword("class", 1)) {
             compilation_unit_has_design_item_ = true;
             const auto declaration = advance();
             add_class_declaration(
                 design.systemverilog_classes,
-                parse_class_forward_declaration(declaration, "$unit"),
+                parse_class_forward_declaration(declaration, support::scoped_name("$unit")),
                 declaration);
         } else if (match_keyword("function")) {
             compilation_unit_has_design_item_ = true;
@@ -539,9 +540,12 @@ ParseResult VerilogParser::run() {
                     anchor.text = exported.package;
                     anchor.span = exported.span;
                     error(anchor, "FSIM-SV-SEM-399",
-                        "package export '" + exported.package + "::"
-                            + (exported.name.empty() ? std::string { "*" }
-                                                     : exported.name)
+                        "package export '"
+                            + support::spelled(
+                                support::scoped_name(exported.package).child(
+                                    exported.name.empty()
+                                        ? std::string { "*" }
+                                        : exported.name))
                             + "' is not backed by an import of that package");
                 }
             }

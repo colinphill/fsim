@@ -28,20 +28,6 @@ constexpr std::uint32_t file_descriptor_flag = UINT32_C(0x80000000);
 constexpr std::uint32_t mcd_mask = UINT32_C(0x7fffffff);
 std::atomic<std::uint64_t> next_io_owner{1};
 
-bool below_root(
-    const std::filesystem::path& root,
-    const std::filesystem::path& candidate) {
-  auto root_part = root.begin();
-  auto candidate_part = candidate.begin();
-  for (; root_part != root.end(); ++root_part, ++candidate_part) {
-    if (candidate_part == candidate.end()
-        || *root_part != *candidate_part) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool valid_severity(const SystemVerilogVpiIoSeverity severity) noexcept {
   switch (severity) {
     case SystemVerilogVpiIoSeverity::Note:
@@ -244,39 +230,29 @@ SystemVerilogVpiIoOpenResult SystemVerilogVpiIoService::open(
     return {{}, configuration_error_,
             "VPI I/O service configuration is invalid"};
   }
-  if (canonical_root_.empty()) {
-    return {{}, SystemVerilogVpiIoError::InvalidPath,
-            "VPI output has no configured file root"};
-  }
-
-  std::filesystem::path relative;
+  std::filesystem::path requested;
   try {
-    relative = fsim::support::path_from_utf8(path_text).lexically_normal();
+    requested = fsim::support::path_from_utf8(path_text).lexically_normal();
   } catch (...) {
     return {{}, SystemVerilogVpiIoError::InvalidPath,
             "VPI output path is not valid UTF-8"};
   }
-  if (relative.empty() || relative.is_absolute()
-      || relative.has_root_name()) {
+  if (requested.empty()) {
     return {{}, SystemVerilogVpiIoError::InvalidPath,
-            "VPI output path must be root-relative"};
+            "VPI output path is empty"};
   }
-  for (const auto& component : relative) {
-    if (component == "..") {
-      return {{}, SystemVerilogVpiIoError::InvalidPath,
-              "VPI output path escapes the configured root"};
-    }
-  }
-
-  const auto joined = canonical_root_ / relative;
-  std::error_code error;
-  auto checked = support::native_fs::weakly_canonical(
-      joined.parent_path(), error);
-  if (error || !below_root(canonical_root_, checked)) {
+  // An operating-system file name (IEEE 1800-2023 38.24 vpi_mcd_open): an
+  // absolute one is used as written, `..` included (owner 12-02, gate BE
+  // NGF 56); a relative one is relative to the workspace, the file root.
+  std::filesystem::path checked;
+  if (requested.is_absolute() || requested.has_root_name()) {
+    checked = requested;
+  } else if (canonical_root_.empty()) {
     return {{}, SystemVerilogVpiIoError::InvalidPath,
-            "VPI output parent is outside the configured root"};
+            "VPI output has no configured file root for a relative name"};
+  } else {
+    checked = (canonical_root_ / requested).lexically_normal();
   }
-  checked /= joined.filename();
 
   auto record = std::make_shared<FileRecord>();
   record->path = checked;

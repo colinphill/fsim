@@ -53,12 +53,34 @@ namespace codec_detail {
 
     constexpr std::string_view kCode = "FSIM-ART-0013";
 
+    // A decoded element is backed by at least one byte of its payload, and
+    // a decoded HIR node takes a few times its encoded size in memory (a
+    // VHDL expression: 1016 bytes for about 300 encoded). A payload may
+    // therefore allocate this multiple of its own size: a large design's
+    // HIR (X_DSP48E1's 154 MB of VITAL path aggregates) decodes, while the
+    // allocations stay linear in the input bytes.
+    inline constexpr std::size_t kDecodeAllocationBytesPerPayloadByte = 8U;
+
     class DecodeBudget final {
     public:
         explicit DecodeBudget(const std::size_t maximum
             = kCompiledHirDecodeBudgetBytes)
             : remaining_(maximum)
         {
+        }
+
+        // The budget of decoding `payload_bytes`: the fixed floor, or the
+        // payload's size times kDecodeAllocationBytesPerPayloadByte.
+        [[nodiscard]] static DecodeBudget for_payload(
+            const std::size_t payload_bytes) noexcept
+        {
+            const auto limit = std::numeric_limits<std::size_t>::max()
+                / kDecodeAllocationBytesPerPayloadByte;
+            const auto scaled = payload_bytes > limit
+                ? std::numeric_limits<std::size_t>::max()
+                : payload_bytes * kDecodeAllocationBytesPerPayloadByte;
+            return DecodeBudget {
+                std::max(kCompiledHirDecodeBudgetBytes, scaled) };
         }
 
         [[nodiscard]] bool consume(const std::uint64_t count,
@@ -632,7 +654,7 @@ namespace codec_detail {
             std::same_as<T, runtime::simir::StringMethodOperator>) {
             return value >= runtime::simir::StringMethodOperator::getc
                 && value
-                    <= runtime::simir::StringMethodOperator::vhdl_logic9_ostring_signed;
+                    <= runtime::simir::StringMethodOperator::vhdl_string_value;
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlReflectionClass>) {
             return value >= runtime::simir::VhdlReflectionClass::enumeration
@@ -1331,9 +1353,6 @@ namespace codec_detail {
         } else if constexpr (std::same_as<T, fsim::support::DpiExportCallableRole>) {
             return value >= fsim::support::DpiExportCallableRole::none
                 && value <= fsim::support::DpiExportCallableRole::last;
-        } else if constexpr (std::same_as<T, fsim::support::VhdlFormalConversion>) {
-            return value >= fsim::support::VhdlFormalConversion::none
-                && value <= fsim::support::VhdlFormalConversion::last;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::CallActualRole>) {
             return value >= fsim::runtime::simir::CallActualRole::argument
                 && value <= fsim::runtime::simir::CallActualRole::last;
@@ -3817,6 +3836,8 @@ namespace codec_detail {
         std::vector<semantic::design::Conversion> conversions;
         std::vector<semantic::design::Boundary> boundaries;
         std::vector<semantic::design::HierarchyScope> scopes;
+        std::vector<semantic::design::ProcessAssertionControls>
+            assertion_controls;
     };
 #endif
 

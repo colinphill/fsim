@@ -596,8 +596,20 @@ begin
     variable file_deleted : std.env.file_delete_status;
   begin
     assert std.env.dir_separator = std.env.dir_separator severity failure;
+    -- An operating-system directory name, `..` included (16.5.6; owner
+    -- 12-02, gate BE NGF 56).
     opened := std.env.dir_open(dir, "..");
-    assert opened = status_access_denied severity failure;
+    assert opened = status_ok severity failure;
+    std.env.dir_close(dir);
+    -- A directory holding the workspace is never deleted: the refusal comes
+    -- before the (non-recursive) delete would fail as not empty.
+    deleted := std.env.dir_deletedir("..");
+    assert deleted = status_access_denied severity failure;
+    -- Nor is the workspace's .fsim store or anything in it (owner 12-02).
+    deleted := std.env.dir_deletedir(".fsim");
+    assert deleted = status_access_denied severity failure;
+    file_deleted := std.env.dir_deletefile(".fsim/libraries.toml");
+    assert file_deleted = status_access_denied severity failure;
     opened := std.env.dir_open(dir, "../outside");
     assert opened = status_not_found severity failure;
     opened := std.env.dir_open(dir, "missing");

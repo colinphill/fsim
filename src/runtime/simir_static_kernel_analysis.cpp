@@ -817,6 +817,15 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             mode = inst.x < count && tracked[inst.x] != 0U
                 ? u_aware : u_clear;
             break;
+        // A format (VHDL 'IMAGE and TextIO WRITE, IEEE 1076-2019 16.2,
+        // 16.4; $sformatf) hands the formatter its value's and field width's
+        // 'U' and weak masks (a narrow register's mask words, a chunked
+        // register's mask chunks: str_format_masks, always for a VHDL
+        // member), so a 'U' element prints as 'U' in compiled code too.
+        case KOp::str:
+            mode = static_cast<StrOp>(inst.sub) == StrOp::format
+                ? u_aware : static_cast<std::uint8_t>(u_check | u_clear);
+            break;
         default:
             mode = u_check | u_clear;
             break;

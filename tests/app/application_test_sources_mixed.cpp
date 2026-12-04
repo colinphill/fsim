@@ -441,9 +441,9 @@ end entity;
 architecture rtl of generated_range_behavior_vhdl is
 begin
   selection: case mode generate
-    zero: when 0 =>
+    when zero: 0 =>
       observed <= "0001";
-    selected: when 1 to 2 | 7 downto 5 =>
+    when selected: 1 to 2 | 7 downto 5 =>
       constant base_value : natural := 8;
       type choice_bits_t is array (0 to base_value / 2 - 1) of bit;
       subtype selected_word_t is unsigned(3 downto 0);
@@ -451,9 +451,9 @@ begin
     begin
       selected_value <= "1001";
       observed <= selected_value;
-    empty_choice: when 4 to 3 =>
+    when empty_choice: 4 to 3 =>
       observed <= "1111";
-    fallback: when others =>
+    when fallback: others =>
       observed <= "0011";
   end generate selection;
 end architecture;
@@ -475,16 +475,16 @@ end entity;
 architecture rtl of generated_enum_behavior_vhdl is
 begin
   selection: case mode generate
-    idle_choice: when idle =>
+    when idle_choice: idle =>
       observed <= "0001";
-    selected: when ready | 'Z' to done =>
+    when selected: ready | 'Z' to done =>
       signal selected_value : unsigned(3 downto 0);
     begin
       selected_value <= "1001";
       observed <= selected_value;
-    empty_range: when 'Z' downto done =>
+    when empty_range: 'Z' downto done =>
       observed <= "1111";
-    fallback: when others =>
+    when fallback: others =>
       observed <= "0011";
   end generate selection;
 end architecture;

@@ -6161,11 +6161,19 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> net_terminal_port(
         const elaboration::SdfNetDelayTerminal& terminal) const
     {
-        // The published port table decides: the endpoint's port flag is
-        // not set for the signals of SystemVerilog module ports.
         if (terminal.select_width != 0U) {
             return std::nullopt;
         }
+        return terminal_port(terminal);
+    }
+
+    // The published port a terminal names, or the port whose bits it
+    // selects.
+    [[nodiscard]] std::optional<std::uint32_t> terminal_port(
+        const elaboration::SdfNetDelayTerminal& terminal) const
+    {
+        // The published port table decides: the endpoint's port flag is
+        // not set for the signals of SystemVerilog module ports.
         const auto instance = net_terminal_instance(terminal);
         const auto dot = terminal.object.rfind('.');
         const auto name = dot == std::string::npos
@@ -6681,19 +6689,45 @@ private:
         return key;
     }
 
-    // The transition delays an input port reads as before any write: its SDF
-    // PORT delay, else none.
-    [[nodiscard]] std::vector<runtime::SimulationTick> mipd_annotation(
-        const std::uint32_t port) const
+    // The SDF PORT record an input port, or a bit of it, takes its delay
+    // from: the last record of the port that names the bit, or for the whole
+    // port the last record of the whole port (the records apply in order of
+    // occurrence, and a later record of some bits replaces an earlier one
+    // for those bits only, IEEE 1364-2005 16.3).
+    [[nodiscard]] std::optional<std::uint32_t> mipd_record(
+        const MipdKey& key) const
     {
+        std::optional<std::uint32_t> found;
         for (std::uint32_t delay = 0U; delay < net_delays().size(); ++delay) {
             const auto& declared = net_delays()[delay];
-            if (declared.kind == elaboration::SdfNetDelayKind::port
-                && net_terminal_port(declared.source) == port) {
-                return net_delay_table(delay);
+            if (declared.kind != elaboration::SdfNetDelayKind::port
+                || terminal_port(declared.source) != key.port) {
+                continue;
+            }
+            if (key.bit == 0U) {
+                if (declared.source.select_width == 0U) {
+                    found = delay;
+                }
+                continue;
+            }
+            const auto bits = elaboration::sdf_net_delay_terminal_bits(
+                simulation_.design(), declared.source);
+            if (bits && bits->first <= key.bit - 1U
+                && key.bit - 1U - bits->first < bits->second) {
+                found = delay;
             }
         }
-        return { };
+        return found;
+    }
+
+    // The transition delays an input port, or a bit of it, reads as before
+    // any write: its SDF PORT delay, else none.
+    [[nodiscard]] std::vector<runtime::SimulationTick> mipd_annotation(
+        const MipdKey& key) const
+    {
+        const auto record = mipd_record(key);
+        return record ? net_delay_table(*record)
+                      : std::vector<runtime::SimulationTick> { };
     }
 
     [[nodiscard]] DelayRows mipd_rows(const MipdKey& key) const
@@ -6705,7 +6739,7 @@ private:
                 return written->second;
             }
         }
-        return net_rows(mipd_annotation(key.port));
+        return net_rows(mipd_annotation(key));
     }
 
     // The pulse limits a port delay of `table` runs with: those a put with
@@ -6723,12 +6757,10 @@ private:
                     table, put->second.first, put->second.second);
             }
         }
-        for (const auto& declared : net_delays()) {
-            if (declared.kind == elaboration::SdfNetDelayKind::port
-                && net_terminal_port(declared.source) == key.port) {
-                return elaboration::sdf_net_delay_table(
-                    table, declared.reject, declared.error);
-            }
+        if (const auto record = mipd_record(key)) {
+            const auto& declared = net_delays()[*record];
+            return elaboration::sdf_net_delay_table(
+                table, declared.reject, declared.error);
         }
         return elaboration::sdf_net_delay_table(table, { }, { });
     }

@@ -244,6 +244,7 @@ interp.impl	charge_decay_handles	P+ids	trireg decay handle; event interp.charge_
 interp.impl	charge_values	P	signal values, driver contributions, forces and history
 interp.impl	signal_last_values	P	signal values, driver contributions, forces and history
 interp.impl	signal_selection_histories	P	signal values, driver contributions, forces and history
+interp.impl	ranged_signal_commits	D	slice-commit records (commit_slice_in_place): cleared at load, rebuilt by the next whole commit
 interp.impl	signal_selection_transaction_region_pending	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 interp.impl	signal_selection_transaction_pending_listed	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 interp.impl	signal_selection_pending_transaction_signals	S	commit scratch, empty at a save point
@@ -687,6 +688,7 @@ process.cold	pending_dynamic_event	P	process cold state
 process.cold	pending_mailbox_string_result	P	process cold state
 process.cold	pending_mailbox_container_result	P	process cold state
 process.cold	fork_parent	P	process cold state
+process.cold	driver_owner_model	D	foreign driver owner's model process: the image saves the owner link (kind_driver_owner, model id); create_dynamic rebuilds it
 process.cold	thread_announced	P	process cold state
 process.cold	fork_site	P	process cold state
 process.cold	fork_depth	P	process cold state
@@ -958,6 +960,7 @@ kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verify_skipped_members_	Prof	FSIM_KERNEL_VERIFY profile rows
+kernel.impl	verify_skipped_deopted_activations_	Prof	FSIM_KERNEL_VERIFY profile rows
 kernel.impl	verify_thread_reason_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
 kernel.impl	verify_thread_decided_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
 kernel.impl	verify_live_registers_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
@@ -1147,6 +1150,8 @@ kernel.impl	profile_partition_runs_	Prof	profile counters
 kernel.impl	profile_partition_counts_	Prof	profile counters
 kernel.impl	profile_partition_operations_	Prof	profile counters
 kernel.impl	profile_operations_	Prof	profile counters
+kernel.impl	profile_operation_tier_runs_	Prof	profile counters
+kernel.impl	profile_operation_tier_steps_	Prof	profile counters
 kernel.impl	profile_input_changes_	Prof	profile counters
 kernel.impl	profile_publishes_	Prof	profile counters
 kernel.impl	import_before_	W	step scratch assigned or cleared before use in the same step; stale content is dead
@@ -1225,6 +1230,7 @@ kernel.member	register_kinds	D	static member structure from the artifact
 kernel.member	container_registers	D	static member structure from the artifact
 kernel.member	copy_storage	D	static member structure from the artifact
 kernel.member	dynamic_containers	P	member dynamic state (S5)
+kernel.member	holds_kernel_dynamic	D	set when the kernel compiles the member (commit_dynamic_containers at build; a restart repeats it): its queues and dynamic arrays are dynamic_headers_
 kernel.member	body_identity	D	static member structure from the artifact
 kernel.member	call_stack	P	member dynamic state (S5)
 kernel.member	frames	P	member dynamic state (S5)
@@ -1434,6 +1440,7 @@ sim.impl	built	D	artifact products and caches
 sim.impl	generated_class_specializations	D	artifact products and caches
 sim.impl	generated_class_index	D	artifact products and caches
 sim.impl	generated_class_index_published	D	artifact products and caches
+sim.impl	static_property_names	D	index of the property records of the artifact's classes and specializations (setup) and of each generated specialization as it is made
 sim.impl	class_type_specializations	D	artifact products and caches
 sim.impl	class_specialization_recipes	P	saved by the app.class_specializations section, which makes the specializations again before the class heap and static sections are read
 sim.impl	class_instance_parameter_cache	D	artifact products and caches
@@ -1613,8 +1620,11 @@ sim.impl	sva_vacuous_obligations	P+ids	application run state (S6)
 sim.impl	assertion_controls	P+ids	the assertion controls of each assertion (IEEE 1800-2023 20.11, 39.5.2), saved packed in app.assertions in the order the artifact gives; restore republishes the control words
 sim.impl	concurrent_assertion_controls	D	derived from the artifact (build_assertion_controls)
 sim.impl	executor_assertion_controls	D	derived from the artifact (build_assertion_controls)
-sim.impl	assertion_control_scopes	D	derived from the artifact (build_assertion_controls)
-sim.impl	assertion_control_instances	D	derived from the artifact (build_assertion_controls)
+sim.impl	assertion_control_names	D	derived from the artifact (build_assertion_controls)
+sim.impl	assertion_control_blocks	D	derived from the artifact (build_assertion_controls)
+sim.impl	assertion_control_children	D	derived from the artifact (build_assertion_controls)
+sim.impl	assertion_control_depths	D	derived from the artifact (build_assertion_controls)
+sim.impl	assertion_control_tables	D	derived from the artifact (build_assertion_controls)
 sim.impl	class_property_change_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	class_property_container_change_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	class_container_watches	Cfg	observers and hooks installed by the embedder
@@ -2002,6 +2012,5 @@ foreign.vhpi_live	catalog_indexed_	D	VHPI model lookup maps built on first use f
 foreign.vhpi_live	design_indexes_built_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
 foreign.vhpi_live	standard_revision_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
 foreign.vhpi_live	long_integers_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
-foreign.vhpi_live	formal_conversion_statements_	D	VHPI object tables and caches, rebuilt on demand; not saved
 foreign.vhpi_live	protected_bodies_	D	VHPI object tables and caches, rebuilt on demand; not saved
 foreign.vhpi_live	region_formals_	D	VHPI object tables and caches, rebuilt on demand; not saved

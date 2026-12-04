@@ -273,9 +273,8 @@ frontend::SystemVerilogPackageMember compiled_package_member(
         return provider->systemverilog ? kind(*provider->systemverilog)
                                        : Member::none;
     }
-    if (package.find("::") != std::string_view::npos) {
-        return Member::none;
-    }
+    // `package` is one identifier (the parser's import or `p::m`
+    // qualifier), never split (gate BE R5).
     // Provider ambiguity is diagnosed during analysis. Avoid manufacturing a
     // local net that would hide the imported name before that check can run.
     for (const auto position : package_provider_positions(design, package)) {
@@ -363,9 +362,7 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
         }
         return tokens(*provider->systemverilog);
     }
-    if (package.find("::") != std::string_view::npos) {
-        return std::nullopt;
-    }
+    // `package` is one identifier, never split (gate BE R5).
     // Provider ambiguity is diagnosed during analysis, as for the members.
     if (const auto positions = package_provider_positions(design, package);
         !positions.empty()) {

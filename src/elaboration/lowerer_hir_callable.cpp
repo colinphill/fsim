@@ -622,7 +622,7 @@ std::optional<ContainerType> Lowerer::hir_typed_pattern_container_type(
         return std::nullopt;
     }
     const auto reference = hir_systemverilog_named_type(
-        source.nominal_type, source.scope);
+        semantic::sv::nominal_path(source, source.nominal_type), source.scope);
     if (!reference || !reference->container_form) {
         return std::nullopt;
     }
@@ -2818,11 +2818,12 @@ Lowerer::hir_class_property_profile(
     };
     // `T::p`: a static property of the class a type parameter or typedef
     // denotes (IEEE 1800-2017 8.25.1).
-    if (access.kind == semantic::sv::ExpressionKind::name
-        && access.text.find("::") != std::string::npos) {
+    if (const auto access_path = semantic::sv::name_path_of(access);
+        access.kind == semantic::sv::ExpressionKind::name
+        && access_path.scoped()) {
         std::string_view name;
         auto owner = hir_scoped_class_owner(
-            access.text, access.scope, access.source, name);
+            access_path, access.scope, access.source, name);
         auto& index = class_specializations();
         for (std::size_t depth { }; owner && depth <= index.size(); ++depth) {
             const auto& properties = index.at(*owner).properties;
@@ -2845,8 +2846,9 @@ Lowerer::hir_class_property_profile(
             HirClassPropertyProfile result;
             result.identity
                 = semantic::sv::has_own_static_storage(index.at(*owner))
-                ? index.at(*owner).specialization_identity + "::"
-                    + found->name
+                ? design_.record_class_static_storage(*owner,
+                      found->declaration.value(),
+                      index.at(*owner).specialization_identity, found->name)
                 : found->canonical_identity;
             result.static_storage = true;
             result.writable = !found->constant && !found->parameter;
@@ -2990,8 +2992,9 @@ Lowerer::hir_class_property_profile(
             // stores them by specialization.
             if (selected->static_storage
                 && semantic::sv::has_own_static_storage(owner)) {
-                specialized_identity = owner.specialization_identity + "::"
-                    + selected->name;
+                specialized_identity = design_.record_class_static_storage(
+                    *specialization, selected->declaration.value(),
+                    owner.specialization_identity, selected->name);
             }
         } else if (accessed && instance && !selected->static_storage
             && !class_specializations()
@@ -3236,8 +3239,9 @@ std::optional<std::size_t> Lowerer::hir_class_property_specialized_width(
     const auto& handle = *receiver_declaration->systemverilog->type;
     if (handle.class_identity.empty()
         || handle.interface_parameter_actuals.empty()
-        || !property.canonical_identity.starts_with(
-            handle.class_identity + "::")) {
+        // A property the handle's class itself declares (gate BE R5: its
+        // owner_identity, never a prefix of its identity).
+        || property.owner_identity != handle.class_identity) {
         return std::nullopt;
     }
     const auto owner = hir_class_with_canonical_identity(
@@ -3862,6 +3866,21 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
     // record (gate BE H6); the name lookup only cross-checks it in verify
     // mode. A simple name is a lexical binding.
     if (sensitivity.signal_name) {
+        // A member through a virtual interface handle (`@(t.vif.cb)`,
+        // `@(obj.vif.m)`) is no storage of an object the name reaches (the
+        // handle, the class object): the wait takes it through the handle
+        // (25.9; gate BE R5). In the first lowering pass the route defers a
+        // name that reached a handle (it marks the reference missed).
+        const auto missed_before = hierarchical_reference_missed_;
+        hierarchical_reference_missed_ = false;
+        const auto member
+            = hir_virtual_interface_member(*sensitivity.signal_name);
+        const auto deferred = hierarchical_reference_retry_
+            && hierarchical_reference_missed_;
+        hierarchical_reference_missed_ = missed_before || deferred;
+        if (deferred || (member && !member->candidates.empty())) {
+            return std::nullopt;
+        }
         const auto keyed
             = hir_hierarchical_object_signal(*sensitivity.signal_name);
         if (semantic::lookup_verify_enabled()) {
@@ -3893,7 +3912,7 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
     // A simple name (`@(s)`): the storage of the declaration analysis
     // selected for its record (gate BE H6); a genvar or a local that hides
     // a signal binds none. The spelling only verifies it; a scoped name
-    // (`pkg::e`) has no record until the scoped-name rework (R5).
+    // (`pkg::e`) has its record too (gate BE R5).
     const auto record = sensitivity.simple_name && specialized_hir_unit_
         ? specialized_hir_unit_->find_expression(*sensitivity.simple_name)
         : std::nullopt;
@@ -3910,8 +3929,11 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
         }
     }
     if (semantic::lookup_verify_enabled()) {
-        const auto old
-            = hir_named_signal(sensitivity.signal, scope, source_order);
+        const auto old = hir_named_signal(sensitivity.signal, scope,
+            source_order,
+            record->systemverilog->referenced_name
+                ? &*record->systemverilog->referenced_name
+                : nullptr);
         if (old != keyed) {
             std::fprintf(stderr,
                 "hir_sensitivity_signal: simple '%s' from '%s': keyed %d, "
@@ -3925,10 +3947,24 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
     return keyed;
 }
 
+support::ScopedName Lowerer::hir_sensitivity_path(
+    const semantic::sv::Sensitivity& sensitivity) const
+{
+    const auto record = sensitivity.simple_name && specialized_hir_unit_
+        ? specialized_hir_unit_->find_expression(*sensitivity.simple_name)
+        : std::nullopt;
+    return record && record->systemverilog != nullptr
+        ? semantic::sv::expression_path(*record->systemverilog)
+        : support::scoped_name(sensitivity.signal);
+}
+
 std::optional<SignalId> Lowerer::hir_named_signal(
     const std::string& name, const semantic::ScopeId scope,
-    const std::uint64_t source_order)
+    const std::uint64_t source_order, const semantic::sv::Name* const written)
 {
+    // The whole name by its identifiers (gate BE R5).
+    const auto path = written != nullptr ? semantic::sv::name_path(*written)
+                                         : support::scoped_name(name);
     if (hir_genvar_hides_signal(name, scope)) {
         return std::nullopt;
     }
@@ -3950,7 +3986,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     }
     if (specialized_hir_unit_ != nullptr && source_order != 0U) {
         const auto resolution = hir_resolver().resolve_systemverilog(
-            name, scope, { }, true, std::nullopt, source_order);
+            path, scope, { }, true, std::nullopt, source_order);
         if (resolution.status == semantic::CompiledResolutionStatus::unique) {
             const auto binding = hir_runtime_binding(
                 resolution.candidates.front(), scope, false);
@@ -3968,7 +4004,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
         && language_ != frontend::Language::Vhdl2008
         && name.find('.') == std::string::npos) {
         if (const auto local = hir_resolver()
-                .resolve_systemverilog(name, scope, { }, true)
+                .resolve_systemverilog(path, scope, { }, true)
                 .unique()) {
             const auto binding = hir_runtime_binding(*local, scope, false);
             if (binding && !binding->signal) {
@@ -3984,8 +4020,11 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     }
     // The root of a dotted name hides a module name the same way: a
     // virtual interface handle or a local without a signal (`bus.value`
-    // with a formal `bus`) is not the instance member `bus.value`.
+    // with a formal `bus`) is not the instance member `bus.value`. A
+    // dotted name reaches this text walk only to verify (its record decides
+    // it, below; gate BE R5).
     if (specialized_hir_unit_ != nullptr
+        && (hierarchical_verifying_ || semantic::lookup_verify_enabled())
         && language_ != frontend::Language::Vhdl2008) {
         if (const auto dot = name.find('.'); dot != std::string::npos
             && dot != 0U) {
@@ -3994,7 +4033,9 @@ std::optional<SignalId> Lowerer::hir_named_signal(
             }
             if (const auto root = hir_resolver()
                     .resolve_systemverilog(
-                        name.substr(0U, dot), scope, { }, true)
+                        semantic::sv::root_path(
+                            written, std::string_view { name }.substr(0U, dot)),
+                        scope, { }, true)
                     .unique()) {
                 const auto binding = hir_runtime_binding(*root, scope, false);
                 if (binding && binding->local && !binding->signal) {
@@ -4017,7 +4058,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     }
     const auto declaration
         = hir_resolver()
-              .resolve_systemverilog(name, scope, { }, true)
+              .resolve_systemverilog(path, scope, { }, true)
               .unique();
     const auto binding = declaration
         ? hir_runtime_binding(*declaration, scope, false)
@@ -4811,11 +4852,12 @@ Lowerer::hir_inline_constraints(
                 && selection->operands.size() > 2U) {
                 selection->operands.resize(2U);
             }
-            const auto separator = source.marker_argument.rfind("::");
+            // The property's own identifier (gate BE R5: marker_member,
+            // never a split identity).
             output.kind = TemplateKind::Member;
-            output.text = separator == std::string::npos
+            output.text = source.marker_member.empty()
                 ? source.marker_argument
-                : source.marker_argument.substr(separator + 2U);
+                : source.marker_member;
             output.operands.push_back(std::move(*selection));
             return output;
         }
@@ -4903,13 +4945,11 @@ Lowerer::hir_inline_constraints(
                         && value.operands.size() == 1U) {
                         const auto receiver = support::with_stack([&] { return self(self,
                             value.operands.front(), depth + 1U); });
-                        const auto separator
-                            = value.marker_argument.rfind("::");
-                        if (!receiver || separator == std::string::npos) {
+                        // The property's own identifier (gate BE R5).
+                        if (!receiver || value.marker_member.empty()) {
                             return std::nullopt;
                         }
-                        return *receiver + "."
-                            + value.marker_argument.substr(separator + 2U);
+                        return *receiver + "." + value.marker_member;
                     }
                     return std::nullopt;
                 };
@@ -5100,18 +5140,27 @@ Lowerer::hir_inline_constraints(
                         && (depth == 0U
                             || std::ranges::all_of(value.operands, state));
                 }
+                // A built-in method of an object is no call of the calling
+                // scope: its typed marker says so (gate BE R5; the `@`
+                // component its identity once carried is only the verify
+                // oracle).
+                const bool builtin = builtin_method_hook(value.marker)
+                    != runtime::simir::ClassMethodHook::none;
+                if (semantic::lookup_verify_enabled()
+                    && value.kind
+                        == semantic::sv::ExpressionKind::class_method_call
+                    && !builtin
+                    && (value.class_member_identity.starts_with('@')
+                        || value.class_member_identity.find("::@")
+                            != std::string::npos)) {
+                    std::fprintf(stderr, "builtin method oracle: '%s'\n",
+                        value.class_member_identity.c_str());
+                    semantic::lookup_mismatch("built-in method call");
+                }
                 return value.kind
                         == semantic::sv::ExpressionKind::class_method_call
                     && !value.operands.empty()
-                    // A built-in method of an object is no call of the
-                    // calling scope; a library method's identity has a
-                    // component that starts with '@', a `$unit@<hash>`
-                    // class does not.
-                    && builtin_method_hook(value.marker)
-                        == runtime::simir::ClassMethodHook::none
-                    && !value.class_member_identity.starts_with('@')
-                    && value.class_member_identity.find("::@")
-                        == std::string::npos
+                    && !builtin
                     && ((depth == 0U
                             && (!randomized_object
                                 || !same_lvalue(same_lvalue,
@@ -6006,24 +6055,13 @@ std::optional<std::uint32_t> Lowerer::hir_class_member_specialization(
 }
 
 std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
-    const std::string_view text, const semantic::ScopeId scope,
+    const support::ScopedName& path, const semantic::ScopeId scope,
     const semantic::SourceSpanId source, std::string_view& leaf) const
 {
-    if (specialized_hir_unit_ == nullptr || text.empty()
-        || text.find_first_of(".#$[( ") != std::string_view::npos) {
-        return std::nullopt;
-    }
-    std::vector<std::string_view> segments;
-    for (std::string_view rest { text };;) {
-        const auto separator = rest.find("::");
-        segments.push_back(rest.substr(0U, separator));
-        if (separator == std::string_view::npos) {
-            break;
-        }
-        rest.remove_prefix(separator + 2U);
-    }
-    if (segments.size() < 2U
-        || std::ranges::any_of(segments, &std::string_view::empty)) {
+    // `T::m`, `T::nested::m`: the name's identifiers (gate BE R5).
+    const auto& segments = path.components;
+    if (specialized_hir_unit_ == nullptr || segments.size() < 2U
+        || std::ranges::any_of(segments, &std::string::empty)) {
         return std::nullopt;
     }
     const auto resolver = hir_resolver();
@@ -6031,7 +6069,7 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
     auto& index = class_specializations();
     const auto context = hir_running_class_specialization();
     semantic::sv::TypeReference named;
-    named.target.spelling = std::string { segments.front() };
+    semantic::sv::set_type_target_identifier(named, segments.front());
     named.target.source = source;
     const auto specialization_of
         = [&](const std::optional<semantic::sv::TypeReference>& reference)
@@ -6104,8 +6142,8 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
             }
         }
         if (!next) {
-            const auto nested = owner->canonical_identity + "::"
-                + std::string { segments[position] };
+            const auto nested = support::member_identity(
+                owner->canonical_identity, segments[position]);
             next = index.default_for(nested);
         }
         current = next;
@@ -6129,6 +6167,10 @@ Lowerer::hir_scoped_class_method(const semantic::sv::Expression& call) const
         return std::nullopt;
     }
     std::string_view name;
+    // The member a dependent call names (owned here; `name` views it).
+    std::string dependent_member;
+    // The call's identifiers (`T::f`; `name` may view the last).
+    const auto call_path = semantic::sv::name_path_of(call);
     auto& index = class_specializations();
     const auto resolver = hir_resolver();
     // A dependent call `T::f()` (T a type parameter, which analysis stored
@@ -6140,18 +6182,20 @@ Lowerer::hir_scoped_class_method(const semantic::sv::Expression& call) const
         && !referenced->selected && referenced->class_scoped
         && referenced->qualifier.analyzed
         && referenced->qualifier.type_parameter) {
-        const auto dependent = resolver.systemverilog_dependent_class_scope(
-            *referenced->qualifier.type_parameter, referenced->spelling,
+        auto dependent = resolver.systemverilog_dependent_class_scope(
+            *referenced->qualifier.type_parameter,
+            semantic::sv::name_path(*referenced),
             referenced->source_order, call.scope, "hir_scoped_class_method");
         if (!dependent || dependent->scope != dependent->bound) {
             return std::nullopt;
         }
         current = index.specialize(dependent->owner,
             hir_running_class_specialization(), call.source);
-        name = dependent->member;
+        dependent_member = std::move(dependent->member);
+        name = dependent_member;
     } else {
         current = hir_scoped_class_owner(
-            call.text, call.scope, call.source, name);
+            call_path, call.scope, call.source, name);
     }
     if (!current) {
         return std::nullopt;
@@ -6769,6 +6813,68 @@ Lowerer::hir_class_task_profile(
                     call.scope, function, "lowerer function called as a task");
             selected_declaration = visible_function_lookup.unique();
             instance_function = selected_declaration.has_value();
+        }
+        // A task, or a void function called as a statement, of the
+        // interface a virtual interface handle designates (`vif.t()`,
+        // `vif.sub.t()`, `this.vif.t()`, `obj.vif.t()`; 25.9, 8.4, 13.4.1):
+        // the handle and the member by the callee's record (gate BE R5).
+        const auto virtual_callee = !selected_declaration && call.task_callee
+            ? hir_virtual_interface_callee(*call.task_callee, 1U)
+            : std::nullopt;
+        if (virtual_callee && !virtual_callee->member.empty()
+            && identity.size() > virtual_callee->member.size()) {
+            const auto function = [](
+                const semantic::CompiledDeclarationView& view) {
+                return view.systemverilog != nullptr
+                    && view.systemverilog->form
+                        == semantic::sv::DeclarationForm::function
+                    && view.systemverilog->callable
+                    && view.systemverilog->callable->function;
+            };
+            for (const bool as_function : { false, true }) {
+                selected_declaration = resolver
+                    .resolve_systemverilog_interface_member(
+                        virtual_callee->handle, virtual_callee->steps,
+                        virtual_callee->member,
+                        as_function ? semantic::CompiledDeclarationPredicate {
+                            function }
+                                    : semantic::CompiledDeclarationPredicate {
+                                        task })
+                    .unique();
+                if (selected_declaration) {
+                    instance_function = as_function;
+                    break;
+                }
+            }
+            if (selected_declaration) {
+                const auto receiver_text = identity.substr(
+                    0U, identity.size() - virtual_callee->member.size() - 1U);
+                interface_receiver = InterfaceReceiver::named(receiver_text);
+                interface_receiver.virtual_handle = virtual_callee->handle;
+                interface_receiver.virtual_object = virtual_callee->object;
+                interface_receiver.virtual_steps = virtual_callee->steps;
+                // The text oracle (verify mode): the member the receiver's
+                // spelling names, for the forms that spelling resolves.
+                if (semantic::lookup_verify_enabled()) {
+                    const auto old = resolver
+                        .resolve_systemverilog_interface_member(receiver_text,
+                            virtual_callee->member, call.scope,
+                            instance_function
+                                ? semantic::CompiledDeclarationPredicate {
+                                    function }
+                                : semantic::CompiledDeclarationPredicate {
+                                    task })
+                        .unique();
+                    if (old && old != selected_declaration) {
+                        std::fprintf(stderr,
+                            "hir_class_task_profile: virtual interface "
+                            "callee '%.*s' (keyed and text differ)\n",
+                            static_cast<int>(identity.size()),
+                            identity.data());
+                        semantic::lookup_mismatch("hir_class_task_profile");
+                    }
+                }
+            }
         }
         // A selected name (`u.t`, `bif.mp.t`, 23.8, 25.7): its callee's
         // analysis record names the member last (gate BE H6); the receiver
@@ -7648,21 +7754,27 @@ support::UvmRole Lowerer::hir_uvm_role(const std::string_view identity) const
     if (const auto* declaration = hir_uvm_role_class(identity)) {
         return declaration->uvm_role;
     }
-    // A member `owner::name` of a library class: a method has the role
-    // recorded on it; any other member belongs to the library.
-    const auto separator = identity.rfind("::");
-    if (separator == std::string_view::npos) {
-        return support::UvmRole::none;
+    // A member of a library class: a method has the role recorded on it;
+    // a property belongs to the library. The member and its class come from
+    // the design's member indexes (gate BE R5: never a split identity).
+    const auto& design = specialized_hir_unit_->design();
+    const auto& classes = design.systemverilog_hir.classes();
+    for (const auto& member :
+        design.systemverilog_class_methods_with_identity(identity)) {
+        const auto& owner = classes[member.class_position];
+        if (!owner.forward_declaration && support::uvm_library(owner.uvm_role)
+            && member.member_position < owner.methods.size()) {
+            return owner.methods[member.member_position].uvm_role;
+        }
     }
-    const auto* owner = hir_uvm_role_class(identity.substr(0U, separator));
-    if (owner == nullptr || !support::uvm_library(owner->uvm_role)) {
-        return support::UvmRole::none;
+    for (const auto& member :
+        design.systemverilog_class_properties_with_identity(identity)) {
+        const auto& owner = classes[member.class_position];
+        if (!owner.forward_declaration && support::uvm_library(owner.uvm_role)) {
+            return support::UvmRole::member;
+        }
     }
-    const auto name = identity.substr(separator + 2U);
-    const auto method = std::ranges::find(
-        owner->methods, name, &semantic::sv::ClassMethod::name);
-    return method == owner->methods.end() ? support::UvmRole::member
-                                          : method->uvm_role;
+    return support::UvmRole::none;
 }
 
 bool Lowerer::hir_class_chain_has_uvm_role(
@@ -9100,8 +9212,10 @@ bool Lowerer::lower_hir_class_static_property_initializer(
     // properties (IEEE 1800-2017 8.25).
     const auto identity
         = semantic::sv::has_own_static_storage(index.at(specialization))
-        ? index.at(specialization).specialization_identity + "::"
-            + property.name
+        ? design_.record_class_static_storage(specialization,
+              property.declaration.value(),
+              index.at(specialization).specialization_identity,
+              property.name)
         : property.canonical_identity;
     // The class unit binds the specialization's parameters; the class of a
     // generated scope or design element instance also reads that scope's
@@ -9846,7 +9960,8 @@ std::optional<ContainerType> Lowerer::hir_class_specialized_container_type(
     // declaring specialization and name.
     if (type && type->fixed && !type->aggregate_value) {
         design_.record_class_container_type(specialized != nullptr
-                ? specialized->owner_specialization + "::" + specialized->name
+                ? support::member_identity(
+                      specialized->owner_specialization, specialized->name)
                 : std::string { identity },
             *type);
     }
@@ -9996,7 +10111,9 @@ Lowerer::hir_class_static_container_binding(
     if (specialization) {
         const auto& owner = class_specializations().at(*specialization);
         if (semantic::sv::has_own_static_storage(owner)) {
-            identity = owner.specialization_identity + "::" + property->name;
+            identity = design_.record_class_static_storage(*specialization,
+                property->declaration.value(), owner.specialization_identity,
+                property->name);
         }
         if (const auto found = std::ranges::find(owner.properties,
                 property->declaration,
@@ -10195,10 +10312,11 @@ Lowerer::lower_hir_class_function_call(
             && !profile.static_method)) {
         return std::nullopt;
     }
-    if (const auto separator = profile.identity.rfind("::");
-        separator != std::string::npos
-        && hir_uvm_method_runs_in_host(profile.declaration,
-            std::string_view { profile.identity }.substr(0U, separator))) {
+    // The method's declaring class (gate BE R5: from its declaration,
+    // never a split identity).
+    if (const auto owner = hir_method_owner_identity(
+            specialized_hir_unit_->design(), profile.declaration);
+        owner && hir_uvm_method_runs_in_host(profile.declaration, *owner)) {
         return std::nullopt;
     }
     // BD2 E1 R1: the last method (table order) declared by the profile's
@@ -10817,11 +10935,11 @@ std::optional<RegisterId> Lowerer::lower_hir_class_method_call(
         // host (hir_uvm_method_runs_in_host), for the call or any override
         // a virtual call dispatches to.
         const auto runs_in_host = [&] {
-            const auto separator = profile->identity.rfind("::");
-            if (separator != std::string::npos
-                && hir_uvm_method_runs_in_host(profile->declaration,
-                    std::string_view { profile->identity }.substr(
-                        0U, separator))) {
+            // The method's declaring class (gate BE R5).
+            if (const auto owner = hir_method_owner_identity(
+                    specialized_hir_unit_->design(), profile->declaration);
+                owner
+                && hir_uvm_method_runs_in_host(profile->declaration, *owner)) {
                 return true;
             }
             return profile->virtual_dispatch && receiver
@@ -11592,7 +11710,8 @@ std::pair<std::string, std::string> Lowerer::hir_class_static_scope(
                 identity = index.at(*owner).specialization_identity;
             }
         }
-        auto scope = "$class-static-local:" + identity + "::" + method->name;
+        auto scope = "$class-static-local:"
+            + support::member_identity(identity, method->name);
         return { std::move(scope), std::move(identity) };
     }
     return { };
@@ -12042,6 +12161,15 @@ Lowerer::hir_virtual_interface_instances(
         return std::nullopt;
     }
     const std::string_view receiver { receiver_name.text };
+    // The handle and the nested instances, from the call's record (gate BE
+    // R5).
+    const auto receiver_declaration = receiver_name.virtual_handle;
+    std::vector<std::string_view> step_names;
+    std::string steps;
+    for (const auto& step : receiver_name.virtual_steps) {
+        step_names.push_back(step);
+        steps += "." + step;
+    }
     const auto resolve_handle = [&](const std::string_view name) {
         return hir_resolver()
             .resolve_systemverilog(
@@ -12054,15 +12182,28 @@ Lowerer::hir_virtual_interface_instances(
                 false)
             .unique();
     };
-    auto receiver_declaration = resolve_handle(receiver);
-    // `vif.sub.f()`: an interface instance inside the designated one
-    // (IEEE 1800-2017 25.3, 25.9).
-    std::string steps;
-    if (!receiver_declaration) {
-        if (const auto dot = receiver.find('.');
-            dot != std::string_view::npos && dot != 0U) {
-            receiver_declaration = resolve_handle(receiver.substr(0U, dot));
-            steps = std::string { receiver.substr(dot) };
+    // The text oracle (verify mode): the handle the receiver's spelling
+    // names and the instances after it (`vif.sub.f()`, IEEE 1800-2017 25.3,
+    // 25.9).
+    if (semantic::lookup_verify_enabled()) {
+        auto old_declaration = resolve_handle(receiver);
+        std::string old_steps;
+        if (!old_declaration) {
+            if (const auto dot = receiver.find('.');
+                dot != std::string_view::npos && dot != 0U) {
+                old_declaration = resolve_handle(receiver.substr(0U, dot));
+                old_steps = std::string { receiver.substr(dot) };
+            }
+        }
+        if (old_declaration
+            && (old_declaration != receiver_declaration
+                || old_steps != steps)) {
+            std::fprintf(stderr,
+                "hir_virtual_interface_instances: receiver '%s' (keyed %s, "
+                "text handle)\n",
+                receiver_name.text.c_str(),
+                receiver_declaration ? "other" : "none");
+            semantic::lookup_mismatch("hir_virtual_interface_instances");
         }
     }
     const auto declaration = receiver_declaration
@@ -12100,7 +12241,8 @@ Lowerer::hir_virtual_interface_instances(
             continue;
         }
         const auto inner = hir_interface_member_instance(instance.occurrence,
-            *interface_definition, std::string_view { steps }.substr(1U));
+            *interface_definition,
+            std::span<const std::string_view> { step_names });
         if (inner) {
             keyed.push_back({ instance.handle,
                 std::string { instance.path } + steps, inner->second });
@@ -12867,9 +13009,13 @@ bool Lowerer::lower_hir_class_task_call(
         // `seq.start(sequencer)` runs the sequence's callbacks and body
         // (IEEE 1800.2-2020 14.2.4.1): the overrides of the object's class.
         if (native_method == support::UvmRole::sequence_start) {
-            const auto* sequence_base = hir_uvm_role_class(
-                std::string_view { profile->identity }.substr(
-                    0U, profile->identity.rfind("::")));
+            // The class declaring `start` (gate BE R5: from the method's
+            // declaration, never a split identity).
+            const auto start_owner = hir_method_owner_identity(
+                specialized_hir_unit_->design(), profile->declaration);
+            const auto* sequence_base = start_owner
+                ? hir_uvm_role_class(*start_owner)
+                : nullptr;
             const auto resolver = hir_resolver();
             for (const auto callback : { support::UvmRole::sequence_pre_start,
                      support::UvmRole::sequence_pre_body,
@@ -13014,8 +13160,8 @@ bool Lowerer::lower_hir_class_task_call(
         }
         if (dispatch) {
             const auto& [receiver_declaration, instances] = *dispatch;
-            const auto handle
-                = lower_hir_virtual_interface_handle(receiver_declaration);
+            const auto handle = lower_hir_virtual_interface_receiver_handle(
+                profile->interface_receiver, receiver_declaration);
             if (handle) {
                 return lower_hir_virtual_interface_dispatch(*handle,
                     instances, [&](InterfaceReceiver instance) {
@@ -13038,6 +13184,19 @@ bool Lowerer::lower_hir_virtual_interface_dispatch(const RegisterId handle,
     const std::function<bool(InterfaceReceiver)>& emit)
 {
     using namespace runtime::simir;
+    // A method called through a null handle is a fatal run-time error
+    // (IEEE 1800-2023 25.9), as a member access through one is.
+    {
+        const auto null_handle
+            = load_constant(unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
+        const auto designated = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::not_equal, designated, handle, null_handle });
+        process_.operations.emplace_back(Assert { designated,
+            "virtual interface method called through a null handle",
+            AssertionSeverity::failure, SourceLocation { },
+            RunTimeCheck::null_access });
+    }
     std::vector<InstructionIndex> exits;
     for (const auto& [identity, path, occurrence] : instances) {
         const auto constant = load_constant(
@@ -16662,7 +16821,19 @@ std::size_t Lowerer::hir_task_callee_separator(
     // A selected name (`u.t`, `bif.mp.t`, 23.8, 25.7): its callee's analysis
     // record names the member last (gate BE H6); the receiver is the
     // spelling before it, never found by a '.' in the text.
-    const auto* const record = hir_task_callee_record(call);
+    const auto* record = hir_task_callee_record(call);
+    // `this.vif.t`: a member select of the method's own object (8.11)
+    // carries its components as an item member.
+    if (record == nullptr && call.task_callee
+        && specialized_hir_unit_ != nullptr) {
+        const auto callee
+            = specialized_hir_unit_->find_expression(*call.task_callee);
+        if (callee && callee->systemverilog != nullptr
+            && callee->systemverilog->item_member
+            && callee->systemverilog->item_member->components.size() >= 2U) {
+            record = &*callee->systemverilog->item_member;
+        }
+    }
     const auto member = record != nullptr
         ? record->components.back().name.spelling.size()
         : std::size_t { };
@@ -17843,6 +18014,10 @@ Lowerer::lower_hir_vhdl_string_index_base(
             ? value
             : resize_register(value, 32U, true);
     };
+    // Reading a LINE's designated object's range dereferences it.
+    if (bounds.line_prefix) {
+        emit_hir_vhdl_line_null_check(*bounds.line_prefix);
+    }
     HirVhdlStringIndexBase base;
     base.descending = bounds.descending;
     if (bounds.left_register) {
@@ -17940,6 +18115,15 @@ Lowerer::lower_hir_vhdl_string_actual_base(
         return base;
     }
     if (const auto range = hir_expression_range(actual, hir_process_scope_)) {
+        HirVhdlStringIndexBase base;
+        base.left = load_integer(
+            range->left, 32U, frontend::ValueDomain::Integer);
+        base.descending = range->descending;
+        return base;
+    }
+    // An aggregate of named choices (`(5 to 7 => 'q')`) has the bounds its
+    // choices give (IEEE 1076-2008 9.3.3.3).
+    if (const auto range = hir_vhdl_named_aggregate_bounds(*node->vhdl)) {
         HirVhdlStringIndexBase base;
         base.left = load_integer(
             range->left, 32U, frontend::ValueDomain::Integer);
@@ -18071,7 +18255,8 @@ Lowerer::lower_hir_vhdl_string_formal_bounds(const std::size_t frame_index,
             base->descending_register
                 ? *base->descending_register
                 : load_integer(base->descending ? 1 : 0, 1U,
-                      frontend::ValueDomain::Bit2) });
+                      frontend::ValueDomain::Bit2),
+            std::nullopt });
     }
     // A LINE formal denotes the object its actual designates (IEEE
     // 1076-2008 4.2.2.1): it takes the actual's bounds, 1 ascending for
@@ -18092,17 +18277,21 @@ Lowerer::lower_hir_vhdl_string_formal_bounds(const std::size_t frame_index,
         if (const auto value
             = hir_vhdl_line_value_bounds_.find(actuals[index].value());
             value != hir_vhdl_line_value_bounds_.end()) {
-            copies.push_back(
-                { target, value->second.left, value->second.descending });
+            copies.push_back({ target, value->second.left,
+                value->second.descending, value->second.handle });
             continue;
         }
         if (const auto* line = hir_vhdl_line_bounds(actuals[index])) {
-            copies.push_back({ target, line->left, line->descending });
+            copies.push_back(
+                { target, line->left, line->descending, line->handle });
             continue;
         }
+        // Null, or a LINE actual no view holds: null's access value.
         copies.push_back({ target,
             load_integer(1, 32U, frontend::ValueDomain::Integer),
-            load_integer(0, 1U, frontend::ValueDomain::Bit2) });
+            load_integer(0, 1U, frontend::ValueDomain::Bit2),
+            load_constant(unsigned_value(0U, 32U),
+                frontend::ValueDomain::Bit2) });
     }
     return copies;
 }
@@ -18115,6 +18304,11 @@ void Lowerer::store_hir_vhdl_string_formal_bounds(
             CopyRegister { copy.target.left, copy.left });
         process_.operations.emplace_back(
             CopyRegister { copy.target.descending, copy.descending });
+        // A LINE formal takes its actual's access value (4.2.2.1).
+        if (copy.target.handle && copy.handle) {
+            process_.operations.emplace_back(
+                CopyRegister { *copy.target.handle, *copy.handle });
+        }
     }
 }
 
@@ -18142,9 +18336,26 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     if (!declaration || declaration->vhdl == nullptr
         || !declaration->vhdl->subtype
         || declaration->vhdl->object_class
-            == semantic::vhdl::ObjectClass::signal
-        || callable_direction(*declaration) != frontend::PortDirection::Input) {
+            == semantic::vhdl::ObjectClass::signal) {
         return std::nullopt;
+    }
+    // An out or inout formal takes the index range of a slice actual whose
+    // bounds are known only at run time (4.2.2.2, 8.5), and its value is
+    // copied back to that slice: its length must be static.
+    const auto direction = callable_direction(*declaration);
+    if (direction != frontend::PortDirection::Input) {
+        const auto actual_expression
+            = specialized_hir_unit_->find_expression(actual);
+        if (direction == frontend::PortDirection::Unknown || !actual_expression
+            || actual_expression->vhdl == nullptr
+            || actual_expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::slice
+            || actual_expression->vhdl->operands.size() != 3U
+            || hir_expression_width(actual, hir_process_scope_)
+                    .value_or(0U)
+                == 0U) {
+            return std::nullopt;
+        }
     }
     const auto subtype = hir_effective_vhdl_subtype(
         *declaration->vhdl->subtype);
@@ -18178,7 +18389,7 @@ Lowerer::hir_vhdl_shaped_formal_profile(
         && hir_vhdl_runtime_string_bounds(text_prefix).constrained) {
         return std::nullopt;
     }
-    if (runtime_shape) {
+    if (runtime_shape && direction == frontend::PortDirection::Input) {
         // Any actual: lower_hir_vhdl_shaped_materialize gives a value of
         // static shape its own index range.
     } else if (slice) {
@@ -21394,6 +21605,55 @@ Lowerer::hir_interface_function_profile_by_text(
     std::string receiver_name = receiver && receiver->systemverilog != nullptr
         ? receiver->systemverilog->text
         : std::string { };
+    // A function of the interface a virtual interface handle designates
+    // (`vif.f()`, `vif.sub.f()`, `this.vif.f()`, `obj.vif.f()`; 25.9, 8.4):
+    // the handle and the member by the receiver's record (gate BE R5).
+    if (const auto virtual_callee
+        = hir_virtual_interface_callee(call.operands.front(), 0U)) {
+        const auto function = [](const semantic::CompiledDeclarationView& view) {
+            return view.systemverilog != nullptr
+                && view.systemverilog->form
+                    == semantic::sv::DeclarationForm::function
+                && view.systemverilog->callable
+                && view.systemverilog->callable->function;
+        };
+        const auto declaration = hir_resolver()
+            .resolve_systemverilog_interface_member(virtual_callee->handle,
+                virtual_callee->steps,
+                std::string_view { call.member_call->spelling }, function)
+            .unique();
+        if (!declaration) {
+            return std::nullopt;
+        }
+        const auto receiver_scope = receiver->systemverilog->scope.valid()
+            ? receiver->systemverilog->scope
+            : process_scope;
+        const std::string receiver_text = receiver->systemverilog->text.empty()
+            ? virtual_callee->property_name
+            : receiver->systemverilog->text;
+        // The text oracle (verify mode), for the forms the spelling
+        // resolves.
+        if (semantic::lookup_verify_enabled()) {
+            const auto old = hir_resolver()
+                .resolve_systemverilog_interface_member(receiver_text,
+                    std::string_view { call.member_call->spelling },
+                    receiver_scope, function)
+                .unique();
+            if (old && old != declaration) {
+                std::fprintf(stderr,
+                    "hir_interface_function_profile: virtual interface "
+                    "receiver '%s' (keyed and text differ)\n",
+                    receiver_text.c_str());
+                semantic::lookup_mismatch("hir_interface_function_profile");
+            }
+        }
+        auto named = InterfaceReceiver::named(receiver_text);
+        named.virtual_handle = virtual_callee->handle;
+        named.virtual_object = virtual_callee->object;
+        named.virtual_steps = virtual_callee->steps;
+        return HirInterfaceFunctionProfile {
+            *declaration, std::move(named), receiver_scope };
+    }
     if (receiver && receiver->systemverilog != nullptr
         && receiver->systemverilog->kind
             == semantic::sv::ExpressionKind::class_property
@@ -22568,7 +22828,7 @@ std::optional<Lowerer::HirDpiFunctionProfile> Lowerer::hir_dpi_profile(
     };
     // A range spelled in tokens is a constant expression of the
     // declaration's specialization (IEEE 1800-2023 35.5.6, 6.20).
-    types.constant = [&](const std::string_view name)
+    types.constant = [&](const support::ScopedName& name)
         -> std::optional<std::int64_t> {
         if (specialized_hir_unit_ == nullptr) {
             return std::nullopt;
@@ -24465,8 +24725,8 @@ Lowerer::lower_hir_function_call_value(
             : std::nullopt;
         if (dispatch && type && !type->string
             && (type->container || type->width != 0U)) {
-            const auto handle
-                = lower_hir_virtual_interface_handle(dispatch->first);
+            const auto handle = lower_hir_virtual_interface_receiver_handle(
+                interface_callable->receiver, dispatch->first);
             if (!handle) {
                 return std::nullopt;
             }
@@ -25392,7 +25652,7 @@ Lowerer::lower_hir_function_call_value(
             frame.directions.push_back(direction);
         }
         allocate_hir_vhdl_string_formal_bounds(frame);
-        allocate_hir_vhdl_line_frame_bounds(frame);
+        allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
         hir_callable_frames_.push_back(std::move(frame));
@@ -25797,6 +26057,7 @@ Lowerer::lower_hir_function_call_value(
             std::move(preserve_containers),
         });
     }
+    reload_hir_vhdl_line_views_after_call(frame);
     for (std::size_t index = 0U;
         index < string_copy_outs.size(); ++index) {
         if (frame.argument_is_container[index]
@@ -26380,6 +26641,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_register_call(
             { },
         });
     }
+    reload_hir_vhdl_line_views_after_call(frame);
     return destination;
 }
 
@@ -27781,8 +28043,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             return std::nullopt;
         }
         if (dispatch) {
-            const auto handle
-                = lower_hir_virtual_interface_handle(dispatch->first);
+            const auto handle = lower_hir_virtual_interface_receiver_handle(
+                interface_callable->receiver, dispatch->first);
             if (!handle) {
                 return std::nullopt;
             }
@@ -28314,7 +28576,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             frame.directions.push_back(direction);
         }
         allocate_hir_vhdl_string_formal_bounds(frame);
-        allocate_hir_vhdl_line_frame_bounds(frame);
+        allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
         hir_callable_frames_.push_back(std::move(frame));
@@ -28620,6 +28882,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         process_.operations.emplace_back(CopyRegister {
             kept.descending, frame.vhdl_line_result_bounds->descending });
         preserve_values = { kept.left, kept.descending };
+        if (frame.vhdl_line_result_bounds->handle) {
+            kept.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(CopyRegister {
+                *kept.handle, *frame.vhdl_line_result_bounds->handle });
+            preserve_values.push_back(*kept.handle);
+        }
         hir_vhdl_line_value_bounds_.insert_or_assign(
             expression_id.value(), kept);
     }
@@ -28631,6 +28899,9 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             std::move(preserve_containers),
         });
     }
+    // An impure function may have changed objects the caller's LINEs
+    // designate (seen by the rest of the expression, 4.2.2.1).
+    reload_hir_vhdl_line_views_after_call(frame);
     for (std::size_t index { }; index < string_copy_outs.size(); ++index) {
         if (frame.argument_is_container[index]
             && class_method_copy_out(frame.directions[index])) {
@@ -29037,6 +29308,28 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         declaration->vhdl->callable->formals.begin(),
         declaration->vhdl->callable->formals.end(),
     };
+    // An actual name whose evaluation always fails (an index of a null
+    // array, a non-null slice longer than its prefix: IEEE 1076-2008 8.4,
+    // 8.5): the call fails when it evaluates its actuals, before the
+    // subprogram is entered (9.3.4; the order of their evaluation is not
+    // defined), so it is lowered as that failure, in a statement that may
+    // never run (`if a_width >= width then ... else` of a vendor cell).
+    for (const auto actual : *actuals) {
+        if (const auto failing = hir_vhdl_actual_name_fails(actual)) {
+            const auto node = specialized_hir_unit_->find_expression(
+                *failing);
+            process_.operations.emplace_back(Report {
+                "VHDL index lies outside the index range of its prefix",
+                runtime::simir::AssertionSeverity::failure,
+                runtime_source_location(node && node->vhdl != nullptr
+                        ? hir_source_span(node->vhdl->source)
+                        : hir_source_span(statement->vhdl->source)),
+                runtime::simir::RunTimeCheck::index_range,
+            });
+            process_.operations.emplace_back(Halt { false });
+            return true;
+        }
+    }
     // With a formal part conversion the actual receives the converted
     // value; an inout formal's actual may itself be a conversion
     // `g(actual)`, which converts only on the way in (IEEE 1076-2008
@@ -30177,7 +30470,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             frame.directions.push_back(direction);
         }
         allocate_hir_vhdl_string_formal_bounds(frame);
-        allocate_hir_vhdl_line_frame_bounds(frame);
+        allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
         hir_callable_frames_.push_back(std::move(frame));
@@ -30221,11 +30514,38 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         copy_out_targets(actuals->size());
     std::vector<std::optional<ContainerRegisterId>> shaped_actuals(
         actuals->size());
+    // The index and slice bounds of out and inout actual names, evaluated
+    // here, once (IEEE 1076-2008 4.2.2.2, 14.6); released after the call.
+    struct FrozenActualOperands {
+        Lowerer& lowerer;
+        std::vector<std::uint64_t> keys;
+        explicit FrozenActualOperands(Lowerer& owner) noexcept
+            : lowerer(owner)
+        {
+        }
+        FrozenActualOperands(const FrozenActualOperands&) = delete;
+        FrozenActualOperands& operator=(const FrozenActualOperands&) = delete;
+        ~FrozenActualOperands()
+        {
+            for (const auto key : keys) {
+                lowerer.hir_vhdl_actual_operands_.erase(key);
+            }
+        }
+    } frozen_actual_operands { *this };
     for (std::size_t index { }; index < actuals->size(); ++index) {
         if (signal_actuals[index] || protected_actuals[index]) {
             continue;
         }
         if (shaped_formals[index]) {
+            // The frame passes a shaped formal as an input container; its
+            // declared mode decides the copy back.
+            if (const auto shaped_formal
+                = specialized_hir_unit_->find_declaration(formals[index]);
+                shaped_formal && shaped_formal->vhdl != nullptr
+                && class_method_copy_out(callable_direction(*shaped_formal))) {
+                freeze_hir_vhdl_actual_name_operands(
+                    (*actuals)[index], frozen_actual_operands.keys);
+            }
             shaped_actuals[index] = lower_hir_vhdl_shaped_materialize(
                 *shaped_formals[index], (*actuals)[index],
                 hir_source_span(statement->vhdl->source));
@@ -30287,6 +30607,10 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             && !conversion_targets[index]) {
             copy_out_targets[index]
                 = capture_hir_packed_update_target((*actuals)[index]);
+            if (!copy_out_targets[index]) {
+                freeze_hir_vhdl_actual_name_operands(
+                    (*actuals)[index], frozen_actual_operands.keys);
+            }
         }
         if (callable_copy_in(direction)) {
             // A null array actual has no elements to copy (IEEE 1076-2008
@@ -30462,6 +30786,12 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             CopyRegister { kept.descending, line_bounds->second.descending });
         preserved_values.push_back(kept.left);
         preserved_values.push_back(kept.descending);
+        if (line_bounds->second.handle) {
+            kept.handle = allocate_register(32U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(
+                CopyRegister { *kept.handle, *line_bounds->second.handle });
+            preserved_values.push_back(*kept.handle);
+        }
         line_copy_values[index] = kept;
     }
     // A shaped record formal of mode out or inout is copied back to its
@@ -30470,7 +30800,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         formals.size());
     std::vector<ContainerRegisterId> preserved_containers;
     for (std::size_t index { }; index < formals.size(); ++index) {
-        if (!shaped_formals[index] || shaped_formals[index]->members.empty()) {
+        if (!shaped_formals[index]) {
             continue;
         }
         const auto formal = specialized_hir_unit_->find_declaration(
@@ -30493,6 +30823,35 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         preserved_containers,
     });
     for (std::size_t index { }; index < record_copy_values.size(); ++index) {
+        // An out or inout array formal of its slice actual's run-time index
+        // range: its elements, in order, go back to that slice (4.2.2.2).
+        if (record_copy_values[index]
+            && shaped_formals[index]->members.empty()) {
+            const auto width = hir_expression_width(
+                (*actuals)[index], hir_process_scope_);
+            if (!width || *width == 0U) {
+                return procedure_rejected(__LINE__);
+            }
+            const auto packed = allocate_register(
+                *width, shaped_formals[index]->element_domain);
+            process_.operations.emplace_back(VhdlShaped {
+                runtime::simir::VhdlShapedOperation::to_packed,
+                { },
+                *record_copy_values[index],
+                packed,
+                { },
+                { },
+                { },
+                0U,
+                runtime::simir::VhdlShapedAttribute::length,
+                static_cast<std::uint32_t>(*width),
+                { },
+            });
+            if (!lower_hir_packed_copy_out((*actuals)[index], packed)) {
+                return procedure_rejected(__LINE__);
+            }
+            continue;
+        }
         if (record_copy_values[index]
             && !lower_hir_vhdl_shaped_record_copy_out((*actuals)[index],
                 *record_copy_values[index], *shaped_formals[index],
@@ -30518,10 +30877,14 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 CopyRegister { target.left, line_copy_values[index]->left });
             process_.operations.emplace_back(CopyRegister {
                 target.descending, line_copy_values[index]->descending });
+            if (target.handle && line_copy_values[index]->handle) {
+                process_.operations.emplace_back(CopyRegister {
+                    *target.handle, *line_copy_values[index]->handle });
+            }
         }
     }
-    // Every LINE actual's bounds are the formal's (in) or copied back.
-    hir_vhdl_line_call_handled_ = true;
+    // The callee may have changed objects the caller's LINEs designate.
+    reload_hir_vhdl_line_views_after_call(frame);
     for (std::size_t index { }; index < copy_out_values.size(); ++index) {
         if (!copy_out_values[index]
             || (index < standard_output_files.size()
@@ -30747,7 +31110,8 @@ bool Lowerer::lower_hir_callable_return(
         // A LINE result designates the returned object (9.3.7).
         if (const auto result_bounds
             = hir_callable_frames_[index].vhdl_line_result_bounds) {
-            store_hir_vhdl_line_bounds(*result_bounds, *value);
+            store_hir_vhdl_line_bounds(
+                *result_bounds, *value, frame.string_result);
         }
         hir_callable_frames_[index].return_jumps.push_back(
             static_cast<InstructionIndex>(process_.operations.size()));
@@ -32679,7 +33043,7 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
                     hir_vhdl_access_heaps_, [&](const auto& entry) {
                         return entry.second.objects == id
                             || entry.second.issued_handles == id;
-                    });
+                    }) || hir_vhdl_line_heap_container(id);
                 if (!access_heap
                     && std::ranges::none_of(hir_class_container_caches_,
                         [&](const HirClassContainerCache& cache) {

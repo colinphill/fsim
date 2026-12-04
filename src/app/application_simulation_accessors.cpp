@@ -274,34 +274,11 @@ bool Simulation::set_verilog_net_delay_table(
     const runtime::simir::ProcessId process,
     const runtime::simir::NetDelayTable& table)
 {
-    if (!impl_->interpreter->set_net_delay_table(
-            impl_->running_process(process), table)) {
-        return false;
-    }
-    // The drivers of one run of bits that differ only in drive strength
-    // (split_sdf_net_delays gives each strength of a source its own copy
-    // driver) follow the process in the design's order, named after it with
-    // ".<number>" appended.
-    const auto stem = [&](const runtime::simir::ProcessId each) {
-        return process_program(impl_->running_process(each)).name;
-    };
-    const auto first = stem(process);
-    for (auto next = static_cast<std::size_t>(process) + 1U;
-        next < impl_->design_process_count; ++next) {
-        const auto sibling = stem(static_cast<runtime::simir::ProcessId>(next));
-        if (sibling.size() <= first.size() + 1U || !sibling.starts_with(first)
-            || sibling[first.size()] != '.'
-            || !std::ranges::all_of(
-                std::string_view { sibling }.substr(first.size() + 1U),
-                [](const char digit) { return digit >= '0' && digit <= '9'; })) {
-            break;
-        }
-        (void)impl_->interpreter->set_net_delay_table(
-            impl_->running_process(
-                static_cast<runtime::simir::ProcessId>(next)),
-            table);
-    }
-    return true;
+    // The copy drivers of a run's other drive strengths are drivers of the
+    // record too (SdfNetDelayInfo::drivers), which its callers retime one by
+    // one.
+    return impl_->interpreter->set_net_delay_table(
+        impl_->running_process(process), table);
 }
 
 std::optional<runtime::simir::NetDelayTable>

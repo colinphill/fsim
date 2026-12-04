@@ -5518,6 +5518,7 @@ public:
             const auto result_unknown = unknown_before(at);
             const auto result_weak = weak_before(at);
             emit_instruction(at);
+            end_word_scratch();
             unknown_after(at, result_unknown, result_weak);
             emit_variable_store_hook(at);
             emit_container_publish(at);
@@ -14326,6 +14327,8 @@ private:
         case KOp::vital_memory:
         case KOp::host_attribute:
         case KOp::vhdl_assert:
+        // A format writes a string (u_aware only as StrOp::format).
+        case KOp::str:
             break;
         default:
             if (result_unknown != nullptr) {
@@ -15243,10 +15246,13 @@ private:
                     slot_word(inst.x, index * inst.imm_a + chunk));
             };
             if (inst.sub == 0U) {
-                // A Logic4 slot: its planes' words are the chunks.
-                auto* m = constant(mask_of(width));
-                loaded.push_back({ { builder_.CreateAnd(plane(0U), m),
-                                       builder_.CreateAnd(plane(1U), m) },
+                // A Logic4 slot: its planes' words are the chunks (from bit
+                // inst.offset for a field read in place).
+                const auto bit = std::uint64_t { inst.offset } + 64U * chunk;
+                loaded.push_back({ { load_slot_plane_field(inst.x, inst.imm_a, 0U, bit, width,
+                                         nullptr),
+                                       load_slot_plane_field(inst.x, inst.imm_a, 1U, bit, width,
+                                           nullptr) },
                     constant(0U), nullptr });
                 continue;
             }
@@ -17392,6 +17398,20 @@ private:
                 planes = plane + 1U;
             }
         }
+        WordPlanes words;
+        words.offset = { 0U, chunks, 2U * chunks, 3U * chunks };
+        words.present = present;
+        words.bits = bits;
+        if (planes * chunks > max_stack_scratch_words && op_scratch_mark_ != nullptr) {
+            if (op_heap_scratch_ == nullptr) {
+                open_heap_scratch();
+            }
+            const auto start = op_heap_used_;
+            op_heap_used_ += planes * chunks;
+            op_heap_scratch_->setArgOperand(2U, constant(op_heap_used_));
+            words.base = builder_.CreateConstInBoundsGEP1_64(i64_, op_heap_scratch_, start);
+            return words;
+        }
         if (word_scratch_ == nullptr) {
             word_scratch_ = entry_builder().CreateAlloca(i64_, constant(1U), "words");
             word_scratch_size_ = 1U;
@@ -17402,12 +17422,58 @@ private:
             word_scratch_size_ = word_scratch_used_;
             word_scratch_->setOperand(0U, constant(word_scratch_size_));
         }
-        WordPlanes words;
         words.base = builder_.CreateConstInBoundsGEP1_64(i64_, word_scratch_, start);
-        words.offset = { 0U, chunks, 2U * chunks, 3U * chunks };
-        words.present = present;
-        words.bits = bits;
         return words;
+    }
+
+    /// The start of a word-loop operation: its scratch blocks are counted
+    /// from zero, and a heap block, if it needs one, is fetched here.
+    void begin_word_scratch()
+    {
+        word_scratch_used_ = 0U;
+        op_heap_scratch_ = nullptr;
+        op_heap_used_ = 0U;
+        if (op_scratch_mark_ != nullptr && op_scratch_mark_->use_empty()) {
+            op_scratch_mark_->eraseFromParent();
+        }
+        auto* mark = new llvm::FreezeInst(constant(0U));
+        builder_.Insert(mark);
+        op_scratch_mark_ = mark;
+    }
+
+    /// The end of an instruction: a heap block is fetched only at the start
+    /// of the operation that takes it.
+    void end_word_scratch()
+    {
+        if (op_scratch_mark_ != nullptr && op_scratch_mark_->use_empty()) {
+            op_scratch_mark_->eraseFromParent();
+        }
+        op_scratch_mark_ = nullptr;
+        op_heap_scratch_ = nullptr;
+        op_heap_used_ = 0U;
+    }
+
+    /// Fetches the running thread's heap scratch block at the current
+    /// operation's start (its size is set as blocks are taken): the block
+    /// holding the start is split there, so the fetch and its status check
+    /// dominate every use in the operation.
+    void open_heap_scratch()
+    {
+        auto* head = op_scratch_mark_->getParent();
+        const bool current = builder_.GetInsertBlock() == head;
+        auto* rest = head->splitBasicBlock(op_scratch_mark_, "scratch.ok");
+        head->getTerminator()->eraseFromParent();
+        llvm::IRBuilder<> fetch(head);
+        auto* type = llvm::FunctionType::get(ptr_, { ptr_, i32_, i64_ }, false);
+        op_heap_scratch_ = fetch.CreateCall(type, helper_symbol("fsim_sk_dyn_scratch", type),
+            { frame_, llvm::ConstantInt::get(i32_, at_), constant(0U) });
+        auto* status = fetch.CreateLoad(i32_,
+            fetch.CreateConstInBoundsGEP1_64(i8_, frame_, 40U));
+        fetch.CreateCondBr(fetch.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
+            failure_block_, rest);
+        if (current) {
+            builder_.SetInsertPoint(rest);
+        }
     }
 
     /// One plane (a) of `bits`-bit scratch words.
@@ -17801,6 +17867,33 @@ private:
     }
 
     /// emit_wide_load in a word loop.
+    /// Bits offset .. offset + bits - 1 (bits <= 64; plus 64 * chunk for a
+    /// chunk value) of plane `plane` of slot `index` (`words` per plane):
+    /// KOp::wide_load sub 0 reads the field at inst.offset (a wide element
+    /// read in place; 0 for the whole slot). The field lies in the slot, so a
+    /// field word that spans two slot words has both.
+    [[nodiscard]] llvm::Value* load_slot_plane_field(const std::uint32_t index,
+        const std::uint64_t words, const std::uint64_t plane, const std::uint64_t offset,
+        const std::uint32_t bits, llvm::Value* chunk)
+    {
+        const auto word = offset / 64U;
+        const auto shift = offset % 64U;
+        const auto address = [&](const std::uint64_t at_word) {
+            return chunk != nullptr ? slot_word_at(index, plane * words + at_word, chunk)
+                                    : slot_word(index, plane * words + at_word);
+        };
+        llvm::Value* field = builder_.CreateLoad(i64_, address(word));
+        if (shift != 0U) {
+            field = builder_.CreateLShr(field, constant(shift));
+            if (shift + bits > 64U) {
+                field = builder_.CreateOr(field,
+                    builder_.CreateShl(builder_.CreateLoad(i64_, address(word + 1U)),
+                        constant(64U - shift)));
+            }
+        }
+        return builder_.CreateAnd(field, constant(mask_of(bits)));
+    }
+
     void emit_wide_load_words(const KInst& inst)
     {
         const auto chunks = static_cast<std::uint32_t>(detail::wide_chunks(inst.width));
@@ -17811,8 +17904,10 @@ private:
             };
             Logic9Chunk loaded;
             if (inst.sub == 0U) {
-                auto* m = constant(mask_of(bits));
-                loaded = { { builder_.CreateAnd(plane(0U), m), builder_.CreateAnd(plane(1U), m) },
+                loaded = { { load_slot_plane_field(inst.x, inst.imm_a, 0U, inst.offset, bits,
+                                 chunk),
+                               load_slot_plane_field(inst.x, inst.imm_a, 1U, inst.offset, bits,
+                                   chunk) },
                     constant(0U), nullptr };
             } else if (inst.sub == 1U && weak_mode()) {
                 loaded = nine_chunk(plane(0U), plane(1U), plane(2U), plane(3U),
@@ -17979,7 +18074,7 @@ private:
     /// scratch words, every operand read before d is written.
     void emit_wide_concat_words(const KInst& inst)
     {
-        word_scratch_used_ = 0U;
+        begin_word_scratch();
         const auto chunks = static_cast<std::uint32_t>(detail::wide_chunks(inst.width));
         const std::uint32_t used = inst.sub != 1U ? 2U : weak_mode() ? 4U : 3U;
         const auto out = scratch_words(inst.width, { true, true, used > 2U, used > 3U });
@@ -18017,6 +18112,27 @@ private:
                 }
             }
         };
+        // place with the field at bit `bit` (a value): its word and shift
+        // are computed, the high part taken only when the shift is not 0
+        // (a field that fits its word shifts out nothing).
+        const auto place_at_bit = [&](llvm::Value* a, llvm::Value* b, llvm::Value* u,
+                                      llvm::Value* w, const std::uint32_t width,
+                                      llvm::Value* bit) {
+            auto* word = builder_.CreateLShr(bit, constant(6U));
+            auto* shift = builder_.CreateAnd(bit, constant(63U));
+            auto* aligned = builder_.CreateICmpEQ(shift, constant(0U));
+            auto* back = builder_.CreateSelect(aligned, constant(0U),
+                builder_.CreateSub(constant(64U), shift));
+            auto* m = constant(mask_of(width));
+            llvm::Value* parts[4] { builder_.CreateAnd(a, m), builder_.CreateAnd(b, m),
+                builder_.CreateAnd(u, m), builder_.CreateAnd(w, m) };
+            for (std::uint32_t plane = 0U; plane < used; ++plane) {
+                add(plane, word, builder_.CreateShl(parts[plane], shift));
+                add(plane, builder_.CreateAdd(word, constant(1U)),
+                    builder_.CreateSelect(aligned, constant(0U),
+                        builder_.CreateLShr(parts[plane], back)));
+            }
+        };
         std::uint32_t offset = 0U;
         for (std::uint32_t index = inst.x; index-- > 0U;) {
             const auto& operand = body_.concat[inst.aux + index];
@@ -18029,14 +18145,43 @@ private:
                 offset += operand.width;
                 continue;
             }
+            // Consecutive copies of one register (a VHDL `others` aggregate,
+            // a replication) are placed in a loop over the copies: the code
+            // does not grow with their number.
+            std::uint32_t run = 1U;
+            while (run <= index) {
+                const auto& next = body_.concat[inst.aux + index - run];
+                if (next.reg != operand.reg || next.width != operand.width) {
+                    break;
+                }
+                ++run;
+            }
+            const auto first = offset;
+            const auto width = operand.width;
+            // The first bit of copy `copy` (a value).
+            const auto copy_bit = [&](llvm::Value* copy) {
+                return builder_.CreateAdd(constant(first),
+                    builder_.CreateMul(copy, constant(width)));
+            };
             if (operand.width <= 64U) {
                 const auto value = load_register(operand.reg);
                 auto* weak = weak_of(operand.reg);
-                place(coerced(value.a, value.b, weak), value.b, unknown_of(operand.reg), weak,
-                    operand.width, constant(offset / 64U), offset % 64U);
+                auto* a = coerced(value.a, value.b, weak);
+                auto* unknown = unknown_of(operand.reg);
+                if (run == 1U) {
+                    place(a, value.b, unknown, weak, operand.width, constant(offset / 64U),
+                        offset % 64U);
+                } else {
+                    (void)word_loop(constant(run), Carried {},
+                        [&](llvm::Value* copy, const Carried&) {
+                            place_at_bit(a, value.b, unknown, weak, width, copy_bit(copy));
+                            return Carried {};
+                        });
+                }
             } else {
                 const auto count = static_cast<std::uint32_t>(detail::wide_chunks(operand.width));
-                const auto chunk_of = [&](llvm::Value* chunk, const std::uint32_t bits) {
+                // The value, b, 'U' and weak words of chunk `chunk` (a value).
+                const auto load_chunk = [&](llvm::Value* chunk) {
                     auto* a = builder_.CreateLoad(i64_,
                         dynamic_chunk_address(operand.reg, chunk, 0U));
                     auto* b = builder_.CreateLoad(i64_,
@@ -18049,16 +18194,43 @@ private:
                         ? builder_.CreateLoad(i64_,
                               dynamic_chunk_address(operand.reg + count, chunk, 1U))
                         : constant(0U);
-                    place(coerced(a, b, weak), b, unknown, weak, bits,
-                        builder_.CreateAdd(constant(offset / 64U), chunk), offset % 64U);
+                    return std::array<llvm::Value*, 4> { coerced(a, b, weak), b, unknown,
+                        weak };
                 };
-                if (loops_chunks(operand.width)) {
-                    each_chunk(operand.width, chunk_of);
-                } else {
-                    for (std::uint32_t chunk = 0U; chunk < count; ++chunk) {
-                        chunk_of(constant(chunk), std::min(64U, operand.width - 64U * chunk));
+                const auto each_operand_chunk = [&](const auto& body) {
+                    if (loops_chunks(operand.width)) {
+                        each_chunk(operand.width, body);
+                    } else {
+                        for (std::uint32_t chunk = 0U; chunk < count; ++chunk) {
+                            body(constant(chunk), std::min(64U, operand.width - 64U * chunk));
+                        }
                     }
+                };
+                if (run == 1U) {
+                    each_operand_chunk([&](llvm::Value* chunk, const std::uint32_t bits) {
+                        const auto words = load_chunk(chunk);
+                        place(words[0], words[1], words[2], words[3], bits,
+                            builder_.CreateAdd(constant(offset / 64U), chunk), offset % 64U);
+                    });
+                } else {
+                    (void)word_loop(constant(run), Carried {},
+                        [&](llvm::Value* copy, const Carried&) {
+                            auto* base = copy_bit(copy);
+                            each_operand_chunk(
+                                [&](llvm::Value* chunk, const std::uint32_t bits) {
+                                    const auto words = load_chunk(chunk);
+                                    place_at_bit(words[0], words[1], words[2], words[3],
+                                        bits,
+                                        builder_.CreateAdd(base,
+                                            builder_.CreateShl(chunk, constant(6U))));
+                                });
+                            return Carried {};
+                        });
                 }
+            }
+            if (run > 1U) {
+                offset += width * (run - 1U);
+                index -= run - 1U;
             }
             offset += operand.width;
         }
@@ -18082,7 +18254,7 @@ private:
     /// whole; a nonblocking one queues each chunk.
     void emit_wide_move_words(const KInst& inst, const std::uint32_t at)
     {
-        word_scratch_used_ = 0U;
+        begin_word_scratch();
         const auto source_words = inst.imm_a;
         const auto target_words = inst.imm_b & 0xffffffffU;
         const auto source_width = static_cast<std::int64_t>(inst.imm_b >> 32U);
@@ -19314,7 +19486,7 @@ private:
     void emit_words_alu(const KInst& inst, const std::uint32_t at)
     {
         using detail::WideFamily;
-        word_scratch_used_ = 0U;
+        begin_word_scratch();
         switch (static_cast<WideFamily>(inst.offset)) {
         case WideFamily::extract:
             emit_words_extract(inst);
@@ -22312,6 +22484,14 @@ private:
     llvm::AllocaInst* word_scratch_ { };
     std::uint64_t word_scratch_size_ { };
     std::uint64_t word_scratch_used_ { };
+    // A block larger than max_stack_scratch_words (a VHDL memory of 8M
+    // elements would overflow the thread's stack): the running thread's
+    // heap block (fsim_sk_dyn_scratch), fetched where the operation begins
+    // (op_scratch_mark_, set by begin_word_scratch), op_heap_used_ words.
+    static constexpr std::uint64_t max_stack_scratch_words = 8192U;
+    llvm::Instruction* op_scratch_mark_ { };
+    llvm::CallInst* op_heap_scratch_ { };
+    std::uint64_t op_heap_used_ { };
     /// The weak mask beside last_unknown_ (null: none), in weak mode.
     llvm::Value* last_weak_ { };
     /// 'U' mask of a U-aware dynamic insert's result.

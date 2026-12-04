@@ -220,7 +220,15 @@ void remap(Value& value, const CopyMap& map)
                 }
                 auto constraints = std::move(value.constraints);
                 auto element_constraints = std::move(value.element_constraints);
+                // O'SUBTYPE of an object of the formal type (16.2.2): the
+                // copy's O constrains the actual's subtype
+                // (complete_vhdl_object_subtype_prefixes).
+                auto object_prefix = std::move(value.object_subtype_prefix);
                 value = *found->second;
+                if (object_prefix) {
+                    remap(*object_prefix, map);
+                    value.object_subtype_prefix = std::move(object_prefix);
+                }
                 if (!constraints.empty()) {
                     remap(constraints, map);
                     value.constraints = std::move(constraints);

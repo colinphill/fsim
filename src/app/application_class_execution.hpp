@@ -48,7 +48,7 @@ public:
         runtime::SystemVerilogClassHandle handle,
         std::string_view owner_identity) const;
     [[nodiscard]] static std::pair<std::string_view, std::string_view>
-    static_property_parts(std::string_view identity);
+    static_property_parts_oracle(std::string_view identity);
 
 private:
     runtime::SystemVerilogClassHeap& heap_;

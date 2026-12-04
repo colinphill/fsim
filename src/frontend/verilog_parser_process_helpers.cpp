@@ -815,8 +815,8 @@ Statement VerilogParser::parse_procedural_foreach_statement(
                 collection_expression.name_components.push_back(
                     { member.text, scoped });
             }
-            collection_expression.text += separator.kind == TokenKind::Scope ? "::" : ".";
-            collection_expression.text += member.text;
+            support::append_selected(collection_expression.text, member.text,
+                scoped);
             collection_expression.span = cover(collection_expression.span, member.span);
             continue;
         }

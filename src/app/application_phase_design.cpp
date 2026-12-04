@@ -755,7 +755,7 @@ static bool publish_design_artifact_impl(
         if (!has_verilog_design_unit_provenance(unit)) {
             continue;
         }
-        const auto identity = unit.library + "::" + unit.name;
+        const auto identity = support::member_identity(unit.library, unit.name);
         const auto revision = project.verilog_unit_revisions.find(identity);
         const auto profile
             = project.verilog_unit_compatibility_profiles.find(identity);
@@ -1339,7 +1339,7 @@ std::optional<BuiltProject> load_design_artifact(
         // A package and a module may share a name (IEEE 1800-2023 3.13:
         // definitions and packages are separate name spaces), so one
         // library::name identity may carry two records that must agree.
-        const auto identity = unit.library + "::" + unit.name;
+        const auto identity = support::member_identity(unit.library, unit.name);
         const auto revision = application_detail::frontend_standard_revision(
             expected_language, *canonical);
         const auto [stored_revision, new_revision]
@@ -1389,8 +1389,8 @@ std::optional<BuiltProject> load_design_artifact(
                 "standard provenance");
             return std::nullopt;
         }
-        const auto identity = semantic_unit.library + "::"
-            + semantic_unit.name;
+        const auto identity = support::member_identity(
+            semantic_unit.library, semantic_unit.name);
         verilog_unit_revisions.insert_or_assign(identity,
             application_detail::frontend_standard_revision(
                 language, *standard));

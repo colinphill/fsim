@@ -839,7 +839,8 @@ void HierarchyBuilder::append_systemverilog_type_actual_context(
                 if (!selected) {
                     selected = resolver
                                    .resolve_systemverilog(
-                                       record.referenced_name->spelling,
+                                       semantic::sv::name_path(
+                                           *record.referenced_name),
                                        record.scope)
                                    .unique();
                 }
@@ -859,7 +860,9 @@ void HierarchyBuilder::append_systemverilog_type_actual_context(
                             ? std::optional<semantic::DeclarationId> { }
                             : resolver
                                   .resolve_systemverilog(
-                                      std::string_view { spelling }.substr(0U, dot),
+                                      semantic::sv::root_path(
+                                          &*record.referenced_name,
+                                          std::string_view { spelling }.substr(0U, dot)),
                                       record.scope)
                                   .unique();
                         if (old && old != keyed) {

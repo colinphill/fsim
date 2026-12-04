@@ -681,11 +681,136 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
     // INTERCONNECT after a PORT changes only the delay from its own source
     // (16.2.4 gives each source and load pair its own delay).
     std::map<LoadKey, Load> loads;
+    const auto load_key = [](const SdfNetDelayTerminal& terminal) {
+        const auto dot = terminal.object.rfind('.');
+        return LoadKey { terminal.signal,
+            dot == std::string::npos ? std::string { }
+                                     : terminal.object.substr(0U, dot) };
+    };
+    // The loads an earlier annotation of the design split already: a session
+    // plans its files after the records of the design it starts from (IEEE
+    // 1364-2005 16.3), whose loads read the copies that annotation made.
+    // Those records keep their copies, and a later record of such a load
+    // takes the drivers of the copy (SdfNetDelayInfo::retimed) instead of a
+    // second split, which would find no process that reads the port.
+    struct PriorSplit {
+        SignalId copy { };
+        std::vector<std::size_t> records;
+    };
+    std::map<LoadKey, PriorSplit> prior;
+    for (std::size_t index = 0U; index < state.sdf_net_delays.size(); ++index) {
+        const auto& record = state.sdf_net_delays[index];
+        if (record.delayed && record.load_signal < state.signals.size()
+            && record.load_signal != record.destination.signal) {
+            auto& split = prior[load_key(record.destination)];
+            split.copy = record.load_signal;
+            split.records.push_back(index);
+        }
+    }
+    // The copy drivers of each copy those splits made, with the bits each
+    // writes.
+    std::map<SignalId, std::vector<std::pair<ProcessId, Process::DriverRegion>>>
+        copy_drivers;
+    if (!prior.empty()) {
+        std::set<SignalId> copies;
+        for (const auto& [_, split] : prior) {
+            copies.insert(split.copy);
+        }
+        for (const auto& process : state.processes) {
+            if (process.origin != support::GeneratedObjectOrigin::mipd_driver) {
+                continue;
+            }
+            for (const auto& region : process.driver_regions) {
+                if (copies.contains(region.signal)) {
+                    copy_drivers[region.signal].emplace_back(process.id, region);
+                }
+            }
+        }
+    }
+    const auto reuse_split = [&](SdfNetDelayInfo& record,
+                                 const std::pair<std::uint32_t, std::uint32_t>& bits,
+                                 const PriorSplit& split) {
+        // A PORT record is the delay from every source (IEEE 1364-2005
+        // 16.2.4): every copy driver that writes its bits. An INTERCONNECT
+        // record is the delay from its own source: the drivers of the earlier
+        // records of that source, which the split gave that source's group.
+        std::set<ProcessId> allowed;
+        if (record.kind != SdfNetDelayKind::port) {
+            for (const auto earlier : split.records) {
+                const auto& known = state.sdf_net_delays[earlier];
+                if (known.kind != SdfNetDelayKind::port
+                    && known.source.signal == record.source.signal) {
+                    for (const auto driver : known.drivers()) {
+                        allowed.insert(driver);
+                    }
+                }
+            }
+            if (allowed.empty()) {
+                result.skipped.push_back(record.identity
+                    + ": the design delays the load already from all its "
+                      "sources, and a delay from one source needs a copy of "
+                      "its own: give the file to `fsim elaborate --sdf`");
+                return;
+            }
+        }
+        if (record.increment) {
+            result.skipped.push_back(record.identity
+                + ": an INCREMENT of other bits of a load the design delays "
+                  "already: give the file to `fsim elaborate --sdf`");
+            return;
+        }
+        std::vector<ProcessId> drivers;
+        std::optional<ProcessId> first;
+        const auto found = copy_drivers.find(split.copy);
+        if (found != copy_drivers.end()) {
+            // A region that writes the whole copy has no width of its own.
+            const auto copy_width = std::uint64_t {
+                state.signals[split.copy].initial_value.width() };
+            for (const auto& [driver, region] : found->second) {
+                const auto end = region.whole
+                    ? copy_width
+                    : std::uint64_t { region.offset } + region.width;
+                if ((record.kind != SdfNetDelayKind::port
+                        && !allowed.contains(driver))
+                    || end <= bits.first
+                    || region.offset >= std::uint64_t { bits.first } + bits.second) {
+                    continue;
+                }
+                if (std::ranges::find(drivers, driver) == drivers.end()) {
+                    drivers.push_back(driver);
+                }
+                if (!first && (region.whole || region.offset <= bits.first)
+                    && bits.first < end) {
+                    first = driver;
+                }
+            }
+        }
+        if (drivers.empty()) {
+            result.skipped.push_back(record.identity
+                + ": no copy driver of the delayed load writes the bits");
+            return;
+        }
+        record.delayed = true;
+        record.retimed = true;
+        record.load_signal = split.copy;
+        record.driver = first.value_or(drivers.front());
+        record.run_drivers = std::move(drivers);
+        record.strength_drivers.clear();
+    };
     for (std::size_t index = 0U; index < state.sdf_net_delays.size(); ++index) {
         auto& record = state.sdf_net_delays[index];
-        record.delayed = false;
         const auto& terminal = record.destination;
-        const auto dot = terminal.object.rfind('.');
+        if (record.delayed) {
+            // A record of an earlier split keeps its copy and drivers.
+            if (const auto split = prior.find(load_key(terminal));
+                split != prior.end()
+                && std::ranges::find(split->second.records, index)
+                    != split->second.records.end()) {
+                continue;
+            }
+        }
+        record.delayed = false;
+        record.retimed = false;
         if (record.delays.size() != 12U) {
             continue;
         }
@@ -710,9 +835,11 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
             }
             continue;
         }
-        LoadKey key { terminal.signal,
-            dot == std::string::npos ? std::string { }
-                                     : terminal.object.substr(0U, dot) };
+        const auto key = load_key(terminal);
+        if (const auto split = prior.find(key); split != prior.end()) {
+            reuse_split(record, *bits, split->second);
+            continue;
+        }
         auto& load = loads[key];
         load.records.push_back(index);
         load.record_offsets.push_back(bits->first);
@@ -1262,21 +1389,26 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
     // Each run of bits with equal delays has a driver of its own, like a
     // continuous assignment of that select (a select of the port delays only
     // its bits); an undelayed run is written at once. A source whose drivers
-    // have several drive strengths has a driver for each strength in a run,
-    // named after the first with ".<number>" appended, so that they follow
-    // one another in the design's order.
+    // have several drive strengths has a driver for each strength in a run;
+    // the run's records list the further ones with the run's first
+    // (SdfNetDelayInfo::strength_drivers), which take every table it takes.
     struct Feed {
         SignalId read { };
         DriveStrength strength;
     };
     using Runs = std::vector<std::pair<std::uint32_t, ProcessId>>;
+    using Strengths = std::vector<std::pair<ProcessId, ProcessId>>;
+    struct Built {
+        Runs runs;
+        Strengths strengths;
+    };
     const auto add_drivers = [&](const Load& load, const SignalId id,
                                  const std::vector<Feed>& feeds,
                                  const std::vector<NetDelayTable>& delays,
                                  const std::string& tag,
                                  const std::vector<std::size_t>& owners) {
         const auto kind = state.signals[feeds.front().read].value_kind;
-        Runs runs;
+        Built built;
         for (std::uint32_t begin = 0U; begin < delays.size();) {
             auto end = begin + 1U;
             // A run also ends where the record that owns the bits changes,
@@ -1291,6 +1423,7 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
             }
             const bool whole = begin == 0U && end == delays.size();
             const auto& delay = delays[begin];
+            ProcessId lead { };
             for (std::size_t number = 0U; number < feeds.size(); ++number) {
                 const auto read = feeds[number].read;
                 Process process;
@@ -1339,13 +1472,16 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
                 process.driver_regions
                     = elaboration_detail::collect_driver_regions(process, widths);
                 if (number == 0U) {
-                    runs.emplace_back(begin, process.id);
+                    lead = process.id;
+                    built.runs.emplace_back(begin, process.id);
+                } else {
+                    built.strengths.emplace_back(lead, process.id);
                 }
                 state.processes.push_back(std::move(process));
             }
             begin = end;
         }
-        return runs;
+        return built;
     };
     // A record's driver is the one of the run its first bit is in.
     const auto run_driver = [](const Runs& runs, const std::uint32_t offset) {
@@ -1369,9 +1505,10 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
         auto& load = built.second;
         const auto id = copies.at(key);
         if (load.groups.empty()) {
-            const auto runs = add_drivers(
+            const auto built_drivers = add_drivers(
                 load, id, { Feed { key.signal, load.strength } }, load.delays,
                 { }, load.owner);
+            const auto& runs = built_drivers.runs;
             for (std::size_t index = 0U; index < load.records.size();
                 ++index) {
                 auto& declared = state.sdf_net_delays[load.records[index]];
@@ -1387,6 +1524,7 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
                         declared.run_drivers.push_back(process);
                     }
                 }
+                declared.strength_drivers = built_drivers.strengths;
             }
             ++result.split;
             continue;
@@ -1511,7 +1649,7 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
             }
             found->second.push_back(number);
         }
-        std::map<std::pair<bool, std::string>, Runs> bucket_runs;
+        std::map<std::pair<bool, std::string>, Built> bucket_runs;
         // The record that owns each bit of a bucket's runs (npos for the
         // load's own undelayed group).
         std::map<std::pair<bool, std::string>, std::vector<std::size_t>>
@@ -1556,16 +1694,17 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
             declared.delayed = true;
             declared.load_signal = id;
             declared.driver
-                = run_driver(found->second, load.record_offsets[index]);
+                = run_driver(found->second.runs, load.record_offsets[index]);
             // The runs of that group whose bits this record owns, so that a
             // put on the record retimes each of them and no other bit.
             declared.run_drivers.clear();
             const auto& owners = bucket_owners.at(found->first);
-            for (const auto& [begin, process] : found->second) {
+            for (const auto& [begin, process] : found->second.runs) {
                 if (!owners.empty() && owners[begin] == load.records[index]) {
                     declared.run_drivers.push_back(process);
                 }
             }
+            declared.strength_drivers = found->second.strengths;
         }
         ++result.split;
     }
@@ -1611,6 +1750,13 @@ sdf_net_delay_retiming(
         return triples;
     };
     if (delayed(old_records) != delayed(new_records)) {
+        return std::nullopt;
+    }
+    // A record that retimes the copy of an earlier split has its table in
+    // the record, not in its drivers' write operations: the commit gives it
+    // to the drivers by the records.
+    if (std::ranges::any_of(new_records,
+            [](const SdfNetDelayInfo& record) { return record.retimed; })) {
         return std::nullopt;
     }
     const auto is_zero_record = [](const SdfNetDelayInfo& record) {

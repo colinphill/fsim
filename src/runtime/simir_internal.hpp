@@ -358,8 +358,7 @@ void validate_module_path_expression(
     Logic9 test,
     bool test_event,
     Logic9 reference,
-    bool reference_event,
-    bool trigger_event);
+    bool reference_event);
 
 void validate_container_value(const ContainerValue& value);
 [[nodiscard]] PackedLogic4 default_container_element(
@@ -664,6 +663,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::optional<StringRegisterId> pending_mailbox_string_result;
         std::optional<ContainerRegisterId> pending_mailbox_container_result;
         std::optional<ProcessId> fork_parent;
+        // A foreign driver owner's model process (add_foreign_driver_owner):
+        // the run-state image links the owner to it by id, never by the
+        // owner's program name.
+        std::optional<ProcessId> driver_owner_model;
         // The process's thread_start point was raised (probe builds).
         bool thread_announced { };
         std::optional<InstructionIndex> fork_site;
@@ -706,10 +709,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
             ProcessId child_id,
             InstructionIndex fork_instruction,
             std::size_t child_index);
-        // The program of a foreign driver owner made from `model`, whose
-        // process never runs it.
+        // The program of a foreign driver owner made from `model` (process
+        // `model_id`), whose process never runs it.
         void inherit_driver_owner_program(
-            const ProcessColdState& model, ProcessId owner_id);
+            const ProcessColdState& model, ProcessId model_id, ProcessId owner_id);
         [[nodiscard]] ProcessProgramView program() const noexcept;
         [[nodiscard]] const Process& public_program() const;
     };
@@ -1794,6 +1797,21 @@ struct Interpreter::Impl : SchedulerBatchTask {
     std::vector<std::optional<ScheduledTaskHandle>> charge_decay_handles;
     std::vector<std::unique_ptr<PackedLogic4>> charge_values;
     std::vector<PackedLogic4> signal_last_values;
+    // The values a slice commit of a wide signal left (commit_slice): the
+    // owned-plane serials of its driven, current and last values, and the
+    // bits in which the last value may differ from the current one. While
+    // all three serials are unchanged no other writer replaced a value, so
+    // the driven and current values are equal and the last value equals the
+    // current one outside that range: the next slice commit updates them in
+    // place in time proportional to the slice (commit_slice_in_place).
+    struct RangedSignalCommit {
+        std::uint64_t driven_serial { };
+        std::uint64_t current_serial { };
+        std::uint64_t last_serial { };
+        std::size_t offset { };
+        std::size_t width { };
+    };
+    std::unordered_map<SignalId, RangedSignalCommit> ranged_signal_commits;
     struct SignalSelectionHistory {
         SignalSelection selection;
         PackedLogic4 last_value;
@@ -3163,6 +3181,20 @@ struct Interpreter::Impl : SchedulerBatchTask {
         ProcessId process,
         InstructionIndex instruction,
         SignalChangeOrigin origin = { });
+    // The selected bits of a packed member leaf (IEEE 1800-2023 7.2.1):
+    // the rest of the leaf keeps its value when the write is applied.
+    void write_container_object_member_part_value(
+        ContainerObjectId id,
+        const PackedLogic4& index,
+        bool signed_index,
+        bool linear_index,
+        std::span<const std::uint32_t> members,
+        const PackedLogic4& value,
+        const PackedLogic4& base,
+        const DynamicPartIndex& selection,
+        ProcessId process,
+        InstructionIndex instruction,
+        SignalChangeOrigin origin);
     // Write the element reached through nested container levels (their
     // indices captured in `level_indices`) by rebuilding the object value.
     void write_container_object_path_value(
@@ -4256,6 +4288,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
         SignalChangeOrigin origin = { },
         bool state_prepared = false);
     void refresh_direct_signal_planes(SignalId signal_id);
+    // The direct planes of `count` words of a wide signal from word `first`.
+    void refresh_direct_signal_plane_words(
+        SignalId signal_id, std::size_t first, std::size_t count);
     void publish_container_signal_aliases(
         SignalId signal_id,
         SignalChangeOrigin origin = { },
@@ -4553,6 +4588,18 @@ struct Interpreter::Impl : SchedulerBatchTask {
         PackedLogic4 value,
         const std::size_t offset,
         SignalChangeOrigin origin = { });
+    // A slice commit whose values ranged_signal_commits still describes, in
+    // place; false (nothing done) for any other.
+    [[nodiscard]] bool commit_slice_in_place(
+        SignalId signal_id,
+        PackedLogic4& value,
+        std::size_t offset,
+        SignalChangeOrigin origin);
+    // Whether a commit of the signal can be ranged: a wide variable or net
+    // value of owned planes, not forced, not an event or aggregate alias.
+    [[nodiscard]] bool ranged_commit_eligible(SignalId signal_id) const;
+    // Records (or forgets) the signal's values after a whole commit.
+    void note_whole_signal_commit(SignalId signal_id);
 
     void commit_driver_slice(
         const ProcessId process,

@@ -529,10 +529,13 @@ private:
         const semantic::ScopeId parent_scope,
         const semantic::OriginId parent_origin);
 
+    // `alternative_region`: the region of an else, elsif or case alternative of
+    // the generate statement in `parent_scope` (ScopeRole::generate_alternative).
     [[nodiscard]] vh::GenerateRegion add_generate(
         const frontend::GenerateRegion& input,
         const semantic::ScopeId parent_scope,
-        const semantic::OriginId parent_origin);
+        const semantic::OriginId parent_origin,
+        bool alternative_region = false);
 
     [[nodiscard]] vh::PslExpressionClass psl_expression_class(
         const frontend::VhdlPslExpressionClass kind) const noexcept;

@@ -411,9 +411,9 @@ end entity;
 architecture rtl of case_generate_enumeration is
 begin
   selection: case mode generate
-    selected: when ready | 'Z' to done =>
-    empty_range: when 'Z' downto done =>
-    fallback: when others =>
+    when selected: ready | 'Z' to done =>
+    when empty_range: 'Z' downto done =>
+    when fallback: others =>
   end generate selection;
 end architecture;
 )",

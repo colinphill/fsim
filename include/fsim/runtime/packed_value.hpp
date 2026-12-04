@@ -428,6 +428,12 @@ public:
         return Logic4Word { width(), aval.front(), bval.front() };
     }
     [[nodiscard]] Logic9Word logic9_low_word() const;
+    /// The identity of heap planes this value owns: never zero, never
+    /// reused for other storage, kept by writes through this value in place
+    /// (insert_bits, set) and changed whenever the value is replaced
+    /// (assigned) or detached from storage it shared. Zero for inline,
+    /// live-slot or snapshot planes, which an assignment overwrites in place.
+    [[nodiscard]] std::uint64_t owned_plane_serial() const noexcept;
     [[nodiscard]] PackedLogic4 promoted_to_logic9() const;
     [[nodiscard]] std::string to_msb_string() const;
 
@@ -438,14 +444,27 @@ private:
         explicit WideStorage(std::size_t words)
             : aval(words)
             , bval(words)
+            , serial(next_wide_storage_serial())
         {
         }
+        // A copy (a copy-on-write detach) is other storage: a new serial.
+        WideStorage(const WideStorage& other)
+            : aval(other.aval)
+            , bval(other.bval)
+            , logic9_plane2(other.logic9_plane2)
+            , logic9_plane3(other.logic9_plane3)
+            , serial(next_wide_storage_serial())
+        {
+        }
+        WideStorage& operator=(const WideStorage&) = delete;
 
         std::vector<std::uint64_t> aval;
         std::vector<std::uint64_t> bval;
         std::vector<std::uint64_t> logic9_plane2;
         std::vector<std::uint64_t> logic9_plane3;
+        std::uint64_t serial;
     };
+    [[nodiscard]] static std::uint64_t next_wide_storage_serial() noexcept;
 
     struct InlineStorage {
         std::array<std::uint64_t, 2U> aval { };

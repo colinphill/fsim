@@ -90,23 +90,6 @@ enum class VhdlSimulatorApi : std::uint8_t {
 [[nodiscard]] VhdlSimulatorApi vhdl_simulator_api(
     std::string_view selected_name) noexcept;
 
-/// Concrete compiler-supplied views of the two STD.ENV calendar types. These
-/// are direct VHDL-2019 types, not compatibility package declarations.
-[[nodiscard]] Type vhdl_environment_dayofweek_type();
-[[nodiscard]] Type vhdl_environment_time_record_type();
-[[nodiscard]] bool is_vhdl_environment_time_record(
-    const Type& type) noexcept;
-[[nodiscard]] Type vhdl_environment_directory_type();
-[[nodiscard]] Type vhdl_environment_directory_items_type();
-[[nodiscard]] Type vhdl_environment_directory_status_type(
-    VhdlSimulatorApi kind);
-[[nodiscard]] bool is_vhdl_environment_directory(
-    const Type& type) noexcept;
-[[nodiscard]] Type vhdl_environment_call_path_element_type();
-[[nodiscard]] Type vhdl_environment_call_path_vector_type();
-[[nodiscard]] Type vhdl_environment_call_path_vector_ptr_type();
-[[nodiscard]] bool is_vhdl_environment_call_path_type(
-    const Type& type) noexcept;
 /// Compiler-supplied exact STD.REFLECTION scalar and access mirror types.
 /// These are direct VHDL-2019 type views, not compatibility declarations.
 [[nodiscard]] std::optional<Type> vhdl_reflection_type(

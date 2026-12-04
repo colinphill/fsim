@@ -45,6 +45,14 @@ const std::vector<HierarchyScope>& DesignIr::scopes() const noexcept {
 std::vector<HierarchyScope>& DesignIr::mutable_scopes() noexcept {
     return scopes_;
 }
+const std::vector<ProcessAssertionControls>&
+DesignIr::assertion_controls() const noexcept {
+    return assertion_controls_;
+}
+std::vector<ProcessAssertionControls>&
+DesignIr::mutable_assertion_controls() noexcept {
+    return assertion_controls_;
+}
 const std::vector<HierarchyPathId>& DesignIr::roots() const noexcept {
     return roots_;
 }
@@ -193,6 +201,21 @@ bool DesignIr::valid() const noexcept {
             || (item.instance && !contains(*item.instance, instances_))
             || (item.object && !contains(*item.object, objects_))) {
             return false;
+        }
+    }
+    // Assertion controls name their process and scopes (gate BE R5).
+    for (const auto& controls : assertion_controls_) {
+        if (!contains(controls.process, processes_)) {
+            return false;
+        }
+        for (const auto& list : controls.lists) {
+            for (const auto& item : list) {
+                for (const auto base : item.bases) {
+                    if (!contains(base, scopes_)) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     if (!roots_.empty() && !top_.valid()) {

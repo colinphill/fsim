@@ -4,6 +4,7 @@
 #include "fsim/frontend/coverage_limits.hpp"
 #include "fsim/frontend/coverage_options.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/support/trace.hpp"
 
 #include <algorithm>
@@ -24,7 +25,9 @@ namespace {
     struct CovergroupEntry {
         SystemVerilogCovergroupDeclaration* declaration { };
         std::string owner_identity;
-        std::string lexical_identity;
+        // The identifiers of the scope declaring the covergroup: its class's
+        // identity path, or the unit's name (gate BE R5).
+        support::ScopedName lexical_path;
         std::string class_identity;
         std::string base_class_identity;
         std::set<std::string> owner_objects;
@@ -146,13 +149,14 @@ namespace {
         std::vector<CovergroupEntry>& entries,
         SystemVerilogCovergroupDeclaration& declaration,
         std::string owner,
-        std::string lexical,
+        support::ScopedName lexical,
         std::set<std::string> objects,
         std::string class_identity = { },
         std::string base_class_identity = { })
     {
         declaration.owner_identity = owner;
-        declaration.canonical_identity = owner + "::" + declaration.name;
+        declaration.canonical_identity
+            = coverage_member_identity(owner, declaration.name);
         declaration.runtime_identity_prefix = declaration.canonical_identity + "@";
         refresh_specialization_identity(declaration);
         entries.push_back({ &declaration,
@@ -189,7 +193,7 @@ namespace {
                 entries,
                 covergroup,
                 owner,
-                class_declaration.canonical_identity,
+                class_declaration.identity_path,
                 objects,
                 class_identity,
                 base_class_identity);
@@ -200,21 +204,29 @@ namespace {
         }
     }
 
+    // The covergroups the type `type` names (`cg`, `C::cg`, `p::C::cg`)
+    // from `owner_identity`, by identifiers.
     [[nodiscard]] std::vector<CovergroupEntry*> find_covergroups(
         std::vector<CovergroupEntry>& entries,
-        const std::string_view type_name,
+        const Type& type,
         const std::string_view owner_identity)
     {
         std::vector<CovergroupEntry*> result;
+        const auto written = named_type_name(type);
+        if (written.empty()) {
+            return result;
+        }
         for (auto& entry : entries) {
             const auto& declaration = *entry.declaration;
-            const bool exact = declaration.canonical_identity == type_name
-                || entry.lexical_identity + "::" + declaration.name == type_name;
+            const auto declared = entry.lexical_path.child(declaration.name);
+            // Named by its identity (a name the resolver already
+            // canonicalized) or as declared.
+            const bool exact = declared == written
+                || declaration.canonical_identity == support::spelled(written);
             const bool local = entry.owner_identity == owner_identity
-                && declaration.name == type_name;
-            const bool qualified_suffix = type_name.find("::") != std::string_view::npos
-                && declaration.canonical_identity.ends_with(
-                    std::string { type_name });
+                && !written.scoped() && declaration.name == written.last();
+            const bool qualified_suffix
+                = written.scoped() && declared.ends_with(written);
             if (exact || local || qualified_suffix)
                 result.push_back(&entry);
         }
@@ -245,8 +257,8 @@ namespace {
                 && (tokens[position + 1U].kind == TokenKind::Dot
                     || tokens[position + 1U].kind == TokenKind::Scope)
                 && tokens[position + 2U].kind == TokenKind::Identifier) {
-                name += tokens[position + 1U].kind == TokenKind::Dot ? "." : "::";
-                name += tokens[position + 2U].text;
+                support::append_selected(name, tokens[position + 2U].text,
+                    tokens[position + 1U].kind == TokenKind::Scope);
                 position += 2U;
                 qualified = true;
             }
@@ -256,17 +268,21 @@ namespace {
                 reference.canonical_name = name;
             } else if (constructor_formals.contains(name)) {
                 reference.kind = SystemVerilogCoverageReferenceKind::ConstructorFormal;
-                reference.canonical_name = declaration.canonical_identity + "::" + name;
+                reference.canonical_name = coverage_member_identity(
+                    declaration.canonical_identity, name);
             } else if (sample_formals.contains(name)) {
                 reference.kind = SystemVerilogCoverageReferenceKind::SampleFormal;
-                reference.canonical_name = declaration.canonical_identity + "::sample::" + name;
+                reference.canonical_name = coverage_member_identity(
+                    declaration.canonical_identity, "sample", name);
             } else if (const auto found = coverpoints.find(name);
                 found != coverpoints.end()) {
                 reference.kind = SystemVerilogCoverageReferenceKind::Coverpoint;
-                reference.canonical_name = declaration.canonical_identity + "::" + name;
+                reference.canonical_name = coverage_member_identity(
+                    declaration.canonical_identity, name);
             } else if (owner_objects.contains(name)) {
                 reference.kind = SystemVerilogCoverageReferenceKind::OwnerObject;
-                reference.canonical_name = declaration.owner_identity + "::" + name;
+                reference.canonical_name = coverage_member_identity(
+                    declaration.owner_identity, name);
             } else {
                 diagnose(
                     diagnostics,
@@ -1223,7 +1239,7 @@ namespace {
         }
         for (const auto& property : declaration.properties) {
             auto candidates = find_covergroups(
-                entries, property.declaration.type.named_type, owner);
+                entries, property.declaration.type, owner);
             if (candidates.size() == 1U) {
                 add_instance(
                     design,
@@ -2128,7 +2144,8 @@ bool resolve_systemverilog_covergroups(
         const auto owner = unit_identity(unit);
         const auto objects = unit_objects(unit);
         for (auto& covergroup : unit.systemverilog_covergroups) {
-            add_entry(entries, covergroup, owner, unit.name, objects);
+            add_entry(entries, covergroup, owner,
+                support::scoped_name(unit.name), objects);
         }
         const auto library = unit.library.empty() ? std::string { "work" } : unit.library;
         for (auto& declaration : unit.systemverilog_classes) {
@@ -2153,7 +2170,7 @@ bool resolve_systemverilog_covergroups(
         const auto owner = unit_identity(unit);
         for (const auto& variable : unit.variables) {
             auto candidates = find_covergroups(
-                entries, variable.type.named_type, owner);
+                entries, variable.type, owner);
             if (fsim::support::trace_enabled(fsim::support::TraceChannel::sv_coverage)) {
                 fsim::support::trace(fsim::support::TraceChannel::sv_coverage,
                     "variable owner=" + owner + " name=" + variable.name

@@ -144,13 +144,15 @@ void VerilogParser::parse_parameter_overrides(
         || scoped_specialization_actual()
         // A packed array of a typedef name (`t[7:0]`, `p::t[3:0]`, 7.4.1).
         || (at(TokenKind::Identifier) && at(TokenKind::LeftBracket, 1)
-            && (packed_typedef_types_.contains(current().text)
+            && (packed_typedef_types_.contains(
+                    support::scoped_name(current().text))
                 || unit_type_parameter_names_.contains(current().text)))
         || (at(TokenKind::Identifier) && at(TokenKind::Scope, 1)
             && at(TokenKind::Identifier, 2) && at(TokenKind::LeftBracket, 3)
-            && (packed_typedef_types_.contains(
-                    current().text + "::" + current(2).text)
-                || packed_typedef_types_.contains(current(2).text)))
+            && (packed_typedef_types_.contains(support::ScopedName {
+                    { current().text, current(2).text } })
+                || packed_typedef_types_.contains(
+                    support::scoped_name(current(2).text))))
         // ... of another unit's package (26.3).
         || imported_packed_type_at(0U)
         // A std package class named alone (`weak_reference #(process)`):
@@ -1574,60 +1576,60 @@ Type VerilogParser::parse_named_type() {
   const auto source_order = systemverilog_source_order();
   const auto first =
       expect_identifier("SystemVerilog type name");
-  std::string name = first.text;
+  // The identifiers as written (IEEE 1800-2023 8.23, 26.3); an escaped
+  // identifier is one component whatever it contains (5.6.1).
+  support::ScopedName path = support::scoped_name(first.text);
   auto span = first.span;
-  // The identifier before the last `::` and the last identifier read.
-  std::string type_scope;
-  std::string last_component = first.text;
   while (match(TokenKind::Scope)) {
-    const bool standard_member = name == "std"
+    const bool standard_member = path.size() == 1U && path.first() == "std"
         && at(TokenKind::Identifier)
         && find_systemverilog_standard_package_declaration(
                standard_revision_, current().text) != nullptr;
     const auto selected = standard_member
         ? advance()
         : expect_identifier("package type name");
-    name += "::";
-    name += selected.text;
-    type_scope = std::exchange(last_component, selected.text);
+    path.components.push_back(selected.text);
     span = cover(span, selected.span);
   }
   // `$unit::t` names a type of this file's compilation-unit package (IEEE
   // 1800-2017 3.12.1).
-  if (name.starts_with("$unit::") && compilation_unit_package_) {
-    name = compilation_unit_package_->name
-        + name.substr(std::string_view { "$unit" }.size());
+  if (path.scoped() && path.first() == "$unit" && compilation_unit_package_) {
+    path.components.front() = compilation_unit_package_->name;
   }
   // A typedef of an enclosing procedural block (6.18). The declaration
   // has the typedef's type, the one its name selects (an aggregate's
   // nominal type, 6.22.1), not a copy with its own identity.
-  if (const auto local = block_typedef_types_.find(name);
-      local != block_typedef_types_.end() && !at(TokenKind::Hash)
-      && class_parse_depth_ == 0U) {
-    auto type = local->second;
-    type.named_type = name;
-    type.named_type_span = span;
-    type.systemverilog_source_order = source_order;
-    return type;
-  }
-  if (name == first.text) {
+  if (!path.scoped()) {
+    if (const auto local = block_typedef_types_.find(path.last());
+        local != block_typedef_types_.end() && !at(TokenKind::Hash)
+        && class_parse_depth_ == 0U) {
+      auto type = local->second;
+      set_named_type(type, path);
+      type.named_type_span = span;
+      type.systemverilog_source_order = source_order;
+      return type;
+    }
     note_wildcard_import_type_reference(first);
   }
+  const auto name = support::spelled(path);
   Type type{
       ValueDomain::Unknown,
       name,
       std::nullopt,
       false};
-  type.named_type = name;
+  set_named_type(type, path);
   type.named_type_span = span;
   type.systemverilog_source_order = source_order;
-  type.systemverilog_type_scope = type_scope;
-  const auto standard_name = name.starts_with("std::")
-      && name.find("::", 5U) == std::string::npos
-      ? std::string_view { name }.substr(5U)
-      : std::string_view { name };
-  const auto* standard_declaration
-      = find_systemverilog_standard_package_declaration(
+  if (path.scoped()) {
+    type.systemverilog_type_scope = path.components[path.size() - 2U];
+  }
+  // `std::x` or `x`: the name a std package member would have.
+  const auto standard_name = path.size() == 2U && path.first() == "std"
+      ? std::string_view { path.last() }
+      : path.scoped() ? std::string_view { } : std::string_view { path.last() };
+  const auto* standard_declaration = standard_name.empty()
+      ? nullptr
+      : find_systemverilog_standard_package_declaration(
           standard_revision_, standard_name);
   if (standard_declaration != nullptr
       && standard_declaration->kind
@@ -1641,7 +1643,7 @@ Type VerilogParser::parse_named_type() {
       // The name as written: `std::mailbox` selects the std class wherever
       // it is looked up; a bare `mailbox` binds a design type of that name
       // where one is visible (IEEE 1800-2023 26.7).
-      type.named_type = name;
+      set_named_type(type, path);
       type.domain = ValueDomain::Bit2;
       type.systemverilog_scalar = SystemVerilogScalarKind::Chandle;
       type.systemverilog_standard_class = standard_declaration->standard_class;
@@ -1675,9 +1677,9 @@ Type VerilogParser::parse_named_type() {
     while (at(TokenKind::Scope) && at(TokenKind::Identifier, 1)) {
       (void)advance();
       const auto member = advance();
-      type.named_type += "::" + member.text;
-      type.systemverilog_type_scope
-          = std::exchange(last_component, member.text);
+      type.systemverilog_type_scope = path.last();
+      path.components.push_back(member.text);
+      set_named_type(type, path);
       set_systemverilog_type_name(type, type.named_type);
       type.named_type_span = cover(type.named_type_span, member.span);
     }
@@ -1686,7 +1688,7 @@ Type VerilogParser::parse_named_type() {
   // stays the type's identity.
   if (!type.systemverilog_container
       && type.systemverilog_class_parameter_actuals.empty()) {
-    const auto known = packed_typedef_types_.find(type.named_type);
+    const auto known = packed_typedef_types_.find(named_type_name(type));
     if (known != packed_typedef_types_.end()
         && known->second.domain == ValueDomain::String
         && !known->second.systemverilog_container) {
@@ -1820,7 +1822,8 @@ void VerilogParser::parse_virtual_interface_declaration(
       || keyword("struct") || keyword("union") || keyword("enum")
       || is_named_type_reference_start()
       || (at(TokenKind::Identifier) && at(TokenKind::LeftBracket, 1)
-          && packed_typedef_types_.contains(current().text))
+          && packed_typedef_types_.contains(
+              support::scoped_name(current().text)))
       || imported_packed_type_at(0U);
 }
 
@@ -2261,12 +2264,12 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
                 != support::SystemVerilogStandardClass::process
             // A scoped type may name a package covergroup; one that names a
             // class parsed in this file constructs it.
-            && (named.find("::") == std::string::npos
+            && (!named_type_scoped(declaration_type)
                 || declaration_type.systemverilog_standard_class
                     != support::SystemVerilogStandardClass::none
                 || known_class_names_.contains(
-                    named.substr(named.rfind("::") + 2U))
-                || imported_member(named)
+                    named_type_name(declaration_type).last())
+                || imported_member(named_type_name(declaration_type))
                     == SystemVerilogPackageMember::class_type)
             && std::ranges::none_of(
                 unit.systemverilog_covergroups,

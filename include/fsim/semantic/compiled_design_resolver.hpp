@@ -425,8 +425,16 @@ public:
         const CompiledDeclarationPredicate& predicate = { },
         bool same_library_fallback = true) const;
 
+    /// `name` by its identifiers (`m`, `p::m`, `lib::p::m`, `C::m`; gate
+    /// BE R5). The string_view form names one identifier, never split.
     [[nodiscard]] CompiledDeclarationResolution
-    resolve_systemverilog(std::string_view name, ScopeId use_scope,
+    resolve_systemverilog(const support::ScopedName& name, ScopeId use_scope,
+        const CompiledDeclarationPredicate& predicate = { },
+        bool same_library_fallback = true,
+        std::optional<ScopeId> stop_scope = std::nullopt,
+        std::uint64_t source_order = 0U) const;
+    [[nodiscard]] CompiledDeclarationResolution
+    resolve_systemverilog(std::string_view identifier, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { },
         bool same_library_fallback = true,
         std::optional<ScopeId> stop_scope = std::nullopt,
@@ -441,19 +449,38 @@ public:
         // The interface type bound to a generic `interface` port, which
         // the port declaration itself does not name (IEEE 1800-2017 25.4).
         std::string_view generic_interface = { }) const;
+    /// The same for a receiver already bound to its declaration (an
+    /// interface port, a virtual interface variable or property), through
+    /// the nested interface instances `steps` names in turn (`vif.sub.f`,
+    /// IEEE 1800-2023 25.3, 25.9; gate BE R5).
+    [[nodiscard]] CompiledDeclarationResolution
+    resolve_systemverilog_interface_member(DeclarationId receiver,
+        std::span<const std::string> steps, std::string_view member,
+        const CompiledDeclarationPredicate& predicate = { },
+        std::string_view generic_interface = { }) const;
 
     /// Resolve the constant-expression declaration classes with their shared
     /// semantic rank: enumeration literals hide parameters/localparams;
     /// duplicate declarations at the winning rank remain ambiguous.
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_constant(
-        std::string_view name, ScopeId use_scope,
+        const support::ScopedName& name, ScopeId use_scope,
+        bool same_library_fallback = false,
+        std::uint64_t source_order = 0U) const;
+    [[nodiscard]] CompiledDeclarationResolution
+    resolve_systemverilog_constant(
+        std::string_view identifier, ScopeId use_scope,
         bool same_library_fallback = false,
         std::uint64_t source_order = 0U) const;
 
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_named_type(
-        std::string_view name, ScopeId use_scope,
+        const support::ScopedName& name, ScopeId use_scope,
+        bool same_library_fallback = true,
+        std::uint64_t source_order = 0U) const;
+    [[nodiscard]] CompiledDeclarationResolution
+    resolve_systemverilog_named_type(
+        std::string_view identifier, ScopeId use_scope,
         bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
 
@@ -543,12 +570,12 @@ public:
     struct DependentClassScope {
         const sv::ClassDeclaration* bound { };
         const sv::ClassDeclaration* scope { };
-        std::string_view member;
+        std::string member;
         sv::TypeReference owner;
     };
     [[nodiscard]] std::optional<DependentClassScope>
     systemverilog_dependent_class_scope(DeclarationId formal,
-        std::string_view spelling, std::uint64_t source_order,
+        const support::ScopedName& path, std::uint64_t source_order,
         ScopeId use_scope, std::string_view reader) const;
 
     /// The declared type `declared` (at `declared_scope`) of a member of
@@ -638,6 +665,11 @@ public:
 
     /// Resolve a package member through the package's explicit export graph.
     /// Direct declarations hide re-exported declarations of the same name.
+    /// `package`: `p`, or `lib::p` as analysis bound it (gate BE R5).
+    [[nodiscard]] CompiledDeclarationResolution
+    resolve_systemverilog_package_member(std::string_view library,
+        const support::ScopedName& package, std::string_view member,
+        const CompiledDeclarationPredicate& predicate = { }) const;
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_package_member(std::string_view library,
         std::string_view package, std::string_view member,
@@ -647,8 +679,14 @@ public:
     /// package-qualified, import, and re-export ordering as declarations.
     [[nodiscard]] CompiledSystemVerilogLetResolution
     resolve_systemverilog_let(
-        std::string_view name, ScopeId use_scope) const;
+        const support::ScopedName& name, ScopeId use_scope) const;
+    [[nodiscard]] CompiledSystemVerilogLetResolution
+    resolve_systemverilog_let(
+        std::string_view identifier, ScopeId use_scope) const;
 
+    [[nodiscard]] CompiledSystemVerilogLetResolution
+    resolve_systemverilog_package_let(std::string_view library,
+        const support::ScopedName& package, std::string_view member) const;
     [[nodiscard]] CompiledSystemVerilogLetResolution
     resolve_systemverilog_package_let(std::string_view library,
         std::string_view package, std::string_view member) const;
@@ -656,10 +694,17 @@ public:
     /// Resolve class names with the same lexical/import/package-export
     /// precedence as ordinary SystemVerilog declarations.
     [[nodiscard]] CompiledSystemVerilogClassResolution
-    resolve_systemverilog_class(std::string_view name, ScopeId use_scope,
+    resolve_systemverilog_class(const support::ScopedName& name, ScopeId use_scope,
+        bool same_library_fallback = true,
+        std::uint64_t source_order = 0U) const;
+    [[nodiscard]] CompiledSystemVerilogClassResolution
+    resolve_systemverilog_class(std::string_view identifier, ScopeId use_scope,
         bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
 
+    [[nodiscard]] CompiledSystemVerilogClassResolution
+    resolve_systemverilog_package_class(std::string_view library,
+        const support::ScopedName& package, std::string_view member) const;
     [[nodiscard]] CompiledSystemVerilogClassResolution
     resolve_systemverilog_package_class(std::string_view library,
         std::string_view package, std::string_view member) const;
@@ -778,6 +823,9 @@ public:
     [[nodiscard]] bool vhdl_procedure_is_time_free(
         DeclarationId procedure) const;
 
+    [[nodiscard]] std::optional<CompiledUnitView>
+    find_systemverilog_package(std::string_view library,
+        const support::ScopedName& package) const;
     [[nodiscard]] std::optional<CompiledUnitView>
     find_systemverilog_package(std::string_view library,
         std::string_view name) const;

@@ -387,12 +387,14 @@ void apply_container_aggregate_member(
     const bool signed_index,
     const bool linear_index,
     const std::span<const std::uint32_t> members,
-    const PackedLogic4& value,
+    const PackedLogic4& written,
     const ProcessId process,
-    const InstructionIndex instruction)
+    const InstructionIndex instruction,
+    const PackedLogic4* const base,
+    const DynamicPartIndex* const selection)
 {
     if (target.type.element_kind != ContainerElementKind::Aggregate
-        || members.empty()) {
+        || members.empty() || (selection != nullptr && base == nullptr)) {
         container_error(
             process, instruction,
             "aggregate member write requires an unpacked aggregate container");
@@ -462,6 +464,12 @@ void apply_container_aggregate_member(
         }
         selected = &selected->nested_elements[member];
     }
+    // A part of the packed leaf: the rest keeps the leaf's current bits.
+    const auto value = selection != nullptr && selected->type.fixed
+            && selected->elements.size() == 1U
+        ? dynamic_part_insert_value(
+              selected->elements.front(), written, *base, *selection)
+        : written;
     if (!selected->type.fixed || selected->elements.size() != 1U
         || value.width() != selected->type.element_width
         || value.is_logic9()

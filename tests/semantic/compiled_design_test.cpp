@@ -3590,8 +3590,11 @@ void test_compiled_systemverilog_resolver_exports_and_lets()
                        "VALUE", consumer_scope, false)
                .unique()
         == value);
+    // A name written with `::` by its identifiers (gate BE R5); a string
+    // is one identifier.
     assert(resolver.resolve_systemverilog_constant(
-                       "exported_values::VALUE", consumer_scope, false)
+                       fsim::support::ScopedName { { "exported_values", "VALUE" } },
+                       consumer_scope, false)
                .unique()
         == value);
     const auto resolved_let = resolver.resolve_systemverilog_let(
@@ -3600,7 +3603,8 @@ void test_compiled_systemverilog_resolver_exports_and_lets()
     assert(resolved_let.unique() != nullptr);
     assert(resolved_let.unique()->expression == let_expression);
     const auto qualified_let = resolver.resolve_systemverilog_let(
-        "exported_values::increment", consumer_scope);
+        fsim::support::ScopedName { { "exported_values", "increment" } },
+        consumer_scope);
     assert(qualified_let.status == CompiledResolutionStatus::unique);
     assert(qualified_let.unique() == resolved_let.unique());
 }

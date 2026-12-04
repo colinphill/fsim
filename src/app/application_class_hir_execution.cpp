@@ -842,9 +842,11 @@ SystemVerilogClassHirExecution::static_property_selection(
     std::string_view owner;
     if (shared != nullptr) {
         owner = shared->owner_identity;
-    } else if (const auto separator = identity.rfind("::");
-        separator != std::string_view::npos) {
-        owner = identity.substr(0U, separator);
+    } else {
+        // The class of the member the marker names (gate BE R5: its
+        // marker_member, never a split identity).
+        owner = semantic::sv::member_owner_identity(
+            identity, selection.marker_member);
     }
     StaticPropertySelection result;
     result.specialization
@@ -916,7 +918,6 @@ semantic::TypeId SystemVerilogClassHirExecution::named_type_target(
     const semantic::sv::TypeReference& type,
     const semantic::ScopeId scope) const
 {
-    const auto& spelling = type.target.spelling;
     if (semantics_ == nullptr || !scope.valid()
         || scope.value() >= semantics_->scopes().size()
         || type.target.target.valid() || !type.names_type()
@@ -931,7 +932,8 @@ semantic::TypeId SystemVerilogClassHirExecution::named_type_target(
     }
     return systemverilog_hir_detail::find_systemverilog_hir_type(*semantics_,
         hir_, *model_symbols_, scope,
-        systemverilog_hir_detail::systemverilog_type_name(spelling),
+        systemverilog_hir_detail::systemverilog_type_name(
+            systemverilog_hir_detail::systemverilog_type_reference_name(type)),
         type.source_order);
 }
 
@@ -2486,6 +2488,10 @@ SystemVerilogClassHirExecution::hir_index() const
         for (const auto member : candidate.member_declarations) {
             index.class_members.insert(member.value());
         }
+        for (const auto& method : candidate.methods) {
+            index.method_names_by_identity.try_emplace(
+                method.canonical_identity, method.name);
+        }
         index.class_scopes.insert(candidate.scope.value());
     }
     for (const auto& candidate : hir_.declarations()) {
@@ -2962,10 +2968,13 @@ SystemVerilogClassHirExecution::method(
         // A method of an implemented interface class (IEEE 1800-2017 8.26)
         // is not inherited through the base chain; the object's class
         // provides it under the same name.
-        const auto separator = canonical_identity.rfind("::");
-        const auto name = separator == std::string_view::npos
-            ? canonical_identity
-            : canonical_identity.substr(separator + 2U);
+        // The method's own identifier (gate BE R5: from the class HIR,
+        // never a split identity).
+        const auto& names = hir_index().method_names_by_identity;
+        const auto named = names.find(canonical_identity);
+        const auto name = named == names.end()
+            ? std::string_view { canonical_identity }
+            : named->second;
         current = specialization(object.specialization_identity);
         while (current != nullptr && requested == nullptr) {
             for (const auto& candidate : current->methods) {
@@ -3373,7 +3382,8 @@ SystemVerilogClassHirExecution::invoke_package_function(
     semantic::sv::SpecializedClassMethod method;
     method.declaration = selected->id;
     method.name = selected->name;
-    method.canonical_identity = package->name + "::" + selected->name;
+    method.canonical_identity
+        = support::member_identity(package->name, selected->name);
     method.owner_identity = package->name;
     method.kind = semantic::sv::ClassMethodKind::function;
     method.return_type = selected->callable->return_type;
@@ -5975,7 +5985,8 @@ SystemVerilogClassHirExecution::evaluate_typed_actual(
                 }
                 semantic::sv::TypeReference actual_type;
                 actual_type.target.target = *value->nominal_type_target;
-                actual_type.target.spelling = value->nominal_type;
+                semantic::sv::set_type_target_path(actual_type,
+                    semantic::sv::nominal_path(*value, value->nominal_type));
                 const auto* actual_definition
                     = call_aggregate_definition(actual_type);
                 if (actual_definition == nullptr
@@ -6589,7 +6600,8 @@ SystemVerilogClassHirExecution::evaluate_packed(
             const auto dot = value->text.find('.');
             if (dot != std::string::npos
                 && value->text.find('.', dot + 1U) == std::string::npos
-                && value->text.find("::") == std::string::npos
+                && !(value->referenced_name
+                    && !value->referenced_name->components.empty())
                 && handle != 0U && read_owner_parameter_) {
                 const auto unit_name
                     = std::string_view { value->text }.substr(0U, dot);
@@ -6651,11 +6663,13 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 } else {
                     qualified_literal_declaration.reset();
                 }
-            } else if (const auto separator = value->text.rfind("::");
-                separator != std::string::npos) {
-                // A package-qualified literal names the same literal.
-                literal_name = std::string_view { value->text }.substr(
-                    separator + 2U);
+            } else if (value->referenced_name
+                && !value->referenced_name->components.empty()
+                && !value->referenced_name->selects_member) {
+                // A package-qualified literal names the same literal: the
+                // name's own identifier (gate BE R5).
+                literal_name
+                    = value->referenced_name->components.back().spelling;
             }
             std::optional<runtime::PackedLogic4> literal_value;
             std::size_t matches { };
@@ -12037,7 +12051,8 @@ void SystemVerilogClassHirExecution::invoke_constructor_impl(
             || initializer->kind == ExpressionKind::string_literal) {
             continue;
         }
-        const auto identity = property.owner_identity + "::" + property.name;
+        const auto identity
+            = support::member_identity(property.owner_identity, property.name);
         if (is_string(property.type)) {
             const auto text = evaluate_string(
                 *property.initializer, strings, handle);
@@ -12076,11 +12091,11 @@ bool SystemVerilogClassHirExecution::invoke_constructor(
     if (selected == nullptr)
         return false;
     ++invocations_;
-    ++invocation_sites_[std::string { specialization_identity } + "::new via "
-        + census_scope_];
+    ++invocation_sites_[support::member_identity(specialization_identity, "new")
+        + " via " + census_scope_];
     const ExecutionContextGuard context_guard { report_process_,
         report_process, active_hierarchy_,
-        std::string { specialization_identity } + "::new" };
+        support::member_identity(specialization_identity, "new") };
     invoke_constructor_impl(
         *selected, handle, actuals, string_actuals, actual_names);
     return true;

@@ -527,6 +527,18 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             // (KOp::vital_check, vital_memory); the load file is a string
             // register.
             write = op.destination;
+            if constexpr (std::is_same_v<T, VitalTimingCheck>) {
+                // A run-time CheckEnabled actual.
+                if (op.check_enabled_register) {
+                    reads.push_back(*op.check_enabled_register);
+                }
+                // Run-time limit actuals.
+                for (const auto& limit : op.limit_registers) {
+                    if (limit) {
+                        reads.push_back(*limit);
+                    }
+                }
+            }
         } else if constexpr (std::is_same_v<T, VhdlAssertApi>) {
             // KOp::vhdl_assert: the level and enable operands, and the
             // query's result or SetVhdlAssertFormat's Valid (one kind

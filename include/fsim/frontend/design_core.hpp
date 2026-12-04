@@ -9,11 +9,11 @@
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/gate_driver.hpp"
 #include "fsim/support/rare_vector.hpp"
+#include "fsim/support/scoped_name.hpp"
 #include "fsim/support/sva_marker.hpp"
 #include "fsim/support/systemverilog_builtin_type.hpp"
 #include "fsim/support/vhdl_entity_class.hpp"
 #include "fsim/support/uvm_role.hpp"
-#include "fsim/support/vhdl_formal_conversion.hpp"
 #include "fsim/support/vhdl_operator.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -219,6 +219,12 @@ struct Expression {
     // the member, or the class itself for a constructor or $cast; empty for
     // every other marker and for a built-in or library intrinsic payload.
     std::string marker_owner;
+    // The member's own identifier a class-member marker (sv_property,
+    // sv_static_property, sv_container_property, sv_method,
+    // sv_static_method, ...) names; marker_argument spells its identity for
+    // display and lookup by identity. Readers take the member from here,
+    // never by splitting marker_argument (gate BE R5). Empty otherwise.
+    std::string marker_member;
     // The signature after the prefix of a VHDL attribute name
     // `f [t return r]'a` (IEEE 1076-2019 8.6): it selects one of the
     // overloaded subprograms or enumeration literals the prefix names.
@@ -261,6 +267,59 @@ struct Expression {
         return kind != ExpressionKind::Invalid;
     }
 };
+
+// The part of a name written with `::` (`p::C::x` of `p::C::x.m`), as
+// identifiers: every component up to the last one `::` precedes, or the
+// first alone when none is scoped; the one identifier a simple name is
+// (gate BE R5). Readers take the parts from here, never from text.
+[[nodiscard]] inline support::ScopedName expression_scope_path(
+    const Expression& expression)
+{
+    const auto& components = expression.name_components;
+    if (components.empty()) {
+        return expression.text.empty()
+            ? support::ScopedName {}
+            : support::scoped_name(expression.text);
+    }
+    std::size_t end = 1U;
+    for (std::size_t position = 1U; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            end = position + 1U;
+        }
+    }
+    support::ScopedName result;
+    result.components.reserve(end);
+    for (std::size_t position = 0U; position < end; ++position) {
+        result.components.push_back(components[position].name);
+    }
+    return result;
+}
+
+// Whether the name was written with `::`.
+[[nodiscard]] inline bool expression_scoped(const Expression& expression)
+{
+    for (const auto& component : expression.name_components) {
+        if (component.scoped) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Name an identifier expression `path` (`p::x`, or `x` alone): text spells
+// it and name_components holds its identifiers (gate BE R5).
+inline void set_expression_scoped_name(
+    Expression& expression, const support::ScopedName& path)
+{
+    expression.text = support::spelled(path);
+    expression.name_components.clear();
+    if (path.scoped()) {
+        for (std::size_t position = 0U; position < path.size(); ++position) {
+            expression.name_components.push_back(
+                { path.components[position], position != 0U });
+        }
+    }
+}
 
 /// The synthesized kind of aggregate choice `index`; `none` for a choice
 /// written in the source.
@@ -788,8 +847,9 @@ struct Type {
     std::vector<PackedRangeExpression> systemverilog_named_type_dimensions;
     // The packed typedef the parser expanded packed dimensions over
     // (`nib_t [1:0]`, 7.4.1): the dimensions are already composed into this
-    // type, and the name is kept for the VPI typespec chain (37.25).
-    std::string systemverilog_packed_over;
+    // type, and the name is kept for the VPI typespec chain (37.25); its
+    // identifiers (`t`, `p::t`).
+    support::ScopedName systemverilog_packed_over;
     // The unpacked dimensions of an interface port array (`a_if p [N]`),
     // whose elements bind to the connected interface array's elements.
     std::vector<PackedRangeExpression> systemverilog_interface_array_dimensions;
@@ -802,10 +862,18 @@ struct Type {
     // qualification is retained verbatim (for example `values::word_t`) until
     // elaboration resolves the alias in the owning specialization.
     std::string named_type;
+    // The identifiers of named_type when it has more than one: written with
+    // `::` (`p::t`, `C::D::t`; IEEE 1800-2023 8.23, 26.3) or an identity the
+    // frontend composed (`lib::pkg::C::t`), in order. Empty for a type named
+    // by one identifier. Readers take the parts from here, never by
+    // splitting named_type; set both through set_named_type (gate BE R5).
+    support::RareVector<std::string> named_type_path;
     SourceSpan named_type_span;
     // The type name of an enumeration's base (`enum T {...}`); the
     // enumeration itself stays anonymous (IEEE 1800-2017 6.19).
-    std::string systemverilog_enum_base_type;
+    // The identifiers of the enumeration's named base type (`t`, `p::t`;
+    // IEEE 1800-2023 6.19), resolved where the type is used.
+    support::ScopedName systemverilog_enum_base_type;
     // Non-empty for a nominal VHDL type declaration. The identity follows
     // copied/imported type views and is intentionally distinct from spelling,
     // so two equally sized enumeration types never become assignment
@@ -914,6 +982,10 @@ struct Type {
     // Resolved SystemVerilog class handles are nullable and never host pointers.
     std::string systemverilog_class_name;
     std::string systemverilog_class_declaration;
+    // systemverilog_class_declaration's identifiers (library, unit or
+    // package, enclosing classes, class); set both through
+    // set_class_declaration (gate BE R5).
+    support::RareVector<std::string> systemverilog_class_declaration_path;
     // A virtual-interface variable is a nullable handle to one interface
     // instance, optionally restricted to a named modport view.
     bool systemverilog_virtual_interface { };
@@ -945,6 +1017,71 @@ struct Type {
 
     [[nodiscard]] std::optional<std::uint64_t> width() const noexcept;
 };
+
+// The name of a named type as its identifiers (gate BE R5): named_type_path,
+// else the one identifier named_type is. Empty for a type with no name.
+[[nodiscard]] inline support::ScopedName named_type_name(const Type& type)
+{
+    if (!type.named_type_path.empty()) {
+        return { { type.named_type_path.begin(), type.named_type_path.end() } };
+    }
+    if (type.named_type.empty()) {
+        return { };
+    }
+    return support::scoped_name(type.named_type);
+}
+
+// Name a type: named_type spells `name`, named_type_path holds its
+// identifiers when it has more than one (gate BE R5).
+inline void set_named_type(Type& type, const support::ScopedName& name)
+{
+    type.named_type = support::spelled(name);
+    if (name.scoped()) {
+        type.named_type_path = support::RareVector<std::string> {
+            std::vector<std::string> { name.components } };
+    } else {
+        type.named_type_path.clear();
+    }
+}
+
+// The callable's own identifier: the last of a class-qualified name
+// (`f` of `C::f`), else its name.
+template <typename Callable>
+[[nodiscard]] const std::string& callable_own_name(const Callable& callable)
+{
+    return callable.name_path.empty() ? callable.name
+                                      : callable.name_path.last();
+}
+
+// The identity of the class a handle type names, as identifiers; empty for
+// a type that names no class (gate BE R5).
+[[nodiscard]] inline support::ScopedName class_declaration_path(
+    const Type& type)
+{
+    return { { type.systemverilog_class_declaration_path.begin(),
+        type.systemverilog_class_declaration_path.end() } };
+}
+
+// Record the class a handle type names (its identity as identifiers).
+inline void set_class_declaration(
+    Type& type, const support::ScopedName& identity)
+{
+    type.systemverilog_class_declaration = support::spelled(identity);
+    if (identity.empty()) {
+        type.systemverilog_class_declaration_path.clear();
+    } else {
+        type.systemverilog_class_declaration_path
+            = support::RareVector<std::string> {
+                  std::vector<std::string> { identity.components } };
+    }
+}
+
+// Whether a named type was written with `::` or names one through an
+// identity (more than one identifier).
+[[nodiscard]] inline bool named_type_scoped(const Type& type) noexcept
+{
+    return !type.named_type_path.empty();
+}
 
 // Makes `type` the SystemVerilog built-in data type `kind` (IEEE 1800-2023
 // 6.11-6.17): the keyword spelling and the kind together.
@@ -1223,6 +1360,9 @@ struct TypeAliasDeclaration {
     // It is kept as a subtype of INTEGER or REAL for execution but declares
     // a distinct type (IEEE 1076-2008 5.2.3).
     bool vhdl_scalar_type { };
+    // The implicit range record type the parser declares for `R'RECORD`
+    // (IEEE 1076-2019 5.3.3.2).
+    bool vhdl_range_record { };
     // A VHDL full type declaration completing an incomplete one (5.4.2):
     // the incomplete declaration's span (the type is declared from there).
     std::optional<SourceSpan> vhdl_incomplete_span { };
@@ -1231,6 +1371,10 @@ struct TypeAliasDeclaration {
     // basic identifier in its written case), else empty; the parser sets it
     // from the declaration's own name token (IEEE 1076-2019 15.4).
     std::string vhdl_spelling { };
+    // SystemVerilog nettype: the identifiers of the resolution function
+    // (`f`, `p::f`; a package's own `f` is `p::f`), which
+    // systemverilog_resolution_function spells (gate BE R5).
+    support::ScopedName systemverilog_resolution_function_path { };
 };
 
 // The signature of a subprogram alias, `[t1, t2 return r]` (IEEE
@@ -1306,8 +1450,6 @@ struct SignalDeclaration {
     // A VHDL-2019 variable port, a reference to a shared variable (IEEE
     // 1076-2019 6.5.6.3).
     bool vhdl_variable_port { };
-    // The implicit signal of a port map formal part f(s) (6.5.7.1).
-    bool vhdl_formal_conversion_signal { };
 
     SignalDeclaration() = default;
     SignalDeclaration(
@@ -2167,11 +2309,6 @@ struct Statement {
     // Canonical source label when the language permits a labeled statement.
     // Concurrent VHDL assertions use this for stable process/debug naming.
     std::string label;
-    // Whether the statement is one the front end made for a port
-    // association with a conversion function.
-    support::VhdlFormalConversion formal_conversion {
-        support::VhdlFormalConversion::none
-    };
 
     AssignmentKind assignment_kind { AssignmentKind::Blocking };
     Expression target;
@@ -2569,6 +2706,10 @@ struct Process {
 /// bodies for constant evaluation and executable SimIR subroutines.
 struct FunctionDeclaration {
     std::string name;
+    // The identifiers of a class-qualified name (`C::f`, `C::D::new`, IEEE
+    // 1800-2023 8.24), which name spells; empty for an unqualified name.
+    // Readers take the parts from here (gate BE R5).
+    support::ScopedName name_path;
     Type return_type;
     // VHDL-2019 permits `return identifier of type_mark`. The identifier
     // denotes an implicit subtype whose constraint comes from each call
@@ -2656,6 +2797,10 @@ struct TaskArgument {
 /// controls and nonsuspending static or implicit-lifetime task bodies.
 struct TaskDeclaration {
     std::string name;
+    // The identifiers of a class-qualified name (`C::f`, `C::D::new`, IEEE
+    // 1800-2023 8.24), which name spells; empty for an unqualified name.
+    // Readers take the parts from here (gate BE R5).
+    support::ScopedName name_path;
     std::vector<TaskArgument> arguments;
     std::vector<TypeAliasDeclaration> type_aliases;
     std::vector<VariableDeclaration> variables;
@@ -2705,6 +2850,10 @@ struct SystemVerilogClassParameterActual {
 
 struct SystemVerilogClassBase {
     std::string name;
+    // name as its identifiers (`p::B`, `C::N`), and declaration_identity's
+    // once resolved (gate BE R5).
+    support::ScopedName name_path;
+    support::ScopedName declaration_path;
     std::vector<SystemVerilogClassParameterActual> parameter_actuals;
     // The arguments of `extends B(args)`, passed to the base constructor
     // (IEEE 1800-2023 8.17), in source order; the VPI extends object lists
@@ -2717,6 +2866,32 @@ struct SystemVerilogClassBase {
     // identity, not a source-level selected-name spelling.
     std::string declaration_identity;
 };
+
+// The written name of a base class as identifiers (gate BE R5).
+[[nodiscard]] inline support::ScopedName class_base_name(
+    const SystemVerilogClassBase& base)
+{
+    if (!base.name_path.empty() || base.name.empty()) {
+        return base.name_path;
+    }
+    return support::scoped_name(base.name);
+}
+
+// Name a base class (`B`, `p::B`): name spells `path`.
+inline void set_class_base_name(
+    SystemVerilogClassBase& base, support::ScopedName path)
+{
+    base.name = support::spelled(path);
+    base.name_path = std::move(path);
+}
+
+// The class a base names, once resolved: declaration_identity spells it.
+inline void set_class_base_declaration(
+    SystemVerilogClassBase& base, support::ScopedName identity)
+{
+    base.declaration_identity = support::spelled(identity);
+    base.declaration_path = std::move(identity);
+}
 
 struct SystemVerilogClassProperty {
     VariableDeclaration declaration;
@@ -2740,7 +2915,14 @@ struct SystemVerilogClassProperty {
 /// semantic analysis.
 struct SystemVerilogClassMethod {
     std::string name;
+    // The identifiers of a class-qualified name (`C::f`, `C::D::new`, IEEE
+    // 1800-2023 8.24), which name spells; empty for an unqualified name.
+    // Readers take the parts from here (gate BE R5).
+    support::ScopedName name_path;
     std::string canonical_identity;
+    // canonical_identity as identifiers: the class's, then the method's
+    // name (gate BE R5).
+    support::ScopedName identity_path;
     std::string library;
     std::string compilation_unit_identity;
     StandardRevision standard_revision {
@@ -2770,6 +2952,8 @@ struct SystemVerilogClassMethod {
 struct SystemVerilogClassConstraint {
     std::string name;
     std::string canonical_identity;
+    // canonical_identity as identifiers (gate BE R5).
+    support::ScopedName identity_path;
     std::vector<Expression> expressions;
     SystemVerilogClassVisibility visibility { SystemVerilogClassVisibility::Public };
     bool is_static { };

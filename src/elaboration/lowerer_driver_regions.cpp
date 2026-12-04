@@ -126,8 +126,19 @@ collect_driver_regions(
               }
           } else if constexpr (
               std::is_same_v<OperationType, VitalTimingCheck>) {
-              if (value.trigger_signal)
-                  whole(*value.trigger_signal);
+              // A Trigger element actual drives that element (the
+              // longest static prefix of the actual, IEEE 1076-2008
+              // 14.7.2).
+              if (value.trigger_signal) {
+                  if (value.trigger_selection) {
+                      result.push_back(Process::DriverRegion{
+                          *value.trigger_signal,
+                          value.trigger_selection->offset,
+                          value.trigger_selection->width, false});
+                  } else {
+                      whole(*value.trigger_signal);
+                  }
+              }
           } else if constexpr (std::is_same_v<OperationType, VitalDelay>) {
               // A call on one element of a bus drives that element.
               const auto drive = [&](const SignalId signal) {

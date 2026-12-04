@@ -3,6 +3,7 @@
 
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -50,36 +51,44 @@ inline constexpr std::array<char, 5U> vital_default_result_map_values {
             || entry->name == Name::std_ulogic_vector);
 }
 
-// The simple name of the enumeration literal a name expression denotes.
-[[nodiscard]] inline std::optional<std::string_view> vital_literal_name(
-    const semantic::vhdl::Expression& expression)
+// The static values of the VITAL enumeration types, decoded from the
+// position a static expression of the type has (its value, IEEE 1076-2008
+// 5.2.2.1, 9.4), never from how the actual is spelled: a constant
+// (`constant L : VitalTableSymbolType := '0'`) and a literal decode alike.
+
+// VitalTableSymbolType's literals in declaration order (IEEE 1076.4-2000
+// VITAL_Timing; src/vhdl/vital/*/vital_timing.vhdl). VitalEdgeSymbolType
+// ('/' to '*'), VitalStateSymbolType ('/' to 'S') and VitalTruthSymbolType
+// ('X' to 'Z') are its subtypes, so their values have these positions too.
+inline constexpr std::string_view vital_table_symbols {
+    "/\\PNrfpnRF^vEAD*X01-BZS"
+};
+[[nodiscard]] constexpr std::optional<char> vital_table_symbol(
+    const std::optional<std::int64_t> position) noexcept
 {
-    if (expression.kind != semantic::vhdl::ExpressionKind::name) {
+    if (!position || *position < 0
+        || *position >= static_cast<std::int64_t>(vital_table_symbols.size())) {
         return std::nullopt;
     }
-    auto name = std::string_view { expression.text };
-    return vital_simple_name(name);
+    return vital_table_symbols[static_cast<std::size_t>(*position)];
 }
 
-// The assertion severity a STD.STANDARD.SEVERITY_LEVEL literal names.
-[[nodiscard]] inline std::optional<runtime::simir::AssertionSeverity>
-vital_severity(const semantic::vhdl::Expression& expression)
+// The assertion severity of a STD.STANDARD.SEVERITY_LEVEL value: NOTE,
+// WARNING, ERROR, FAILURE in declaration order (16.3).
+[[nodiscard]] constexpr std::optional<runtime::simir::AssertionSeverity>
+vital_severity(const std::optional<std::int64_t> position) noexcept
 {
     using runtime::simir::AssertionSeverity;
-    const auto name = vital_literal_name(expression);
-    if (!name) {
+    if (!position) {
         return std::nullopt;
     }
-    for (const auto& [literal, severity] :
-        { std::pair { "note", AssertionSeverity::note },
-            std::pair { "warning", AssertionSeverity::warning },
-            std::pair { "error", AssertionSeverity::error },
-            std::pair { "failure", AssertionSeverity::failure } }) {
-        if (elaboration_detail::equal_ignoring_ascii_case(*name, literal)) {
-            return severity;
-        }
+    switch (*position) {
+    case 0: return AssertionSeverity::note;
+    case 1: return AssertionSeverity::warning;
+    case 2: return AssertionSeverity::error;
+    case 3: return AssertionSeverity::failure;
+    default: return std::nullopt;
     }
-    return std::nullopt;
 }
 
 } // namespace fsim::elaboration::vital_detail

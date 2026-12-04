@@ -1037,6 +1037,8 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::vital_memory:
             case KOp::host_attribute:
             case KOp::vhdl_assert:
+            // A format writes a string (u_aware only as StrOp::format).
+            case KOp::str:
             // Wide registers hold their own 'U' masks.
             case KOp::wide_load:
             case KOp::wide_copy:
@@ -2289,21 +2291,56 @@ void Interpreter::Impl::StaticKernel::run_vital_check(
     try {
         // The test, reference and trigger signals are host signals (the
         // planner's VITAL rule): their values and events are the host's.
-        step = step_vital_timing_check(operation, state,
-            impl_.vital_timing_inputs(operation), now, delta);
+        auto inputs = impl_.vital_timing_inputs(operation);
+        if (operation.check_enabled_register) {
+            // CheckEnabled as the member computed it for this call.
+            if (*operation.check_enabled_register
+                >= member.registers.size()) {
+                fail(member_index, pc, "invalid register ID");
+            }
+            inputs.check_enabled
+                = member.registers[*operation.check_enabled_register].get(0)
+                == Logic4::one;
+        }
+        // The limits the member computed for this call.
+        for (std::size_t slot { }; slot < operation.limit_registers.size();
+             ++slot) {
+            if (const auto limit = operation.limit_registers[slot]) {
+                if (*limit >= member.registers.size()) {
+                    fail(member_index, pc, "invalid register ID");
+                }
+                if (!inputs.limits) {
+                    inputs.limits = operation.limits;
+                }
+                (*inputs.limits)[slot] = member.registers[*limit]
+                                             .known_signed_value()
+                                             .value_or(0);
+            }
+        }
+        step = step_vital_timing_check(operation, state, inputs, now, delta,
+            impl_.time_format.resolution_femtoseconds);
     } catch (const std::invalid_argument& error) {
         fail(member_index, pc, error.what());
     }
     if (step.trigger_value) {
+        // A transport transaction of the process's driver of Trigger, as
+        // the interpreter makes it (execute_vital_timing_check).
         PackedLogic4 trigger(1U);
         trigger.fill(*step.trigger_value);
-        impl_.schedule_delayed_update(DelayedUpdateKind::whole, member.process,
-            *operation.trigger_signal, std::move(trigger), { }, 0U,
-            step.trigger_delay);
+        std::vector<ProjectedWaveformValue> elements;
+        elements.push_back({ std::move(trigger), step.trigger_delay });
+        projected_write(member_index, pc, *operation.trigger_signal, elements,
+            operation.trigger_selection
+                ? std::optional<std::uint32_t> {
+                      operation.trigger_selection->offset }
+                : std::nullopt,
+            0U, ProjectedDelayMode::transport);
     }
-    if (step.report && impl_.report_hook) {
-        impl_.report_hook(member.process, operation.message, operation.severity,
-            operation.source, now, delta);
+    if (impl_.report_hook) {
+        for (const auto& message : step.messages) {
+            impl_.report_hook(member.process, message, operation.severity,
+                operation.source, now, delta);
+        }
     }
     PackedLogic4 result(1U);
     result.fill(step.result);
@@ -4026,12 +4063,25 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
         const auto& slot = slots_[resolved];
         const auto* planes = arena_.data() + slot.offset;
         const auto words = static_cast<std::uint32_t>(inst.imm_a);
+        // Sub 0 reads the field of the slot from bit inst.offset (a wide
+        // element read in place, 0 for the whole slot).
+        const auto field_word = [&](const std::uint64_t plane,
+                                    const std::uint32_t chunk) {
+            const auto bit = std::uint64_t { inst.offset } + 64U * chunk;
+            const auto word = static_cast<std::uint32_t>(bit / 64U);
+            const auto shift = static_cast<std::uint32_t>(bit % 64U);
+            auto value = planes[plane * words + word] >> shift;
+            if (shift != 0U && shift + chunk_width(chunk) > 64U) {
+                value |= planes[plane * words + word + 1U] << (64U - shift);
+            }
+            return value;
+        };
         for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
             const auto m = kw::mask(chunk_width(chunk));
             switch (inst.sub) {
             case 0U:
-                registers[inst.d + chunk] = { planes[chunk] & m,
-                    planes[words + chunk] & m };
+                registers[inst.d + chunk] = { field_word(0U, chunk) & m,
+                    field_word(1U, chunk) & m };
                 if (inst.aux != 0U) {
                     registers[inst.d + chunks + chunk] = { };
                 }

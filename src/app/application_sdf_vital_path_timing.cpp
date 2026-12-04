@@ -159,6 +159,14 @@ namespace {
         const runtime::simir::VitalTimingCheck& operation,
         const SdfVitalPlannedTarget& target)
     {
+        // A check of one element of a signal (`TestSignal => d(1)`) is told
+        // from the checks of the other elements only by its selection; an
+        // endpoint here names a whole signal and SDF index values without
+        // the port's index range, so it designates no element. Such a check
+        // takes its SDF value through its vector timing generic (IEEE
+        // 1076.4-2000 5.2.7.3.3), never through this match.
+        if (operation.test_selection || operation.reference_selection)
+            return false;
         const auto data = endpoint_signal(target, SdfEndpointRole::TimingData);
         const auto reference
             = endpoint_signal(target, SdfEndpointRole::TimingReference);
@@ -233,8 +241,15 @@ namespace {
                 }
                 const auto* delay = runtime::simir::operation_get_if<
                     runtime::simir::VitalDelay>(&operations[index]);
+                // A call on one element of a bus output (`OutSignal =>
+                // q(i)`) is told from the calls of the other elements only
+                // by that element, which an endpoint here does not name; it
+                // takes its SDF value through its vector path generic
+                // (IEEE 1076.4-2000 5.2.7.3.1), as an element timing check
+                // does.
                 if (delay != nullptr && output && delay->output == *output
-                    && delay->kind == runtime::simir::VitalDelayKind::path) {
+                    && delay->kind == runtime::simir::VitalDelayKind::path
+                    && !delay->wire->output_offset) {
                     result.push_back({ process,
                         static_cast<std::uint32_t>(index), delay, nullptr });
                 }
@@ -280,15 +295,15 @@ namespace {
         if (candidate.check != nullptr) {
             record.before_check_ticks.reserve(candidate.check->limits.size());
             for (const auto limit : candidate.check->limits) {
-                if (limit > static_cast<std::uint64_t>(
-                        std::numeric_limits<std::int64_t>::max())) {
+                // TIME'HIGH: an unconnected skew limit, which no SDF
+                // value replaces.
+                if (limit == std::numeric_limits<std::int64_t>::max()) {
                     diagnose(diagnostics, "FSIM-SDF-VITAL-PATH-005",
                         "VITAL timing-check source limit exceeds signed SDF range",
                         record.source);
                     return false;
                 }
-                record.before_check_ticks.push_back(
-                    static_cast<std::int64_t>(limit));
+                record.before_check_ticks.push_back(limit);
             }
             return true;
         }

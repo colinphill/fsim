@@ -23,26 +23,17 @@ bool vital_timing_procedure_name(const semantic::VhdlNativeName name)
         || name == Name::vitaloutphaseskewcheck;
 }
 
+// The edge set of a VitalEdgeSymbolType value: one bit for the symbol at
+// `position` in VitalTableSymbolType ('/' to '*', the first sixteen
+// literals, IEEE 1076.4-2000 VITAL_Timing), its value and not its spelling.
 std::optional<std::uint16_t> vital_timing_edge(
-    const semantic::vhdl::Expression& expression)
+    const std::optional<std::int64_t> position)
 {
-    auto text = expression.decoded_string
-        ? std::string_view { *expression.decoded_string }
-        : std::string_view { expression.text };
-    if (text.size() >= 3U && text.front() == '\'' && text.back() == '\'') {
-        text.remove_prefix(1U);
-        text.remove_suffix(1U);
-    }
-    static constexpr std::array<std::string_view, 16U> literals {
-        "/", "\\", "P", "N", "r", "f", "p", "n",
-        "R", "F", "^", "v", "E", "A", "D", "*"
-    };
-    const auto found = std::ranges::find(literals, text);
-    if (found == literals.end()) {
+    if (!position || *position < 0 || *position >= 16) {
         return std::nullopt;
     }
-    return static_cast<std::uint16_t>(std::uint16_t { 1U }
-        << static_cast<unsigned>(std::distance(literals.begin(), found)));
+    return static_cast<std::uint16_t>(
+        std::uint16_t { 1U } << static_cast<unsigned>(*position));
 }
 
 } // namespace
@@ -171,6 +162,38 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         }
         return static_cast<SimulationTick>(*value);
     };
+    // A limit is a TIME and may be negative (a negative setup or hold
+    // constraint, IEEE 1076.4-2000 8.2.1); TIME'HIGH stays the largest. A
+    // limit that is not static (a variable the model computes, X_FF's
+    // `tmp_removal`) is evaluated at each call, as an IN actual is (IEEE
+    // 1076-2008 4.2.2.2): its register is read when the check runs.
+    std::array<std::optional<RegisterId>, 4> runtime_limits {};
+    const auto static_limit = [&](const std::string_view formal,
+                                  const std::size_t position,
+                                  const std::int64_t fallback,
+                                  const std::size_t slot) {
+        const auto expression = actuals.find(formal, position);
+        if (!expression) {
+            return fallback;
+        }
+        if (const auto value = hir_constant_integer(*expression)) {
+            return *value;
+        }
+        auto lowered = lower_hir_expression(*expression, 64U);
+        if (lowered && register_width(*lowered) != 64U) {
+            lowered = resize_register(*lowered, 64U, true);
+        }
+        if (!lowered) {
+            report("FSIM-ELAB-VITAL-011",
+                "VITAL timing formal '" + std::string { formal }
+                    + "' requires a TIME value",
+                hir_expression_span(*expression, statement_span));
+            valid = false;
+            return std::int64_t { };
+        }
+        runtime_limits[slot] = *lowered;
+        return std::int64_t { };
+    };
     const auto static_bool = [&](const std::string_view formal,
                                  const std::size_t position,
                                  const bool fallback) {
@@ -228,10 +251,25 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         }
         return binding->local;
     };
+    // The signal a signal formal's actual denotes and the elements of it
+    // that the actual selects: the whole signal, or the element or slice a
+    // static name selects (`TestSignal => s(1)`; the actual of a signal
+    // formal is a static signal name, IEEE 1076-2008 6.5.7.1). The check
+    // reads the actual itself: the bodies use TestDelay, RefDelay,
+    // Signal1Delay and Signal2Delay in their arithmetic only (IEEE
+    // 1076.4-2000 package body :10177-10342, :10720-10848, :10877-11600),
+    // never to delay a signal. `range` is the index range of an array
+    // actual (its elements' names in a vector check's reports).
+    struct SignalActual {
+        SignalId signal { };
+        std::size_t offset { };
+        std::size_t width { };
+        bool selected { };
+        std::optional<HirPackedRange> range;
+    };
     const auto signal_actual = [&](const std::string_view formal,
-                                   const std::size_t position,
-                                   const SimulationTick delay)
-        -> std::optional<SignalId> {
+                                   const std::size_t position)
+        -> std::optional<SignalActual> {
         const auto expression = actuals.find(formal, position);
         const auto binding = expression
             ? runtime_binding(*expression, false)
@@ -264,31 +302,76 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             valid = false;
             return std::nullopt;
         }
-        if (delay == 0U) {
-            record_implicit_signal_dependency(*binding->signal);
-            return binding->signal;
+        SignalActual result;
+        result.signal = *binding->signal;
+        result.width = design_.signal_info_[*binding->signal].width;
+        // The element an indexed or sliced name, or a record element name,
+        // selects, as signal attributes of such a name find it (16.2.4,
+        // hir_vhdl_signal_attribute_profile): the binding names the
+        // declared signal. The name is static (6.5.7.1): an index that is
+        // not is no element the check can watch.
+        std::optional<HirConstantSelection> selection;
+        const auto node = specialized_hir_unit_->find_expression(*expression);
+        const bool indexed = node && node->vhdl != nullptr
+            && (node->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                || node->vhdl->kind == semantic::vhdl::ExpressionKind::slice);
+        if (indexed) {
+            selection
+                = hir_root_constant_selection(*expression, hir_process_scope_);
+            if (!selection) {
+                report("FSIM-ELAB-VITAL-012",
+                    "VITAL timing formal '" + std::string { formal }
+                        + "' requires a static signal name",
+                    hir_expression_span(*expression, statement_span));
+                valid = false;
+                return std::nullopt;
+            }
+        } else if (const auto member = hir_vhdl_member_selection(*expression);
+                   member && !member->index && !member->access_object_root
+                   && member->width != 0U) {
+            selection = HirConstantSelection { member->offset, member->width };
         }
-        const auto delayed = vhdl_implicit_signal_attribute(
-            *binding->signal, "delayed", delay,
-            hir_expression_span(*expression, statement_span));
-        if (!delayed) {
-            valid = false;
+        if (selection
+            && (selection->offset != 0U || selection->width != result.width)) {
+            if (selection->offset > result.width
+                || selection->width > result.width - selection->offset) {
+                report("FSIM-ELAB-VITAL-012",
+                    "VITAL timing formal '" + std::string { formal }
+                        + "' selects outside its signal",
+                    hir_expression_span(*expression, statement_span));
+                valid = false;
+                return std::nullopt;
+            }
+            result.offset = selection->offset;
+            result.width = selection->width;
+            result.selected = true;
         }
-        return delayed;
+        if (result.width != 1U) {
+            result.range = hir_vhdl_index_range(*expression, hir_process_scope_);
+        }
+        record_implicit_signal_dependency(*binding->signal);
+        return result;
+    };
+    // The selection of a scalar element actual, where the check reads its
+    // events or writes it.
+    const auto element_selection = [](const std::optional<SignalActual>& actual)
+        -> std::optional<SignalSelection> {
+        if (!actual || !actual->selected) {
+            return std::nullopt;
+        }
+        return SignalSelection { static_cast<std::uint32_t>(actual->offset),
+            static_cast<std::uint32_t>(actual->width) };
     };
     const auto severity = [&](const std::size_t position) {
         const auto expression_id = actuals.find("msgseverity", position);
         if (!expression_id) {
             return AssertionSeverity::warning;
         }
-        const auto expression = specialized_hir_unit_->find_expression(
-            *expression_id);
-        const auto decoded = expression && expression->vhdl != nullptr
-            ? vital_severity(*expression->vhdl)
-            : std::nullopt;
+        const auto decoded = vital_severity(
+            hir_constant_integer(*expression_id));
         if (!decoded) {
             report("FSIM-ELAB-VITAL-011",
-                "VITAL MsgSeverity requires a static severity_level literal",
+                "VITAL MsgSeverity requires a static severity_level value",
                 hir_expression_span(*expression_id, statement_span));
             valid = false;
             return AssertionSeverity::warning;
@@ -306,11 +389,8 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             valid = false;
             return std::nullopt;
         }
-        const auto expression = specialized_hir_unit_->find_expression(
-            *expression_id);
-        const auto decoded = expression && expression->vhdl != nullptr
-            ? vital_timing_edge(*expression->vhdl)
-            : std::nullopt;
+        const auto decoded = vital_timing_edge(
+            hir_constant_integer(*expression_id));
         if (!decoded) {
             report("FSIM-ELAB-VITAL-011",
                 "VITAL RefTransition requires a static edge symbol",
@@ -320,7 +400,30 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         return decoded;
     };
 
-    const auto violation = required_local("violation", 0U, std::nullopt);
+    // Violation is a variable name (IEEE 1076.4-2000 8.2), which may be an
+    // element of a vector variable (`Violation => Tviol(i)`, a static name,
+    // IEEE 1076-2008 8.1): the check computes the flag into a register and
+    // writes that element of the variable after each call.
+    std::optional<std::pair<RegisterId, std::uint32_t>> violation_element;
+    const auto violation = [&]() -> std::optional<RegisterId> {
+        if (const auto expression = actuals.find("violation", 0U)) {
+            const auto binding = runtime_binding(*expression, true);
+            if (binding && binding->local
+                && binding->domain == frontend::ValueDomain::Logic9
+                && binding->width > 1U) {
+                const auto selection = hir_root_constant_selection(
+                    *expression, hir_process_scope_);
+                if (selection && selection->width == 1U
+                    && selection->offset < binding->width) {
+                    violation_element = std::pair { *binding->local,
+                        static_cast<std::uint32_t>(selection->offset) };
+                    return allocate_register(
+                        1U, frontend::ValueDomain::Logic9);
+                }
+            }
+        }
+        return required_local("violation", 0U, std::nullopt);
+    }();
     const auto state_type = period_pulse
         ? Name::vitalperioddatatype
         : skew
@@ -335,13 +438,41 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
 
     VitalTimingCheck operation;
     operation.source = runtime_source_location(statement_span);
+    // CheckEnabled is an IN BOOLEAN formal (IEEE 1076.4-2000 8.2): its
+    // actual is evaluated at each call (IEEE 1076-2008 4.2.2.2), so a
+    // run-time expression (`CheckEnabled => (To_X01(GSR) = '0')`) is
+    // lowered to a register the check reads each time; a static one is
+    // folded.
+    const auto check_enabled = [&](const std::size_t position) {
+        const auto expression = actuals.find("checkenabled", position);
+        if (!expression) {
+            return;
+        }
+        if (const auto value = hir_constant_integer(*expression);
+            value && (*value == 0 || *value == 1)) {
+            operation.check_enabled = *value != 0;
+            return;
+        }
+        const auto lowered = lower_hir_expression(*expression, 1U);
+        if (!lowered || register_width(*lowered) != 1U) {
+            report("FSIM-ELAB-VITAL-011",
+                "VITAL timing formal 'checkenabled' requires a Boolean value",
+                hir_expression_span(*expression, statement_span));
+            valid = false;
+            return;
+        }
+        operation.check_enabled_register = *lowered;
+    };
     std::size_t test_width { 1U };
+    std::size_t test_offset { };
     if (period_pulse) {
-        const auto test_delay = static_time("testdelay", 4U, 0U);
-        const auto test = signal_actual("testsignal", 2U, test_delay);
+        operation.delays = { static_time("testdelay", 4U, 0U), 0U };
+        const auto test = signal_actual("testsignal", 2U);
         if (test) {
-            operation.test_signal = *test;
-            test_width = design_.signal_info_[*test].width;
+            operation.test_signal = test->signal;
+            test_offset = test->offset;
+            test_width = test->width;
+            operation.test_selection = element_selection(test);
             if (test_width != 1U) {
                 report("FSIM-ELAB-VITAL-012",
                     "VitalPeriodPulseCheck test signal must be scalar",
@@ -350,29 +481,46 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             }
         }
         operation.kind = VitalTimingCheckKind::period_pulse;
-        operation.limits = { static_time("period", 5U, 0U),
-            static_time("pulsewidthhigh", 6U, 0U),
-            static_time("pulsewidthlow", 7U, 0U), 0U };
-        operation.check_enabled = static_bool("checkenabled", 8U, true);
-        operation.message = static_string("headermsg", 9U, " ")
-            + "VitalPeriodPulseCheck("
-            + static_string("testsignalname", 3U, "") + ")";
+        operation.limits = { static_limit("period", 5U, 0U, 0U),
+            static_limit("pulsewidthhigh", 6U, 0U, 1U),
+            static_limit("pulsewidthlow", 7U, 0U, 2U), 0U };
+        check_enabled(8U);
+        operation.message = static_string("headermsg", 9U, " ");
+        operation.test_name = static_string("testsignalname", 3U, "");
         operation.x_on = static_bool("xon", 10U, true);
         operation.message_on = static_bool("msgon", 11U, true);
         operation.severity = severity(12U);
     } else if (setup_hold || recovery_removal) {
-        const auto test_delay = static_time("testdelay", 4U, 0U);
-        const auto reference_delay = static_time("refdelay", 7U, 0U);
-        const auto test = signal_actual("testsignal", 2U, test_delay);
-        const auto reference = signal_actual(
-            "refsignal", 5U, reference_delay);
+        operation.delays = { static_time("testdelay", 4U, 0U),
+            static_time("refdelay", 7U, 0U) };
+        operation.test_name = static_string("testsignalname", 3U, "");
+        operation.reference_name = static_string("refsignalname", 6U, "");
+        const auto test = signal_actual("testsignal", 2U);
+        const auto reference = signal_actual("refsignal", 5U);
         if (test) {
-            operation.test_signal = *test;
-            test_width = design_.signal_info_[*test].width;
+            operation.test_signal = test->signal;
+            test_offset = test->offset;
+            test_width = test->width;
+            // The std_logic_vector overload (:10455-10610) names an element
+            // by its index in the actual's range.
+            if (test_width != 1U) {
+                if (!test->range) {
+                    report("FSIM-ELAB-VITAL-012",
+                        "VITAL timing test signal vector has no static index "
+                        "range",
+                        statement_span);
+                    valid = false;
+                } else {
+                    operation.test_left_index = test->range->left;
+                    operation.test_descending = test->range->descending;
+                }
+            }
         }
         if (reference) {
-            operation.reference_signal = *reference;
-            if (design_.signal_info_[*reference].width != 1U) {
+            operation.reference_signal = reference->signal;
+            operation.reference_offset
+                = static_cast<std::uint32_t>(reference->offset);
+            if (reference->width != 1U) {
                 report("FSIM-ELAB-VITAL-012",
                     "VITAL timing reference signal must be scalar",
                     statement_span);
@@ -389,20 +537,16 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             ? VitalTimingCheckKind::setup_hold
             : VitalTimingCheckKind::recovery_removal;
         if (setup_hold) {
-            operation.limits = { static_time("setuphigh", 8U, 0U),
-                static_time("setuplow", 9U, 0U),
-                static_time("holdhigh", 10U, 0U),
-                static_time("holdlow", 11U, 0U) };
-            operation.check_enabled = static_bool(
-                "checkenabled", 12U, true);
+            operation.limits = { static_limit("setuphigh", 8U, 0U, 0U),
+                static_limit("setuplow", 9U, 0U, 1U),
+                static_limit("holdhigh", 10U, 0U, 2U),
+                static_limit("holdlow", 11U, 0U, 3U) };
+            check_enabled(12U);
             if (const auto edges = reference_edges(
                     13U, "VitalSetupHoldCheck requires RefTransition")) {
                 operation.reference_edges = *edges;
             }
-            operation.message = static_string("headermsg", 14U, " ")
-                + "VitalSetupHoldCheck("
-                + static_string("testsignalname", 3U, "") + ","
-                + static_string("refsignalname", 6U, "") + ")";
+            operation.message = static_string("headermsg", 14U, " ");
             operation.x_on = static_bool("xon", 15U, true);
             operation.message_on = static_bool("msgon", 16U, true);
             operation.severity = severity(17U);
@@ -413,19 +557,15 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
                 static_bool("enableholdontest", 21U, true),
             };
         } else {
-            operation.limits = { static_time("recovery", 8U, 0U),
-                static_time("removal", 9U, 0U), 0U, 0U };
+            operation.limits = { static_limit("recovery", 8U, 0U, 0U),
+                static_limit("removal", 9U, 0U, 1U), 0U, 0U };
             operation.active_low = static_bool("activelow", 10U, true);
-            operation.check_enabled = static_bool(
-                "checkenabled", 11U, true);
+            check_enabled(11U);
             if (const auto edges = reference_edges(
                     12U, "VitalRecoveryRemovalCheck requires RefTransition")) {
                 operation.reference_edges = *edges;
             }
-            operation.message = static_string("headermsg", 13U, " ")
-                + "VitalRecoveryRemovalCheck("
-                + static_string("testsignalname", 3U, "") + ","
-                + static_string("refsignalname", 6U, "") + ")";
+            operation.message = static_string("headermsg", 13U, " ");
             operation.x_on = static_bool("xon", 14U, true);
             operation.message_on = static_bool("msgon", 15U, true);
             operation.severity = severity(16U);
@@ -437,19 +577,24 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             };
         }
     } else {
-        const auto signal1_delay = static_time("signal1delay", 4U, 0U);
-        const auto signal2_delay = static_time("signal2delay", 7U, 0U);
-        const auto signal1 = signal_actual("signal1", 2U, signal1_delay);
-        const auto signal2 = signal_actual("signal2", 5U, signal2_delay);
+        operation.delays = { static_time("signal1delay", 4U, 0U),
+            static_time("signal2delay", 7U, 0U) };
+        const auto signal1 = signal_actual("signal1", 2U);
+        const auto signal2 = signal_actual("signal2", 5U);
         if (signal1) {
-            operation.test_signal = *signal1;
-            test_width = design_.signal_info_[*signal1].width;
+            operation.test_signal = signal1->signal;
+            test_offset = signal1->offset;
+            test_width = signal1->width;
+            operation.test_selection = element_selection(signal1);
         }
         if (signal2) {
-            operation.reference_signal = *signal2;
+            operation.reference_signal = signal2->signal;
+            operation.reference_offset
+                = static_cast<std::uint32_t>(signal2->offset);
+            operation.reference_selection = element_selection(signal2);
         }
         if ((signal1 && test_width != 1U)
-            || (signal2 && design_.signal_info_[*signal2].width != 1U)) {
+            || (signal2 && signal2->width != 1U)) {
             report("FSIM-ELAB-VITAL-012",
                 "VITAL skew check signals must be scalar", statement_span);
             valid = false;
@@ -458,37 +603,36 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             ? VitalTimingCheckKind::in_phase_skew
             : VitalTimingCheckKind::out_phase_skew;
         operation.limits = {
-            static_time(in_phase ? "skews1s2riserise"
+            static_limit(in_phase ? "skews1s2riserise"
                                  : "skews1s2risefall",
-                8U, std::numeric_limits<SimulationTick>::max()),
-            static_time(in_phase ? "skews2s1riserise"
+                8U, std::numeric_limits<std::int64_t>::max(), 0U),
+            static_limit(in_phase ? "skews2s1riserise"
                                  : "skews2s1risefall",
-                9U, std::numeric_limits<SimulationTick>::max()),
-            static_time(in_phase ? "skews1s2fallfall"
+                9U, std::numeric_limits<std::int64_t>::max(), 1U),
+            static_limit(in_phase ? "skews1s2fallfall"
                                  : "skews1s2fallrise",
-                10U, std::numeric_limits<SimulationTick>::max()),
-            static_time(in_phase ? "skews2s1fallfall"
+                10U, std::numeric_limits<std::int64_t>::max(), 2U),
+            static_limit(in_phase ? "skews2s1fallfall"
                                  : "skews2s1fallrise",
-                11U, std::numeric_limits<SimulationTick>::max()),
+                11U, std::numeric_limits<std::int64_t>::max(), 3U),
         };
-        operation.check_enabled = static_bool("checkenabled", 12U, true);
+        check_enabled(12U);
         operation.x_on = static_bool("xon", 13U, true);
         operation.message_on = static_bool("msgon", 14U, true);
         operation.severity = severity(15U);
-        operation.message = static_string("headermsg", 16U, "")
-            + (in_phase ? "VitalInPhaseSkewCheck("
-                        : "VitalOutPhaseSkewCheck(")
-            + static_string("signal1name", 3U, "") + ","
-            + static_string("signal2name", 6U, "") + ")";
-        const auto trigger = signal_actual("trigger", 17U, 0U);
+        operation.message = static_string("headermsg", 16U, "");
+        operation.test_name = static_string("signal1name", 3U, "");
+        operation.reference_name = static_string("signal2name", 6U, "");
+        const auto trigger = signal_actual("trigger", 17U);
         if (trigger) {
-            if (design_.signal_info_[*trigger].width != 1U) {
+            if (trigger->width != 1U) {
                 report("FSIM-ELAB-VITAL-012",
                     "VITAL skew Trigger must be a scalar standard-logic signal",
                     statement_span);
                 valid = false;
             } else {
-                operation.trigger_signal = *trigger;
+                operation.trigger_signal = trigger->signal;
+                operation.trigger_selection = element_selection(trigger);
             }
         }
     }
@@ -503,28 +647,18 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             statement_span);
         return true;
     }
-    std::vector<RegisterId> results;
-    results.reserve(test_width);
-    for (std::size_t bit { }; bit < test_width; ++bit) {
-        auto instance = operation;
-        instance.test_offset = static_cast<std::uint32_t>(bit);
-        instance.destination = test_width == 1U
-            ? *violation
-            : allocate_register(1U, frontend::ValueDomain::Logic9);
-        results.push_back(instance.destination);
-        process_.operations.emplace_back(std::move(instance));
-    }
-    if (results.size() > 1U) {
-        auto combined = results.front();
-        for (std::size_t index { 1U }; index < results.size(); ++index) {
-            const auto next = allocate_register(
-                1U, frontend::ValueDomain::Logic9);
-            process_.operations.emplace_back(Binary {
-                BinaryOperator::bit_or, next, combined, results[index] });
-            combined = next;
-        }
-        process_.operations.emplace_back(
-            CopyRegister { *violation, combined });
+    // One call, a vector test signal's elements included: the
+    // std_logic_vector overload keeps each element's state and reports
+    // them together (:10455-10610).
+    operation.test_offset = static_cast<std::uint32_t>(test_offset);
+    operation.test_width = static_cast<std::uint32_t>(test_width);
+    operation.destination = *violation;
+    operation.limit_registers = runtime_limits;
+    process_.operations.emplace_back(std::move(operation));
+    if (violation_element) {
+        process_.operations.emplace_back(Insert { violation_element->first,
+            violation_element->first, *violation,
+            violation_element->second });
     }
     return true;
 }

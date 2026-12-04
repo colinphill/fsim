@@ -1764,6 +1764,17 @@ HierarchyBuilder::lower_cached_systemverilog_concurrent_statement(
     const std::optional<std::uint32_t> program_owner)
 {
     record_lowering_census(systemverilog_concurrent_occurrences_);
+    // A component of an interface instance reached through a virtual
+    // interface is used only in procedural statements, never in a
+    // continuous assignment (IEEE 1800-2023 25.9).
+    if (const auto span
+        = lowerer.hir_continuous_virtual_interface_component(statement)) {
+        report("FSIM-ELAB-SVIFACE-013",
+            "a component reached through a virtual interface cannot be used "
+            "in a continuous assignment (IEEE 1800-2023 25.9)",
+            *span);
+        return std::nullopt;
+    }
     const auto retain_full_process = [](
                                          std::optional<Process> process)
         -> std::optional<SystemVerilogConcurrentProcessOccurrence> {

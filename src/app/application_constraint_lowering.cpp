@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <bit>
 #include <charconv>
+#include <cstdio>
 #include <limits>
 
 namespace fsim::app::application_detail {
@@ -1859,13 +1861,44 @@ class Lowerer final {
     return values;
   }
 
-  /// The solver's spelling of a spelled member path (`o.a[0].m`): the
-  /// class randomizer names each object a rand handle reaches as
-  /// `<root property>.<owner class>::<property>...`, so every segment of
-  /// the path is matched against the variable names segment by segment,
-  /// a segment naming a property of any class (IEEE 1800-2017 18.5.9,
-  /// 8.18). The path itself when no variable name matches.
-  [[nodiscard]] std::string solver_path(const std::string& spelled) const {
+  /// The solver variable a member selected after the solver path `base`
+  /// names: the class randomizer names a property of each object a rand
+  /// handle reaches by its canonical identity (`<base>.<owner>::<name>`,
+  /// IEEE 1800-2023 18.5.9, 8.18), the specializer bound the select to that
+  /// property; a structure member keeps its name (`<base>.<member>`).
+  [[nodiscard]] std::string selected_member_path(
+      const std::string& base,
+      const sv::ConstraintExpression& expression) const {
+    auto binding = std::ranges::find(expression.bindings, specialization_,
+        &sv::ConstraintBinding::specialization_identity);
+    if (binding == expression.bindings.end()) {
+      binding = std::ranges::find(expression.bindings,
+          sv::ConstraintReferenceKind::property,
+          &sv::ConstraintBinding::kind);
+    }
+    const auto spelled = base + "." + expression.marker_argument;
+    auto result = spelled;
+    if (binding != expression.bindings.end()) {
+      auto bound = base + "." + binding->canonical_identity;
+      if (variables_.contains(bound) || container_variables_.contains(bound)) {
+        result = std::move(bound);
+      }
+    }
+    if (semantic::lookup_verify_enabled()) {
+      // Verify mode: the name matching this replaced (an oracle only).
+      if (const auto oracle = solver_path_oracle(spelled); oracle != result) {
+        std::fprintf(stderr, "constraint member path: '%s' '%s'\n",
+            oracle.c_str(), result.c_str());
+        semantic::lookup_mismatch("constraint member path");
+      }
+    }
+    return result;
+  }
+
+  /// Verify mode only: the solver's spelling of a spelled member path found
+  /// by matching each segment against the variable names (the oracle of
+  /// selected_member_path).
+  [[nodiscard]] std::string solver_path_oracle(const std::string& spelled) const {
     if (variables_.contains(spelled)
         || container_variables_.contains(spelled)) {
       return spelled;
@@ -1942,8 +1975,7 @@ class Lowerer final {
         && expression.operands.size() == 1U) {
       const auto base = member_path(expression.operands.front());
       if (!base || base->empty()) return base;
-      return solver_path(*base + "."
-          + expression.marker_argument);
+      return selected_member_path(*base, expression);
     }
     if (expression.kind != sv::ConstraintExpressionKind::index
         || expression.operands.size() != 2U) {
@@ -2963,7 +2995,8 @@ void configure_class_constraints(
       // Objects of one class reached along different paths each add their
       // constraints; the path keeps the clause identities distinct.
       const auto identity = std::string{identity_prefix}
-          + constraint->canonical_identity + "::" + std::to_string(index);
+          + support::member_identity(
+              constraint->canonical_identity, std::to_string(index));
       std::string error;
       if (expression.kind
           == semantic::sv::ConstraintExpressionKind::distribution) {
@@ -3028,7 +3061,7 @@ void configure_class_constraints(
             // guarded membership clause follows.
             auto distribution = std::move(*clauses[part].distribution);
             distribution.canonical_identity
-                = identity + "::" + std::to_string(part);
+                = support::member_identity(identity, std::to_string(part));
             distribution.guard = std::make_shared<
                 const runtime::SystemVerilogConstraintExpression>(
                 std::move(clauses[part].expression));
@@ -3037,7 +3070,7 @@ void configure_class_constraints(
           }
           if (*holds) {
             clauses[part].distribution->canonical_identity
-                = identity + "::" + std::to_string(part);
+                = support::member_identity(identity, std::to_string(part));
             solver.add_distribution(std::move(*clauses[part].distribution));
           }
           ++part;
@@ -3054,7 +3087,8 @@ void configure_class_constraints(
           continue;
         }
         auto clause = runtime::systemverilog_constraint_expression_clause(
-            part == 0U ? identity : identity + "::" + std::to_string(part),
+            part == 0U ? identity
+                       : support::member_identity(identity, std::to_string(part)),
             std::move(clauses[part].dependencies),
             std::move(clauses[part].expression));
         clause.soft = clauses[part].soft;

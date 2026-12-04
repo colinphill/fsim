@@ -233,7 +233,6 @@ public:
             link_subprogram_bodies(unit);
         }
         link_local_packages(analyzed);
-        complete_conversion_signals();
         // The written forms the stored names decide (8.4, 8.5), before
         // typing reads them.
         complete_written_forms(analyzed, std::nullopt);
@@ -1280,7 +1279,7 @@ public:
         // template, 2019 14.4.2.9), and no generic-mapped copy (4.9: its
         // template is checked).
         const auto elaborated_with_hierarchy = [&](const vhdl::Declaration& declaration) {
-            if (declaration.instance_origin || declaration.formal_conversion_signal
+            if (declaration.instance_origin
                 || regions_.instance_copy(declaration.scope)
                 || design_.enclosing_callable(declaration.scope)) {
                 return false;
@@ -1876,7 +1875,7 @@ public:
         bool found = false;
         for (const auto id : type->protected_members) {
             const auto* const member = design_.vhdl_hir.find_declaration(id);
-            if (member == nullptr || support::vhdl_symbol(member->name) != parts.back()) {
+            if (member == nullptr || declaration_symbol(*member) != parts.back()) {
                 continue;
             }
             if (!member->callable || !member->callable->function
@@ -1997,7 +1996,7 @@ public:
                     const auto named = std::ranges::find_if(formals, [&](const DeclarationId f) {
                         const auto* const declared = hir.find_declaration(f);
                         return declared != nullptr
-                            && support::vhdl_symbol(declared->name)
+                            && declaration_symbol(*declared)
                             == expression.argument_symbols[index];
                     });
                     if (named == formals.end()) {
@@ -2567,7 +2566,7 @@ private:
                 const auto* const candidate = design_.vhdl_hir.find_declaration(id);
                 if (candidate != nullptr && candidate->form == vhdl::DeclarationForm::constant
                     && !candidate->deferred && candidate->scope == body_scope) {
-                    full.try_emplace(support::vhdl_symbol(candidate->name).index(), id);
+                    full.try_emplace(declaration_symbol(*candidate).index(), id);
                 }
             }
             auto& table = design_.mutable_vhdl().mutable_declarations();
@@ -2578,7 +2577,7 @@ private:
                     || deferred->scope != package_scope) {
                     continue;
                 }
-                const auto found = full.find(support::vhdl_symbol(deferred->name).index());
+                const auto found = full.find(declaration_symbol(*deferred).index());
                 if (found == full.end()) {
                     continue;
                 }
@@ -2740,7 +2739,7 @@ private:
             }
             auto& region = regions[generic_subprogram.scope.value()];
             if (subprogram->callable->defined) {
-                region.bodies[support::vhdl_symbol(generic_subprogram.name).index()]
+                region.bodies[declaration_symbol(generic_subprogram).index()]
                     .push_back(&generic_subprogram);
             } else if (!generic_subprogram.completion) {
                 region.declarations.push_back(&generic_subprogram);
@@ -2751,7 +2750,7 @@ private:
             (void)scope;
             for (const auto* const declaration : region.declarations) {
                 const auto found
-                    = region.bodies.find(support::vhdl_symbol(declaration->name).index());
+                    = region.bodies.find(declaration_symbol(*declaration).index());
                 if (found == region.bodies.end()) {
                     continue;
                 }
@@ -2890,7 +2889,7 @@ private:
                 ? regions_.package_body(declaration_unit->id)
                 : std::nullopt;
             return body_unit != nullptr && package_body && *package_body == body_unit->id
-                && support::vhdl_symbol(body.name) == support::vhdl_symbol(declaration.name);
+                && declaration_symbol(body) == declaration_symbol(declaration);
         };
         std::erase_if(found, [&](const vhdl::Declaration* candidate) {
             return std::ranges::any_of(found, [&](const vhdl::Declaration* other) {
@@ -3040,7 +3039,7 @@ private:
             const auto& candidate = design_.vhdl_hir.declarations()[position];
             if (candidate.scope != *body_scope || candidate.form != declaration.form
                 || !candidate.nested_scope
-                || support::vhdl_symbol(candidate.name) != support::vhdl_symbol(declaration.name)
+                || declaration_symbol(candidate) != declaration_symbol(declaration)
                 || shape(candidate) != wanted
                 || template_profile(candidate, types) != wanted_profile) {
                 continue;
@@ -4290,7 +4289,7 @@ private:
         const auto excluded = [&](const vhdl::Declaration& d) {
             return d.form == vhdl::DeclarationForm::attribute_specification
                 || d.form == vhdl::DeclarationForm::package_body
-                || d.formal_conversion_signal || protected_body(d);
+                || protected_body(d);
         };
         // The alternatives and else part of one conditional or selection
         // generate (11.8) are HIR regions of its scope; an alternative
@@ -4492,11 +4491,7 @@ private:
             if (!checked(declaration) || declaration.name.empty()) {
                 continue;
             }
-            const auto symbol
-                = !declaration.spelling.empty()
-                    && support::is_extended_vhdl_identifier(declaration.spelling)
-                ? support::vhdl_symbol(declaration.spelling)
-                : support::vhdl_symbol(declaration.name);
+            const auto symbol = declaration_symbol(declaration);
             const auto* earlier = conflict(declaration, declaration.scope, symbol, true);
             if (earlier == nullptr && primary_scope && declaration.scope == unit.scope) {
                 earlier = conflict(declaration, *primary_scope, symbol, false);
@@ -6346,52 +6341,6 @@ private:
             }
             return nullptr;
         };
-        // The port of the entity a simple-name expression names (a choice
-        // of a conversion group, the operand of its call).
-        const auto port_expression = [&](const ExpressionId id) -> const vhdl::Declaration* {
-            const auto* const found = design_.vhdl_hir.find_expression(id);
-            if (found == nullptr || found->kind != vhdl::ExpressionKind::name
-                || !found->referenced_name) {
-                return nullptr;
-            }
-            const auto parts = selected_parts(*found->referenced_name);
-            return parts.size() == 1U ? formal_named(parts.front(), true) : nullptr;
-        };
-        const auto bind_port = [&](const ExpressionId id, const vhdl::Declaration& port) {
-            const auto* const found = design_.vhdl_hir.find_expression(id);
-            if (found == nullptr) {
-                return;
-            }
-            auto& expression = design_.vhdl_hir.mutable_expressions()
-                [static_cast<std::size_t>(found - design_.vhdl_hir.expressions().data())];
-            expression.referenced_name->selected = port.id;
-            expression.referenced_name->overloads.clear();
-            expression.referenced_name->analyzed = true;
-        };
-        const auto converted = [&](const vhdl::Association& association) {
-            if (association.kind != vhdl::AssociationKind::expression
-                || !association.expression) {
-                return false;
-            }
-            const auto* const group = design_.vhdl_hir.find_expression(*association.expression);
-            if (group == nullptr || group->kind != vhdl::ExpressionKind::aggregate
-                || group->marker != support::ExpressionMarker::vhdl_formal_subelements
-                || group->associations.empty()
-                || association.formal_conversion_calls.size() != group->associations.size()) {
-                return false;
-            }
-            return std::ranges::all_of(group->associations,
-                [&](const vhdl::AggregateAssociation& element) {
-                    if (element.choices.size() != 1U) {
-                        return false;
-                    }
-                    const auto* const port = port_expression(element.choices.front());
-                    return port != nullptr
-                        && (port->direction == vhdl::Direction::output
-                            || port->direction == vhdl::Direction::inout
-                            || port->direction == vhdl::Direction::buffer);
-                });
-        };
         const auto bind = [&](std::vector<vhdl::Association>& map, const bool ports) {
             for (auto& association : map) {
                 // Whether `f(s) => d` converts is decided here, by the
@@ -6411,30 +6360,121 @@ private:
                     association.formal->overloads.clear();
                     association.formal->analyzed = true;
                     association.formal_conversion = false;
+                    retire_formal_conversion_calls(association);
                     continue;
                 }
-                association.formal_conversion = ports && converted(association);
-                if (!association.formal_conversion) {
-                    continue;
-                }
-                const auto* const group
-                    = design_.vhdl_hir.find_expression(*association.expression);
-                const auto elements = group->associations;
-                for (std::size_t index { }; index < elements.size(); ++index) {
-                    const auto choice = elements[index].choices.front();
-                    const auto* const port = port_expression(choice);
-                    bind_port(choice, *port);
-                    const auto* const call = design_.vhdl_hir.find_expression(
-                        association.formal_conversion_calls[index]);
-                    if (call != nullptr && !call->operands.empty()
-                        && port_expression(call->operands.front()) == port) {
-                        bind_port(call->operands.front(), *port);
-                    }
-                }
+                association.formal_conversion = ports
+                    && mark_formal_conversion(association,
+                        [&](const support::SymbolId symbol) {
+                            return formal_named(symbol, true);
+                        });
             }
         };
         bind(binding.generic_map, false);
         bind(binding.port_map, true);
+    }
+
+    // 6.5.7.1: `f(s) => d` parses as the individual-association group of a
+    // formal `f`; when `f` is no formal of the target, the group converts
+    // ports if each element's choice is the simple name of an out, inout or
+    // buffer port (`port_named` finds the target's port by its symbol: an
+    // entity's, a component's or a block's). Then the association is
+    // marked, and each choice and the operand of its call
+    // (Association::formal_conversion_calls) are bound to their port.
+    // Returns whether it converts.
+    template <typename PortNamed>
+    bool mark_formal_conversion(vhdl::Association& association, const PortNamed& port_named)
+    {
+        if (formal_conversion_marked(association, port_named)) {
+            return true;
+        }
+        retire_formal_conversion_calls(association);
+        return false;
+    }
+
+    // The calls `f(s)` the front end built for a port map group that may be
+    // a formal conversion (Association::formal_conversion_calls), once
+    // analysis has decided the group is not one: the formal names a port
+    // and the group selects its subelements or slices (6.5.7.1), or `f`
+    // converts no port of the target. Those calls and their operands are no
+    // expressions of the design: they become invalid expressions without a
+    // name, which no later phase resolves, types, validates or lowers.
+    void retire_formal_conversion_calls(vhdl::Association& association)
+    {
+        auto& expressions = design_.vhdl_hir.mutable_expressions();
+        std::vector<ExpressionId> pending = association.formal_conversion_calls;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            const auto* const found = design_.vhdl_hir.find_expression(id);
+            if (found == nullptr) {
+                continue;
+            }
+            auto& expression = expressions[static_cast<std::size_t>(
+                found - design_.vhdl_hir.expressions().data())];
+            pending.insert(pending.end(), expression.operands.begin(),
+                expression.operands.end());
+            expression.kind = vhdl::ExpressionKind::invalid;
+            expression.referenced_name.reset();
+            expression.operands.clear();
+        }
+        association.formal_conversion_calls.clear();
+    }
+
+    template <typename PortNamed>
+    bool formal_conversion_marked(vhdl::Association& association, const PortNamed& port_named)
+    {
+        if (association.kind != vhdl::AssociationKind::expression
+            || !association.expression) {
+            return false;
+        }
+        const auto* const group = design_.vhdl_hir.find_expression(*association.expression);
+        if (group == nullptr || group->kind != vhdl::ExpressionKind::aggregate
+            || group->marker != support::ExpressionMarker::vhdl_formal_subelements
+            || group->associations.empty()
+            || association.formal_conversion_calls.size() != group->associations.size()) {
+            return false;
+        }
+        // The port a simple-name expression names.
+        const auto port_expression = [&](const ExpressionId id) -> const vhdl::Declaration* {
+            const auto* const found = design_.vhdl_hir.find_expression(id);
+            if (found == nullptr || found->kind != vhdl::ExpressionKind::name
+                || !found->referenced_name || !found->operands.empty()) {
+                return nullptr;
+            }
+            const auto parts = selected_parts(*found->referenced_name);
+            return parts.size() == 1U ? port_named(parts.front()) : nullptr;
+        };
+        std::vector<std::pair<ExpressionId, const vhdl::Declaration*>> bound;
+        for (std::size_t index { }; index < group->associations.size(); ++index) {
+            const auto& element = group->associations[index];
+            if (element.choices.size() != 1U) {
+                return false;
+            }
+            const auto* const port = port_expression(element.choices.front());
+            if (port == nullptr
+                || (port->direction != vhdl::Direction::output
+                    && port->direction != vhdl::Direction::inout
+                    && port->direction != vhdl::Direction::buffer)) {
+                return false;
+            }
+            bound.emplace_back(element.choices.front(), port);
+            const auto* const call = design_.vhdl_hir.find_expression(
+                association.formal_conversion_calls[index]);
+            if (call != nullptr && call->operands.size() == 1U
+                && port_expression(call->operands.front()) == port) {
+                bound.emplace_back(call->operands.front(), port);
+            }
+        }
+        for (const auto& [id, port] : bound) {
+            const auto* const found = design_.vhdl_hir.find_expression(id);
+            auto& expression = design_.vhdl_hir.mutable_expressions()
+                [static_cast<std::size_t>(found - design_.vhdl_hir.expressions().data())];
+            expression.referenced_name->selected = port->id;
+            expression.referenced_name->overloads.clear();
+            expression.referenced_name->analyzed = true;
+        }
+        return true;
     }
 
     // The formals of a package instantiation's named generic associations
@@ -6490,9 +6530,10 @@ private:
     // component, found by its symbol among that interface list (an operator
     // symbol of a generic function too). Individual associations of one
     // formal (`p(1) => a, p(2) => b`, `p.x => c`) are one association of
-    // `p` whose element choices the parser grouped (6.5.7.1); an instance's
-    // formal conversions `f(s) => d` are parsed as `s` associated with an
-    // implicit signal.
+    // `p` whose element choices the parser grouped (6.5.7.1); a group
+    // under a name `f` that is no formal is a formal conversion `f(s) => d`
+    // when its choices name out, inout or buffer ports
+    // (mark_formal_conversion).
     void resolve_formals(vhdl::Instance& instance, const Resolution& target)
     {
         using Form = vhdl::DeclarationForm;
@@ -6535,7 +6576,7 @@ private:
                     const auto view = design_.find_declaration(id);
                     if (!found && view && view->vhdl != nullptr
                         && interface(*view->vhdl, ports)
-                        && support::vhdl_symbol(view->vhdl->name) == parts.front()) {
+                        && declaration_symbol(*view->vhdl) == parts.front()) {
                         found = id;
                     }
                 };
@@ -6550,6 +6591,32 @@ private:
                     }
                 }
                 if (!found) {
+                    // `f(s) => d`: `f` converts the port `s` (6.5.7.1).
+                    association.formal_conversion = ports
+                        && mark_formal_conversion(association,
+                            [&](const support::SymbolId symbol) -> const vhdl::Declaration* {
+                                const vhdl::Declaration* port = nullptr;
+                                const auto take = [&](const DeclarationId id) {
+                                    const auto view = design_.find_declaration(id);
+                                    if (port == nullptr && view && view->vhdl != nullptr
+                                        && view->vhdl->form == Form::port
+                                        && declaration_symbol(*view->vhdl) == symbol) {
+                                        port = view->vhdl;
+                                    }
+                                };
+                                if (component != nullptr) {
+                                    for (const auto id : component->ports) {
+                                        take(id);
+                                    }
+                                } else if (const auto declared
+                                    = entity->declared.find(symbol.index());
+                                    declared != entity->declared.end()) {
+                                    for (const auto id : declared->second) {
+                                        take(id);
+                                    }
+                                }
+                                return port;
+                            });
                     continue;
                 }
                 // The rest of a selected formal (`outer.a`) is an element
@@ -6557,9 +6624,7 @@ private:
                 association.formal->selected = *found;
                 association.formal->overloads.clear();
                 association.formal->analyzed = true;
-                if (ports && association.expression) {
-                    conversion_formals_.emplace_back(*association.expression, *found);
-                }
+                retire_formal_conversion_calls(association);
             }
         };
         bind(instance.generic_map, false);
@@ -7223,9 +7288,9 @@ private:
                     continue;
                 }
                 if (view->vhdl->form == vhdl::DeclarationForm::port) {
-                    ports.try_emplace(support::vhdl_symbol(view->vhdl->name).index(), id);
+                    ports.try_emplace(declaration_symbol(*view->vhdl).index(), id);
                 } else if (vhdl::is_generic_formal(view->vhdl->form)) {
-                    generics.try_emplace(support::vhdl_symbol(view->vhdl->name).index(), id);
+                    generics.try_emplace(declaration_symbol(*view->vhdl).index(), id);
                 }
             }
             const auto bind = [&](std::vector<vhdl::Association>& map,
@@ -7241,11 +7306,23 @@ private:
                     }
                     const auto found = clause.find(parts.front().index());
                     if (found == clause.end()) {
+                        // `f(s) => d`: `f` converts the block's port `s`
+                        // (6.5.7.1).
+                        association.formal_conversion = &clause == &ports
+                            && mark_formal_conversion(association,
+                                [&](const support::SymbolId symbol)
+                                    -> const vhdl::Declaration* {
+                                    const auto port = ports.find(symbol.index());
+                                    return port == ports.end()
+                                        ? nullptr
+                                        : design_.vhdl_hir.find_declaration(port->second);
+                                });
                         continue;
                     }
                     association.formal->selected = found->second;
                     association.formal->overloads.clear();
                     association.formal->analyzed = true;
+                    retire_formal_conversion_calls(association);
                 }
             };
             bind(region->generic_map, generics);
@@ -7431,33 +7508,6 @@ private:
                 store_subelement_positions(value, *nested, record_positions);
             }
         }
-    }
-
-    void complete_conversion_signals()
-    {
-        auto& declarations = design_.vhdl_hir.mutable_declarations();
-        for (const auto& [actual, formal] : conversion_formals_) {
-            const auto expression = design_.find_expression(actual);
-            if (!expression || expression->vhdl == nullptr
-                || expression->vhdl->kind != vhdl::ExpressionKind::name
-                || !expression->vhdl->referenced_name
-                || !expression->vhdl->referenced_name->selected) {
-                continue;
-            }
-            const auto signal = design_.find_declaration(
-                *expression->vhdl->referenced_name->selected);
-            const auto port = design_.find_declaration(formal);
-            if (!signal || signal->vhdl == nullptr || !signal->vhdl->formal_conversion_signal
-                || !signal->vhdl->subtype || !port || port->vhdl == nullptr
-                || !port->vhdl->subtype || !port->vhdl->subtype->written_type_mark) {
-                continue;
-            }
-            const auto position = static_cast<std::size_t>(
-                signal->vhdl - design_.vhdl_hir.declarations().data());
-            declarations.at(position).subtype->written_type_mark
-                = port->vhdl->subtype->written_type_mark;
-        }
-        conversion_formals_.clear();
     }
 
     void resolve_ordinary(const NameSite& site, vhdl::Name& name,
@@ -7860,7 +7910,6 @@ private:
     // SEM-109 message tells an ambiguous name from one not visible).
     Visibility checked_status_ { Visibility::found };
     // (port map actual, formal port) of resolved instance formals.
-    std::vector<std::pair<ExpressionId, DeclarationId>> conversion_formals_;
     /// The generic clause (in order) of the entity or component each
     /// instantiation of the analyzed units names, when it declares a formal
     /// generic subprogram (bound after typing, C4b).

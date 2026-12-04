@@ -596,10 +596,10 @@ end entity;
 architecture rtl of generated_case is
 begin
   selection: case mode generate
-    zero: when 0 =>
+    when zero: 0 =>
       child: entity work.leaf(rtl)
         port map (value => value, result => result);
-    selected: when 1 to 2 | 7 downto 5 =>
+    when selected: 1 to 2 | 7 downto 5 =>
       type choice_bits_t is array (0 to 3) of bit;
       subtype choice_word_t is unsigned(3 downto 0);
       constant choice_value : natural := 9;
@@ -607,10 +607,10 @@ begin
     begin
       child: entity work.leaf(rtl)
         port map (value => value, result => result);
-    empty_choice: when 3 to 1 =>
+    when empty_choice: 3 to 1 =>
       child: entity work.leaf(rtl)
         port map (value => value, result => result);
-    fallback: when others =>
+    when fallback: others =>
       child: entity work.leaf(rtl)
         port map (value => value, result => result);
   end generate selection;
@@ -1064,8 +1064,8 @@ end architecture;
 architecture rtl of invalid_case is
 begin
   selection: case 0 generate
-    fallback: when others =>
-    late: when 0 =>
+    when fallback: others =>
+    when late: 0 =>
   end generate selection;
 end architecture;
 )",
@@ -1079,6 +1079,29 @@ end architecture;
                 return diagnostic.code == "FSIM-VHDL-SEM-018";
               }),
       "nonfinal VHDL case-generate others is targeted");
+
+  // The alternative label follows `when` (IEEE 1076-2008 11.8); a label
+  // before `when` is no VHDL syntax.
+  const auto label_before_when = parse_text(
+      "case_generate_label_before_when.vhd",
+      R"(
+architecture rtl of invalid_case is
+begin
+  selection: case 0 generate
+    zero: when 0 =>
+  end generate selection;
+end architecture;
+)",
+      Language::Vhdl2008);
+  require(
+      !label_before_when.ok()
+          && std::any_of(
+              label_before_when.diagnostics.begin(),
+              label_before_when.diagnostics.end(),
+              [](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-PARSE-070";
+              }),
+      "a VHDL case-generate alternative label before when is rejected");
 
   const auto guarded_vhdl_block = parse_text(
       "guarded_block.vhd",

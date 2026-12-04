@@ -58,17 +58,13 @@ void collect_classes(
     const SystemVerilogClassMethod& method,
     const std::map<
         std::string, const SystemVerilogClassDeclaration*>& classes) {
-  const SystemVerilogClassDeclaration* owner = nullptr;
-  std::size_t owner_identity_size{};
-  for (const auto& [identity, declaration] : classes) {
-    if (identity.size() <= owner_identity_size
-        || !method.canonical_identity.starts_with(identity + "::")) {
-      continue;
-    }
-    owner = declaration;
-    owner_identity_size = identity.size();
+  // The class whose identity is the method's without the method's name.
+  if (!method.identity_path.scoped()) {
+    return nullptr;
   }
-  return owner;
+  const auto found =
+      classes.find(support::spelled(method.identity_path.qualifier()));
+  return found == classes.end() ? nullptr : found->second;
 }
 
 // The class, then its bases and the interface classes it extends or
@@ -111,21 +107,20 @@ class_ancestry(
   std::set<std::string> expanded;
   while (!result.named_type.empty()
          && expanded.insert(result.named_type).second) {
-    auto alias_name = result.named_type;
-    const auto separator = alias_name.rfind("::");
-    if (separator != std::string::npos) {
-      const auto qualifier = alias_name.substr(0, separator);
+    // `C::t` with C the method's class or one it derives from names C's
+    // typedef t (IEEE 1800-2023 8.23).
+    const auto written = named_type_name(result);
+    if (written.scoped()) {
+      const auto qualifier = written.qualifier();
       for (const auto* current : ancestry) {
-        if (qualifier == current->name
-            || qualifier == current->canonical_identity
-            || current->canonical_identity.ends_with(
-                "::" + qualifier)) {
-          alias_name = alias_name.substr(separator + 2U);
-          result.named_type = alias_name;
+        if (current->identity_path.ends_with(qualifier)) {
+          set_named_type(result, support::scoped_name(written.last()));
           break;
         }
       }
     }
+    if (named_type_scoped(result)) break;
+    const auto& alias_name = result.named_type;
     const Type* replacement = nullptr;
     if (const auto method_alias = std::ranges::find(
             method.type_aliases,
@@ -179,11 +174,7 @@ class_ancestry(
         std::string, const SystemVerilogClassDeclaration*>& classes) {
   const auto* owner = method_owner(method, classes);
   if (owner == nullptr || type.named_type.empty()) return false;
-  auto name = type.named_type;
-  if (const auto separator = name.rfind("::");
-      separator != std::string::npos) {
-    name = name.substr(separator + 2U);
-  }
+  const auto name = named_type_name(type).last();
   return std::ranges::any_of(
       owner->parameters,
       [&](const ParameterDeclaration& parameter) {
@@ -304,7 +295,9 @@ bool validate_systemverilog_class_inheritance(
     for_each_generate_class(
         unit,
         [&](const SystemVerilogClassDeclaration& declaration,
-            const std::string&) { collect_classes(declaration, classes); });
+            const support::ScopedName&) {
+          collect_classes(declaration, classes);
+        });
   }
   for (const auto& declaration : design.systemverilog_classes) {
     collect_classes(declaration, classes);

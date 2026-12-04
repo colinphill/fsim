@@ -783,8 +783,14 @@ void test_vital_timing_checks() {
           const SourceLocation&,
           SimulationTick,
           std::uint64_t) {
-        if (message == "period/pulse violation") ++reports;
-        if (message == "period/pulse report without X") {
+        // ReportViolation's text (IEEE 1076.4-2000 :10133) after HeaderMsg:
+        // the high pulse from 5 to 10 is shorter than PulseWidthHigh.
+        if (message.starts_with(
+                "period/pulse violation PULSE WIDTH High VIOLATION ON ;")) {
+          ++reports;
+        }
+        if (message.starts_with("period/pulse report without X PULSE WIDTH "
+                                "High VIOLATION ON ;")) {
           ++reports_without_x;
         }
       });

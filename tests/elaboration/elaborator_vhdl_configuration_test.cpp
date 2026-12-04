@@ -439,7 +439,7 @@ begin
       port map ();
   end generate;
   case_gen: case 1 generate
-    selected_case: when 1 =>
+    when selected_case: 1 =>
       case_child: nested_leaf
         generic map (selected_amount => 9)
         port map ();
@@ -472,7 +472,7 @@ configuration nested_configuration of nested_configuration_top is
           generic map (amount => selected_amount);
       end for;
     end for;
-    for selected_case
+    for case_gen (selected_case)
       for all : nested_leaf
         use entity work.nested_leaf(fast)
           generic map (amount => selected_amount);
@@ -551,7 +551,7 @@ end configuration;
     assert(
         specialization(
             nested_result,
-            "nested_configuration.selected_case.case_child")
+            "nested_configuration.case_gen.case_child")
             .unit
         == "vhdl:work.nested_leaf(fast)");
     assert(

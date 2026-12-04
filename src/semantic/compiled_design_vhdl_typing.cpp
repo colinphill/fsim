@@ -281,7 +281,7 @@ public:
                 found != scope_declarations_.end()) {
                 for (const auto id : found->second) {
                     const auto* candidate = declaration(id);
-                    if (candidate != nullptr && support::vhdl_symbol(candidate->name) == parameter) {
+                    if (candidate != nullptr && declaration_symbol(*candidate) == parameter) {
                         parameter_types_[id.value()] = type;
                         store_parameter_type(*candidate, type);
                     }
@@ -2337,10 +2337,15 @@ private:
                 }
             }
         }
-        // A non-overloadable declaration.
+        // A non-overloadable declaration. A subprogram instance is
+        // overloadable (12.3) though it carries no callable record: it
+        // denotes the subprogram its copy declares (4.4), whose call
+        // without actuals (9.3.4) the overloads below type.
         if (name.selected && name.overloads.size() <= 1U) {
             if (const auto* found = declaration(*name.selected)) {
                 if (!found->callable && found->form != vhdl::DeclarationForm::enumeration_literal
+                    && found->form != vhdl::DeclarationForm::generic_function_instance
+                    && found->form != vhdl::DeclarationForm::generic_procedure_instance
                     && !found->alias_signature) {
                     if (auto meaning = denoted(*found, e.scope)) {
                         result.list.push_back(std::move(*meaning));
@@ -3222,7 +3227,7 @@ private:
         }
         for (const auto id : definition->protected_members) {
             const auto* const member = declaration(id);
-            if (member == nullptr || !(support::vhdl_symbol(member->name) == member_designator)) {
+            if (member == nullptr || !(declaration_symbol(*member) == member_designator)) {
                 continue;
             }
             if (member->callable) {
@@ -5392,6 +5397,28 @@ private:
                 types_.designated(candidate.type), dimension, edition);
             dereferenced = profile.has_value();
         }
+        if (!profile && prefix_kind == AttributePrefix::object
+            && range_name_bounds_.contains(e.id.value())
+            && (*predefined == vhdl::PredefinedAttribute::left
+                || *predefined == vhdl::PredefinedAttribute::right)
+            && candidate.type.kind == Type::Kind::declared
+            && types_.class_of(candidate.type) == TypeClass::record) {
+            // A discrete range written as an object of a range record type
+            // is a range expression (IEEE 1076-2019 5.2.1, 5.3.3.2): its
+            // bounds are the LEFT and RIGHT elements of the template.
+            const auto* const record = design_.vhdl_hir.find_type(candidate.type.declared);
+            if (record != nullptr && record->range_record) {
+                const auto element = types_.record_element(candidate.type,
+                    support::vhdl_symbol(
+                        *predefined == vhdl::PredefinedAttribute::left ? "left" : "right"));
+                if (element) {
+                    AttributeProfile bound;
+                    bound.attribute = *predefined;
+                    bound.result = element;
+                    profile = bound;
+                }
+            }
+        }
         if (!profile) {
             Meaning none;
             (void)none;
@@ -6691,6 +6718,13 @@ private:
 
     void type_range(const vhdl::RangeConstraint& range, const Type& want)
     {
+        if (range.direction_from_bounds) {
+            for (const auto& bound : { range.left_expression, range.right_expression }) {
+                if (bound) {
+                    range_name_bounds_.insert(bound->value());
+                }
+            }
+        }
         if (range_bounds_name_no_value(range)) {
             return;
         }
@@ -7523,6 +7557,10 @@ private:
             const auto& formals = ports ? clause.ports : clause.generics;
             std::size_t positional { };
             for (const auto& association : *map) {
+                if (ports && association.formal_conversion) {
+                    type_port_formal_conversion(association);
+                    continue;
+                }
                 std::optional<DeclarationId> formal_id;
                 if (!association.formal) {
                     if (positional < formals.size()) {
@@ -7609,6 +7647,40 @@ private:
                     unmodeled_.insert(id.value());
                 }
             }
+        }
+    }
+
+    /// 6.5.7.1: a formal part `f(s)` of an instance's or block's port map
+    /// (Association::formal_conversion, marked by name analysis with the
+    /// target's ports) converts the port `s` to the type of its actual
+    /// designator. Each element's actual is typed without a context (a
+    /// signal name; for an inout port possibly an actual part `g(d)`, whose
+    /// type is the port's), and each call `f(s)` by the actual's type when
+    /// the actual is a name, else without a context. The group itself has
+    /// no value and stays unmodeled.
+    void type_port_formal_conversion(const vhdl::Association& association)
+    {
+        if (!association.expression) {
+            return;
+        }
+        unmodeled_.insert(association.expression->value());
+        const auto* const group = node(*association.expression);
+        if (group == nullptr
+            || group->associations.size() != association.formal_conversion_calls.size()) {
+            return;
+        }
+        const auto elements = group->associations; // copy: typing may add nodes
+        for (std::size_t index { }; index < elements.size(); ++index) {
+            const auto call_id = association.formal_conversion_calls[index];
+            const auto* const actual = node(elements[index].value);
+            const bool designator = actual != nullptr
+                && actual->kind != ExpressionKind::call;
+            const auto local = select(elements[index].value, Type { });
+            if (!local) {
+                unmodeled_.insert(call_id.value());
+                continue;
+            }
+            (void)select(call_id, designator ? local : Type { });
         }
     }
 
@@ -8610,6 +8682,11 @@ private:
     std::unordered_map<std::uint32_t, Interpretations> interpretations_;
     std::unordered_set<std::uint32_t> typed_;
     std::unordered_set<std::uint32_t> unmodeled_;
+    /// The bounds `X'LEFT` / `X'RIGHT` the front end made of a discrete
+    /// range written as one name X (direction_from_bounds), by expression
+    /// id: X may be an object of a range record type, a range expression
+    /// (IEEE 1076-2019 5.2.1), whose bounds are its LEFT and RIGHT elements.
+    std::unordered_set<std::uint32_t> range_name_bounds_;
     std::unordered_set<std::uint32_t> reported_;
     /// The reason each operator node is left undecided, by expression id
     /// (note_undecided; filled only when vhdl-operator-undecided is on).

@@ -672,9 +672,11 @@ enum class AssertionControlTask : std::uint8_t {
 /// assertion_type 1, directive_type 2 and levels 3.
 struct AssertionControlRequest {
     AssertionControlTask task { AssertionControlTask::assertcontrol };
-    // The calling instance, where the list items resolve (21.7.1.2).
-    std::string calling_scope;
-    std::vector<std::string> items;
+    // The call's list of scopes and assertions, by its number in the
+    // calling design process's assertion controls (DesignIR
+    // ProcessAssertionControls, resolved at elaboration; gate BE R5); none
+    // for a call without a list.
+    std::optional<std::uint32_t> list;
     // Where the host reports a control_type outside Table 20-5 or a
     // negative levels argument.
     SourceLocation call;
@@ -1631,6 +1633,9 @@ inline auto archive_fields(VhdlEnvironmentDirectory& operation)
 struct VhdlEnvironmentGetenv {
     StringRegisterId destination { };
     StringRegisterId name { };
+    // '1' when the variable (or conditional analysis identifier) is
+    // defined: the LINE form returns null otherwise (IEEE 1076-2019 16.5.6).
+    std::optional<RegisterId> defined;
 
     friend bool operator==(const VhdlEnvironmentGetenv&,
         const VhdlEnvironmentGetenv&) = default;
@@ -1639,15 +1644,15 @@ struct VhdlEnvironmentGetenv {
 inline auto archive_fields(const VhdlEnvironmentGetenv& operation)
 {
     // Every member is listed: one added and not listed fails the build.
-    [[maybe_unused]] auto& [m0, m1] = operation;
-    return std::tie(operation.destination, operation.name);
+    [[maybe_unused]] auto& [m0, m1, m2] = operation;
+    return std::tie(operation.destination, operation.name, operation.defined);
 }
 
 inline auto archive_fields(VhdlEnvironmentGetenv& operation)
 {
     // Every member is listed: one added and not listed fails the build.
-    [[maybe_unused]] auto& [m0, m1] = operation;
-    return std::tie(operation.destination, operation.name);
+    [[maybe_unused]] auto& [m0, m1, m2] = operation;
+    return std::tie(operation.destination, operation.name, operation.defined);
 }
 
 /// One value of a run-time format: a string register, or a packed register

@@ -217,6 +217,16 @@ std::optional<LibraryLocation> locate_library(const Store& store,
 Store::Store(std::filesystem::path workspace)
     : root_(std::filesystem::absolute(std::move(workspace)).lexically_normal())
 {
+    // The root is resolved once, here: a symbolic link in the path the
+    // caller gave (a linked home, a linked standard library entry) is the
+    // caller's choice of directory. Below the root, safe_descendant still
+    // refuses every link, and SQLite opens with SQLITE_OPEN_NOFOLLOW, which
+    // refuses a link in any component of the resolved path (gate BE NGF 161).
+    std::error_code code;
+    if (auto resolved = support::native_fs::weakly_canonical(root_, code);
+        !code) {
+        root_ = std::move(resolved);
+    }
 }
 
 Store::Store(std::filesystem::path workspace, StandardLibraryStore)

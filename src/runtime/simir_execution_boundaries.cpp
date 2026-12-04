@@ -1395,14 +1395,18 @@ void Interpreter::Impl::run_vhdl_environment_getenv(
     // Conditional analysis identifiers take precedence over the
     // environment (IEEE 1076-2019 16.5.6).
     const auto identity = fsim::support::vhdl_tool_identity(name);
-    const auto value = identity
-        ? std::string { *identity }
-        : fsim::support::environment_variable(name)
-              .value_or(std::string { });
+    const auto variable = identity
+        ? std::optional<std::string> { std::string { *identity } }
+        : fsim::support::environment_variable(name);
+    const auto value = variable.value_or(std::string { });
     if (value.size() > maximum_string_bytes) {
         storage.fail("STD.ENV GETENV result exceeds the bounded string limit");
     }
     storage.write_text(environment.destination, value);
+    if (environment.defined) {
+        storage.write_packed(*environment.defined,
+            PackedLogic4::from_aval_bval(1U, variable ? 1U : 0U, 0U));
+    }
 }
 
 namespace {
@@ -1801,15 +1805,25 @@ void Interpreter::Impl::run_vhdl_environment_directory(
             write_result(status);
             return;
         }
+        // The workspace's library and snapshot store (.fsim) the run uses
+        // (owner 12-02): its folder and everything in it.
+        const auto in_workspace_store = [&](const std::filesystem::path& path) {
+            return !file_root.empty()
+                && vhdl_path_below_root(file_root / ".fsim", path);
+        };
         if (directory->kind == Kind::delete_directory) {
             std::uint64_t status = 0U;
             if (!resolved) {
                 status = vhdl_access_denied(error) ? 3U : 4U;
-            } else if (*resolved == file_root
+            } else if (vhdl_path_below_root(*resolved, file_root)
                 || vhdl_path_below_root(
-                    *resolved, vhdl_working_directory)) {
-                // Preserve the configured sandbox root and the logical
-                // working-directory chain for subsequent operations.
+                    *resolved, vhdl_working_directory)
+                || in_workspace_store(*resolved)) {
+                // The workspace root, a directory holding it (reachable by
+                // an absolute name or `..`), the workspace's .fsim store
+                // and what it holds, and the logical working directory's
+                // chain are never deleted (owner 12-02, gate BE NGF 56):
+                // STATUS_ACCESS_DENIED.
                 status = 3U;
             } else if (!support::native_fs::is_directory(*resolved, error)) {
                 status = error && vhdl_access_denied(error) ? 3U : 1U;
@@ -1830,6 +1844,9 @@ void Interpreter::Impl::run_vhdl_environment_directory(
             std::uint64_t status = 0U;
             if (!resolved) {
                 status = vhdl_access_denied(error) ? 2U : 3U;
+            } else if (in_workspace_store(*resolved)) {
+                // A file of the workspace's .fsim store (owner 12-02).
+                status = 2U;
             } else if (!support::native_fs::is_regular_file(*resolved, error)) {
                 status = error && vhdl_access_denied(error) ? 2U : 1U;
             } else if (!support::native_fs::remove(*resolved, error)) {

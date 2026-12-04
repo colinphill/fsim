@@ -221,11 +221,11 @@ namespace systemverilog_hir_detail {
         const sv::Hir& hir,
         SystemVerilogModelSymbols& symbols,
         const semantic::ScopeId scope,
-        const std::string_view spelling,
+        const support::ScopedName& written_name,
         const std::unordered_map<std::uint32_t, support::SymbolId>*
             class_bodies) noexcept
     {
-        const auto written = systemverilog_type_name(spelling);
+        const auto written = systemverilog_type_name(written_name);
         if (!written.qualifier.valid()) {
             return { };
         }
@@ -366,9 +366,10 @@ namespace systemverilog_hir_detail {
             const auto library = declaration.library.empty()
                 ? std::string { "work" }
                 : declaration.library;
-            auto parent_identity = library + "::$unit";
+            // `library::$unit` (`$unit@cu`: one identifier).
+            support::ScopedName parent_identity { { library, "$unit" } };
             if (!declaration.compilation_unit_identity.empty()) {
-                parent_identity += "@"
+                parent_identity.components.back() += "@"
                     + declaration.compilation_unit_identity;
             }
             const auto scope = ensure_compilation_unit(
@@ -439,8 +440,8 @@ namespace systemverilog_hir_detail {
             if (body == class_scopes_.end()) {
                 return;
             }
-            const auto simple
-                = systemverilog_type_name(type.target.spelling).simple;
+            const auto written_name = systemverilog_type_reference_name(type);
+            const auto simple = systemverilog_type_name(written_name).simple;
             if (const auto declared = model_symbols_.named(body->second, simple);
                 !declared.empty()) {
                 type.target.target = declared.front();
@@ -450,12 +451,10 @@ namespace systemverilog_hir_detail {
             }
             // The qualifier keeps the class's written name (TypeReference::
             // class_scope), as for every other scoped type name.
-            const std::string_view written { type.target.spelling };
-            const auto qualifier = written.substr(0U, written.rfind("::"));
-            const auto owner = qualifier.rfind("::");
-            type.class_scope = std::string { owner == std::string_view::npos
-                    ? qualifier
-                    : qualifier.substr(owner + 2U) };
+            // The identifier before the type's own (`C` of `p::C::t`).
+            type.class_scope = written_name.scoped()
+                ? written_name.qualifier().last()
+                : support::spelled(written_name);
         };
         const auto anchor_dpi_import = [&](sv::DpiDeclaration& declaration) {
             if (declaration.direction != sv::DpiDirection::import
@@ -652,10 +651,12 @@ namespace systemverilog_hir_detail {
         const std::string_view spelling,
         const frontend::SourceSpan& span,
         const semantic::ScopeId scope,
-        const std::uint64_t source_order)
+        const std::uint64_t source_order,
+        std::vector<sv::ScopeComponent> components)
     {
         auto result = systemverilog_name(std::string { spelling }, source(span));
         result.source_order = source_order;
+        result.components = std::move(components);
         const auto lookup_symbol = systemverilog_lookup_symbol(result);
         auto visible_scope = std::optional<semantic::ScopeId> { scope };
         while (visible_scope) {
@@ -725,8 +726,17 @@ namespace systemverilog_hir_detail {
         output.nominal_type = input.nominal_type;
         if (input.kind == frontend::ExpressionKind::Aggregate
             && !input.nominal_type.empty()) {
+            // A typed pattern `p::t'{...}` keeps its type's identifiers
+            // (the parser's name_components).
+            support::ScopedName nominal;
+            for (const auto& component : input.name_components) {
+                nominal.components.push_back(component.name);
+            }
+            if (nominal.empty()) {
+                nominal = support::scoped_name(input.nominal_type);
+            }
             const auto selected_type = find_type(
-                scope, input.nominal_type, std::nullopt,
+                scope, nominal, std::nullopt,
                 input.systemverilog_source_order);
             if (selected_type.valid()) {
                 output.nominal_type_target = selected_type;
@@ -776,6 +786,9 @@ namespace systemverilog_hir_detail {
         systemverilog_hir_detail::set_systemverilog_call_result(output, input);
         output.marker = input.marker;
         output.marker_argument = input.marker_argument;
+        output.marker_member = input.marker_member;
+        output.nominal_components = systemverilog_hir_detail::
+            systemverilog_nominal_components(input);
         output.builtin_method = input.builtin_method;
         output.member_call
             = systemverilog_hir_detail::systemverilog_member_call(input, span);
@@ -788,7 +801,10 @@ namespace systemverilog_hir_detail {
                 && input.marker == support::ExpressionMarker::none)) {
             output.referenced_name = name(
                 input.text, input.span, scope,
-                input.systemverilog_source_order);
+                input.systemverilog_source_order,
+                systemverilog_hir_detail::systemverilog_scope_components(input));
+            output.referenced_name->selects_member = systemverilog_hir_detail::
+                systemverilog_scope_selects_member(input.name_components);
             output.hierarchical = systemverilog_hir_detail::
                 systemverilog_dotted_name(input, span);
             output.item_member = systemverilog_hir_detail::
@@ -802,7 +818,9 @@ namespace systemverilog_hir_detail {
                           systemverilog_scoped_item_spelling(input)
                     : std::nullopt) {
                 auto item = name(*item_spelling, input.span, scope,
-                    input.systemverilog_source_order);
+                    input.systemverilog_source_order,
+                    systemverilog_hir_detail::systemverilog_scope_components(
+                        input));
                 auto& target = output.item_member->components.front().name;
                 target.selected = item.selected;
                 target.overloads = std::move(item.overloads);
@@ -1030,7 +1048,7 @@ namespace systemverilog_hir_detail {
 
     [[nodiscard]] semantic::TypeId SystemVerilogHirBuilder::find_type(
         const semantic::ScopeId scope,
-        const std::string_view type_name,
+        const support::ScopedName& type_name,
         const std::optional<semantic::SourceSpanId> exact_source,
         const std::uint64_t source_order)
         const noexcept

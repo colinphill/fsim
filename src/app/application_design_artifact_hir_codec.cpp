@@ -523,7 +523,7 @@ deserialize_systemverilog_constraint_hir_state(
 {
     return translate_decode_allocation_failure<semantic::sv::Hir>(
         source_name, diagnostics, [&] {
-            DecodeBudget budget;
+            auto budget = DecodeBudget::for_payload(bytes.size());
             return deserialize_systemverilog_constraint_hir_state_with_budget(
                 bytes, source_name, semantics, diagnostics, budget);
         });
@@ -620,7 +620,7 @@ std::optional<semantic::vhdl::Hir> deserialize_vhdl_hir_state(
 {
     return translate_decode_allocation_failure<semantic::vhdl::Hir>(
         source_name, diagnostics, [&] {
-            DecodeBudget budget;
+            auto budget = DecodeBudget::for_payload(bytes.size());
             return deserialize_vhdl_hir_state_with_budget(
                 bytes, source_name, semantics, diagnostics, budget);
         });
@@ -849,7 +849,7 @@ std::optional<semantic::CompiledDesign> deserialize_compiled_hir_bundle(
 {
     return translate_decode_allocation_failure<semantic::CompiledDesign>(
         source_name, diagnostics, [&] {
-            DecodeBudget budget;
+            auto budget = DecodeBudget::for_payload(bytes.size());
             return deserialize_compiled_hir_bundle_with_budget(
                 bytes, source_name, diagnostics, budget);
         });

@@ -5,6 +5,7 @@
 #include "fsim/runtime/string_methods.hpp"
 #include "fsim/runtime/systemverilog_string.hpp"
 #include "simir_internal.hpp"
+#include "vhdl_time_text.hpp"
 #include "fsim/runtime/logic.hpp"
 #include "fsim/runtime/output_format.hpp"
 #include "fsim/runtime/packed_value.hpp"
@@ -421,22 +422,30 @@ std::uint32_t checked_vhdl_textio_field_width(
     return formatted.text;
 }
 
-std::optional<std::vector<std::string>> vhdl_composite_value_elements(
-    std::string_view text, const bool character_string)
+namespace {
+
+// The text of a 'VALUE parameter without the leading and trailing whitespace
+// 16.2.2 allows: spaces, nonbreaking spaces and format effectors (IEEE
+// 1076-2019 15.2).
+std::string_view vhdl_value_trim(std::string_view value)
 {
-    // Spaces, nonbreaking spaces and format effectors (IEEE 1076-2019
-    // 15.2, 16.2.2).
     const auto space = [](const char character) {
         return character == ' ' || character == '\xa0'
             || (character >= '\t' && character <= '\r');
     };
-    const auto trim = [&](std::string_view value) {
-        while (!value.empty() && space(value.front()))
-            value.remove_prefix(1U);
-        while (!value.empty() && space(value.back()))
-            value.remove_suffix(1U);
-        return value;
-    };
+    while (!value.empty() && space(value.front()))
+        value.remove_prefix(1U);
+    while (!value.empty() && space(value.back()))
+        value.remove_suffix(1U);
+    return value;
+}
+
+} // namespace
+
+std::optional<std::vector<std::string>> vhdl_composite_value_elements(
+    std::string_view text, const bool character_string)
+{
+    const auto trim = vhdl_value_trim;
     text = trim(text);
     std::vector<std::string> elements;
     if (character_string) {
@@ -701,6 +710,10 @@ StringMethodResult execute_string_method(
             std::string(static_cast<std::size_t>(*first),
                 static_cast<char>(*second)) };
     }
+    if (operation == StringMethodOperator::vhdl_string_value) {
+        return { std::nullopt, std::nullopt,
+            std::string { vhdl_value_trim(source) } };
+    }
     if (operation == StringMethodOperator::vhdl_composite_element
         || operation == StringMethodOperator::vhdl_character_element) {
         const auto elements = vhdl_composite_value_elements(source,
@@ -725,18 +738,11 @@ StringMethodResult execute_string_method(
     throw std::logic_error { "string method has no source-reading form" };
 }
 
-namespace {
-
-std::string vhdl_time_text(const PackedLogic4& value,
+std::string vhdl_time_unit_text(const std::int64_t ticks,
     const std::uint32_t unit_index,
     const std::uint64_t resolution_femtoseconds)
 {
     const auto& units = support::vhdl_time_units;
-    const auto word = value.low_word();
-    if (word.bval != 0) {
-        throw std::runtime_error { "VHDL TIME value contains X or Z" };
-    }
-    const auto ticks = static_cast<std::int64_t>(word.aval);
     const bool negative = ticks < 0;
     const auto magnitude = static_cast<unsigned __int128>(
         negative ? -static_cast<__int128>(ticks)
@@ -802,6 +808,20 @@ std::string vhdl_time_text(const PackedLogic4& value,
     text += ' ';
     text += unit.first;
     return text;
+}
+
+namespace {
+
+std::string vhdl_time_text(const PackedLogic4& value,
+    const std::uint32_t unit_index,
+    const std::uint64_t resolution_femtoseconds)
+{
+    const auto word = value.low_word();
+    if (word.bval != 0) {
+        throw std::runtime_error { "VHDL TIME value contains X or Z" };
+    }
+    return vhdl_time_unit_text(static_cast<std::int64_t>(word.aval),
+        unit_index, resolution_femtoseconds);
 }
 
 } // namespace

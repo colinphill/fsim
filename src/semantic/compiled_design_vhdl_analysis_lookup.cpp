@@ -828,7 +828,24 @@ void collect(const Regions& regions, const support::SymbolId designator,
         }
         const bool direct_any = !direct.empty() || !direct_implicit.empty()
             || direct_undeclared;
+        // 12.4 a): the simple name of the design unit the place is in is a
+        // homograph whose immediate scope encloses the place (12.2: an
+        // architecture body's scope is the body; a primary unit's encloses
+        // its secondary units), so it hides a potentially visible
+        // declaration of the same designator (`attribute foo of foo :
+        // architecture` in architecture foo names no attribute foo).
+        const bool own_unit_name = from != nullptr
+            && (unit_name_symbol(from->name, from->extended_name) == designator
+                || (!from->primary_name.empty()
+                    && (from->kind == vhdl::UnitKind::architecture
+                        || from->kind == vhdl::UnitKind::package)
+                    && unit_name_symbol(from->primary_name,
+                           from->extended_primary_name)
+                        == designator));
         for (const auto& hit : hits) {
+            if (own_unit_name && hit.declaration != nullptr) {
+                continue;
+            }
             // A directly visible declaration hides a potentially visible
             // homograph (12.4). An overloadable entity without a
             // vhdl::Declaration (a STANDARD or implicit operation) is

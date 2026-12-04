@@ -19,13 +19,6 @@
 namespace fsim::app::application_detail {
 namespace {
 
-[[nodiscard]] std::string_view class_leaf_name(
-    const std::string_view identity) {
-  const auto separator = identity.rfind("::");
-  return separator == std::string_view::npos
-      ? identity : identity.substr(separator + 2U);
-}
-
 [[nodiscard]] const semantic::sv::ClassSpecialization&
 find_specialization(
     const UvmSpecializationIndex& specializations,
@@ -101,7 +94,7 @@ find_specialization(
 
 [[nodiscard]] std::string registry_type_name(
     const semantic::sv::ClassSpecialization& specialization) {
-  std::string result { class_leaf_name(specialization.declaration_identity) };
+  std::string result { specialization.name };
   if (specialization.parameters.empty())
     return result;
   result += "#(";
@@ -142,8 +135,7 @@ void ensure_systemverilog_uvm_object_type(
     return;
   runtime::SystemVerilogUvmObjectDescriptor descriptor;
   descriptor.specialization_identity = specialization.specialization_identity;
-  descriptor.type_name
-      = std::string { class_leaf_name(specialization.declaration_identity) };
+  descriptor.type_name = specialization.name;
   // The fields of the library's uvm_object are the object service's own.
   std::set<std::string_view> library_object;
   for (const auto* current = &specialization; current != nullptr;
@@ -160,7 +152,7 @@ void ensure_systemverilog_uvm_object_type(
       continue;
     }
     descriptor.fields.push_back({
-        property.owner_identity + "::" + property.name,
+        support::member_identity(property.owner_identity, property.name),
         runtime::SystemVerilogUvmFieldFlag::None
     });
   }

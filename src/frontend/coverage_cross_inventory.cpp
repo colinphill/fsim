@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_cross_inventory.hpp"
 
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
 
 #include <algorithm>
@@ -171,7 +172,7 @@ std::string factor_identity(
     const auto& origin = coverpoint.origin_covergroup_identity.empty()
         ? declaration.canonical_identity
         : coverpoint.origin_covergroup_identity;
-    return origin + "::" + coverpoint.name + "." + bin.name;
+    return coverage_bin_identity(origin, coverpoint.name, bin.name);
 }
 
 std::string cross_identity(
@@ -183,14 +184,13 @@ std::string cross_identity(
     const auto& origin = cross.origin_covergroup_identity.empty()
         ? declaration.canonical_identity
         : cross.origin_covergroup_identity;
-    auto result = origin + "::" + cross.name;
-    if (bin != nullptr) return result + "." + bin->name;
-    result += "<";
-    for (std::size_t index = 0U; index < tuple.size(); ++index) {
-        if (index != 0U) result += ",";
-        result += tuple[index].identity;
+    if (bin != nullptr) {
+        return coverage_bin_identity(origin, cross.name, bin->name);
     }
-    return result + ">";
+    return coverage_cross_tuple_identity(origin, cross.name, tuple.size(),
+        [&](const std::size_t index) -> const std::string& {
+            return tuple[index].identity;
+        });
 }
 
 } // namespace

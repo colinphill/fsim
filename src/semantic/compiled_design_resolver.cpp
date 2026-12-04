@@ -356,26 +356,23 @@ const VhdlNativeIntrinsic* denoted_native_type(const CompiledDesign& design,
 // A `[package::]member` SystemVerilog reference and the SystemVerilog unit
 // that owns its use scope (else the selected unit).
 struct SystemVerilogScopedReference {
+    // Views the reference's last identifier.
     std::string_view member;
-    std::string_view package_name;
+    // The qualifier's identifiers (`p`, `lib::p`, `C`, `p::C`); none for
+    // an unqualified name (gate BE R5).
+    support::ScopedName package_name;
     std::optional<CompiledUnitView> owner;
 };
 
 std::optional<SystemVerilogScopedReference> systemverilog_scoped_reference(
     const CompiledDesign& design, const UnitId selected_unit,
-    const std::string_view name, const ScopeId use_scope)
+    const support::ScopedName& name, const ScopeId use_scope)
 {
-    const auto separator = name.rfind("::");
-    const auto member = separator == std::string_view::npos
-        ? name
-        : name.substr(separator + 2U);
-    const auto package_name = separator == std::string_view::npos
-        ? std::string_view { }
-        : name.substr(0U, separator);
-    if (member.empty()
-        || (separator != std::string_view::npos && package_name.empty())) {
+    if (name.empty() || name.last().empty()) {
         return std::nullopt;
     }
+    const std::string_view member { name.last() };
+    auto package_name = name.qualifier();
     auto owner = design.find_unit(selected_unit);
     if (const auto* scope = find_scope(design, use_scope)) {
         if (const auto scoped = design.find_unit(scope->unit);
@@ -386,7 +383,7 @@ std::optional<SystemVerilogScopedReference> systemverilog_scoped_reference(
     if (!owner || owner->systemverilog == nullptr) {
         return std::nullopt;
     }
-    return SystemVerilogScopedReference { member, package_name, owner };
+    return SystemVerilogScopedReference { member, std::move(package_name), owner };
 }
 
 template <typename Visitor>
@@ -825,6 +822,7 @@ sv::TypeReference retain_systemverilog_declarator(
             // The name the dimensions were declared over survives for VPI
             // typespecs (37.25).
             replacement.composed_over = use.target;
+            replacement.composed_over_components = use.target_components;
             replacement.value_form = sv::TypeForm::packed_integral;
             replacement.target.target = { };
             sv::set_builtin_type(replacement,
@@ -885,16 +883,18 @@ sv::TypeReference retain_systemverilog_declarator(
 }
 
 const sv::Unit* systemverilog_package(const CompiledDesign& design,
-    const std::string_view library, const std::string_view name)
+    const std::string_view library, const support::ScopedName& name)
 {
-    // Workspace analysis binds mapped-library imports to an explicit provider.
-    // The qualifier is semantic metadata, preserving the provider's logical
-    // identity even when the consumer is compiled into a different library.
-    const auto separator = name.find("::");
-    const auto provider_library = separator == std::string_view::npos
-        ? library : name.substr(0U, separator);
-    const auto provider_name = separator == std::string_view::npos
-        ? name : name.substr(separator + 2U);
+    // Workspace analysis binds mapped-library imports to an explicit provider
+    // (`lib::p`, two identifiers). The qualifier is semantic metadata,
+    // preserving the provider's logical identity even when the consumer is
+    // compiled into a different library (gate BE R5: by identifiers).
+    if (name.empty() || name.size() > 2U) {
+        return nullptr;
+    }
+    const std::string_view provider_library
+        = name.scoped() ? std::string_view { name.first() } : library;
+    const std::string_view provider_name { name.last() };
     const auto result = design.find_unit(
         UnitKind::systemverilog_package, provider_library, provider_name);
     return result && result->systemverilog != nullptr
@@ -944,20 +944,17 @@ bool systemverilog_package_references_indexed(const CompiledDesign& design,
     // BD2 E1 R1: the package's own expressions and declarations come from
     // the per-unit item index; the design-wide parameter-name test from the
     // declarations-by-name index.
-    const auto names = [&](const std::string_view text) {
-        return text == name
-            || (text.size() > name.size() && text.ends_with(name)
-                && text.substr(0U, text.size() - name.size())
-                       .ends_with("::"));
+    // A reference names `name` when its own (last) identifier is `name`
+    // (`name`, `p::name`; gate BE R5: by identifiers).
+    const auto names = [&](const support::ScopedName& path) {
+        return !path.empty() && path.last() == name;
     };
     const auto& items = design.systemverilog_unit_items(package.id);
     const auto& expressions = design.systemverilog_hir.expressions();
     const auto& declarations = design.systemverilog_hir.declarations();
     for (const auto position : items.expressions) {
         const auto& expression = expressions[position];
-        if (names(expression.text)
-            || (expression.referenced_name
-                && names(expression.referenced_name->spelling))) {
+        if (names(sv::expression_path(expression))) {
             return true;
         }
     }
@@ -975,7 +972,7 @@ bool systemverilog_package_references_indexed(const CompiledDesign& design,
     }
     for (const auto position : items.declarations) {
         const auto& declaration = declarations[position];
-        if (declaration.type && names(declaration.type->target.spelling)) {
+        if (declaration.type && names(sv::type_target_path(*declaration.type))) {
             return true;
         }
         // Parameter initializers may live outside the package scope.
@@ -983,10 +980,7 @@ bool systemverilog_package_references_indexed(const CompiledDesign& design,
             ? design.find_expression(*declaration.initializer)
             : std::nullopt;
         if (value && value->systemverilog != nullptr
-            && (names(value->systemverilog->text)
-                || (value->systemverilog->referenced_name
-                    && names(
-                        value->systemverilog->referenced_name->spelling)))) {
+            && names(sv::expression_path(*value->systemverilog))) {
             return true;
         }
     }
@@ -1002,17 +996,14 @@ bool systemverilog_package_references_old(const CompiledDesign& design,
         return scope.valid() && scope.value() < scopes.size()
             && scopes[scope.value()].unit == package.id;
     };
-    const auto names = [&](const std::string_view text) {
-        return text == name
-            || (text.size() > name.size() && text.ends_with(name)
-                && text.substr(0U, text.size() - name.size())
-                       .ends_with("::"));
+    // A reference names `name` when its own (last) identifier is `name`
+    // (`name`, `p::name`; gate BE R5: by identifiers).
+    const auto names = [&](const support::ScopedName& path) {
+        return !path.empty() && path.last() == name;
     };
     for (const auto& expression : design.systemverilog_hir.expressions()) {
         if (in_package(expression.scope)
-            && (names(expression.text)
-                || (expression.referenced_name
-                    && names(expression.referenced_name->spelling)))) {
+            && names(sv::expression_path(expression))) {
             return true;
         }
     }
@@ -1025,17 +1016,14 @@ bool systemverilog_package_references_old(const CompiledDesign& design,
         if (!in_package(declaration.scope)) {
             continue;
         }
-        if (declaration.type && names(declaration.type->target.spelling)) {
+        if (declaration.type && names(sv::type_target_path(*declaration.type))) {
             return true;
         }
         const auto value = declaration.initializer
             ? design.find_expression(*declaration.initializer)
             : std::nullopt;
         if (value && value->systemverilog != nullptr
-            && (names(value->systemverilog->text)
-                || (value->systemverilog->referenced_name
-                    && names(
-                        value->systemverilog->referenced_name->spelling)))) {
+            && names(sv::expression_path(*value->systemverilog))) {
             return true;
         }
     }
@@ -1079,8 +1067,8 @@ void collect_systemverilog_package_exports(
         }
         for (const auto& imported : package.imports) {
             if ((exported.package.spelling != "*"
-                    && exported.package.spelling
-                        != imported.package.spelling)
+                    && sv::name_path(exported.package)
+                        != sv::name_path(imported.package))
                 || (imported.member
                     && imported.member->spelling != member)) {
                 continue;
@@ -1094,7 +1082,7 @@ void collect_systemverilog_package_exports(
                 continue;
             }
             const auto* source = systemverilog_package(design,
-                package.library, imported.package.spelling);
+                package.library, sv::name_path(imported.package));
             if (source != nullptr) {
                 collect_systemverilog_package_exports(design, *source,
                     member, visiting, append_direct);
@@ -1653,6 +1641,14 @@ std::optional<CompiledUnitView>
 CompiledDesignResolver::find_systemverilog_package(
     const std::string_view library, const std::string_view name) const
 {
+    return find_systemverilog_package(
+        library, support::scoped_name(std::string { name }));
+}
+
+std::optional<CompiledUnitView>
+CompiledDesignResolver::find_systemverilog_package(
+    const std::string_view library, const support::ScopedName& name) const
+{
     const auto* package = design_ != nullptr
         ? systemverilog_package(*design_, library, name)
         : nullptr;
@@ -1663,6 +1659,16 @@ CompiledDesignResolver::find_systemverilog_package(
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_package_member(
     const std::string_view library, const std::string_view package_name,
+    const std::string_view member,
+    const CompiledDeclarationPredicate& predicate) const
+{
+    return resolve_systemverilog_package_member(library,
+        support::scoped_name(std::string { package_name }), member, predicate);
+}
+
+CompiledDeclarationResolution
+CompiledDesignResolver::resolve_systemverilog_package_member(
+    const std::string_view library, const support::ScopedName& package_name,
     const std::string_view member,
     const CompiledDeclarationPredicate& predicate) const
 {
@@ -1698,6 +1704,15 @@ CompiledDesignResolver::resolve_systemverilog_package_let(
     const std::string_view library, const std::string_view package_name,
     const std::string_view member) const
 {
+    return resolve_systemverilog_package_let(library,
+        support::scoped_name(std::string { package_name }), member);
+}
+
+CompiledSystemVerilogLetResolution
+CompiledDesignResolver::resolve_systemverilog_package_let(
+    const std::string_view library, const support::ScopedName& package_name,
+    const std::string_view member) const
+{
     if (design_ == nullptr || package_name.empty() || member.empty()) {
         return { CompiledResolutionStatus::invalid, { } };
     }
@@ -1726,6 +1741,15 @@ CompiledDesignResolver::resolve_systemverilog_package_let(
 CompiledSystemVerilogClassResolution
 CompiledDesignResolver::resolve_systemverilog_package_class(
     const std::string_view library, const std::string_view package_name,
+    const std::string_view member) const
+{
+    return resolve_systemverilog_package_class(library,
+        support::scoped_name(std::string { package_name }), member);
+}
+
+CompiledSystemVerilogClassResolution
+CompiledDesignResolver::resolve_systemverilog_package_class(
+    const std::string_view library, const support::ScopedName& package_name,
     const std::string_view member) const
 {
     if (design_ == nullptr || package_name.empty() || member.empty()) {
@@ -1783,7 +1807,18 @@ CompiledDesignResolver::resolve_systemverilog_package_class(
 
 CompiledSystemVerilogClassResolution
 CompiledDesignResolver::resolve_systemverilog_class(
-    const std::string_view name, const ScopeId use_scope,
+    const std::string_view identifier, const ScopeId use_scope,
+    const bool same_library_fallback,
+    const std::uint64_t source_order) const
+{
+    return resolve_systemverilog_class(
+        support::scoped_name(std::string { identifier }), use_scope,
+        same_library_fallback, source_order);
+}
+
+CompiledSystemVerilogClassResolution
+CompiledDesignResolver::resolve_systemverilog_class(
+    const support::ScopedName& name, const ScopeId use_scope,
     const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
@@ -1921,7 +1956,7 @@ CompiledDesignResolver::resolve_systemverilog_class(
             }
         }
     }
-    const auto package_tier = [&](const std::string_view requested) {
+    const auto package_tier = [&](const support::ScopedName& requested) {
         return resolve_systemverilog_package_class(
             owner->systemverilog->library, requested, member);
     };
@@ -1934,7 +1969,7 @@ CompiledDesignResolver::resolve_systemverilog_class(
             || !import.member || import.member->spelling != member) {
             continue;
         }
-        auto tier = package_tier(import.package.spelling);
+        auto tier = package_tier(sv::name_path(import.package));
         explicit_candidates.insert(explicit_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -1948,7 +1983,7 @@ CompiledDesignResolver::resolve_systemverilog_class(
             || !import.wildcard) {
             continue;
         }
-        auto tier = package_tier(import.package.spelling);
+        auto tier = package_tier(sv::name_path(import.package));
         wildcard_candidates.insert(wildcard_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -2196,7 +2231,7 @@ bool CompiledDesignResolver::systemverilog_selection_hidden_by_genvar(
 {
     if (design_ == nullptr || !name.selected
         || name.spelling.find('.') != std::string::npos
-        || name.spelling.find("::") != std::string::npos) {
+        || !name.components.empty()) {
         return false;
     }
     const auto declaration = find_declaration(
@@ -2233,7 +2268,7 @@ CompiledDesignResolver::analyze_systemverilog_name(
         ? use_unit->systemverilog
         : nullptr;
     const auto simple_name = name.spelling.find('.') == std::string::npos
-        && name.spelling.find("::") == std::string::npos;
+        && name.components.empty();
     // Whether an import in an enclosing scope or a compilation-unit
     // declaration takes the name from the declaration selected at parse
     // time; computed only when the name carries one.
@@ -2260,7 +2295,7 @@ CompiledDesignResolver::analyze_systemverilog_name(
                     continue;
                 }
                 const auto imported = resolve_systemverilog_package_member(
-                    owner->systemverilog->library, import.package.spelling,
+                    owner->systemverilog->library, sv::name_path(import.package),
                     name.spelling, predicate);
                 if (imported.status != CompiledResolutionStatus::not_found) {
                     return true;
@@ -2391,7 +2426,7 @@ CompiledDesignResolver::analyze_systemverilog_name(
         return resolve_generated_candidates(std::move(result));
     }
     auto result = normalize_synthetic_duplicate(resolve_systemverilog(
-        name.spelling, use_scope, predicate,
+        sv::name_path(name), use_scope, predicate,
         same_library_fallback && name.source_order == 0U,
         std::nullopt, name.source_order));
     return resolve_generated_candidates(std::move(result));
@@ -2447,7 +2482,7 @@ CompiledDesignResolver::resolve_systemverilog_name(
         && name.class_scoped && name.qualifier.analyzed
         && name.qualifier.type_parameter) {
         if (const auto scope = systemverilog_dependent_class_scope(
-                *name.qualifier.type_parameter, name.spelling,
+                *name.qualifier.type_parameter, sv::name_path(name),
                 name.source_order, use_scope, reader)) {
             const auto& classes = design_->systemverilog_hir.classes();
             std::vector<const sv::ClassDeclaration*> visited;
@@ -2494,17 +2529,30 @@ CompiledDesignResolver::resolve_systemverilog_name(
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog(
-    const std::string_view name, const ScopeId use_scope,
+    const std::string_view identifier, const ScopeId use_scope,
+    const CompiledDeclarationPredicate& predicate,
+    const bool same_library_fallback,
+    const std::optional<ScopeId> stop_scope,
+    const std::uint64_t source_order) const
+{
+    return resolve_systemverilog(
+        support::scoped_name(std::string { identifier }), use_scope,
+        predicate, same_library_fallback, stop_scope, source_order);
+}
+
+CompiledDeclarationResolution
+CompiledDesignResolver::resolve_systemverilog(
+    const support::ScopedName& name, const ScopeId use_scope,
     const CompiledDeclarationPredicate& predicate,
     const bool same_library_fallback,
     const std::optional<ScopeId> stop_scope,
     const std::uint64_t source_order) const
 {
     // `local::` names the scope of the randomize call in an inline
-    // constraint (IEEE 1800-2017 18.7.1).
-    constexpr std::string_view local_scope = "local::";
-    if (name.starts_with(local_scope)) {
-        return resolve_systemverilog(name.substr(local_scope.size()),
+    // constraint (IEEE 1800-2017 18.7.1): the keyword as the first
+    // qualifier.
+    if (name.scoped() && name.first() == "local") {
+        return resolve_systemverilog(name.after(1U),
             use_scope, predicate, same_library_fallback, stop_scope,
             source_order);
     }
@@ -2549,7 +2597,7 @@ CompiledDesignResolver::resolve_systemverilog(
         auto cu_result = declaration_result(std::move(compilation_unit_candidates));
         return cu_result;
     };
-    const auto package_tier = [&](const std::string_view requested) {
+    const auto package_tier = [&](const support::ScopedName& requested) {
         auto result = resolve_systemverilog_package_member(
             owner->systemverilog->library, requested, member, predicate);
         return result;
@@ -2580,7 +2628,7 @@ CompiledDesignResolver::resolve_systemverilog(
                         continue;
                     }
                     const auto imported = package_tier(
-                        import.package.spelling);
+                        sv::name_path(import.package));
                     explicit_candidates.insert(
                         explicit_candidates.end(), imported.candidates.begin(),
                         imported.candidates.end());
@@ -2598,7 +2646,7 @@ CompiledDesignResolver::resolve_systemverilog(
                         continue;
                     }
                     const auto imported = package_tier(
-                        import.package.spelling);
+                        sv::name_path(import.package));
                     wildcard_candidates.insert(
                         wildcard_candidates.end(), imported.candidates.begin(),
                         imported.candidates.end());
@@ -2626,11 +2674,11 @@ CompiledDesignResolver::resolve_systemverilog(
     if (!package_name.empty()) {
         // `$unit::name` names the compilation-unit scope the unit imports
         // (IEEE 1800-2017 3.12.1, 26.3).
-        std::string_view requested_package = package_name;
-        if (package_name == "$unit") {
+        auto requested_package = package_name;
+        if (!package_name.scoped() && package_name.last() == "$unit") {
             for (const auto& import : owner->systemverilog->imports) {
                 if (import.compilation_unit_package) {
-                    requested_package = import.package.spelling;
+                    requested_package = sv::name_path(import.package);
                     break;
                 }
             }
@@ -2645,7 +2693,7 @@ CompiledDesignResolver::resolve_systemverilog(
         // (IEEE 1800-2023 8.23, 8.25).
         std::optional<std::string> bound_class;
         if (const auto parameter = resolve_systemverilog_named_type(
-                std::string { package_name }, use_scope, false, source_order)
+                package_name, use_scope, false, source_order)
                     .unique()) {
             const auto view = find_declaration(*design_, effective_, *parameter);
             if (view && view->systemverilog != nullptr
@@ -2654,7 +2702,7 @@ CompiledDesignResolver::resolve_systemverilog(
                 // The type parameter just found selects itself: no
                 // second lookup of its spelling.
                 sv::TypeReference qualifier;
-                qualifier.target.spelling = std::string { package_name };
+                sv::set_type_target_path(qualifier, package_name);
                 qualifier.source_order = source_order;
                 const auto bound = systemverilog_type(
                     qualifier, use_scope, false, *parameter);
@@ -2680,8 +2728,7 @@ CompiledDesignResolver::resolve_systemverilog(
         // 26.3): the qualifier `P::C` selects the class through the
         // package, and the class is then the one of that identity
         // (F-K-SV49); a class name is never the whole qualifier.
-        if (!bound_class
-            && package_name.find("::") != std::string_view::npos) {
+        if (!bound_class && package_name.scoped()) {
             if (const auto* selected = resolve_systemverilog_class(
                     package_name, use_scope, false, source_order)
                         .unique()) {
@@ -2706,9 +2753,11 @@ CompiledDesignResolver::resolve_systemverilog(
                             indexed.push_back(position);
                         }
                     }
-                } else {
-                    const auto named
-                        = design_->systemverilog_classes_named(package_name);
+                } else if (!package_name.scoped()) {
+                    // A class named by one identifier; `p::C` selects
+                    // only through the package (bound_class above).
+                    const auto named = design_->systemverilog_classes_named(
+                        package_name.last());
                     indexed.assign(named.begin(), named.end());
                 }
                 return indexed;
@@ -2722,7 +2771,8 @@ CompiledDesignResolver::resolve_systemverilog(
                             ? declaration.forward_declaration
                                 || sv::class_declaration_identity(declaration)
                                     != *bound_class
-                            : declaration.name != package_name) {
+                            : package_name.scoped()
+                                || declaration.name != package_name.last()) {
                         continue;
                     }
                     old_positions.push_back(
@@ -2767,7 +2817,7 @@ CompiledDesignResolver::resolve_systemverilog(
         if (!import.member || import.member->spelling != member) {
             continue;
         }
-        const auto tier = package_tier(import.package.spelling);
+        const auto tier = package_tier(sv::name_path(import.package));
         explicit_candidates.insert(explicit_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -2781,7 +2831,7 @@ CompiledDesignResolver::resolve_systemverilog(
         if (!import.wildcard) {
             continue;
         }
-        const auto tier = package_tier(import.package.spelling);
+        const auto tier = package_tier(sv::name_path(import.package));
         wildcard_candidates.insert(wildcard_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -2837,18 +2887,39 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         receiver, use_scope, interface_object, false).unique();
     // `vif.sub.f`: steps through interface instances of the receiver's
     // interface (IEEE 1800-2017 25.3, 25.9).
-    std::string_view steps;
+    std::vector<std::string> steps;
     if (!receiver_id) {
         if (const auto dot = receiver.find('.');
             dot != std::string_view::npos && dot != 0U) {
             receiver_id = resolve_systemverilog(receiver.substr(0U, dot),
                 use_scope, interface_object, false).unique();
-            steps = receiver.substr(dot + 1U);
+            for (auto rest = receiver.substr(dot + 1U); !rest.empty();) {
+                const auto next = rest.find('.');
+                steps.emplace_back(rest.substr(0U, next));
+                rest = next == std::string_view::npos ? std::string_view { }
+                                                      : rest.substr(next + 1U);
+            }
         }
     }
-    const auto receiver_view = receiver_id
-        ? find_declaration(*design_, effective_, *receiver_id)
-        : std::nullopt;
+    if (!receiver_id) {
+        return { CompiledResolutionStatus::not_found, { } };
+    }
+    return resolve_systemverilog_interface_member(
+        *receiver_id, steps, member, predicate, generic_interface);
+}
+
+CompiledDeclarationResolution
+CompiledDesignResolver::resolve_systemverilog_interface_member(
+    const DeclarationId receiver_id, const std::span<const std::string> steps,
+    const std::string_view member,
+    const CompiledDeclarationPredicate& predicate,
+    const std::string_view generic_interface) const
+{
+    if (design_ == nullptr || member.empty()) {
+        return { CompiledResolutionStatus::invalid, { } };
+    }
+    const auto receiver_view
+        = find_declaration(*design_, effective_, receiver_id);
     if (!receiver_view || receiver_view->systemverilog == nullptr) {
         return { CompiledResolutionStatus::not_found, { } };
     }
@@ -2877,12 +2948,11 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         return { CompiledResolutionStatus::not_found, { } };
     }
     auto modport_name = modport;
-    while (!steps.empty()) {
-        const auto dot = steps.find('.');
-        const auto step = steps.substr(0U, dot);
+    for (std::size_t position { }; position < steps.size(); ++position) {
+        const std::string_view step { steps[position] };
         // `bif.consumer.send`: a last step naming a modport of the
         // interface selects the member through that modport (25.5).
-        if (dot == std::string_view::npos
+        if (position + 1U == steps.size()
             && std::ranges::find(selected->systemverilog->modports, step,
                    &sv::Modport::name)
                 != selected->systemverilog->modports.end()) {
@@ -2906,8 +2976,6 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
         selected = next;
         // A modport restricts only the receiver's own interface (25.5).
         modport_name = { };
-        steps = dot == std::string_view::npos ? std::string_view { }
-                                              : steps.substr(dot + 1U);
     }
     const auto& interface = *selected->systemverilog;
     if (!modport_name.empty()) {
@@ -2943,7 +3011,15 @@ CompiledDesignResolver::resolve_systemverilog_interface_member(
 
 CompiledSystemVerilogLetResolution
 CompiledDesignResolver::resolve_systemverilog_let(
-    const std::string_view name, const ScopeId use_scope) const
+    const std::string_view identifier, const ScopeId use_scope) const
+{
+    return resolve_systemverilog_let(
+        support::scoped_name(std::string { identifier }), use_scope);
+}
+
+CompiledSystemVerilogLetResolution
+CompiledDesignResolver::resolve_systemverilog_let(
+    const support::ScopedName& name, const ScopeId use_scope) const
 {
     const auto reference = design_ != nullptr
         ? systemverilog_scoped_reference(
@@ -2953,7 +3029,7 @@ CompiledDesignResolver::resolve_systemverilog_let(
         return { CompiledResolutionStatus::invalid, { } };
     }
     const auto [member, package_name, owner] = *reference;
-    const auto package_tier = [&](const std::string_view requested) {
+    const auto package_tier = [&](const support::ScopedName& requested) {
         return resolve_systemverilog_package_let(
             owner->systemverilog->library, requested, member);
     };
@@ -3009,7 +3085,7 @@ CompiledDesignResolver::resolve_systemverilog_let(
         if (!import.member || import.member->spelling != member) {
             continue;
         }
-        const auto tier = package_tier(import.package.spelling);
+        const auto tier = package_tier(sv::name_path(import.package));
         explicit_candidates.insert(explicit_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -3024,7 +3100,7 @@ CompiledDesignResolver::resolve_systemverilog_let(
         if (!import.wildcard) {
             continue;
         }
-        const auto tier = package_tier(import.package.spelling);
+        const auto tier = package_tier(sv::name_path(import.package));
         wildcard_candidates.insert(wildcard_candidates.end(),
             tier.candidates.begin(), tier.candidates.end());
     }
@@ -3035,7 +3111,18 @@ CompiledDesignResolver::resolve_systemverilog_let(
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_constant(
-    const std::string_view name, const ScopeId use_scope,
+    const std::string_view identifier, const ScopeId use_scope,
+    const bool same_library_fallback,
+    const std::uint64_t source_order) const
+{
+    return resolve_systemverilog_constant(
+        support::scoped_name(std::string { identifier }), use_scope,
+        same_library_fallback, source_order);
+}
+
+CompiledDeclarationResolution
+CompiledDesignResolver::resolve_systemverilog_constant(
+    const support::ScopedName& name, const ScopeId use_scope,
     const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
@@ -3062,7 +3149,18 @@ CompiledDesignResolver::resolve_systemverilog_constant(
 
 CompiledDeclarationResolution
 CompiledDesignResolver::resolve_systemverilog_named_type(
-    const std::string_view name, const ScopeId use_scope,
+    const std::string_view identifier, const ScopeId use_scope,
+    const bool same_library_fallback,
+    const std::uint64_t source_order) const
+{
+    return resolve_systemverilog_named_type(
+        support::scoped_name(std::string { identifier }), use_scope,
+        same_library_fallback, source_order);
+}
+
+CompiledDeclarationResolution
+CompiledDesignResolver::resolve_systemverilog_named_type(
+    const support::ScopedName& name, const ScopeId use_scope,
     const bool same_library_fallback,
     const std::uint64_t source_order) const
 {
@@ -3644,7 +3742,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
             && nominal_type) {
             result->target.target = *nominal_type;
             if (!result->names_type()) {
-                result->target.spelling = record.name;
+                sv::set_type_target_identifier(*result, record.name);
             }
         }
         return result;
@@ -3718,7 +3816,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
         // A type parameter the name denotes, as analysis stored it (gate
         // BD2 K3; IEEE 1800-2023 6.20.3).
         if (reference.qualifier.analyzed && reference.qualifier.type_parameter
-            && reference.target.spelling.find("::") == std::string::npos) {
+            && !sv::type_target_path(reference).scoped()) {
             return reference.qualifier.type_parameter;
         }
         // Any other named type selects through what analysis stored (its
@@ -3820,6 +3918,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                     }
                 } else {
                     const auto nominal_target = candidate.target;
+                    const auto nominal_path = sv::type_target_path(candidate);
                     // What analysis stored for the use's scoped name (gate
                     // BD2 K3): it travels with the use's spelling.
                     const auto nominal_qualifier = candidate.qualifier;
@@ -3848,10 +3947,11 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                         candidate.target.target
                             = *nominal_type;
                         candidate.target.source = nominal_target.source;
-                        candidate.target.spelling
-                            = nominal_target.spelling.empty()
-                            ? record.name
-                            : nominal_target.spelling;
+                        if (nominal_target.spelling.empty()) {
+                            sv::set_type_target_identifier(candidate, record.name);
+                        } else {
+                            sv::set_type_target_path(candidate, nominal_path);
+                        }
                         // The resolved base's qualifier described the base's
                         // spelling; the use's spelling keeps its own.
                         candidate.qualifier = nominal_target.spelling.empty()
@@ -3886,12 +3986,12 @@ std::optional<CompiledClassScopedTypedef>
 CompiledDesignResolver::systemverilog_class_scoped_typedef(
     const sv::TypeReference& input, const ScopeId use_scope) const
 {
-    const auto& spelling = input.target.spelling;
-    const auto separator = spelling.find("::");
-    if (design_ == nullptr || separator == std::string::npos
-        || separator == 0U) {
+    // `X::t`, `X::Y::t` by identifiers (gate BE R5).
+    const auto path = sv::type_target_path(input);
+    if (design_ == nullptr || !path.scoped()) {
         return std::nullopt;
     }
+    const auto& spelling = input.target.spelling;
     // The type parameter analysis stored as the qualifier (gate BD2 K3:
     // no reader looks the qualifier up by its spelling again). A scoped
     // name analysis did not look at has no stored result: recorded, and
@@ -3922,8 +4022,7 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
         if (input.qualifier.class_identity.empty()) {
             return std::nullopt;
         }
-        const auto name = std::string_view { spelling }.substr(
-            spelling.rfind("::") + 2U);
+        const std::string_view name { path.last() };
         const auto class_named = [&](const std::string_view identity)
             -> const sv::ClassDeclaration* {
             const auto positions
@@ -3981,7 +4080,7 @@ CompiledDesignResolver::systemverilog_class_scoped_typedef(
     }
     const auto formal = *input.qualifier.type_parameter;
     const auto selected = systemverilog_dependent_class_scope(formal,
-        spelling, input.source_order, use_scope,
+        path, input.source_order, use_scope,
         "systemverilog_class_scoped_typedef");
     if (!selected) {
         return std::nullopt;
@@ -4178,15 +4277,15 @@ CompiledDesignResolver::systemverilog_receiver_member_type(
 
 std::optional<CompiledDesignResolver::DependentClassScope>
 CompiledDesignResolver::systemverilog_dependent_class_scope(
-    const DeclarationId formal, const std::string_view spelling,
+    const DeclarationId formal, const support::ScopedName& path,
     const std::uint64_t source_order, const ScopeId use_scope,
     const std::string_view reader) const
 {
-    const auto separator = spelling.find("::");
-    if (design_ == nullptr || separator == std::string_view::npos
-        || separator == 0U) {
+    // `T::name`, `T::nested::name`: by identifiers (gate BE R5).
+    if (design_ == nullptr || !path.scoped()) {
         return std::nullopt;
     }
+    const auto spelling = support::spelled(path);
     const auto formal_declaration
         = find_declaration(*design_, effective_, formal);
     if (!formal_declaration || formal_declaration->systemverilog == nullptr
@@ -4206,7 +4305,7 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
     // selected by its stored declaration: the resolver binds it to its
     // actual in this unit (8.25.1).
     sv::TypeReference qualifier;
-    qualifier.target.spelling = std::string { spelling.substr(0U, separator) };
+    sv::set_type_target_path(qualifier, support::scoped_name(path.first()));
     qualifier.source_order = source_order;
     const auto owner = systemverilog_type(qualifier, use_scope, false, formal);
     if (!owner
@@ -4249,11 +4348,9 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
     // the class body (8.23); a nested class is declared in its outer
     // class's body (the classes-in-scope index), a typedef there too (the
     // declarations-in-scope index).
-    auto name = spelling.substr(separator + 2U);
     const sv::ClassDeclaration* scope_class = &*selected_class;
-    for (auto next = name.find("::"); next != std::string_view::npos;
-         next = name.find("::")) {
-        const auto nested_name = name.substr(0U, next);
+    for (std::size_t segment = 1U; segment + 1U < path.size(); ++segment) {
+        const std::string_view nested_name { path.components[segment] };
         const sv::ClassDeclaration* nested { };
         for (const auto position : design_->systemverilog_classes_named_in_scope(
                  scope_class->scope, nested_name)) {
@@ -4269,9 +4366,8 @@ CompiledDesignResolver::systemverilog_dependent_class_scope(
             return std::nullopt;
         }
         scope_class = nested;
-        name = name.substr(next + 2U);
     }
-    return DependentClassScope { &*selected_class, scope_class, name,
+    return DependentClassScope { &*selected_class, scope_class, path.last(),
         *owner };
 }
 
@@ -4292,7 +4388,7 @@ CompiledDesignResolver::systemverilog_class_handle_type(
     // A class variable holds a handle (IEEE 1800-2023 8.4): the type analysis
     // gives a class name everywhere (LinkedEnvironment::bind_type).
     sv::TypeReference type;
-    type.target.spelling = declaration.name;
+    sv::set_type_target_identifier(type, declaration.name);
     type.target.source = source;
     type.named = true;
     type.value_form = sv::TypeForm::class_handle;
@@ -4311,7 +4407,7 @@ CompiledDesignResolver::systemverilog_dependent_type(
         return std::nullopt;
     }
     sv::TypeReference reference;
-    reference.target.spelling = name.spelling;
+    sv::set_type_target_path(reference, sv::name_path(name));
     reference.target.source = name.source;
     reference.named = true;
     reference.source_order = name.source_order;
@@ -4446,7 +4542,7 @@ CompiledDesignResolver::systemverilog_class_scope_actuals(
                         sv::TypeReference parameter_type;
                         parameter_type.target.target
                             = *record->systemverilog->declared_type;
-                        parameter_type.target.spelling = record->systemverilog->name;
+                        sv::set_type_target_identifier(parameter_type, record->systemverilog->name);
                         parameter_type.target.source = name->source;
                         parameter_type.named = true;
                         actual.systemverilog_type = std::move(parameter_type);
@@ -8883,29 +8979,16 @@ CompiledDesignResolver::resolve_systemverilog_expression(
     if (separator == 0U || separator + 1U >= spelling.size()) {
         return { CompiledResolutionStatus::invalid, { } };
     }
-    const auto root = spelling.substr(0U, separator);
-    const auto package_separator = root.rfind("::");
-    const auto package = package_separator == std::string_view::npos
-        ? std::string_view { }
-        : root.substr(0U, package_separator);
-    const auto name = package_separator == std::string_view::npos
-        ? root
-        : root.substr(package_separator + 2U);
-    // The package may carry its library (`work::P::s.x`).
-    const auto simple_package = [](std::string_view qualifier) {
-        while (true) {
-            const auto next = qualifier.find("::");
-            if (!simple_systemverilog_identifier(qualifier.substr(0U, next))) {
-                return false;
-            }
-            if (next == std::string_view::npos) {
-                return true;
-            }
-            qualifier.remove_prefix(next + 2U);
-        }
-    };
-    if (!simple_systemverilog_identifier(name)
-        || (!package.empty() && !simple_package(package))) {
+    // The root's identifiers: the `::`-written part of the name (`P::s`
+    // of `P::s.x`; the package may carry its library, `work::P::s.x`),
+    // else the identifier before the first member (gate BE R5).
+    const auto root = source.referenced_name
+            && !source.referenced_name->components.empty()
+        ? sv::scope_path(*source.referenced_name)
+        : support::scoped_name(std::string { spelling.substr(0U, separator) });
+    if (!std::ranges::all_of(root.components, [](const std::string& identifier) {
+            return simple_systemverilog_identifier(identifier);
+        })) {
         return { CompiledResolutionStatus::invalid, { } };
     }
     const auto member_path = spelling.substr(separator + 1U);

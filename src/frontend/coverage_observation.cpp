@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_observation.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -54,7 +55,7 @@ std::string event_path(
     const SystemVerilogCoverageCallbackEvent& event) {
   auto path = event.runtime_identity + ".coverage";
   if (event.bin_identity) {
-    path += "::" + *event.bin_identity;
+    return coverage_instance_identity(path, *event.bin_identity);
   }
   return path;
 }

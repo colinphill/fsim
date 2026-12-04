@@ -657,6 +657,16 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
                 if (current && current->fingerprint == dependency.fingerprint) {
                     continue;
                 }
+                // A unit of another library analyzed again made this one
+                // obsolete (IEEE 1076-2019 13.5): the commit that analyzed it
+                // records obsolete units of its own library only, so the
+                // unit is found here, and reported in the same words.
+                if (!artifact.units.empty()) {
+                    report_obsolete_unit(diagnostics, catalog.location.name,
+                        workspace::ObsoleteUnit { artifact.units.front().unit,
+                            dependency.library, dependency.unit });
+                    return false;
+                }
                 diagnostics.error("FSIM-WS-002",
                     "library '" + catalog.location.name + "' object '" + artifact.id
                         + "' must be recompiled: dependency '" + dependency.library

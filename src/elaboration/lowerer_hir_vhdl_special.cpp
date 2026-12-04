@@ -1472,15 +1472,15 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             // yet in this occurrence.
         } else if (local != hir_vhdl_local_protected_anchors_.end()) {
             anchor = local->second;
-        } else {
+        } else if (semantic::lookup_verify_enabled()) {
+            // Gate BE R5 H-PO: an object is found by its declaration (and
+            // occurrence), never by the text of a name prefix. Verify mode
+            // checks that the retired prefix scan finds no object either.
             const auto prefix = hir_vhdl_local_protected_key(*object_id)
                 + ".";
-            // BD2 E1 R2c: the first object (table order) with members whose
-            // name starts with the prefix (ElaboratedDesign index).
-            if (const auto existing
-                = design_.protected_object_first_with_prefix(prefix)) {
-                anchor = design_.vhdl_protected_object_info_[*existing]
-                             .members.front().storage;
+            if (design_.protected_object_first_with_prefix(prefix)) {
+                semantic::lookup_mismatch(
+                    "hir_vhdl_protected_anchor retired prefix scan");
             }
         }
     }
@@ -1500,9 +1500,12 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             : nullptr;
         if (keyed != nullptr) {
             anchor = *keyed;
-        } else {
-            anchor = find_protected_storage(
-                container_objects_, object, "@protected");
+        } else if (semantic::lookup_verify_enabled()
+            && find_protected_storage(container_objects_, object, "@protected")) {
+            // Gate BE R5 H-PO: the retired search by the object's text
+            // (case-insensitive scan of the bindings) finds nothing either.
+            semantic::lookup_mismatch(
+                "hir_vhdl_protected_anchor retired text binding scan");
         }
     }
     if (!anchor && object.find('.') != std::string_view::npos) {
@@ -1573,10 +1576,17 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             && declaration->form == semantic::vhdl::DeclarationForm::variable) {
             const auto span = hir_source_span(declaration->source);
             const auto declared = [&](const VhdlProtectedObjectInfo& candidate) {
-                // Objects of processes and subprograms are keyed by
-                // their hierarchy (`path@declaration`).
+                // Objects of processes and subprograms, pools and their
+                // private protected variables are named by a storage key
+                // (storage_key_name, gate BE H5), never told by their name's
+                // text (an extended identifier may hold '@', 15.4.3; NGF 36).
+                if (semantic::lookup_verify_enabled()
+                    && candidate.storage_key_name
+                        != (candidate.name.find('@') != std::string::npos)) {
+                    semantic::lookup_mismatch("hir_vhdl_protected_object declared");
+                }
                 return !candidate.members.empty()
-                    && candidate.name.find('@') == std::string::npos
+                    && !candidate.storage_key_name
                     && candidate.declaration_span == span;
             };
             // BD2 E1 R2c: the objects of that span (ElaboratedDesign index,
@@ -1607,10 +1617,15 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
         const auto* declaration = object_id
             ? find_vhdl_declaration(*specialized_hir_unit_, *object_id)
             : nullptr;
-        if (declaration != nullptr
-            && !equal_ignoring_ascii_case(declaration->name, object)) {
-            anchor = find_protected_storage(
-                container_objects_, declaration->name, "@protected");
+        // Gate BE R5 H-PO: an alias's object is found through the alias's
+        // declaration above; verify mode checks that the retired search by
+        // the aliased name's text finds nothing either.
+        if (semantic::lookup_verify_enabled() && declaration != nullptr
+            && !equal_ignoring_ascii_case(declaration->name, object)
+            && find_protected_storage(
+                container_objects_, declaration->name, "@protected")) {
+            semantic::lookup_mismatch(
+                "hir_vhdl_protected_anchor retired alias text scan");
         }
     }
     return anchor;
@@ -2303,6 +2318,8 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
     // private variable of protected type is an object of its own.
     if (object->members.size() == 1U) {
         const auto object_name = object->name;
+        // A private protected variable of a keyed object is keyed too.
+        const bool keyed_name = object->storage_key_name;
         // A pool's private variables hold one value per object.
         const bool pooled = hir_vhdl_protected_pool_anchor(anchor);
         std::vector<VhdlProtectedMemberInfo> created;
@@ -2332,6 +2349,8 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                     hir_source_span(member->source),
                     ElaboratedDesign::owner_of(
                         design_.container_owners_, anchor));
+                design_.vhdl_protected_object_info_.back().storage_key_name
+                    = keyed_name;
                 created.push_back(VhdlProtectedMemberInfo {
                     member->name, false, 0U, 0U, nested,
                     hir_source_span(member->source) });
@@ -3180,7 +3199,7 @@ Lowerer::hir_vhdl_environment_directory_member(
         || (name->vhdl->kind != semantic::vhdl::ExpressionKind::name
             && (name->vhdl->kind != semantic::vhdl::ExpressionKind::call
                 || name->vhdl->marker != support::ExpressionMarker::none
-                || name->vhdl->text.starts_with('@')))
+                || !hir_vhdl_call_text_unmarked(name->vhdl->text)))
         || name->vhdl->text.size() <= suffix.size()
         || !equal_ignoring_ascii_case(
             std::string_view { name->vhdl->text }.substr(

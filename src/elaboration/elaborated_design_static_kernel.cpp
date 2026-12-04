@@ -109,11 +109,10 @@ void collect_container_objects(
         int status = 0;
         char* name = abi::__cxa_demangle(
             typeid(T).name(), nullptr, nullptr, &status);
+        // The demangled C++ type name whole (gate BE R5: no name is split
+        // at `::`).
         std::string text = name != nullptr ? name : "?";
         std::free(name);
-        if (const auto colon = text.rfind("::"); colon != std::string::npos) {
-            text = text.substr(colon + 2U);
-        }
         return text;
     }, operation);
 }
@@ -4586,10 +4585,6 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                             typeid(T).name(), nullptr, nullptr, &status);
                         std::string text = name != nullptr ? name : "?";
                         std::free(name);
-                        if (const auto colon = text.rfind("::");
-                            colon != std::string::npos) {
-                            text = text.substr(colon + 2U);
-                        }
                         std::cerr << "  " << op << ' ' << text;
                         if constexpr (requires { value.destination; }) {
                             if constexpr (std::is_integral_v<std::decay_t<

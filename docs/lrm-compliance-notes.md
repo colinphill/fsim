@@ -1196,9 +1196,7 @@ gives fsim's result in each case checked.
 - Timeout order (14.7.5.3): a VHDL process resuming from `wait for` is
   queued from the update phase of its time, after that time's driver
   updates, with the processes they wake. It used to resume first, so it
-  read the old values. VITAL timing checks compare event times: a test or
-  reference event earlier in the current time that did not wake the check
-  (a `'DELAYED` copy) still counts.
+  read the old values.
 - A sec, min or hr design time resolution is accepted by the VPI time
   profile.
 
@@ -4276,3 +4274,190 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
 - VHDL-2019 FILE_OPEN_STATE and FILE_ORIGIN_KIND (16.3, 5.3.3.2) are
   STD.STANDARD enumerations: objects of them, `'pos`, `'image` and literals
   work in every context.
+
+## VITAL timing checks as the package body makes them, design unit names (gate BE round R5)
+
+- The VITAL timing check procedures follow the IEEE 1076.4-2000 VITAL_Timing
+  package body statement by statement: VitalSetupHoldCheck and
+  VitalRecoveryRemovalCheck over InternalTimingCheck, VitalPeriodPulseCheck,
+  VitalInPhaseSkewCheck and VitalOutPhaseSkewCheck. Changed results:
+  - A violation reports the body's text (ReportViolation, ReportSkewViolation),
+    for example `vff:  SETUP High VIOLATION ON d WITH RESPECT TO clk;` then
+    `  Expected := 4 ns; Observed := 2 ns; At : 33 ns`, where fsim used to
+    report `vff: VitalSetupHoldCheck(d,clk)`. Times are written as TEXTIO
+    writes a TIME in ns.
+  - TestDelay, RefDelay, Signal1Delay and Signal2Delay are constants of the
+    body's arithmetic: they adjust the reported Expected and At times of a
+    setup/hold or recovery/removal violation, the At time of a period or
+    pulse-width violation, and a skew check's expectations. The checks read
+    the signals as passed. fsim used to check a `'DELAYED` copy of each
+    signal, so a check with a nonzero delay reported at other times or not
+    at all.
+  - One VitalPeriodPulseCheck call can report a pulse-width violation and a
+    period violation, as the body does.
+  - A std_logic_vector test signal is one call: an element is named by its
+    index in the actual's range (`d(1)`), and `d(...)` names the vector when
+    all elements changed at the same time (one report). The hold check of the
+    vector form runs (owner ruling, see "Package bodies that disagree with the
+    standard's own text").
+  - The skew checks read Signal1, Signal2 and Trigger events of the current
+    delta, `'LAST_VALUE` and `'LAST_EVENT`, and report a POSSIBLE violation
+    where the body does.
+  nvc 1.23.1 and Vivado xsim 2025.2.1 agree with these results, except that
+  nvc follows the printed vector hold misprint.
+- IEEE 1076.4-1995 prints no package body and leaves the report message to
+  the model (8.1); VHDL-87 designs, which use VITAL 95, get the same checks.
+- Within a design unit, the unit's simple name (the entity name, also inside
+  its architectures, and the package name) hides a use-visible declaration
+  with the same designator (IEEE 1076-2008 12.2, 12.4 a): `attribute foo of
+  foo : architecture is true` in architecture `foo` names the architecture,
+  not a use-visible attribute `foo` (FSIM-VHDL-SEM-099). fsim used to accept
+  it; nvc and xsim reject it.
+- A VITAL check limit or HeaderMsg may be any static expression: an element
+  of a vector timing generic (`tsetup_d_clk(0)`, IEEE 1076.4-2000 5.2.7.3.3)
+  and `InstancePath & "/cell"`. These were rejected (FSIM-ELAB-VITAL-011),
+  so a per-bit VITAL cell did not elaborate.
+- SDF `PORT` records of one port apply in order of occurrence (IEEE 1364-2005
+  16.3): `(PORT u1.a[1] (5)) (PORT u1.a[0] (3))` and `(PORT u1.a (3)) (PORT
+  u1.a[2:1] (7))` give each bit its last record. Two PORT records of one port
+  in one file were rejected as duplicate ownership (FSIM-SDF-PLAN-003), so
+  such a file did not elaborate; VPI now reads a bit's delay from the last
+  record of that bit, not the whole port's (IEEE 1800-2023 38.32).
+- `fsim simulate --sdf` over a snapshot of `fsim elaborate --sdf` keeps the
+  snapshot's net delays and applies its files after them (16.3, as path
+  timing already layered): a simulation's `(PORT u1.a[1] (5))` over the
+  snapshot's `(PORT u1.a (3))` delays bit 1 by 5 ns and the rest by 3 ns.
+  The snapshot's net delays used to be dropped (the run kept 3 ns on every bit
+  while VPI read 0, with FSIM-SDF-SESSION-004).
+- `$reset` keeps the delays a plug-in put on a gate whose writes have a delay
+  slot (`buf #1 g`; IEEE 1800-2023 D.8, 38.32): the second life ran with the
+  declared delay.
+
+## Access values of LINE, run-time checks of statements that do not run, VITAL vendor cells (gate BE round R5)
+
+- A STD.TEXTIO.LINE value is an access value (IEEE 1076-2008 5.4, 9.3.7):
+  `tmp := l` makes both variables designate one STRING object, a change
+  through one (`tmp(1) := 'x'`, WRITE, READ, DEALLOCATE) is seen through the
+  other, and an out or inout LINE formal passes the access value. fsim used to
+  hold a LINE as the text it designates and copied that text, so an alias
+  kept the old text and an inout formal lost the caller's object (the
+  "TextIO" note of batch 26 and the m41 LINE note describe the old model).
+  `new STRING'(...)` takes the bounds of its value, a named aggregate's too
+  (`new string'(5 to 7 => 'q')` has 'LEFT 5; it was 1). A dereference of a
+  null LINE (`l.all`, `l(i)`, `l'length`) is a run-time error (8.5). The
+  processes keep running in the static kernel (the per-process LINE heap is
+  a kernel container); nvc 1.23.1 and Vivado xsim 2025.2.1 agree.
+- Run-time checks of statements that never run (owner rulings 12-03): a
+  static length mismatch, a waveform whose delays do not ascend, and another
+  static check failure in a statement that is not evaluated before the run
+  (a statement under `if`, `case` or a loop, IEEE 1076-2008 10.5.2.2,
+  10.6.2.1, 14.7.5.2) fail when, and only if, the statement executes. A
+  string or bit-string literal or an aggregate whose length differs from its
+  constrained target stays an elaboration error (FSIM-ELAB-VHARRAY-006) also
+  there, as nvc (analysis) and xsim (elaboration) report it. xsim 2025.2.1
+  reports the other cases at elaboration (Xilinx X_TOCBUF and X_SPI_ACCESS
+  elaborate with xsim because their mismatching branches are not lowered
+  there); nvc agrees with fsim.
+- A slice of a null array element (`mem(i)(w-1 downto 0)` where the element
+  is `std_logic_vector(-1 downto 0)`) whose bounds lie outside the null range
+  is an error when it is evaluated (8.5), not an unsupported slice: the
+  Xilinx X_RAMB16BWE, X_RAMB16BWER, X_RAMB8BWER, X_RAMB18E1, X_RAMB36E1 and
+  X_ARAMB36_INTERNAL cells elaborate with their default widths (nvc = xsim).
+- TO_01, TO_X01, TO_X01Z and TO_UX01 of a null fixed-point value return a
+  null value (IEEE 1076-2008 G.4); they were rejected.
+- A negative VITAL Period, Hold or Removal limit is legal (IEEE 1076.4-2000
+  8.2, negative timing constraints); fsim used to reject it
+  (FSIM-ELAB-VITAL-011). A limit or CheckEnabled flag read from a variable is
+  read when the check runs.
+- A top-level port with a default and no actual takes its default, and an
+  unconstrained composite top-level port takes the default's shape
+  (implementation-defined, IEEE 1076-2008 14.2; nvc and xsim do the same). A
+  top-level generic with no actual and no default is FSIM-ELAB-GENERIC-012
+  (as nvc and xsim): the FMF s27kl0641 model needs `--generic TimingModel=...`.
+- Vendor sources fsim rejects (as nvc does; xsim accepts): the Xilinx
+  simprim X_DCM_CLKGEN converts `(tmp_val1 / 1 ps) * 1.0` to REAL, a product
+  of universal operands that 9.3.6 does not convert (TIME / TIME is a
+  universal_integer that converts only to an integer type), so it stays
+  FSIM-VHDL-TYPE-001 and the cell is not in the simprim corpus set (owner
+  ruling 12-03, as tb_018 for 'BASE).
+
+
+## Virtual interfaces, values of names and strings, generate alternatives (gate BE round R5)
+
+- A null virtual interface used for a member (`vif.d`), a clocking block
+  event (`@(vif.cb)`) or a task or function (`vif.t()`) is a fatal run-time
+  error (IEEE 1800-2023 25.9). fsim used to read X, fall through the wait at
+  time 0, and skip the call. Vivado xsim 2025.2.1 stops on the member and on
+  the call; it waits on a null `@(vif.cb)` until the handle is assigned
+  (recorded as X-BE-R5-VINULL).
+- A component reached through a virtual interface in a continuous assignment
+  (`assign x = vif.d`, `vifs[1].d`, through a class object's handle, or
+  `vif.f()`) is FSIM-ELAB-SVIFACE-013: such components "can only be used in
+  procedural statements" (25.9). fsim used to run the read, object and call
+  forms. xsim rejects all forms except the call, which it runs (X-BE-R5-VICONT).
+- `@(h.cb)` waits for clocking block cb of the instance h designates when the
+  wait begins. This holds for every form of h: a variable, an element of an
+  array of handles, a modport handle, a class property in a method or through
+  an object, and a hierarchical name. xsim waits on the first instance's
+  clock in every form except the class method (X-BE-R5-VICB).
+- Tasks and functions called through a handle a class property holds run on
+  the instance the handle designates. This covers `this.vif.t()`, `dv.vif.t()`
+  and the nested `vif.sub.f()` forms (25.9, 8.11). The `this.` and object
+  forms used to be rejected (FSIM-ELAB-HIR-001). xsim runs the nested calls
+  on the first instance's nested instance (X-BE-R5-VICALL).
+- Still kept: `always @(vif.cb)` and an always_comb that reads through a
+  handle. Whether 25.9's "sensitivity lists" covers them is an open owner
+  question.
+- A type named through a written class specialization (`C#(8)::t`,
+  `$bits(C#()::t)`) and an unqualified typedef inherited from a type-parameter
+  base (`class leaf #(type B = base) extends B; value_t v;`) take the
+  specialization's actuals (8.25.1, 8.23). The inherited typedef used to
+  take the base's default specialization (a wrong size), and `$bits` of a
+  class-scoped type was FSIM-ELAB-SVQUERY-001. xsim 2025.2.1 agrees.
+- `STRING'VALUE(x)` (IEEE 1076-2019 5.7, 16.2.2) is x with leading and
+  trailing whitespace removed. It used to be rejected (FSIM-ELAB-HIR-001).
+  nvc agrees; xsim rejects the syntax. `T'VALUE` of an array of CHARACTER
+  type returns the string's characters.
+- NUMERIC_STD `"="` with a metavalue operand returns FALSE and `"/="`
+  returns TRUE, with the body's warning. Their operands are TO_01'd first,
+  so 'H' compares as '1' (IEEE 1076-2008 G.2 package body). fsim used to
+  compare the raw elements. nvc agrees; xsim's `"/="` returns FALSE without
+  a warning (an xsim deviation).
+- A null operand of a concatenation (`b & ""`, `x"" & b`) adds no elements
+  (9.2.5). `constant k : bit_vector := b & ""` has b's length (it was 1). nvc
+  agrees.
+- An else, elsif or case alternative of a generate statement adds no
+  'PATH_NAME element; the generate label names the block (IEEE 1076-2019
+  14.5.3, 16.2.5): `:t:g1:s2`, where fsim printed `:t:g1:g1:s2`. nvc prints
+  the alternative label, and xsim drops the generate level (deviations). A
+  block configuration names an alternative by `for g (alt)` (3.4.2). A bare
+  `for alt` is FSIM-FE-VHCONFIG-001, and `alt : when` in a case generate
+  is FSIM-VHDL-PARSE-070. xsim parses `for g (alt)` but applies none of its
+  block configurations; nvc rejects it.
+- An extended identifier declaration is found by its own identifier, case
+  included (15.4.3). `\Inc\` and `inc` are different declarations; fsim used
+  to fold them.
+- A skew check whose Trigger is 'U' never reports (`not 'U'` is 'U';
+  IEEE 1076.4-2000 package body). nvc and xsim agree.
+- A port map conversion converts its object whether or not the function's
+  result depends on that object (IEEE 1076-2008 6.5.7.1, 14.7.3.3). In
+  `scalar_complex(f1) => s1`, a function that returns a constant still has
+  the port f1 as its source, so s1 takes the constant. fsim rejected such a
+  conversion (FSIM-ELAB-VHCOMP-009; VESTs tc406-tc481, nvc vests11). nvc and
+  xsim agree.
+- A record type has no whole-value signedness. A port of a record subtype
+  (here a record with an INTEGER_VECTOR element) associates with an actual
+  of that subtype, and its elements are checked by their own subtypes
+  (5.3.3). fsim reported a signedness mismatch for block ports and entity
+  ports alike (nvc issue950). nvc and xsim agree.
+- GETENV returning LINE gives null when the variable is not defined
+  (IEEE 1076-2019 16.5.6). STD.TEXTIO.LINE values compare as access values
+  (9.2.3): two allocators holding equal text are different values, and a
+  copy of a LINE equals the original. fsim compared the designated strings.
+  nvc agrees with the new results.
+- The driver of `p(sel).g <= ...` with a non-static index covers the target's
+  longest static prefix, all of p (8.1, 10.5.2.2). When p is a mode-view
+  port whose element f has mode in, the assignment drives an input
+  element, FSIM-ELAB-VHVIEW-007. A static index `p(0).g` drives only that
+  element and stays legal. nvc rejects the design at initialization ("element F of
+  signal P has multiple sources"; nvc regress driver22).

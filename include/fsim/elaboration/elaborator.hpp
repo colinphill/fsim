@@ -15,6 +15,7 @@
 #include "fsim/systemc_abi.h"
 
 #include <algorithm>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1500,6 +1501,40 @@ struct ParamAssignOccurrences {
     std::vector<support::SymbolId> parameter_blocks;
 };
 
+// The assertion controls of one process (IEEE 1800-2023 20.11; gate BE R5,
+// F-BE-ASSERTSCOPE-DATA), as data: the names of its control sites below the
+// process's scope and the list items of its control task calls, resolved to
+// occurrences. A control read (SvaKind::control) names a site by number; an
+// AssertionControlRequest names a list by number.
+struct ProcessAssertionControls {
+    struct Site {
+        // Its assertion type (Table 20-6) and directive type (Table 20-7).
+        std::uint32_t type { };
+        std::uint32_t directive { };
+        // The task or function and the named blocks between the process's
+        // scope and the assertion, outermost first.
+        std::vector<std::string> blocks;
+        // The assertion's label; empty for an unlabelled one.
+        std::string label;
+        friend auto operator<=>(const Site&, const Site&) = default;
+    };
+    struct Item {
+        // The scopes the item is resolved from, nearest first (23.8): the
+        // occurrence its leading components name, else the calling scope
+        // and those around it.
+        std::vector<OccurrenceId> bases;
+        // The components below a base: named blocks, a task or function,
+        // an assertion's label.
+        std::vector<std::string> names;
+        // The item as written, for messages.
+        std::string text;
+    };
+    // The process's own name in its scope (a concurrent assertion's label).
+    std::string process_name;
+    std::vector<Site> sites;
+    std::vector<std::vector<Item>> lists;
+};
+
 struct SpecializationInfo {
     SpecializationId id { };
     std::string unit;
@@ -1946,11 +1981,34 @@ struct SdfNetDelayInfo {
     /// INCREMENT of the same terminals is added to the earlier record when
     /// the records are made.
     bool increment { };
-    /// The drivers a put on the record retimes: its runs, else `driver`.
+    /// The copy drivers that differ from a run's driver only in drive
+    /// strength (split_sdf_net_delays gives each further strength of a source
+    /// a driver of its own in every run), as (run driver, copy driver) pairs
+    /// of the runs of the record's load: they take every table their run's
+    /// driver takes.
+    std::vector<std::pair<runtime::simir::ProcessId,
+        runtime::simir::ProcessId>> strength_drivers;
+    /// The record delays a load whose copy an earlier annotation of the
+    /// design split (the snapshot's own records, which a later SDF file of a
+    /// session follows, IEEE 1364-2005 16.3): its drivers are that split's,
+    /// whose write operations hold the earlier delays, so the run gives the
+    /// record's table to its drivers for its bits when it starts.
+    bool retimed { };
+    /// The drivers a put on the record retimes: its runs, else `driver`,
+    /// each with the copies of its other drive strengths.
     [[nodiscard]] std::vector<runtime::simir::ProcessId> drivers() const
     {
-        return run_drivers.empty()
+        auto result = run_drivers.empty()
             ? std::vector<runtime::simir::ProcessId> { driver } : run_drivers;
+        const auto runs = result.size();
+        for (const auto& [lead, copy] : strength_drivers) {
+            if (std::find(result.begin(), result.begin()
+                        + static_cast<std::ptrdiff_t>(runs), lead)
+                != result.begin() + static_cast<std::ptrdiff_t>(runs)) {
+                result.push_back(copy);
+            }
+        }
+        return result;
     }
 };
 
@@ -1962,6 +2020,17 @@ struct SdfNetDelayInfo {
 /// through a hierarchical name are recorded, so a design without one has
 /// none. `reg` is the destination register of the process's ReadSignal
 /// operation, which no later rewrite of the operation list moves.
+/// The static storage of a class property in a specialization that has
+/// static properties of its own (IEEE 1800-2023 8.25, 6.22, 27.4): the
+/// identity the kernel names the storage by, with the specialization and
+/// the property's own name it was printed from (gate BE R5: the runtime
+/// reads the parts here and never splits the identity).
+struct ClassStaticStorageName {
+    std::string identity;
+    std::string specialization;
+    std::string name;
+};
+
 struct HierarchicalSignalRead {
     runtime::simir::ProcessId process { };
     runtime::simir::RegisterId reg { };
@@ -2027,6 +2096,8 @@ struct ElaboratedDesignState {
         class_container_types { };
     /// ElaboratedDesign::process_random_ordinals(), by process.
     std::vector<std::uint64_t> process_random_ordinals { };
+    /// ElaboratedDesign::class_static_storage_names(), sorted by identity.
+    std::vector<ClassStaticStorageName> class_static_storage_names { };
 };
 
 /// One pure acyclic continuous-assignment cone selected for A2 fusion. The
@@ -2289,6 +2360,17 @@ public:
     /// Notes the container type the lowerer gives a class property.
     void record_class_container_type(
         std::string identity, runtime::simir::ContainerType type);
+    /// The static storage identities the kernel names, with their
+    /// specialization and property name.
+    [[nodiscard]] const std::vector<ClassStaticStorageName>&
+    class_static_storage_names() const noexcept;
+    /// The identity of the static storage of the property `name` (declared
+    /// by `property`) in the specialization `specialization_identity`
+    /// (position `specialization` of class_specializations_):
+    /// `specialization::name`, noted with its parts.
+    std::string record_class_static_storage(std::uint32_t specialization,
+        std::uint32_t property, std::string_view specialization_identity,
+        std::string_view name);
     /// Which value of its design element's initialization random number
     /// generator seeds each process (IEEE 1800-2023 18.14.1), by process:
     /// the place of a static process or static initializer in the
@@ -2386,6 +2468,9 @@ public:
     /// timing of paths and checks (the delayed loads follow separately).
     void replace_module_timing(std::vector<VerilogSpecifyPathInfo> paths,
         std::vector<runtime::simir::ModuleTimingCheck> checks);
+    /// Replaces the SDF net delay records of a running design whose copies a
+    /// live reannotation retimed (the loads it splits follow separately).
+    void replace_sdf_net_delays(std::vector<SdfNetDelayInfo> records);
 
     [[nodiscard]] ElaboratedDesignState state() const &;
     /// Transfer the complete portable state out of a design that has reached
@@ -2522,6 +2607,10 @@ private:
     std::vector<std::pair<std::string, VpiCalleeInfo>> pending_vpi_callees_;
     std::unordered_map<std::string, runtime::simir::ContainerType>
         class_container_types_;
+    std::vector<ClassStaticStorageName> class_static_storage_names_;
+    // The row of each (specialization, property declaration) noted.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>
+        class_static_storage_rows_;
     std::vector<std::uint64_t> process_random_ordinals_;
     std::vector<SpecializationInfo> specializations_;
     struct SpecializationPathHash {
@@ -2708,6 +2797,10 @@ private:
     // id (gate BE H5).
     std::vector<std::vector<ParamAssignOccurrences>>
         param_assign_occurrences_;
+    // The assertion controls of each process that has any, by process index
+    // (gate BE R5, F-BE-ASSERTSCOPE-DATA).
+    std::unordered_map<std::uint32_t, ProcessAssertionControls>
+        process_assertion_controls_;
     // The shared storage of each VHDL access type's heap (objects, then
     // issued handles) per occurrence declaring a shared variable of it, by
     // (occurrence, access type, handles) (gate BE H5).

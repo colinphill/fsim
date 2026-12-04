@@ -251,8 +251,8 @@ end architecture;)",
         "vhdl2002_case_generate",
         R"(architecture rtl of vhdl2002_case_generate is begin
   choose : case 0 generate
-    zero_choice : when 0 => null;
-    other_choice : when others => null;
+    when zero_choice: 0 => null;
+    when other_choice: others => null;
   end generate choose;
 end architecture;)",
         VhdlStandard::Vhdl2002, "case-generate statements");

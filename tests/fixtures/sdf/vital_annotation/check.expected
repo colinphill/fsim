@@ -1,8 +1,13 @@
 TRACE q='0' @8000000 fs
-vff: VitalSetupHoldCheck(d,clk)
+vff:  HOLD High VIOLATION ON d WITH RESPECT TO clk;
+  Expected := 2 ns; Observed := 1 ns; At : 21 ns
 TRACE setup/hold violation @21000000 fs
 TRACE q='1' @22000000 fs
-vff: VitalSetupHoldCheck(d,clk)
+vff:  SETUP High VIOLATION ON d WITH RESPECT TO clk;
+  Expected := 4 ns; Observed := 2 ns; At : 33 ns
 TRACE setup/hold violation @33000000 fs
-vff: VitalPeriodPulseCheck(clk)
+vff:  PULSE WIDTH High VIOLATION ON clk;
+  Expected := 5 ns; Observed := 3 ns; At : 36 ns
+vff:  PERIOD  Low VIOLATION ON clk;
+  Expected := 12 ns; Observed := 9 ns; At : 36 ns
 TRACE pulse violation @36000000 fs

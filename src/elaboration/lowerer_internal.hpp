@@ -45,6 +45,12 @@ struct SpecializedClassProperty;
 
 namespace fsim::elaboration {
 
+// NGF 36: a VHDL call's meaning is its typing record (marker, predefined
+// attribute, resolved declaration), never its text; no VHDL call text starts
+// with '@' (the intrinsic tags were removed, item 46). Always true; under
+// FSIM_VERIFY_LOOKUP_INDEXES=1 a text starting with '@' is reported.
+[[nodiscard]] bool hir_vhdl_call_text_unmarked(std::string_view text);
+
 // A callable frame key reserved before its frame exists, so recursive calls
 // in the body find the frame; the reservation is dropped when the frame is not
 // created, so the key never names the index a later frame takes.
@@ -348,6 +354,14 @@ sv_container_method_call(const support::ExpressionMarker marker,
 [[nodiscard]] std::string_view hir_expression_kind_name(
     semantic::vhdl::ExpressionKind kind) noexcept;
 
+// The names of an assertion below the scope of its process (IEEE 1800-2023
+// 20.11): the task or function and named blocks around it, outermost first,
+// and its label (empty when it has none).
+struct HirAssertionControlName {
+    std::vector<std::string> blocks;
+    std::string label;
+};
+
 // One lowered body of a package-level VHDL function, numbered as in the
 // process that lowered it: the operations from the body's entry, the
 // registers they allocated, and the frame registers they read, so a later
@@ -457,6 +471,15 @@ struct InterfaceReceiver {
     // The instance's occurrence, when the path was resolved to one (gate BE
     // H3); the walk of a hierarchical name in the callee starts there.
     std::optional<OccurrenceId> occurrence { };
+    // A receiver through a virtual interface handle (`vif.t()`,
+    // `vif.sub.f()`, IEEE 1800-2023 25.9): the handle's declaration and the
+    // nested interface instances after it, from the call's analysis record
+    // (gate BE R5); the text above only verifies them.
+    std::optional<semantic::DeclarationId> virtual_handle { };
+    // The class object whose property the handle is (`obj.vif.t()`, 8.4);
+    // none for a variable or the method's own object's property.
+    std::optional<semantic::DeclarationId> virtual_object { };
+    std::vector<std::string> virtual_steps { };
 
     [[nodiscard]] static InterfaceReceiver named(std::string_view name)
     {
@@ -817,6 +840,14 @@ public:
     {
         return hierarchical_reference_used_;
     }
+    // The source of the first component of an interface instance a
+    // continuous assignment reaches through a virtual interface (`vif.d`,
+    // `vifs[0].d`, `obj.vif.d`, `vif.f()`): IEEE 1800-2023 25.9 allows such
+    // components only in procedural statements. Decided by the records
+    // (gate BE R5).
+    [[nodiscard]] std::optional<frontend::SourceSpan>
+    hir_continuous_virtual_interface_component(
+        semantic::StatementId statement) const;
     [[nodiscard]] bool hierarchical_reference_missed() const noexcept
     {
         return hierarchical_reference_missed_;
@@ -988,7 +1019,8 @@ public:
     lower_hir_vhdl_conversion_program(semantic::ExpressionId expression,
         SignalId destination, std::string_view hierarchy,
         std::optional<semantic::vhdl::SubtypeIndication> vhdl_context,
-        std::optional<HirInputActualMember> member = std::nullopt);
+        std::optional<HirInputActualMember> member = std::nullopt,
+        std::optional<SignalId> converted = std::nullopt);
     // The concurrent assignment the parser derives from an output port's
     // formal conversion `f(formal) => actual`, as a conversion program of
     // the actual signal.
@@ -1003,8 +1035,15 @@ public:
         // conversion drives (`r.inner`); the whole destination when absent.
         std::optional<std::pair<std::uint32_t, std::uint32_t>> slice;
     };
+    // A port map's formal conversion `f(s) => d` (IEEE 1076-2019 6.5.7.1)
+    // as a program: `value` (the call `f(s)`) drives the actual `target` (a
+    // signal name, or a static element or slice of one); with `effective`,
+    // `value` (the actual `d`, or its actual-part conversion `g(d)`) is the
+    // effective value of the inout port `target` names (14.7.3.3). Ports
+    // are bound by set_hir_vhdl_declaration_signals.
     [[nodiscard]] std::optional<HirVhdlFormalConversion>
-    lower_hir_vhdl_formal_conversion(semantic::StatementId statement,
+    lower_hir_vhdl_formal_conversion(semantic::ExpressionId target,
+        semantic::ExpressionId value, bool effective,
         std::string_view hierarchy);
     // The assignment the HIR gives a guarded block for its implicit signal
     // GUARD (`guard` the block's GUARD declaration), as the program the
@@ -1656,6 +1695,11 @@ private:
         // container (a variable, constant or formal, IEEE 1076-2008 5.3.3)
         // instead of a heap object.
         std::optional<ContainerRegisterId> record_container;
+        // An alias of a variable through a subtype indication (IEEE
+        // 1076-2008 6.6.2): the alias's own bounds over the elements of the
+        // object held in this container, matched by position. Binding
+        // refreshes the elements from the object; a store writes them back.
+        std::optional<ContainerRegisterId> view_of;
     };
     // An element of a shaped record designated by an access value: its
     // object's handle, its member path, and its own shaped profile or
@@ -1991,6 +2035,10 @@ private:
         semantic::DeclarationId alias);
     [[nodiscard]] std::optional<bool> lower_hir_vhdl_shaped_alias(
         semantic::DeclarationId declaration);
+    // The shaped object that a name of an alias of all of it denotes, for a
+    // whole read or assignment (6.6.2); null otherwise.
+    [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_whole_alias(
+        semantic::ExpressionId expression) const;
     // Whether `range`, `X'left to|downto X'right` written as X'RANGE (or
     // X'REVERSE_RANGE) of an X whose bounds are known only at run time,
     // ascends: a one-bit register read from X now (16.2.3). nullopt when
@@ -2515,6 +2563,35 @@ private:
     hir_virtual_interface_member_keyed(
         const semantic::sv::HierarchicalName& reference,
         bool& settled) const;
+    // The property the class of the method being lowered declares or
+    // inherits by this identifier (`this.vif`, 8.11, 8.13), by the
+    // resolver's class chain; none outside a method.
+    [[nodiscard]] std::optional<semantic::DeclarationId>
+    hir_this_class_property(std::string_view identifier) const;
+    // The handle a method call through a virtual interface goes through
+    // (`vif.t()`, `vif.sub.f()`, `this.vif.t()`, `obj.vif.f()`; 25.9, 8.4):
+    // from the receiver's (or task callee's) analysis record, with the
+    // nested interface instances after it and, for a task callee, the
+    // method's identifier (`trailing` components left out). Gate BE R5.
+    struct HirVirtualInterfaceCallee {
+        semantic::DeclarationId handle;
+        std::optional<semantic::DeclarationId> object;
+        std::vector<std::string> steps;
+        std::string member;
+        // A property's identifier, to name the receiver when its
+        // expression has no text (`this.vif.f()`).
+        std::string property_name;
+    };
+    [[nodiscard]] std::optional<HirVirtualInterfaceCallee>
+    hir_virtual_interface_callee(
+        semantic::ExpressionId expression, std::size_t trailing) const;
+    // The handle a dispatch over the instances of a virtual interface tests:
+    // the handle `declaration` holds, read through the receiver's class
+    // object when it has one (25.9, 8.4).
+    [[nodiscard]] std::optional<RegisterId>
+    lower_hir_virtual_interface_receiver_handle(
+        const InterfaceReceiver& receiver,
+        semantic::DeclarationId declaration);
     // The virtual interface type of a declaration, through type aliases
     // (IEEE 1800-2017 25.9, 6.18).
     [[nodiscard]] std::optional<semantic::sv::TypeReference>
@@ -2532,18 +2609,33 @@ private:
     hir_virtual_interface_member(semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_class_virtual_interface_element(semantic::ExpressionId selection);
+    // The virtual interface member an event names (`@(vif.m)`,
+    // `@(vif.cb)`), by its name's record (gate BE R5); an event without
+    // one (a simple name, a flag the lowering made) names none.
+    [[nodiscard]] std::optional<HirVirtualInterfaceMember>
+    hir_sensitivity_virtual_interface_member(
+        const semantic::sv::Sensitivity& sensitivity) const;
+    // The handle a member access goes through; a null handle is a fatal
+    // run-time error (IEEE 1800-2023 25.9).
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_virtual_interface_member_handle(
         const HirVirtualInterfaceMember& member);
+    [[nodiscard]] std::optional<RegisterId>
+    lower_hir_virtual_interface_member_handle_value(
+        const HirVirtualInterfaceMember& member);
     [[nodiscard]] std::optional<HirVirtualInterfaceMember>
+    // `written`: the name's analysis record, whose `::`-written part is the
+    // handle's path (`p::vif.m`; gate BE R5); none for a simple name.
     hir_virtual_interface_member(
-        std::string_view name, semantic::ScopeId scope) const;
-    // The instances of `virtual_type`'s interface whose `member` the
-    // handle `result` names may designate.
+        std::string_view name, semantic::ScopeId scope,
+        const semantic::sv::Name* written = nullptr) const;
+    // The instances of `virtual_type`'s interface whose `member` (its
+    // identifiers: `m`, `sub.m`, `m.field`, a clocking block) the handle
+    // `result` names may designate (gate BE R5: no member text).
     [[nodiscard]] std::optional<HirVirtualInterfaceMember>
     hir_virtual_interface_candidates(HirVirtualInterfaceMember result,
         const semantic::sv::TypeReference& virtual_type,
-        const std::string& member) const;
+        std::span<const std::string_view> member) const;
     // The same by path text: the verify oracle of the occurrence route (gate
     // BE H4).
     [[nodiscard]] std::optional<HirVirtualInterfaceMember>
@@ -2565,18 +2657,21 @@ private:
         const semantic::sv::Unit& definition,
         const semantic::sv::TypeReference& virtual_type) const;
     // The storage `member` (`m`, `sub.m`, `m.field`, a clocking block `cb`
-    // or clockvar `cb.x`) names inside interface instance `occurrence` of
-    // `definition`: its signal, and the packed field's offset and width.
+    // or clockvar `cb.x`, by its identifiers) names inside interface
+    // instance `occurrence` of `definition`: its signal, and the packed
+    // field's offset and width.
     [[nodiscard]] std::optional<std::tuple<SignalId, std::uint64_t,
         std::uint64_t>>
     hir_interface_member_place(OccurrenceId occurrence,
-        const semantic::sv::Unit& definition, std::string_view member) const;
+        const semantic::sv::Unit& definition,
+        std::span<const std::string_view> member) const;
     // The interface instance (handle and occurrence) `member` names inside
     // interface instance `occurrence`: a nested instance or an interface
     // port's actual (25.3, 25.5).
     [[nodiscard]] std::optional<std::pair<std::uint64_t, OccurrenceId>>
     hir_interface_member_instance(OccurrenceId occurrence,
-        const semantic::sv::Unit& definition, std::string_view member) const;
+        const semantic::sv::Unit& definition,
+        std::span<const std::string_view> member) const;
     [[nodiscard]] std::optional<RegisterId> lower_hir_virtual_interface_read(
         const HirVirtualInterfaceMember& member);
     [[nodiscard]] std::optional<RegisterId> lower_hir_virtual_interface_handle(
@@ -2850,12 +2945,20 @@ private:
         // the call stores in the frame (HirVhdlStringFormalBounds).
         std::optional<RegisterId> left_register;
         std::optional<RegisterId> descending_register;
+        // The LINE whose designated object these bounds are (a LINE name or
+        // its `.all`): reading them dereferences it, so a null or
+        // deallocated LINE is a run-time error (IEEE 1076-2008 5.4.1, 8.3).
+        std::optional<semantic::ExpressionId> line_prefix;
     };
     // The frame registers that hold such a formal's left bound and
-    // direction for the running activation (HirCallableFrame).
+    // direction for the running activation (HirCallableFrame). For a LINE
+    // object (hir_vhdl_line_bounds_), `handle` holds its access value: 0 for
+    // null, else the key of its designated object in the process's LINE heap
+    // (hir_vhdl_line_heap).
     struct HirVhdlStringFormalBounds {
         RegisterId left { };
         RegisterId descending { };
+        std::optional<RegisterId> handle;
     };
     // The run-time left bound and direction of a runtime string's index
     // range, ready for arithmetic: `left` a signed 32-bit register;
@@ -2917,6 +3020,7 @@ private:
         HirVhdlStringFormalBounds target;
         RegisterId left { };
         RegisterId descending { };
+        std::optional<RegisterId> handle;
     };
     [[nodiscard]] std::optional<std::vector<HirVhdlStringFormalBoundsCopy>>
     lower_hir_vhdl_string_formal_bounds(std::size_t frame_index,
@@ -2937,28 +3041,78 @@ private:
     // returning LINE), by expression; read by the store of that value.
     std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
         hir_vhdl_line_value_bounds_;
-    // A user procedure call took over the bounds of its LINE actuals
-    // (copied in, and back for mode out and inout).
-    bool hir_vhdl_line_call_handled_ { };
     // The bounds registers of the LINE object `prefix` (a name, or its
     // `.all`) denotes, or null.
     [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_line_bounds(
         semantic::ExpressionId prefix) const;
-    // Allocates the bounds registers of a LINE held in `line`.
+    // Allocates the bounds and handle registers of a LINE held in `line`
+    // (a view of its designated object), owned by the activation of frame
+    // `owner`, or by the process.
     HirVhdlStringFormalBounds allocate_hir_vhdl_line_bounds(
-        StringRegisterId line);
-    // Writes `target` from the bounds of the LINE value `value`: an
-    // allocator's or call's (hir_vhdl_line_value_bounds_), a LINE object's,
-    // else 1, ascending (null, and values whose bounds the standard leaves
-    // to the implementation: a TEXTIO procedure's line, 16.4).
+        StringRegisterId line, std::optional<std::size_t> owner);
+    // Writes `target` (the LINE whose designated object `text` holds) from
+    // the LINE value `value`: its access value and bounds, an allocator's or
+    // call's (hir_vhdl_line_value_bounds_) or a LINE object's; null (no
+    // value, `null`) is handle 0, 1, ascending.
     void store_hir_vhdl_line_bounds(const HirVhdlStringFormalBounds& target,
-        std::optional<semantic::ExpressionId> value);
+        std::optional<semantic::ExpressionId> value, StringRegisterId text);
+    // A STD.TEXTIO.LINE has true access semantics (IEEE 1076-2008 5.4.1,
+    // 16.4; owner 12-03): LINE objects copy access values, and every LINE
+    // designating one object sees its changes. The designated objects live
+    // in the process's LINE heap, keyed by handle (never reused, 0 = null):
+    // texts, left bounds (signed 32-bit) and directions (1 = descending).
+    // A LINE object's string register is a view of heap[handle] that is
+    // reloaded whenever another path may have changed that object.
+    struct HirVhdlLineHeap {
+        ContainerRegisterId texts { };
+        ContainerRegisterId lefts { };
+        ContainerRegisterId descendings { };
+        ContainerRegisterId issued { };
+    };
+    std::optional<HirVhdlLineHeap> hir_vhdl_line_heap_;
+    [[nodiscard]] const HirVhdlLineHeap& hir_vhdl_line_heap();
+    [[nodiscard]] bool hir_vhdl_line_heap_container(
+        ContainerRegisterId container) const;
+    // The owner of each LINE view (allocate_hir_vhdl_line_bounds).
+    std::unordered_map<StringRegisterId, std::optional<std::size_t>>
+        hir_vhdl_line_view_owners_;
+    // A new designated object holding `text` with the given bounds
+    // (an allocator, 9.3.7; a TEXTIO procedure's new line, 16.4): its
+    // handle.
+    [[nodiscard]] RegisterId issue_hir_vhdl_line_object(StringRegisterId text,
+        RegisterId left, RegisterId descending);
+    // The designated object of `handle` ceases to exist (5.4.3); nothing
+    // for null.
+    void erase_hir_vhdl_line_object(RegisterId handle);
+    // The view `line` was changed in place (an element, slice or `.all`
+    // assignment): its designated object takes the change, and every other
+    // view of the same object sees it.
+    void publish_hir_vhdl_line_view(StringRegisterId line);
+    // Reloads every LINE view the running code can name (the process's, its
+    // frame's and its lexically enclosing frames') from the heap, except
+    // `except`; a view of null or of a deallocated object keeps its value.
+    void reload_hir_vhdl_line_views(std::optional<StringRegisterId> except);
+    // After a call of `callee` returned: reloads the views when the callee
+    // could reach a designated object they name (a LINE formal, or a
+    // callable declared inside the running process or frame).
+    void reload_hir_vhdl_line_views_after_call(const HirCallableFrame& callee);
+    // The LINE actuals of the TEXTIO procedure call being lowered: each is
+    // given a new designated object after the call (16.4).
+    std::vector<semantic::ExpressionId> hir_vhdl_line_native_actuals_;
+    // The access value of a LINE operand of `=`/`/=` (a LINE name, null, an
+    // allocator or a call returning LINE), or nullopt.
+    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_line_handle(
+        semantic::ExpressionId expression);
+    // Run-time check that the LINE `prefix` designates an object (5.4.1).
+    void emit_hir_vhdl_line_null_check(semantic::ExpressionId prefix);
     // Gives the LINE formals and a LINE result of a frame their bounds
     // registers (one per activation).
-    void allocate_hir_vhdl_line_frame_bounds(HirCallableFrame& frame);
+    void allocate_hir_vhdl_line_frame_bounds(
+        HirCallableFrame& frame, std::size_t frame_index);
     // After a statement: a variable assignment to a LINE takes its value's
-    // bounds; a procedure call that is no user procedure call (a TEXTIO
-    // operation, DEALLOCATE) leaves its LINE actuals 1, ascending.
+    // access value and bounds; one into its designated object (`l(i)`,
+    // `l.all`, a slice) is published to the heap; a TEXTIO procedure's LINE
+    // actuals designate new objects (16.4).
     void finish_hir_vhdl_line_bounds(semantic::StatementId statement);
     [[nodiscard]] HirVhdlRuntimeStringBounds hir_vhdl_runtime_string_bounds(
         semantic::ExpressionId prefix) const;
@@ -3048,6 +3202,10 @@ private:
     hir_vhdl_constant_string_literal_range(semantic::ExpressionId actual);
     [[nodiscard]] bool hir_vhdl_predefined_string_type(
         const semantic::vhdl::SubtypeIndication& subtype) const;
+    // Whether an expression is T'VALUE(X) of STD.STANDARD STRING or a
+    // subtype of it (IEEE 1076-2019 16.2.2), whose result is a string.
+    [[nodiscard]] bool hir_vhdl_string_value_attribute(
+        semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<semantic::ExpressionId>
     hir_vhdl_qualified_operand_value(semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
@@ -3472,6 +3630,11 @@ private:
     hir_systemverilog_named_type_declaration(
         std::string_view spelling,
         semantic::ScopeId use_scope) const;
+    // `written` by its identifiers (`t`, `p::t`; gate BE R5).
+    [[nodiscard]] std::optional<semantic::DeclarationId>
+    hir_systemverilog_named_type_declaration(
+        const support::ScopedName& written,
+        semantic::ScopeId use_scope) const;
     struct HirSystemVerilogCastProfile {
         std::size_t width { };
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };
@@ -3487,6 +3650,9 @@ private:
     [[nodiscard]] std::optional<semantic::sv::TypeReference>
     hir_systemverilog_named_type(
         std::string_view name, semantic::ScopeId scope) const;
+    [[nodiscard]] std::optional<semantic::sv::TypeReference>
+    hir_systemverilog_named_type(
+        const support::ScopedName& written, semantic::ScopeId scope) const;
     // The type of `T'(x)`; with `containers`, also an unpacked array or
     // queue type (a bit-stream cast, 6.24.3).
     [[nodiscard]] std::optional<semantic::sv::TypeReference>
@@ -4831,6 +4997,10 @@ private:
         semantic::ExpressionId value, bool image_quotes);
     [[nodiscard]] bool is_hir_vhdl_access_expression(
         semantic::ExpressionId expression) const;
+    // The predefined "=" / "/=" of STD.TEXTIO.LINE on two access values
+    // (IEEE 1076-2008 9.2.3): compared as handles, not as strings.
+    [[nodiscard]] bool hir_vhdl_line_access_equality(
+        const semantic::vhdl::Expression& source) const;
     // Loads the heaps of the access types of the shared variables this
     // process sees; stores and reloads them around a suspension.
     void load_hir_vhdl_shared_access_heaps();
@@ -6118,9 +6288,17 @@ private:
     lower_hir_class_string_property_read(semantic::ExpressionId expression);
     // The signal a plain event-control name denotes: a local signal, or an
     // imported package variable.
+    // An event control's name by its identifiers (`s`, `pkg::s`): its
+    // simple-name record's, else its spelling as one identifier (gate BE
+    // R5).
+    [[nodiscard]] support::ScopedName hir_sensitivity_path(
+        const semantic::sv::Sensitivity& sensitivity) const;
+    // `written`: the name's analysis record, whose identifiers name it
+    // (`pkg::e`; gate BE R5); none for a simple or dotted name.
     [[nodiscard]] std::optional<SignalId> hir_named_signal(
         const std::string& name, semantic::ScopeId scope,
-        std::uint64_t source_order = 0U);
+        std::uint64_t source_order = 0U,
+        const semantic::sv::Name* written = nullptr);
     // The same for an event control's direct identifier: a selected name
     // (`dif.clk`) through its analysis record first (gate BE H3).
     [[nodiscard]] std::optional<SignalId> hir_sensitivity_signal(
@@ -6830,18 +7008,27 @@ private:
         const semantic::sv::Expression& call);
     // The assertion control word (IEEE 1800-2023 20.11, sva::control_on and
     // the bits after it) of the assertion this process names by assertion
-    // type, directive type and label path (see
-    // hir_assertion_control_name), read into a 32-bit register. Each
-    // distinct assertion of a process is one control site of it.
+    // type, directive type and its names (see hir_assertion_control_name),
+    // read into a 32-bit register. Each distinct assertion of a process is
+    // one control site of it, recorded as data in the process's
+    // ProcessAssertionControls (gate BE R5).
     [[nodiscard]] RegisterId lower_assertion_control_read(
-        std::uint32_t type, std::uint32_t directive, std::string_view name);
-    // The path of an assertion labelled `label` below the scope of this
-    // process, `blocks.label`: the enclosing task or function and named
-    // blocks (empty when none), a '.', then the label (empty for an
-    // unlabelled assertion). It names no instance, so instances of one
-    // module share the lowered process.
-    [[nodiscard]] std::string hir_assertion_control_name(
+        std::uint32_t type, std::uint32_t directive,
+        const HirAssertionControlName& name);
+    // The names of an assertion labelled `label` below the scope of this
+    // process: the enclosing task or function and named blocks, outermost
+    // first, and the label (empty for an unlabelled assertion). They name no
+    // instance, so instances of one module share the lowered process.
+    [[nodiscard]] HirAssertionControlName hir_assertion_control_name(
         std::string_view label) const;
+    // The assertion controls this process records (gate BE R5).
+    [[nodiscard]] ProcessAssertionControls& hir_process_assertion_controls();
+    // The list items of an assertion control task call (20.11), resolved
+    // to occurrences: false (reported) when an item names no scope or
+    // assertion the hierarchy can hold.
+    [[nodiscard]] bool hir_assertion_control_list_items(
+        std::span<const semantic::sv::TaskAssociation> arguments,
+        std::string_view task, std::vector<ProcessAssertionControls::Item>& items);
     // Skip what follows unless bit `bit` of the control word `word` is set:
     // the branch whose false target patch_assertion_control_gate sets.
     [[nodiscard]] InstructionIndex emit_assertion_control_gate(
@@ -7405,9 +7592,10 @@ private:
     hir_type_parameter_class_method(
         const semantic::sv::Expression& call) const;
     // The class specialization `T::...::m` selects member `m` of, with the
-    // leading name a class type parameter or typedef; `leaf` is `m`.
+    // leading name a class type parameter or typedef; `leaf` is `m`, a
+    // view of `path`'s last identifier (gate BE R5: by identifiers).
     [[nodiscard]] std::optional<std::uint32_t> hir_scoped_class_owner(
-        std::string_view text, semantic::ScopeId scope,
+        const support::ScopedName& path, semantic::ScopeId scope,
         semantic::SourceSpanId source, std::string_view& leaf) const;
     [[nodiscard]] bool hir_update_expression_pure(
         semantic::ExpressionId expression, std::size_t depth = 0U) const;
@@ -7840,14 +8028,18 @@ private:
     hir_named_class_property(std::optional<semantic::DeclarationId> selected,
         const semantic::sv::HierarchicalName* reference,
         std::size_t reference_components, std::string_view name,
-        semantic::ScopeId scope, std::uint64_t source_order) const;
+        semantic::ScopeId scope, std::uint64_t source_order,
+        const semantic::sv::Name* written = nullptr) const;
     [[nodiscard]] std::optional<HirNamedClassProperty>
     hir_named_class_property_describe(
         const semantic::sv::ClassProperty& property,
         std::optional<semantic::DeclarationId> object) const;
     [[nodiscard]] std::optional<HirNamedClassProperty>
+    // `written`: the name's analysis record, whose identifiers name a
+    // scoped name (`C::e`; gate BE R5).
     hir_named_class_property_by_text(std::string_view name,
-        semantic::ScopeId scope, std::uint64_t source_order) const;
+        semantic::ScopeId scope, std::uint64_t source_order,
+        const semantic::sv::Name* written = nullptr) const;
     [[nodiscard]] std::optional<HirNamedClassProperty>
     hir_sensitivity_class_property(
         const semantic::sv::Sensitivity& sensitivity,
@@ -8308,6 +8500,25 @@ private:
     // the derived unit of a body being lowered (HirVhdlParameterUnitKey).
     [[nodiscard]] const semantic::SpecializedHirUnit*
     hir_vhdl_parameter_root_unit() const noexcept;
+    // Whether an expression of the specialization being lowered is
+    // evaluated before the run: the type validator's set
+    // (vhdl_expressions_evaluated_before_run), which owns the rule. A
+    // static length or waveform-order error of a statement outside it is
+    // reported when (and if) the statement executes (owner 12-03, V69;
+    // IEEE 1076-2008 14.7.5.2, 10.5.2.2, 10.6.2.1). Derived only when a
+    // statement has such an error; true when the unit is not an
+    // architecture or package.
+    [[nodiscard]] bool hir_vhdl_evaluated_before_run(
+        semantic::ExpressionId expression) const;
+    // `Report` + `Halt` of a check that fails whenever the statement
+    // executes, as the run-time length check reports it.
+    void lower_hir_vhdl_statement_failure(std::string message,
+        const frontend::SourceSpan& span,
+        runtime::simir::RunTimeCheck check);
+    mutable const semantic::SpecializedHirUnit*
+        hir_vhdl_evaluated_owner_ { };
+    mutable std::optional<std::unordered_set<std::uint32_t>>
+        hir_vhdl_evaluated_before_run_;
     // The derived unit of the subprogram, being lowered or proven, that
     // lexically encloses a subprogram declared in `declaration_scope`; null
     // for one declared outside every subprogram whose unit is derived.
@@ -9033,6 +9244,24 @@ private:
         std::size_t depth { };
     };
     std::optional<HirResultConversion> hir_result_conversion_;
+    // The index and slice-bound expressions of a VHDL out or inout actual's
+    // name, evaluated once when the call associates it (IEEE 1076-2008
+    // 4.2.2.2, 14.6): copy-in and copy-out lower them from these registers.
+    // Keyed by ExpressionId value; entries live for one call.
+    std::unordered_map<std::uint64_t, RegisterId> hir_vhdl_actual_operands_;
+    // Evaluates the index and slice-bound expressions of `name` (a name, an
+    // indexed name or a slice name) into hir_vhdl_actual_operands_ and
+    // appends their keys to `frozen`.
+    void freeze_hir_vhdl_actual_name_operands(semantic::ExpressionId name,
+        std::vector<std::uint64_t>& frozen);
+    // The part of an actual name (index, slice, prefix chain) whose
+    // evaluation always fails: an index of a null array, a non-null slice
+    // of static length longer than its prefix (8.4, 8.5).
+    [[nodiscard]] std::optional<semantic::ExpressionId>
+    hir_vhdl_actual_name_fails(semantic::ExpressionId name) const;
+    // Whether `expression` indexes a prefix whose index range is null.
+    [[nodiscard]] bool hir_vhdl_null_array_index(
+        semantic::ExpressionId expression) const;
     /// The result expressions of a returned VHDL value (HirResultConversion),
     /// ascending by value.
     [[nodiscard]] std::vector<semantic::ExpressionId>
@@ -9130,7 +9359,7 @@ private:
     struct DeferredAssertionControl {
         std::uint32_t type { };
         std::uint32_t directive { };
-        std::string name;
+        HirAssertionControlName name;
         RegisterId queued { };
     };
     std::optional<DeferredAssertionControl> deferred_assertion_control_;
@@ -9139,8 +9368,14 @@ private:
     // continues; reset as that else-if starts.
     std::optional<std::pair<semantic::sv::CaseQualifier, frontend::SourceSpan>>
         hir_qualified_if_link_;
-    // The descriptions of this process's assertion control sites, by site.
-    std::vector<std::string> assertion_control_sites_;
+    // The number of each assertion control site of this process, by its
+    // types and names (the sites themselves are the process's
+    // ProcessAssertionControls).
+    std::map<ProcessAssertionControls::Site, std::uint32_t>
+        assertion_control_site_numbers_;
+    // The assertion controls of the attempt being lowered, published with
+    // the process (lower_hir_process_body).
+    ProcessAssertionControls hir_assertion_controls_;
     // The widths of the local variables (IEEE 1800-2023 16.10) of each
     // monitor site of this process, from its tick's witness operands: a
     // local read of the site has the local's width.
@@ -9465,8 +9700,11 @@ private:
     // The interface instance occurrence `occurrence` is, else none.
     [[nodiscard]] std::optional<OccurrenceId> hir_interface_occurrence(
         std::optional<OccurrenceId> occurrence) const;
+    // `dotted_scopes`: a name written with `::` (`pkg::s.m`) by its
+    // identifiers joined with `.` (`pkg.s.m`), the form elaborated object
+    // names take (gate BE R5: its components, never its split text).
     [[nodiscard]] std::optional<std::string> hir_systemverilog_constant_path(
-        semantic::ExpressionId expression) const;
+        semantic::ExpressionId expression, bool dotted_scopes = false) const;
     // `reference`: the expression whose own name `name` is, when the
     // caller has it; its analysis record resolves it through occurrences.
     // The object a hierarchical name selects members or elements of, through
@@ -9611,6 +9849,11 @@ private:
     [[nodiscard]] std::optional<HirVhdlFixedRange>
     hir_vhdl_fixed_match_operand_range(semantic::ExpressionId operand,
         semantic::ExpressionId other) const;
+    // The null range (left < right) of a UFIXED or SFIXED object with a
+    // static null index constraint (`ufixed(-1 downto 0)`, 5.3.2.2), for
+    // the operations whose body defines a null argument's result.
+    [[nodiscard]] std::optional<HirVhdlFixedRange>
+    hir_vhdl_fixed_null_range(semantic::ExpressionId operand) const;
     // The operand of `operator_expression` at `range`: a fixed value, or an
     // INTEGER or REAL converted with the instance's guard bits, round style
     // and saturation (body :2473-2694).
@@ -9629,6 +9872,13 @@ private:
     void emit_hir_vhdl_fixed_report(RegisterId condition,
         std::string_view message, runtime::simir::AssertionSeverity severity,
         const frontend::SourceSpan& span, bool instance_message = true);
+    // NUMERIC_STD "?<", "?<=", "?>", "?>=" of two vectors of `width`
+    // elements (IEEE 1076-2019 16.8.5; body C.55-C.66): a '-' in either is
+    // an error report and 'X', a metavalue gives 'X', else the signed or
+    // unsigned order. `less`: "?<" or "?<="; `strict`: "?<" or "?>".
+    [[nodiscard]] RegisterId lower_hir_vhdl_numeric_match_order(
+        RegisterId lhs, RegisterId rhs, std::size_t width, bool is_signed,
+        bool less, bool strict, const frontend::SourceSpan& span);
 };
 
 // F-K-V111e (IEEE 1076-2019 8.3, 9.3.3.2, 15.4): the record element a

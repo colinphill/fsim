@@ -4,8 +4,9 @@
 # (IEEE 1076-2019 5.3.2.2, 9.3.3.3, 9.3.7, 4.2.1, 16.2), while
 # STD.TEXTIO.LINE values stay 1 to their length (16.4). The v4 kernel and
 # the interpreter report the same values; on v4 a process that is not
-# kernel code names only the existing run-time-shaped reason
-# (dynamic_containers:vhdl), and the LINE process stays kernel code. A
+# kernel code names only a container reason (dynamic_containers:..., such
+# as a run-time shaped value's type:vhdl_shaped), and the LINE process,
+# whose heap holds the designated strings (16.4), stays kernel code. A
 # STRING aggregate range with a bound below 1 fails the run, as does a
 # value of another length than its designated target (10.6.2.1).
 
@@ -79,7 +80,7 @@ foreach(group IN ITEMS heap result formal line text)
   check_reports(${group}_v4)
   string(REGEX MATCHALL "reason=tier:not_compiled:[^ \n]*" reasons "${output}")
   foreach(reason IN LISTS reasons)
-    if(${group}_native OR NOT reason STREQUAL "reason=tier:not_compiled:dynamic_containers:vhdl")
+    if(${group}_native OR NOT reason MATCHES "^reason=tier:not_compiled:dynamic_containers:")
       message(FATAL_ERROR "${group} v4: the process is not kernel code: ${reason}\n"
         "${output}\nworkspace: ${case_dir}")
     endif()

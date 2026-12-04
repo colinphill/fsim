@@ -206,8 +206,8 @@ public:
             for (const auto& parameter : declaration.parameters) {
                 class_parameters_.insert(parameter.declaration);
                 // `C#(5)::P` selects a formal as a member (8.25.1).
-                class_member_identities_.insert(
-                    declaration.canonical_identity + "::" + parameter.name);
+                class_member_identities_.insert(support::spelled(
+                    class_identity_path(declaration).child(parameter.name)));
                 if (parameter.type_parameter) {
                     type_parameter_names_.insert(parameter.name);
                 }
@@ -226,6 +226,8 @@ public:
                         property.declaration, *property.initializer);
                 }
             }
+            classes_by_path_.emplace(
+                class_declaration_path(declaration), &declaration);
             if (!classes_.emplace(identity, &declaration).second) {
                 report(ClassSpecializationErrorKind::duplicate_declaration,
                     identity, declaration.source,
@@ -241,15 +243,17 @@ public:
                     &constraint);
             }
         }
-        // Classes by name and by every `::` suffix of the identity, in
-        // identity order (BD2 E1 R1b; classes_ is fixed after this loop).
+        // Classes by name and by every suffix of the identity's
+        // identifiers, the whole identity included, in identity order (BD2
+        // E1 R1b; gate BE R5: never a split identity; classes_ is fixed
+        // after this loop).
         for (const auto& [class_identity, declaration] : classes_) {
+            (void)class_identity;
             classes_by_name_[std::string_view { declaration->name }]
                 .push_back(declaration);
-            const std::string_view view { class_identity };
-            for (auto cut = view.find("::"); cut != std::string_view::npos;
-                cut = view.find("::", cut + 1U)) {
-                class_suffixes_[view.substr(cut + 2U)].push_back(declaration);
+            const auto path = class_declaration_path(*declaration);
+            for (std::size_t at { }; at < path.size(); ++at) {
+                class_suffixes_[path.after(at)].push_back(declaration);
             }
         }
         for (const auto& declaration : hir_.declarations()) {
@@ -464,7 +468,7 @@ private:
     {
         TypeReference output;
         output.target.source = source;
-        output.target.spelling = declared.target.spelling;
+        sv::set_type_target_path(output, sv::type_target_path(declared));
         output.class_scope = declared.class_scope;
         const TypeReference* scalar = &declared;
         const TypeDefinition* nominal = nullptr;
@@ -566,7 +570,7 @@ private:
         } else if (nominal != nullptr
             && !nominal->enumeration_literals.empty()) {
             output.value_form = TypeForm::enumeration;
-            output.target.spelling = nominal->name;
+            sv::set_type_target_identifier(output, nominal->name);
         } else {
             output.value_form = TypeForm::packed_integral;
         }
@@ -595,13 +599,13 @@ private:
         return *folded->integer;
     }
 
-    static bool owner_matches(
-        const std::string_view owner, const std::string_view selected) noexcept
+    // Whether a class's identifiers are, or end in, those a constraint
+    // wrote (`C::p`; gate BE R5).
+    static bool owner_matches(const support::ScopedName& owner,
+        const support::ScopedName& selected) noexcept
     {
         return owner == selected
-            || (owner.size() > selected.size() + 2U
-                && owner.ends_with(selected)
-                && owner[owner.size() - selected.size() - 1U] == ':');
+            || (owner.size() > selected.size() && owner.ends_with(selected));
     }
 
     // A property named in a constraint of `declaration` (8.13, 8.15):
@@ -609,20 +613,27 @@ private:
     // constraint up its base chain, never from a class derived from it.
     std::optional<ConstraintBinding> constraint_property_binding(
         const ClassDeclaration& declaration, const std::size_t position,
-        std::string_view spelling, const SourceSpanId source)
+        const ConstraintExpression& expression)
     {
+        const auto source = expression.source;
+        std::string_view spelling { expression.text };
         const auto& chain = constraint_chains_[position];
         bool super_object = false;
-        std::string_view owner;
-        if (spelling.starts_with("this.")) {
+        // `C::p`: the written identifiers (gate BE R5); C's, and p.
+        support::ScopedName written;
+        support::ScopedName owner;
+        if (!expression.name_components.empty()) {
+            if (expression.selects_member) {
+                return std::nullopt;
+            }
+            written = constraint_name_path(expression);
+            owner = written.qualifier();
+            spelling = written.last();
+        } else if (spelling.starts_with("this.")) {
             spelling.remove_prefix(5U);
         } else if (spelling.starts_with("super.")) {
             spelling.remove_prefix(6U);
             super_object = true;
-        } else if (const auto separator = spelling.rfind("::");
-            separator != std::string_view::npos) {
-            owner = spelling.substr(0, separator);
-            spelling.remove_prefix(separator + 2U);
         }
         if (spelling.find('.') != std::string_view::npos) {
             return std::nullopt;
@@ -633,7 +644,7 @@ private:
             for (std::size_t level = 0; level < chain.size(); ++level) {
                 const auto* level_class = specialization_class(chain[level]);
                 if (level_class != nullptr
-                    && owner_matches(level_class->canonical_identity, owner)) {
+                    && owner_matches(class_identity_path(*level_class), owner)) {
                     found = own_property(chain[level], spelling);
                     if (found != nullptr) {
                         found_level = level;
@@ -663,7 +674,9 @@ private:
         binding.specialization_identity = std::string {
             generated_specialization_source(
                 result_.specializations[position].specialization_identity) };
-        binding.canonical_identity = found->owner_identity + "::" + found->name;
+        binding.canonical_identity
+            = support::member_identity(found->owner_identity, found->name);
+        binding.property_path = { binding.canonical_identity };
         binding.type = constraint_binding_type(
             found->type, level_environment, level_identity, source);
         // A class constant, such as a class enum literal, is a constant of
@@ -681,18 +694,22 @@ private:
     // h refers to (IEEE 1800-2023 18.5.9); `s.m.n` through a structure
     // property names its member variable (7.2, 18.4).
     std::optional<ConstraintBinding> constraint_dotted_binding(
-        const std::size_t position, std::string_view spelling,
-        const SourceSpanId source)
+        const std::size_t position, const ConstraintExpression& expression)
     {
+        const auto source = expression.source;
+        std::string_view spelling { expression.text };
         if (spelling.starts_with("this.")) {
             spelling.remove_prefix(5U);
         }
+        // A name written with `::` is no member select of a property
+        // (gate BE R5: its components).
         if (spelling.find('.') == std::string_view::npos
-            || spelling.find("::") != std::string_view::npos) {
+            || !expression.name_components.empty()) {
             return std::nullopt;
         }
         std::size_t current = position;
         std::string identity;
+        std::vector<std::string> property_path;
         const auto finish = [&](const TypeReference& type,
                                 const Environment& environment,
                                 const std::string_view owner) {
@@ -702,6 +719,7 @@ private:
                 generated_specialization_source(
                     result_.specializations[position].specialization_identity) };
             binding.canonical_identity = std::move(identity);
+            binding.property_path = std::move(property_path);
             binding.type
                 = constraint_binding_type(type, environment, owner, source);
             return binding;
@@ -725,7 +743,10 @@ private:
             if (!identity.empty()) {
                 identity += '.';
             }
-            identity += found->owner_identity + "::" + found->name;
+            identity += support::member_identity(
+                found->owner_identity, found->name);
+            property_path.push_back(support::member_identity(
+                found->owner_identity, found->name));
             const auto& environment
                 = specialization_environment(chain[found_level]);
             const auto& owner
@@ -832,7 +853,7 @@ private:
             generated_specialization_source(
                 result_.specializations[position].specialization_identity) };
         binding.canonical_identity
-            = declaration.canonical_identity + "::" + std::string { spelling };
+            = support::member_identity(declaration.canonical_identity, spelling);
         const auto& declared = parameter->type ? *parameter->type
             : formal->type ? *formal->type : TypeReference { };
         binding.type = constraint_binding_type(declared,
@@ -871,10 +892,15 @@ private:
     // enclosing design element, a state variable of the solve (18.5).
     std::optional<ConstraintBinding> constraint_scope_binding(
         const ClassDeclaration& declaration, const std::size_t position,
-        const std::string_view spelling, const SourceSpanId source)
+        const ConstraintExpression& expression)
     {
+        const std::string_view spelling { expression.text };
+        const auto source = expression.source;
+        // A simple name: none written with `::` (gate BE R5: its
+        // components), no member select or system name.
         if (constraint_design_ == nullptr || spelling.empty()
-            || spelling.find_first_of(".:$") != std::string_view::npos) {
+            || !expression.name_components.empty()
+            || spelling.find_first_of(".$") != std::string_view::npos) {
             return std::nullopt;
         }
         const auto* unit = enclosing_unit(declaration.scope);
@@ -919,8 +945,8 @@ private:
             binding.kind = ConstraintReferenceKind::parameter;
             binding.specialization_identity
                 = result_.specializations[position].specialization_identity;
-            binding.canonical_identity = declaration.canonical_identity
-                + "::" + std::string { spelling };
+            binding.canonical_identity = support::member_identity(
+                declaration.canonical_identity, spelling);
             binding.type = constraint_binding_type(
                 *found->type, environment, owner, source);
             binding.constant_value = std::to_string(values[index]);
@@ -937,7 +963,7 @@ private:
             || found->form == DeclarationForm::local_parameter) {
             binding.kind = ConstraintReferenceKind::parameter;
             binding.canonical_identity
-                = declaring_unit->name + "::" + std::string { spelling };
+                = support::member_identity(declaring_unit->name, spelling);
             binding.type = constraint_binding_type(
                 *found->type, environment, owner, source);
             if (!binding.type.executable_width) {
@@ -961,8 +987,9 @@ private:
                 || found->form == DeclarationForm::net)
             && found->declared_value) {
             binding.kind = ConstraintReferenceKind::state;
-            binding.canonical_identity = "$state::" + declaring_unit->name
-                + "::" + std::string { spelling };
+            binding.canonical_identity = support::spelled(
+                support::ScopedName { { "$state", declaring_unit->name,
+                    std::string { spelling } } });
             binding.type = *found->type;
             binding.declaration = found->id;
             return binding;
@@ -970,16 +997,89 @@ private:
         return std::nullopt;
     }
 
-    std::optional<ConstraintBinding> constraint_method_binding(
-        const std::size_t position, std::string_view spelling,
-        const SourceSpanId source)
+    // A member selected of a class object (`o[i].m`, `h.m` written as a
+    // select; IEEE 1800-2023 18.5.9, 8.18): the property of the class the
+    // selected object's declared type names, found in that class and its
+    // bases, bound with its canonical identity (gate BE R5: the constraint
+    // lowerer names the solver variable from it, never by matching names).
+    std::optional<ConstraintBinding> constraint_select_binding(
+        const std::size_t position, const ConstraintExpression& expression)
     {
+        if (expression.marker != support::ExpressionMarker::sv_select
+            || expression.operands.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto* base = &expression.operands.front();
+        while (base->kind == ConstraintExpressionKind::index
+            && !base->operands.empty()) {
+            base = &base->operands.front();
+        }
+        const auto source_identity = generated_specialization_source(
+            result_.specializations[position].specialization_identity);
+        const auto bound = std::ranges::find(base->bindings, source_identity,
+            &ConstraintBinding::specialization_identity);
+        if (bound == base->bindings.end()
+            || bound->kind != ConstraintReferenceKind::property) {
+            return std::nullopt;
+        }
+        // A binding's type is its solver variables' type: a container's
+        // element (constraint_binding_type), so an indexed base and a plain
+        // handle both name the class here.
+        const auto& type = bound->type;
+        if (type.class_identity.empty()) {
+            return std::nullopt;
+        }
+        std::optional<std::size_t> next;
+        if (!type.class_specialization.empty()) {
+            if (const auto found = materialized_.find(type.class_specialization);
+                found != materialized_.end()) {
+                next = found->second;
+            }
+        } else if (const auto declared
+            = constraint_by_declaration_.find(type.class_identity);
+            declared != constraint_by_declaration_.end()
+            && declared->second.size() == 1U) {
+            next = declared->second.front();
+        }
+        if (!next) {
+            return std::nullopt;
+        }
+        const auto& chain = constraint_chains_[*next];
+        for (std::size_t level = 0; level < chain.size(); ++level) {
+            const auto* found = own_property(chain[level], expression.marker_argument);
+            if (found == nullptr) {
+                continue;
+            }
+            if (found->static_storage) {
+                return std::nullopt;
+            }
+            ConstraintBinding binding;
+            binding.kind = ConstraintReferenceKind::property;
+            binding.specialization_identity = std::string { source_identity };
+            binding.canonical_identity = support::member_identity(
+                found->owner_identity, found->name);
+            binding.property_path = { binding.canonical_identity };
+            binding.type = constraint_binding_type(found->type,
+                specialization_environment(chain[level]),
+                result_.specializations[chain[level]].declaration_identity,
+                expression.source);
+            return binding;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ConstraintBinding> constraint_method_binding(
+        const std::size_t position, const ConstraintExpression& expression)
+    {
+        const auto source = expression.source;
+        std::string_view spelling { expression.text };
         if (spelling.starts_with('.')) {
             spelling.remove_prefix(1U);
         }
-        if (const auto separator = spelling.rfind("::");
-            separator != std::string_view::npos) {
-            spelling.remove_prefix(separator + 2U);
+        // `C::m()`: the method's own identifier (gate BE R5).
+        const auto written = constraint_name_path(expression);
+        if (!expression.name_components.empty() && !written.empty()) {
+            spelling = written.last();
         }
         const auto* found = specialization_method(position, spelling);
         if (found == nullptr) {
@@ -1203,8 +1303,10 @@ private:
                     local.kind = ConstraintReferenceKind::local_variable;
                     local.specialization_identity
                         = specialization.specialization_identity;
-                    local.canonical_identity = declaration.canonical_identity
-                        + "::$foreach::" + expression.text;
+                    local.canonical_identity = support::spelled(
+                        support::scoped_name(declaration.canonical_identity)
+                            .child("$foreach")
+                            .child(expression.text));
                     local.type.target = { { }, expression.source, { } };
                     set_builtin_type(
                         local.type, support::SystemVerilogBuiltinType::int_type);
@@ -1215,10 +1317,10 @@ private:
                     binding = std::move(local);
                 } else {
                     binding = constraint_property_binding(declaration,
-                        position, expression.text, expression.source);
+                        position, expression);
                     if (!binding) {
                         binding = constraint_dotted_binding(
-                            position, expression.text, expression.source);
+                            position, expression);
                     }
                     if (!binding) {
                         binding = constraint_parameter_binding(declaration,
@@ -1226,12 +1328,14 @@ private:
                     }
                     if (!binding) {
                         binding = constraint_scope_binding(declaration,
-                            position, expression.text, expression.source);
+                            position, expression);
                     }
                 }
             } else if (expression.kind == ConstraintExpressionKind::call) {
-                binding = constraint_method_binding(
-                    position, expression.text, expression.source);
+                binding = expression.marker
+                        == support::ExpressionMarker::sv_select
+                    ? constraint_select_binding(position, expression)
+                    : constraint_method_binding(position, expression);
             }
             if (!binding) {
                 continue;
@@ -1921,7 +2025,7 @@ private:
         }
         // The classes the old identity-order walk matched (name, identity
         // or `::` suffix), each once; two of them are an ambiguity.
-        const auto matched = matching_classes(relation.name, true);
+        const auto matched = matching_classes(relation_name_path(relation), true);
         if (matched.size() > 1U) {
             report(ClassSpecializationErrorKind::incompatible_relation,
                 class_declaration_identity(owner), relation.source,
@@ -1939,10 +2043,11 @@ private:
         return selected;
     }
 
-    // The distinct classes whose identity equals `spelling` or ends with
-    // `::spelling` (and, with `by_name`, whose name equals it).
+    // The distinct classes whose identity's identifiers equal or end with
+    // `spelling`'s (and, with `by_name`, whose name an unscoped `spelling`
+    // is).
     std::vector<const ClassDeclaration*> matching_classes(
-        const std::string_view spelling, const bool by_name) const
+        const support::ScopedName& spelling, const bool by_name) const
     {
         std::vector<const ClassDeclaration*> matched;
         const auto add = [&](const ClassDeclaration* declaration) {
@@ -1950,17 +2055,14 @@ private:
                 matched.push_back(declaration);
             }
         };
-        if (by_name) {
-            if (const auto found = classes_by_name_.find(spelling);
+        if (by_name && !spelling.empty() && !spelling.scoped()) {
+            if (const auto found = classes_by_name_.find(
+                    std::string_view { spelling.last() });
                 found != classes_by_name_.end()) {
                 for (const auto* declaration : found->second) {
                     add(declaration);
                 }
             }
-        }
-        if (const auto found = classes_.find(spelling);
-            found != classes_.end()) {
-            add(found->second);
         }
         if (const auto found = class_suffixes_.find(spelling);
             found != class_suffixes_.end()) {
@@ -2470,10 +2572,12 @@ private:
         const auto property = std::ranges::find(target->properties, member,
             &ClassProperty::canonical_identity);
         // A value parameter of the class is one of its formals (`D#(x)::v`,
-        // IEEE 1800-2017 8.25.1).
-        const auto cut = member.rfind("::");
+        // IEEE 1800-2017 8.25.1): the member's identifier the marker
+        // carries (gate BE R5: never a split identity).
         const auto name = support::systemverilog_symbol(
-            cut == std::string_view::npos ? member : member.substr(cut + 2U));
+            !expression.marker_member.empty() ? expression.marker_member
+            : property != target->properties.end() ? property->name
+                                                   : std::string { });
         const auto formal = std::ranges::find_if(target->parameters,
             [&](const ClassParameter& parameter) {
                 return !parameter.type_parameter && parameter.symbol == name;
@@ -2529,7 +2633,9 @@ private:
         return value(id, environment, owner, source, active);
     }
 
-    std::string declaration_identity(const DeclarationId id) const
+    // A declaration's identity as identifiers: library, unit, the named
+    // scopes enclosing it, its name (gate BE R5).
+    support::ScopedName declaration_path(const DeclarationId id) const
     {
         const auto* declaration = record_for(declarations_, id);
         if (declaration == nullptr || !declaration->scope.valid()
@@ -2557,13 +2663,49 @@ private:
             }
             scope = current.parent;
         }
-        std::string identity = unit.library.empty()
-            ? "work" : unit.library;
-        identity += "::" + unit.name;
+        support::ScopedName path { {
+            unit.library.empty() ? std::string { "work" } : unit.library,
+            unit.name } };
         for (auto item = scopes.rbegin(); item != scopes.rend(); ++item) {
-            identity += "::" + std::string { *item };
+            path.components.emplace_back(*item);
         }
-        return identity + "::" + declaration->name;
+        path.components.push_back(declaration->name);
+        return path;
+    }
+
+    // declaration_path spelled: an owner identity, its identifiers kept
+    // for owner_path.
+    std::string declaration_identity(const DeclarationId id) const
+    {
+        auto path = declaration_path(id);
+        if (path.empty()) {
+            return { };
+        }
+        auto identity = support::spelled(path);
+        identity_paths_.try_emplace(identity, std::move(path));
+        return identity;
+    }
+
+    // An owner identity's identifiers: a class's, a declaration's, else
+    // the identity as one opaque identifier (gate BE R5).
+    support::ScopedName owner_path(const std::string_view owner) const
+    {
+        if (const auto* declaration = class_for(owner)) {
+            return class_declaration_path(*declaration);
+        }
+        if (const auto found = identity_paths_.find(owner);
+            found != identity_paths_.end()) {
+            return found->second;
+        }
+        return owner.empty() ? support::ScopedName { }
+                             : support::scoped_name(std::string { owner });
+    }
+
+    // The class whose class_declaration_path is `path`.
+    const ClassDeclaration* class_by_path(const support::ScopedName& path) const
+    {
+        const auto found = classes_by_path_.find(path);
+        return found == classes_by_path_.end() ? nullptr : found->second;
     }
 
     std::string type_identity(const TypeReference& type) const
@@ -2744,17 +2886,19 @@ private:
     // A typedef that a class inherits (`derived::item_t` declared in a
     // base class, IEEE 1800-2017 8.23, 8.26).
     std::optional<TypeId> inherited_typedef(
-        const std::string_view spelling, const std::string_view owner)
+        const support::ScopedName& spelling, const std::string_view owner)
     {
-        const auto separator = spelling.rfind("::");
-        const auto name = separator == std::string_view::npos
-            ? spelling
-            : spelling.substr(separator + 2U);
+        if (spelling.empty()) {
+            return std::nullopt;
+        }
+        const std::string_view name { spelling.last() };
         std::string named_class { owner };
-        if (separator != std::string_view::npos) {
-            const auto prefix = spelling.substr(0U, separator);
-            if (owner != prefix
-                && !owner.ends_with("::" + std::string { prefix })) {
+        if (spelling.scoped()) {
+            const auto prefix = spelling.qualifier();
+            const auto owner_name = owner_path(owner);
+            if (owner_name != prefix
+                && !(owner_name.size() > prefix.size()
+                    && owner_name.ends_with(prefix))) {
                 const auto matched = matching_classes(prefix, false);
                 if (matched.size() != 1U) {
                     return std::nullopt;
@@ -2805,29 +2949,27 @@ private:
     // `X::name`, `X::nested::name`: the typedef that the class bound to type
     // parameter X declares (IEEE 1800-2017 8.25.1).
     std::optional<TypeId> type_parameter_scoped_typedef(
-        const std::string_view spelling, const Environment& environment,
+        const support::ScopedName& spelling, const Environment& environment,
         const std::string_view owner)
     {
-        const auto first = spelling.find("::");
-        if (first == std::string_view::npos) {
+        if (!spelling.scoped()) {
             return std::nullopt;
         }
         const auto* bound = bound_type_parameter(
-            spelling.substr(0U, first), environment, owner);
+            spelling.first(), environment, owner);
         if (bound == nullptr || bound->type.class_identity.empty()) {
             return std::nullopt;
         }
-        std::string named_class = bound->type.class_identity;
-        auto rest = spelling.substr(first + 2U);
-        for (auto cut = rest.find("::"); cut != std::string_view::npos;
-            cut = rest.find("::")) {
-            named_class += "::" + std::string { rest.substr(0U, cut) };
-            rest.remove_prefix(cut + 2U);
-        }
-        if (class_for(named_class) == nullptr) {
+        // The class X is bound to, then the nested classes the middle
+        // identifiers name in it.
+        const auto nested = owner_path(bound->type.class_identity)
+                                .joined(spelling.after(1U).qualifier());
+        const auto* named_class = class_by_path(nested);
+        if (named_class == nullptr) {
             return std::nullopt;
         }
-        return inherited_typedef(rest, named_class);
+        return inherited_typedef(support::scoped_name(spelling.last()),
+            class_declaration_identity(*named_class));
     }
 
     // The innermost typedef named `name` whose scope encloses `scope`.
@@ -2853,27 +2995,33 @@ private:
         return selected;
     }
 
-    const std::unordered_map<std::string, const TypeDefinition*>&
-    type_by_identity() const
+    const std::map<std::pair<support::ScopedName, std::string>,
+        const TypeDefinition*>&
+    type_by_path() const
     {
-        if (!type_by_identity_) {
-            type_by_identity_.emplace();
+        if (!type_by_path_) {
+            type_by_path_.emplace();
             for (const auto& type : hir_.types()) {
-                type_by_identity_->emplace(
-                    declaration_identity(type.declaration) + '\0' + type.name,
+                type_by_path_->emplace(
+                    std::pair { declaration_path(type.declaration), type.name },
                     &type);
             }
         }
-        return *type_by_identity_;
+        return *type_by_path_;
     }
 
     std::optional<TypeId> typedef_by_spelling(
-        const std::string_view spelling, const std::string_view owner) const
+        const support::ScopedName& spelling, const std::string_view owner) const
     {
-        const auto separator = spelling.rfind("::");
-        const auto name = separator == std::string_view::npos
-            ? spelling
-            : spelling.substr(separator + 2U);
+        if (spelling.empty()) {
+            return std::nullopt;
+        }
+        const std::string_view name { spelling.last() };
+        // A declaration path ending in the written identifiers, one
+        // identifier longer at least (gate BE R5).
+        const auto ends_in_spelling = [&](const support::ScopedName& path) {
+            return path.size() > spelling.size() && path.ends_with(spelling);
+        };
         std::vector<const TypeDefinition*> candidates;
         const auto named = types_by_name_.find(
             support::systemverilog_symbol(name).index());
@@ -2881,9 +3029,8 @@ private:
             return std::nullopt;
         }
         for (const auto* definition : named->second) {
-            if (separator != std::string_view::npos
-                && !declaration_identity(definition->declaration)
-                        .ends_with("::" + std::string { spelling })) {
+            if (spelling.scoped()
+                && !ends_in_spelling(declaration_path(definition->declaration))) {
                 continue;
             }
             candidates.push_back(definition);
@@ -2892,21 +3039,16 @@ private:
             return candidates.front()->id;
         }
         // The nearest enclosing scope of the owning class declares it.
-        auto prefix = std::string { owner };
-        while (!candidates.empty()) {
-            const auto cut = prefix.rfind("::");
-            if (cut == std::string::npos) {
-                break;
-            }
-            prefix.resize(cut);
-            const auto wanted = prefix + "::" + std::string { name };
+        auto prefix = owner_path(owner);
+        while (!candidates.empty() && prefix.scoped()) {
+            prefix = prefix.qualifier();
+            const auto wanted = prefix.child(std::string { name });
             // The first candidate (table order) of that identity: the
-            // lazily built map keeps the first type per (identity, name).
-            const auto found = type_by_identity().find(
-                wanted + '\0' + std::string { name });
-            const bool hit = found != type_by_identity().end()
-                && (separator == std::string_view::npos
-                    || wanted.ends_with("::" + std::string { spelling }));
+            // lazily built map keeps the first type per (path, name).
+            const auto found = type_by_path().find(
+                std::pair { wanted, std::string { name } });
+            const bool hit = found != type_by_path().end()
+                && (!spelling.scoped() || ends_in_spelling(wanted));
             if (hit) {
                 return found->second->id;
             }
@@ -3050,19 +3192,17 @@ private:
         // `X::T` with X a type parameter names the typedef of the class X
         // is bound to here, whatever class the analysis took X's default
         // for (IEEE 1800-2023 8.25.1).
-        if (input.class_identity.empty()
+        if (const auto written_target = type_target_path(input);
+            input.class_identity.empty()
             && !input.container_form && input.unpacked_dimensions.empty()
-            && input.target.spelling.find("::") != std::string::npos) {
+            && written_target.scoped()) {
             if (const auto scoped = type_parameter_scoped_typedef(
-                    input.target.spelling, environment, owner)) {
+                    written_target, environment, owner)) {
                 // The typedef reads the parameters of the specialization
                 // the type parameter is bound to, so it is resolved in that
                 // specialization's environment (IEEE 1800-2023 8.25.1).
-                const auto first = input.target.spelling.find("::");
                 const auto* bound = bound_type_parameter(
-                    std::string_view { input.target.spelling }.substr(
-                        0U, first),
-                    environment, owner);
+                    written_target.first(), environment, owner);
                 const auto* definition = record_for(types_, *scoped);
                 if (bound != nullptr && definition != nullptr
                     && class_scope_renames(bound->type, *definition, input)) {
@@ -3167,12 +3307,13 @@ private:
                 && !definition->base.class_identity.empty()
                 && input.class_identity.empty() && !input.container_form
                 && input.unpacked_dimensions.empty()) {
-                const auto declared = declaration_identity(
+                const auto declared = declaration_path(
                     definition->declaration);
                 const auto local = std::ranges::any_of(class_chain(owner),
                     [&](const ClassDeclaration* ancestor) {
-                        return declared.starts_with(
-                            class_declaration_identity(*ancestor) + "::");
+                        const auto enclosing = class_declaration_path(*ancestor);
+                        return declared.size() > enclosing.size()
+                            && declared.starts_with(enclosing);
                     });
                 const Environment unbound;
                 auto aliased = definition->base;
@@ -3210,10 +3351,9 @@ private:
                 && input.unpacked_dimensions.empty() && !input.packed_range
                 && (type_parameter_types_.contains(
                         definition->base.target.target)
-                    || (definition->base.target.spelling.find("::")
-                            != std::string::npos
+                    || (type_target_path(definition->base).scoped()
                         && type_parameter_scoped_typedef(
-                            definition->base.target.spelling, environment,
+                            type_target_path(definition->base), environment,
                             owner)
                                .has_value()))) {
                 auto aliased = definition->base;
@@ -3229,10 +3369,10 @@ private:
             // A typedef from another unit (`$unit`, a package, or the
             // enclosing module) keeps only its spelling.
             if (const auto linked = typedef_by_spelling(
-                    input.target.spelling, owner)) {
+                    type_target_path(input), owner)) {
                 input.target.target = *linked;
             } else if (const auto inherited = inherited_typedef(
-                           input.target.spelling, owner)) {
+                           type_target_path(input), owner)) {
                 input.target.target = *inherited;
             }
         }
@@ -3757,7 +3897,7 @@ private:
                     // bound in (IEEE 1800-2023 8.25.1, 6.20.3).
                     const auto& name = *expression->referenced_name;
                     TypeReference type_actual;
-                    type_actual.target.spelling = name.spelling;
+                    sv::set_type_target_path(type_actual, sv::name_path(name));
                     type_actual.target.source = expression->source;
                     type_actual.named = true;
                     type_actual.source_order = name.source_order;
@@ -3772,7 +3912,7 @@ private:
                     TypeReference type_actual;
                     type_actual.target.target = *declaration->declared_type;
                     type_actual.target.source = expression->source;
-                    type_actual.target.spelling = expression->text;
+                    sv::set_type_target_path(type_actual, sv::expression_path(*expression));
                     retained.kind = ActualKind::type;
                     retained.type = std::move(type_actual);
                     retained.expression.reset();
@@ -3780,16 +3920,16 @@ private:
                     && expression->kind == ExpressionKind::name) {
                     // A class named as a type actual (`extends B#(tx)`) is
                     // a class-handle type (IEEE 1800-2017 8.25).
-                    const auto scope_end = owner_identity.rfind("::");
-                    const ClassDeclaration* named_class = scope_end
-                            != std::string_view::npos
-                        ? class_for(std::string {
-                                        owner_identity.substr(0, scope_end) }
-                              + "::" + expression->text)
+                    // A class of the owner's enclosing scope, by the
+                    // identifiers written (gate BE R5).
+                    const auto written = expression_path(*expression);
+                    const auto owner_name = owner_path(owner_identity);
+                    const ClassDeclaration* named_class = owner_name.scoped()
+                        ? class_by_path(owner_name.qualifier().joined(written))
                         : nullptr;
-                    if (named_class == nullptr) {
-                        if (const auto named
-                            = classes_by_name_.find(expression->text);
+                    if (named_class == nullptr && written.size() == 1U) {
+                        if (const auto named = classes_by_name_.find(
+                                std::string_view { written.last() });
                             named != classes_by_name_.end()
                             && named->second.size() == 1U) {
                             named_class = named->second.front();
@@ -3801,17 +3941,17 @@ private:
                         type_actual.class_identity
                             = class_declaration_identity(*named_class);
                         type_actual.target.source = expression->source;
-                        type_actual.target.spelling = expression->text;
+                        sv::set_type_target_path(type_actual, sv::expression_path(*expression));
                         retained.kind = ActualKind::type;
                         retained.type = std::move(type_actual);
                         retained.expression.reset();
                     } else if (const auto named_type = typedef_by_spelling(
-                                   expression->text, owner_identity)) {
+                                   written, owner_identity)) {
                         // A typedef named as a type actual (`C#(enum_t)`).
                         TypeReference type_actual;
                         type_actual.target.target = *named_type;
                         type_actual.target.source = expression->source;
-                        type_actual.target.spelling = expression->text;
+                        sv::set_type_target_path(type_actual, sv::expression_path(*expression));
                         retained.kind = ActualKind::type;
                         retained.type = std::move(type_actual);
                         retained.expression.reset();
@@ -3823,7 +3963,7 @@ private:
                             type_actual.target.target = *local->declared_type;
                         }
                         type_actual.target.source = expression->source;
-                        type_actual.target.spelling = expression->text;
+                        sv::set_type_target_path(type_actual, sv::expression_path(*expression));
                         retained.kind = ActualKind::type;
                         retained.type = std::move(type_actual);
                         retained.expression.reset();
@@ -4474,31 +4614,14 @@ private:
             }
             if (binding.kind == ConstraintReferenceKind::property) {
                 // A path through class-handle properties (`h.m`, IEEE
-                // 1800-2017 18.5.9) names one property per component.
-                const auto property_exists = [&](const std::string_view identity) {
-                    const bool result = property_identities_.contains(
-                        std::string { identity });
-                    return result;
-                };
-                // A component without a scope is a member of the structure
-                // its predecessor names (`s.m`, IEEE 1800-2017 7.2).
-                std::string_view rest { binding.canonical_identity };
-                bool found = true;
-                bool first = true;
-                while (found) {
-                    const auto separator = rest.find('.');
-                    const auto component = rest.substr(0U, separator);
-                    found = (!first
-                                && component.find("::")
-                                    == std::string_view::npos)
-                        || property_exists(component);
-                    first = false;
-                    if (separator == std::string_view::npos) {
-                        break;
-                    }
-                    rest.remove_prefix(separator + 1U);
-                }
-                if (!found) {
+                // 1800-2017 18.5.9) names one property per class handle,
+                // each recorded in property_path (gate BE R5); structure
+                // members after one (`s.m`, 7.2) are not listed.
+                if (binding.property_path.empty()
+                    || !std::ranges::all_of(binding.property_path,
+                        [&](const std::string& identity) {
+                            return property_identities_.contains(identity);
+                        })) {
                     return false;
                 }
             }
@@ -4583,6 +4706,7 @@ private:
         ClassSpecialization output;
         output.declaration_scope = declaration.scope;
         output.declaration_identity = identity;
+        output.name = declaration.name;
         output.specialization_identity = bound->specialization_identity;
         output.parameters = bound->parameters;
         output.uvm_role = declaration.uvm_role;
@@ -4916,12 +5040,18 @@ private:
     // order); built once in the constructor.
     std::unordered_map<std::string_view, std::vector<const ClassDeclaration*>>
         classes_by_name_;
-    std::unordered_map<std::string_view, std::vector<const ClassDeclaration*>>
+    std::map<support::ScopedName, std::vector<const ClassDeclaration*>>
         class_suffixes_;
-    // The first type per declaration identity + '\0' + name, built on use.
-    mutable std::optional<
-        std::unordered_map<std::string, const TypeDefinition*>>
-        type_by_identity_;
+    // Classes by class_declaration_path (the first of each).
+    std::map<support::ScopedName, const ClassDeclaration*> classes_by_path_;
+    // The first type per (declaration path, name), built on use.
+    mutable std::optional<std::map<
+        std::pair<support::ScopedName, std::string>, const TypeDefinition*>>
+        type_by_path_;
+    // The identifiers of each declaration identity declaration_identity
+    // made (gate BE R5: owners are never split).
+    mutable std::map<std::string, support::ScopedName, std::less<>>
+        identity_paths_;
     IdTable<DeclarationId, Declaration> declarations_;
     std::map<TypeId, const TypeDefinition*> types_;
     std::set<TypeId> type_parameter_types_;
@@ -5597,7 +5727,7 @@ std::vector<ClassInstanceActual> class_instance_actuals(
         }
         const CompiledDesignResolver resolver { unit };
         TypeReference reference;
-        reference.target.spelling = name.spelling;
+        sv::set_type_target_path(reference, sv::name_path(name));
         reference.target.source = name.source;
         reference.named = true;
         reference.source_order = name.source_order;

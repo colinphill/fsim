@@ -190,9 +190,12 @@ std::optional<elaboration::SdfNetDelayInfo> net_delay_record(
     }
     // The records of one source and load apply in order of occurrence, each
     // with its own delays (the session replaces or adds when it keeps them),
-    // so an INTERCONNECT does not take the delays in effect for its target.
+    // so an INTERCONNECT or PORT does not take the delays in effect for its
+    // target, which the records of other bits of the port share (IEEE
+    // 1364-2005 16.3).
     const auto effective
         = annotation.target_kind == SdfTimingTargetKind::Interconnect
+            || annotation.target_kind == SdfTimingTargetKind::Port
         ? std::span<const SdfEffectiveTimingValue> { }
         : precedence.find_target(annotation.target_kind, annotation.target_identity);
     result.delays.assign(12U, 0U);
@@ -489,9 +492,13 @@ std::optional<SdfSessionPlan> plan_sdf_session_inputs(
         });
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>>
         target_precedence;
-    // The interconnect and port delays the files create; a later file
-    // replaces an earlier delay of the same target.
-    std::vector<elaboration::SdfNetDelayInfo> net_delays;
+    // The interconnect and port delays the files create, after those of the
+    // design the session starts from (an `fsim elaborate --sdf` annotation:
+    // the annotations apply in order, IEEE 1364-2005 16.3, as the path
+    // timing above layers on the design's); a later file replaces an earlier
+    // delay of the same target.
+    std::vector<elaboration::SdfNetDelayInfo> net_delays
+        = design.sdf_net_delays();
     // The ports of the instances, found when the first NETDELAY needs them.
     DeclaredPorts declared;
     bool declared_loaded { };
@@ -774,6 +781,17 @@ std::optional<SdfSessionPlan> plan_sdf_session_inputs(
                     if (same != net_delays.end()) {
                         if (increment)
                             add_to_previous(each, *same);
+                        if (same->delayed) {
+                            // The design delays the load already: the later
+                            // record keeps the copy and its drivers, which
+                            // take its table when the run starts.
+                            each.delayed = true;
+                            each.retimed = true;
+                            each.load_signal = same->load_signal;
+                            each.driver = same->driver;
+                            each.run_drivers = same->run_drivers;
+                            each.strength_drivers = same->strength_drivers;
+                        }
                         net_delays.erase(same);
                     } else if (increment
                         && std::ranges::any_of(net_delays,

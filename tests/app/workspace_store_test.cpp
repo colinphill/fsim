@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -857,6 +858,26 @@ void test_serialized_writers_and_symlinks()
         assert(!transaction || !transaction->allocate_artifact(workspace::ArtifactKind::Hdl, error));
         transaction.reset();
         assert(fs::is_empty(outside));
+    }
+
+    // A link in the path given for the workspace is the caller's choice of
+    // directory: the store resolves its root once, and its catalogs open
+    // below the resolved root (gate BE NGF 161).
+    const auto real_workspace = temporary.root / "real-workspace";
+    fs::create_directory(real_workspace);
+    const auto linked_workspace = temporary.root / "linked-workspace";
+    code.clear();
+    fs::create_directory_symlink(real_workspace, linked_workspace, code);
+    if (!code) {
+        workspace::Store via_link { linked_workspace };
+        std::string link_error;
+        auto transaction = via_link.begin_library("work", link_error);
+        if (!transaction) {
+            std::cerr << link_error << '\n';
+        }
+        assert(transaction);
+        transaction.reset();
+        assert(fs::exists(real_workspace / ".fsim"));
     }
 }
 

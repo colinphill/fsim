@@ -163,6 +163,7 @@ namespace fsim::app::application_detail {
     definition.scalar_type = input.vhdl_scalar_type;
     definition.floating_type = input.vhdl_scalar_type
         && input.type.systemverilog_scalar == frontend::SystemVerilogScalarKind::Real;
+    definition.range_record = input.vhdl_range_record;
     definition.name = input.name;
     definition.base = *output.subtype;
     definition.source = output.source;

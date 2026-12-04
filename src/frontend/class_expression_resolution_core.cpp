@@ -16,12 +16,13 @@ namespace {
 // text of a marked node is empty.
 void mark_expression(Expression& expression,
     const support::ExpressionMarker marker, std::string argument = { },
-    std::string owner = { })
+    std::string owner = { }, std::string member = { })
 {
   expression.text.clear();
   expression.marker = marker;
   expression.marker_argument = std::move(argument);
   expression.marker_owner = std::move(owner);
+  expression.marker_member = std::move(member);
 }
 
 // The structure type (IEEE 1800-2023 7.2) the typedef `name` denotes where
@@ -29,9 +30,9 @@ void mark_expression(Expression& expression,
 // the enclosing units and packages walking outward from the scope's lexical
 // identity, of its compilation unit (3.12.1), or of an imported package
 // (26.3); none for another type or a name the scope does not see.
-const Type* scoped_structure_type(const std::string_view name,
+const Type* scoped_structure_type(const support::ScopedName& name,
     const Scope& scope,
-    const std::map<std::string, const Type*, std::less<>>& aliases,
+    const std::map<support::ScopedName, const Type*>& aliases,
     const std::map<std::pair<std::string, std::string>,
         std::vector<const Type*>>& unit_aliases)
 {
@@ -39,39 +40,82 @@ const Type* scoped_structure_type(const std::string_view name,
   const auto structure = [](const Type* type) {
     return type != nullptr && !type->packed_members.empty() ? type : nullptr;
   };
-  if (const auto local = scope.aliases.find(name);
-      local != scope.aliases.end()) {
-    return structure(local->second);
+  if (!name.scoped()) {
+    if (const auto local = scope.aliases.find(name.last());
+        local != scope.aliases.end()) {
+      return structure(local->second);
+    }
   }
-  const auto find = [&](const std::string& prefix) -> const Type* {
-    const auto found = aliases.find(prefix + "::" + std::string{name});
+  const auto find = [&](const support::ScopedName& prefix) -> const Type* {
+    const auto found = aliases.find(prefix.joined(name));
     return found == aliases.end() ? nullptr : found->second;
   };
-  for (std::string lexical = scope.lexical_identity; !lexical.empty();) {
+  for (auto lexical = scope.lexical_path; !lexical.empty();
+       lexical = lexical.qualifier()) {
     if (const auto* found = find(lexical)) return structure(found);
-    const auto separator = lexical.rfind("::");
-    if (separator == std::string::npos) break;
-    lexical.resize(separator);
   }
+  // A typedef of the compilation unit or of an imported package is named
+  // by one identifier.
+  if (name.scoped()) return nullptr;
   // A compilation-unit typedef, unique in the scope's library as
   // Resolver::resolve_alias_type takes it.
   if (const auto candidates
-      = unit_aliases.find({scope.library, std::string{name}});
+      = unit_aliases.find({scope.library, name.last()});
       candidates != unit_aliases.end() && candidates->second.size() == 1U) {
     return structure(candidates->second.front());
   }
   const Type* imported = nullptr;
   for (const auto* import : scope.imports) {
     if (import == nullptr
-        || (!import->name.empty() && import->name != name)) {
+        || (!import->name.empty() && import->name != name.last())) {
       continue;
     }
-    const auto* found = find(scope.library + "::" + import->package);
+    const auto* found =
+        find(support::ScopedName{{scope.library, import->package}});
     if (found == nullptr) continue;
     if (imported != nullptr && imported != found) return nullptr;
     imported = found;
   }
   return structure(imported);
+}
+
+// The number of identifiers before a `#(...)` the parser read (the link's
+// name, gate BE R5).
+[[nodiscard]] std::size_t selection_link_size(const Type& link)
+{
+  return named_type_name(link).size();
+}
+
+// The `#(...)` the parser read right after the first `count` identifiers,
+// following `parsed`'s chain of earlier ones; null when none.
+[[nodiscard]] const Type* parsed_selection_link(
+    const Type* parsed, const std::size_t count)
+{
+  while (parsed != nullptr && selection_link_size(*parsed) != count) {
+    parsed = parsed->systemverilog_class_enclosing_selection.get();
+  }
+  return parsed;
+}
+
+// The name a type is written with: its named type, else the one identifier
+// its spelling is (gate BE R5).
+[[nodiscard]] support::ScopedName written_type_name(const Type& type)
+{
+  if (!type.named_type.empty()) return named_type_name(type);
+  return type.spelling.empty() ? support::ScopedName{}
+                               : support::scoped_name(type.spelling);
+}
+
+// The name a structure member's type is written with (`inner_t`,
+// `p::inner_t`).
+[[nodiscard]] support::ScopedName member_type_name(const PackedMember& member)
+{
+  if (member.nested_types.size() == 1U
+      && !member.nested_types.front().named_type.empty()) {
+    return named_type_name(member.nested_types.front());
+  }
+  return member.spelling.empty() ? support::ScopedName{}
+                                 : support::scoped_name(member.spelling);
 }
 
 } // namespace
@@ -102,9 +146,9 @@ bool is_class_property_access(const Expression& expression)
     const SystemVerilogClassDeclaration& declaration) {
   Type type;
   set_systemverilog_type_name(type, declaration.name);
-  type.named_type = declaration.name;
+  set_named_type(type, support::scoped_name(declaration.name));
   type.systemverilog_class_name = declaration.name;
-  type.systemverilog_class_declaration = declaration.canonical_identity;
+  set_class_declaration(type, declaration.identity_path);
   return type;
 }
 
@@ -140,7 +184,8 @@ void diagnose(
 Resolver::Resolver(ParsedDesign& design, std::vector<Diagnostic>& diagnostics)
     : design_(design), diagnostics_(diagnostics) {
   for (const auto& unit : design_.units) {
-    const auto prefix = effective_library(unit.library) + "::" + unit.name;
+    const support::ScopedName prefix{
+        {effective_library(unit.library), unit.name}};
     if (unit.kind == UnitKind::SystemVerilogPackage) {
       if (const auto [entry, fresh] = packages_.try_emplace(
               std::pair{effective_library(unit.library), unit.name}, &unit);
@@ -156,7 +201,7 @@ Resolver::Resolver(ParsedDesign& design, std::vector<Diagnostic>& diagnostics)
       }
     }
     for (const auto& alias : unit.type_aliases) {
-      class_aliases_[prefix + "::" + alias.name] = &alias.type;
+      add_class_alias(prefix.child(alias.name), alias.type);
       if (unit.systemverilog_compilation_unit_package) {
         compilation_unit_aliases_[{ effective_library(unit.library),
             alias.name }].push_back(&alias.type);
@@ -172,7 +217,8 @@ Resolver::Resolver(ParsedDesign& design, std::vector<Diagnostic>& diagnostics)
     }
     for_each_generate_class(
         unit,
-        [&](SystemVerilogClassDeclaration& declaration, const std::string&) {
+        [&](SystemVerilogClassDeclaration& declaration,
+            const support::ScopedName&) {
           collect(declaration, &unit);
         });
   }
@@ -194,10 +240,8 @@ void Resolver::run() {
               || !resolve_class_scoped_type(type, scope)) {
             return;
           }
-          const auto owners = resolve_class_name(
-              std::string_view{type.named_type}.substr(
-                  0U, type.named_type.rfind("::")),
-              scope);
+          const auto owners =
+              resolve_class_name(named_type_name(type).qualifier(), scope);
           if (owners.size() == 1U) {
             type.systemverilog_type_scope = owners.front()->canonical_identity;
           }
@@ -210,7 +254,7 @@ void Resolver::run() {
     Scope scope{
         effective_library(declaration.library),
         declaration.compilation_unit_identity,
-        declaration.canonical_identity,
+        declaration.identity_path,
         &declaration,
         {}};
     for (const auto& import : declaration.compilation_unit_imports) {
@@ -229,14 +273,9 @@ void Resolver::run() {
       }
     }
     // A class declared in a package sees that package's imports.
-    const auto& identity = declaration.canonical_identity;
-    const auto library_end = identity.find("::");
-    const auto package_end = library_end == std::string::npos
-        ? std::string::npos
-        : identity.find("::", library_end + 2U);
-    if (package_end != std::string::npos) {
-      const auto package = std::string_view{identity}.substr(
-          library_end + 2U, package_end - library_end - 2U);
+    // Its identity is library, package (or unit), class.
+    if (declaration.identity_path.size() >= 3U) {
+      const auto& package = declaration.identity_path.components[1];
       for (const auto& unit : design_.units) {
         if (unit.kind == UnitKind::SystemVerilogPackage
             && unit.name == package
@@ -246,7 +285,7 @@ void Resolver::run() {
           }
           // The package's own functions are visible in its classes.
           scope.function_regions.push_back({&unit.functions,
-              scope.library + "::" + unit.name, &unit});
+              support::ScopedName{{scope.library, unit.name}}, &unit});
         }
       }
     }
@@ -256,12 +295,15 @@ void Resolver::run() {
   // declared and the classes of their compilation unit (3.12.1, 26.3).
   for (auto& declaration : design_.systemverilog_dpi_declarations) {
     const auto library = effective_library(declaration.library);
-    auto lexical = library + "::$unit";
+    // `$unit`, `$unit@<unit>`: one identifier, as class resolution names
+    // the compilation unit's classes.
+    std::string compilation_unit = "$unit";
     if (!declaration.compilation_unit_identity.empty()) {
-      lexical += "@" + declaration.compilation_unit_identity;
+      compilation_unit += "@" + declaration.compilation_unit_identity;
     }
     Scope scope{library, declaration.compilation_unit_identity,
-        std::move(lexical), nullptr, {}};
+        support::ScopedName{{library, std::move(compilation_unit)}}, nullptr,
+        {}};
     for (const auto& import : declaration.compilation_unit_imports) {
       scope.imports.push_back(&import);
     }
@@ -272,11 +314,11 @@ void Resolver::run() {
     Scope scope{
         effective_library(unit.library),
         unit.compilation_unit_identity,
-        effective_library(unit.library) + "::" + unit.name,
+        support::ScopedName{{effective_library(unit.library), unit.name}},
         nullptr,
         {}};
     scope.unit = &unit;
-    scope.function_regions.push_back({&unit.functions, scope.lexical_identity,
+    scope.function_regions.push_back({&unit.functions, scope.lexical_path,
         unit.kind == UnitKind::SystemVerilogPackage ? &unit : nullptr});
     // Compilation-unit objects are visible to every unit of the file, and
     // the unit's own declarations hide them (IEEE 1800-2017 3.12.1).
@@ -325,9 +367,9 @@ void Resolver::run() {
         // as a scoped name.
         if (!override_value.type_value
             && override_value.value.kind == ExpressionKind::Identifier
-            && override_value.value.text.find("::") != std::string::npos) {
+            && expression_scoped(override_value.value)) {
           Type named;
-          named.named_type = override_value.value.text;
+          set_named_type(named, expression_scope_path(override_value.value));
           set_systemverilog_type_name(named, named.named_type);
           if (auto scoped = resolve_class_scoped_type(named, scope)) {
             override_value.type_value = std::move(*scoped);
@@ -439,7 +481,7 @@ void Resolver::run() {
     }
     for (auto& declaration : unit.systemverilog_classes) {
       auto class_scope = scope;
-      class_scope.lexical_identity = declaration.canonical_identity;
+      class_scope.lexical_path = declaration.identity_path;
       class_scope.class_owner = &declaration;
       // A class member hides an enclosing module object of the same name
       // (IEEE 1800-2017 8.6, 23.9).
@@ -459,7 +501,7 @@ void Resolver::run() {
     for (auto& process : unit.processes) {
       auto process_scope = scope;
       process_scope.function_regions.push_back(
-          {&process.functions, process_scope.lexical_identity});
+          {&process.functions, process_scope.lexical_path});
       for (auto& alias : process.type_aliases) {
         if (auto scoped = resolve_class_scoped_type(alias.type, process_scope)) {
           alias.type = std::move(*scoped);
@@ -500,7 +542,7 @@ void Resolver::run() {
         pending.pop_back();
         if ((expression->kind == ExpressionKind::Call
                 || expression->kind == ExpressionKind::Identifier)
-            && expression->text.find("::") != std::string::npos) {
+            && expression_scoped(*expression)) {
           return true;
         }
         for (const auto& operand : expression->operands) {
@@ -529,10 +571,12 @@ void Resolver::collect(
     SystemVerilogClassDeclaration& declaration,
     const DesignUnit* unit) {
   classes_[declaration.canonical_identity] = &declaration;
+  classes_by_path_[declaration.identity_path] = &declaration;
+  // The design's own classes (no unit) are those of compilation units.
+  if (unit == nullptr) compilation_unit_classes_.insert(&declaration);
   class_units_[declaration.canonical_identity] = unit;
   for (const auto& alias : declaration.type_aliases) {
-    class_aliases_[declaration.canonical_identity + "::" + alias.name] =
-        &alias.type;
+    add_class_alias(declaration.identity_path.child(alias.name), alias.type);
   }
   for (auto& method : declaration.methods) {
     methods_[method.canonical_identity] = &method;
@@ -550,10 +594,10 @@ void Resolver::append_lexical_type_aliases(
   if (unit == class_units_.end() || unit->second == nullptr) {
     return;
   }
-  std::set<std::string> required;
+  std::set<support::ScopedName> required;
   const auto collect_type = [&](const auto& self, const Type& type) -> void {
     if (!type.named_type.empty()) {
-      required.insert(type.named_type);
+      required.insert(named_type_name(type));
     }
     for (const auto& member : type.packed_members) {
       for (const auto& nested : member.nested_types) {
@@ -615,22 +659,20 @@ void Resolver::append_lexical_type_aliases(
   }
   collect_statements(collect_statements, method.statements);
 
-  std::map<std::string, const TypeAliasDeclaration*, std::less<>> aliases;
+  std::map<support::ScopedName, const TypeAliasDeclaration*> aliases;
   for (const auto& alias : unit->second->type_aliases) {
-    aliases.emplace(alias.name, &alias);
+    aliases.emplace(support::scoped_name(alias.name), &alias);
   }
+  // A class typedef by the class's names as written in the unit (`C::t`,
+  // `C::N::t`) and by its identity.
   const auto collect_class_aliases =
       [&](const auto& self,
           const SystemVerilogClassDeclaration& declaration,
-          const std::string& lexical_name) -> void {
-        const auto scoped_name = lexical_name.empty()
-            ? declaration.name
-            : lexical_name + "::" + declaration.name;
+          const support::ScopedName& lexical_name) -> void {
+        const auto scoped_name = lexical_name.child(declaration.name);
         for (const auto& alias : declaration.type_aliases) {
-          aliases.emplace(scoped_name + "::" + alias.name, &alias);
-          aliases.emplace(
-              declaration.canonical_identity + "::" + alias.name,
-              &alias);
+          aliases.emplace(scoped_name.child(alias.name), &alias);
+          aliases.emplace(declaration.identity_path.child(alias.name), &alias);
         }
         for (const auto& nested : declaration.nested_classes) {
           self(self, nested, scoped_name);
@@ -639,11 +681,11 @@ void Resolver::append_lexical_type_aliases(
   for (const auto& declaration : unit->second->systemverilog_classes) {
     collect_class_aliases(collect_class_aliases, declaration, {});
   }
-  std::set<std::string> processed;
+  std::set<support::ScopedName> processed;
   for (;;) {
     const auto next = std::ranges::find_if(
         required,
-        [&](const std::string& name) {
+        [&](const support::ScopedName& name) {
           return !processed.contains(name);
         });
     if (next == required.end()) {
@@ -775,9 +817,9 @@ void Resolver::resolve_generate_body(
   // A generate block is a named scope (IEEE 1800-2017 27.3): its classes are
   // identified under the block, and lookups from inside walk outward.
   if (!label.empty()) {
-    scope.lexical_identity += "::" + label;
+    scope.lexical_path = scope.lexical_path.child(label);
   }
-  scope.function_regions.push_back({&body.functions, scope.lexical_identity});
+  scope.function_regions.push_back({&body.functions, scope.lexical_path});
   for (auto& constant : body.constants) {
     if (constant.kind == ParameterKind::Value) {
       resolve_module_constant(constant.default_value, scope);
@@ -795,7 +837,7 @@ void Resolver::resolve_generate_body(
   }
   for (auto& declaration : body.systemverilog_classes) {
     auto class_scope = scope;
-    class_scope.lexical_identity = declaration.canonical_identity;
+    class_scope.lexical_path = declaration.identity_path;
     class_scope.class_owner = &declaration;
     // A class member hides an enclosing object of the same name (IEEE
     // 1800-2017 8.6, 23.9).
@@ -812,7 +854,7 @@ void Resolver::resolve_generate_body(
   for (auto& process : body.processes) {
     auto process_scope = scope;
     process_scope.function_regions.push_back(
-        {&process.functions, process_scope.lexical_identity});
+        {&process.functions, process_scope.lexical_path});
     for (auto& alias : process.type_aliases) {
       if (auto scoped = resolve_class_scoped_type(alias.type, process_scope)) {
         alias.type = std::move(*scoped);
@@ -855,23 +897,32 @@ void Resolver::resolve_generate_body(
 }
 [[nodiscard]] const SystemVerilogClassDeclaration* Resolver::find_class(
     const std::string_view identity) const {
-  std::string current{identity};
-  std::set<std::string> visited;
+  const auto found = classes_.find(identity);
+  return found == classes_.end() ? nullptr
+                                 : find_class(found->second->identity_path);
+}
+// The class `path` identifies; a forward declaration (`typedef class C;`)
+// completed by a typedef of a class names that class (IEEE 1800-2023 6.18).
+[[nodiscard]] const SystemVerilogClassDeclaration* Resolver::find_class(
+    const support::ScopedName& path) const {
+  auto current = path;
+  std::set<support::ScopedName> visited;
   while (visited.insert(current).second) {
-    const auto found = classes_.find(current);
-    if (found != classes_.end()
+    const auto found = classes_by_path_.find(current);
+    if (found != classes_by_path_.end()
         && !found->second->is_forward_declaration) {
       return found->second;
     }
     const auto alias = class_aliases_.find(current);
     if (alias == class_aliases_.end()) {
-      return found == classes_.end() ? nullptr : found->second;
+      return found == classes_by_path_.end() ? nullptr : found->second;
     }
     const auto target = class_identity(*alias->second);
-    if (!target) {
-      return found == classes_.end() ? nullptr : found->second;
+    const auto declared = target ? classes_.find(*target) : classes_.end();
+    if (declared == classes_.end()) {
+      return found == classes_by_path_.end() ? nullptr : found->second;
     }
-    current = *target;
+    current = declared->second->identity_path;
   }
   return nullptr;
 }
@@ -899,15 +950,15 @@ bool Resolver::check_member_visibility(
       }
       // A nested class sees its enclosing class's members.
       if (!visible
-          && current->canonical_identity.starts_with(
-              match.owner->canonical_identity + "::")) {
+          && current->identity_path.size() > match.owner->identity_path.size()
+          && current->identity_path.starts_with(match.owner->identity_path)) {
         visible = true;
       }
     }
     if (!visible
         && match.property->visibility == SystemVerilogClassVisibility::Local
-        && current->canonical_identity.starts_with(
-            match.owner->canonical_identity + "::")) {
+        && current->identity_path.size() > match.owner->identity_path.size()
+        && current->identity_path.starts_with(match.owner->identity_path)) {
       visible = true;
     }
   }
@@ -1014,13 +1065,13 @@ bool Resolver::class_assignable(
   return false;
 }
 [[nodiscard]] Type Resolver::resolve_alias_type(
-    Type type, std::string lexical_identity) const {
+    Type type, support::ScopedName lexical) const {
+  // The written name (`t`, `C::t`), looked up below each enclosing scope.
+  const auto written = named_type_name(type);
   // A handle type named by its class needs no alias lookup; a typedef name
   // that also carries the class identity may denote an array of handles.
   const auto names_class = [&] {
-    const auto& identity = type.systemverilog_class_declaration;
-    return identity == type.named_type
-        || identity.ends_with("::" + type.named_type);
+    return class_declaration_path(type).ends_with(written);
   };
   if ((class_identity(type) && !type.systemverilog_container
           && names_class())
@@ -1029,22 +1080,35 @@ bool Resolver::class_assignable(
   }
   // A type declared in a base class or an extended interface class is
   // visible in the derived class (IEEE 1800-2017 8.26.3).
-  const auto inherited_alias = [&](const std::string& identity)
+  const auto inherited_alias = [&](const support::ScopedName& identity)
       -> const Type* {
     std::vector<const SystemVerilogClassDeclaration*> pending;
-    std::set<std::string> visited;
+    std::set<support::ScopedName> visited;
     if (const auto* start = find_class(identity)) pending.push_back(start);
     while (!pending.empty()) {
       const auto* current = pending.back();
       pending.pop_back();
-      if (!visited.insert(current->canonical_identity).second) continue;
-      if (current->canonical_identity != identity) {
-        const auto found = class_aliases_.find(
-            current->canonical_identity + "::" + type.named_type);
+      if (!visited.insert(current->identity_path).second) continue;
+      if (current->identity_path != identity) {
+        const auto found =
+            class_aliases_.find(current->identity_path.joined(written));
         if (found != class_aliases_.end()) return found->second;
       }
-      if (const auto* base = find_base_class(*current)) {
-        pending.push_back(base);
+      // The class's own base named by its type parameter (`extends B`) is
+      // the one each specialization binds (IEEE 1800-2023 8.13, 8.25),
+      // never B's default: analysis decides what the name denotes (gate BE
+      // R5 F-BE-06).
+      const bool dependent_base = current->identity_path == identity
+          && current->base
+          && std::ranges::any_of(current->parameters,
+              [&](const ParameterDeclaration& parameter) {
+                return parameter.kind == ParameterKind::Type
+                    && parameter.name == current->base->name;
+              });
+      if (!dependent_base) {
+        if (const auto* base = find_base_class(*current)) {
+          pending.push_back(base);
+        }
       }
       for (const auto& extended : current->extended_interfaces) {
         if (const auto* base = find_class(extended.declaration_identity)) {
@@ -1061,22 +1125,25 @@ bool Resolver::class_assignable(
   };
   // A type parameter of a base class names the type the extends clause
   // binds to it, or its default (IEEE 1800-2017 8.13, 8.25).
-  const auto inherited_parameter = [&](const std::string& identity)
+  const auto inherited_parameter = [&](const support::ScopedName& identity)
       -> std::optional<Type> {
+    // A parameter is named by one identifier.
+    if (written.scoped()) return std::nullopt;
+    const auto& name = written.last();
     const auto* current = find_class(identity);
-    std::set<std::string> visited;
+    std::set<support::ScopedName> visited;
     while (current != nullptr && current->base
-           && visited.insert(current->canonical_identity).second) {
+           && visited.insert(current->identity_path).second) {
       if (std::ranges::any_of(current->parameters,
               [&](const ParameterDeclaration& parameter) {
-                return parameter.name == type.named_type;
+                return parameter.name == name;
               })) {
         return std::nullopt;
       }
       const auto* base = find_base_class(*current);
       if (base == nullptr) return std::nullopt;
       const auto formal = std::ranges::find(
-          base->parameters, type.named_type, &ParameterDeclaration::name);
+          base->parameters, name, &ParameterDeclaration::name);
       if (formal == base->parameters.end()) {
         current = base;
         continue;
@@ -1097,26 +1164,24 @@ bool Resolver::class_assignable(
       if (actual == nullptr) {
         return formal->default_type
             ? std::optional{resolve_alias_type(
-                  *formal->default_type, base->canonical_identity)}
+                  *formal->default_type, base->identity_path)}
             : std::nullopt;
       }
       std::optional<Type> bound = actual->type_actual;
       if (!bound && actual->value.kind == ExpressionKind::Identifier) {
         bound = Type{};
-        bound->named_type = actual->value.text;
+        set_named_type(*bound, expression_scope_path(actual->value));
       }
       if (!bound) return std::nullopt;
       if (class_identity(*bound) || bound->named_type.empty()) return bound;
       // A class or typedef named in the derived class's scope.
-      const auto scope_end = current->canonical_identity.rfind("::");
-      if (scope_end != std::string::npos) {
-        if (const auto* named = find_class(
-                current->canonical_identity.substr(0, scope_end) + "::"
-                + bound->named_type)) {
+      if (current->identity_path.scoped()) {
+        if (const auto* named = find_class(current->identity_path.qualifier()
+                    .joined(named_type_name(*bound)))) {
           return class_type(*named);
         }
       }
-      auto resolved = resolve_alias_type(*bound, current->canonical_identity);
+      auto resolved = resolve_alias_type(*bound, current->identity_path);
       if (!class_identity(resolved)
           && resolved.named_type == bound->named_type) {
         return std::nullopt;
@@ -1126,10 +1191,10 @@ bool Resolver::class_assignable(
     return std::nullopt;
   };
   for (;;) {
-    auto alias = class_aliases_.find(
-        lexical_identity + "::" + type.named_type);
+    if (lexical.empty()) return type;
+    auto alias = class_aliases_.find(lexical.joined(written));
     if (alias == class_aliases_.end()) {
-      if (auto inherited = inherited_parameter(lexical_identity)) {
+      if (auto inherited = inherited_parameter(lexical)) {
         if (type.systemverilog_container) {
           auto& elements = type.systemverilog_container->element_types;
           if (elements.empty()) {
@@ -1141,7 +1206,7 @@ bool Resolver::class_assignable(
         }
         return std::move(*inherited);
       }
-      if (const auto* inherited = inherited_alias(lexical_identity)) {
+      if (const auto* inherited = inherited_alias(lexical)) {
         if (type.systemverilog_container) {
           auto& elements = type.systemverilog_container->element_types;
           if (elements.empty()) {
@@ -1166,13 +1231,14 @@ bool Resolver::class_assignable(
       }
       return *alias->second;
     }
-    const auto separator = lexical_identity.rfind("::");
-    if (separator == std::string::npos) {
+    if (!lexical.scoped()) {
       // A compilation-unit typedef is visible to every unit of its file
-      // (IEEE 1800-2017 3.12.1); its key names the unit package.
+      // (IEEE 1800-2017 3.12.1); its key is the library (the last scope
+      // left) and the typedef's name.
+      if (written.scoped()) return type;
       const Type* unique = nullptr;
       const auto candidates = compilation_unit_aliases_.find(
-          { lexical_identity, type.named_type });
+          { lexical.last(), written.last() });
       if (candidates != compilation_unit_aliases_.end()) {
         if (candidates->second.size() != 1U) return type;
         unique = candidates->second.front();
@@ -1191,7 +1257,7 @@ bool Resolver::class_assignable(
       }
       return *unique;
     }
-    lexical_identity.resize(separator);
+    lexical = lexical.qualifier();
   }
 }
 const Type* Resolver::imported_class_alias(
@@ -1204,8 +1270,8 @@ const Type* Resolver::imported_class_alias(
           || unit.name != import->package) {
         continue;
       }
-      const auto alias = class_aliases_.find(effective_library(unit.library)
-          + "::" + unit.name + "::" + std::string{name});
+      const auto alias = class_aliases_.find(support::ScopedName{
+          {effective_library(unit.library), unit.name, std::string{name}}});
       if (alias == class_aliases_.end() || !class_identity(*alias->second)) {
         continue;
       }
@@ -1248,18 +1314,14 @@ std::optional<Type> Resolver::structure_member_class_type(
   if (class_identity(type)) return std::nullopt;
   const auto* structure = &type;
   if (type.packed_members.empty()) {
-    if (const auto* named = scoped_structure_type(
-            type.named_type.empty() ? type.spelling : type.named_type, scope,
-            class_aliases_, compilation_unit_aliases_)) {
+    if (const auto* named = scoped_structure_type(written_type_name(type),
+            scope, class_aliases_, compilation_unit_aliases_)) {
       structure = named;
     }
   }
   const auto* found = structure_member(*structure, member);
   if (found == nullptr) return std::nullopt;
-  const auto& name = found->nested_types.size() == 1U
-          && !found->nested_types.front().named_type.empty()
-      ? found->nested_types.front().named_type
-      : found->spelling;
+  const auto name = member_type_name(*found);
   if (name.empty()) return std::nullopt;
   const auto classes = resolve_class_name(name, scope);
   if (classes.size() != 1U) return std::nullopt;
@@ -1289,16 +1351,14 @@ std::optional<Type> Resolver::packed_member_type(
 const Type* Resolver::structure_type(
     const Type& type, const Scope& scope) const {
   if (!type.packed_members.empty()) return &type;
-  return scoped_structure_type(
-      type.named_type.empty() ? type.spelling : type.named_type, scope,
+  return scoped_structure_type(written_type_name(type), scope,
       class_aliases_, compilation_unit_aliases_);
 }
 std::optional<Type> Resolver::structure_value_member_type(
     const Type& type, const std::string_view member, const Scope& scope) const {
   const Type* structure = &type;
   if (type.packed_members.empty()) {
-    structure = scoped_structure_type(
-        type.named_type.empty() ? type.spelling : type.named_type, scope,
+    structure = scoped_structure_type(written_type_name(type), scope,
         class_aliases_, compilation_unit_aliases_);
     if (structure == nullptr) return std::nullopt;
   }
@@ -1306,7 +1366,8 @@ std::optional<Type> Resolver::structure_value_member_type(
   if (!result) return std::nullopt;
   // A member of a named structure type has that type's members (7.2, 6.18).
   if (result->packed_members.empty()) {
-    if (const auto* named = scoped_structure_type(result->spelling, scope,
+    if (const auto* named = scoped_structure_type(
+            member_type_name(*structure_member(*structure, member)), scope,
             class_aliases_, compilation_unit_aliases_)) {
       result = *named;
     }
@@ -1314,12 +1375,12 @@ std::optional<Type> Resolver::structure_value_member_type(
   return result;
 }
 [[nodiscard]] Type Resolver::named_type_actual(
-    const std::string_view name, const Scope& scope) const {
+    const support::ScopedName& name, const Scope& scope) const {
   const auto classes = resolve_class_name(name, scope);
   if (classes.size() == 1U) return class_type(*classes.front());
   Type retained;
-  set_systemverilog_type_name(retained, std::string{name});
-  retained.named_type = retained.spelling;
+  set_systemverilog_type_name(retained, support::spelled(name));
+  set_named_type(retained, name);
   return retained;
 }
 void Resolver::resolve_class_scope_constants(
@@ -1327,18 +1388,17 @@ void Resolver::resolve_class_scope_constants(
   // $bits of a class-scoped data type is its width (IEEE 1800-2017 20.6.2).
   const auto* type_operand = expression.systemverilog_type_operand.get();
   if (expression.kind == ExpressionKind::Call && expression.text == "$bits"
-      && ((type_operand != nullptr
-              && type_operand->named_type.find("::") != std::string::npos)
+      && ((type_operand != nullptr && named_type_scoped(*type_operand))
           || (expression.operands.size() == 1U
               && expression.operands.front().kind
                   == ExpressionKind::Identifier
-              && expression.operands.front().text.find("::")
-                  != std::string::npos))) {
+              && expression_scoped(expression.operands.front())))) {
     Type named;
     if (type_operand != nullptr) {
       named = *type_operand;
     } else {
-      named.named_type = expression.operands.front().text;
+      set_named_type(named,
+          expression_scope_path(expression.operands.front()));
       set_systemverilog_type_name(named, named.named_type);
       // `C#(6)::t` keeps its actuals (IEEE 1800-2017 8.25.1).
       if (const auto& selection
@@ -1357,33 +1417,19 @@ void Resolver::resolve_class_scope_constants(
       }
     }
   }
-  // `C::p.a.b`: members of a packed structure class parameter (7.2.1).
-  const auto scope_end = expression.kind == ExpressionKind::Identifier
-      ? expression.text.rfind("::", expression.text.find('.'))
-      : std::string::npos;
-  const auto first_dot = scope_end == std::string::npos
-      ? std::string::npos
-      : expression.text.find('.', scope_end + 2U);
+  // `C::p.a.b`: members of a packed structure class parameter (7.2.1):
+  // the `::` part names the parameter, the members follow it.
   if (expression.kind == ExpressionKind::Identifier
-      && (expression.text.find('.') == std::string::npos
-          || first_dot != std::string::npos)) {
-    const auto name = std::string_view{expression.text}.substr(0U, first_dot);
-    const auto at = name.rfind("::");
-    if (at != std::string::npos && at != 0U) {
-      const auto member = std::string{name.substr(at + 2U)};
+      && expression_scoped(expression)) {
+    const auto name = expression_scope_path(expression);
+    {
+      const auto& member = name.last();
       std::vector<std::string> selected;
-      if (first_dot != std::string::npos) {
-        std::string_view rest{expression.text};
-        rest.remove_prefix(first_dot + 1U);
-        while (!rest.empty()) {
-          const auto next = rest.find('.');
-          selected.emplace_back(rest.substr(0U, next));
-          if (next == std::string_view::npos) break;
-          rest.remove_prefix(next + 1U);
-        }
+      for (std::size_t position = name.size();
+           position < expression.name_components.size(); ++position) {
+        selected.push_back(expression.name_components[position].name);
       }
-      const auto selection = resolve_class_selection(
-          name.substr(0U, at), scope,
+      const auto selection = resolve_class_selection(name.qualifier(), scope,
           expression.systemverilog_class_selection.get());
       if (selection && selection->declaration != nullptr) {
         const auto& owner = *selection->declaration;
@@ -1400,25 +1446,26 @@ void Resolver::resolve_class_scope_constants(
               match.property != nullptr ? match.owner : &owner;
           auto type = match.property != nullptr
               ? resolve_alias_type(match.property->declaration.type,
-                    declaring->canonical_identity)
+                    declaring->identity_path)
               : formal->type;
           if (type.packed_members.empty()) {
             const Scope declared{
                 effective_library(declaring->library),
                 declaring->compilation_unit_identity,
-                declaring->canonical_identity,
+                declaring->identity_path,
                 declaring,
                 {}};
             if (const auto* structure = scoped_structure_type(
-                    type.named_type, declared, class_aliases_,
+                    named_type_name(type), declared, class_aliases_,
               compilation_unit_aliases_)) {
               type = *structure;
             }
           }
           std::vector<Type> selected_types;
           for (const auto& field : selected) {
-            auto field_type = packed_member_type(
-                selected_types.empty() ? type : selected_types.back(), field);
+            const auto& container =
+                selected_types.empty() ? type : selected_types.back();
+            auto field_type = packed_member_type(container, field);
             if (!field_type) break;
             // A member of a named structure type (7.2, 6.18), seen from
             // the declaring class.
@@ -1426,11 +1473,12 @@ void Resolver::resolve_class_scope_constants(
               const Scope declared{
                   effective_library(declaring->library),
                   declaring->compilation_unit_identity,
-                  declaring->canonical_identity,
+                  declaring->identity_path,
                   declaring,
                   {}};
               if (const auto* structure = scoped_structure_type(
-                      field_type->spelling, declared, class_aliases_,
+                      member_type_name(*structure_member(container, field)),
+                      declared, class_aliases_,
               compilation_unit_aliases_)) {
                 field_type = *structure;
               }
@@ -1444,12 +1492,12 @@ void Resolver::resolve_class_scope_constants(
             return;
           }
           const bool specialized
-              = selects_specialization(name.substr(0U, at), *selection);
+              = selects_specialization(name.qualifier(), *selection);
           expression.kind = ExpressionKind::Call;
           mark_expression(expression,
               support::ExpressionMarker::sv_static_property,
-              declaring->canonical_identity + "::" + member,
-              declaring->canonical_identity);
+              support::spelled(declaring->identity_path.child(member)),
+              declaring->canonical_identity, member);
           expression.operands.clear();
           if (specialized) {
             expression.systemverilog_class_owner =
@@ -1476,10 +1524,9 @@ void Resolver::resolve_class_scope_constants(
       && !expression.text.starts_with('$')
       && expression.marker == support::ExpressionMarker::none
       && expression.text.find('.') == std::string::npos) {
-    const auto at = expression.text.rfind("::");
-    if (at != std::string::npos && at != 0U
-        && resolve_class_selection(
-            std::string_view{expression.text}.substr(0U, at), scope,
+    const auto name = expression_scope_path(expression);
+    if (name.scoped()
+        && resolve_class_selection(name.qualifier(), scope,
             expression.systemverilog_class_selection.get())) {
       (void)resolve_expression(expression, scope);
       resolve_class_owner_constants(expression, scope, depth);
@@ -1497,7 +1544,8 @@ void Resolver::resolve_member_sensitivity(
   const auto& name = sensitivity.signal;
   const auto dot = name.find('.');
   if (dot == std::string::npos || dot == 0U || name.front() == '\\'
-      || name.find("::") != std::string::npos
+      || std::ranges::any_of(sensitivity.signal_components,
+             [](const NameComponent& component) { return component.scoped; })
       || sensitivity.expression.valid()) {
     return;
   }
@@ -1511,7 +1559,7 @@ void Resolver::resolve_member_sensitivity(
       || type->systemverilog_virtual_interface
       || type->systemverilog_container
       || (!type->named_type.empty()
-          && !resolve_class_name(type->named_type, scope).empty())) {
+          && !resolve_class_name(named_type_name(*type), scope).empty())) {
     return;
   }
   sensitivity.expression = Expression{
@@ -1575,15 +1623,14 @@ void Resolver::substitute_class_parameter_references(
       && expression.systemverilog_class_selection
       && !expression.systemverilog_class_selection
               ->systemverilog_class_parameter_actuals.empty()) {
-    const auto selected = expression.text.rfind("::");
-    if (selected != std::string::npos) {
-      const auto owner_name = expression.text.substr(0, selected);
-      const auto owners = resolve_class_name(owner_name, scope);
+    const auto name = expression_scope_path(expression);
+    if (name.scoped()) {
+      const auto owners = resolve_class_name(name.qualifier(), scope);
       if (owners.size() == 1U) {
         if (auto value = class_specialization_parameter_value(*owners.front(),
                 expression.systemverilog_class_selection
                     ->systemverilog_class_parameter_actuals,
-                expression.text.substr(selected + 2U), &scope)) {
+                name.last(), &scope)) {
           if (std::ranges::find(active, expression.text) != active.end()) {
             return;
           }
@@ -1601,31 +1648,26 @@ void Resolver::substitute_class_parameter_references(
   // `CFG::member` through `typedef C#(5) CFG;` (IEEE 1800-2017 8.25.1).
   if (expression.kind == ExpressionKind::Identifier
       && !expression.systemverilog_class_selection) {
-    const auto selected = expression.text.rfind("::");
-    if (selected != std::string::npos && selected != 0U
-        && expression.text.find("::") == selected) {
-      const auto alias_name = expression.text.substr(0, selected);
+    const auto name = expression_scope_path(expression);
+    if (name.size() == 2U) {
+      const auto alias_name = name.qualifier();
       const Type* alias{};
-      for (std::string lexical = scope.lexical_identity;;) {
-        if (const auto found = class_aliases_.find(
-                lexical + "::" + alias_name);
+      for (auto lexical = scope.lexical_path; !lexical.empty();
+           lexical = lexical.qualifier()) {
+        if (const auto found = class_aliases_.find(lexical.joined(alias_name));
             found != class_aliases_.end()) {
           alias = found->second;
           break;
         }
-        const auto parent = lexical.rfind("::");
-        if (parent == std::string::npos) break;
-        lexical.resize(parent);
       }
       const auto* const actuals = alias != nullptr
           ? class_specialization_actuals(*alias)
           : nullptr;
       if (actuals != nullptr) {
-        const auto owners = resolve_class_name(alias->spelling, scope);
+        const auto owners = resolve_class_name(written_type_name(*alias), scope);
         if (owners.size() == 1U) {
           if (auto value = class_specialization_parameter_value(
-                  *owners.front(), *actuals,
-                  expression.text.substr(selected + 2U), &scope)) {
+                  *owners.front(), *actuals, name.last(), &scope)) {
             if (std::ranges::find(active, expression.text) != active.end()) {
               return;
             }
@@ -1645,7 +1687,21 @@ void Resolver::substitute_class_parameter_references(
     substitute_class_parameter_references(operand, scope, active);
   }
 }
+void Resolver::add_class_alias(support::ScopedName path, const Type& type) {
+  const auto name = path.last();
+  const auto [entry, inserted] = class_aliases_.try_emplace(std::move(path));
+  if (!inserted && entry->second != nullptr
+      && entry->second->systemverilog_container) {
+    auto& named = container_aliases_by_name_[name];
+    std::erase(named, entry->second);
+  }
+  entry->second = &type;
+  if (type.systemverilog_container) {
+    container_aliases_by_name_[name].push_back(&type);
+  }
+}
 std::string Resolver::class_selection_spelling(const Type& selection) {
+  // Display and identity text only: no reader takes it apart.
   auto spelling = selection.named_type + "#(";
   bool first = true;
   for (const auto& actual : selection.systemverilog_class_parameter_actuals) {
@@ -1678,15 +1734,14 @@ Resolver::class_specialization_actuals(const Type& type) {
 }
 std::optional<Expression> Resolver::class_scoped_parameter_value(
     const Type& type, const Scope& scope) const {
-  const auto selected = type.named_type.rfind("::");
-  if (selected == std::string::npos) return std::nullopt;
+  const auto name = named_type_name(type);
+  if (!name.scoped()) return std::nullopt;
   const auto* const actuals = class_specialization_actuals(type);
   if (actuals == nullptr) return std::nullopt;
-  const auto owners = resolve_class_name(
-      type.named_type.substr(0, selected), scope);
+  const auto owners = resolve_class_name(name.qualifier(), scope);
   if (owners.size() != 1U) return std::nullopt;
   return class_specialization_parameter_value(*owners.front(), *actuals,
-      type.named_type.substr(selected + 2U), &scope);
+      name.last(), &scope);
 }
 std::optional<Expression> Resolver::class_specialization_parameter_value(
     const SystemVerilogClassDeclaration& owner,
@@ -1710,8 +1765,7 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
         }
         return value;
       }
-      if (named.named_type.empty()
-          || named.named_type.find("::") != std::string::npos) {
+      if (named.named_type.empty() || named_type_scoped(named)) {
         return std::nullopt;
       }
       return Expression{ExpressionKind::Identifier, named.named_type, {},
@@ -1722,15 +1776,15 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
     if (value.kind == ExpressionKind::Identifier
         && value.systemverilog_class_selection) {
       const auto& selection = *value.systemverilog_class_selection;
-      const auto separator = value.text.rfind("::");
-      if (scope == nullptr || separator == std::string::npos) {
+      const auto name = expression_scope_path(value);
+      if (scope == nullptr || !name.scoped()) {
         return std::nullopt;
       }
-      const auto owners = resolve_class_name(selection.named_type, *scope);
+      const auto owners =
+          resolve_class_name(named_type_name(selection), *scope);
       if (owners.size() != 1U) return std::nullopt;
       auto nested = class_specialization_parameter_value(*owners.front(),
-          selection.systemverilog_class_parameter_actuals,
-          std::string_view{value.text}.substr(separator + 2U), scope);
+          selection.systemverilog_class_parameter_actuals, name.last(), scope);
       if (!nested || !nested->operands.empty()
           || (nested->kind != ExpressionKind::IntegerLiteral
               && nested->kind != ExpressionKind::LogicLiteral)) {
@@ -1811,12 +1865,12 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
     }
     // A sibling local parameter already resolved to the class's static
     // property (`C::base` of a static property read) names it again.
-    const auto static_prefix = owner.canonical_identity + "::";
     if (value.kind == ExpressionKind::Call && value.operands.empty()
         && value.marker == support::ExpressionMarker::sv_static_property
-        && value.marker_argument.starts_with(static_prefix)) {
+        && value.marker_owner == owner.canonical_identity
+        && !value.marker_member.empty()) {
       value = Expression{ExpressionKind::Identifier,
-          value.marker_argument.substr(static_prefix.size()), {}, value.span};
+          value.marker_member, {}, value.span};
     }
     // `$bits(t)` of a typedef of the class body (`typedef logic [a-1:0]
     // t`) is the typedef's width under this specialization's parameters
@@ -1868,22 +1922,20 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
     // specialization's parameters and name the specialization whose
     // parameter is read (IEEE 1800-2023 8.25.1); inlined outside the
     // class, the typedef name would not resolve.
-    if (const auto separator = value.text.find("::");
+    if (const auto written = expression_scope_path(value);
         value.kind == ExpressionKind::Identifier && scope != nullptr
-        && separator != std::string::npos
-        && value.text.find("::", separator + 2U) == std::string::npos
-        && !value.systemverilog_class_selection
-        && value.text.find('.') > separator) {
+        && written.size() == 2U && !value.systemverilog_class_selection) {
       const auto alias = std::ranges::find_if(owner.type_aliases,
           [&](const auto& candidate) {
-            return candidate.name
-                == std::string_view{value.text}.substr(0U, separator);
+            return candidate.name == written.first();
           });
       if (alias != owner.type_aliases.end()) {
         const auto& type = alias->type;
-        const auto& base = type.systemverilog_class_name.empty()
-            ? type.named_type : type.systemverilog_class_name;
-        if (base.empty()) return std::nullopt;
+        const auto base_path = type.systemverilog_class_name.empty()
+            ? named_type_name(type)
+            : support::scoped_name(type.systemverilog_class_name);
+        if (base_path.empty()) return std::nullopt;
+        const auto base = support::spelled(base_path);
         const auto fold = [](const auto& fold_self, const Expression& folded)
             -> std::optional<std::int64_t> {
           if (folded.kind == ExpressionKind::IntegerLiteral
@@ -1910,7 +1962,7 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
         };
         std::string specialization = base + "#(";
         auto selection = std::make_shared<Type>();
-        selection->named_type = base;
+        set_named_type(*selection, base_path);
         bool first = true;
         for (const auto& actual : type.systemverilog_class_parameter_actuals) {
           if (actual.type_actual) return std::nullopt;
@@ -1929,17 +1981,30 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
               std::to_string(*folded), {}, actual.value.span};
         }
         specialization += ")";
-        const auto owners = resolve_class_name(base, *scope);
+        const auto owners = resolve_class_name(base_path, *scope);
         if (owners.size() != 1U) return std::nullopt;
-        const auto member = value.text.substr(separator + 2U);
-        if (member.find('.') == std::string::npos) {
+        const auto& member = written.last();
+        if (value.name_components.size() <= written.size()) {
           return class_specialization_parameter_value(*owners.front(),
               selection->systemverilog_class_parameter_actuals, member, scope);
         }
         // `inner::p.a`: the member of a structure constant is selected
         // through the specialization the typedef names.
         selection->spelling = specialization;
-        value.text = specialization + "::" + member;
+        std::vector<NameComponent> components;
+        for (std::size_t position = 0U; position < base_path.size();
+             ++position) {
+          components.push_back({base_path.components[position], position != 0U});
+        }
+        components.push_back({member, true});
+        std::string text = specialization + "::" + member;
+        for (std::size_t position = written.size();
+             position < value.name_components.size(); ++position) {
+          components.push_back(value.name_components[position]);
+          text += "." + value.name_components[position].name;
+        }
+        value.text = std::move(text);
+        value.name_components.assign(components.begin(), components.end());
         value.systemverilog_class_selection = std::move(selection);
         return value;
       }
@@ -2046,38 +2111,24 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
   return substitute(substitute, selected->default_value, 0U);
 }
 [[nodiscard]] std::optional<ClassSelection> Resolver::resolve_class_selection(
-    const std::string_view spelling, const Scope& scope,
+    const support::ScopedName& name, const Scope& scope,
     const Type* parsed) const {
-  auto selection = resolve_own_class_selection(spelling, scope, parsed);
+  auto selection = resolve_own_class_selection(name, scope, parsed);
   if (!selection) return selection;
   // A class nested in a parameterized class is selected through a
   // specialization of the enclosing class (`baz#(bar_e)::Inner1`, IEEE
   // 1800-2017 8.23, 8.25.1); its actuals bind the enclosing formals, by
   // name.
-  std::size_t depth{};
-  std::optional<std::size_t> cut;
-  for (std::size_t index = 0; index + 1U < spelling.size(); ++index) {
-    if (spelling[index] == '(') ++depth;
-    else if (spelling[index] == ')' && depth != 0U) --depth;
-    else if (depth == 0U && spelling[index] == ':'
-             && spelling[index + 1U] == ':') {
-      cut = index;
-      ++index;
-    }
-  }
-  if (!cut) return selection;
-  const auto prefix = spelling.substr(0U, *cut);
+  if (!name.scoped()) return selection;
+  const auto prefix = name.qualifier();
   // The prefix's own specialization, as the parser read it.
-  const Type* prefix_parsed = parsed;
-  while (prefix_parsed != nullptr && prefix_parsed->spelling != prefix) {
-    prefix_parsed = prefix_parsed->systemverilog_class_enclosing_selection.get();
-  }
+  const Type* prefix_parsed =
+      parsed_selection_link(parsed, prefix.size());
   if (prefix_parsed == nullptr) return selection;
   const auto owner = resolve_class_selection(prefix, scope, prefix_parsed);
   if (!owner
-      || owner->declaration->canonical_identity + "::"
-              + selection->declaration->name
-          != selection->declaration->canonical_identity) {
+      || owner->declaration->identity_path.child(selection->declaration->name)
+          != selection->declaration->identity_path) {
     return selection;
   }
   auto& actuals = selection->type.systemverilog_class_parameter_actuals;
@@ -2099,87 +2150,83 @@ std::optional<Expression> Resolver::class_specialization_parameter_value(
   return selection;
 }
 bool Resolver::selects_specialization(
-    const std::string_view spelling, const ClassSelection& selection) {
+    const support::ScopedName& name, const ClassSelection& selection) {
   if (!selection.type.systemverilog_class_parameter_actuals.empty()
       || selection.written_specialization) {
     return true;
   }
   // `typedef C T; T::m` names the default specialization (8.25.1).
-  const auto separator = spelling.rfind("::");
-  const auto name = separator == std::string_view::npos
-      ? spelling : spelling.substr(separator + 2U);
-  return selection.declaration == nullptr
-      || name != selection.declaration->name;
+  return selection.declaration == nullptr || name.empty()
+      || name.last() != selection.declaration->name;
 }
 [[nodiscard]] std::optional<ClassSelection>
 Resolver::resolve_own_class_selection(
-    const std::string_view spelling, const Scope& scope,
+    const support::ScopedName& written, const Scope& scope,
     const Type* parsed) const {
-  const auto declarations = resolve_class_name(spelling, scope);
+  const auto declarations = resolve_class_name(written, scope);
   if (declarations.size() != 1U) return std::nullopt;
   ClassSelection selection{
       declarations.front(), class_type(*declarations.front())};
 
   // A typedef of a specialization (`C::T`, `P::T` or `T`) supplies its
   // parameter values (IEEE 1800-2017 8.25.1).
-  // Whether the parser read a `#(...)` within `text`, a prefix of this
-  // selection's scope chain.
-  const auto specialized_within = [&](const std::string_view text) {
+  // Whether the parser read a `#(...)` after one of the first `count`
+  // identifiers of this selection's scope chain.
+  const auto specialized_within = [&](const std::size_t count) {
     for (const Type* link = parsed; link != nullptr;
          link = link->systemverilog_class_enclosing_selection.get()) {
-      if (!link->spelling.empty() && text.starts_with(link->spelling)) {
+      if (selection_link_size(*link) <= count) {
         return true;
       }
     }
     return false;
   };
-  selection.written_specialization = specialized_within(spelling);
-  const auto selected = spelling.rfind("::");
+  selection.written_specialization = specialized_within(written.size());
   std::optional<Type> alias_type;
-  if (!selection.written_specialization
-      && selected == std::string_view::npos) {
+  if (!selection.written_specialization && !written.scoped()) {
     Type named;
-    named.named_type = std::string{spelling};
-    if (const auto local = scope.aliases.find(spelling);
+    set_named_type(named, written);
+    if (const auto local = scope.aliases.find(written.last());
         local != scope.aliases.end()) {
       if (!local->second->systemverilog_class_parameter_actuals.empty()) {
         alias_type = *local->second;
       }
-    } else if (auto resolved = resolve_alias_type(
-                   named, scope.lexical_identity);
+    } else if (auto resolved = resolve_alias_type(named, scope.lexical_path);
         !resolved.systemverilog_class_parameter_actuals.empty()) {
       alias_type = std::move(resolved);
-    } else if (const auto* imported = imported_class_alias(spelling, scope);
+    } else if (const auto* imported =
+                   imported_class_alias(written.last(), scope);
         imported != nullptr
         && !imported->systemverilog_class_parameter_actuals.empty()) {
       // A typedef made visible by a package import (26.3).
       alias_type = *imported;
     }
-  } else if (selected != std::string_view::npos) {
-    const auto owner = spelling.substr(0, selected);
-    const auto name = std::string{spelling.substr(selected + 2U)};
+  } else if (written.scoped()) {
+    const auto owner = written.qualifier();
+    const auto& name = written.last();
     const auto owners = resolve_class_name(owner, scope);
     // `typedef C#(7) T; T::m` names the member through the specialization
     // the typedef denotes, so the member type binds C's parameters to the
     // typedef's actuals (IEEE 1800-2023 6.18, 8.25.1). T is looked up in the
     // scope as any type name is.
-    if (owners.size() == 1U && !specialized_within(owner)) {
+    if (owners.size() == 1U && !specialized_within(owner.size())) {
       Type named;
-      named.named_type = std::string{owner};
-      const auto local = scope.aliases.find(owner);
+      set_named_type(named, owner);
+      const auto local = owner.scoped() ? scope.aliases.end()
+                                        : scope.aliases.find(owner.last());
       const auto typedef_type = local != scope.aliases.end()
-          ? *local->second : resolve_alias_type(named, scope.lexical_identity);
+          ? *local->second : resolve_alias_type(named, scope.lexical_path);
       if (class_identity(typedef_type)
           && !typedef_type.systemverilog_class_parameter_actuals.empty()) {
         Type scoped;
-        scoped.named_type = owners.front()->canonical_identity + "::" + name;
+        set_named_type(scoped, owners.front()->identity_path.child(name));
         scoped.systemverilog_class_parameter_actuals
             = typedef_type.systemverilog_class_parameter_actuals;
         if (owners.front()->parameters.empty()) {
           alias_type = resolve_class_scoped_type(scoped, scope);
         } else {
           // Named as written (`T::t`), the typedef T's actuals beside it.
-          scoped.named_type = std::string{spelling};
+          set_named_type(scoped, written);
           set_systemverilog_type_name(scoped, scoped.named_type);
           selection.through_typedef = std::move(scoped);
         }
@@ -2189,22 +2236,18 @@ Resolver::resolve_own_class_selection(
     // there, so the typedef's type binds C's parameters to those actuals,
     // as for a typedef of the specialization above (IEEE 1800-2023 6.18,
     // 8.25.1).
-    if (!alias_type && owners.size() == 1U && specialized_within(owner)
-        && class_aliases_.contains(
-            owners.front()->canonical_identity + "::" + name)) {
-      const Type* written = parsed;
-      while (written != nullptr && written->spelling != owner) {
-        written = written->systemverilog_class_enclosing_selection.get();
-      }
-      const auto specialization = written == nullptr
+    if (!alias_type && owners.size() == 1U && specialized_within(owner.size())
+        && class_aliases_.contains(owners.front()->identity_path.child(name))) {
+      const Type* owner_parsed = parsed_selection_link(parsed, owner.size());
+      const auto specialization = owner_parsed == nullptr
           ? std::optional<ClassSelection>{}
-          : resolve_class_selection(owner, scope, written);
+          : resolve_class_selection(owner, scope, owner_parsed);
       if (specialization
           && specialization->declaration == owners.front()
           && !specialization->type.systemverilog_class_parameter_actuals
                   .empty()) {
         Type scoped;
-        scoped.named_type = owners.front()->canonical_identity + "::" + name;
+        set_named_type(scoped, owners.front()->identity_path.child(name));
         scoped.systemverilog_class_parameter_actuals
             = specialization->type.systemverilog_class_parameter_actuals;
         if (owners.front()->parameters.empty()) {
@@ -2213,26 +2256,25 @@ Resolver::resolve_own_class_selection(
           // Named as written (`C::t`, C's actuals beside it), as a
           // declaration of that type is, so that analysis binds its
           // typedef and qualifier class in this scope.
-          scoped.named_type = written->named_type + "::" + name;
+          set_named_type(scoped, named_type_name(*owner_parsed).child(name));
           set_systemverilog_type_name(scoped, scoped.named_type);
           selection.through_typedef = std::move(scoped);
         }
       }
     }
     if (selection.through_typedef) return selection;
-    if (alias_type || specialized_within(owner)) {
+    if (alias_type || specialized_within(owner.size())) {
     } else if (owners.size() == 1U) {
       if (const auto alias = class_aliases_.find(
-              owners.front()->canonical_identity + "::" + name);
+              owners.front()->identity_path.child(name));
           alias != class_aliases_.end()) {
         alias_type = *alias->second;
       }
-    } else if (owner.find("::") == std::string_view::npos) {
+    } else if (!owner.scoped()) {
       for (const auto& unit : design_.units) {
-        if (unit.name != owner) continue;
-        if (const auto alias = class_aliases_.find(
-                effective_library(unit.library) + "::" + unit.name + "::"
-                + name);
+        if (unit.name != owner.last()) continue;
+        if (const auto alias = class_aliases_.find(support::ScopedName{
+                {effective_library(unit.library), unit.name, name}});
             alias != class_aliases_.end()) {
           alias_type = *alias->second;
           break;
@@ -2252,7 +2294,7 @@ Resolver::resolve_own_class_selection(
   // Actuals the parser kept as expressions and types bind as such, also
   // when they name enclosing parameters (`R#(logic [W-1:0])`, `R#(P#(T))`,
   // IEEE 1800-2017 8.25.1).
-  if (parsed != nullptr && parsed->spelling == spelling
+  if (parsed != nullptr && selection_link_size(*parsed) == written.size()
       && !parsed->systemverilog_class_parameter_actuals.empty()) {
     std::size_t next_positional{};
     for (const auto& actual : parsed->systemverilog_class_parameter_actuals) {
@@ -2285,14 +2327,15 @@ Resolver::resolve_own_class_selection(
           substitute_class_parameter_references(retained.value, scope);
         } else {
           retained.value = Expression{ExpressionKind::Identifier,
-              retained.type_actual->named_type, {}, actual.span};
+              {}, {}, actual.span};
+          set_expression_scoped_name(
+              retained.value, named_type_name(*retained.type_actual));
           // `D#(D#(9)::v)` keeps the inner specialization's actuals.
           if (!retained.type_actual->systemverilog_class_parameter_actuals
                    .empty()) {
             auto owner_type = *retained.type_actual;
-            if (const auto cut = owner_type.named_type.rfind("::");
-                cut != std::string::npos) {
-              owner_type.named_type.resize(cut);
+            if (named_type_scoped(owner_type)) {
+              set_named_type(owner_type, named_type_name(owner_type).qualifier());
             }
             set_systemverilog_type_name(owner_type, owner_type.named_type);
             retained.value.systemverilog_class_selection
@@ -2360,7 +2403,7 @@ void Resolver::resolve_class_scoped_members(
   const auto outer_container = type.systemverilog_container;
   if (type.systemverilog_class_declaration.empty()
       && !type.named_type.empty()) {
-    const auto declarations = resolve_class_name(type.named_type, scope);
+    const auto declarations = resolve_class_name(named_type_name(type), scope);
     if (declarations.size() == 1U) {
       type = class_type(*declarations.front());
       if (outer_container) type.systemverilog_container = outer_container;
@@ -2405,7 +2448,7 @@ void Resolver::normalize_selection_actuals(
         && actual.value.valid()) {
       // A name the parser read as a value names a type here (8.25).
       actual.type_actual = std::make_shared<Type>(
-          named_type_actual(actual.value.text, scope));
+          named_type_actual(expression_scope_path(actual.value), scope));
     } else if (actual.type_actual) {
       auto resolved = *actual.type_actual;
       // A virtual interface type (`C#(virtual I)`) names the interface,
@@ -2413,7 +2456,8 @@ void Resolver::normalize_selection_actuals(
       if (resolved.systemverilog_class_declaration.empty()
           && !resolved.named_type.empty()
           && !resolved.systemverilog_virtual_interface) {
-        resolved = named_type_actual(actual.type_actual->named_type, scope);
+        resolved = named_type_actual(
+            named_type_name(*actual.type_actual), scope);
       } else if (parsed && resolved.named_type.empty()
           && !resolved.packed_range_expression
           && resolved.systemverilog_packed_dimensions.empty()
@@ -2461,16 +2505,30 @@ void Resolver::normalize_selection_actuals(
 }
 void Resolver::anchor_alias_actuals(
     std::vector<SystemVerilogClassTypeActual>& actuals,
-    const std::string_view declaring) const {
+    const support::ScopedName& declaring) const {
   const auto package = package_parameters_.find(declaring);
   if (package == package_parameters_.end()) return;
+  // `P` or `P.m` naming a value parameter of the declaring package becomes
+  // `pkg::P` (`pkg::P.m`): text and components alike.
   const auto qualify = [&](const auto& self, Expression& expression) -> void {
     if (expression.kind == ExpressionKind::Identifier) {
-      if (expression.text.find("::") != std::string::npos) return;
-      const auto root = std::string_view{expression.text}.substr(
-          0U, expression.text.find('.'));
+      if (expression_scoped(expression)) return;
+      const auto& root = expression.name_components.empty()
+          ? expression.text : expression.name_components.front().name;
       if (package->second.values.contains(root)) {
+        std::vector<NameComponent> components{{package->second.name, false}};
+        if (expression.name_components.empty()) {
+          components.push_back({expression.text, true});
+        } else {
+          for (std::size_t position = 0U;
+               position < expression.name_components.size(); ++position) {
+            auto component = expression.name_components[position];
+            if (position == 0U) component.scoped = true;
+            components.push_back(std::move(component));
+          }
+        }
         expression.text = package->second.name + "::" + expression.text;
+        expression.name_components.assign(components.begin(), components.end());
       }
       return;
     }
@@ -2484,39 +2542,35 @@ void Resolver::anchor_alias_actuals(
 // in `scope` names (`typedef C#(8) c8_t`); none when it names none.
 [[nodiscard]] std::vector<SystemVerilogClassTypeActual>
 Resolver::typedef_specialization_actuals(
-    const std::string_view owner_name, const Scope& scope) const {
+    const support::ScopedName& owner_name, const Scope& scope) const {
+  if (owner_name.empty()) return {};
   // A typedef of an enclosing scope or a package (`pkg::c_t`), by its
   // lexical name.
-  std::string lexical = scope.lexical_identity;
-  for (;;) {
-    const auto owner_alias =
-        class_aliases_.find(lexical + "::" + std::string{owner_name});
+  for (auto lexical = scope.lexical_path; !lexical.empty();
+       lexical = lexical.qualifier()) {
+    const auto owner_alias = class_aliases_.find(lexical.joined(owner_name));
     if (owner_alias != class_aliases_.end()) {
       auto actuals =
           owner_alias->second->systemverilog_class_parameter_actuals;
-      anchor_alias_actuals(actuals,
-          std::string_view{owner_alias->first}.substr(
-              0U, owner_alias->first.rfind("::")));
+      anchor_alias_actuals(actuals, owner_alias->first.qualifier());
       return actuals;
     }
-    const auto parent = lexical.rfind("::");
-    if (parent == std::string::npos) break;
-    lexical.resize(parent);
   }
   // Else found as any type name is: local, of the compilation unit, or made
   // visible by a package import (3.12.1, 26.3).
+  if (owner_name.scoped()) return {};
   Type named;
-  named.named_type = std::string{owner_name};
-  if (const auto local = scope.aliases.find(owner_name);
+  set_named_type(named, owner_name);
+  if (const auto local = scope.aliases.find(owner_name.last());
       local != scope.aliases.end()) {
     return local->second->systemverilog_class_parameter_actuals;
   }
-  if (auto resolved = resolve_alias_type(named, scope.lexical_identity);
+  if (auto resolved = resolve_alias_type(named, scope.lexical_path);
       class_identity(resolved)
       && !resolved.systemverilog_class_parameter_actuals.empty()) {
     return resolved.systemverilog_class_parameter_actuals;
   }
-  if (const auto* imported = imported_class_alias(owner_name, scope)) {
+  if (const auto* imported = imported_class_alias(owner_name.last(), scope)) {
     return imported->systemverilog_class_parameter_actuals;
   }
   return {};
@@ -2546,10 +2600,9 @@ Resolver::typedef_specialization_actuals(
     const Type& type, const Scope& scope) const {
   // `C::t` or `C #(...)::t`: a type declared in a class, specialized by the
   // selected class actuals (IEEE 1800-2017 8.25.1).
-  const auto separator = type.named_type.rfind("::");
-  if (separator == std::string::npos || separator == 0U) return std::nullopt;
-  const auto owners = resolve_class_name(
-      std::string_view{type.named_type}.substr(0U, separator), scope);
+  const auto written = named_type_name(type);
+  if (!written.scoped()) return std::nullopt;
+  const auto owners = resolve_class_name(written.qualifier(), scope);
   if (owners.size() != 1U) return std::nullopt;
   // A typedef selected through a parameterized class (`C#(8)::t`,
   // `c8_t::t`, `C::t`) names the type in a specialization the semantic
@@ -2562,38 +2615,37 @@ Resolver::typedef_specialization_actuals(
     if (!type.systemverilog_class_parameter_actuals.empty()) {
       return std::nullopt;
     }
-    auto actuals = typedef_specialization_actuals(
-        std::string_view{type.named_type}.substr(0U, separator), scope);
+    auto actuals = typedef_specialization_actuals(written.qualifier(), scope);
     if (actuals.empty()) return std::nullopt;
     auto selected = type;
     selected.systemverilog_class_parameter_actuals = std::move(actuals);
     return selected;
   }
-  const auto leaf = type.named_type.substr(separator + 2U);
-  const auto alias = class_aliases_.find(
-      owners.front()->canonical_identity + "::" + leaf);
+  const auto& leaf = written.last();
+  const auto alias =
+      class_aliases_.find(owners.front()->identity_path.child(leaf));
   if (alias == class_aliases_.end()) {
     // A nested class, possibly inherited from a base (`Derived::Inner`).
-    if (find_class(owners.front()->canonical_identity + "::" + leaf)) {
+    if (find_class(owners.front()->identity_path.child(leaf))) {
       return std::nullopt;
     }
     // A typedef a base class declares (IEEE 1800-2023 8.13); one a
     // parameterized base declares is in the base specialization the
     // extends clause selects, which the semantic resolver selects.
-    std::set<std::string> visited;
+    std::set<support::ScopedName> visited;
     for (const auto* current = owners.front();
-         current->base && visited.insert(current->canonical_identity).second;) {
+         current->base && visited.insert(current->identity_path).second;) {
       const auto* base = find_base_class(*current);
       if (base == nullptr) break;
       if (!base->parameters.empty()) return std::nullopt;
       const auto base_alias =
-          class_aliases_.find(base->canonical_identity + "::" + leaf);
+          class_aliases_.find(base->identity_path.child(leaf));
       if (base_alias != class_aliases_.end()) {
         return class_alias_type(type, *base_alias->second);
       }
       current = base;
     }
-    const auto nested = resolve_class_name(type.named_type, scope);
+    const auto nested = resolve_class_name(written, scope);
     if (nested.size() != 1U) return std::nullopt;
     auto resolved = class_type(*nested.front());
     resolved.systemverilog_container = type.systemverilog_container;
@@ -2607,7 +2659,7 @@ Resolver::typedef_specialization_actuals(
   // its literals and methods (6.19.5), not an anonymous copy whose hidden
   // typedef is visible only in the class (F-K-SV49).
   if (resolved.named_type.empty() && !resolved.enumeration_literals.empty()) {
-    resolved.named_type = type.named_type;
+    set_named_type(resolved, named_type_name(type));
     resolved.named_type_span = type.named_type_span;
     resolved.systemverilog_type_scope = type.systemverilog_type_scope;
     resolved.systemverilog_source_order = type.systemverilog_source_order;
@@ -2727,59 +2779,37 @@ Resolver::typedef_specialization_actuals(
 }
 [[nodiscard]] std::vector<const SystemVerilogClassDeclaration*>
 Resolver::resolve_class_name(
-    const std::string_view spelling, const Scope& scope) const {
-  std::string normalized;
-  normalized.reserve(spelling.size());
-  for (std::size_t index = 0; index < spelling.size();) {
-    if (spelling[index] != '#') {
-      normalized.push_back(spelling[index++]);
-      continue;
-    }
-    ++index;
-    while (index < spelling.size()
-           && std::isspace(
-               static_cast<unsigned char>(spelling[index]))) {
-      ++index;
-    }
-    if (index >= spelling.size() || spelling[index] != '(') {
-      continue;
-    }
-    std::size_t depth = 1U;
-    ++index;
-    while (index < spelling.size() && depth != 0U) {
-      if (spelling[index] == '(') {
-        ++depth;
-      } else if (spelling[index] == ')') {
-        --depth;
-      }
-      ++index;
-    }
-  }
+    const support::ScopedName& name, const Scope& scope) const {
+  // The written identifiers (`C`, `p::C`, `C::D`); a specialization's
+  // actuals are not part of the name (IEEE 1800-2023 8.25.1).
+  if (name.empty()) return {};
   std::vector<const SystemVerilogClassDeclaration*> matches;
   const auto append = [&](const auto& predicate) {
-    for (const auto& [identity, declaration] : classes_) {
+    for (const auto& [identity, declaration] : classes_by_path_) {
       if (predicate(identity, *declaration)
           && std::ranges::find(matches, declaration) == matches.end()) {
         matches.push_back(declaration);
       }
     }
   };
-  if (const auto exact = find_class(normalized)) return {exact};
+  if (const auto exact = find_class(name)) return {exact};
   // A typedef of a class declared in an enclosing block.
-  if (const auto alias = scope.aliases.find(normalized);
-      alias != scope.aliases.end()) {
-    if (const auto identity = class_identity(*alias->second)) {
-      if (const auto declaration = find_class(*identity)) return {declaration};
+  if (!name.scoped()) {
+    if (const auto alias = scope.aliases.find(name.last());
+        alias != scope.aliases.end()) {
+      if (const auto identity = class_identity(*alias->second)) {
+        if (const auto declaration = find_class(*identity)) {
+          return {declaration};
+        }
+      }
     }
   }
-  if (const auto selected = normalized.rfind("::");
-      selected != std::string::npos) {
-    const auto owners = resolve_class_name(
-        std::string_view{normalized}.substr(0, selected), scope);
-    const auto alias_name = normalized.substr(selected + 2U);
+  if (name.scoped()) {
+    const auto owners = resolve_class_name(name.qualifier(), scope);
+    const auto& alias_name = name.last();
     for (const auto* owner : owners) {
-      const auto alias = class_aliases_.find(
-          owner->canonical_identity + "::" + alias_name);
+      const auto alias =
+          class_aliases_.find(owner->identity_path.child(alias_name));
       if (alias == class_aliases_.end()) {
         continue;
       }
@@ -2794,18 +2824,18 @@ Resolver::resolve_class_name(
     // from a base class (IEEE 1800-2017 8.13, 8.23).
     if (matches.empty()) {
       for (const auto* owner : owners) {
-        std::set<std::string> visited;
+        std::set<support::ScopedName> visited;
         for (auto base = find_base_class(*owner);
              base != nullptr && matches.empty()
-             && visited.insert(base->canonical_identity).second;
+             && visited.insert(base->identity_path).second;
              base = find_base_class(*base)) {
-          if (const auto nested = find_class(
-                  base->canonical_identity + "::" + alias_name)) {
+          if (const auto nested =
+                  find_class(base->identity_path.child(alias_name))) {
             matches.push_back(nested);
             break;
           }
-          const auto alias = class_aliases_.find(
-              base->canonical_identity + "::" + alias_name);
+          const auto alias =
+              class_aliases_.find(base->identity_path.child(alias_name));
           if (alias != class_aliases_.end()) {
             if (const auto identity = class_identity(*alias->second)) {
               if (const auto declaration = find_class(*identity)) {
@@ -2826,74 +2856,68 @@ Resolver::resolve_class_name(
       return matches;
     }
   }
-  std::string lexical = scope.lexical_identity;
-  for (;;) {
-    if (const auto direct = find_class(
-            lexical + "::" + normalized)) {
+  // The enclosing scopes, innermost first.
+  for (auto lexical = scope.lexical_path; !lexical.empty();
+       lexical = lexical.qualifier()) {
+    if (const auto direct = find_class(lexical.joined(name))) {
       return {direct};
     }
-    const auto separator = lexical.rfind("::");
-    if (separator == std::string::npos) break;
-    lexical.resize(separator);
   }
   // A nested class inherited from a base class (IEEE 1800-2017 8.13, 8.23).
-  if (normalized.find("::") == std::string::npos) {
-    for (lexical = scope.lexical_identity;;) {
+  if (!name.scoped()) {
+    for (auto lexical = scope.lexical_path; !lexical.empty();
+         lexical = lexical.qualifier()) {
       if (const auto* owner = find_class(lexical)) {
-        std::set<std::string> visited;
+        std::set<support::ScopedName> visited;
         for (auto base = find_base_class(*owner);
              base != nullptr
-             && visited.insert(base->canonical_identity).second;
+             && visited.insert(base->identity_path).second;
              base = find_base_class(*base)) {
-          if (const auto nested = find_class(
-                  base->canonical_identity + "::" + normalized)) {
+          if (const auto nested =
+                  find_class(base->identity_path.joined(name))) {
             return {nested};
           }
         }
       }
-      const auto separator = lexical.rfind("::");
-      if (separator == std::string::npos) break;
-      lexical.resize(separator);
     }
   }
   // A class made visible by a package import (IEEE 1800-2017 26.3).
-  if (normalized.find("::") == std::string::npos) {
-    append([&](const std::string& identity, const auto& declaration) {
-      return declaration.name == normalized
+  if (!name.scoped()) {
+    append([&](const support::ScopedName& identity, const auto& declaration) {
+      return declaration.name == name.last()
           && std::ranges::any_of(scope.imports, [&](const auto* import) {
-               return (import->name.empty() || import->name == normalized)
-                   && identity.ends_with(
-                       "::" + import->package + "::" + normalized);
+               return (import->name.empty() || import->name == name.last())
+                   && identity.scoped()
+                   && identity.qualifier().ends_with(
+                       support::scoped_name(import->package));
              });
     });
     if (!matches.empty()) return matches;
   }
-  append([&](const std::string& identity, const auto& declaration) {
+  append([&](const support::ScopedName& identity, const auto& declaration) {
     if (declaration.library != scope.library) return false;
-    if (normalized.find("::") != std::string::npos) {
-      return identity.ends_with(normalized)
-          && identity.size() > normalized.size()
-          && identity[identity.size() - normalized.size() - 1U] == ':';
+    if (name.scoped()) {
+      return identity.size() > name.size() && identity.ends_with(name);
     }
     // Otherwise only the compilation unit's own `$unit` classes are
     // visible; a package class needs an import or `pkg::` (IEEE 1800-2017
     // 26.3, 3.12.1).
-    return declaration.name == normalized
+    return declaration.name == name.last()
         && declaration.compilation_unit_identity
             == scope.compilation_unit_identity
-        && identity.starts_with(scope.library + "::$unit");
+        && compilation_unit_classes_.contains(&declaration);
   });
   // A typedef of a class (`typedef C #(int) K;`) names that class in a
   // class scope resolution `K::f()` (IEEE 1800-2017 8.23, 6.18): the name
   // is looked up in the scope as any type name is.
-  if (matches.empty() && normalized.find("::") == std::string::npos) {
+  if (matches.empty() && !name.scoped()) {
     Type named;
-    named.named_type = normalized;
-    const auto resolved = resolve_alias_type(named, scope.lexical_identity);
+    set_named_type(named, name);
+    const auto resolved = resolve_alias_type(named, scope.lexical_path);
     auto identity = class_identity(resolved);
     // A typedef a package import makes visible (IEEE 1800-2017 26.3).
     if (!identity) {
-      if (const auto* imported = imported_class_alias(normalized, scope);
+      if (const auto* imported = imported_class_alias(name.last(), scope);
           imported != nullptr) {
         identity = class_identity(*imported);
       }
@@ -3105,7 +3129,7 @@ void Resolver::retain_result_type(
 Type Resolver::class_member_result_type(
     const Type& declared, const SystemVerilogClassDeclaration& owner) const {
   if (declared.named_type.empty() || class_identity(declared)
-      || declared.named_type.find("::") != std::string::npos
+      || named_type_scoped(declared)
       || std::ranges::none_of(owner.parameters,
           [&](const ParameterDeclaration& parameter) {
             return parameter.kind == ParameterKind::Type
@@ -3114,7 +3138,7 @@ Type Resolver::class_member_result_type(
     return declared;
   }
   auto qualified = declared;
-  qualified.named_type = owner.canonical_identity + "::" + declared.named_type;
+  set_named_type(qualified, owner.identity_path.child(declared.named_type));
   qualified.systemverilog_type_scope = owner.canonical_identity;
   return qualified;
 }
@@ -3157,8 +3181,7 @@ Type Resolver::class_member_result_type(
   }
   if (const auto* found = scope.objects.find(expression.text);
       found != nullptr) {
-    const auto type = resolve_alias_type(
-        *found, scope.lexical_identity);
+    const auto type = resolve_alias_type(*found, scope.lexical_path);
     if (const auto identity = class_identity(type)) {
       expression.nominal_type = *identity;
     }
@@ -3169,8 +3192,8 @@ Type Resolver::class_member_result_type(
   // A bare container property inherited from a base class (`s = new[3];`
   // in a derived method) is the object's own member (IEEE 1800-2017 8.13).
   if (scope.class_owner != nullptr && scope.method_body
-      && expression.text.find('.') == std::string::npos
-      && expression.text.find("::") == std::string::npos) {
+      && expression.name_components.size() <= 1U
+      && !expression_scoped(expression)) {
     const auto inherited = find_property(
         scope.class_owner->canonical_identity, expression.text);
     if (inherited.property != nullptr && inherited.owner != nullptr
@@ -3226,17 +3249,17 @@ Type Resolver::class_member_result_type(
     declaration_scope.library = effective_library(target.library);
     declaration_scope.compilation_unit_identity
         = target.compilation_unit_identity;
-    declaration_scope.lexical_identity
-        = declaration_scope.library + "::" + target.name;
+    declaration_scope.lexical_path
+        = support::ScopedName{{declaration_scope.library, target.name}};
     declaration_scope.class_owner = nullptr;
     declaration_scope.objects.clear();
     declaration_scope.instances.clear();
     auto type = resolve_alias_type(
-        variable->type, declaration_scope.lexical_identity);
+        variable->type, declaration_scope.lexical_path);
     type = canonicalize_selected_type(std::move(type), declaration_scope);
     if (!class_identity(type) && !type.named_type.empty()) {
       const auto declarations
-          = resolve_class_name(type.named_type, declaration_scope);
+          = resolve_class_name(named_type_name(type), declaration_scope);
       if (declarations.size() == 1U) {
         auto selected_type = class_type(*declarations.front());
         selected_type.systemverilog_container = type.systemverilog_container;
@@ -3274,8 +3297,9 @@ Type Resolver::class_member_result_type(
     const auto has_instance = [&](const std::string_view name) {
       return scope.instances.contains(std::string{name.substr(0U, name.find('['))});
     };
-    const auto own_unit = scope.lexical_identity.substr(
-        scope.lexical_identity.rfind(':') + 1U);
+    // The innermost scope's own identifier.
+    const auto own_unit = scope.lexical_path.empty()
+        ? std::string{} : scope.lexical_path.last();
     if (components.size() >= 3U && components.front() == "$root") {
       components.erase(components.begin());
     }
@@ -3393,6 +3417,12 @@ Type Resolver::class_member_result_type(
         expression.text.substr(0, dot),
         {},
         expression.span};
+    // The receiver's identifiers are the name's but the last member.
+    if (const auto& components = expression.name_components;
+        components.size() >= 3U && !components.back().scoped) {
+      receiver.name_components.assign(
+          components.begin(), std::prev(components.end()));
+    }
     // The receiver keeps the specialization the parser read in its scope
     // chain (`C#(virtual I)::vif.m`, IEEE 1800-2023 8.25.1); a member
     // selected with `.` follows the chain and carries none of its own.
@@ -3404,12 +3434,11 @@ Type Resolver::class_member_result_type(
     auto receiver_type = resolve_expression(receiver, scope);
     // A class handle declared in a package (`P::c.x`, 26.3).
     if (!receiver_type) {
-      const auto separator = receiver.text.find("::");
-      if (separator != std::string::npos
-          && receiver.text.find("::", separator + 2U) == std::string::npos
-          && receiver.text.find('.') == std::string::npos) {
-        const auto package_name = receiver.text.substr(0, separator);
-        const auto object_name = receiver.text.substr(separator + 2U);
+      const auto receiver_path = expression_scope_path(receiver);
+      if (receiver_path.size() == 2U
+          && receiver.name_components.size() <= 2U) {
+        const auto& package_name = receiver_path.first();
+        const auto& object_name = receiver_path.last();
         for (const auto& candidate : design_.units) {
           if (candidate.kind != UnitKind::SystemVerilogPackage
               || candidate.name != package_name) {
@@ -3426,10 +3455,10 @@ Type Resolver::class_member_result_type(
           }
           if (object_type != nullptr && !object_type->named_type.empty()) {
             Scope package_scope = scope;
-            package_scope.lexical_identity
-                = effective_library(candidate.library) + "::" + candidate.name;
+            package_scope.lexical_path = support::ScopedName{
+                {effective_library(candidate.library), candidate.name}};
             const auto declarations = resolve_class_name(
-                object_type->named_type, package_scope);
+                named_type_name(*object_type), package_scope);
             if (declarations.size() == 1U) {
               receiver_type = class_type(*declarations.front());
             }
@@ -3495,10 +3524,8 @@ Type Resolver::class_member_result_type(
       const Type* structure_receiver = &*receiver_type;
       if (receiver_type->packed_members.empty()) {
         if (const auto* named = scoped_structure_type(
-                receiver_type->named_type.empty() ? receiver_type->spelling
-                                                  : receiver_type->named_type,
-                scope, class_aliases_,
-            compilation_unit_aliases_)) {
+                written_type_name(*receiver_type), scope, class_aliases_,
+                compilation_unit_aliases_)) {
           structure_receiver = named;
         }
       }
@@ -3519,9 +3546,9 @@ Type Resolver::class_member_result_type(
       // A member of a named structure type has that type's members
       // (IEEE 1800-2023 7.2, 6.18).
       if (type->packed_members.empty()) {
-        if (const auto* structure
-            = scoped_structure_type(type->spelling, scope, class_aliases_,
-            compilation_unit_aliases_)) {
+        if (const auto* structure = scoped_structure_type(
+                member_type_name(*structure_member(*structure_receiver, member)),
+                scope, class_aliases_, compilation_unit_aliases_)) {
           type = *structure;
         }
       }
@@ -3644,7 +3671,8 @@ Type Resolver::class_member_result_type(
           mark_expression(expression,
               support::ExpressionMarker::sv_static_method,
               method->method->canonical_identity,
-              method->owner->canonical_identity);
+              method->owner->canonical_identity,
+              method->method->name);
           if (!receiver_type->systemverilog_class_parameter_actuals.empty()) {
             expression.systemverilog_class_owner =
                 std::make_shared<const Type>(*receiver_type);
@@ -3654,13 +3682,14 @@ Type Resolver::class_member_result_type(
         } else {
           mark_expression(expression, support::ExpressionMarker::sv_method,
               method->method->canonical_identity,
-              method->owner->canonical_identity);
+              method->owner->canonical_identity,
+              method->method->name);
           expression.operands = {std::move(receiver)};
           retain_call_profile(expression, *method->method, true);
         }
         auto type = class_member_result_type(
             resolve_alias_type(method->method->return_type,
-                method->owner->canonical_identity),
+                method->owner->identity_path),
             *method->owner);
         retain_result_type(expression, type);
         if (const auto identity = class_identity(type)) {
@@ -3679,7 +3708,7 @@ Type Resolver::class_member_result_type(
     expression.kind = ExpressionKind::Call;
     auto type = class_member_result_type(
         resolve_alias_type(match.property->declaration.type,
-            match.owner->canonical_identity),
+            match.owner->identity_path),
         *match.owner);
     // A property declared with a type parameter of the receiver's class
     // keeps its declared type here: what it denotes is the
@@ -3693,8 +3722,8 @@ Type Resolver::class_member_result_type(
           type.systemverilog_container
               ? support::ExpressionMarker::sv_static_container_property
               : support::ExpressionMarker::sv_static_property,
-          match.owner->canonical_identity + "::" + member,
-          match.owner->canonical_identity);
+          support::spelled(match.owner->identity_path.child(member)),
+          match.owner->canonical_identity, member);
       if (!receiver_type->systemverilog_class_parameter_actuals.empty()) {
         expression.systemverilog_class_owner =
             std::make_shared<const Type>(*receiver_type);
@@ -3705,8 +3734,8 @@ Type Resolver::class_member_result_type(
           type.systemverilog_container
               ? support::ExpressionMarker::sv_container_property
               : support::ExpressionMarker::sv_property,
-          match.owner->canonical_identity + "::" + member,
-          match.owner->canonical_identity);
+          support::spelled(match.owner->identity_path.child(member)),
+          match.owner->canonical_identity, member);
       expression.operands = {std::move(receiver)};
     }
     retain_result_type(expression, type);
@@ -3716,18 +3745,22 @@ Type Resolver::class_member_result_type(
     return type;
   }
 
-  const auto selected = expression.text.rfind("::");
-  if (selected != std::string::npos) {
-    const auto owner_name = expression.text.substr(0, selected);
-    const auto member = expression.text.substr(selected + 2U);
+  if (const auto written = expression_scope_path(expression);
+      written.scoped()) {
+    const auto owner_name = written.qualifier();
+    // The member after `::`, with the members selected after it.
+    auto member = written.last();
+    for (std::size_t position = written.size();
+         position < expression.name_components.size(); ++position) {
+      member += "." + expression.name_components[position].name;
+    }
     const auto owners = resolve_class_name(owner_name, scope);
     // Outside a class, the class scope operator needs a specialization of
     // a parameterized class, `C#(...)::name` (IEEE 1800-2017 8.25.1).
     if (owners.size() == 1U && scope.class_owner == nullptr
         && !expression.systemverilog_class_selection
         // A typedef of a specialization already supplies the values.
-        && (owner_name == owners.front()->name
-            || owner_name.ends_with("::" + owners.front()->name))
+        && owner_name.last() == owners.front()->name
         && std::ranges::any_of(
             owners.front()->parameters,
             [](const ParameterDeclaration& parameter) {
@@ -3736,9 +3769,10 @@ Type Resolver::class_member_result_type(
       diagnose(
           diagnostics_,
           "FSIM-SV-CLASS-023",
-          "class scope resolution of parameterized class '" + owner_name
+          "class scope resolution of parameterized class '"
+              + support::spelled(owner_name)
               + "' requires a parameter value assignment, as in '"
-              + owner_name + "#()::" + member + "'",
+              + support::spelled(owner_name) + "#()::" + member + "'",
           expression.span);
       return std::nullopt;
     }
@@ -3756,15 +3790,15 @@ Type Resolver::class_member_result_type(
           = parsed_selection->systemverilog_class_parameter_actuals;
       specialization = true;
     } else if (owners.size() == 1U && !parsed_selection
-        && owner_name.find("::") == std::string::npos) {
+        && !owner_name.scoped()) {
       Type named;
-      named.named_type = owner_name;
-      const auto alias = resolve_alias_type(named, scope.lexical_identity);
+      set_named_type(named, owner_name);
+      const auto alias = resolve_alias_type(named, scope.lexical_path);
       if (const auto* const actuals = class_specialization_actuals(alias)) {
         specialization_actuals = *actuals;
         specialization = true;
       } else if (const auto* imported = imported_class_alias(
-                     owner_name, scope)) {
+                     owner_name.last(), scope)) {
         // A typedef made visible by a package import (IEEE 1800-2023 26.3).
         if (const auto* const imported_actuals
             = class_specialization_actuals(*imported)) {
@@ -3774,15 +3808,14 @@ Type Resolver::class_member_result_type(
       }
     } else if (owners.size() == 1U && !parsed_selection) {
       // A package typedef of a specialization, `P::C8::v`.
-      const auto package_separator = owner_name.find("::");
-      const auto package = owner_name.substr(0U, package_separator);
-      const auto alias_name = owner_name.substr(package_separator + 2U);
       const Type* package_alias = nullptr;
-      if (alias_name.find("::") == std::string::npos) {
+      if (owner_name.size() == 2U) {
+        const auto& package = owner_name.first();
+        const auto& alias_name = owner_name.last();
         for (const auto& unit : design_.units) {
           if (unit.name != package) continue;
-          const auto alias = class_aliases_.find(effective_library(unit.library)
-              + "::" + unit.name + "::" + alias_name);
+          const auto alias = class_aliases_.find(support::ScopedName{
+              {effective_library(unit.library), unit.name, alias_name}});
           if (alias != class_aliases_.end()) {
             package_alias = alias->second;
             break;
@@ -3812,7 +3845,7 @@ Type Resolver::class_member_result_type(
       if (match.property && match.property->is_static) {
         auto type = resolve_alias_type(
             match.property->declaration.type,
-            match.owner->canonical_identity);
+            match.owner->identity_path);
         // The selected specialization owns the storage (IEEE 1800-2017
         // 8.25.1).
         const auto selection = resolve_class_selection(owner_name, scope,
@@ -3822,8 +3855,8 @@ Type Resolver::class_member_result_type(
             type.systemverilog_container
                 ? support::ExpressionMarker::sv_static_container_property
                 : support::ExpressionMarker::sv_static_property,
-            match.owner->canonical_identity + "::" + member,
-            match.owner->canonical_identity);
+            support::spelled(match.owner->identity_path.child(member)),
+            match.owner->canonical_identity, member);
         if (selection && selects_specialization(owner_name, *selection)) {
           expression.systemverilog_class_owner =
               std::make_shared<const Type>(selection_owner_type(*selection));
@@ -3848,17 +3881,39 @@ Type Resolver::class_member_result_type(
           mark_expression(expression,
               support::ExpressionMarker::sv_static_method,
               method->method->canonical_identity,
-              method->owner->canonical_identity);
+              method->owner->canonical_identity,
+              method->method->name);
           expression.operands.clear();
           retain_call_profile(expression, *method->method, false);
           const auto type = resolve_alias_type(
               method->method->return_type,
-              method->owner->canonical_identity);
+              method->owner->identity_path);
           retain_result_type(expression, type);
           if (const auto identity = class_identity(type)) {
             expression.nominal_type = *identity;
           }
           return type;
+        }
+      }
+    }
+    // `C#(8)::t`, `M#(B)::t` (a typedef M inherits from its type
+    // parameter's class): a member that is neither a property nor a method
+    // names a type of the written specialization, which its readers
+    // resolve with these actuals (IEEE 1800-2023 8.13, 8.23, 8.25.1; gate
+    // BE R5 F-BE-06).
+    if (owners.size() == 1U && !expression.systemverilog_class_owner
+        && written.size() == expression.name_components.size()) {
+      const auto& owner = *owners.front();
+      if (!find_property(owner.canonical_identity, member).property
+          && find_methods(owner.canonical_identity, member,
+                 SystemVerilogClassMethodKind::Function).empty()
+          && find_methods(owner.canonical_identity, member,
+                 SystemVerilogClassMethodKind::Task).empty()) {
+        const auto selection = resolve_class_selection(owner_name, scope,
+            expression.systemverilog_class_selection.get());
+        if (selection && selects_specialization(owner_name, *selection)) {
+          expression.systemverilog_class_owner =
+              std::make_shared<const Type>(selection_owner_type(*selection));
         }
       }
     }
@@ -3875,7 +3930,7 @@ Type Resolver::class_member_result_type(
     if (match.property) {
       auto type = resolve_alias_type(
           match.property->declaration.type,
-          match.owner->canonical_identity);
+          match.owner->identity_path);
       // A property inherited from a base and typed by the base's type
       // parameter has the type the extends clause binds (IEEE 1800-2017
       // 8.13, 8.25).
@@ -3887,7 +3942,7 @@ Type Resolver::class_member_result_type(
                     && parameter.name == type.named_type;
               })) {
         auto bound = resolve_alias_type(match.property->declaration.type,
-            scope.class_owner->canonical_identity);
+            scope.class_owner->identity_path);
         if (class_identity(bound) || bound.named_type != type.named_type) {
           type = std::move(bound);
         }
@@ -3898,7 +3953,7 @@ Type Resolver::class_member_result_type(
       if (scope.method_body && !match.property->is_static
           && type.systemverilog_container && !class_identity(type)
           && (type.named_type.empty()
-              || resolve_class_name(type.named_type, scope).empty())) {
+              || resolve_class_name(named_type_name(type), scope).empty())) {
         return type;
       }
       Expression receiver{
@@ -3913,9 +3968,8 @@ Type Resolver::class_member_result_type(
               : (type.systemverilog_container
                      ? support::ExpressionMarker::sv_container_property
                      : support::ExpressionMarker::sv_property),
-          match.owner->canonical_identity + "::"
-              + match.property->declaration.name,
-              match.owner->canonical_identity);
+          support::spelled(match.owner->identity_path.child(match.property->declaration.name)),
+              match.owner->canonical_identity, match.property->declaration.name);
       if (!match.property->is_static) {
         expression.operands = {std::move(receiver)};
       }
@@ -3927,24 +3981,23 @@ Type Resolver::class_member_result_type(
     }
     // A nested class sees the static properties of its enclosing classes
     // (IEEE 1800-2017 8.23).
-    for (std::string_view enclosing = scope.class_owner->canonical_identity;;) {
-      const auto separator = enclosing.rfind("::");
-      if (separator == std::string_view::npos) break;
-      enclosing = enclosing.substr(0U, separator);
-      if (find_class(enclosing) == nullptr) break;
-      const auto outer = find_property(enclosing, expression.text);
+    for (auto enclosing = scope.class_owner->identity_path.qualifier();
+         !enclosing.empty(); enclosing = enclosing.qualifier()) {
+      const auto* outer_class = find_class(enclosing);
+      if (outer_class == nullptr) break;
+      const auto outer =
+          find_property(outer_class->canonical_identity, expression.text);
       if (!outer.property) continue;
       if (!outer.property->is_static) break;
       const auto type = resolve_alias_type(
-          outer.property->declaration.type, outer.owner->canonical_identity);
+          outer.property->declaration.type, outer.owner->identity_path);
       expression.kind = ExpressionKind::Call;
       mark_expression(expression,
           type.systemverilog_container
               ? support::ExpressionMarker::sv_static_container_property
               : support::ExpressionMarker::sv_static_property,
-          outer.owner->canonical_identity + "::"
-              + outer.property->declaration.name,
-              outer.owner->canonical_identity);
+          support::spelled(outer.owner->identity_path.child(outer.property->declaration.name)),
+              outer.owner->canonical_identity, outer.property->declaration.name);
       retain_result_type(expression, type);
       if (const auto identity = class_identity(type)) {
         expression.nominal_type = *identity;

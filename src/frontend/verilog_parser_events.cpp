@@ -233,12 +233,9 @@ std::vector<Sensitivity> VerilogParser::parse_sensitivity() {
     if (expression.kind == ExpressionKind::Identifier) {
       sensitivity.signal = expression.text;
       sensitivity.signal_components = expression.name_components;
-      // A package-scoped event is not an implicit module net. Keep escaped
-      // identifiers opaque even if their spelling contains a double colon.
-      const bool has_package_scope =
-          sensitivity.signal.find("::") != std::string::npos
-          && (sensitivity.signal.empty()
-              || sensitivity.signal.front() != '\\');
+      // A package-scoped event is not an implicit module net. An escaped
+      // identifier is one identifier whatever its spelling.
+      const bool has_package_scope = expression_scoped(expression);
       if (sensitivity.signal.find('.') == std::string::npos
           && !has_package_scope) {
         const auto saved_context = std::exchange(implicit_net_context_, true);

@@ -539,7 +539,12 @@ SdfVitalReannotationResult apply_sdf_vital_reannotation(
                     &process.operations.at(update.instruction));
                 if (operation == nullptr)
                     throw std::invalid_argument { "stale VITAL check" };
-                operation->limits = source.effective_limits;
+                // The scheduled values are nonnegative ticks (SDF
+                // timing-check values are checked when scheduled).
+                for (std::size_t index = 0; index < 4U; ++index) {
+                    operation->limits[index] = static_cast<std::int64_t>(
+                        source.effective_limits[index]);
+                }
             } else {
                 const auto& source
                     = layer.timing->scheduling()->delays()[winner.source];

@@ -809,8 +809,13 @@ void HierarchyBuilder::compose_vhdl_output_routes()
                 || explicit_resolution(destination)
                         .value_or(native_resolution(info))
                     != ResolutionKind::none;
+            // An inout formal split into its effective value (its resolver,
+            // from its actual) and its driving value (its own drivers, the
+            // mirror) takes the program as one of its drivers, as the inner
+            // formal of a nested port is (IEEE 1076-2019 14.7.3.2).
             if (!rejected.contains(destination) || !resolved
-                || runtime_signal.vhdl_resolver
+                || (runtime_signal.vhdl_resolver
+                    && !runtime_signal.vhdl_resolver->driving_mirror)
                 || vhdl_guarded_signal_kinds_.contains(destination)
                 || vhdl_unprotected_shared_signals_.contains(destination)
                 || input_targets.contains(destination)
@@ -1069,12 +1074,14 @@ void HierarchyBuilder::read_vhdl_formal_driving_values(
 
 bool HierarchyBuilder::lower_compiled_vhdl_formal_conversion(
     Lowerer& lowerer,
-    const semantic::StatementId statement,
+    const semantic::ExpressionId target,
+    const semantic::ExpressionId value,
+    const bool effective,
     const std::string_view path,
     const semantic::vhdl::Unit& owner)
 {
     auto conversion = lowerer.lower_hir_vhdl_formal_conversion(
-        statement, path);
+        target, value, effective, path);
     // A resolved actual combines its port's converted value with its other
     // sources through the resolution function; it keeps its driver. Its
     // resolution is assigned after elaboration, so its declared resolver
@@ -1343,7 +1350,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
             lowerer.set_hir_vhdl_declaration_signals(&signals);
             auto program = lowerer.lower_hir_vhdl_conversion_program(
                 call, destination->second, context.working_path,
-                local->vhdl->subtype);
+                local->vhdl->subtype, std::nullopt, *formal);
             if (!program) {
                 report("FSIM-ELAB-VHCOMP-009",
                     "binding port map conversion for '" + record.name
@@ -1370,6 +1377,239 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
                 vhdl_conversion_destination_resolved(destination->second),
                 context.architecture, lowerer.occurrence());
         }
+    }
+    return true;
+}
+
+namespace {
+
+// 6.5.7.1: the actual part of an inout formal's association may be a
+// conversion `g(d)` of the actual designator `d`: a call with one operand
+// that typing resolved to a function, or a type conversion (its name a
+// type mark). An indexed name `d(i)` is neither.
+bool compiled_vhdl_actual_part_conversion(
+    const semantic::CompiledDesign& compiled,
+    const semantic::vhdl::Expression& actual)
+{
+    if (actual.kind != semantic::vhdl::ExpressionKind::call
+        || actual.operands.size() != 1U) {
+        return false;
+    }
+    if (actual.resolved_declaration
+        || actual.resolved_standard != support::StandardDeclaration::none) {
+        return true;
+    }
+    if (!actual.referenced_name) {
+        return false;
+    }
+    if (actual.referenced_name->standard != support::StandardDeclaration::none) {
+        return true;
+    }
+    const auto declaration = actual.referenced_name->selected
+        ? compiled.find_declaration(*actual.referenced_name->selected)
+        : std::nullopt;
+    using Form = semantic::vhdl::DeclarationForm;
+    return declaration && declaration->vhdl != nullptr
+        && (declaration->vhdl->form == Form::type
+            || declaration->vhdl->form == Form::subtype
+            || declaration->vhdl->form == Form::function);
+}
+
+} // namespace
+
+bool HierarchyBuilder::lower_compiled_vhdl_port_map_conversions(
+    Lowerer& lowerer,
+    const semantic::SpecializedHirUnit& specialization,
+    const std::span<const semantic::vhdl::Association* const> conversions,
+    const std::string_view path, const semantic::vhdl::Unit& owner,
+    const std::string_view label, const semantic::SourceSpanId source)
+{
+    const auto fail = [&](const semantic::vhdl::Association& association,
+                          const std::string_view why) {
+        report("FSIM-ELAB-VHCOMP-009",
+            "port map conversion for '" + std::string { label } + "' "
+                + std::string { why } + hir_lowering_rejection_detail(lowerer),
+            compiled_source_span(*compiled_,
+                association.source.valid() ? association.source : source));
+        return false;
+    };
+    for (const auto* const association : conversions) {
+        const auto group = association->expression
+            ? specialization.find_expression(*association->expression)
+            : std::nullopt;
+        if (!group || group->vhdl == nullptr
+            || group->vhdl->associations.size()
+                != association->formal_conversion_calls.size()) {
+            return fail(*association, "has no conversion call");
+        }
+        for (std::size_t index = 0U; index < group->vhdl->associations.size();
+             ++index) {
+            const auto& element = group->vhdl->associations[index];
+            const auto call = association->formal_conversion_calls[index];
+            const auto choice = element.choices.size() == 1U
+                ? specialization.find_expression(element.choices.front())
+                : std::nullopt;
+            const auto port = choice && choice->vhdl != nullptr
+                    && choice->vhdl->referenced_name
+                    && choice->vhdl->referenced_name->selected
+                ? specialization.find_declaration(
+                      *choice->vhdl->referenced_name->selected)
+                : std::nullopt;
+            const auto actual = specialization.find_expression(element.value);
+            if (!port || port->vhdl == nullptr || !actual
+                || actual->vhdl == nullptr) {
+                return fail(*association, "names no port or actual");
+            }
+            auto driven = element.value;
+            if (port->vhdl->direction == semantic::vhdl::Direction::inout) {
+                // The effective value of the port is its actual's, through
+                // the actual part's conversion (14.7.3.3), lowered first.
+                if (!lower_compiled_vhdl_formal_conversion(lowerer,
+                        element.choices.front(), element.value, true, path,
+                        owner)) {
+                    return fail(*association,
+                        "could not give the inout port its effective value");
+                }
+                if (compiled_vhdl_actual_part_conversion(
+                        *compiled_, *actual->vhdl)) {
+                    driven = actual->vhdl->operands.front();
+                }
+            }
+            if (!lower_compiled_vhdl_formal_conversion(lowerer, driven, call,
+                    false, path, owner)) {
+                return fail(*association,
+                    "must drive a signal, or a static element or slice of "
+                    "one, that no other conversion drives");
+            }
+        }
+    }
+    return true;
+}
+
+bool HierarchyBuilder::lower_compiled_vhdl_instance_formal_conversions(
+    CompiledVhdlBindingConversionContext context,
+    const semantic::vhdl::ComponentConfiguration* const selected_rule,
+    const semantic::vhdl::Unit* const target_entity)
+{
+    const auto& record = context.record;
+    const auto& specialization = context.working_specialization;
+    const auto child_occurrence = context.working_occurrence
+        ? design_.occurrences_.child(OccurrenceChildKey {
+              *context.working_occurrence, OccurrenceKind::instance,
+              record.id.value(), { } })
+        : std::nullopt;
+    // The entity port whose signal the conversion reads for the converted
+    // port `port`: the port itself for an entity instance; for a component
+    // instance the entity port associated with the local port, by the
+    // binding indication's map (a plain local actual) or by the default
+    // binding (the entity port of the same simple name, 7.3.3).
+    const auto entity_port = [&](const semantic::vhdl::Declaration& port)
+        -> std::optional<semantic::DeclarationId> {
+        if (!record.component) {
+            return port.id;
+        }
+        if (selected_rule != nullptr && !selected_rule->binding.port_map.empty()) {
+            for (const auto& mapped : selected_rule->binding.port_map) {
+                const auto value = mapped.expression && !mapped.formal_conversion
+                    ? specialization.find_expression(*mapped.expression)
+                    : std::nullopt;
+                if (value && value->vhdl != nullptr
+                    && value->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    && value->vhdl->referenced_name
+                    && value->vhdl->referenced_name->selected == port.id
+                    && mapped.formal && mapped.formal->analyzed
+                    && mapped.formal->selected) {
+                    return *mapped.formal->selected;
+                }
+            }
+            return std::nullopt;
+        }
+        if (target_entity == nullptr) {
+            return std::nullopt;
+        }
+        const auto symbol = support::vhdl_symbol(port.name);
+        for (const auto id : target_entity->declarations) {
+            const auto declaration = compiled_->find_declaration(id);
+            if (declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->form == semantic::vhdl::DeclarationForm::port
+                && support::vhdl_symbol(declaration->vhdl->name) == symbol) {
+                return id;
+            }
+        }
+        return std::nullopt;
+    };
+    // Each converted port (the choices analysis bound) reads the signal of
+    // its entity port in the instance.
+    VhdlDeclarationSignals signals = context.component_port_signals;
+    for (const auto* const association : context.conversions) {
+        const auto group = association->expression
+            ? specialization.find_expression(*association->expression)
+            : std::nullopt;
+        if (!group || group->vhdl == nullptr) {
+            continue;
+        }
+        for (const auto& element : group->vhdl->associations) {
+            const auto choice = element.choices.size() == 1U
+                ? specialization.find_expression(element.choices.front())
+                : std::nullopt;
+            const auto port = choice && choice->vhdl != nullptr
+                    && choice->vhdl->referenced_name
+                    && choice->vhdl->referenced_name->selected
+                ? specialization.find_declaration(
+                      *choice->vhdl->referenced_name->selected)
+                : std::nullopt;
+            const auto bound = port && port->vhdl != nullptr
+                ? entity_port(*port->vhdl)
+                : std::nullopt;
+            const auto* const found = bound && child_occurrence
+                ? find_occurrence_storage(design_.occurrences_,
+                      design_.declaration_signals_, child_occurrence,
+                      *bound, StorageRole::value)
+                : nullptr;
+            if (found == nullptr) {
+                report("FSIM-ELAB-VHCOMP-009",
+                    "port map conversion for '" + record.name
+                        + "' converts no port of the bound entity",
+                    compiled_source_span(*compiled_,
+                        association->source.valid() ? association->source
+                                                    : record.source));
+                return false;
+            }
+            signals.insert_or_assign(port->vhdl->id.value(), *found);
+        }
+    }
+    Lowerer lowerer {
+        design_,
+        context.working_signals,
+        context.working_read_only_signals,
+        context.string_objects,
+        context.read_only_strings,
+        context.container_objects,
+        context.read_only_containers,
+        diagnostics_,
+    };
+    lowerer.set_specialized_hir_unit(&specialization);
+    lowerer.set_occurrence(context.working_occurrence);
+    lowerer.set_package_constant_signal(
+        [&](const semantic::DeclarationId constant) {
+            return compiled_vhdl_package_constant_signal(
+                specialization, constant);
+        });
+    lowerer.set_hir_vhdl_declaration_signals(&signals);
+    if (!lower_compiled_vhdl_port_map_conversions(lowerer, specialization,
+            context.conversions, context.working_path, context.architecture,
+            record.name, record.source)) {
+        return false;
+    }
+    for (auto& [generated, generated_owner] :
+        lowerer.take_generated_processes()) {
+        generated.language_standard = context.architecture.standard;
+        generated.compatibility_profile
+            = context.architecture.compatibility_profile;
+        canonicalize_process_operations(generated);
+        design_.specializations_[context.specialization_id]
+            .processes.push_back(generated.id);
+        design_.append_process_record(std::move(generated), generated_owner);
     }
     return true;
 }

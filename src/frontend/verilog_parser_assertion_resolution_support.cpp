@@ -105,8 +105,9 @@ void VerilogParser::resolve_assertion_declaration_references(DesignUnit& unit)
                     const auto separator = tokens[position + 1U].kind;
                     hierarchical = hierarchical || separator == TokenKind::Dot;
                     package = package || separator == TokenKind::Scope;
-                    canonical += separator == TokenKind::Dot ? "." : "::";
-                    canonical += tokens[position + 2U].text;
+                    support::append_selected(canonical,
+                        tokens[position + 2U].text,
+                        separator == TokenKind::Scope);
                     path.push_back(tokens[position + 2U].text);
                     position += 2U;
                 }

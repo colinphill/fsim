@@ -153,10 +153,30 @@ bool fixed_result_name(const Name name)
     return name == Name::to_ufixed || name == Name::to_sfixed;
 }
 
+// A function call: written with its actuals, or a call of a function
+// without actuals written as the function's name (IEEE 1076-2019 9.3.4:
+// `f := pos_inffp;`), which the typing records as a name interpreted as a
+// function call.
+template <typename Source> bool float_call_form(const Source& source)
+{
+    return source.kind == semantic::vhdl::ExpressionKind::call
+        || (source.kind == semantic::vhdl::ExpressionKind::name
+            && source.operands.empty()
+            && source.interpretation
+                == semantic::vhdl::Interpretation::function_call);
+}
+
 // to_integer and the INTEGER form of logb.
 bool integer_result_name(const Name name)
 {
     return name == Name::to_integer || name == Name::logb;
+}
+
+// to_unsigned and to_signed (arg : UNRESOLVED_float; size | size_res, ...)
+// (float_generic_pkg :455-488): an UNSIGNED or SIGNED of SIZE elements.
+bool vector_result_name(const Name name)
+{
+    return name == Name::to_unsigned || name == Name::to_signed;
 }
 
 // classfp returns valid_fpstate, an ordinary enumeration of eleven literals
@@ -266,6 +286,10 @@ FloatStylePositions float_style_positions(const Name name,
         return { 3, -1, -1, real_argument ? 4 : -1 };
     case Name::to_integer:
         return { 1, -1, 2, -1 };
+    case Name::to_unsigned:
+    case Name::to_signed:
+        // (arg, size | size_res, round_style, check_error).
+        return { 2, -1, 3, -1 };
     case Name::to_real:
         return { -1, -1, 1, 2 };
     case Name::classfp:
@@ -793,15 +817,14 @@ bool Lowerer::is_hir_vhdl_float_function(
             && source.operands.size() == 1U
             && hir_vhdl_float_valued(source.operands.front());
     }
-    if (source.kind != semantic::vhdl::ExpressionKind::call
-        || !source.referenced_name) {
+    if (!float_call_form(source) || !source.referenced_name) {
         return false;
     }
     const auto name = native->name;
     if (!float_result_name(name) && !boolean_result_name(name)
         && !packed_result_name(name) && !integer_result_name(name)
         && !enumeration_result_name(name) && name != Name::to_real
-        && !fixed_result_name(name)) {
+        && !fixed_result_name(name) && !vector_result_name(name)) {
         return false;
     }
     if (name == Name::to_float || float_constant_name(name)) {
@@ -888,7 +911,7 @@ Lowerer::hir_vhdl_float_to_fixed_bounds(
         return std::nullopt;
     };
     if (native != nullptr && fixed_result_name(native->name)) {
-        if (source.kind != semantic::vhdl::ExpressionKind::call) {
+        if (!float_call_form(source)) {
             return std::nullopt;
         }
         const bool signed_result = native->name == Name::to_sfixed;
@@ -958,8 +981,7 @@ Lowerer::hir_vhdl_float_to_fixed_bounds(
         }
         return float_range(source.operands.front());
     }
-    if (native != nullptr
-        && source.kind == semantic::vhdl::ExpressionKind::call) {
+    if (native != nullptr && float_call_form(source)) {
         if (!float_result_name(native->name)) {
             return std::nullopt;
         }
@@ -1056,7 +1078,7 @@ Lowerer::hir_vhdl_float_to_fixed_bounds(
     // An unconstrained FLOAT: a user function's result has the range its
     // body proves for this call, an object (a formal) the range of the
     // value it holds.
-    if (source.kind == semantic::vhdl::ExpressionKind::call) {
+    if (float_call_form(source)) {
         const auto shape = hir_vhdl_function_result_shape(
             expression_id, hir_process_scope_);
         if (shape && !shape->record && !shape->null_range
@@ -1136,6 +1158,17 @@ Lowerer::hir_vhdl_float_function_profile(
                 ? std::size_t { 32U }
                 : float_width(operands.front()));
     }
+    if (vector_result_name(name)) {
+        // SIZE elements: the size argument or the length of size_res
+        // (:3211-3294, :3461-3502); 0 where not static (the lowering then
+        // reports why).
+        const auto size = operands.size() >= 2U
+            ? hir_vhdl_fixed_size_argument(operands[1])
+            : std::nullopt;
+        return HirVhdlIntrinsicProfile {
+            size && *size > 0 ? static_cast<std::size_t>(*size) : 0U,
+            frontend::ValueDomain::Logic9, name == Name::to_signed };
+    }
     if (enumeration_result_name(name)) {
         // valid_fpstate: positions 0 (nan) .. 10 (isx) in four bits, the
         // representation of every enumeration of that size.
@@ -1172,7 +1205,7 @@ bool Lowerer::validate_hir_vhdl_float_context(
         expression_id);
     const auto* const native = hir_vhdl_template_native(expression_id,
         semantic::VhdlNativePackage::ieee_float_generic_pkg);
-    if (expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+    if (!float_call_form(*expression->vhdl)
         || native == nullptr || !float_result_name(native->name)) {
         return true;
     }
@@ -1269,7 +1302,10 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
         return FloatFormat { range->left, -range->right };
     };
     const auto result_format = format_of(expression_id);
-    bool width_generic = result_format && !result_format->binary32();
+    // to_unsigned / to_signed run the body's integer algorithm on every
+    // format (binary32 included).
+    bool width_generic = (result_format && !result_format->binary32())
+        || (!is_binary && !is_unary && vector_result_name(name));
     for (const auto operand : source.operands) {
         if (width_generic) {
             break;
@@ -3275,6 +3311,98 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
             return ghandled(result);
         }
 
+        // ===== to_unsigned / to_signed (:3211-3294, :3461-3502) =====
+        if (vector_result_name(name)) {
+            const bool to_signed = name == Name::to_signed;
+            const auto operand = float_at(0U);
+            const auto size_actual = actual_at(1U);
+            const auto size = size_actual
+                ? hir_vhdl_fixed_size_argument(*size_actual)
+                : std::nullopt;
+            if (!operand || !size || *size < 1 || *size > 4096) {
+                return gfail(template_name
+                    + " requires a FLOAT operand and a locally static size "
+                      "of 1 to 4096 elements");
+            }
+            const auto n = static_cast<std::size_t>(*size);
+            if (expected_width != 0U && expected_width != n) {
+                return fail("FSIM-ELAB-VHARRAY-006",
+                    "the result of " + template_name + " has "
+                        + std::to_string(n) + " elements and its context "
+                        + std::to_string(expected_width)
+                        + " (IEEE 1076-2019 10.6.2.1)");
+            }
+            const auto format = operand->format;
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto c = classify(operand->bits, format, style.check_error);
+            // float_to_unsigned (:3297-3353), denormalize false, bias 0:
+            // exp is the exponent field with its top bit inverted (the
+            // exponent less one, break_number's), fract the hidden '1'
+            // above the top fraction bits.
+            const auto exp = break_up(c, format, false).exponent;
+            auto fract = single(n - 1U, n);
+            if (n >= 2U) {
+                const auto room = n - 1U;
+                const auto placed = f > room
+                    ? zext(shift_const(ShiftOperator::logical_right,
+                               c.fraction, f - room),
+                          n)
+                    : shift_const(ShiftOperator::logical_left,
+                          zext(c.fraction, n), room - f);
+                fract = bop(BinaryOperator::bit_or, fract, placed);
+            }
+            // shift := (fract'high-1) - exp; frac_shift := fract & "000".
+            const auto shift = xsub(
+                sk(static_cast<std::int64_t>(n) - 2), exp);
+            const auto overflow = xcmp(BinaryOperator::less_signed, shift, 0);
+            const auto frac_shift = vshift(ShiftOperator::logical_right,
+                shift_const(ShiftOperator::logical_left, zext(fract, n + 3U),
+                    3U),
+                shift);
+            const auto shifted = part(frac_shift, 3U, n);
+            const auto remainder = part(frac_shift, 0U, 3U);
+            const auto r2 = part(remainder, 2U, 1U);
+            const auto round = style.round == 0
+                ? land(r2, lor(part(shifted, 0U, 1U),
+                               nonzero(part(remainder, 0U, 2U))))
+                : style.round == 1 ? land(r2, lnot(c.sign))
+                : style.round == 2 ? land(r2, c.sign)
+                                   : konst(0U, 1U);
+            const auto rounded = choose(round,
+                bop(BinaryOperator::add_unsigned, shifted, konst(1U, n)),
+                shifted);
+            const auto magnitude = choose(overflow, ones(n, n), rounded);
+            const auto special_zero = lor(c.zero, c.denormal);
+            Rid result { };
+            if (!to_signed) {
+                // pos_inf: all '1'; zeros, denormals, negative values and
+                // -inf: 0 (:3224-3229).
+                result = choose(lor(special_zero, c.sign), zeros(n),
+                    magnitude);
+                result = choose(land(c.inf, lnot(c.sign)), ones(n, n),
+                    result);
+            } else {
+                // '0' & frac (size-2 downto 0), negated for a negative
+                // value; frac'high set saturates (:3267-3290).
+                const auto top = part(magnitude, n - 1U, 1U);
+                const auto low = n >= 2U
+                    ? zext(part(magnitude, 0U, n - 1U), n)
+                    : zeros(n);
+                const auto most_negative = single(n - 1U, n);
+                const auto most_positive = ones(n - 1U, n);
+                const auto negative = choose(top, most_negative,
+                    bop(BinaryOperator::subtract_unsigned, zeros(n), low));
+                const auto positive = choose(top, most_positive, low);
+                result = choose(c.sign, negative, positive);
+                result = choose(special_zero, zeros(n), result);
+                result = choose(c.inf,
+                    choose(c.sign, most_negative, most_positive), result);
+            }
+            // isx, nan, quiet_nan: all 'X'.
+            return ghandled(gfinish(result,
+                lor(operand->metavalue, c.nan)));
+        }
+
         // ===== to_real (:3560-3610) =====
         if (name == Name::to_real) {
             const auto operand = float_at(0U);
@@ -4421,6 +4549,35 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
             k32(static_cast<std::int64_t>(25U + drop)), negative,
             konst(0U, 1U));
     };
+    // to_float (UFIXED / SFIXED) (:2860-2989): the magnitude of the raw
+    // bits (a UFIXED with a '0' sign element) normalized with the exponent
+    // of its leftmost '1' plus arg'low, rounded once by the style.
+    const auto fixed_to_bits = [&](const RegisterId value,
+                                   const std::size_t width,
+                                   const bool is_signed,
+                                   const std::int64_t low) {
+        const auto narrow = to_two_state(value);
+        const auto wide = widen(narrow, 64U, is_signed);
+        const auto negative = is_signed ? part(wide, 63U, 1U)
+                                        : konst(0U, 1U);
+        const auto negated = binop(BinaryOperator::subtract_unsigned,
+            konst(0U, 64U), wide, 64U);
+        auto magnitude = choose(negative, negated, wide);
+        std::size_t drop = 0U;
+        if (width > 53U) {
+            drop = width - 53U;
+            const auto lost = flag(BinaryOperator::not_equal,
+                binop(BinaryOperator::bit_and, magnitude,
+                    konst((std::uint64_t { 1 } << drop) - 1U, 64U), 64U),
+                konst(0U, 64U));
+            magnitude = binop(BinaryOperator::bit_or,
+                shift_const(ShiftOperator::logical_right, magnitude, drop),
+                widen(lost, 64U, false), 64U);
+        }
+        return normalize_bits(magnitude, 62U, 3U,
+            k32(static_cast<std::int64_t>(25U + drop) + low), negative,
+            konst(0U, 1U));
+    };
     // A FLOAT, REAL or INTEGER operand of an operator, as binary32 (the
     // other operand is rounded to the FLOAT type first: "+"(FLOAT, REAL)
     // :3752, to_float(r, l'high, -l'low)).
@@ -4946,11 +5103,34 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
                     kind == Provided::numeric_std_signed),
                 metavalue));
         }
+        if (kind == Provided::ufixed || kind == Provided::sfixed) {
+            // to_float (UFIXED / SFIXED [, sizes | size_res]) (:2860-2989,
+            // :3093-3135): Is_X gives all 'X', zero gives +0.
+            const auto range = hir_vhdl_fixed_range(argument);
+            if (!range || range->left < range->right
+                || range->left - range->right + 1 > 64) {
+                return operand_failure(
+                    "to_float of UFIXED/SFIXED requires a static index range "
+                    "of 1 to 64 elements");
+            }
+            const auto fixed_width
+                = static_cast<std::size_t>(range->left - range->right + 1);
+            const auto raw = lower_hir_expression(argument, fixed_width);
+            if (!raw) {
+                return { true, std::nullopt };
+            }
+            const auto metavalue = has_metavalue(*raw);
+            const auto known = zero_if(metavalue, *raw);
+            return handled(finish(
+                fixed_to_bits(known, fixed_width,
+                    kind == Provided::sfixed, range->right),
+                metavalue));
+        }
         const auto converted = numeric_operand(argument);
         if (!converted || hir_vhdl_float_valued(argument)) {
             return operand_failure(
-                "to_float requires an INTEGER, REAL, UNSIGNED, SIGNED or "
-                "bit vector operand");
+                "to_float requires an INTEGER, REAL, UNSIGNED, SIGNED, "
+                "UFIXED, SFIXED or bit vector operand");
         }
         return handled(finish(converted->bits, std::nullopt));
     }

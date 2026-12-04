@@ -75,6 +75,20 @@ struct ResolutionMemo {
     std::unordered_map<std::uint32_t, std::optional<std::int64_t>>
         integral_values;
 
+    /// What the identity of one of the unit's generic actuals reads as: an
+    /// integral value and a SystemVerilog string, each when it is one. An
+    /// identity can hold a whole composite value (a VITAL delay array is
+    /// tens of kilobytes), and every constant evaluation consults the
+    /// actuals, so it is read once per unit. `source` is the actual record
+    /// read, so an entry is never taken for another unit's actual.
+    struct ParsedActual {
+        const void* source { };
+        std::optional<std::int64_t> value;
+        std::optional<std::string> string;
+    };
+    /// By formal declaration.
+    std::unordered_map<std::uint32_t, ParsedActual> parsed_actuals;
+
     /// The kinds of declaration constant evaluation resolves an
     /// expression's name to.
     enum class NamedDeclaration : std::uint8_t {

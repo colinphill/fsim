@@ -285,7 +285,7 @@ std::optional<sv::TypeReference> systemverilog_type_reference(
             return std::nullopt;
         }
         result.target.target = *type.nominal;
-        result.target.spelling = type.nominal_name;
+        sv::set_type_target_identifier(result, type.nominal_name);
         break;
     }
     if (!type.unpacked.empty()) {
@@ -355,6 +355,7 @@ std::optional<SystemVerilogTypeDescriptor> describe_systemverilog_type(
                 // base range, which the nominal type already carries.
                 sv::TypeReference nominal;
                 nominal.target = current.target;
+                nominal.target_components = current.target_components;
                 if (const auto width
                     = unit.evaluate_systemverilog_type_width(nominal)) {
                     result.bits = *width;
@@ -812,7 +813,10 @@ namespace {
         const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
         const sv::Expression& record)
     {
-        if (record.text.find("::") != std::string::npos) {
+        // A name written with `::` names no data object of this scope
+        // (gate BE R5: its components, never its text).
+        if (record.referenced_name
+            && !record.referenced_name->components.empty()) {
             return std::nullopt;
         }
         const auto segments = systemverilog_dotted_segments(record.text);
@@ -1384,7 +1388,7 @@ namespace {
             sv::TypeReference type;
             type.value_form = sv::TypeForm::class_handle;
             type.class_identity = sv::class_declaration_identity(*owner);
-            type.target.spelling = owner->name;
+            sv::set_type_target_identifier(type, owner->name);
             return type;
         }
         const auto context = unit_type_context(unit, resolver);
@@ -1410,7 +1414,8 @@ namespace {
             [&](const sv::ClassDeclaration& current) {
                 method = resolver
                              .resolve_systemverilog_class_method(
-                                 current.canonical_identity + "::" + member)
+                                 support::member_identity(
+                                     current.canonical_identity, member))
                              .unique();
                 return method != nullptr;
             },
@@ -1478,6 +1483,7 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
         }
         bound.text.clear();
         bound.marker_argument = method->canonical_identity;
+        bound.marker_member = method->name;
         bound.class_member_identity = method->canonical_identity;
         if (method->static_method) {
             // A static method called through a handle (8.10): no receiver.
@@ -1548,7 +1554,8 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
         [&](const sv::ClassDeclaration& current) {
             property = resolver
                            .resolve_systemverilog_class_property(
-                               current.canonical_identity + "::" + member)
+                               support::member_identity(
+                                   current.canonical_identity, member))
                            .unique();
             return property != nullptr;
         },
@@ -1571,6 +1578,7 @@ std::optional<sv::Expression> bind_systemverilog_dependent_select(
         || !property->type.unpacked_dimensions.empty();
     bound.text.clear();
     bound.marker_argument = identity;
+    bound.marker_member = property->name;
     if (property->static_storage) {
         bound.kind = container ? sv::ExpressionKind::call
                                : sv::ExpressionKind::class_static_property;

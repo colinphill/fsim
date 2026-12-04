@@ -5,6 +5,7 @@
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
+#include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/token.hpp"
 
 
@@ -142,8 +143,7 @@ namespace {
         const auto& origin = coverpoint.origin_covergroup_identity.empty()
             ? declaration.canonical_identity
             : coverpoint.origin_covergroup_identity;
-        auto identity = origin + "::" + coverpoint.name
-            + "." + bin.name;
+        auto identity = coverage_bin_identity(origin, coverpoint.name, bin.name);
         if (automatic_value != nullptr) {
             identity += "[" + sample_identity(*automatic_value) + "]";
         }
@@ -1864,18 +1864,13 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
         const auto& origin = cross.origin_covergroup_identity.empty()
             ? declaration.canonical_identity
             : cross.origin_covergroup_identity;
-        auto identity = origin + "::" + cross.name;
-        if (selected_cross_bin) {
-            identity += "." + selected_cross_bin->name;
-        } else {
-            identity += "<";
-            for (std::size_t index = 0; index < tuple.size(); ++index) {
-                if (index != 0U)
-                    identity += ",";
-                identity += tuple[index];
-            }
-            identity += ">";
-        }
+        auto identity = selected_cross_bin
+            ? coverage_bin_identity(
+                  origin, cross.name, selected_cross_bin->name)
+            : coverage_cross_tuple_identity(origin, cross.name, tuple.size(),
+                  [&](const std::size_t index) -> const std::string& {
+                      return tuple[index];
+                  });
         auto state = std::ranges::find(
             instance.cross_bin_state,
             identity,

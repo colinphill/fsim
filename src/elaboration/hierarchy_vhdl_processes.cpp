@@ -191,6 +191,27 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
         specialization.processes.insert(specialization.processes.end(),
             materialization.port_processes.begin(),
             materialization.port_processes.end());
+        // The formal conversions `f(o) => x` of the block's port map
+        // (IEEE 1076-2019 6.5.7.1, 11.2): the port `o` keeps its own
+        // signal, and the block drives `x` with `f(o)`.
+        if (materialization.region->kind
+            == semantic::vhdl::GenerateKind::block) {
+            std::vector<const semantic::vhdl::Association*> conversions;
+            for (const auto& association :
+                materialization.region->port_map) {
+                if (association.formal_conversion) {
+                    conversions.push_back(&association);
+                }
+            }
+            if (!conversions.empty()
+                && !lower_compiled_vhdl_port_map_conversions(
+                    generated_lowerer, materialization.specialization,
+                    conversions, materialization.path, architecture,
+                    materialization.region->label,
+                    materialization.region->source)) {
+                return false;
+            }
+        }
         for (const auto statement_id :
             materialization.region->concurrent_statements) {
             const auto statement
@@ -206,11 +227,6 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 return false;
             }
             record_lowering_census(vhdl_generated_concurrent_occurrences_);
-            if (lower_compiled_vhdl_formal_conversion(generated_lowerer,
-                    statement_id, materialization.path, architecture)) {
-                ++concurrent_order;
-                continue;
-            }
             const auto guard = materialization.region->kind
                     == semantic::vhdl::GenerateKind::block
                 ? materialization.region->condition

@@ -22,6 +22,10 @@ struct HirInstanceIdentity {
     // binding; the reference list is not searched by name again.
     bool entity_binding { };
     std::optional<semantic::UnitId> linked_entity;
+    // A VHDL instance names its unit by a selected name (`work.e(a)`, IEEE
+    // 1076-2019 11.7); a SystemVerilog instance by one identifier (IEEE
+    // 1800-2023 23.3.2), never split (gate BE R5).
+    bool selected_name { };
 };
 
 std::optional<HirInstanceIdentity> hir_instance_identity(
@@ -43,6 +47,7 @@ std::optional<HirInstanceIdentity> hir_instance_identity(
             !record.udp,
             false,
             std::nullopt,
+            false,
         };
     }
     const auto& record = *instance.vhdl;
@@ -59,9 +64,12 @@ std::optional<HirInstanceIdentity> hir_instance_identity(
         true,
         !record.component && !record.configuration,
         record.linked_entity,
+        true,
     };
 }
 
+// The unit's own name in a VHDL selected instance target (`e` of
+// `work.e(a)`).
 std::string_view unqualified_target(std::string_view target) noexcept
 {
     if (const auto open = target.find('(');
@@ -69,15 +77,7 @@ std::string_view unqualified_target(std::string_view target) noexcept
         target = target.substr(0, open);
     }
     const auto dot = target.rfind('.');
-    const auto scope = target.rfind("::");
-    const auto separator = scope == std::string_view::npos
-        ? dot
-        : dot == std::string_view::npos
-            ? scope + 1U
-            : std::max(dot, scope + 1U);
-    return separator == std::string_view::npos
-        ? target
-        : target.substr(separator + 1U);
+    return dot == std::string_view::npos ? target : target.substr(dot + 1U);
 }
 
 const semantic::CompiledReference* find_instance_reference(
@@ -85,7 +85,9 @@ const semantic::CompiledReference* find_instance_reference(
     const HirInstanceIdentity& instance,
     const semantic::UnitId owner) noexcept
 {
-    const auto target = unqualified_target(instance.target);
+    const auto target = instance.selected_name
+        ? unqualified_target(instance.target)
+        : instance.target;
     // The source and the name match among the references handed to `walk`
     // (in table order); no match when the match is ambiguous.
     const auto select = [&](const auto& walk) {

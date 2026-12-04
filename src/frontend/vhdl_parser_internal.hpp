@@ -477,11 +477,6 @@ private:
   void parse_vhdl_disconnection_specification(
       std::vector<VhdlDisconnectionSpecification> &specifications,
       const Token &start);
-  // `conv(formal) => actual` on an output or inout port of a declared
-  // component, rewritten through an implicit signal (IEEE 1076-2008
-  // 6.5.7.1).
-  void rewrite_vhdl_formal_conversions(DesignUnit& unit,
-      const std::vector<DesignUnit>* entities = nullptr);
   void apply_vhdl_disconnection_specifications(
       const std::vector<SignalDeclaration> &signals,
       const std::vector<VhdlDisconnectionSpecification> &specifications,
@@ -721,8 +716,6 @@ private:
   std::vector<std::string> sequential_loop_labels_;
   std::vector<std::string> sequential_loop_labels_seen_;
   bool numeric_bit_context_{};
-  // The design unit's context imports STD.ENV (`use std.env.all`).
-  bool std_env_context_{};
   // Group templates declared by the units parsed so far.
   std::unordered_set<std::string> vhdl_group_templates_;
   // Units of physical types declared so far in this design file; a unit

@@ -6891,3 +6891,48 @@ Gate BE (Block H) replaces the elaborator's hierarchical path strings with a tab
 
 - nvc gensub7 and vhdl-compliance tb_099 fail as in the baselines (row NGF-VHDL-GENERIC).
 - The spelling ratchets report 0 sites.
+
+## Gate BE rounds 4-5: name text out of elaboration decisions, scoped names as components, virtual interface split (2026-12-03)
+
+**Round 4 (H6, V28, V160, V31).**
+- H6 is the LRM-risk subset (owner 12-02). A coverage build measured the elaboration decisions that read name text: 558 audit rows, 400 of them reached. Each row that could answer wrongly for escaped or extended identifiers, generate indices, case folding, homographs, named associations or STD names was probed on xsim and converted to the keyed route, with a fixture. The text stays only as a verify oracle.
+- The guard `fsim.elaboration-text-matching-ratchet` keeps the per-file counts at their ceilings.
+- VHDL extended identifiers E1-E11 (15.4.3).
+- V28: a block port map binds through the entity port association path, and the block-only binding code is deleted.
+- V160 and V31 are the BD2 carry-over items.
+
+**Round 5 (owner 12-02: every open BE row).**
+- The `::` scoped-name rework is a full conversion: all 431 worklist rows are converted, and `support::ScopedName` is the one representation (SV HIR schema 56).
+- F-BE-06 and class-scoped types: `C#(8)::t` records the written specialization (8.23, 8.25.1).
+- Virtual interfaces (25.9):
+  - waits, members and calls through a handle are found from the name's record, and the virtual-interface member split covers VI clocking;
+  - a null handle is a fatal run-time error;
+  - a component reached through a handle in a continuous assignment is FSIM-ELAB-SVIFACE-013.
+- H-PO, CH, the NGF rows, V8, ALTLABEL, UPKMEM and F-BE-ASSERTSCOPE-DATA are also in this round.
+- An FMF/vendor VITAL corpus (F-BE-R5-VITAL-CORPUS) was added.
+- STD.TEXTIO LINE is a true access value: designated object, null, deallocation, access equality, and GETENV's null result.
+- DesignIR is 25.
+
+**Found by the R5 verify chain and fixed (F-BE-R5-CONV-SOURCE, -RECORD-SIGN, -GETENV-NULL, -VIEW-LSP).**
+- A port map conversion whose function ignores its argument has the converted object as its source (6.5.7.1, 14.7.3.3). This was an R5 regression: VESTs tc406-tc481 and nvc vests11/22/31.
+- A record subtype port has no whole-value signedness (5.3.3; nvc issue950).
+- GETENV's LINE form is null for an undefined variable (2019 16.5.6), and LINE `=`/`/=` compare access values (9.2.3; vhdl-compliance tb_006e).
+- The mode-view input check uses the longest static prefix (8.1, 10.5.2.2). nvc driver22 is now rejected, as nvc does.
+
+The changed results are recorded in docs/lrm-compliance-notes.md (the gate BE round R5 sections).
+
+**Validation** (d8-dbglibs, `FSIM_VERIFY_LOOKUP_INDEXES=1`, v4):
+- Full ctest under `FSIM_VERIFY_KEEP_GOING`: 4013/4033. The 20 failures are the injected-fault verify guards, which fail by design in keep-going mode; the guard run alone passes 19/19.
+- UVM 123/123.
+
+| Suite | Passed / in scope (BD2 final) | Passed / in scope (BE R5) | Excluded |
+|---|---:|---:|---:|
+| vests | 3659 / 3659 | 3659 / 3659 | 6 |
+| nvc | 1250 / 1252 | 1252 / 1252 | 230 |
+| vhdl-compliance | 62 / 63 | 63 / 63 | 9 |
+| ivtest | 2620 / 2620 | 2614 / 2614 | 297 |
+| sv-tests | 1460 / 1460 | 1460 / 1460 | 37 |
+| verilator | not run (not a gate BE corpus) | | |
+
+- The six new ivtest exclusions are procedural assign/deassign and force/release of bit- and part-selects of variables, which the owner ruled strict (IEEE 1800-2023 10.6.1, 10.6.2).
+- The baseline failures nvc gensub7 and issue1366 and vhdl-compliance tb_099 now pass (NGF-VHDL-GENERIC).

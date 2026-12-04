@@ -273,7 +273,7 @@ namespace fsim::runtime::simir {
     std::error_code& error)
 {
     error.clear();
-    if (root.empty() || working.empty() || text.empty()) {
+    if (text.empty()) {
         error = std::make_error_code(std::errc::permission_denied);
         return std::nullopt;
     }
@@ -284,19 +284,19 @@ namespace fsim::runtime::simir {
         error = std::make_error_code(std::errc::invalid_argument);
         return std::nullopt;
     }
-    auto candidate = requested.is_absolute()
-        ? requested
-        : working / requested;
+    // An operating-system directory name (IEEE 1076-2019 16.5.6): an
+    // absolute one is used as written, `..` included (owner 12-02, gate BE
+    // NGF 56); a relative one is relative to the working directory. The
+    // workspace root and the working directory's chain stay protected from
+    // DIR_DELETEDIR by its caller.
+    const bool absolute = requested.is_absolute() || requested.has_root_name();
+    if (!absolute && (root.empty() || working.empty())) {
+        error = std::make_error_code(std::errc::permission_denied);
+        return std::nullopt;
+    }
+    auto candidate = absolute ? requested : working / requested;
     candidate = support::native_fs::weakly_canonical(candidate, error);
-    if (error || !vhdl_path_below_root(root, candidate)) {
-        if (!error) {
-            // A directory that does not exist is not found wherever it
-            // would be (IEEE 1076-2019 16.5.6 DIR_OPEN_STATUS).
-            std::error_code missing;
-            error = support::native_fs::exists(candidate, missing) || missing
-                ? std::make_error_code(std::errc::permission_denied)
-                : std::make_error_code(std::errc::no_such_file_or_directory);
-        }
+    if (error) {
         return std::nullopt;
     }
     return candidate;

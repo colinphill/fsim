@@ -578,7 +578,10 @@ std::string Simulation::Impl::reset_refusal() const
 
 bool Simulation::request_reset(const ResetRequest request)
 {
-    if (!reset_supported()) {
+    // Every reason a reset cannot reach the time-zero state refuses the
+    // request here, as $reset does (IEEE 1800-2023 D.8, 38.4 vpiReset;
+    // IEEE 1076-2019 23.5 vhpiReset): the caller reports reset_refusal().
+    if (!impl_->reset_refusal().empty()) {
         return false;
     }
     impl_->reset_requests.push_back(request);
@@ -1078,11 +1081,54 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
             };
             std::vector<elaboration::SdfNetDelayInfo> fresh;
             const runtime::simir::NetDelayTable none { };
+            // The running design's records follow the tables given below, so
+            // that VPI reads the delays the copies run with (IEEE 1800-2023
+            // 38.32, vpi_get_delays).
+            // The annotation lists every record from the baseline design on
+            // (the session plans the cumulative files again), so the records
+            // that retime a copy are made again below, in order.
+            auto records = impl_->built.design.sdf_net_delays();
+            std::erase_if(records, [](const elaboration::SdfNetDelayInfo& each) {
+                return each.retimed;
+            });
+            const auto give_table = [&](const elaboration::SdfNetDelayInfo& record,
+                                        const std::vector<runtime::simir::ProcessId>& drivers,
+                                        const std::pair<std::uint32_t, std::uint32_t>& bits,
+                                        const bool whole) {
+                const auto table = elaboration::sdf_net_delay_table(
+                    record.delays, record.reject, record.error);
+                for (const auto driver : drivers) {
+                    const auto process = impl_->running_process(driver);
+                    (void)(whole
+                            ? impl_->interpreter->set_net_delay_table(process, table)
+                            : impl_->interpreter->set_net_delay_bits_table(
+                                  process, bits.first, bits.second, table));
+                }
+            };
             for (const auto& record : annotated->sdf_net_delays()) {
                 const auto& running = impl_->built.design.sdf_net_delays();
+                // A record that retimes the copy of a split of the baseline
+                // design (SdfNetDelayInfo::retimed): its drivers are the
+                // running design's, and it takes them for its bits.
+                if (record.delayed && record.retimed) {
+                    if (const auto bits = elaboration::sdf_net_delay_terminal_bits(
+                            impl_->built.design, record.destination)) {
+                        give_table(record, record.drivers(), *bits,
+                            bits->first == 0U
+                                && bits->second
+                                    == impl_->built.design
+                                           .signals()[record.load_signal].width);
+                        std::erase_if(records, [&](const auto& each) {
+                            return each.retimed && same_load(each, record);
+                        });
+                        records.push_back(record);
+                    }
+                    continue;
+                }
                 if (!record.delayed) {
                     for (const auto& each : running) {
-                        if (each.delayed && same_load(each, record)) {
+                        if (each.delayed && !each.retimed
+                            && same_load(each, record)) {
                             for (const auto driver : each.drivers())
                                 (void)impl_->interpreter->set_net_delay_table(
                                     impl_->running_process(driver), none);
@@ -1092,7 +1138,8 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                 }
                 const auto kept = std::ranges::find_if(running,
                     [&](const auto& each) {
-                        return each.delayed && same_load(each, record);
+                        return each.delayed && !each.retimed
+                            && same_load(each, record);
                     });
                 if (kept != running.end()) {
                     // A load that stays delayed takes the new delays for its
@@ -1100,13 +1147,24 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                     // record alone (a driver shared by per-source records has
                     // one table per source group, which only a retiming of
                     // identical splits maps).
-                    if (std::ranges::count(running, kept->driver,
-                            &elaboration::SdfNetDelayInfo::driver) == 1) {
+                    if (std::ranges::count_if(running, [&](const auto& each) {
+                            return !each.retimed && each.driver == kept->driver;
+                        }) == 1) {
                         for (const auto driver : kept->drivers())
                             (void)impl_->interpreter->set_net_delay_table(
                                 impl_->running_process(driver),
                                 elaboration::sdf_net_delay_table(
                                     record.delays, record.reject, record.error));
+                        const auto held = std::ranges::find_if(records,
+                            [&](const auto& each) {
+                                return each.delayed && !each.retimed
+                                    && same_load(each, record);
+                            });
+                        if (held != records.end()) {
+                            held->delays = record.delays;
+                            held->reject = record.reject;
+                            held->error = record.error;
+                        }
                     }
                     continue;
                 }
@@ -1122,7 +1180,7 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                     impl_->built.design, record.destination);
                 const auto wider = !bits ? running.end()
                     : std::ranges::find_if(running, [&](const auto& each) {
-                          if (!each.delayed
+                          if (!each.delayed || each.retimed
                               || each.destination.object
                                   != record.destination.object) {
                               return false;
@@ -1135,8 +1193,9 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                                   <= held->first + held->second;
                       });
                 if (wider != running.end()
-                    && std::ranges::count(running, wider->driver,
-                           &elaboration::SdfNetDelayInfo::driver) == 1) {
+                    && std::ranges::count_if(running, [&](const auto& each) {
+                           return !each.retimed && each.driver == wider->driver;
+                       }) == 1) {
                     const auto table = elaboration::sdf_net_delay_table(
                         record.delays, record.reject, record.error);
                     for (const auto driver : wider->drivers())
@@ -1146,6 +1205,19 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                     std::erase_if(fresh, [&](const auto& each) {
                         return same_load(each, record);
                     });
+                    // The bits' own record, on the wider run's drivers; a
+                    // later record of the same bits replaces it (16.3).
+                    auto bits_record = record;
+                    bits_record.delayed = true;
+                    bits_record.retimed = true;
+                    bits_record.load_signal = wider->load_signal;
+                    bits_record.driver = wider->driver;
+                    bits_record.run_drivers = wider->drivers();
+                    bits_record.strength_drivers.clear();
+                    std::erase_if(records, [&](const auto& each) {
+                        return each.retimed && same_load(each, bits_record);
+                    });
+                    records.push_back(std::move(bits_record));
                     continue;
                 }
                 // Later records to one load replace earlier ones (16.3).
@@ -1154,6 +1226,7 @@ SdfReannotationCommitResult Simulation::commit_sdf_reannotation(
                 });
                 fresh.push_back(record);
             }
+            impl_->built.design.replace_sdf_net_delays(std::move(records));
             for (auto& record : fresh) {
                 record.delayed = false;
                 record.load_signal = { };

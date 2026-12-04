@@ -174,21 +174,21 @@ void sv_const_printf(const char* const format, ...)
 
 /// BD2 E1 R2: the positions (ascending, unique) of the classes that can match
 /// a class constant `identity` (`C::name`): a class with a property of that
-/// canonical identity, or the class whose canonical identity is the part
-/// before the last "::". The old walk visited every class in table order;
-/// callers apply the old per-class test to these in the same order.
+/// canonical identity, or the class whose canonical identity is `owner`
+/// (member_owner_identity; gate BE R5). The old walk visited every class in
+/// table order; callers apply the old per-class test to these in the same
+/// order.
 [[nodiscard]] std::vector<std::uint32_t> class_constant_candidates(
     const semantic::CompiledDesign& design, const std::string_view identity,
-    const std::size_t cut)
+    const std::string_view owner)
 {
     std::vector<std::uint32_t> positions;
     for (const auto& holder :
         design.systemverilog_class_properties_with_identity(identity)) {
         positions.push_back(holder.class_position);
     }
-    if (cut != std::string_view::npos) {
-        const auto owners
-            = design.systemverilog_classes_with_identity(identity.substr(0U, cut));
+    if (!owner.empty()) {
+        const auto owners = design.systemverilog_classes_with_identity(owner);
         positions.insert(positions.end(), owners.begin(), owners.end());
     }
     std::ranges::sort(positions);
@@ -220,7 +220,8 @@ resolve_constant_name_declaration(
             if (const auto rebound
                 = semantic::CompiledDesignResolver { specialization }
                       .resolve_systemverilog_constant(
-                          expression.text, specialization.scope(), false,
+                          semantic::sv::expression_path(expression),
+                          specialization.scope(), false,
                           expression.referenced_name
                               ? expression.referenced_name->source_order
                               : 0U)
@@ -263,7 +264,8 @@ resolve_constant_name_declaration(
         if (const auto rebound
             = semantic::CompiledDesignResolver { specialization }
                   .resolve_systemverilog_constant(
-                      expression.text, lookup_scope, false, source_order)
+                      semantic::sv::expression_path(expression), lookup_scope,
+                      false, source_order)
                   .unique()) {
             return rebound;
         }
@@ -276,7 +278,8 @@ resolve_constant_name_declaration(
             if (const auto prefix
                 = semantic::CompiledDesignResolver { specialization }
                       .resolve_systemverilog_constant(
-                          std::string_view { expression.text }.substr(0U, dot),
+                          semantic::sv::root_path(expression,
+                              std::string_view { expression.text }.substr(0U, dot)),
                           lookup_scope, false, source_order)
                       .unique()) {
                 return prefix;
@@ -2851,14 +2854,14 @@ private:
             result && dot != std::string::npos) {
             const auto declaration = specialization_.find_declaration(
                 *selected);
-            // A package-qualified prefix (`pkg::P.m`) names P.
-            auto prefix = std::string_view { record.text }.substr(0U, dot);
-            if (const auto scope = prefix.rfind("::");
-                scope != std::string_view::npos) {
-                prefix.remove_prefix(scope + 2U);
-            }
+            // A package-qualified prefix (`pkg::P.m`) names P: the root's
+            // own identifier (gate BE R5).
+            const auto root = semantic::sv::root_path(
+                record.referenced_name ? &*record.referenced_name : nullptr,
+                std::string_view { record.text }.substr(0U, dot));
             if (declaration && declaration->systemverilog != nullptr
-                && declaration->systemverilog->name == prefix) {
+                && !root.empty()
+                && declaration->systemverilog->name == root.last()) {
                 const auto slice = declaration->systemverilog->type
                     ? member_slice(*declaration->systemverilog->type,
                           std::string_view { record.text }.substr(dot + 1U))
@@ -3671,15 +3674,15 @@ private:
         }
         const auto selected = *resolved;
         const auto declaration = specialization_.find_declaration(selected);
-        // A package-qualified prefix (`pkg::P.m`) names P.
-        auto prefix = std::string_view { text }.substr(0U, dot);
-        if (const auto scope = prefix.rfind("::");
-            scope != std::string_view::npos) {
-            prefix.remove_prefix(scope + 2U);
-        }
+        // A package-qualified prefix (`pkg::P.m`) names P: the root's
+        // own identifier (gate BE R5).
+        const auto& base = *base_view->systemverilog;
+        const auto root = semantic::sv::root_path(
+            base.referenced_name ? &*base.referenced_name : nullptr,
+            std::string_view { text }.substr(0U, dot));
         if (!declaration || declaration->systemverilog == nullptr
-            || !declaration->systemverilog->type
-            || declaration->systemverilog->name != prefix
+            || !declaration->systemverilog->type || root.empty()
+            || declaration->systemverilog->name != root.last()
             || !unpacked_aggregate(*declaration->systemverilog->type)) {
             return std::nullopt;
         }
@@ -4259,7 +4262,6 @@ private:
         // selects within it.
         const auto record = declaration
             ? specialization_.find_declaration(*declaration) : std::nullopt;
-        const std::string_view text { view->systemverilog->text };
         // A subprogram's variable is read from its frame instead: only a
         // unit-level variable is queried by its declaration.
         const auto unit_level = [&](const semantic::ScopeId scope) {
@@ -4280,11 +4282,14 @@ private:
                 || record->systemverilog->form == Form::parameter
                 || record->systemverilog->form == Form::local_parameter
                 || object)
-            || !(text == record->systemverilog->name
-                || (text.ends_with(record->systemverilog->name)
-                    && text.substr(0U,
-                           text.size() - record->systemverilog->name.size())
-                        .ends_with("::")))) {
+            // The name itself, possibly package-qualified: its own
+            // identifier (gate BE R5; a member path is one opaque name).
+            || [&] {
+                   const auto path
+                       = semantic::sv::expression_path(*view->systemverilog);
+                   return path.empty()
+                       || path.last() != record->systemverilog->name;
+               }()) {
             return std::nullopt;
         }
         const auto& type = declaration_type(*declaration);
@@ -4596,7 +4601,7 @@ private:
             // (6.20.3); the resolver selects it in this specialization.
             semantic::sv::TypeReference named;
             named.target.target = *declaration->systemverilog->declared_type;
-            named.target.spelling = declaration->systemverilog->name;
+            semantic::sv::set_type_target_identifier(named, declaration->systemverilog->name);
             return resolver.underlying_systemverilog_type(
                        named, declaration->systemverilog->scope)
                 .value_or(named);
@@ -4632,7 +4637,7 @@ private:
         const auto selected
             = semantic::CompiledDesignResolver { specialization_ }
                   .resolve_systemverilog_named_type(
-                      name, record.scope)
+                      semantic::sv::nominal_path(record, name), record.scope)
                   .unique();
         return selected ? declaration_type(*selected) : std::nullopt;
     }
@@ -4737,7 +4742,7 @@ private:
                     semantic::sv::set_builtin_type(
                         *type, support::SystemVerilogBuiltinType::int_type);
                 } else {
-                    type->target.spelling = std::to_string(*width);
+                    semantic::sv::set_type_target_identifier(*type, std::to_string(*width));
                 }
                 if (*width > 1U && result->unsized
                     && result->width == 1U) {
@@ -4776,7 +4781,7 @@ private:
                     type->executable_width = *width;
                     type->four_state = true;
                     type->signed_value = result->signed_value;
-                    type->target.spelling = std::string { cast_name };
+                    semantic::sv::set_type_target_identifier(*type, std::string { cast_name });
                 } else if (support::systemverilog_integer_vector(cast_builtin)) {
                     type.emplace();
                     type->executable_width = 1U;
@@ -4824,8 +4829,9 @@ private:
                           };
                     const auto selected
                         = semantic::CompiledDesignResolver { specialization_ }
-                              .resolve_systemverilog(cast_name, record.scope,
-                                  size_constant, false)
+                              .resolve_systemverilog(
+                                  semantic::sv::nominal_path(record, cast_name),
+                                  record.scope, size_constant, false)
                               .unique();
                     const auto size = selected
                         ? value_for_declaration(*selected) : std::nullopt;
@@ -4839,7 +4845,7 @@ private:
                             = static_cast<std::uint64_t>(*width);
                         type->four_state = true;
                         type->signed_value = result->signed_value;
-                        type->target.spelling = std::to_string(*width);
+                        semantic::sv::set_type_target_identifier(*type, std::to_string(*width));
                     }
                 }
             }
@@ -5260,10 +5266,11 @@ private:
                       };
                 const semantic::CompiledDesignResolver resolver {
                     specialization_ };
+                const auto written = semantic::sv::expression_path(record);
                 const auto resolved = resolver.resolve_systemverilog(
-                    record.text, record.scope, function, false);
+                    written, record.scope, function, false);
                 const auto visible_name = resolver.resolve_systemverilog(
-                    record.text, record.scope, { }, false);
+                    written, record.scope, { }, false);
                 const bool old_function = resolved.unique().has_value();
                 const bool old_unresolved = !old_function
                     && !class_member_call
@@ -5423,11 +5430,13 @@ private:
             && record.nominal_type_target->valid()) {
             type.emplace();
             type->target.target = *record.nominal_type_target;
-            type->target.spelling = record.nominal_type;
+            semantic::sv::set_type_target_path(
+                *type, semantic::sv::nominal_path(record, record.nominal_type));
         } else if (const auto selected
             = semantic::CompiledDesignResolver { specialization_ }
                   .resolve_systemverilog_named_type(
-                      record.nominal_type, record.scope)
+                      semantic::sv::nominal_path(record, record.nominal_type),
+                      record.scope)
                   .unique()) {
             type = declaration_type(*selected);
         }
@@ -5882,7 +5891,8 @@ private:
                               && candidate.systemverilog->callable->function;
                       };
                 selected = semantic::CompiledDesignResolver { specialization_ }
-                               .resolve_systemverilog(record.text,
+                               .resolve_systemverilog(
+                                   semantic::sv::expression_path(record),
                                    record.scope, function, false)
                                .unique();
             }
@@ -6542,13 +6552,14 @@ private:
                     == support::ExpressionMarker::sv_static_property)) {
             return std::nullopt;
         }
-        const std::string_view identity
-            = !choice_record.class_member_identity.empty()
+        // The member's own identifier (gate BE R5: marker_member, never a
+        // split identity).
+        if (!choice_record.marker_member.empty()) {
+            return std::string_view { choice_record.marker_member };
+        }
+        return !choice_record.class_member_identity.empty()
             ? std::string_view { choice_record.class_member_identity }
             : std::string_view { choice_record.text };
-        const auto cut = identity.rfind("::");
-        return cut == std::string_view::npos ? identity
-                                             : identity.substr(cut + 2U);
     }
 
     /// A packed array whose elements are packed structures (`s_t [1:0]`,
@@ -7258,8 +7269,9 @@ private:
         const auto root_name
             = std::string_view { record.text }.substr(0U, separator);
         const auto root = semantic::CompiledDesignResolver { specialization_ }
-                              .resolve_systemverilog(root_name, record.scope,
-                                  { }, false)
+                              .resolve_systemverilog(
+                                  semantic::sv::root_path(record, root_name),
+                                  record.scope, { }, false)
                               .unique();
         if (!root) {
             return std::nullopt;
@@ -10221,7 +10233,8 @@ private:
                   };
             if (semantic::CompiledDesignResolver { specialization_ }
                     .resolve_systemverilog(
-                        record.text, record.scope, function, false)
+                        semantic::sv::expression_path(record), record.scope,
+                        function, false)
                     .unique()) {
                 std::fprintf(stderr,
                     "user_function_returns_real: '%s' unselected, text "
@@ -10548,9 +10561,12 @@ private:
             : record.marker == support::ExpressionMarker::sv_static_property
             ? std::string_view { record.marker_argument }
             : std::string_view { };
-        const auto cut = identity.rfind("::");
-        const auto member = cut == std::string_view::npos
-            ? identity : identity.substr(cut + 2U);
+        // The member's identifier and its class (gate BE R5).
+        const auto member = !record.marker_member.empty()
+            ? std::string_view { record.marker_member }
+            : identity;
+        const auto owner_identity
+            = semantic::sv::member_owner_identity(identity, member);
         // The first non-forward class holding the property or, named by the
         // identity's scope, the non-type parameter.
         struct ClassConstantOwner {
@@ -10569,8 +10585,8 @@ private:
                 found = { &candidate, &*property_found, nullptr };
                 return true;
             }
-            if (cut != std::string_view::npos
-                && identity.substr(0U, cut) == candidate.canonical_identity) {
+            if (!owner_identity.empty()
+                && owner_identity == candidate.canonical_identity) {
                 if (const auto parameter_found = std::ranges::find(
                         candidate.parameters, member,
                         &semantic::sv::ClassParameter::name);
@@ -10589,7 +10605,7 @@ private:
                 ClassConstantOwner found;
                 for (const auto candidate_position :
                     class_constant_candidates(
-                        specialization_.design(), identity, cut)) {
+                        specialization_.design(), identity, owner_identity)) {
                     const auto& candidate
                         = specialization_.design().systemverilog_hir.classes()[
                             candidate_position];
@@ -10964,7 +10980,10 @@ bool hir_systemverilog_constant_expression(
                         == support::ExpressionMarker::sv_static_property
                     ? std::string_view { source.marker_argument }
                     : std::string_view { };
-                const auto cut = identity.rfind("::");
+                // The member's identifier and its class (gate BE R5).
+                const std::string_view member { source.marker_member };
+                const auto owner_identity
+                    = semantic::sv::member_owner_identity(identity, member);
                 const auto holds_static_property = [&](
                     const semantic::sv::ClassDeclaration& owner) {
                     return std::ranges::any_of(owner.properties,
@@ -10974,15 +10993,13 @@ bool hir_systemverilog_constant_expression(
                                        && property.canonical_identity
                                            == identity;
                                })
-                        || (cut != std::string_view::npos
-                            && identity.substr(0U, cut)
-                                == owner.canonical_identity
+                        || (!owner_identity.empty()
+                            && owner_identity == owner.canonical_identity
                             && std::ranges::any_of(owner.parameters,
                                 [&](const semantic::sv::ClassParameter&
                                         parameter) {
                                     return !parameter.type_parameter
-                                        && parameter.name
-                                            == identity.substr(cut + 2U);
+                                        && parameter.name == member;
                                 }));
                 };
                 const bool owner_holds = semantic::checked_find(
@@ -10991,7 +11008,8 @@ bool hir_systemverilog_constant_expression(
                     [&] {
                         for (const auto owner_position :
                             class_constant_candidates(
-                                specialization.design(), identity, cut)) {
+                                specialization.design(), identity,
+                                owner_identity)) {
                             const auto& owner
                                 = specialization.design()
                                       .systemverilog_hir.classes()[owner_position];

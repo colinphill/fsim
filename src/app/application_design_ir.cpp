@@ -204,6 +204,7 @@ class DesignIrBuilder final {
     verify_object_scopes();
     add_processes();
     verify_process_scopes();
+    add_assertion_controls();
     add_conversions();
     build_pending_lazy_index_for_testing();
     if (!result_.rebind_path_table(std::move(paths_).freeze())) {
@@ -2365,6 +2366,52 @@ class DesignIrBuilder final {
           process->second,
           input.native_handle,
           result_.processes()[process->second.value()].source);
+    }
+  }
+
+  // The assertion controls of each process (IEEE 1800-2023 20.11; gate BE
+  // R5): its sites' names and its control task lists, whose occurrences
+  // become scopes. In process order.
+  void add_assertion_controls() {
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
+    const auto& recorded = Access::process_assertion_controls(elaborated_);
+    std::vector<std::uint32_t> order;
+    order.reserve(recorded.size());
+    for (const auto& entry : recorded) {
+      order.push_back(entry.first);
+    }
+    std::ranges::sort(order);
+    for (const auto index : order) {
+      const auto process = process_by_runtime_.find(index);
+      if (process == process_by_runtime_.end()) {
+        continue;
+      }
+      const auto& input = recorded.at(index);
+      di::ProcessAssertionControls output;
+      output.process = process->second;
+      output.process_name = input.process_name;
+      output.sites.reserve(input.sites.size());
+      for (const auto& site : input.sites) {
+        output.sites.push_back(
+            {site.type, site.directive, site.blocks, site.label});
+      }
+      output.lists.reserve(input.lists.size());
+      for (const auto& list : input.lists) {
+        auto& items = output.lists.emplace_back();
+        items.reserve(list.size());
+        for (const auto& item : list) {
+          di::ProcessAssertionControls::Item converted;
+          for (const auto base : item.bases) {
+            if (const auto scope = scope_of(base)) {
+              converted.bases.push_back(*scope);
+            }
+          }
+          converted.names = item.names;
+          converted.text = item.text;
+          items.push_back(std::move(converted));
+        }
+      }
+      result_.mutable_assertion_controls().push_back(std::move(output));
     }
   }
 

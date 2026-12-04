@@ -206,8 +206,11 @@ SystemVerilogClassExecution::invoke_checked_class_cast(
     }
 }
 
+// Verify mode only: the text a property identity was printed from (gate BE
+// R5: the runtime takes the parts from the property records).
 std::pair<std::string_view, std::string_view>
-SystemVerilogClassExecution::static_property_parts(const std::string_view identity)
+SystemVerilogClassExecution::static_property_parts_oracle(
+    const std::string_view identity)
 {
     const auto separator = identity.rfind("::");
     if (separator == std::string_view::npos

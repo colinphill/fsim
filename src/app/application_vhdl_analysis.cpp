@@ -553,7 +553,78 @@ class AnalysisOrderValidator {
                   child.span);
               continue;
           }
-          validate_block_labels(child, region->then_body.generate_regions);
+          if (region->kind != frontend::GenerateKind::Conditional
+              && region->kind != frontend::GenerateKind::Selection) {
+              validate_block_labels(child, region->then_body.generate_regions);
+              continue;
+          }
+          // 3.4.2: the generate specification of an if or case generate
+          // statement's block configuration is one of its alternative
+          // labels; it is required for a case generate statement and for an
+          // if generate statement whose first condition has a label. The
+          // nested block configurations name statements of the body that
+          // follows that label.
+          struct Alternative {
+              const std::string* label;
+              const frontend::GenerateBody* body;
+          };
+          std::vector<Alternative> alternatives;
+          if (region->kind == frontend::GenerateKind::Conditional) {
+              for (const auto* current = &*region; current != nullptr;) {
+                  alternatives.push_back(
+                      { &current->vhdl_alternative_label, &current->then_body });
+                  const auto& tail = current->else_body.generate_regions;
+                  if (tail.size() == 1U && tail.front().vhdl_elsif) {
+                      current = &tail.front();
+                      continue;
+                  }
+                  alternatives.push_back(
+                      { &current->vhdl_else_alternative_label, &current->else_body });
+                  current = nullptr;
+              }
+          } else {
+              for (const auto& alternative : region->alternatives) {
+                  alternatives.push_back(
+                      { &alternative.vhdl_alternative_label, &alternative.body });
+              }
+          }
+          if (!child.generate_index) {
+              if (region->kind == frontend::GenerateKind::Selection
+                  || !region->vhdl_alternative_label.empty()) {
+                  report("FSIM-FE-VHCONFIG-003",
+                      "block configuration '" + child.block_name
+                          + "' of " + (region->kind == frontend::GenerateKind::Selection
+                              ? "a case generate statement"
+                              : "an if generate statement whose first condition "
+                                "has an alternative label")
+                          + " requires an alternative label as its generate "
+                            "specification (IEEE 1076-2008 3.4.2)",
+                      child.span);
+                  continue;
+              }
+              validate_block_labels(child, region->then_body.generate_regions);
+              continue;
+          }
+          const auto& specification = *child.generate_index;
+          const auto chosen = specification.kind == frontend::ExpressionKind::Identifier
+              ? std::ranges::find_if(alternatives, [&](const Alternative& alternative) {
+                    return !alternative.label->empty()
+                        && *alternative.label == support::decode_vhdl_identifier(
+                               specification.text);
+                })
+              : alternatives.end();
+          if (chosen == alternatives.end()) {
+              report("FSIM-FE-VHCONFIG-003",
+                  "the generate specification of block configuration '"
+                      + child.block_name
+                      + "' is not an alternative label of that "
+                      + (region->kind == frontend::GenerateKind::Selection
+                              ? "case" : "if")
+                      + " generate statement (IEEE 1076-2008 3.4.2)",
+                  child.span);
+              continue;
+          }
+          validate_block_labels(child, chosen->body->generate_regions);
       }
   }
 

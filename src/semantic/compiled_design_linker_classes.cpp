@@ -9,33 +9,6 @@
 namespace fsim::semantic {
 namespace {
 
-std::string reference_library(const std::string_view identity)
-{
-    const auto separator = identity.find("::");
-    return separator == std::string_view::npos
-        ? std::string { "work" }
-        : std::string { identity.substr(0, separator) };
-}
-
-std::string reference_name(const std::string_view identity)
-{
-    const auto separator = identity.rfind("::");
-    return separator == std::string_view::npos
-        ? std::string { identity }
-        : std::string { identity.substr(separator + 2U) };
-}
-
-void append_reference(std::vector<CompiledReference>& references,
-    const UnitId owner, const std::string_view identity,
-    const SourceSpanId source)
-{
-    if (identity.empty())
-        return;
-    references.push_back({ CompiledReferenceKind::class_declaration,
-        owner, reference_library(identity), reference_name(identity),
-        std::string { identity }, source, std::nullopt });
-}
-
 // HIR records by id, built once per pass.
 // Ids in a linked design need not be dense, and a missed dense slot made
 // every lookup a scan over all records.
@@ -46,6 +19,38 @@ public:
         index(hir.statements(), statements_);
         index(hir.declarations(), declarations_);
         index(hir.expressions(), expressions_);
+        // Class identities as identifiers, and the class owning each
+        // method (gate BE R5: identities are never split).
+        for (const auto& declaration : hir.classes()) {
+            auto path = sv::class_identity_path(declaration);
+            class_paths_.try_emplace(
+                sv::class_declaration_identity(declaration), path);
+            class_paths_.try_emplace(
+                declaration.canonical_identity, std::move(path));
+            for (const auto& method : declaration.methods) {
+                method_owners_.try_emplace(
+                    method.canonical_identity, method.owner_identity);
+            }
+        }
+    }
+
+    // A class identity's identifiers; the identity as one opaque
+    // identifier for a class this design does not hold.
+    [[nodiscard]] support::ScopedName class_path(
+        const std::string_view identity) const
+    {
+        const auto found = class_paths_.find(identity);
+        return found != class_paths_.end() ? found->second
+                                           : support::scoped_name(std::string { identity });
+    }
+
+    // The identity of the class declaring the method `identity`.
+    [[nodiscard]] std::string_view method_owner(
+        const std::string_view identity) const
+    {
+        const auto found = method_owners_.find(identity);
+        return found == method_owners_.end() ? std::string_view { }
+                                             : std::string_view { found->second };
     }
 
     [[nodiscard]] const sv::Statement* statement(const StatementId id) const
@@ -88,14 +93,31 @@ private:
     std::unordered_map<std::uint32_t, const sv::Statement*> statements_;
     std::unordered_map<std::uint32_t, const sv::Declaration*> declarations_;
     std::unordered_map<std::uint32_t, const sv::Expression*> expressions_;
+    std::map<std::string, support::ScopedName, std::less<>> class_paths_;
+    std::map<std::string, std::string, std::less<>> method_owners_;
 };
+
+// A reference to the class `identity`: its library and own name from the
+// identity's identifiers (gate BE R5).
+void append_reference(const ReferenceLookup& lookup,
+    std::vector<CompiledReference>& references,
+    const UnitId owner, const std::string_view identity,
+    const SourceSpanId source)
+{
+    if (identity.empty())
+        return;
+    const auto path = lookup.class_path(identity);
+    references.push_back({ CompiledReferenceKind::class_declaration,
+        owner, path.scoped() ? path.first() : std::string { "work" },
+        path.last(), std::string { identity }, source, std::nullopt });
+}
 
 void append_type_reference(const ReferenceLookup& lookup,
     std::vector<CompiledReference>& references,
     const UnitId owner, const sv::TypeReference& type,
     const SourceSpanId fallback_source)
 {
-    append_reference(references, owner, type.class_identity,
+    append_reference(lookup, references, owner, type.class_identity,
         type.target.source.valid() ? type.target.source : fallback_source);
     // A class-scoped type (`A::q_t`, IEEE 1800-2017 8.23) is declared in
     // its class, so the design links that class even when nothing else
@@ -104,16 +126,17 @@ void append_type_reference(const ReferenceLookup& lookup,
     // analysis records the one stored.
     if (type.class_identity.empty() && !type.target.resolved()
         && !type.class_scope.empty()) {
-        append_reference(references, owner, type.qualifier.class_identity,
+        append_reference(lookup, references, owner, type.qualifier.class_identity,
             type.target.source.valid() ? type.target.source
                                        : fallback_source);
     }
     // A virtual interface names an interface that need not be instantiated
     // (IEEE 1800-2017 25.9); the design links its definition.
     if (type.virtual_interface && !type.interface_type.empty()) {
+        // An interface's name is one identifier (IEEE 1800-2023 25.9),
+        // of the referencing unit's library.
         references.push_back({ CompiledReferenceKind::module, owner,
-            reference_library(type.interface_type),
-            reference_name(type.interface_type), { },
+            std::string { "work" }, type.interface_type, { },
             type.target.source.valid() ? type.target.source
                                        : fallback_source,
             std::nullopt });
@@ -131,7 +154,7 @@ void append_type_reference(const ReferenceLookup& lookup,
             : nullptr;
         if (found != nullptr && found->referenced_name
             && !found->referenced_name->selected_class.empty()) {
-            append_reference(references, owner,
+            append_reference(lookup, references, owner,
                 found->referenced_name->selected_class, actual.source);
             continue;
         }
@@ -278,7 +301,7 @@ void append_scoped_class_references(const CompiledDesign& design,
         const auto owner = owner_for(statement.scope);
         if (!owner)
             continue;
-        append_reference(references, *owner, statement.class_handle_type,
+        append_reference(lookup, references, *owner, statement.class_handle_type,
             statement.source);
         if (statement.task_marker != support::ExpressionMarker::sv_task
             && statement.task_marker
@@ -286,11 +309,11 @@ void append_scoped_class_references(const CompiledDesign& design,
             && statement.task_marker
                 != support::ExpressionMarker::sv_static_task)
             continue;
-        const std::string_view spelling { statement.task_marker_argument };
-        const auto member = spelling.rfind("::");
-        if (member != std::string_view::npos)
-            append_reference(references, *owner, spelling.substr(0U, member),
-                statement.source);
+        // The class declaring the marked method (gate BE R5: the method's
+        // owner_identity, never a split identity).
+        append_reference(lookup, references, *owner,
+            lookup.method_owner(statement.task_marker_argument),
+            statement.source);
     }
 }
 
@@ -335,16 +358,13 @@ std::optional<UnitId> class_owner(const CompiledDesign& design,
         return unit.valid() ? std::optional<UnitId> { unit }
                             : std::nullopt;
     }
-    const auto first = declaration.canonical_identity.find("::");
-    const auto second = first == std::string::npos
-        ? std::string::npos
-        : declaration.canonical_identity.find("::", first + 2U);
-    if (first != std::string::npos && second != std::string::npos) {
+    // `lib::p::C`: package p of lib, by the identity's identifiers
+    // (gate BE R5).
+    if (const auto identity = sv::class_identity_path(declaration);
+        identity.size() >= 3U) {
         const auto package = design.find_unit(
-            UnitKind::systemverilog_package,
-            declaration.canonical_identity.substr(0, first),
-            declaration.canonical_identity.substr(
-                first + 2U, second - first - 2U));
+            UnitKind::systemverilog_package, identity.first(),
+            identity.components[1U]);
         if (package)
             return package->identity->id;
     }
@@ -406,7 +426,7 @@ void append_compiled_class_references(
         }
         const auto owner = *selected_owner;
         const auto append_relation = [&](const sv::ClassRelation& relation) {
-            append_reference(references, owner,
+            append_reference(lookup, references, owner,
                 relation.declaration_identity, relation.source);
             for (const auto& actual : relation.actuals) {
                 if (actual.type) {
@@ -418,7 +438,7 @@ void append_compiled_class_references(
         if (declaration.base) {
             append_relation(*declaration.base);
         } else {
-            append_reference(references, owner,
+            append_reference(lookup, references, owner,
                 declaration.base_declaration_identity, declaration.source);
         }
         for (const auto& relation : declaration.extended_interfaces)

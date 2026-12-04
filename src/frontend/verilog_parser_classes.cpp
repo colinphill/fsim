@@ -12,15 +12,14 @@ namespace fsim::frontend {
 
 namespace {
 
-[[nodiscard]] std::string class_identity(
-    const std::string_view enclosing_scope,
-    const std::string_view name) {
-  std::string result{enclosing_scope};
-  if (!result.empty()) {
-    result += "::";
-  }
-  result += name;
-  return result;
+// The class's enclosing scope and identity, as identifiers and spelled.
+void set_class_identity(SystemVerilogClassDeclaration& declaration,
+    support::ScopedName enclosing_scope) {
+  declaration.enclosing_path = std::move(enclosing_scope);
+  declaration.enclosing_scope = support::spelled(declaration.enclosing_path);
+  declaration.identity_path =
+      declaration.enclosing_path.child(declaration.name);
+  declaration.canonical_identity = support::spelled(declaration.identity_path);
 }
 
 }  // namespace
@@ -30,7 +29,7 @@ void VerilogParser::add_class_declaration(
     SystemVerilogClassDeclaration declaration,
     const Token& location) {
   known_class_names_.insert(declaration.name);
-  if (declaration.enclosing_scope == "$unit") {
+  if (declaration.enclosing_path == support::scoped_name("$unit")) {
     declaration.compilation_unit_imports = compilation_unit_imports_;
     std::tie(declaration.time_unit, declaration.time_precision)
         = compilation_unit_time_scale();
@@ -64,17 +63,15 @@ void VerilogParser::add_class_declaration(
 SystemVerilogClassDeclaration
 VerilogParser::parse_class_forward_declaration(
     const Token& start,
-    std::string enclosing_scope) {
+    support::ScopedName enclosing_scope) {
   SystemVerilogClassDeclaration declaration;
   declaration.standard_revision = standard_revision_;
   declaration.verilog_compatibility_profile = compatibility_profile_;
-  declaration.enclosing_scope = std::move(enclosing_scope);
   declaration.is_forward_declaration = true;
   expect_keyword("class", false, "FSIM-SV-PARSE-256");
   const auto name = expect_identifier("forward-declared class name");
   declaration.name = name.text;
-  declaration.canonical_identity = class_identity(
-      declaration.enclosing_scope, declaration.name);
+  set_class_identity(declaration, std::move(enclosing_scope));
   expect(
       TokenKind::Semicolon,
       "';' after forward class declaration",
@@ -265,7 +262,7 @@ SystemVerilogClassMethod VerilogParser::parse_class_method(
     const bool is_pure,
     const bool is_final,
     const bool is_extern,
-    const std::string_view owner_identity) {
+    const support::ScopedName& owner_identity) {
   SystemVerilogClassMethod method;
   method.standard_revision = standard_revision_;
   method.verilog_compatibility_profile = compatibility_profile_;
@@ -280,6 +277,7 @@ SystemVerilogClassMethod VerilogParser::parse_class_method(
   if (kind == SystemVerilogClassMethodKind::Task) {
     auto task = parse_task(start, prototype, true);
     method.name = std::move(task.name);
+    method.name_path = std::move(task.name_path);
     method.type_aliases = std::move(task.type_aliases);
     method.variables = std::move(task.variables);
     method.statements = std::move(task.statements);
@@ -324,8 +322,9 @@ SystemVerilogClassMethod VerilogParser::parse_class_method(
           "port list");
     }
     method.name = std::move(function.name);
-    method.kind = method.name == "new"
-            || method.name.ends_with("::new")
+    method.name_path = std::move(function.name_path);
+    // `new`, or `C::new` defined out of block (its own identifier, 8.24).
+    method.kind = callable_own_name(method) == "new"
         ? SystemVerilogClassMethodKind::Constructor
         : SystemVerilogClassMethodKind::Function;
     method.return_type = std::move(function.return_type);
@@ -341,11 +340,8 @@ SystemVerilogClassMethod VerilogParser::parse_class_method(
     method.span = std::move(function.span);
   }
   method.defined = !prototype;
-  method.canonical_identity = std::string{owner_identity};
-  if (!method.canonical_identity.empty()) {
-    method.canonical_identity += "::";
-  }
-  method.canonical_identity += method.name;
+  method.identity_path = owner_identity.child(method.name);
+  method.canonical_identity = support::spelled(method.identity_path);
   if (is_pure && !is_virtual) {
     error(
         start,
@@ -369,8 +365,9 @@ SystemVerilogClassMethod VerilogParser::parse_class_out_of_block_method(
       false,
       {});
   method.out_of_block_definition = true;
+  method.identity_path = method.name_path;
   method.canonical_identity = method.name;
-  if (method.name.find("::") == std::string::npos) {
+  if (!method.name_path.scoped()) {
     error(
         start,
         "FSIM-SV-SEM-172",
@@ -722,7 +719,7 @@ std::vector<Expression> VerilogParser::parse_constraint_block_expressions(
 
 SystemVerilogClassConstraint VerilogParser::parse_class_constraint(
     const Token& start,
-    const std::string_view owner_identity,
+    const support::ScopedName& owner_identity,
     const SystemVerilogClassVisibility visibility,
     const bool is_static,
     const bool is_pure,
@@ -735,11 +732,8 @@ SystemVerilogClassConstraint VerilogParser::parse_class_constraint(
     constraint.is_extern = is_extern;
     const auto name = expect_identifier("class constraint name");
     constraint.name = name.text;
-    constraint.canonical_identity = std::string { owner_identity };
-    if (!constraint.canonical_identity.empty()) {
-        constraint.canonical_identity += "::";
-    }
-    constraint.canonical_identity += constraint.name;
+    constraint.identity_path = owner_identity.child(constraint.name);
+    constraint.canonical_identity = support::spelled(constraint.identity_path);
     // `constraint c;` is an implicit external prototype (18.5.1).
     if (is_extern || is_pure || at(TokenKind::Semicolon)) {
         expect(
@@ -762,7 +756,7 @@ SystemVerilogClassConstraint VerilogParser::parse_class_constraint(
 
 SystemVerilogClassDeclaration VerilogParser::parse_class(
     const Token& start,
-    std::string enclosing_scope,
+    support::ScopedName enclosing_scope,
     const bool virtual_class,
     const bool interface_class) {
   SystemVerilogClassDeclaration declaration;
@@ -784,7 +778,6 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       implicit_net_references_.size() };
   declaration.standard_revision = standard_revision_;
   declaration.verilog_compatibility_profile = compatibility_profile_;
-  declaration.enclosing_scope = std::move(enclosing_scope);
   declaration.is_virtual = virtual_class || interface_class;
   declaration.is_interface = interface_class;
   if (match_keyword("automatic")) {
@@ -801,8 +794,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
 
   const auto name = expect_identifier("class name");
   declaration.name = name.text;
-  declaration.canonical_identity = class_identity(
-      declaration.enclosing_scope, declaration.name);
+  set_class_identity(declaration, std::move(enclosing_scope));
 
   if (match(TokenKind::Hash)) {
     DesignUnit parameter_owner;
@@ -812,12 +804,11 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
 
   const auto parse_selected_name = [&]() {
     const auto first = expect_identifier("class type name");
-    std::string selected = first.text;
+    auto selected = support::scoped_name(first.text);
     auto span = first.span;
     while (match(TokenKind::Scope)) {
       const auto suffix = expect_identifier("selected class type name");
-      selected += "::";
-      selected += suffix.text;
+      selected.components.push_back(suffix.text);
       span = cover(span, suffix.span);
     }
     return std::pair{std::move(selected), std::move(span)};
@@ -825,7 +816,8 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
   const auto parse_base = [&]() {
     auto [selected, span] = parse_selected_name();
     SystemVerilogClassBase base;
-    base.name = std::move(selected);
+    base.name = support::spelled(selected);
+    base.name_path = std::move(selected);
     base.span = std::move(span);
     if (match(TokenKind::Hash)) {
       const auto hash = previous();
@@ -991,7 +983,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
         add_class_declaration(
             declaration.nested_classes,
             parse_class_forward_declaration(
-                nested_start, declaration.canonical_identity),
+                nested_start, declaration.identity_path),
             nested_start);
       } else {
         DesignUnit type_owner;
@@ -1044,7 +1036,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
         add_class_declaration(
             declaration.nested_classes,
             parse_class(
-                previous(), declaration.canonical_identity, true),
+                previous(), declaration.identity_path, true),
             qualifier);
       } else {
         error(
@@ -1066,7 +1058,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
         add_class_declaration(
             declaration.nested_classes,
             parse_class(
-                previous(), declaration.canonical_identity, false, true),
+                previous(), declaration.identity_path, false, true),
             qualifier);
       } else {
         error(
@@ -1081,7 +1073,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       const auto nested_start = previous();
       add_class_declaration(
           declaration.nested_classes,
-          parse_class(nested_start, declaration.canonical_identity),
+          parse_class(nested_start, declaration.identity_path),
           nested_start);
       continue;
     }
@@ -1158,7 +1150,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
           is_pure,
           is_final,
           is_extern,
-          declaration.canonical_identity));
+          declaration.identity_path));
       continue;
     }
 
@@ -1195,7 +1187,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
       expect_keyword("constraint", false, "FSIM-SV-PARSE-267");
       auto constraint = parse_class_constraint(
           constraint_start,
-          declaration.canonical_identity,
+          declaration.identity_path,
           visibility,
           is_static,
           is_pure,
@@ -1274,7 +1266,7 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
           SystemVerilogClassMethodKind::Function,
           SystemVerilogClassVisibility::Public,
           false, false, false, false, false,
-          declaration.canonical_identity));
+          declaration.identity_path));
     } else if (auto call = parse_statement()) {
       constructor->statements.insert(
           constructor->statements.begin(), std::move(*call));
@@ -1311,10 +1303,7 @@ void VerilogParser::check_class_randomization_rules(
     error(anchor, std::move(code), std::move(message));
   };
   for (const auto& method : declaration.methods) {
-    const auto separator = method.name.rfind("::");
-    const auto name = separator == std::string::npos
-        ? std::string_view{method.name}
-        : std::string_view{method.name}.substr(separator + 2U);
+    const std::string_view name = callable_own_name(method);
     if (name == "randomize" || name == "rand_mode"
         || name == "constraint_mode" || name == "srandom"
         || name == "get_randstate" || name == "set_randstate") {
@@ -1412,7 +1401,9 @@ void VerilogParser::link_out_of_block_constraints(ParsedDesign& design) {
     }
     if (prototypes.empty()) {
       report(definition.span, "FSIM-SV-CLASS-031",
-          "out-of-block constraint '" + owner + "::" + definition.name
+          "out-of-block constraint '"
+              + support::spelled(
+                  support::scoped_name(owner).child(definition.name))
               + "' has no matching constraint prototype");
       continue;
     }
@@ -1427,8 +1418,10 @@ void VerilogParser::link_out_of_block_constraints(ParsedDesign& design) {
     for (const auto& constraint : declaration->constraints) {
       if (constraint.is_extern && !constraint.defined) {
         report(constraint.span, "FSIM-SV-CLASS-032",
-            "extern constraint '" + declaration->name + "::"
-                + constraint.name + "' has no definition");
+            "extern constraint '"
+                + support::spelled(support::scoped_name(declaration->name)
+                      .child(constraint.name))
+                + "' has no definition");
       }
     }
   }

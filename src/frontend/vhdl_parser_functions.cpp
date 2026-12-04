@@ -1074,11 +1074,14 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
     for (const auto& local_name : names) {
       const auto canonical =
           vhdl_name(local_name.text);
-      // The same identifier (15.4: \v\ and v differ) declared twice.
+      // The same identifier (15.4: \v\ and v differ) declared twice. The
+      // function's designator is declared in the enclosing region, not in
+      // the function's own declarative region (IEEE 1076-2008 12.1), so a
+      // local of that name is legal and hides the function in the body
+      // (12.3).
       const auto identity = vhdl_identity_key(local_name);
       const bool conflict =
-          vhdl_declared_identity_key(function) == identity
-          || canonical == function.vhdl_return_identifier
+          canonical == function.vhdl_return_identifier
           || vhdl_declares("vhdl-function-local-parameter-conflict",
               function.arguments, identity)
           || vhdl_declares("vhdl-function-local-duplicate",

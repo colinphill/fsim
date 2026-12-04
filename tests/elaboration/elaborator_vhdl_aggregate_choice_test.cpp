@@ -507,7 +507,7 @@ end architecture;
   reject(
       "vhdl_aggregate_signal_target_generic_index.vhd",
       R"(
-entity Invalid is generic (GEN : integer); end entity;
+entity Invalid is generic (GEN : integer := 0); end entity;
 architecture rtl of invalid is
   signal S, T : bit_vector(0 to 1);
 begin

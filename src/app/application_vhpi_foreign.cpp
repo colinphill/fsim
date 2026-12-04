@@ -497,6 +497,11 @@ struct Object final : Handle {
     // by the formal's record type, 6.5.7.1, 15.4), never its spelling;
     // kNoElement where analysis resolved none.
     std::vector<std::uint32_t> formal_elements;
+    // A part of a formal conversion `f(s) => d` (Association::
+    // formal_conversion): the call `f(s)` analysis bound for it, whose name
+    // denotes the conversion function or the type mark (IEEE 1076-2019
+    // 6.5.7.1, 19.12.2.2).
+    std::optional<semantic::ExpressionId> conversion_call;
     // The formal declaration analysis stored for the formal designator of
     // the association (the association's formal name, or for a part of a
     // conversion group in a binding indication's port map, the port its
@@ -5086,14 +5091,11 @@ private:
     // then the entity's and the architecture's declarative items.
     void collect_region(Object& region)
     {
-        // The implicit signal of an instance's formal conversion (Declaration::
-        // formal_conversion_signal) is no declaration of the design.
         const auto add = [&](const vhdl::Unit& unit) {
             for (const auto id : unit.declarations) {
                 if (const auto* const declaration
                     = hir_.find_declaration(id);
-                    declaration != nullptr
-                    && !declaration->formal_conversion_signal) {
+                    declaration != nullptr) {
                     region.region_declarations.push_back(declaration);
                 }
             }
@@ -5401,24 +5403,19 @@ private:
             std::move(relative) };
     }
 
-    // The region an if generate statement's else part (and an elsif part,
-    // which is an if generate statement with the same label in it) lowers
-    // to: a block nested in the statement. Every if generate statement has
-    // one, empty when the statement has no else part.
+    // The region an if generate statement's else part lowers to, which
+    // the HIR marks (GenerateRegion::else_branch): a block nested in the
+    // statement, or for an elsif part the conditional region of that
+    // alternative itself (IEEE 1076-2019 11.8, 14.5.3). Never found by its
+    // label, which is the statement's.
     [[nodiscard]] static const vhdl::GenerateRegion* else_branch(
         const vhdl::GenerateRegion& generate)
     {
         if (generate.kind != vhdl::GenerateKind::conditional) {
             return nullptr;
         }
-        const auto label = lower(generate.alternative_label.empty()
-                ? generate.label + ".else"
-                : generate.alternative_label);
-        const auto found = std::ranges::find_if(generate.nested,
-            [&](const vhdl::GenerateRegion& candidate) {
-                return candidate.kind == vhdl::GenerateKind::block
-                    && lower(candidate.label) == label;
-            });
+        const auto found = std::ranges::find(
+            generate.nested, true, &vhdl::GenerateRegion::else_branch);
         return found == generate.nested.end() ? nullptr : &*found;
     }
 
@@ -5437,13 +5434,16 @@ private:
             || nested.kind != vhdl::GenerateKind::block) {
             return false;
         }
-        return std::ranges::any_of(statement.alternatives,
-            [&](const vhdl::GenerateRegion::Alternative& alternative) {
-                return lower(alternative.label.empty()
-                           ? statement.label + ".alternative"
-                           : alternative.label)
-                    == lower(nested.label);
-            });
+        // One region per alternative, in their order, after any other
+        // nested region (the HIR builder's layout).
+        const auto alternatives = statement.alternatives.size();
+        if (statement.nested.size() < alternatives) {
+            return false;
+        }
+        const auto position = static_cast<std::size_t>(
+            &nested - statement.nested.data());
+        return position < statement.nested.size()
+            && position >= statement.nested.size() - alternatives;
     }
 
     // Whether the region declares, instantiates or holds anything of its
@@ -5526,10 +5526,11 @@ private:
             break;
         case vhdl::GenerateKind::conditional: {
             // The first alternative whose condition is true; an elsif
-            // alternative is an if generate statement in the else branch,
-            // elaborated below it.
+            // alternative is the else region of the one before it, a
+            // conditional region elaborated at the statement's path (IEEE
+            // 1076-2019 11.8, 14.5.3).
             const auto* current = &generate;
-            auto path = base;
+            const auto path = base;
             while (current != nullptr) {
                 if (made(path, *current)) {
                     result.push_back(current == &generate
@@ -5539,19 +5540,15 @@ private:
                     break;
                 }
                 const auto* const alternative = else_branch(*current);
-                if (alternative == nullptr || !made(path, *alternative)) {
+                if (alternative == nullptr) {
                     break;
                 }
-                const auto elsif = alternative->nested.size() == 1U
-                    && !holds_items(*alternative)
-                    && alternative->nested.front().kind
-                        == vhdl::GenerateKind::conditional
-                    && lower(alternative->nested.front().label)
-                        == lower(current->label);
-                if (elsif) {
-                    current = &alternative->nested.front();
-                    path += "." + lower(current->label);
+                if (alternative->kind == vhdl::GenerateKind::conditional) {
+                    current = alternative;
                     continue;
+                }
+                if (!made(path, *alternative)) {
+                    break;
                 }
                 // Without an else part the branch is empty: no alternative
                 // was chosen and there is no occurrence.
@@ -5979,14 +5976,7 @@ private:
         }
         for (const auto id : statements) {
             const auto* const statement = hir_statement(id);
-            // The assignments the front end makes for the formal part
-            // conversion of an instance's port association (`f(s) => d`,
-            // formal_conversion) are no statements of the design: the
-            // association element holds the conversion (IEEE 1076-2019
-            // 6.5.7.1, 19.12.2.2).
             if (statement != nullptr && concurrent_kind(*statement)
-                && statement->formal_conversion
-                    == support::VhdlFormalConversion::none
                 && !guard_driver(region, *statement)) {
                 result.push_back({ nullptr, statement });
             }
@@ -6150,8 +6140,7 @@ private:
         if (unit.instance != nullptr) {
             for (const auto id : unit.unit->declarations) {
                 if (const auto* const declaration = hir_.find_declaration(id);
-                    declaration != nullptr
-                    && !declaration->formal_conversion_signal) {
+                    declaration != nullptr) {
                     result.push_back(declaration);
                 }
             }
@@ -7693,7 +7682,9 @@ private:
         if (expression == nullptr) {
             return;
         }
-        for (const auto& part : expression->associations) {
+        for (std::size_t position_in_group { };
+             position_in_group < expression->associations.size(); ++position_in_group) {
+            const auto& part = expression->associations[position_in_group];
             const bool index = part.choice_marker
                 == support::ExpressionMarker::vhdl_array_choice;
             std::string text = prefix;
@@ -7724,6 +7715,11 @@ private:
             object->actual = part.value;
             object->formal_text = std::move(text);
             object->formal_elements = std::move(part_elements);
+            if (association.formal_conversion && depth == 0U
+                && position_in_group < association.formal_conversion_calls.size()) {
+                object->conversion_call
+                    = association.formal_conversion_calls[position_in_group];
+            }
             // A conversion group's part converts the port its choice
             // names; any other part belongs to the association's formal.
             const auto* const choice = association.formal_conversion
@@ -8211,109 +8207,21 @@ private:
             = object != nullptr && object->signal && is_signal_object(*object);
     }
 
-    // The assignment the front end made for the formal part conversion
-    // `f(s) => d` of an instance's port association (the formal `s` is
-    // associated with an implicit signal, Declaration::
-    // formal_conversion_signal): the one that drives `d` with `f` of the
-    // implicit signal (`effective` false), or, for an inout formal, the one
-    // that gives the implicit signal the actual's value (`effective` true).
-    // None for any other actual. The statements are indexed once by the
-    // implicit signal's declaration.
-    [[nodiscard]] const vhdl::Statement* formal_conversion_statement(
-        const semantic::ExpressionId actual, const bool effective)
+    // The name of the function or type mark that converts the formal part
+    // of `association` (6.5.7.1): for a part of a formal conversion
+    // group, the name of the call `f(s)` analysis bound for that part (a
+    // type mark makes a type conversion, any other name a conversion
+    // function, 19.12.2.2); otherwise the conversion typing decided for
+    // the association (Association::conversion), if any.
+    [[nodiscard]] const vhdl::Name* conversion_mark(
+        const Object& association, const vhdl::Association& source) const
     {
-        const auto* const expression = hir_expression(actual);
-        if (expression == nullptr
-            || expression->kind != vhdl::ExpressionKind::name
-            || !expression->referenced_name
-            || !expression->referenced_name->selected) {
-            return nullptr;
+        if (association.conversion_call) {
+            const auto* const call = hir_expression(*association.conversion_call);
+            return call != nullptr && call->referenced_name ? &*call->referenced_name
+                                                            : nullptr;
         }
-        const auto* const declaration
-            = hir_.find_declaration(*expression->referenced_name->selected);
-        if (declaration == nullptr || !declaration->formal_conversion_signal) {
-            return nullptr;
-        }
-        if (!formal_conversion_statements_) {
-            auto& index = formal_conversion_statements_.emplace();
-            // The implicit signal a name of a statement denotes.
-            const auto implicit_of = [&](const std::optional<semantic::ExpressionId> id)
-                -> std::optional<std::uint32_t> {
-                const auto* node = id ? hir_expression(*id) : nullptr;
-                if (node != nullptr && node->kind == vhdl::ExpressionKind::call
-                    && node->operands.size() == 1U) {
-                    node = hir_expression(node->operands.front());
-                }
-                if (node == nullptr || node->kind != vhdl::ExpressionKind::name
-                    || !node->referenced_name || !node->referenced_name->selected) {
-                    return std::nullopt;
-                }
-                return node->referenced_name->selected->value();
-            };
-            for (const auto& statement : hir_.statements()) {
-                if (statement.formal_conversion
-                    == support::VhdlFormalConversion::driving) {
-                    if (const auto implicit = implicit_of(statement.value)) {
-                        index[{ *implicit, false }] = &statement;
-                    }
-                } else if (statement.formal_conversion
-                    == support::VhdlFormalConversion::effective) {
-                    if (const auto implicit = implicit_of(statement.target)) {
-                        index[{ *implicit, true }] = &statement;
-                    }
-                }
-            }
-        }
-        const auto found = formal_conversion_statements_->find(
-            { declaration->id.value(), effective });
-        return found != formal_conversion_statements_->end() ? found->second
-                                                             : nullptr;
-    }
-
-    // An instance's port association `f(s) => d` (IEEE 1076-2008 6.5.7.1),
-    // which the front end made an association of `s` with an implicit
-    // signal: the formal part's conversion is the type conversion or
-    // conversion function call `f` (19.12.2.2: class typeConv or convFunc)
-    // and the actual is `d`, the target of the driving assignment, with the
-    // actual part's conversion of an inout formal (the value of the
-    // effective assignment, when it is a call).
-    void resolve_formal_conversion(Object& region, Object& actual_scope,
-        const semantic::ExpressionId implicit, const vhdl::Statement& driving,
-        PortConnection& connection)
-    {
-        const auto* const call = driving.value ? hir_expression(*driving.value)
-                                               : nullptr;
-        if (call == nullptr || !driving.target) {
-            return;
-        }
-        const auto written = simple_name(call->referenced_name
-                && !call->referenced_name->spelling.empty()
-            ? std::string_view { call->referenced_name->spelling }
-            : std::string_view { call->text });
-        connection.formal_conversion = conversion_object(region, written,
-            is_function_call(*call),
-            std::pair { TaggedChild::formal_conversion,
-                "#" + std::to_string(driving.id.value()) });
-        PortConnection target;
-        resolve_actual(actual_scope, *driving.target, target);
-        connection.actual = target.actual;
-        connection.actual_signal = target.actual_signal;
-        if (const auto* const effective
-            = formal_conversion_statement(implicit, true);
-            effective != nullptr && effective->value) {
-            if (const auto* const value = hir_expression(*effective->value);
-                value != nullptr && value->kind == vhdl::ExpressionKind::call
-                && value->operands.size() == 1U) {
-                connection.actual_conversion = conversion_object(actual_scope,
-                    simple_name(value->referenced_name
-                            && !value->referenced_name->spelling.empty()
-                        ? std::string_view { value->referenced_name->spelling }
-                        : std::string_view { value->text }),
-                    is_function_call(*value),
-                    std::pair { TaggedChild::actual_conversion,
-                        std::to_string(effective->value->value()) });
-            }
-        }
+        return source.conversion ? &*source.conversion : nullptr;
     }
 
     [[nodiscard]] const PortConnection& port_connection(Object& association)
@@ -8336,16 +8244,17 @@ private:
                 || source->kind == vhdl::AssociationKind::default_box
                 || !actual || is_open_expression(*actual);
             if (association.named) {
-                // A part of a conversion group (`f(s) => d` in a binding
-                // indication's port map, Association::formal_conversion)
-                // writes the conversion around the formal.
+                // A part of a conversion group (`f(s) => d` in the port map
+                // of an instance, a block or a binding indication,
+                // Association::formal_conversion) writes the conversion
+                // around the formal.
                 connection.formal = named_formal(*region,
                     association.formal_text.empty()
                         ? std::string_view { source->formal->spelling }
                         : std::string_view { association.formal_text },
                     association.formal_elements,
                     connection.formal_conversion, 0U, form,
-                    source->conversion ? &*source->conversion : nullptr,
+                    conversion_mark(association, *source),
                     association.formal_text.empty()
                         ? stored_formal(*source)
                         : association.formal_declaration,
@@ -8384,13 +8293,7 @@ private:
                     : nullptr;
             }
             if (!connection.open && actual_scope != nullptr) {
-                if (const auto* const driving
-                    = formal_conversion_statement(*actual, false)) {
-                    resolve_formal_conversion(*region, *actual_scope,
-                        *actual, *driving, connection);
-                } else {
-                    resolve_actual(*actual_scope, *actual, connection);
-                }
+                resolve_actual(*actual_scope, *actual, connection);
             }
         }
         return connections_.emplace(&association, connection).first->second;
@@ -13661,8 +13564,7 @@ private:
         const auto add = [&](const vhdl::Unit& source) {
             for (const auto id : source.declarations) {
                 if (const auto* const declaration = hir_.find_declaration(id);
-                    declaration != nullptr
-                    && !declaration->formal_conversion_signal) {
+                    declaration != nullptr) {
                     object->region_declarations.push_back(declaration);
                 }
             }
@@ -20369,10 +20271,6 @@ private:
     // The connections of the port association elements, and the instances and
     // blocks whose port maps can name the signals of a region.
     std::map<const Object*, PortConnection> connections_;
-    // The front end's formal conversion assignments by implicit signal
-    // declaration and kind (effective or driving), built on first use.
-    std::optional<std::map<std::pair<std::uint32_t, bool>, const vhdl::Statement*>>
-        formal_conversion_statements_;
     // Per region: its declarations, and the declaration of each simple
     // name among them (region_formal).
     struct RegionFormals {

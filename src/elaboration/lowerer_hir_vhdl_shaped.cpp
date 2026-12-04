@@ -315,12 +315,13 @@ std::optional<std::size_t> Lowerer::hir_vhdl_symbolic_slice_length(
         }
         return true;
     };
-    // `base + c`, `base - c`, `c + base` or a constant `c`.
+    // `base + c`, `base - c`, `c + base` or a constant `c`, nested
+    // (`(k * w) + w - 1`): the constants of every level add up.
     struct Linear {
         std::optional<semantic::ExpressionId> base;
         std::int64_t constant { };
     };
-    const auto linear = [&](const semantic::ExpressionId id) -> Linear {
+    const auto linear_step = [&](const semantic::ExpressionId id) -> Linear {
         if (const auto constant = hir_constant_integer(id)) {
             return { std::nullopt, *constant };
         }
@@ -349,6 +350,28 @@ std::optional<std::size_t> Lowerer::hir_vhdl_symbolic_slice_length(
             }
         }
         return { id, 0 };
+    };
+    const auto linear = [&](const semantic::ExpressionId id) -> Linear {
+        Linear result { id, 0 };
+        // Bounded by the expression's depth; a step that peels nothing ends.
+        while (result.base) {
+            const auto step = linear_step(*result.base);
+            if (step.base == result.base && step.constant == 0) {
+                break;
+            }
+            if ((step.constant > 0
+                    && result.constant
+                        > std::numeric_limits<std::int64_t>::max()
+                            - step.constant)
+                || (step.constant < 0
+                    && result.constant
+                        < std::numeric_limits<std::int64_t>::min()
+                            - step.constant)) {
+                return { id, 0 };
+            }
+            result = { step.base, result.constant + step.constant };
+        }
+        return result;
     };
     const auto first = linear(slice->vhdl->operands[1]);
     const auto last = linear(slice->vhdl->operands[2]);
@@ -980,21 +1003,31 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_alias(
     // the object's elements, matched by position (6.6.2). The elements of
     // an object never written are its value when the alias is elaborated,
     // so the alias is that value converted to the subtype (a length check,
-    // 14.4.2.5); a variable's would have to stay a view, which a copy is
-    // not.
-    if (target.heap_handle || target.heap_handle_declaration) {
+    // 14.4.2.5). A variable's alias stays a view of the variable: its
+    // container is refreshed from the object whenever it is bound and
+    // written back after each write (view_of).
+    if (target.heap_handle || target.heap_handle_declaration
+        || target.record_container) {
         return std::nullopt;
     }
     const auto object_declaration = object
         ? specialized_hir_unit_->find_declaration(*object)
         : std::nullopt;
-    if (!object_declaration || object_declaration->vhdl == nullptr
-        || (object_declaration->vhdl->object_class
-                != semantic::vhdl::ObjectClass::constant
-            && object_declaration->vhdl->direction
-                != semantic::vhdl::Direction::input)) {
+    if (!object_declaration || object_declaration->vhdl == nullptr) {
         return std::nullopt;
     }
+    const bool read_only = object_declaration->vhdl->object_class
+            == semantic::vhdl::ObjectClass::constant
+        || object_declaration->vhdl->direction
+            == semantic::vhdl::Direction::input;
+    if (!read_only
+        && object_declaration->vhdl->object_class
+            != semantic::vhdl::ObjectClass::variable) {
+        return std::nullopt;
+    }
+    // The object's elements: a view's are those of the object it views.
+    const auto object_container = target.view_of ? *target.view_of
+                                                 : target.container;
     if (!lower_hir_vhdl_shaped_declaration(declaration_id)) {
         return false;
     }
@@ -1004,12 +1037,15 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_alias(
         hir_vhdl_shaped_locals_.erase(declaration_id.value());
         return false;
     }
+    if (!read_only) {
+        alias->second.view_of = object_container;
+    }
     // With an initializer the declaration assigned the object already.
     if (!declaration->vhdl->initializer) {
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::assign,
             alias->second.container,
-            target.container,
+            object_container,
             { },
             { },
             { },
@@ -1043,6 +1079,44 @@ const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_name(
         return nullptr;
     }
     const auto found = hir_vhdl_shaped_locals_.find(declaration->value());
+    return found == hir_vhdl_shaped_locals_.end() ? nullptr : &found->second;
+}
+
+const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_whole_alias(
+    const semantic::ExpressionId expression_id) const
+{
+    if (!hir_vhdl_shaped_active()) {
+        return nullptr;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
+        return nullptr;
+    }
+    const auto declaration = hir_referenced_declaration(expression_id);
+    const auto alias = declaration
+        ? specialized_hir_unit_->find_declaration(*declaration)
+        : std::nullopt;
+    if (!alias || alias->vhdl == nullptr
+        || alias->vhdl->form != semantic::vhdl::DeclarationForm::alias) {
+        return nullptr;
+    }
+    // The aliased name is a whole shaped object: the alias denotes all of
+    // its elements, in order (6.6.2), its length matched when the alias was
+    // elaborated (lower_hir_vhdl_alias_element_check, 14.4.2.6). A simple
+    // name is bound by analysis (hir_vhdl_alias_object); another name is
+    // the expression the declaration keeps.
+    if (alias->vhdl->initializer) {
+        return *alias->vhdl->initializer == expression_id
+            ? nullptr
+            : hir_vhdl_shaped_name(*alias->vhdl->initializer);
+    }
+    const auto object = hir_vhdl_alias_object(*declaration);
+    if (!object) {
+        return nullptr;
+    }
+    const auto found = hir_vhdl_shaped_locals_.find(object->value());
     return found == hir_vhdl_shaped_locals_.end() ? nullptr : &found->second;
 }
 
@@ -1811,8 +1885,11 @@ Lowerer::lower_hir_vhdl_shaped_expression(
         });
         return std::optional { destination };
     }
-    // The whole object in a context of known length (14.7.3.4).
-    if (const auto* local = hir_vhdl_shaped_name(expression_id);
+    // The whole object, or an alias of all of it, in a context of known
+    // length (14.7.3.4; its elements by position, 6.6.2).
+    if (const auto* local = hir_vhdl_shaped_name(expression_id)
+            ? hir_vhdl_shaped_name(expression_id)
+            : hir_vhdl_shaped_whole_alias(expression_id);
         local != nullptr && expected_width != 0U) {
         const auto bound = bind_hir_vhdl_shaped(*local, span());
         if (!bound) {
@@ -2125,7 +2202,11 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_assignment(
         store_hir_vhdl_shaped(*bound);
         return true;
     }
-    if (const auto* local = hir_vhdl_shaped_name(target_id)) {
+    // The whole object, or an alias of all of it with its own subtype (a
+    // whole assignment matches elements by position, 10.6.2.1).
+    if (const auto* local = hir_vhdl_shaped_name(target_id)
+            ? hir_vhdl_shaped_name(target_id)
+            : hir_vhdl_shaped_whole_alias(target_id)) {
         const auto bound = bind_hir_vhdl_shaped(*local, span);
         if (!bound
             || !lower_hir_vhdl_shaped_whole_assignment(
@@ -3646,14 +3727,23 @@ Lowerer::lower_hir_vhdl_shaped_container(
     // An operand of the element type contributes one element (9.2.5).
     const auto element_operand = [&](const semantic::ExpressionId operand) {
         const auto node = specialized_hir_unit_->find_expression(operand);
+        // An enumeration literal (a character literal 'a' or an identifier)
+        // as typing interpreted it (12.5), never by its spelling (NGF 64).
+        const bool enumeration_literal = node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && node->vhdl->interpretation
+                == semantic::vhdl::Interpretation::enumeration_literal;
+        if (semantic::lookup_verify_enabled() && node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && node->vhdl->text.size() == 3U && node->vhdl->text.front() == '\''
+            && node->vhdl->text.back() == '\'' && !enumeration_literal) {
+            semantic::lookup_mismatch("hir_vhdl_shaped concatenation element_operand");
+        }
         if (node && node->vhdl != nullptr
             && (node->vhdl->kind == semantic::vhdl::ExpressionKind::logic_literal
                 || node->vhdl->kind == semantic::vhdl::ExpressionKind::integer_literal
                 || node->vhdl->kind == semantic::vhdl::ExpressionKind::boolean_literal
-                || (node->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                    && node->vhdl->text.size() == 3U
-                    && node->vhdl->text.front() == '\''
-                    && node->vhdl->text.back() == '\''))) {
+                || enumeration_literal)) {
             return true;
         }
         const auto subtype = hir_vhdl_expression_subtype(operand);
@@ -4294,6 +4384,24 @@ std::optional<Lowerer::HirVhdlShapedBound> Lowerer::bind_hir_vhdl_shaped(
     const HirVhdlShapedLocal& local, const frontend::SourceSpan& span)
 {
     HirVhdlShapedBound bound { local, std::nullopt, { } };
+    // A view of a variable (6.6.2): the object's current elements, by
+    // position, under the alias's own bounds.
+    if (local.view_of) {
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::assign,
+            local.container,
+            *local.view_of,
+            { },
+            { },
+            { },
+            { },
+            0U,
+            VhdlShapedAttribute::length,
+            0U,
+            { },
+        });
+        return bound;
+    }
     // An element of a shaped record object (IEEE 1076-2008 8.3): read from
     // the record's aggregate container, whose index register is ignored,
     // and written back by store_hir_vhdl_shaped.
@@ -4334,6 +4442,23 @@ std::optional<Lowerer::HirVhdlShapedBound> Lowerer::bind_hir_vhdl_shaped(
 
 void Lowerer::store_hir_vhdl_shaped(const HirVhdlShapedBound& bound)
 {
+    // A write through a view is a write of the viewed variable's elements
+    // (6.6.2), which keep the variable's bounds (10.6.2.1).
+    if (bound.local.view_of) {
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::assign,
+            *bound.local.view_of,
+            bound.local.container,
+            { },
+            { },
+            { },
+            { },
+            0U,
+            VhdlShapedAttribute::length,
+            0U,
+            { },
+        });
+    }
     if (bound.handle) {
         process_.operations.emplace_back(ContainerElementWrite {
             bound.heap_objects, *bound.handle, bound.local.container, false,

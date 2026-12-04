@@ -671,7 +671,8 @@ endmodule
     ambiguous_owner->variables.clear();
     VariableDeclaration ambiguous_variable;
     ambiguous_variable.name = "ambiguous";
-    ambiguous_variable.type.named_type = "Owner::shared";
+    set_named_type(ambiguous_variable.type,
+        fsim::support::ScopedName { { "Owner", "shared" } });
     ambiguous_variable.span = ambiguous_owner->span;
     ambiguous_owner->variables.push_back(std::move(ambiguous_variable));
     std::vector<Diagnostic> ambiguous_type_diagnostics;

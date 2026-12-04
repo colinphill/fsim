@@ -48,11 +48,7 @@ public:
   void run()
   {
     Scope scope;
-    const auto separator = function_.name.rfind("::");
-    scope[separator == std::string::npos
-              ? function_.name
-              : function_.name.substr(separator + 2U)]
-        = function_.automatic;
+    scope[callable_own_name(function_)] = function_.automatic;
     for (const auto& argument : function_.arguments) {
       scope[argument.name] = function_.automatic;
     }
@@ -170,16 +166,17 @@ FunctionDeclaration VerilogParser::parse_function(
   } else if (qualified_constructor) {
     class_scoped_name = true;
     set_systemverilog_type_name(function.return_type, "constructor");
-    function.name = expect_identifier("constructor owner").text;
+    function.name_path = support::scoped_name(
+        expect_identifier("constructor owner").text);
     while (match(TokenKind::Scope)) {
-      function.name += "::";
       if (keyword("new")) {
-        function.name += advance().text;
+        function.name_path.components.push_back(advance().text);
         break;
       }
-      function.name +=
-          expect_identifier("selected constructor owner").text;
+      function.name_path.components.push_back(
+          expect_identifier("selected constructor owner").text);
     }
+    function.name = support::spelled(function.name_path);
   } else {
     if (void_result) {
       const auto result = advance();
@@ -225,14 +222,20 @@ FunctionDeclaration VerilogParser::parse_function(
                              + static_cast<std::ptrdiff_t>(name_position) },
         { } };
     while (match(TokenKind::Scope)) {
+      if (!class_scoped_name) {
+        function.name_path = support::scoped_name(function.name);
+      }
       class_scoped_name = true;
-      function.name += "::";
-      function.name += expect_identifier("selected function name").text;
+      function.name_path.components.push_back(
+          expect_identifier("selected function name").text);
+    }
+    if (class_scoped_name) {
+      function.name = support::spelled(function.name_path);
     }
   }
   const ImplicitNetDiscard method_scope { implicit_net_references_,
       implicit_net_references_.size(),
-      function.name.find("::") != std::string::npos };
+      function.name_path.scoped() };
   // An out-of-block method definition (`function C::f`, IEEE 1800-2023
   // 8.24) is a class method, automatic by default (6.21).
   if (class_scoped_name && !function.lifetime_explicit) {
@@ -466,10 +469,7 @@ FunctionDeclaration VerilogParser::parse_function(
             && keyword("new")
         ? advance()
         : expect_identifier("function name after endfunction");
-    const auto separator = function.name.rfind("::");
-    const auto expected_name = separator == std::string::npos
-        ? std::string_view{function.name}
-        : std::string_view{function.name}.substr(separator + 2U);
+    const std::string_view expected_name = callable_own_name(function);
     if (end_name.text != expected_name) {
       error(
           end_name,
@@ -621,10 +621,7 @@ FunctionDeclaration VerilogParser::parse_function(
 void VerilogParser::validate_function_body(
     const FunctionDeclaration& function,
     const Token& start) {
-  const auto result_separator = function.name.rfind("::");
-  const auto result_name = result_separator == std::string::npos
-      ? function.name
-      : function.name.substr(result_separator + 2U);
+  const auto& result_name = callable_own_name(function);
   std::unordered_set<std::string> locals;
   std::unordered_set<std::string> const_references;
   locals.insert(result_name);
@@ -983,9 +980,15 @@ TaskDeclaration VerilogParser::parse_task(
   }
   bool class_scoped_name = false;
   while (match(TokenKind::Scope)) {
+    if (!class_scoped_name) {
+      task.name_path = support::scoped_name(task.name);
+    }
     class_scoped_name = true;
-    task.name += "::";
-    task.name += expect_identifier("selected task name").text;
+    task.name_path.components.push_back(
+        expect_identifier("selected task name").text);
+  }
+  if (class_scoped_name) {
+    task.name = support::spelled(task.name_path);
   }
   // An out-of-block method definition (`task C::t`, IEEE 1800-2023 8.24)
   // is a class method, automatic by default (6.21).
@@ -995,7 +998,7 @@ TaskDeclaration VerilogParser::parse_task(
   begin_callable_tokens(task.name) = { };
   const ImplicitNetDiscard method_scope { implicit_net_references_,
       implicit_net_references_.size(),
-      task.name.find("::") != std::string::npos };
+      task.name_path.scoped() };
 
   auto saved_names = std::move(current_procedural_names_);
   auto saved_types = std::move(current_procedural_types_);
@@ -1214,10 +1217,7 @@ TaskDeclaration VerilogParser::parse_task(
   expect_keyword("endtask", false, "FSIM-SV-PARSE-145");
   if (match(TokenKind::Colon)) {
     const auto end_name = expect_identifier("task name after endtask");
-    const auto separator = task.name.rfind("::");
-    const auto expected_name = separator == std::string::npos
-        ? std::string_view{task.name}
-        : std::string_view{task.name}.substr(separator + 2U);
+    const std::string_view expected_name = callable_own_name(task);
     if (end_name.text != expected_name) {
       error(end_name, "FSIM-SV-SEM-068",
             "task end name does not match '" + task.name + "'");
@@ -1500,7 +1500,8 @@ bool VerilogParser::parse_local_type_parameter(DesignUnit& local_declarations)
   auto type = parse_parameter_type();
   expect(TokenKind::Semicolon, "';' after local type parameter",
       "FSIM-SV-PARSE-197");
-  packed_typedef_types_.insert_or_assign(name.text, type);
+  packed_typedef_types_.insert_or_assign(
+      support::scoped_name(name.text), type);
   current_procedural_types_.insert_or_assign(name.text, type);
   local_declarations.type_aliases.push_back({ name.text,
       std::move(type),

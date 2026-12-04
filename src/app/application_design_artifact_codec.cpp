@@ -437,7 +437,7 @@ std::optional<semantic::Model> deserialize_semantic_state(
 {
     return translate_decode_allocation_failure<semantic::Model>(
         source_name, diagnostics, [&] {
-            DecodeBudget budget;
+            auto budget = DecodeBudget::for_payload(bytes.size());
             return deserialize_semantic_state_with_budget(
                 bytes, source_name, diagnostics, budget);
         });
@@ -688,7 +688,7 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
         design.specializations(), design.instances(), design.objects(),
         design.ports(), design.processes(), design.sensitivities(),
         design.drivers(), design.transactions(), design.conversions(),
-        design.boundaries(), design.scopes()
+        design.boundaries(), design.scopes(), design.assertion_controls()
     };
     const auto& source = design.hierarchy_paths();
     const auto remap = [&](semantic::HierarchyPathId& id) {
@@ -797,7 +797,7 @@ deserialize_design_ir_with_paths(
     const semantic::HierarchyPathTable* const external_paths,
     diagnostic::Engine& diagnostics)
 {
-    DecodeBudget budget { kCompiledHirDecodeBudgetBytes };
+    auto budget = DecodeBudget::for_payload(bytes.size());
     auto records = deserialize<DesignIrRecords>(
         "FSIMDIR1", kDesignIrStateSchema, bytes, source_name,
         diagnostics, &budget);
@@ -863,6 +863,8 @@ deserialize_design_ir_with_paths(
     design.mutable_conversions() = std::move(records->conversions);
     design.mutable_boundaries() = std::move(records->boundaries);
     design.mutable_scopes() = std::move(records->scopes);
+    design.mutable_assertion_controls()
+        = std::move(records->assertion_controls);
     // Trusted loads still rebind the path table; the structural and
     // path-presence checks are verify-mode only.
     if (!design.rebind_path_table(std::move(paths))

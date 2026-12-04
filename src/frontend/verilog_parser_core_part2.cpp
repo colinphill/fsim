@@ -534,14 +534,20 @@ bool VerilogParser::standard_class_name_visible(
       && !current_procedural_names_.contains(key)
       && !unit_container_names_.contains(key)
       && !unit_string_names_.contains(key)
-      && imported_member(name) != SystemVerilogPackageMember::value;
+      && imported_member(support::scoped_name(key))
+          != SystemVerilogPackageMember::value;
 }
 
 SystemVerilogPackageMember VerilogParser::imported_member(
-    const std::string_view name) const {
-  if (const auto scope = name.rfind("::"); scope != std::string_view::npos) {
-    return package_member(name.substr(0U, scope), name.substr(scope + 2U));
+    const support::ScopedName& written) const {
+  if (written.empty()) return SystemVerilogPackageMember::none;
+  if (written.scoped()) {
+    // `p::t`: a member of package p; a longer name is no package member.
+    return written.size() == 2U
+        ? package_member(written.first(), written.last())
+        : SystemVerilogPackageMember::none;
   }
+  const auto& name = written.last();
   for (std::size_t index = active_package_imports_.size(); index > 0U;
        --index) {
     const auto& import_item = active_package_imports_[index - 1U];
@@ -566,8 +572,9 @@ bool VerilogParser::imported_packed_type_at(const std::size_t cursor) const {
     return false;
   }
   return imported_member(qualified
-             ? current(cursor).text + "::" + current(cursor + 2U).text
-             : current(cursor).text)
+             ? support::ScopedName{{std::string{current(cursor).text},
+                   std::string{current(cursor + 2U).text}}}
+             : support::scoped_name(std::string{current(cursor).text}))
       == SystemVerilogPackageMember::type;
 }
 
@@ -1384,7 +1391,7 @@ DesignUnit VerilogParser::parse_module(
             if (keyword("class")) {
                 add_class_declaration(
                     unit.systemverilog_classes,
-                    parse_class_forward_declaration(declaration, unit.name),
+                    parse_class_forward_declaration(declaration, support::scoped_name(unit.name)),
                     declaration);
             } else {
                 parse_typedef(unit, declaration);
@@ -1395,7 +1402,7 @@ DesignUnit VerilogParser::parse_module(
             if (match_keyword("class")) {
                 add_class_declaration(
                     unit.systemverilog_classes,
-                    parse_class(previous(), unit.name, true),
+                    parse_class(previous(), support::scoped_name(unit.name), true),
                     qualifier);
             } else {
                 parse_virtual_interface_declaration(
@@ -1412,7 +1419,7 @@ DesignUnit VerilogParser::parse_module(
                     "FSIM-SV-PARSE-348");
                 add_class_declaration(
                     unit.systemverilog_classes,
-                    parse_class(previous(), unit.name, false, true),
+                    parse_class(previous(), support::scoped_name(unit.name), false, true),
                     qualifier);
             } else {
                 error(
@@ -1429,7 +1436,7 @@ DesignUnit VerilogParser::parse_module(
                 declaration, "FSIM-SV-PARSE-348");
             add_class_declaration(
                 unit.systemverilog_classes,
-                parse_class(declaration, unit.name),
+                parse_class(declaration, support::scoped_name(unit.name)),
                 declaration);
         } else if (match_keyword("modport")) {
             module_has_non_time_item_ = true;
@@ -1458,7 +1465,7 @@ DesignUnit VerilogParser::parse_module(
             const ImplicitNetDiscard member_scope { implicit_net_references_,
                 implicit_net_references_.size(), true };
             auto definition = parse_class_constraint(
-                constraint_start, owner.text,
+                constraint_start, support::scoped_name(owner.text),
                 SystemVerilogClassVisibility::Public, false, false, false);
             out_of_block_constraints_.emplace_back(
                 owner.text, std::move(definition));
@@ -2163,7 +2170,7 @@ DesignUnit VerilogParser::parse_module(
             && port.interface_type.empty()
             && non_ansi_ports_.contains(port.name)
             && !port.type.named_type.empty()
-            && port.type.named_type.find("::") == std::string::npos
+            && !named_type_scoped(port.type)
             && !port.type.packed_range
             && port.type.systemverilog_class_name.empty()) {
           port.interface_type = port.type.named_type;
@@ -2374,7 +2381,7 @@ void VerilogParser::parse_anonymous_program(
                 "FSIM-SV-PARSE-381");
             add_class_declaration(
                 design.systemverilog_classes,
-                parse_class(previous(), "$unit", false, true),
+                parse_class(previous(), support::scoped_name("$unit"), false, true),
                 declaration);
             continue;
         }
@@ -2382,7 +2389,7 @@ void VerilogParser::parse_anonymous_program(
             const auto declaration = previous();
             add_class_declaration(
                 design.systemverilog_classes,
-                parse_class(declaration, "$unit"),
+                parse_class(declaration, support::scoped_name("$unit")),
                 declaration);
             continue;
         }

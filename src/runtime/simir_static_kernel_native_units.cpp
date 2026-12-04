@@ -695,6 +695,7 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_operation_tier
     if (tier == nullptr) {
         return std::nullopt;
     }
+    const HeldContainerLoan held_containers { *this, member_index };
     StaticKernelNativeFrame frame;
     frame.arena = arena_.data();
     frame.kernel = this;
@@ -708,6 +709,10 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_operation_tier
     // A step may run another member's tier (nested runs keep their counts).
     const auto steps = std::exchange(operation_tier_steps_, 0U);
     const auto status = tier->entry(&frame, nullptr);
+    if (profile_) {
+        ++profile_operation_tier_runs_;
+        profile_operation_tier_steps_ += operation_tier_steps_;
+    }
     operation_tier_steps_ = steps;
     if (frame.status != 0U || status != 3U) {
         auto error = std::exchange(scratch().native_exception, nullptr);

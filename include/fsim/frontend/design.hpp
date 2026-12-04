@@ -422,6 +422,11 @@ struct SystemVerilogClassDeclaration {
     std::string name;
     std::string canonical_identity;
     std::string enclosing_scope;
+    // canonical_identity and enclosing_scope as identifiers (the library,
+    // unit, enclosing scopes and the class's own name); the strings spell
+    // them, readers take the parts from here (gate BE R5).
+    support::ScopedName identity_path;
+    support::ScopedName enclosing_path;
     std::string library;
     std::string compilation_unit_identity;
     // Package imports in effect where a compilation-unit ($unit) class is
@@ -735,6 +740,10 @@ struct GenerateAlternative {
     // that nests a direct conditional; the parser replaces it by a `genblkN`
     // scope name when the unit is complete.
     std::size_t implicit_scope_ordinal { };
+    // VHDL: the alternative label as written (`when l : c =>`, IEEE
+    // 1076-2008 11.8), decoded; empty for an unlabeled alternative, which
+    // `scope` names by the generate label.
+    std::string vhdl_alternative_label { };
     std::vector<GenerateChoice> choices;
     bool is_default { };
     GenerateBody body;
@@ -781,6 +790,16 @@ struct GenerateRegion {
     // published as an element of the array named `then_scope`, in the scope
     // that holds the array; the block is no scope of the design.
     bool gate_array { };
+    // VHDL: an `elsif` branch of an if generate statement (IEEE 1076-2008
+    // 11.8), kept as the conditional region of its predecessor's else
+    // branch; it is an alternative of that statement, not a nested one.
+    bool vhdl_elsif { };
+    // VHDL: the alternative labels of this if generate region's own
+    // condition (`l : cond generate`) and of its final else part (`else l :
+    // generate`), decoded; empty when not written (IEEE 1076-2008 11.8). A
+    // block configuration's generate specification names them (3.4.2).
+    std::string vhdl_alternative_label { };
+    std::string vhdl_else_alternative_label { };
     // The declared range of that array, left and right (28.3.6).
     Expression gate_array_left;
     Expression gate_array_right;

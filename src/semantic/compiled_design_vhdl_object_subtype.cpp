@@ -111,6 +111,11 @@ public:
                 append_ranges(result.constraints, prefix, count, scope, origin, mark.source);
                 result.unconstrained = false;
                 result.executable_width.reset();
+            } else if (formal_generic_type(result)) {
+                // A formal generic type has no index ranges to leave open
+                // until a copy (4.4, 4.9) maps it to its actual's subtype
+                // (6.5.3): the copy's O then constrains them.
+                result.object_subtype_prefix = mark;
             }
         }
         for (const auto& constraint : indication.element_constraints) {
@@ -156,6 +161,19 @@ public:
                 .subtype = std::move(subtype);
         }
         active_.erase(stored.id.value());
+    }
+
+    /// Whether the subtype's written mark denotes a formal generic type
+    /// (6.5.3).
+    [[nodiscard]] bool formal_generic_type(const SubtypeIndication& subtype) const
+    {
+        if (!subtype.written_type_mark || !subtype.written_type_mark->selected) {
+            return false;
+        }
+        const auto* const declaration
+            = design_.vhdl_hir.find_declaration(*subtype.written_type_mark->selected);
+        return declaration != nullptr
+            && declaration->form == vhdl::DeclarationForm::generic_type;
     }
 
     /// Appends the expressions made by complete() to the HIR.

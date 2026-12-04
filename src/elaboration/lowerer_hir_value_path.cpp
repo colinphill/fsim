@@ -1955,22 +1955,11 @@ bool Lowerer::lower_hir_sv_value_path_nonblocking_write(
         const DynamicPartIndex selection { *offset,
             static_cast<std::int64_t>(path.type.element_width) - 1, 0, 0U,
             static_cast<std::uint32_t>(path.packed_tail->width), true, true };
-        if (members.empty()) {
-            // The selected bits are replaced when the update is published,
-            // so other updates of the element in the slot keep theirs.
-            part = selection;
-        } else {
-            // The rest of the packed member keeps its current value.
-            const auto current = lower_hir_sv_value_path_read(path);
-            if (!current) {
-                return write_rejected(__LINE__);
-            }
-            const auto updated = allocate_register(
-                register_width(*current), register_domain(*current));
-            process_.operations.emplace_back(DynamicPartInsert {
-                updated, *current, source, selection });
-            source = updated;
-        }
+        // The selected bits of the element or packed member leaf are
+        // replaced when the update is published, so other updates of the
+        // leaf before then keep theirs (IEEE 1800-2023 7.2.1, 10.4.2; gate
+        // BE F-BE-H6-UPKMEM).
+        part = selection;
     }
     const auto element_width = part ? path.packed_tail->width
                                     : path.type.element_width;

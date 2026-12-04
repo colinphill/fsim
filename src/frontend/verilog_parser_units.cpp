@@ -156,7 +156,7 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
         if (keyword("class")) {
             add_class_declaration(
                 unit.systemverilog_classes,
-                parse_class_forward_declaration(declaration, unit.name),
+                parse_class_forward_declaration(declaration, support::scoped_name(unit.name)),
                 declaration);
         } else {
             parse_typedef(unit, declaration);
@@ -167,7 +167,7 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
         if (match_keyword("class")) {
             add_class_declaration(
                 unit.systemverilog_classes,
-                parse_class(previous(), unit.name, true),
+                parse_class(previous(), support::scoped_name(unit.name), true),
                 qualifier);
         } else {
             // A variable of a virtual interface type is a data declaration
@@ -185,7 +185,7 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
                 "FSIM-SV-PARSE-348");
             add_class_declaration(
                 unit.systemverilog_classes,
-                parse_class(previous(), unit.name, false, true),
+                parse_class(previous(), support::scoped_name(unit.name), false, true),
                 qualifier);
         } else {
             error(
@@ -199,7 +199,7 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
         const auto declaration = previous();
         add_class_declaration(
             unit.systemverilog_classes,
-            parse_class(declaration, unit.name),
+            parse_class(declaration, support::scoped_name(unit.name)),
             declaration);
     } else if (
         at(TokenKind::Identifier)
@@ -522,7 +522,7 @@ void VerilogParser::parse_generate_region(
       if (keyword("class")) {
         add_class_declaration(
             direct_region.then_body.systemverilog_classes,
-            parse_class_forward_declaration(declaration, unit.name),
+            parse_class_forward_declaration(declaration, support::scoped_name(unit.name)),
             declaration);
       } else {
         parse_generate_typedef(
@@ -537,7 +537,7 @@ void VerilogParser::parse_generate_region(
       if (match_keyword("class")) {
         add_class_declaration(
             direct_region.then_body.systemverilog_classes,
-            parse_class(previous(), unit.name, true),
+            parse_class(previous(), support::scoped_name(unit.name), true),
             qualifier);
       } else {
         const auto declared = direct_region.then_body.variables.size();
@@ -564,7 +564,7 @@ void VerilogParser::parse_generate_region(
             "FSIM-SV-PARSE-387");
         add_class_declaration(
             direct_region.then_body.systemverilog_classes,
-            parse_class(previous(), unit.name, false, true),
+            parse_class(previous(), support::scoped_name(unit.name), false, true),
             qualifier);
       } else {
         error(
@@ -584,7 +584,7 @@ void VerilogParser::parse_generate_region(
           "FSIM-SV-PARSE-348");
       add_class_declaration(
           direct_region.then_body.systemverilog_classes,
-          parse_class(declaration, unit.name),
+          parse_class(declaration, support::scoped_name(unit.name)),
           declaration);
       continue;
     }
@@ -999,7 +999,7 @@ void VerilogParser::parse_generate_branch(
         if (keyword("class")) {
           add_class_declaration(
               body.systemverilog_classes,
-              parse_class_forward_declaration(declaration, scope),
+              parse_class_forward_declaration(declaration, scope.empty() ? support::ScopedName{} : support::scoped_name(scope)),
               declaration);
         } else {
           parse_generate_typedef(body, local_names, declaration);
@@ -1009,7 +1009,7 @@ void VerilogParser::parse_generate_branch(
         if (match_keyword("class")) {
           add_class_declaration(
               body.systemverilog_classes,
-              parse_class(previous(), scope, true),
+              parse_class(previous(), scope.empty() ? support::ScopedName{} : support::scoped_name(scope), true),
               qualifier);
         } else {
           // A virtual interface variable of the block (IEEE 1800-2023 25.9).
@@ -1031,7 +1031,7 @@ void VerilogParser::parse_generate_branch(
               "FSIM-SV-PARSE-387");
           add_class_declaration(
               body.systemverilog_classes,
-              parse_class(previous(), scope, false, true),
+              parse_class(previous(), scope.empty() ? support::ScopedName{} : support::scoped_name(scope), false, true),
               qualifier);
         } else {
           error(
@@ -1049,7 +1049,7 @@ void VerilogParser::parse_generate_branch(
             "FSIM-SV-PARSE-348");
         add_class_declaration(
             body.systemverilog_classes,
-            parse_class(declaration, scope),
+            parse_class(declaration, scope.empty() ? support::ScopedName{} : support::scoped_name(scope)),
             declaration);
     } else if (match_keyword("genvar")) {
         parse_generated_genvar_declaration(body, local_genvars);
@@ -1844,7 +1844,7 @@ void VerilogParser::parse_parameter_group(
     const auto typedef_array = [&]() -> std::optional<Type> {
       if (type.systemverilog_container) return type;
       if (type.named_type.empty()) return std::nullopt;
-      const auto found = packed_typedef_types_.find(type.named_type);
+      const auto found = packed_typedef_types_.find(named_type_name(type));
       if (found == packed_typedef_types_.end()
           || !found->second.systemverilog_container) {
         return std::nullopt;
@@ -1854,7 +1854,7 @@ void VerilogParser::parse_parameter_group(
     // One of another unit's package keeps its name, which elaboration
     // resolves.
     const bool imported_array = !typedef_array && !type.named_type.empty()
-        && imported_member(type.named_type)
+        && imported_member(named_type_name(type))
             == SystemVerilogPackageMember::unpacked_type;
     if (!type_parameter && !class_list
         && language_ == Language::SystemVerilog2017
@@ -1929,7 +1929,7 @@ void VerilogParser::parse_parameter_group(
           alias.declaration_kind = TypeDeclarationKind::SystemVerilogTypedef;
           unit.type_aliases.push_back(std::move(alias));
           packed_typedef_types_.insert_or_assign(
-              name.text, unit.type_aliases.back().type);
+              support::scoped_name(name.text), unit.type_aliases.back().type);
           if (!match(TokenKind::Comma)) {
             break;
           }

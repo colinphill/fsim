@@ -7828,6 +7828,21 @@ set_tests_properties(fsim.application.sv-event-paths PROPERTIES
   LABELS "application;systemverilog;positive"
   TIMEOUT 600)
 
+# Names written with `::` and escaped identifiers holding `::` (IEEE
+# 1800-2023 5.6.1, 8.23, 8.25, 26.3), and a typedef inherited through a
+# type-parameter base (8.13; F-BE-06). Interpreter, kernel and verified kernel.
+add_test(
+  NAME fsim.application.sv-scoped-names
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/sv_scoped_names"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/sv_scoped_names/run_sv_scoped_names.cmake"
+)
+set_tests_properties(fsim.application.sv-scoped-names PROPERTIES
+  LABELS "application;systemverilog;positive"
+  TIMEOUT 600)
+
 # A task call in `fork ... join_none` runs in a thread of its own and its
 # delay and event waits suspend only that thread (IEEE 1800-2023 9.3.2, 9.4,
 # 15.5.1); the thread's class property writes after the waits land. Interpreter,
@@ -8150,6 +8165,21 @@ add_test(
     -DFSIM_LANGUAGE=sv
     "-DFSIM_KERNEL_ENV=FSIM_KERNEL_SVA_CHECK=1"
     -DFSIM_FORBID_EFFECT=sva_tick
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# The list items of the assertion control tasks name scopes and assertions
+# as elaboration resolved them (IEEE 1800-2023 20.11, 23.6, 23.8; gate BE
+# R5): instance array elements and loop generate blocks by constant index,
+# named blocks, a task, a named process block, absolute and relative names.
+add_test(
+  NAME fsim.application.inline-ops-assertion-control-names
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=assertion_control_names
+    -DFSIM_LANGUAGE=sv
+    "-DFSIM_KERNEL_ENV=FSIM_KERNEL_SVA_CHECK=1"
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
@@ -9380,7 +9410,9 @@ add_test(
 # Conversion functions on an inout port of a resolved subtype of the design's
 # own: the conversion of the port's driving value is one source of the actual,
 # the conversion of the actual's effective value is the port's, and no source
-# of it (IEEE 1076-2019 6.5.7.1, 14.7.3.2, 14.7.3.3).
+# of it (IEEE 1076-2019 6.5.7.1, 14.7.3.2, 14.7.3.3). The design has three
+# signals (w, the port p and its driving value); the conversions are no
+# signals of their own (gate BE R5), and the kernel owns all three.
 add_test(
   NAME fsim.application.inline-ops-conv-user-resolved
   COMMAND "${CMAKE_COMMAND}"
@@ -9393,7 +9425,7 @@ add_test(
     -DFSIM_FORBID_DEOPT=1
     -DFSIM_FORBID_NOT_COMPILED=register_width\;operation
     "-DFSIM_FORBID_REASON=host:(store_host|wide_store)"
-    -DFSIM_MIN_OWNED=5
+    -DFSIM_MIN_OWNED=3
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
@@ -10344,7 +10376,8 @@ set(FSIM_SDF_VITAL_FIXTURES
 # SOURCES and SDF are "|"-separated fixture file names; the case runs on both
 # engines and compares the trace with EXPECTED. The options ELABORATE_MESSAGE
 # (a failing `fsim elaborate`), SIMULATE_SDF with SIMULATE_MESSAGE (a failing
-# `fsim simulate --sdf`) and DELAY_MODE select the other forms; the option
+# `fsim simulate --sdf`; without SIMULATE_MESSAGE the run's trace is compared)
+# and DELAY_MODE select the other forms; the option
 # ELABORATE_WARNING lists "|"-separated texts that `fsim elaborate` must report
 # as it succeeds.
 function(fsim_add_sdf_vital_case FSIM_NAME FSIM_SOURCES FSIM_SDF FSIM_ROOT
@@ -10414,6 +10447,12 @@ fsim_add_sdf_vital_case(check-30 "cells.vhd;tb_check.vhd" "check_30.sdf"
   tb_check tb_check check.expected)
 fsim_add_sdf_vital_case(check-21 "cells.vhd;tb_check.vhd" "check_21.sdf"
   tb_check tb_check check.expected)
+# One VITAL check per bit of a bus, each reading its element of a vector
+# timing generic; the SDF entry for d[1] annotates that element only.
+fsim_add_sdf_vital_case(vbit-default "cells_vbit.vhd;tb_vbit.vhd" ""
+  tb_vbit tb_vbit vbit_default.expected)
+fsim_add_sdf_vital_case(vbit-30 "cells_vbit.vhd;tb_vbit.vhd" "vbit_30.sdf"
+  tb_vbit tb_vbit vbit.expected)
 fsim_add_sdf_vital_case(device "cells.vhd;tb_device.vhd" "device_30.sdf"
   tb_device tb_device device.expected)
 fsim_add_sdf_vital_case(interconnect "cells.vhd;tb_interconnect.vhd"
@@ -10508,6 +10547,17 @@ fsim_add_sdf_vital_case(net-sources "net_sources_cells.vhd;net_sources.sv"
 fsim_add_sdf_vital_case(net-switch "net_switch.sv" "net_switch.sdf"
   top top net_switch.expected
   ELABORATE_WARNING "defines no delay across a switch")
+# PORT delays of the bits of one port apply in order of occurrence (IEEE
+# 1364-2005 16.3): two bit records, a slice record after a whole-port record,
+# and a simulation's bit record over the whole-port record of its snapshot
+# (net_port_records.sv derives each trace).
+fsim_add_sdf_vital_case(net-port-bits "net_port_records.sv"
+  "net_port_bits.sdf" top top net_port_bits.expected)
+fsim_add_sdf_vital_case(net-port-slice "net_port_records.sv"
+  "net_port_slice.sdf" top top net_port_slice.expected)
+fsim_add_sdf_vital_case(net-port-layer "net_port_records.sv"
+  "net_port_whole.sdf" top top net_port_layer.expected
+  SIMULATE_SDF net_port_bit1.sdf)
 
 # The shipped example: a VITAL cell below a SystemVerilog boundary, annotated
 # by the SDF file of its bench (examples/sdf_vital_mixed/README.md). The IOPATH

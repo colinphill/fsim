@@ -1617,6 +1617,7 @@ void Interpreter::Impl::publish_container_alias_family(
                     if (!leaf.selected || !update.active) {
                         continue;
                     }
+                    ranged_signal_commits.erase(leaf.signal);
                     forced_values[leaf.signal] = std::move(update.value);
                     forced_masks[leaf.signal] = std::move(update.mask);
                     direct_single_driver_routes[leaf.signal] = { };
@@ -3441,6 +3442,19 @@ void Interpreter::Impl::write_object_element(
                 members = operation.members,
                 driver, instruction, origin](Scheduler&) {
                 if (!members.empty()) {
+                    // A part of a packed member leaf (`a[i].x.y <= v`):
+                    // only its bits change when the update is published
+                    // (IEEE 1800-2023 7.2.1, 10.4.2).
+                    if (dynamic_part) {
+                        if (!base) {
+                            container_error(driver, instruction,
+                                "dynamic container member write is missing its captured base");
+                        }
+                        write_container_object_member_part_value(object,
+                            index, signed_index, linear_index, members, value,
+                            *base, *dynamic_part, driver, instruction, origin);
+                        return;
+                    }
                     write_container_object_member_value(
                         object, index, signed_index, linear_index, members,
                         value, driver, instruction, origin);

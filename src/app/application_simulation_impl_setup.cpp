@@ -896,6 +896,7 @@ Simulation::Impl::Impl(
     if (interpreter) {
         interpreter->retain_state_until_exit();
         register_foreign_net_delays(*interpreter);
+        install_retimed_net_delays();
         register_save_sections();
     }
     // The interactive scope is one setting of the tool (IEEE 1800-2023
@@ -2293,8 +2294,19 @@ Simulation::Impl::Impl(
         built.compiled_systemverilog_class_specializations) {
         ++declaration_counts[specialization.declaration_identity];
     }
+    for (const auto& declared : built.systemverilog_hir.classes()) {
+        note_static_property_names(declared.properties);
+    }
+    // The storage identities the kernel names, with the parts the
+    // elaborated design printed them from.
+    for (const auto& storage : built.design.class_static_storage_names()) {
+        static_property_names.try_emplace(
+            storage.identity, storage.specialization, storage.name);
+    }
     const auto static_descriptor
         = [this](const semantic::sv::ClassSpecialization& specialization) {
+              note_static_property_names(specialization.properties,
+                  specialization.specialization_identity);
               runtime::SystemVerilogClassStaticDescriptor descriptor;
               descriptor.specialization_identity
                   = specialization.specialization_identity;
@@ -3331,7 +3343,8 @@ void Simulation::Impl::run_host_request(
                 };
             }
         }
-        run_assertion_control(event.process, *assertion_control,
+        run_assertion_control(event.process, event.design_process,
+            *assertion_control,
             event.arguments, event.time, event.delta);
     } else if (const auto* const coverage_control
         = std::get_if<CoverageControlRequest>(&request)) {
@@ -3721,124 +3734,88 @@ Simulation::Impl::concurrent_assertion_control(
         : &assertion_controls[found->second];
 }
 
-namespace {
-
-    // The scope that holds a hierarchical name: everything before its last
-    // component (empty for a top-level name).
-    [[nodiscard]] std::string_view assertion_control_parent(
-        const std::string_view name)
-    {
-        const auto dot = name.rfind('.');
-        return dot == std::string_view::npos ? std::string_view { }
-                                             : name.substr(0U, dot);
-    }
-
-    // Whether `name` is `scope` or inside it.
-    [[nodiscard]] bool assertion_control_within(
-        const std::string_view name, const std::string_view scope)
-    {
-        return name == scope
-            || (name.size() > scope.size() && name.starts_with(scope)
-                && name[scope.size()] == '.');
-    }
-
-} // namespace
-
 void Simulation::Impl::build_assertion_controls()
 {
     assertion_controls.clear();
     concurrent_assertion_controls.clear();
     executor_assertion_controls.clear();
-    assertion_control_scopes.clear();
-    assertion_control_instances.clear();
-    const auto& instances = built.design_ir.instances();
-    for (const auto& instance : instances) {
-        assertion_control_instances.emplace(
-            built.design_ir.path(instance.path));
-    }
-    std::map<std::uint32_t, std::string_view> process_names;
-    for (const auto& process : built.design_ir.processes()) {
-        process_names.emplace(process.runtime_index, process.name);
-    }
-    // The design instance around a scope: the longest instance path that
-    // holds it.
-    const auto instance_of = [&](std::string_view scope) {
-        while (!scope.empty()
-            && !assertion_control_instances.contains(scope)) {
-            scope = assertion_control_parent(scope);
+    assertion_control_names.clear();
+    assertion_control_blocks.clear();
+    assertion_control_tables.clear();
+    // The scopes below each scope and the design instances from the top to
+    // each one (21.7.1.2); a scope's parent comes before it.
+    const auto& scopes = built.design_ir.scopes();
+    assertion_control_children.assign(scopes.size(), { });
+    assertion_control_depths.assign(scopes.size(), 0);
+    for (const auto& scope : scopes) {
+        const auto index = scope.id.value();
+        auto depth = scope.instance ? std::int64_t { 1 } : std::int64_t { 0 };
+        if (scope.parent) {
+            assertion_control_children[scope.parent->value()].push_back(index);
+            depth += assertion_control_depths[scope.parent->value()];
         }
-        return std::string { scope };
-    };
-    // Each site's description is `type|directive|blocks.label`
-    // (sva::control_*); a concurrent assertion is its whole process, an
-    // immediate or deferred assertion or expect statement one description
-    // of its process.
-    std::map<std::pair<runtime::simir::ProcessId, std::string_view>,
-        std::size_t>
+        assertion_control_depths[index] = depth;
+    }
+    const auto& processes = built.design_ir.processes();
+    const auto& tables = built.design_ir.assertion_controls();
+    for (std::size_t index = 0U; index < tables.size(); ++index) {
+        assertion_control_tables.emplace(
+            processes[tables[index].process.value()].runtime_index, index);
+    }
+    std::unordered_map<std::uint32_t, std::size_t> process_rows;
+    for (std::size_t index = 0U; index < processes.size(); ++index) {
+        process_rows.emplace(processes[index].runtime_index, index);
+    }
+    // A concurrent assertion is its whole process, named by the process's
+    // own name in its scope; an immediate or deferred assertion or expect
+    // statement is one site of its process, named by the site's blocks and
+    // label (gate BE R5: the names are DesignIR data).
+    std::map<std::pair<runtime::simir::ProcessId, std::uint32_t>, std::size_t>
         immediate;
     const auto& sites = interpreter->assertion_control_sites();
     for (std::size_t site = 0U; site < sites.size(); ++site) {
-        const auto& description = sites[site].description;
-        const auto first = description.find('|');
-        const auto second = first == std::string::npos
-            ? std::string::npos
-            : description.find('|', first + 1U);
-        if (second == std::string::npos) {
-            continue;
+        const auto process = sites[site].process;
+        const auto table = assertion_control_tables.find(process);
+        const auto row = process_rows.find(process);
+        if (table == assertion_control_tables.end()
+            || row == process_rows.end()
+            || sites[site].site >= tables[table->second].sites.size()) {
+            throw std::logic_error {
+                "an assertion control site has no DesignIR assertion control"
+            };
         }
-        std::uint32_t type { };
-        std::uint32_t directive { };
-        std::from_chars(description.data(), description.data() + first, type);
-        std::from_chars(description.data() + first + 1U,
-            description.data() + second, directive);
-        const auto relative
-            = std::string_view { description }.substr(second + 1U);
-        const auto named = process_names.find(sites[site].process);
-        const auto process_name = named == process_names.end()
-            ? std::string_view { }
-            : named->second;
-        const auto process_scope = assertion_control_parent(process_name);
+        const auto& controls = tables[table->second];
+        const auto& names = controls.sites[sites[site].site];
+        const auto& scope = processes[row->second].scope;
         std::size_t index { };
-        if (type == semantic::sva::control_concurrent) {
-            const auto [found, inserted] = concurrent_assertion_controls.emplace(
-                sites[site].process, assertion_controls.size());
-            index = found->second;
-            if (inserted) {
-                AssertionControl control;
-                control.type = type;
-                control.directive = directive;
-                control.name = std::string { process_name };
-                control.scope = std::string { process_scope };
-                assertion_controls.push_back(std::move(control));
-            }
+        bool inserted { };
+        if (names.type == semantic::sva::control_concurrent) {
+            const auto found = concurrent_assertion_controls.emplace(
+                process, assertion_controls.size());
+            index = found.first->second;
+            inserted = found.second;
         } else {
-            const auto [found, inserted] = immediate.emplace(
-                std::pair { sites[site].process, std::string_view { description } },
+            const auto found = immediate.emplace(
+                std::pair { process, sites[site].site },
                 assertion_controls.size());
-            index = found->second;
-            if (inserted) {
-                const auto dot = relative.rfind('.');
-                const auto blocks = dot == std::string_view::npos
-                    ? std::string_view { }
-                    : relative.substr(0U, dot);
-                const auto label = dot == std::string_view::npos
-                    ? relative
-                    : relative.substr(dot + 1U);
-                AssertionControl control;
-                control.type = type;
-                control.directive = directive;
-                control.scope = std::string { process_scope };
-                if (!blocks.empty()) {
-                    control.scope += control.scope.empty() ? "" : ".";
-                    control.scope += blocks;
-                }
-                if (!label.empty()) {
-                    control.name = control.scope.empty()
-                        ? std::string { label }
-                        : control.scope + "." + std::string { label };
-                }
-                assertion_controls.push_back(std::move(control));
+            index = found.first->second;
+            inserted = found.second;
+        }
+        if (inserted) {
+            AssertionControl control;
+            control.type = names.type;
+            control.directive = names.directive;
+            if (scope) {
+                control.scope = scope->value();
+                control.depth = assertion_control_depths[scope->value()];
             }
+            if (names.type == semantic::sva::control_concurrent) {
+                control.label = controls.process_name;
+            } else {
+                control.blocks = names.blocks;
+                control.label = names.label;
+            }
+            assertion_controls.push_back(std::move(control));
         }
         assertion_controls[index].sites.push_back(site);
     }
@@ -3868,15 +3845,23 @@ void Simulation::Impl::build_assertion_controls()
             statement.id.value(), assertion_controls.size());
         assertion_controls.push_back(std::move(control));
     }
-    for (auto& control : assertion_controls) {
-        control.instance = instance_of(control.scope);
-        for (std::string_view scope = control.scope; !scope.empty();
-             scope = assertion_control_parent(scope)) {
-            assertion_control_scopes.emplace(scope);
+    // The names list items select them by (20.11).
+    for (std::size_t index = 0U; index < assertion_controls.size(); ++index) {
+        const auto& control = assertion_controls[index];
+        if (!control.scope) {
+            continue;
+        }
+        AssertionControlKey key { *control.scope, { } };
+        assertion_control_blocks[key].push_back(index);
+        for (const auto& block : control.blocks) {
+            key.second.push_back(block);
+            assertion_control_blocks[key].push_back(index);
+        }
+        if (!control.label.empty()) {
+            key.second.push_back(control.label);
+            assertion_control_names[std::move(key)].push_back(index);
         }
     }
-    assertion_control_scopes.insert(
-        assertion_control_instances.begin(), assertion_control_instances.end());
 }
 
 std::int64_t Simulation::Impl::assertion_word(
@@ -3933,13 +3918,13 @@ void Simulation::Impl::set_assertion_checking(
 
 void Simulation::Impl::run_assertion_control(
     const runtime::simir::ProcessId process,
+    const runtime::simir::ProcessId design_process,
     const runtime::simir::AssertionControlRequest& request,
     const std::array<std::optional<std::int64_t>, 4>& arguments,
     const SimulationTick time, const std::uint64_t delta)
 {
     using runtime::simir::AssertionControlTask;
     const auto& source = request.call;
-    const std::string_view calling_scope { request.calling_scope };
     // The convenience tasks as $assertcontrol calls (20.11): On, Off and
     // Kill of assertion types 15, the action controls of types 31, every
     // directive type.
@@ -4017,85 +4002,79 @@ void Simulation::Impl::run_assertion_control(
     // every assertion in the scope and the instances below it, n those in
     // the scope's instance and n - 1 levels of instances below it. Without
     // a list the scopes are the top-level instances.
-    const auto depth_below = [&](const std::string_view scope,
-                                 const AssertionControl& control) {
-        std::int64_t depth { 1 };
-        for (std::string_view instance = control.instance;
-             instance.size() > scope.size()
-             && assertion_control_within(instance, scope);
-             instance = assertion_control_parent(instance)) {
-            if (assertion_control_instances.contains(instance)) {
-                ++depth;
-            }
-        }
-        return depth;
-    };
     std::vector<bool> selected(assertion_controls.size(), false);
-    if (request.items.empty()) {
+    const auto select = [&](const std::vector<std::size_t>& indices) {
+        for (const auto index : indices) {
+            selected[index] = true;
+        }
+    };
+    if (!request.list) {
         for (std::size_t index = 0U; index < assertion_controls.size();
              ++index) {
-            const auto& control = assertion_controls[index];
-            std::int64_t depth { };
-            for (std::string_view instance = control.instance;
-                 !instance.empty();
-                 instance = assertion_control_parent(instance)) {
-                if (assertion_control_instances.contains(instance)) {
-                    ++depth;
-                }
-            }
-            selected[index] = levels == 0 || depth <= levels;
+            selected[index] = levels == 0
+                || assertion_controls[index].depth <= levels;
         }
-    }
-    for (const std::string_view name : request.items) {
-        // A hierarchical name searched upward from the calling scope (23.8):
-        // below each enclosing scope, then from the top.
-        std::optional<std::string> resolved;
-        bool assertion { };
-        const auto try_name = [&](std::string candidate) {
-            if (resolved) {
-                return;
-            }
-            if (std::ranges::any_of(assertion_controls,
-                    [&](const AssertionControl& control) {
-                        return control.name == candidate;
-                    })) {
-                resolved = std::move(candidate);
-                assertion = true;
-            } else if (assertion_control_scopes.contains(candidate)) {
-                resolved = std::move(candidate);
-            }
-        };
-        for (std::string_view scope = calling_scope; !scope.empty();
-             scope = assertion_control_parent(scope)) {
-            try_name(std::string { scope } + "." + std::string { name });
-            // The name's first component may name the scope itself.
-            const auto last = scope.substr(scope.rfind('.') == std::string_view::npos
-                    ? 0U
-                    : scope.rfind('.') + 1U);
-            if (name == last
-                || (name.starts_with(last) && name.size() > last.size()
-                    && name[last.size()] == '.')) {
-                try_name(std::string { assertion_control_parent(scope) }
-                    + (assertion_control_parent(scope).empty() ? "" : ".")
-                    + std::string { name });
-            }
-        }
-        try_name(std::string { name });
-        if (!resolved) {
-            throw std::runtime_error {
-                "$" + std::string { task } + " list item '" + std::string { name }
-                + "' names no scope or assertion of the design (IEEE "
-                  "1800-2023 20.11)"
+    } else {
+        // The list as elaboration resolved it (gate BE R5): each item's
+        // scopes, nearest first, and the blocks, task or label below one.
+        const auto table = assertion_control_tables.find(design_process);
+        const auto& tables = built.design_ir.assertion_controls();
+        if (table == assertion_control_tables.end()
+            || *request.list >= tables[table->second].lists.size()) {
+            throw std::logic_error {
+                "an assertion control request names no DesignIR list"
             };
         }
-        for (std::size_t index = 0U; index < assertion_controls.size();
-             ++index) {
-            const auto& control = assertion_controls[index];
-            if (assertion) {
-                selected[index] = selected[index] || control.name == *resolved;
-            } else if (assertion_control_within(control.scope, *resolved)) {
-                selected[index] = selected[index] || levels == 0
-                    || depth_below(*resolved, control) <= levels;
+        for (const auto& item : tables[table->second].lists[*request.list]) {
+            bool resolved { };
+            for (const auto base : item.bases) {
+                AssertionControlKey key { base.value(), item.names };
+                if (!item.names.empty()) {
+                    // An assertion, else a named block or task holding
+                    // assertions.
+                    if (const auto named = assertion_control_names.find(key);
+                        named != assertion_control_names.end()) {
+                        select(named->second);
+                        resolved = true;
+                        break;
+                    }
+                    if (const auto block = assertion_control_blocks.find(key);
+                        block != assertion_control_blocks.end()) {
+                        select(block->second);
+                        resolved = true;
+                        break;
+                    }
+                    continue;
+                }
+                // A scope: the assertions of the processes of it and of the
+                // scopes below it, within `levels` design instances.
+                resolved = true;
+                const auto top = assertion_control_depths[base.value()];
+                std::vector<std::uint32_t> pending { base.value() };
+                while (!pending.empty()) {
+                    const auto scope = pending.back();
+                    pending.pop_back();
+                    if (levels != 0
+                        && 1 + assertion_control_depths[scope] - top > levels) {
+                        continue;
+                    }
+                    if (const auto found = assertion_control_blocks.find(
+                            AssertionControlKey { scope, { } });
+                        found != assertion_control_blocks.end()) {
+                        select(found->second);
+                    }
+                    const auto& children = assertion_control_children[scope];
+                    pending.insert(pending.end(), children.begin(),
+                        children.end());
+                }
+                break;
+            }
+            if (!resolved) {
+                throw std::runtime_error {
+                    "$" + std::string { task } + " list item '" + item.text
+                    + "' names no scope or assertion of the design (IEEE "
+                      "1800-2023 20.11)"
+                };
             }
         }
     }
@@ -4174,7 +4153,7 @@ void Simulation::Impl::run_assertion_control(
     // call without arguments (only the control_type of $assertcontrol) is
     // an assertion system callback (39.4.1); any other is an assertion
     // callback of each assertion object it changed (39.4.2).
-    const bool system = request.items.empty()
+    const bool system = !request.list
         && std::ranges::all_of(
             std::span { arguments }.subspan(
                 request.task == AssertionControlTask::assertcontrol ? 1U : 3U),
@@ -4183,9 +4162,8 @@ void Simulation::Impl::run_assertion_control(
             });
     std::vector<std::uint64_t> objects;
     if (!system) {
-        for (const auto& [design_process, index] :
-            concurrent_assertion_controls) {
-            const auto object = vpi_process_assertions.find(design_process);
+        for (const auto& [owner, index] : concurrent_assertion_controls) {
+            const auto object = vpi_process_assertions.find(owner);
             if (object != vpi_process_assertions.end()
                 && std::ranges::find(changed, index) != changed.end()
                 && std::ranges::find(objects, object->second)

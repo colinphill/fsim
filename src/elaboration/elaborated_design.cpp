@@ -4,6 +4,7 @@
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/simir_shared_body_scan.hpp"
 #include "fsim/support/parallel_for.hpp"
+#include "fsim/support/scoped_name.hpp"
 #include "elaborated_design_process_access.hpp"
 #include "../runtime/simir_signal_driver_inventory.hpp"
 #include "../runtime/simir_region_graph_bindings.hpp"
@@ -1755,6 +1756,28 @@ void ElaboratedDesign::record_class_container_type(
     class_container_types_.try_emplace(std::move(identity), std::move(type));
 }
 
+const std::vector<ClassStaticStorageName>&
+ElaboratedDesign::class_static_storage_names() const noexcept
+{
+    return class_static_storage_names_;
+}
+
+std::string ElaboratedDesign::record_class_static_storage(
+    const std::uint32_t specialization, const std::uint32_t property,
+    const std::string_view specialization_identity,
+    const std::string_view name)
+{
+    const auto [row, inserted] = class_static_storage_rows_.try_emplace(
+        std::pair { specialization, property },
+        class_static_storage_names_.size());
+    if (inserted) {
+        class_static_storage_names_.push_back(ClassStaticStorageName {
+            support::member_identity(specialization_identity, name),
+            std::string { specialization_identity }, std::string { name } });
+    }
+    return class_static_storage_names_[row->second].identity;
+}
+
 const std::vector<runtime::simir::ModuleTimingCheck>&
 ElaboratedDesign::verilog_timing_checks() const noexcept
 {
@@ -1876,6 +1899,15 @@ class_container_rows(
         types.begin(), types.end());
     std::ranges::sort(result, { },
         &std::pair<std::string, runtime::simir::ContainerType>::first);
+    return result;
+}
+
+// The class static storage as artifact rows, in identity order.
+std::vector<ClassStaticStorageName> class_static_storage_name_rows(
+    const std::vector<ClassStaticStorageName>& storage)
+{
+    auto result = storage;
+    std::ranges::sort(result, { }, &ClassStaticStorageName::identity);
     return result;
 }
 
@@ -2298,6 +2330,12 @@ void ElaboratedDesign::replace_module_timing(
     verilog_timing_checks_ = std::move(checks);
 }
 
+void ElaboratedDesign::replace_sdf_net_delays(
+    std::vector<SdfNetDelayInfo> records)
+{
+    sdf_net_delays_ = std::move(records);
+}
+
 ElaboratedDesignState ElaboratedDesign::state() const&
 {
     if (process_builder_) {
@@ -2329,6 +2367,7 @@ ElaboratedDesignState ElaboratedDesign::state() const&
         hierarchical_reads_, uses_simulation_control_,
         class_container_rows(class_container_types_),
         process_random_ordinals_,
+        class_static_storage_name_rows(class_static_storage_names_),
     };
     if (process_rows_) {
         result.processes.reserve(process_rows_->rows.size());
@@ -2394,6 +2433,7 @@ detail::ElaboratedDesignProcessAccess::artifact_state(
         design.hierarchical_reads_, design.uses_simulation_control_,
         class_container_rows(design.class_container_types_),
         design.process_random_ordinals_,
+        class_static_storage_name_rows(design.class_static_storage_names_),
     };
     result.signal_names.reserve(design.signal_by_path_.size());
     for (const auto& [path, signal] : design.signal_by_path_) {
@@ -2460,6 +2500,7 @@ detail::ElaboratedDesignProcessAccess::take_artifact_state(
         design.uses_simulation_control_,
         class_container_rows(design.class_container_types_),
         design.process_random_ordinals_,
+        class_static_storage_name_rows(design.class_static_storage_names_),
     };
     result.signal_names.reserve(design.signal_by_path_.size());
     for (const auto& [path, signal] : design.signal_by_path_) {
@@ -2532,6 +2573,7 @@ ElaboratedDesignState ElaboratedDesign::state() &&
         std::move(hierarchical_reads_), uses_simulation_control_,
         class_container_rows(class_container_types_),
         process_random_ordinals_,
+        class_static_storage_name_rows(class_static_storage_names_),
     };
     result.signal_names.reserve(signal_by_path_.size());
     for (const auto& [path, signal] : signal_by_path_) {
@@ -3007,6 +3049,11 @@ ElaboratedDesign::from_state_with_process_rows(
                     || std::ranges::any_of(delay.run_drivers,
                         [&](const auto driver) {
                             return driver >= process_count;
+                        })
+                    || std::ranges::any_of(delay.strength_drivers,
+                        [&](const auto& pair) {
+                            return pair.first >= process_count
+                                || pair.second >= process_count;
                         })))) {
             return std::nullopt;
         }
@@ -3180,6 +3227,8 @@ ElaboratedDesign::from_state_with_process_rows(
         result.class_container_types_.emplace(
             std::move(identity), std::move(type));
     }
+    result.class_static_storage_names_
+        = std::move(state.class_static_storage_names);
     for (auto& [path, handle] : state.systemverilog_interface_handles) {
         result.systemverilog_interface_handles_.emplace(
             std::move(path), handle);

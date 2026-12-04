@@ -76,7 +76,7 @@ std::optional<semantic::DeclarationId> specialized_type_parameter_formal(
     }
     const auto named = resolver
         .resolve_systemverilog_named_type(
-            reference.target.spelling, scope, false)
+            semantic::sv::type_target_path(reference), scope, false)
         .unique();
     const auto formal = named
         ? working_specialization.find_declaration(*named)
@@ -1251,6 +1251,7 @@ std::optional<runtime::SystemVerilogVpiTypespec> systemverilog_vpi_typespec(
             && !dimensions.empty()) {
             semantic::sv::TypeReference element_reference;
             element_reference.target = input.composed_over;
+            element_reference.target_components = input.composed_over_components;
             if (auto element
                 = support::with_stack([&] { return self(self, element_reference, use_scope, depth + 1U); });
                 element && !element->name.empty()) {
@@ -1431,6 +1432,7 @@ std::optional<runtime::SystemVerilogVpiTypespec> systemverilog_vpi_typespec(
                 && record->base.composed_over.target.valid()) {
                 semantic::sv::TypeReference over;
                 over.target = record->base.composed_over;
+                over.target_components = record->base.composed_over_components;
                 auto composed = support::with_stack([&] { return self(self, over, record_scope, depth + 1U); });
                 const auto element_bits = composed && !composed->name.empty()
                     ? bits(bits, *composed)

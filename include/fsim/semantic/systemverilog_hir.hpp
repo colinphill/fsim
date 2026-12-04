@@ -7,6 +7,7 @@
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/gate_driver.hpp"
 #include "fsim/support/rare_vector.hpp"
+#include "fsim/support/scoped_name.hpp"
 #include "fsim/support/sva_marker.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/system_tf.hpp"
@@ -397,6 +398,14 @@ struct ScopeQualifier {
         const ScopeQualifier&, const ScopeQualifier&) = default;
 };
 
+/// One identifier of a scoped name (`p::q::x`; IEEE 1800-2023 8.23, 26.3)
+/// as the parser read it: its spelling (an escaped identifier as written,
+/// 5.6.1, so it may itself contain `::`) and its interned symbol.
+struct ScopeComponent {
+    std::string spelling;
+    support::SymbolId symbol { };
+};
+
 struct Name {
     std::string spelling;
     SourceSpanId source;
@@ -421,7 +430,70 @@ struct Name {
     /// The qualifier of a dependent name (`V::T`, class_scoped with no
     /// `selected`): the type parameter V, set by analysis (gate BD2 K3).
     ScopeQualifier qualifier { };
+    /// The identifiers of a name written with `::` (`p::q::x`), in source
+    /// order, the name's own identifier last; empty for a name written
+    /// without `::`. Readers take the qualifiers from here, never by
+    /// splitting `spelling` (gate BE R5).
+    std::vector<ScopeComponent> components { };
+    /// Members are selected after the `::`-written part (`p::o.m`):
+    /// components are then `p`, `o` (gate BE R5).
+    bool selects_member { };
+    /// Analysis bound the written package qualifier to its library: the
+    /// first component is that library (`lib`, `p`, `m` for a written
+    /// `p::m`), which no source wrote (gate BE R5).
+    bool library_qualified { };
 };
+
+/// The `::`-written part of a name (`p::o` of `p::o.m`) as identifiers;
+/// none for a name written without `::` (gate BE R5).
+[[nodiscard]] inline support::ScopedName scope_path(const Name& name)
+{
+    support::ScopedName path;
+    path.components.reserve(name.components.size());
+    for (const auto& component : name.components) {
+        path.components.push_back(component.spelling);
+    }
+    return path;
+}
+
+/// The `::`-written part of a name as the source wrote it: scope_path
+/// without the library analysis bound the package to (gate BE R5).
+[[nodiscard]] inline support::ScopedName written_scope_path(const Name& name)
+{
+    auto path = scope_path(name);
+    return name.library_qualified ? path.after(1U) : path;
+}
+
+/// A name's identifiers: its components when it was written with `::`,
+/// else its spelling as one identifier, never split (gate BE R5). A name
+/// that selects members after its `::`-written part (`p::o.m`) is one
+/// opaque identifier, which names no declaration: its root is scope_path.
+[[nodiscard]] inline support::ScopedName name_path(const Name& name)
+{
+    if (name.components.empty() || name.selects_member) {
+        return name.spelling.empty() ? support::ScopedName { }
+                                     : support::scoped_name(name.spelling);
+    }
+    return scope_path(name);
+}
+
+/// Name `name` by the identifiers `path`: its components, its spelling
+/// (joined for messages and identity) and its symbol together.
+inline void set_name_path(Name& name, const support::ScopedName& path)
+{
+    name.spelling = support::spelled(path);
+    name.symbol = support::systemverilog_symbol(name.spelling);
+    name.components.clear();
+    name.selects_member = false;
+    name.library_qualified = false;
+    if (path.scoped()) {
+        name.components.reserve(path.size());
+        for (const auto& component : path.components) {
+            name.components.push_back(
+                { component, support::systemverilog_symbol(component) });
+        }
+    }
+}
 
 /// One component of a hierarchical name as the parser read it (IEEE
 /// 1800-2023 23.6): its identifier and, for an element of an array of
@@ -557,6 +629,10 @@ struct Expression {
     std::vector<CallAssociation> call_arguments;
     std::vector<AssignmentPatternAssociation> associations;
     std::string nominal_type;
+    /// The identifiers of a typed pattern's type or a named cast's target
+    /// written with `::` (`p::t'{...}`, `p::t'(x)`); empty for one written
+    /// without `::` (gate BE R5).
+    std::vector<std::string> nominal_components { };
     std::string class_identity;
     std::string class_member_identity;
     bool class_checked { };
@@ -579,6 +655,9 @@ struct Expression {
     // Expression::marker); `none` and empty on a source node.
     support::ExpressionMarker marker { support::ExpressionMarker::none };
     std::string marker_argument;
+    // The member's own identifier a class-member marker names (frontend
+    // Expression::marker_member); readers never split marker_argument.
+    std::string marker_member;
     // The built-in method a method call names (frontend
     // Expression::builtin_method); `none` otherwise. A marked call (a
     // method of a container held in a class property) keeps its method here
@@ -618,6 +697,80 @@ struct Expression {
     // (`C#(int)::f()`, IEEE 1800-2017 8.25.1); at most one element.
     std::vector<TypeReference> class_owner;
 };
+
+/// The identifiers of the name an expression refers to: its referenced
+/// name's path, else its text as one identifier (gate BE R5).
+[[nodiscard]] inline support::ScopedName expression_path(const Expression& expression)
+{
+    if (expression.referenced_name) {
+        return name_path(*expression.referenced_name);
+    }
+    return expression.text.empty() ? support::ScopedName { }
+                                   : support::scoped_name(expression.text);
+}
+
+/// The identifiers of a typed pattern's type or a named cast's target
+/// (`spelling`: nominal_type or marker_argument): nominal_components when
+/// written with `::`, else the spelling as one identifier.
+[[nodiscard]] inline support::ScopedName nominal_path(
+    const Expression& expression, const std::string_view spelling)
+{
+    if (!expression.nominal_components.empty()) {
+        return support::ScopedName { expression.nominal_components };
+    }
+    return spelling.empty() ? support::ScopedName { }
+                            : support::scoped_name(std::string { spelling });
+}
+
+/// The whole name an expression refers to by its identifiers: its
+/// referenced name's name_path (members selected after a `::`-written
+/// part make it one opaque identifier); none without a referenced name
+/// (gate BE R5).
+[[nodiscard]] inline support::ScopedName name_path_of(const Expression& expression)
+{
+    return expression.referenced_name ? name_path(*expression.referenced_name)
+                                      : support::ScopedName { };
+}
+
+/// The identity of the class declaring a member, from the member's identity
+/// (`owner::member`, spelled from the owner's identity and the member's
+/// identifier) and its own identifier `member` (an Expression's
+/// class_member_identity and marker_member): the identity without that
+/// last component; empty when `identity` is not spelled over `member`.
+/// The member's identifier is known, never found by splitting the identity
+/// (gate BE R5: an escaped member may itself contain `::`).
+[[nodiscard]] inline std::string_view member_owner_identity(
+    const std::string_view identity, const std::string_view member) noexcept
+{
+    if (member.empty() || identity.size() <= member.size() + 2U
+        || !identity.ends_with(member)) {
+        return { };
+    }
+    const auto owner = identity.substr(0U, identity.size() - member.size());
+    return owner.ends_with("::") ? owner.substr(0U, owner.size() - 2U)
+                                 : std::string_view { };
+}
+
+/// The root of a dotted name (`P::o` of `P::o.m`, `a` of `a.b`): the
+/// `::`-written part of `name` when it has one, else `root` (the text
+/// before the first member) as one identifier (gate BE R5).
+[[nodiscard]] inline support::ScopedName root_path(
+    const Name* name, const std::string_view root)
+{
+    if (name != nullptr && !name->components.empty()) {
+        return scope_path(*name);
+    }
+    return root.empty() ? support::ScopedName { }
+                        : support::scoped_name(std::string { root });
+}
+
+[[nodiscard]] inline support::ScopedName root_path(
+    const Expression& expression, const std::string_view root)
+{
+    return root_path(expression.referenced_name ? &*expression.referenced_name
+                                                : nullptr,
+        root);
+}
 
 /// The built-in method of a plain member call `receiver.m(...)` (IEEE
 /// 1800-2023 6.16, 6.19.5, 7.5-7.12); `none` for any other node, including a
@@ -764,7 +917,8 @@ struct Sensitivity {
     std::optional<ExpressionId> signal_name { };
     /// A simple name with no expression of its own (`@(s)`, `@e`): `signal`
     /// as a name expression, so analysis selects its declaration (gate BE
-    /// H6). A scoped name (`pkg::e`) has none.
+    /// H6). A scoped name (`pkg::e`) has one of its identifiers (gate BE
+    /// R5); one selecting members after its `::`-written part has none.
     std::optional<ExpressionId> simple_name { };
 };
 
@@ -1064,6 +1218,8 @@ struct AssociativeIndexTypeReference {
     // TypeReference::builtin of the index type.
     support::SystemVerilogBuiltinType builtin {
         support::SystemVerilogBuiltinType::none };
+    // TypeReference::target_components of the index type (gate BE R5).
+    std::vector<std::string> target_components { };
 
     friend bool operator==(
         const AssociativeIndexTypeReference&,
@@ -1128,6 +1284,12 @@ private:
 
 struct TypeReference {
     semantic::TypeReference target;
+    /// The identifiers of a type name written with `::` (`p::t`,
+    /// `C#(8)::t`; frontend named_type_name), the type's own identifier
+    /// last; empty for a name written without `::` and for a keyword or
+    /// inline type. Readers take the qualifiers from here, never by
+    /// splitting target.spelling (gate BE R5).
+    std::vector<std::string> target_components { };
     // No data type was written (the frontend's Type::implicit_type); the
     // target spelling is then a placeholder, not a type name.
     bool implicit { };
@@ -1202,6 +1364,9 @@ struct TypeReference {
     // bare `logic`/`bit` vector, and this keeps the name for VPI typespecs
     // (37.25). Unset when nothing was composed or the target stayed.
     semantic::TypeReference composed_over;
+    /// The identifiers of composed_over's name when it was written with
+    /// `::` (`p::nib_t [1:0]`); empty otherwise (gate BE R5).
+    std::vector<std::string> composed_over_components { };
     // The identifier before the last `::` of a scoped type name (`A::q_t`,
     // IEEE 1800-2023 8.23, 8.25.1) as the parser read it: the class or
     // package the type is selected from; empty for a type that is not
@@ -1226,6 +1391,48 @@ struct TypeReference {
     return type.builtin != support::SystemVerilogBuiltinType::none;
 }
 
+/// The written name of a type reference: target_components when it was
+/// written with `::`, else its spelling as one identifier (gate BE R5).
+[[nodiscard]] inline support::ScopedName type_target_path(const TypeReference& type)
+{
+    if (!type.target_components.empty()) {
+        return support::ScopedName { type.target_components };
+    }
+    return type.target.spelling.empty()
+        ? support::ScopedName { }
+        : support::scoped_name(type.target.spelling);
+}
+
+/// The written name of the type a reference was composed over: its
+/// components when written with `::`, else its spelling as one identifier.
+[[nodiscard]] inline support::ScopedName composed_over_path(const TypeReference& type)
+{
+    if (!type.composed_over_components.empty()) {
+        return support::ScopedName { type.composed_over_components };
+    }
+    return type.composed_over.spelling.empty()
+        ? support::ScopedName { }
+        : support::scoped_name(type.composed_over.spelling);
+}
+
+/// Name a type reference's target by one identifier (a declaration's own
+/// name, a width): its spelling, no components (gate BE R5).
+inline void set_type_target_identifier(TypeReference& type, std::string identifier)
+{
+    type.target.spelling = std::move(identifier);
+    type.target_components.clear();
+}
+
+/// Name a type reference's target by the identifiers `path`.
+inline void set_type_target_path(TypeReference& type, const support::ScopedName& path)
+{
+    type.target.spelling = support::spelled(path);
+    type.target_components.clear();
+    if (path.scoped()) {
+        type.target_components = path.components;
+    }
+}
+
 // Makes `reference` the built-in data type `kind` (IEEE 1800-2023
 // 6.11-6.17): its keyword spelling and its kind together.
 inline void set_builtin_type(
@@ -1233,6 +1440,7 @@ inline void set_builtin_type(
 {
     reference.target.spelling
         = std::string { support::systemverilog_builtin_type_name(kind) };
+    reference.target_components.clear();
     reference.builtin = kind;
 }
 
@@ -1313,6 +1521,7 @@ inline AssociativeIndexTypeReference make_associative_index_metadata(
     output.four_state = type.four_state;
     output.source_order = type.source_order;
     output.builtin = type.builtin;
+    output.target_components = type.target_components;
     return output;
 }
 
@@ -1339,6 +1548,7 @@ inline TypeReference type_reference_from_associative_index_metadata(
     output.four_state = type.four_state;
     output.source_order = type.source_order;
     output.builtin = type.builtin;
+    output.target_components = type.target_components;
     return output;
 }
 
@@ -1444,11 +1654,21 @@ struct ConstraintBinding {
     std::string constant_value;
     // The unit-scope declaration a `state` binding reads.
     std::optional<DeclarationId> declaration;
+    // A property binding's path (`h.m`, 18.5.9): the canonical identity of
+    // each class property it passes through, in order; structure members
+    // after a property are not listed. Readers take them from here, never
+    // by splitting canonical_identity (gate BE R5).
+    std::vector<std::string> property_path { };
 };
 
 struct ConstraintExpression {
     ConstraintExpressionKind kind { ConstraintExpressionKind::invalid };
     std::string text;
+    // The identifiers of a name written with `::` (`C::p`), as on
+    // Name::components; empty otherwise. selects_member: members are
+    // selected after them (`C::h.m`) (gate BE R5).
+    std::vector<std::string> name_components { };
+    bool selects_member { };
     // A synthesized call (a cast, a container method): its kind and payload,
     // with an empty text, as on Expression.
     support::ExpressionMarker marker { support::ExpressionMarker::none };
@@ -1490,6 +1710,9 @@ struct ClassParameter {
 
 struct ClassRelation {
     std::string name;
+    // name's identifiers when written with `::` (`p::B`); empty otherwise
+    // (gate BE R5).
+    std::vector<std::string> name_components { };
     std::string declaration_identity;
     std::vector<ActualAssociation> actuals;
     // The arguments of `extends B(args)` (8.17), in source order, and the
@@ -1570,6 +1793,10 @@ struct ComposedClassConstraint {
     std::string name;
     std::string selected_identity;
     std::string overridden_identity;
+    // The owner_identity of the selected / overridden constraint: the class
+    // declaring it, never split from its identity (gate BE R5).
+    std::string selected_owner;
+    std::string overridden_owner;
     bool overrides { };
     bool override_legal { true };
     bool mode_enabled { true };
@@ -1585,6 +1812,12 @@ struct ClassDeclaration {
     ScopeId scope;
     std::string name;
     std::string canonical_identity;
+    /// The identifiers canonical_identity spells (library, unit or package,
+    /// enclosing classes, the class's own name) and those of
+    /// enclosing_identity; readers take the parts from here, never by
+    /// splitting the identities (gate BE R5).
+    std::vector<std::string> identity_components { };
+    std::vector<std::string> enclosing_components { };
     /// Stable structural discriminator for declarations in mutually exclusive
     /// generate alternatives which intentionally share one logical scope.
     std::string alternative_discriminator;
@@ -1746,7 +1979,7 @@ struct Declaration {
     const Declaration& declaration)
 {
     TypeReference named;
-    named.target.spelling = declaration.name;
+    set_type_target_identifier(named, declaration.name);
     if (declaration.form == DeclarationForm::type_parameter) {
         named.qualifier.analyzed = true;
         named.qualifier.type_parameter = declaration.id;
@@ -3458,6 +3691,22 @@ struct TopLevelHirView {
 [[nodiscard]] std::string class_declaration_identity(
     std::string_view canonical_identity,
     std::string_view alternative_discriminator);
+/// A class's canonical identity as identifiers: identity_components, else
+/// the identity as one opaque identifier (gate BE R5).
+[[nodiscard]] support::ScopedName class_identity_path(
+    const ClassDeclaration& declaration);
+/// class_declaration_identity as identifiers: class_identity_path, a
+/// generate alternative's discriminator marking the last one.
+[[nodiscard]] support::ScopedName class_declaration_path(
+    const ClassDeclaration& declaration);
+/// A class relation's written name as identifiers (`B`, `p::B`).
+[[nodiscard]] support::ScopedName relation_name_path(
+    const ClassRelation& relation);
+/// A constraint name's identifiers: name_components when written with
+/// `::` (members selected after them make it one opaque identifier, as
+/// name_path), else its text as one identifier (gate BE R5).
+[[nodiscard]] support::ScopedName constraint_name_path(
+    const ConstraintExpression& expression);
 
 /// Whether class parameter `parameter` has a default (IEEE 1800-2023 8.25):
 /// a default type for a type parameter, a default value otherwise.

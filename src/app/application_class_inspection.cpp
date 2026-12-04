@@ -14,7 +14,7 @@ runtime::SystemVerilogClassPropertyDescriptor class_property_descriptor(
         container_types) {
   runtime::SystemVerilogClassPropertyDescriptor result;
   result.name = qualified_name
-      ? property.owner_identity + "::" + property.name
+      ? support::member_identity(property.owner_identity, property.name)
       : property.name;
   // A static random variable is shared by every instance; its random
   // state lives with its value in the static store (IEEE 1800-2017 18.4).
@@ -176,7 +176,8 @@ runtime::SystemVerilogClassPropertyDescriptor class_property_descriptor(
     // parameters give its type (IEEE 1800-2023 8.25).
     if (container_types != nullptr) {
       if (const auto type = container_types->find(
-              property.owner_specialization + "::" + property.name);
+              support::member_identity(
+                  property.owner_specialization, property.name));
           type != container_types->end()) {
         try {
           result.initial_container

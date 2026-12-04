@@ -237,7 +237,11 @@ enum class StringMethodOperator : std::uint8_t {
     // extended on the left with their sign element instead (numeric_std
     // TO_HSTRING and TO_OSTRING of UNRESOLVED_SIGNED).
     vhdl_logic9_hstring_signed,
-    vhdl_logic9_ostring_signed
+    vhdl_logic9_ostring_signed,
+    // T'VALUE of STD.STANDARD STRING: a STRING is its own string
+    // representation, so the result is the source string without its
+    // leading and trailing whitespace (IEEE 1076-2019 5.7, 16.2.2).
+    vhdl_string_value
 };
 struct StringMethod {
     StringMethodOperator operation { };

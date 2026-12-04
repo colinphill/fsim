@@ -3450,25 +3450,26 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             selected->second->library, selected->second->name, { }, source,
             provider });
     };
+    // A name written with `::` by its identifiers (gate BE R5): `p::x`
+    // uses package p of the owner's library, `lib::p::x` (as analysis
+    // bound it) package p of lib.
     const auto symbolic_use = [&](const ScopeId scope,
-                                  const std::string_view spelling,
+                                  const support::ScopedName& path,
                                   const SourceSpanId source) {
         if (!scope.valid() || scope.value() >= model.scopes().size())
             return;
         const auto owner = model.scopes()[scope.value()].unit;
         if (!owner.valid() || owner.value() >= model.units().size())
             return;
-        const auto first = spelling.find("::");
-        if (first == std::string_view::npos)
+        if (!path.scoped())
             return;
-        const auto second = spelling.find("::", first + 2U);
-        const auto explicit_library = second != std::string_view::npos;
+        const auto explicit_library = path.size() >= 3U;
         const auto library = explicit_library
-            ? spelling.substr(0U, first)
+            ? std::string_view { path.first() }
             : std::string_view { model.units()[owner.value()].library };
         const auto name = explicit_library
-            ? spelling.substr(first + 2U, second - first - 2U)
-            : spelling.substr(0U, first);
+            ? std::string_view { path.components[1U] }
+            : std::string_view { path.first() };
         const sv::Unit* selected { };
         const auto named = packages_by_name.find(name);
         if (named != packages_by_name.end()) {
@@ -3490,16 +3491,22 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             append(scope, selected->scope, source);
     };
     const auto type_target = [&](const ScopeId scope,
-                                 const semantic::TypeReference& type) {
+                                 const semantic::TypeReference& type,
+                                 const support::ScopedName& written) {
         if (type.target.valid() && type.target.value() < model.types().size())
             append(scope, model.types()[type.target.value()].scope, type.source);
-        symbolic_use(scope, type.spelling, type.source);
+        symbolic_use(scope, written, type.source);
     };
     const auto type_use = [&](const auto& self, const ScopeId scope,
                               const sv::TypeReference& type) -> void {
-        type_target(scope, type.target);
-        if (type.associative_index)
-            type_target(scope, *type.associative_index);
+        type_target(scope, type.target, sv::type_target_path(type));
+        if (type.associative_index) {
+            const auto& metadata = type.associative_index_metadata;
+            type_target(scope, *type.associative_index,
+                metadata && !metadata->target_components.empty()
+                    ? support::ScopedName { metadata->target_components }
+                    : support::ScopedName { });
+        }
         for (const auto& element : type.container_element_types)
             self(self, scope, element);
         for (const auto& actual : type.interface_parameter_actuals) {
@@ -3507,19 +3514,28 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
                 self(self, scope, *actual.type);
         }
     };
-    // `task_argument` is the member a marked task callee names; it stands in
-    // for the (empty) spelling then.
+    // `task_method` is the method identity a marked task callee names: the
+    // method's declaration stands in for the (empty) name then (gate BE
+    // R5: the identity is never split).
     const auto name_use = [&](const ScopeId scope, const sv::Name& name,
                               const SourceSpanId source,
-                              const std::string_view task_argument = { }) {
-        const auto spelling = task_argument.empty()
-            ? std::string_view { name.spelling }
-            : task_argument;
-        symbolic_use(scope, spelling, source);
+                              const std::string_view task_method = { }) {
         const auto declaration_use = [&](const DeclarationId id) {
             if (id.valid() && id.value() < model.declarations().size())
                 append(scope, model.declarations()[id.value()].scope, source);
         };
+        if (task_method.empty()) {
+            symbolic_use(scope, sv::scope_path(name), source);
+        } else {
+            const auto& classes = design.systemverilog_hir.classes();
+            for (const auto& member :
+                design.systemverilog_class_methods_with_identity(task_method)) {
+                const auto& owner = classes[member.class_position];
+                if (member.member_position < owner.methods.size())
+                    declaration_use(
+                        owner.methods[member.member_position].declaration);
+            }
+        }
         if (name.selected)
             declaration_use(*name.selected);
         for (const auto id : name.overloads)
@@ -3849,9 +3865,10 @@ std::vector<CompiledReference> project_systemverilog_type_targets(
                         + "' of another object: "
                         + (dropped != nullptr
                                 ? "dropped (" + std::string { dropped } + ")"
-                                : "kept by anchor " + package->library + "::"
-                                    + package->package + "::"
-                                    + package->declaration->name
+                                : "kept by anchor "
+                                    + support::spelled(support::ScopedName { {
+                                        package->library, package->package,
+                                        package->declaration->name } })
                                     + (written_type ? " (its written type)"
                                                     : "")));
             }
@@ -4382,9 +4399,12 @@ void restore_systemverilog_type_targets(CompiledDesign& design)
         if (tracing) {
             support::trace(support::TraceChannel::sv_lookup,
                 "linker link: type slot " + std::to_string(anchor.slot)
-                    + " anchored to " + anchor.typedef_declaration.library
-                    + "::" + anchor.typedef_declaration.package + "::"
-                    + anchor.typedef_declaration.name + ": "
+                    + " anchored to "
+                    + support::spelled(support::ScopedName { {
+                        anchor.typedef_declaration.library,
+                        anchor.typedef_declaration.package,
+                        anchor.typedef_declaration.name } })
+                    + ": "
                     + std::string { outcome });
         }
     };

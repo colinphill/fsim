@@ -3,6 +3,7 @@
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/vpi_control.hpp"
+#include "fsim/elaboration/sdf_net_delay_split.hpp"
 
 #include "../elaboration/hierarchy_sv_constant_evaluator.hpp"
 
@@ -47,6 +48,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdio>
 #include <ranges>
 #include <cstddef>
 #include <cstdint>
@@ -408,6 +410,8 @@ Simulation::Impl::generated_class_specialization(
                    specialization.specialization_identity,
                    &semantic::sv::ClassSpecialization::specialization_identity)
                 == generated_class_specializations.end()) {
+            note_static_property_names(specialization.properties,
+                specialization.specialization_identity);
             generated_class_specializations.push_back(specialization);
         }
     }
@@ -930,7 +934,8 @@ Simulation::Impl::class_instance_parameters(
                     value = std::to_string(static_cast<std::uint64_t>(integer));
                 }
             }
-            values.emplace(unit->name + "::" + parameter.name, std::move(value));
+            values.emplace(support::member_identity(unit->name, parameter.name),
+                std::move(value));
         }
     }
     return class_instance_parameter_cache
@@ -1037,10 +1042,21 @@ void Simulation::Impl::add_constraint_state_variables(
             // Storage materialized under its hierarchical name only (an
             // unpacked or queue variable) is the one object of that name in
             // the declaring unit (`$state::unit::name`).
-            constexpr std::string_view state_prefix { "$state::" };
-            std::string_view unit { state.identity };
-            unit.remove_prefix(std::min(unit.size(), state_prefix.size()));
-            unit = unit.substr(0U, unit.find("::"));
+            const auto* declaring = declaring_unit(state.declaration);
+            const std::string_view unit = declaring != nullptr
+                ? std::string_view { declaring->name }
+                : std::string_view { };
+            if (semantic::lookup_verify_enabled()) {
+                // Verify mode: the split this replaced (an oracle only).
+                constexpr std::string_view state_prefix { "$state::" };
+                std::string_view oracle { state.identity };
+                oracle.remove_prefix(
+                    std::min(oracle.size(), state_prefix.size()));
+                oracle = oracle.substr(0U, oracle.find("::"));
+                if (oracle != unit) {
+                    semantic::lookup_mismatch("constraint state unit");
+                }
+            }
             const auto& specializations = built.design_ir.specializations();
             return unique([&](const auto& object) {
                 return object.name == declaration->name
@@ -1171,7 +1187,8 @@ void Simulation::Impl::add_constraint_state_variables(
                 || property.random_kind != semantic::sv::ClassRandomKind::rand) {
                 continue;
             }
-            auto qualified = property.owner_identity + "::" + property.name;
+            auto qualified
+                = support::member_identity(property.owner_identity, property.name);
             if (class_heap.property_slot(handle, qualified)) {
                 continue;
             }
@@ -1341,7 +1358,7 @@ void Simulation::Impl::add_constraint_state_variables(
                   auto& solver, const auto& variables) {
                   runtime::configure_systemverilog_inline_constraints(
                       solver, variables, inline_constraints,
-                      identity + "::randomize@inline");
+                      support::member_identity(identity, "randomize@inline"));
               };
     }
     // Unpacked arrays, dynamic arrays and queues of packed values join the
@@ -2004,9 +2021,11 @@ void Simulation::Impl::add_constraint_state_variables(
                     break;
                 }
                 typedef_path.push_back(definition->id);
-                const auto spelling = declared.target.spelling;
+                // The typedef's written name stays (gate BE R5: with its
+                // identifiers).
+                const auto typedef_name = semantic::sv::type_target_path(declared);
                 declared = definition->base;
-                declared.target.spelling = spelling;
+                semantic::sv::set_type_target_path(declared, typedef_name);
             }
             if (!declared.executable_width && declared.packed_range
                 && declared.packed_range->left
@@ -2290,15 +2309,54 @@ void Simulation::Impl::run_randomize_callback(
     }
 }
 
-std::string Simulation::Impl::randomize_callback_owner(
-    const semantic::sv::SpecializedClassMethod& method)
+const semantic::Unit* Simulation::Impl::declaring_unit(
+    const semantic::DeclarationId declaration) const
 {
+    const auto* record = built.systemverilog_hir.find_declaration(declaration);
+    const auto& scopes = built.semantics.scopes();
+    const auto& units = built.semantics.units();
+    if (record == nullptr || !record->scope.valid()
+        || record->scope.value() >= scopes.size()) {
+        return nullptr;
+    }
+    const auto unit = scopes[record->scope.value()].unit;
+    return unit.valid() && unit.value() < units.size()
+        ? &units[unit.value()]
+        : nullptr;
+}
+
+std::string Simulation::Impl::randomize_callback_owner(
+    const semantic::sv::SpecializedClassMethod& method) const
+{
+    // The owner's identity is printed below its library and unit
+    // (`lib::unit::C`); a compilation unit is named `$unit` without its
+    // digest (IEEE 1800-2023 3.12.1): the prefix is printed again from the
+    // unit's record, never searched for (gate BE R5).
     auto owner = method.owner_identity;
-    if (const auto unit = owner.find("$unit@");
-        unit != std::string::npos) {
-        const auto end = owner.find("::", unit);
-        owner.erase(unit + 5U,
-            end == std::string::npos ? end : end - unit - 5U);
+    const auto* unit = declaring_unit(method.declaration);
+    if (unit != nullptr
+        && unit->kind == semantic::UnitKind::systemverilog_compilation_unit) {
+        auto prefix = support::member_identity(unit->library, unit->name);
+        prefix += support::scope_operator;
+        if (owner.starts_with(prefix)) {
+            auto shown = support::member_identity(unit->library, "$unit");
+            shown += support::scope_operator;
+            owner = shown + owner.substr(prefix.size());
+        }
+    }
+    if (semantic::lookup_verify_enabled()) {
+        // Verify mode: the text search this replaced (an oracle only).
+        auto oracle = method.owner_identity;
+        if (const auto at = oracle.find("$unit@"); at != std::string::npos) {
+            const auto end = oracle.find("::", at);
+            oracle.erase(at + 5U,
+                end == std::string::npos ? end : end - at - 5U);
+        }
+        if (oracle != owner) {
+            std::fprintf(stderr, "randomize_callback_owner: '%s' '%s'\n",
+                oracle.c_str(), owner.c_str());
+            semantic::lookup_mismatch("randomize callback owner");
+        }
     }
     return owner;
 }
@@ -2476,7 +2534,8 @@ runtime::PackedLogic4 Simulation::Impl::invoke_lowered_randomize_step(
                 }
                 static_states.push_back(&*stored.random_state);
                 if (identity
-                    == property.owner_identity + "::" + property.name) {
+                    == support::member_identity(
+                        property.owner_identity, property.name)) {
                     named_static = &*stored.random_state;
                 }
             }
@@ -2652,10 +2711,28 @@ void Simulation::Impl::assign_property_value(
 }
 
 [[nodiscard]] std::pair<std::string_view, std::string_view>
-Simulation::Impl::static_property_parts(const std::string_view identity)
+Simulation::Impl::static_property_parts(const std::string_view identity) const
 {
-    return application_detail::SystemVerilogClassExecution::static_property_parts(
-        identity);
+    const auto found = static_property_names.find(identity);
+    if (semantic::lookup_verify_enabled()) {
+        // Verify mode: the records agree with the text the identity was
+        // printed from (the old split, an oracle only).
+        const auto oracle = application_detail::SystemVerilogClassExecution::
+            static_property_parts_oracle(identity);
+        if (found == static_property_names.end()
+            || found->second.first != oracle.first
+            || found->second.second != oracle.second) {
+            std::fprintf(stderr, "static_property_parts: '%.*s'\n",
+                static_cast<int>(identity.size()), identity.data());
+            semantic::lookup_mismatch("static property identity parts");
+        }
+    }
+    if (found == static_property_names.end()) {
+        throw std::invalid_argument {
+            "class static property identity names no property"
+        };
+    }
+    return { found->second.first, found->second.second };
 }
 
 std::string Simulation::Impl::static_property_specialization(
@@ -3876,6 +3953,32 @@ void Simulation::Impl::announce_vpi_driver(
         "driver publication");
 }
 
+void Simulation::Impl::install_retimed_net_delays()
+{
+    // The run's tables, which a reset's twin takes from the run
+    // (Interpreter::replay_plan_onto) and a saved run keeps.
+    for (const auto& record : built.design.sdf_net_delays()) {
+        if (!record.delayed || !record.retimed) {
+            continue;
+        }
+        const auto bits = elaboration::sdf_net_delay_terminal_bits(
+            built.design, record.destination);
+        if (!bits) {
+            continue;
+        }
+        const auto table = elaboration::sdf_net_delay_table(
+            record.delays, record.reject, record.error);
+        const auto whole = bits->first == 0U
+            && bits->second == built.design.signals()[record.load_signal].width;
+        for (const auto driver : record.drivers()) {
+            (void)(whole
+                    ? interpreter->set_net_delay_table(driver, table)
+                    : interpreter->set_net_delay_bits_table(
+                          driver, bits->first, bits->second, table));
+        }
+    }
+}
+
 void Simulation::Impl::register_foreign_net_delays(
     runtime::simir::Interpreter& target)
 {
@@ -4010,8 +4113,9 @@ Simulation::Impl::class_static_container_object(
         try {
             const auto& selected = class_specialization(specialization);
             if (semantic::sv::has_own_static_storage(selected)) {
-                storage = selected.specialization_identity + "::"
-                    + std::string { static_property_parts(identity).second };
+                storage = support::member_identity(
+                    selected.specialization_identity,
+                    static_property_parts(identity).second);
             }
         } catch (const std::exception&) {
             return std::nullopt;

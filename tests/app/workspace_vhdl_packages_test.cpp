@@ -270,9 +270,14 @@ void test_context_dependency_fingerprints(const semantic::CompiledDesign& design
     fsim::diagnostic::Engine stale;
     assert(!detail::validate_workspace_dependencies(catalogs, stale));
     assert(has_code(stale, "FSIM-WS-002"));
+    // Reported by its unit, as a compile's obsolete record is (gate BE NGF
+    // 74): the architecture of library work, through support's package.
     assert(std::ranges::any_of(stale.diagnostics(), [&](const auto& diagnostic) {
-        return diagnostic.message.find("object '" + architecture.id + "'")
-            != std::string::npos;
+        return diagnostic.message.find("library 'work' architecture '")
+                != std::string::npos
+            && diagnostic.message.find(
+                   "must be recompiled: dependency 'support.")
+                != std::string::npos;
     }));
 }
 

@@ -3677,6 +3677,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             != semantic::vhdl::StatementKind::procedure_call) {
         return false;
     }
+    hir_vhdl_line_native_actuals_.clear();
     const auto& call = *statement->vhdl;
     // A declared callee is a native STD.TEXTIO, IEEE.STD_LOGIC_1164 or
     // IEEE.STD_LOGIC_TEXTIO procedure (an alias such as SWRITE or BREAD
@@ -4031,6 +4032,10 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     if (name == FileProcedure::readline || name == FileProcedure::writeline || name == FileProcedure::tee) {
         const auto line = actual("l", 1U);
         const auto line_local = line ? string_binding(*line) : std::nullopt;
+        // READLINE, WRITELINE and TEE leave L a new line (16.4).
+        if (line) {
+            hir_vhdl_line_native_actuals_.push_back(*line);
+        }
         // IEEE 1076-2008 16.4: std.textio.OUTPUT is the host standard
         // output, the runtime's multichannel stdout channel.
         if (const auto target = actual("f", 0U);
@@ -4214,6 +4219,8 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     const auto first = actual("l", 0U);
     const auto line = first ? string_binding(*first) : std::nullopt;
     if (line && line->local) {
+        // READ and WRITE of a line leave L a new line (16.4).
+        hir_vhdl_line_native_actuals_.push_back(*first);
         if (name == FileProcedure::sread) {
             const auto value = actual("value", 1U);
             const auto length = actual("strlen", 2U);
@@ -4290,6 +4297,8 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             std::optional<RegisterId> selection_target;
             std::optional<RegisterId> selection_scan_target;
             std::optional<std::uint32_t> selection_offset;
+            // The offset of an element at a run-time index (`m(i)`).
+            std::optional<RegisterId> selection_dynamic_offset;
             std::optional<HirVhdlRuntimeSlice> runtime_slice;
             if (radix_read || logic9_read) {
                 const auto target = runtime_binding(*value);
@@ -4346,7 +4355,36 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                             : "TextIO HREAD and OREAD require a writable "
                               "bounded BIT_VECTOR value");
                 }
-                if (selected_target
+                // An element at a run-time index of the whole object
+                // (`m(i)` of an array of vectors): its offset is evaluated
+                // with the actual (IEEE 1076-2008 14.6, 8.4) and the value
+                // read is written there.
+                std::optional<RegisterId> dynamic_offset;
+                if (selected_target && !target_selection
+                    && target_expression->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::index
+                    && target_expression->vhdl->operands.size() == 2U
+                    && !hir_vhdl_member_selection(
+                        target_expression->vhdl->operands.front())
+                    && hir_target_declaration(
+                           target_expression->vhdl->operands.front())
+                        == hir_target_declaration(*value)
+                    && hir_expression_width(
+                           target_expression->vhdl->operands.front(),
+                           hir_process_scope_)
+                        == std::optional { target->width }
+                    && target->width - 1U
+                        <= static_cast<std::size_t>(
+                            std::numeric_limits<std::int32_t>::max())) {
+                    dynamic_offset = lower_hir_vhdl_dynamic_element_offset(
+                        target_expression->vhdl->operands.front(),
+                        target_expression->vhdl->operands[1],
+                        *target_width);
+                    if (!dynamic_offset) {
+                        return false;
+                    }
+                }
+                if (selected_target && !dynamic_offset
                     && (!target_selection
                         || target_selection->width != *target_width
                         || target_selection->offset
@@ -4383,8 +4421,12 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 if (selected_target) {
                     selection_target = *target->local;
                     selection_scan_target = scan_target;
-                    selection_offset = static_cast<std::uint32_t>(
-                        target_selection->offset);
+                    if (dynamic_offset) {
+                        selection_dynamic_offset = dynamic_offset;
+                    } else {
+                        selection_offset = static_cast<std::uint32_t>(
+                            target_selection->offset);
+                    }
                 }
             } else if (value_class == TextioScalarClass::string) {
                 const auto target = string_binding(*value);
@@ -4633,11 +4675,34 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             process_.operations.emplace_back(std::move(scan));
             }
             if (selection_target && selection_scan_target
-                && selection_offset) {
+                && (selection_offset || selection_dynamic_offset)) {
                 // FileScan writes a full temporary value. Update the
                 // selected part only after a successful conversion so
                 // GOOD failures preserve the original target.
                 const auto update_target = [&] {
+                    if (selection_dynamic_offset) {
+                        const auto object_width
+                            = register_width(*selection_target);
+                        const auto offset = *selection_dynamic_offset;
+                        process_.operations.emplace_back(DynamicPartInsert {
+                            *selection_target,
+                            *selection_target,
+                            *selection_scan_target,
+                            DynamicPartIndex {
+                                register_width(offset) == 32U
+                                    ? offset
+                                    : resize_register(offset, 32U, true),
+                                static_cast<std::int64_t>(object_width) - 1,
+                                0,
+                                0U,
+                                static_cast<std::uint32_t>(register_width(
+                                    *selection_scan_target)),
+                                true,
+                                true,
+                            },
+                        });
+                        return;
+                    }
                     process_.operations.emplace_back(Insert {
                         *selection_target,
                         *selection_target,

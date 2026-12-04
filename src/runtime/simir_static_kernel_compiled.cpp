@@ -133,9 +133,10 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
     if (member.dynamic_containers.empty()) {
         return nullptr;
     }
-    if (member.vhdl) {
-        return "dynamic_containers:vhdl";
-    }
+    // A VHDL member's containers (the STD.TEXTIO.LINE heap: texts, left
+    // bounds and directions keyed by handle, IEEE 1076-2008 5.4, 16.4) take
+    // the same type and operation checks as any other member's; a run-time
+    // shaped value names its own reason (type:vhdl_shaped).
     for (const auto& value : member.dynamic_containers) {
         if (value) {
             if (const auto* const reason
@@ -580,8 +581,39 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
         const auto& container = containers_[member.container_registers[id]];
         static_kernel_detail::assign_dynamic_value(
             dynamic_headers_[container.dynamic_header], *member.dynamic_containers[id]);
+        member.holds_kernel_dynamic = true;
     }
     member.dynamic_containers.clear();
+}
+
+Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
+    StaticKernel& owner, const std::uint32_t index)
+    : kernel { owner }
+    , member { index }
+    , exceptions { std::uncaught_exceptions() }
+{
+    auto& state = kernel.members_[member];
+    if (!state.holds_kernel_dynamic || !state.dynamic_containers.empty()) {
+        return;
+    }
+    active = true;
+    state.dynamic_containers.assign(state.container_registers.size(), nullptr);
+    for (auto& [id, value] : kernel.native_container_values(state)) {
+        state.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
+    }
+}
+
+Interpreter::Impl::StaticKernel::HeldContainerLoan::~HeldContainerLoan()
+{
+    if (!active) {
+        return;
+    }
+    if (std::uncaught_exceptions() > exceptions) {
+        // The run failed (the simulation stops): the values stay unwritten.
+        kernel.members_[member].dynamic_containers.clear();
+        return;
+    }
+    kernel.commit_dynamic_containers(member);
 }
 
 bool Interpreter::Impl::StaticKernel::hold_string_file(const std::uint32_t index)
@@ -3884,7 +3916,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             case StringMethodOperator::atoreal:
             case StringMethodOperator::vhdl_composite_element:
             case StringMethodOperator::vhdl_character_element:
-            case StringMethodOperator::vhdl_string_fill: {
+            case StringMethodOperator::vhdl_string_fill:
+            case StringMethodOperator::vhdl_string_value: {
                 // The reference's pure parse and split routines
                 // (execute_string_method), with its operands: the argument
                 // string of an enumeration's literals or a physical type's
@@ -3921,6 +3954,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         | static_cast<std::uint64_t>(w(op.second)) << 16U;
                     inst.offset = op.string_destination;
                     flags |= str_method_first | str_method_second | str_method_string;
+                } else if (op.operation == M::vhdl_string_value) {
+                    // A string result of the source string alone.
+                    if (!string(op.string_destination)) {
+                        return false;
+                    }
+                    inst.offset = op.string_destination;
+                    flags |= str_method_string;
                 } else {
                     if (op.destination >= register_count || w(op.destination) != 64U) {
                         return false;
@@ -4451,6 +4491,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         std::vector<std::uint32_t> written_families;
         std::vector<std::uint32_t> definitions(register_count, 0U);
         std::vector<std::uint8_t> other_use(register_count, 0U);
+        // Registers read by a wide static Extract (more than 64 bits): read
+        // in place only from a two-plane slot (KOp::wide_load sub 0 of the
+        // field, inst.offset its first bit).
+        std::vector<std::uint8_t> wide_field_use(register_count, 0U);
         // A written slot may still be read in place when no write to it,
         // no backward jump and no call lies between the read and its last
         // selection (straight-line read-before-write, as in RAM models).
@@ -4533,7 +4577,28 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     if constexpr (requires { op.width; }) {
                         if (op.width > 64U && op.source < register_count) {
-                            other_use[op.source] = 1U;
+                            // A wide static field of an in-place read is
+                            // loaded from the slot's words into its wide
+                            // destination (KOp::wide_load at inst.offset):
+                            // an element of a large constant or generic
+                            // (`tpd(k)` of 2304 pairs) without copying the
+                            // whole value. VHDL members only: a
+                            // SystemVerilog member writes such a value as
+                            // native 64-bit pieces of the read register.
+                            bool field = false;
+                            if constexpr (std::is_same_v<T, Extract>) {
+                                field = vhdl && (wide_mask & 1U) != 0U
+                                    && op.destination < register_count
+                                    && width[op.destination] == op.width
+                                    && width[op.source] != polymorphic
+                                    && op.offset <= width[op.source]
+                                    && op.width <= width[op.source] - op.offset;
+                            }
+                            if (field) {
+                                wide_field_use[op.source] = 1U;
+                            } else {
+                                other_use[op.source] = 1U;
+                            }
                         }
                     }
                     if (op.source < register_count
@@ -4606,6 +4671,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         for (std::uint32_t reg = 0U; reg < register_count; ++reg) {
             if (field_slot[reg] != no_slot
                 && (definitions[reg] != 1U || other_use[reg] != 0U
+                    || (wide_field_use[reg] != 0U
+                        && (slots_[field_slot[reg]].planes != 2U
+                            || width[reg] != slots_[field_slot[reg]].width))
                     || (written_slot(field_slot[reg])
                         && !unwritten_between(reg)))) {
                 field_slot[reg] = no_slot;
@@ -4632,6 +4700,26 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                        return pc >= from && pc <= to;
                    })) {
                 field_family[reg] = no_slot;
+            }
+        }
+        // A wide field read in place is loaded into its wide destination
+        // (KOp::wide_load sub 0 writes the destination's chunks): one whose
+        // destination is not a chunked register of its width keeps the
+        // whole read.
+        for (std::uint32_t pc = begin; pc < end; ++pc) {
+            if (skip[pc] != 0U) {
+                continue;
+            }
+            const auto* extract = operation_get_if<Extract>(
+                &member.operations()[pc]);
+            if (extract == nullptr || extract->width <= 64U
+                || extract->source >= register_count
+                || field_slot[extract->source] == no_slot) {
+                continue;
+            }
+            if (!chunked(extract->destination)
+                || width[extract->destination] != extract->width) {
+                field_slot[extract->source] = no_slot;
             }
         }
     }
@@ -5912,6 +6000,33 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // Fields of wide registers (KOp::wide_alu extract, insert
                     // and dynamic_insert): a wide destination; the
                     // narrow-destination Extract is KOp::extract sub 3.
+                    if constexpr (std::is_same_v<T, Extract>) {
+                        // A wide field of a register read in place from a
+                        // two-plane slot (field_slot; its ReadSignal is a
+                        // nop): KOp::wide_load sub 0 of bits offset ..
+                        // offset + width - 1 of the slot.
+                        if (op.width > 64U && op.source < register_count
+                            && field_slot[op.source] != no_slot) {
+                            const auto slot = field_slot[op.source];
+                            if (!chunked(op.destination)
+                                || slots_[slot].planes != 2U
+                                || op.width != width[op.destination]
+                                || op.offset > slots_[slot].width
+                                || op.width > slots_[slot].width - op.offset) {
+                                throw reject("wide_field_range");
+                            }
+                            inst.op = KOp::wide_load;
+                            inst.sub = 0U;
+                            inst.d = op.destination;
+                            inst.x = slot;
+                            inst.width = op.width;
+                            inst.offset = op.offset;
+                            inst.imm_a = slots_[slot].words;
+                            inst.aux = has_unknowns(op.destination) ? 1U : 0U;
+                            lowered = true;
+                            return;
+                        }
+                    }
                     if (!enabled(6U) || !chunked(op.destination)) {
                         return;
                     }
@@ -6534,7 +6649,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if (op.destination < register_count
                         && (field_slot[op.destination] != no_slot
                             || field_family[op.destination] != no_slot)) {
-                        // Read in place by its narrow selections.
+                        // Read in place by its selections (narrow, or a
+                        // wide static field: wide_load sub 0 at its offset).
                         inst.op = KOp::nop;
                         return;
                     }

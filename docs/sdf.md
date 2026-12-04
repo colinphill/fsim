@@ -518,6 +518,24 @@ records (`Simulation::sdf_net_delay_epoch`). Existing
 and deferred native modules keep their captured code/cache identities; their
 compilation inputs do not contain those mutable timing tables.
 
+The `INTERCONNECT`, `PORT` and `NETDELAY` records apply in order of
+occurrence (IEEE 1364-2005 16.3), within a file and across files: a later
+record of the same terminals replaces an earlier one (or adds to it, as an
+`INCREMENT`), and a record of some bits of a port replaces an earlier one for
+those bits only, so two such records of one port are no duplicate target.
+VPI reads a port bit's delay from the last record that names the bit, and the
+whole port's from the last record of the whole port (IEEE 1800-2023 38.32).
+The files `fsim simulate --sdf` gives apply after those of its snapshot's
+`fsim elaborate --sdf`: the snapshot's records stay, with the copies their
+split made, and a later record of a load the snapshot delays already takes
+the drivers of that copy over its bits rather than a copy of its own. A
+`PORT` record takes every copy driver that writes its bits; an
+`INTERCONNECT` one the drivers of its own source's group. An `INCREMENT` of
+other bits of such a load, or an `INTERCONNECT` from a source the snapshot
+delays from all its sources at once, needs a split of its own: the session
+warns (`FSIM-SDF-SESSION-004`) and the file is given to `fsim elaborate
+--sdf` instead.
+
 ### Lazy module input port delays
 
 A foreign `vpi_put_delays` (IEEE 1800-2023 38.32), `acc_replace_delays` or

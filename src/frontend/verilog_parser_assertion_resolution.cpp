@@ -388,7 +388,8 @@ void VerilogParser::import_package_assertion_declarations(DesignUnit& unit)
     };
     const auto qualified_name = [](const std::string_view package,
                                     const std::string_view name) {
-        return std::string { package } + "::" + std::string { name };
+        return support::spelled(support::scoped_name(std::string { package })
+                                    .child(std::string { name }));
     };
     std::vector<std::string> imported_packages;
     // `pkg :: s` naming a package's sequence or property becomes the one
@@ -483,7 +484,7 @@ void VerilogParser::import_package_assertion_declarations(DesignUnit& unit)
                     prefix.text = package_name;
                     auto scope = token;
                     scope.kind = TokenKind::Scope;
-                    scope.text = "::";
+                    scope.text = support::scope_operator;
                     tokens.insert(tokens.begin()
                             + static_cast<std::ptrdiff_t>(index),
                         { std::move(prefix), std::move(scope) });
