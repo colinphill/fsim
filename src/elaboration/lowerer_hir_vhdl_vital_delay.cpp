@@ -330,7 +330,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
             valid = false;
             return std::nullopt;
         }
-        return binding->signal;
+        return hir_identity_signal(binding->signal, "vital");
     };
     const auto zero_register = [&] {
         const auto result = load_constant(
@@ -529,7 +529,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         const auto delays = delay_set(
             delay_expression, count, signal_delay ? "dly" : "twire");
         if (output) {
-            operation.output = *output;
+            operation.output = SignalRef::direct(*output);
         }
         if (input) {
             // A concurrent procedure call waits on its signal actuals
@@ -546,13 +546,13 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
                 const auto bus = allocate_register(
                     design_.signal_info_[*input].width,
                     frontend::ValueDomain::Logic9);
-                process_.operations.emplace_back(ReadSignal { bus, *input });
+                process_.operations.emplace_back(ReadSignal { bus, SignalRef::direct(*input) });
                 process_.operations.emplace_back(
                     Extract { operation.source, bus, *input_element, 1U });
                 operation.wire.edit().input_offset = input_element;
             } else {
                 process_.operations.emplace_back(
-                    ReadSignal { operation.source, *input });
+                    ReadSignal { operation.source, SignalRef::direct(*input) });
             }
         }
         if (delays) {
@@ -845,7 +845,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         }
     }
     if (output) {
-        operation.output = *output;
+        operation.output = SignalRef::direct(*output);
     }
     if (valid && output && defaults) {
         process_.operations.emplace_back(std::move(operation));

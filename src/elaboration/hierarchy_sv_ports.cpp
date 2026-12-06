@@ -2913,7 +2913,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                         id, EdgeKind::any
                     });
                     element_output.operations.emplace_back(
-                        ReadSignal { 0U, id });
+                        ReadSignal { 0U, SignalRef::direct(id) });
                     element_output.operations.emplace_back(LoadConstant {
                         1U,
                         PackedLogic4::from_aval_bval(

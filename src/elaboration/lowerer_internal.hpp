@@ -37,6 +37,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace fsim::semantic::sv {
@@ -5733,7 +5734,10 @@ private:
         // (IEEE 1076-2008 10.5.2.1, 10.6.2.1).
         std::optional<frontend::IntegerRange> logic9_range;
         std::optional<RegisterId> local;
-        std::optional<SignalId> signal;
+        // The signal operand: a design signal, or a slot of the contextual
+        // body being lowered (a shared program's signal formal, REPLAN R3).
+        // Its declaration's facts come from hir_signal_info_id.
+        std::optional<runtime::simir::SignalRef> signal;
         // A selected signal formal reads one subrange of the root signal.
         // Keep the formal view separate from the root signal storage.
         std::optional<HirConstantSelection> signal_selection;
@@ -9369,9 +9373,21 @@ private:
     [[nodiscard]] std::optional<runtime::simir::SubprogramId>
     hir_shared_subprogram(std::size_t callable);
     // The sharing key of frame `callable`, or nullopt when its frame cannot
-    // be shared.
+    // be shared. A signal formal's actual enters it by shape (a contextual
+    // program, REPLAN R3), never by identity.
     [[nodiscard]] std::optional<CallableKey> hir_shared_subprogram_key(
-        const HirCallableFrame& frame) const;
+        const HirCallableFrame& frame);
+    // The index of a signal's shape in ElaboratedDesign::signal_shapes_, or
+    // the declaration fact that has no typed form yet (a spelling: the
+    // signal is no contextual actual, REPLAN R3, owner 12-06).
+    [[nodiscard]] std::variant<std::uint32_t, std::string_view>
+    hir_signal_shape(SignalId signal);
+    // The operands a frame's signal formals bind, in slot order (formal
+    // position; a contextual program's slot k is the k-th). Nullopt when a
+    // signal formal's actual is not a whole signal (a selection or a
+    // part association), which a contextual program does not take yet.
+    [[nodiscard]] std::optional<std::vector<runtime::simir::SignalRef>>
+    hir_frame_signal_operands(const HirCallableFrame& frame) const;
     // A frame's interface registers in frame order: its result, then each
     // formal's register; `callee` holds the register, `out` whether the
     // body's value comes back. Nullopt when a formal has no such register.
@@ -9381,6 +9397,9 @@ private:
         runtime::simir::Process program;
         std::vector<runtime::simir::SubprogramCopy> interface;
         std::vector<runtime::simir::Sensitivity> reads;
+        std::uint32_t signal_slots { };
+        std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
+            slot_reads;
     };
     // Lower frame `frame`'s body as a subprogram program of its own, in a
     // lowerer with this one's context; nullopt when its program does more
@@ -9761,6 +9780,33 @@ private:
     std::vector<GeneratedProcess> generated_processes_;
     void record_implicit_signal_dependency(SignalId signal,
         std::uint32_t offset = 0U, std::uint32_t width = 0U);
+    // A read of an operand: a slot's is the contextual body's slot read
+    // (each invocation reads the signal its binding gives).
+    void record_implicit_signal_dependency(runtime::simir::SignalRef operand,
+        std::uint32_t offset = 0U, std::uint32_t width = 0U);
+    // The design signal whose declaration describes an operand (its width,
+    // type, ranges): the operand's own, or for a slot of the contextual body
+    // being lowered the signal its first call bound (all calls sharing the
+    // body bind signals of that shape: hir_signal_shape). Never an identity.
+    [[nodiscard]] SignalId hir_signal_info_id(
+        runtime::simir::SignalRef operand) const;
+    // Whether an operand is a read-only design signal (its value may fold):
+    // never a slot (the formal is not known constant).
+    [[nodiscard]] bool hir_read_only_signal(
+        runtime::simir::SignalRef operand) const;
+    // The design signal a lowering that needs the operand's identity (an
+    // implicit signal of it, its event identity, ...) uses: a slot refuses
+    // the contextual body (hir_contextual_refusal_: it lowers in each
+    // process) and gives its first-call signal so the lowering completes.
+    [[nodiscard]] std::optional<SignalId> hir_identity_signal(
+        const std::optional<runtime::simir::SignalRef>& operand,
+        std::string_view use) const;
+    mutable std::optional<std::string> hir_contextual_refusal_;
+    // The contextual body being lowered (REPLAN R3): its slots' first-call
+    // signals, and the reads of its slots (Sensitivity::signal unused).
+    std::vector<SignalId> hir_signal_slot_representatives_;
+    std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
+        hir_slot_reads_;
     void record_container_object_dependency(ContainerObjectId object);
     [[nodiscard]] std::optional<runtime::simir::Sensitivity>
     hir_static_signal_sensitivity(semantic::ExpressionId expression,

@@ -61,8 +61,8 @@ inline Process make_copy_process(const runtime::simir::ProcessId id,
     process.debug_locals.push_back(std::move(local));
     process.static_sensitivity = { { input, EdgeKind::any, 0U, 1U } };
     process.driver_regions = { { output, 0U, 1U, true } };
-    process.operations.emplace_back(ReadSignal { 0U, input });
-    process.operations.emplace_back(WriteUpdate { output, 0U });
+    process.operations.emplace_back(ReadSignal { 0U, runtime::simir::SignalRef::direct(input) });
+    process.operations.emplace_back(WriteUpdate { runtime::simir::SignalRef::direct(output), 0U });
     process.operations.emplace_back(
         DebugPoint { DebugPointKind::statement,
             runtime::simir::SourceLocation { "direct_rows.sv", 7U, 3U },
@@ -105,10 +105,10 @@ inline ElaboratedDesignState make_state()
     second.static_sensitivity = { { input_b, EdgeKind::any, 0U, 1U } };
     second.driver_regions = { { output_b, 0U, 1U, true } };
     auto second_read = second.operations.expanded(0U);
-    runtime::simir::operation_get_if<ReadSignal>(&second_read)->signal = input_b;
+    runtime::simir::operation_get_if<ReadSignal>(&second_read)->signal = runtime::simir::SignalRef::direct(input_b);
     second.operations.replace(0U, std::move(second_read));
     auto second_write = second.operations.expanded(1U);
-    runtime::simir::operation_get_if<WriteUpdate>(&second_write)->signal = output_b;
+    runtime::simir::operation_get_if<WriteUpdate>(&second_write)->signal = runtime::simir::SignalRef::direct(output_b);
     second.operations.replace(1U, std::move(second_write));
     auto second_debug = second.operations.expanded(2U);
     runtime::simir::operation_get_if<DebugPoint>(&second_debug)->scope = "top.second_scope";
@@ -137,7 +137,7 @@ inline ElaboratedDesignState make_state()
         LoadConstant { 0U, PackedLogic4 { 1U, Logic4::one } });
     independent.operations.emplace_back(
         LoadConstant { 1U, PackedLogic4 { 1U, Logic4::zero } });
-    independent.operations.emplace_back(WriteUpdate { output_c, 0U });
+    independent.operations.emplace_back(WriteUpdate { runtime::simir::SignalRef::direct(output_c), 0U });
     independent.operations.emplace_back(
         DebugPoint { DebugPointKind::statement,
             runtime::simir::SourceLocation { "direct_rows.sv", 15U, 3U },
@@ -214,8 +214,8 @@ inline ElaboratedDesignState make_startup_metadata_state()
     startup.startup_writable_string_object_ids = { 0U };
     startup.startup_writable_container_object_ids = { 0U };
     startup.operations = {
-        ReadSignal { 0U, 0U },
-        WriteUpdate { 2U, 0U },
+        ReadSignal { 0U, runtime::simir::SignalRef::direct(0U) },
+        WriteUpdate { runtime::simir::SignalRef::direct(2U), 0U },
         runtime::simir::DebugPoint {
             runtime::simir::DebugPointKind::statement,
             runtime::simir::SourceLocation {

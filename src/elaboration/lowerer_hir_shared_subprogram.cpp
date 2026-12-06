@@ -9,6 +9,8 @@
 #include "lowerer_driver_regions.hpp"
 #include "lowerer_internal.hpp"
 
+#include <boost/pfr.hpp>
+
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
@@ -51,8 +53,384 @@ void trace_shared(const std::string& message)
 
 } // namespace
 
+namespace {
+
+// Whether `value` (an operation or one of its fields) holds a slot operand
+// (REPLAN R3). A class this cannot look into counts as holding one.
+template <typename T>
+bool holds_signal_slot(const T& value)
+{
+    using Type = std::remove_cvref_t<T>;
+    if constexpr (std::is_same_v<Type, runtime::simir::SignalRef>) {
+        return value.is_slot();
+    } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type>
+        || std::is_same_v<Type, std::string>) {
+        return false;
+    } else if constexpr (requires { value.has_value(); *value; }) {
+        return value.has_value() && holds_signal_slot(*value);
+    } else if constexpr (requires { value.begin(); value.end(); }) {
+        return std::ranges::any_of(value,
+            [](const auto& element) { return holds_signal_slot(element); });
+    } else if constexpr (std::is_aggregate_v<Type> && !std::is_array_v<Type>) {
+        bool found { };
+        boost::pfr::for_each_field(value, [&](const auto& field) {
+            found = found || holds_signal_slot(field);
+        });
+        return found;
+    } else {
+        // Ids and other non-aggregate classes hold no operand; an operation
+        // kind itself is checked by contextual_operation_slot.
+        return false;
+    }
+}
+
+// The first operation of a contextual program that holds a slot where the
+// engines do not resolve one: only a signal read and an invocation's
+// operands are bound per activation (signal_of, the region graph's
+// resolve). Nullopt when there is none.
+std::optional<std::string> contextual_operation_slot(
+    const runtime::simir::OperationList& operations)
+{
+    for (const auto& operation : operations) {
+        std::optional<std::string> found;
+        runtime::simir::visit_operation([&](const auto& value) {
+            using Type = std::remove_cvref_t<decltype(value)>;
+            if constexpr (std::is_same_v<Type, runtime::simir::ReadSignal>
+                || std::is_same_v<Type, runtime::simir::InvokeSubprogram>) {
+                return;
+            } else if constexpr (std::is_same_v<Type, runtime::simir::WaitOn>) {
+                if (holds_signal_slot(value.signals)) {
+                    found = typeid(Type).name();
+                }
+            } else if constexpr (
+                // The kinds with constructors that name no signal.
+                std::is_same_v<Type, runtime::simir::DebugPoint>
+                || std::is_same_v<Type, runtime::simir::Assert>
+                || std::is_same_v<Type, runtime::simir::WaitFor>
+                || std::is_same_v<Type, runtime::simir::WaitForever>
+                || std::is_same_v<Type, runtime::simir::Yield>) {
+                return;
+            } else if constexpr (!std::is_aggregate_v<Type>) {
+                // A kind whose fields this cannot reflect: unchecked.
+                found = typeid(Type).name();
+            } else if (holds_signal_slot(value)) {
+                found = typeid(Type).name();
+            }
+        }, operation);
+        if (found) {
+            return found;
+        }
+    }
+    return std::nullopt;
+}
+
+// The typed declaration facts of a signal a contextual body's lowering may
+// read (Lowerer::hir_signal_shape), as exact numbers: type ids (a VHDL
+// type's HIR TypeId, which names its declaration's spellings, literals,
+// element and index types and record members), STD.STANDARD rows, enum
+// kinds, widths and ranges; never a spelling (owner 12-06). A fact that has
+// only a spelling (a user resolution function, a user nettype, the members
+// or literals of a type without a type id, a mode view) makes the signal no
+// contextual actual: `untyped` names it. Every field of these records but
+// the signal's identity (id, name, declaration, spans, VPI descriptors,
+// which no lowering reads) is decided here: a field added to one of them is
+// added here.
+struct SignalShapeEncoder {
+    std::vector<std::int64_t> numbers;
+    std::string_view untyped;
+
+    void number(const auto value)
+    {
+        numbers.push_back(static_cast<std::int64_t>(value));
+    }
+    void spelling_only(const bool present, const std::string_view fact)
+    {
+        if (present && untyped.empty()) {
+            untyped = fact;
+        }
+    }
+    template <typename Range>
+    void range(const std::optional<Range>& value)
+    {
+        number(value.has_value());
+        if (value) {
+            number(value->left);
+            number(value->right);
+            number(value->descending);
+        }
+    }
+    template <typename T>
+    void optional(const std::optional<T>& value)
+    {
+        number(value.has_value());
+        if (value) {
+            number(*value);
+        }
+    }
+    // `named`: an enclosing type id names this type's declaration facts.
+    void type(const PackedTypeMetadata& value, const bool enclosing_named)
+    {
+        const bool named = enclosing_named || value.hir_type.has_value()
+            || value.vhdl_standard_row != support::StandardDeclaration::none;
+        number(value.domain);
+        number(value.systemverilog_scalar);
+        number(value.systemverilog_net_type_kind);
+        // A built-in net type is its kind; only a user nettype is a
+        // spelling without its declaration's type id.
+        spelling_only(!named && !value.systemverilog_net_type.empty()
+                && value.systemverilog_net_type_kind
+                    == support::SystemVerilogNetKind::none,
+            "systemverilog user nettype");
+        spelling_only(!named && !value.systemverilog_resolution_function.empty(),
+            "systemverilog resolution function");
+        range(value.packed_range);
+        number(value.is_signed);
+        range(value.integer_range);
+        range(value.integer_base_range);
+        number(value.vhdl_integer_storage_width);
+        number(value.builtin_nominal);
+        optional(value.hir_type);
+        number(value.builtin_declaration);
+        spelling_only(!value.vhdl_resolution_function.empty(),
+            "vhdl resolution function");
+        number(value.vhdl_std_logic_resolved);
+        number(value.enumeration_literals.size());
+        spelling_only(!named && !value.enumeration_literals.empty(),
+            "enumeration literals without a type id");
+        spelling_only(!named && !value.nominal_type.empty()
+                && value.vhdl_array == nullptr && value.packed_members.empty()
+                && value.enumeration_literals.empty()
+                && value.domain != frontend::ValueDomain::Bit2
+                && value.domain != frontend::ValueDomain::Logic4
+                && value.domain != frontend::ValueDomain::Logic9
+                && value.domain != frontend::ValueDomain::Integer
+                && value.domain != frontend::ValueDomain::Boolean,
+            "nominal type without a type id");
+        range(value.enumeration_range);
+        range(value.enumeration_base_range);
+        array(value.vhdl_array.get(), named);
+        access(value.vhdl_access.get(), named);
+        physical(value.vhdl_physical.get(), named);
+        members(value.packed_members, named);
+        number(value.packed_aggregate);
+        number(value.systemverilog_packed_aggregate);
+        number(value.vhdl_standard_row);
+    }
+    void types(const std::vector<PackedTypeMetadata>& values, const bool named)
+    {
+        number(values.size());
+        for (const auto& value : values) {
+            type(value, named);
+        }
+    }
+    void array(const VhdlArrayMetadata* const value, const bool named)
+    {
+        number(value != nullptr);
+        if (value == nullptr) {
+            return;
+        }
+        // The index and element subtype spellings are facts of the array
+        // type's declaration.
+        spelling_only(!named, "vhdl array without a type id");
+        range(value->index_base_range);
+        number(value->element_domain);
+        number(value->unconstrained);
+        optional(value->flat_width);
+        number(value->dimensions.size());
+        for (const auto& dimension : value->dimensions) {
+            range(dimension.index_base_range);
+            range(dimension.range);
+            number(dimension.null);
+            number(dimension.stride);
+            number(dimension.unconstrained);
+        }
+        types(value->element_types, false);
+    }
+    void access(const VhdlAccessMetadata* const value, const bool named)
+    {
+        number(value != nullptr);
+        if (value == nullptr) {
+            return;
+        }
+        spelling_only(!named, "vhdl access type without a type id");
+        types(value->designated_types, false);
+        number(value->handle_width);
+        number(value->maximum_objects);
+        number(value->nullable);
+        number(value->owns_designated_object);
+        number(value->deallocate_releases_storage);
+        number(value->reclaim_when_unreachable);
+        number(value->simulation_lifetime);
+    }
+    void physical(const VhdlPhysicalMetadata* const value, const bool named)
+    {
+        number(value != nullptr);
+        if (value == nullptr) {
+            return;
+        }
+        // The unit names and scale factors are the type declaration's.
+        spelling_only(!named, "vhdl physical type without a type id");
+        number(value->units.size());
+        for (const auto& unit : value->units) {
+            optional(unit.scale_factor);
+        }
+        range(value->resolved_range);
+    }
+    void members(const std::vector<PackedMemberMetadata>& values,
+        const bool named)
+    {
+        number(values.size());
+        // Member names are the record or structure declaration's.
+        spelling_only(!named && !values.empty(),
+            "members without a type id");
+        for (const auto& member : values) {
+            number(member.domain);
+            range(member.packed_range);
+            number(member.is_signed);
+            number(member.lsb_offset);
+            types(member.nested_types, named);
+            number(member.vhdl_std_logic_resolved);
+        }
+    }
+    void signal(const SignalInfo& info, const bool read_only)
+    {
+        const bool named = info.hir_type.has_value()
+            || info.declared_type_id.has_value()
+            || info.vhdl_standard_mark != support::StandardDeclaration::none;
+        number(info.width);
+        number(info.systemverilog_builtin);
+        number(info.source_domain);
+        number(info.systemverilog_scalar);
+        spelling_only(!named && !info.systemverilog_net_type.empty()
+                && info.systemverilog_net_kind
+                    == support::SystemVerilogNetKind::none,
+            "systemverilog user nettype");
+        number(info.systemverilog_net_kind);
+        number(info.declared_type_id.has_value());
+        number(info.declared_type_id ? info.declared_type_id->value() : 0U);
+        number(info.vhdl_resolution_functions.size());
+        for (const auto function : info.vhdl_resolution_functions) {
+            number(function.value());
+        }
+        number(info.is_signed);
+        range(info.packed_range);
+        array(info.vhdl_array.get(), named);
+        access(info.vhdl_access.get(), named);
+        physical(info.vhdl_physical.get(), named);
+        members(info.packed_members, named);
+        range(info.integer_range);
+        number(info.builtin_nominal);
+        optional(info.hir_type);
+        number(info.enumeration_literals.size());
+        spelling_only(!named && !info.enumeration_literals.empty(),
+            "enumeration literals without a type id");
+        range(info.enumeration_range);
+        number(info.is_port);
+        number(info.direction);
+        // A mode view binds each subelement to a signal (VHDL-2019 6.5.2):
+        // the element signals identify the binding (typed), so a signal
+        // bound through a view is a shape of its own.
+        number(info.vhdl_mode_view_bindings.size());
+        for (const auto& binding : info.vhdl_mode_view_bindings) {
+            number(binding.kind);
+            spelling_only(!binding.view_declaration, "mode view without a declaration");
+            optional(binding.view_declaration
+                    ? std::optional<std::uint32_t> { binding.view_declaration->value() }
+                    : std::nullopt);
+            number(binding.converse);
+            number(binding.elements.size());
+            for (const auto& element : binding.elements) {
+                number(element.direction);
+                number(element.signal);
+                number(element.lsb_offset);
+                number(element.width);
+            }
+        }
+        number(info.resolution);
+        number(info.origin);
+        number(info.vhdl_std_logic_resolved);
+        number(info.vhdl_standard_mark);
+        number(read_only);
+    }
+};
+
+} // namespace
+
+std::variant<std::uint32_t, std::string_view> Lowerer::hir_signal_shape(
+    const SignalId signal)
+{
+    if (signal >= design_.signal_info_.size()) {
+        throw std::logic_error("signal shape of a signal outside the design");
+    }
+    SignalShapeEncoder encoder;
+    encoder.signal(design_.signal_info_[signal],
+        read_only_signals_.contains(signal));
+    if (!encoder.untyped.empty()) {
+        return encoder.untyped;
+    }
+    auto key = std::move(encoder.numbers);
+    // (A shape this lowering has not met is a design write.)
+    if (const auto found = design_.signal_shapes_.find(key);
+        found != design_.signal_shapes_.end()) {
+        return found->second;
+    }
+    guard_design_write();
+    const auto shape = static_cast<std::uint32_t>(design_.signal_shapes_.size());
+    design_.signal_shapes_.emplace(std::move(key), shape);
+    return shape;
+}
+
+std::optional<std::vector<runtime::simir::SignalRef>>
+Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
+{
+    std::vector<runtime::simir::SignalRef> operands;
+    std::size_t named { };
+    for (std::size_t index { }; index < frame.formals.size(); ++index) {
+        const auto found = frame.signal_formals.find(frame.formals[index].value());
+        if (found == frame.signal_formals.end()) {
+            continue;
+        }
+        const auto& binding = found->second;
+        if (!binding.signal || binding.signal_selection
+            || !binding.signal_parts.empty()) {
+            return std::nullopt;
+        }
+        // A formal the body may write through (VHDL out, inout or buffer,
+        // IEEE 1076-2008 4.2.2.3; SystemVerilog ref without const, IEEE
+        // 1800-2023 13.5.2) drives its actual: a per-binding driver, not
+        // taken yet (REPLAN R3 slice B).
+        if (index >= frame.directions.size()) {
+            return std::nullopt;
+        }
+        const auto direction = frame.directions[index];
+        if (direction != frontend::PortDirection::Input) {
+            const auto record = specialized_hir_unit_ != nullptr
+                ? specialized_hir_unit_->find_declaration(frame.formals[index])
+                : std::nullopt;
+            if (direction != frontend::PortDirection::Ref || !record
+                || record->systemverilog == nullptr
+                || !record->systemverilog->const_reference) {
+                return std::nullopt;
+            }
+        }
+        operands.push_back(*binding.signal);
+        ++named;
+        if (frame.profile_formals.size() == frame.formals.size()
+            && frame.profile_formals[index] != frame.formals[index]
+            && frame.signal_formals.contains(frame.profile_formals[index].value())) {
+            ++named;
+        }
+    }
+    // Every signal formal is a formal of the frame (a nested frame's
+    // enclosing formals are refused before this).
+    if (named != frame.signal_formals.size()) {
+        return std::nullopt;
+    }
+    return operands;
+}
+
 std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
-    const HirCallableFrame& frame) const
+    const HirCallableFrame& frame)
 {
     const auto refuse = [&](const std::string_view reason)
         -> std::optional<CallableKey> {
@@ -108,9 +486,14 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         && (!frame.type.container || !frame.container_result)) {
         return refuse("formals shaped result");
     }
-    if (!frame.signal_formals.empty() || frame.vhdl_line_result_bounds
+    if (frame.vhdl_line_result_bounds
         || !frame.vhdl_formal_element_constraints.empty()) {
         return refuse("formals");
+    }
+    // A signal formal is a slot of the program (REPLAN R3): whole-signal
+    // actuals only for now.
+    if (!frame.signal_formals.empty() && !hir_frame_signal_operands(frame)) {
+        return refuse("formals signal actual");
     }
     if (frame.enclosing_callable_invocation_identity) {
         return refuse("environment enclosing callable");
@@ -137,6 +520,34 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         return refuse("unit");
     }
     const auto& declaring_unit = semantics.units()[unit.value()];
+    // The frame's key with each signal actual named by its shape: calls
+    // binding signals of one shape share the program.
+    std::string_view untyped_shape;
+    const auto memo = frame.memo_key.with_values_mapped(
+        [&](const CallableKey::Part part, const std::size_t position,
+            const std::uint64_t value) -> std::uint64_t {
+            const bool identity
+                = ((part == CallableKey::Part::signal_formal
+                       || part == CallableKey::Part::ref_signal)
+                      && position == 1U)
+                || (part == CallableKey::Part::signal_part && position == 0U);
+            if (!identity) {
+                return value;
+            }
+            const auto shape = hir_signal_shape(hir_signal_info_id(
+                runtime::simir::SignalRef::from_word(
+                    static_cast<std::uint32_t>(value))));
+            if (const auto* const fact = std::get_if<std::string_view>(&shape)) {
+                if (untyped_shape.empty()) {
+                    untyped_shape = *fact;
+                }
+                return value;
+            }
+            return std::get<std::uint32_t>(shape);
+        });
+    if (!untyped_shape.empty()) {
+        return refuse("formals signal shape " + std::string { untyped_shape });
+    }
     CallableKey key;
     if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
             || declaring_unit.kind
@@ -146,7 +557,7 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         // declarations and those it uses, not a process's or an
         // instance's (IEEE 1076-2008 4.7, 12.1; IEEE 1800-2023 26.3).
         key.add(CallableKey::Part::package_body);
-        key.append(frame.memo_key);
+        key.append(memo);
     } else if ((declaring_unit.language == semantic::Language::verilog
                    || declaring_unit.language
                        == semantic::Language::system_verilog)
@@ -157,7 +568,7 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         // body names that instance's parameters and objects, the same for
         // every process of the occurrence (IEEE 1800-2023 13.4, 23.8).
         key.add(CallableKey::Part::module_body);
-        key.append(frame.memo_key);
+        key.append(memo);
         key.add(CallableKey::Part::occurrence, occurrence_->value());
     } else {
         return refuse("unit");
@@ -354,7 +765,8 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         design_.subprograms_.push_back(std::move(lowered->program));
         design_.subprogram_records_.push_back(
             { std::move(lowered->interface), std::move(lowered->reads),
-                key->starts_with(CallableKey::Part::package_body) });
+                key->starts_with(CallableKey::Part::package_body),
+                lowered->signal_slots, std::move(lowered->slot_reads) });
         design_.subprogram_keys_.at(*key).program = program;
     }
     if (!program) {
@@ -364,8 +776,22 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
     shared.shared_subprogram = program;
     // What the body reads is read by every call (IEEE 1076-2008 11.3,
     // IEEE 1800-2023 9.2.2.2.1).
-    for (const auto& read : design_.subprogram_records_[*program].reads) {
+    const auto& record = design_.subprogram_records_[*program];
+    for (const auto& read : record.reads) {
         implicit_signal_dependencies_.push_back(read);
+    }
+    // What it reads of a slot, of the signal this call binds the slot to.
+    if (record.signal_slots != 0U) {
+        const auto operands = hir_frame_signal_operands(shared);
+        if (!operands || operands->size() != record.signal_slots) {
+            throw std::logic_error {
+                "a contextual subprogram frame does not match its program"
+            };
+        }
+        for (const auto& [slot, read] : record.slot_reads) {
+            record_implicit_signal_dependency(
+                (*operands)[slot], read.offset, read.width);
+        }
     }
     return program;
 }
@@ -444,6 +870,38 @@ Lowerer::lower_hir_shared_subprogram(
     // The frame again, its interface in registers of the program, allocated
     // first and in frame order.
     HirCallableFrame adopted = frame;
+    // Its signal formals are the program's slots, in slot order (REPLAN R3:
+    // each invocation binds them, emit_hir_shared_invocation); a slot's
+    // declaration facts are those of this call's actual (every call sharing
+    // the key binds a signal of that shape).
+    const auto operands = hir_frame_signal_operands(frame);
+    if (!operands) {
+        return refuse("formals signal actual");
+    }
+    {
+        std::uint32_t slot { };
+        for (std::size_t index { }; index < frame.formals.size(); ++index) {
+            const auto found = adopted.signal_formals.find(
+                frame.formals[index].value());
+            if (found == adopted.signal_formals.end()) {
+                continue;
+            }
+            const auto bound = runtime::simir::SignalRef::slot(
+                runtime::simir::SignalSlot { slot });
+            found->second.signal = bound;
+            if (frame.profile_formals.size() == frame.formals.size()
+                && frame.profile_formals[index] != frame.formals[index]) {
+                if (const auto alias = adopted.signal_formals.find(
+                        frame.profile_formals[index].value());
+                    alias != adopted.signal_formals.end()) {
+                    alias->second.signal = bound;
+                }
+            }
+            child.hir_signal_slot_representatives_.push_back(
+                hir_signal_info_id((*operands)[slot]));
+            ++slot;
+        }
+    }
     std::unordered_map<std::uint32_t, std::uint32_t> packed;
     std::unordered_map<std::uint32_t, std::uint32_t> strings;
     std::unordered_map<std::uint32_t, std::uint32_t> containers;
@@ -634,6 +1092,19 @@ Lowerer::lower_hir_shared_subprogram(
     if (!diagnostics.empty()) {
         return refuse_content("diagnostics");
     }
+    // A lowering that needed a slot's identity (hir_identity_signal): the
+    // body lowers in each process, bound to its actuals there.
+    if (child.hir_contextual_refusal_) {
+        return refuse("contextual " + *child.hir_contextual_refusal_);
+    }
+    // A slot that reached an operation without a refusal (an operand copied
+    // from a binding into a field the engines read as a design signal).
+    if (!operands->empty()) {
+        if (const auto kind = contextual_operation_slot(
+                child.process_.operations)) {
+            return refuse("contextual operation " + *kind);
+        }
+    }
     // A program that does more than compute stays in the process.
     // The design storage of every protected object's heap (and of every
     // shared variable's heap).
@@ -821,6 +1292,8 @@ Lowerer::lower_hir_shared_subprogram(
         std::move(program),
         std::move(interface),
         std::move(child.implicit_signal_dependencies_),
+        static_cast<std::uint32_t>(operands->size()),
+        std::move(child.hir_slot_reads_),
     };
 }
 
@@ -867,8 +1340,17 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
                 { mine.kind, true, mine.callee, theirs.callee, width });
         }
     }
-    process_.operations.emplace_back(
-        InvokeSubprogram { program, std::move(copies) });
+    // The signals its slots denote in this call (REPLAN R3).
+    const auto operands = hir_frame_signal_operands(frame);
+    if (!operands
+        || operands->size() != design_.subprogram_records_.at(program).signal_slots) {
+        throw std::logic_error {
+            "a contextual subprogram frame does not match its program"
+        };
+    }
+    process_.operations.emplace_back(InvokeSubprogram { program,
+        std::move(copies),
+        runtime::simir::RareVector<runtime::simir::SignalRef> { *operands } });
     if (hir_invoked_programs_.insert(program).second) {
         const auto& written = design_.subprograms_.at(program).driver_regions;
         hir_invoked_driver_regions_.insert(

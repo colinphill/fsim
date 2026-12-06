@@ -11,7 +11,7 @@ namespace fsim::app {
 
 inline constexpr std::uint32_t kRuntimeStateSchema = 149;
 inline constexpr std::uint32_t kSemanticStateSchema = 9;
-inline constexpr std::uint32_t kDesignIrStateSchema = 26;
+inline constexpr std::uint32_t kDesignIrStateSchema = 27;
 inline constexpr std::uint32_t kCompiledHirBundleSchema = 15;
 inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 56;
 inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 10;

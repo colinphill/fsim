@@ -558,10 +558,10 @@ std::vector<std::pair<SimulationTick, std::string>> run_runtime_pulse(
     stimulus.driver_regions = { { source, 0U, 1U, true } };
     stimulus.operations = {
         LoadConstant { 0U, PackedLogic4 { 1U, pulse_value } },
-        WriteUpdate { source, 0U },
+        WriteUpdate { SignalRef::direct(source), 0U },
         WaitFor { width },
         LoadConstant { 1U, PackedLogic4::from_msb_string("0") },
-        WriteUpdate { source, 1U },
+        WriteUpdate { SignalRef::direct(source), 1U },
         WaitFor { 24U },
         Halt { }
     };
@@ -573,8 +573,8 @@ std::vector<std::pair<SimulationTick, std::string>> run_runtime_pulse(
     driver.static_sensitivity = { { source, EdgeKind::any } };
     driver.driver_regions = { { output, 0U, 1U, true } };
     driver.operations = {
-        ReadSignal { 0U, source },
-        WriteUpdate { output, 0U },
+        ReadSignal { 0U, SignalRef::direct(source) },
+        WriteUpdate { SignalRef::direct(output), 0U },
         WaitSensitivity { },
         Jump { 0U }
     };

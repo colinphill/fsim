@@ -2,6 +2,7 @@
 #include "lowerer_internal.hpp"
 
 #include <limits>
+#include <stdexcept>
 
 namespace fsim::elaboration {
 
@@ -17,6 +18,57 @@ void Lowerer::record_implicit_signal_dependency(SignalId signal,
     }
     implicit_signal_dependencies_.push_back(
         { signal, runtime::simir::EdgeKind::any, offset, width });
+}
+
+void Lowerer::record_implicit_signal_dependency(
+    const runtime::simir::SignalRef operand,
+    const std::uint32_t offset, std::uint32_t width)
+{
+    if (!operand.is_slot()) {
+        record_implicit_signal_dependency(operand.id(), offset, width);
+        return;
+    }
+    const auto slot = operand.slot_index().index;
+    const auto info = hir_signal_info_id(operand);
+    if (info < design_.signal_info_.size()
+        && offset == 0U && width == design_.signal_info_[info].width) {
+        width = 0U;
+    }
+    hir_slot_reads_.push_back(
+        { slot, { SignalId { }, runtime::simir::EdgeKind::any, offset, width } });
+}
+
+SignalId Lowerer::hir_signal_info_id(
+    const runtime::simir::SignalRef operand) const
+{
+    if (!operand.is_slot()) {
+        return operand.id();
+    }
+    const auto slot = operand.slot_index().index;
+    if (slot >= hir_signal_slot_representatives_.size()) {
+        throw std::logic_error(
+            "signal slot outside the contextual body being lowered");
+    }
+    return hir_signal_slot_representatives_[slot];
+}
+
+bool Lowerer::hir_read_only_signal(
+    const runtime::simir::SignalRef operand) const
+{
+    return !operand.is_slot() && read_only_signals_.contains(operand.id());
+}
+
+std::optional<SignalId> Lowerer::hir_identity_signal(
+    const std::optional<runtime::simir::SignalRef>& operand,
+    const std::string_view use) const
+{
+    if (!operand) {
+        return std::nullopt;
+    }
+    if (operand->is_slot() && !hir_contextual_refusal_) {
+        hir_contextual_refusal_ = std::string { use };
+    }
+    return hir_signal_info_id(*operand);
 }
 
 void Lowerer::record_container_object_dependency(
@@ -160,7 +212,7 @@ Lowerer::hir_static_signal_sensitivity(semantic::ExpressionId expression_id,
         ? hir_runtime_binding(*declaration, process_scope, false)
         : std::nullopt;
     if (binding && binding->signal)
-        return Sensitivity { *binding->signal, EdgeKind::any };
+        return Sensitivity { *hir_identity_signal(binding->signal, "sensitivity"), EdgeKind::any };
     return std::nullopt;
 }
 

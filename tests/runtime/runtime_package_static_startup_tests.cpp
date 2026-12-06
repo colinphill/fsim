@@ -428,28 +428,28 @@ namespace {
         observer.name = "ordinary_startup_observer";
         observer.register_count = 11U;
         observer.operations = {
-            SignalEvent { 0U, package_value },
-            WriteBlocking { event_value, 0U },
-            SignalActive { 1U, package_value },
-            WriteBlocking { active_value, 1U },
-            SignalLastValue { 2U, package_value },
-            WriteBlocking { previous_value, 2U },
-            SignalLastEvent { 3U, package_value },
-            WriteBlocking { last_event, 3U },
-            SignalLastActive { 4U, package_value },
-            WriteBlocking { last_active, 4U },
-            SignalEvent { 5U, native_value },
-            WriteBlocking { native_event, 5U },
-            SignalActive { 6U, native_value },
-            WriteBlocking { native_active, 6U },
-            SignalLastValue { 7U, native_value },
-            WriteBlocking { native_previous, 7U },
-            SignalLastEvent { 8U, native_value },
-            WriteBlocking { native_last_event, 8U },
-            SignalLastActive { 9U, native_value },
-            WriteBlocking { native_last_active, 9U },
-            ReadSignal { 10U, native_value },
-            WriteBlocking { order_observed, 10U },
+            SignalEvent { 0U, SignalRef::direct(package_value) },
+            WriteBlocking { SignalRef::direct(event_value), 0U },
+            SignalActive { 1U, SignalRef::direct(package_value) },
+            WriteBlocking { SignalRef::direct(active_value), 1U },
+            SignalLastValue { 2U, SignalRef::direct(package_value) },
+            WriteBlocking { SignalRef::direct(previous_value), 2U },
+            SignalLastEvent { 3U, SignalRef::direct(package_value) },
+            WriteBlocking { SignalRef::direct(last_event), 3U },
+            SignalLastActive { 4U, SignalRef::direct(package_value) },
+            WriteBlocking { SignalRef::direct(last_active), 4U },
+            SignalEvent { 5U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(native_event), 5U },
+            SignalActive { 6U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(native_active), 6U },
+            SignalLastValue { 7U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(native_previous), 7U },
+            SignalLastEvent { 8U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(native_last_event), 8U },
+            SignalLastActive { 9U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(native_last_active), 9U },
+            ReadSignal { 10U, SignalRef::direct(native_value) },
+            WriteBlocking { SignalRef::direct(order_observed), 10U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(observer));
@@ -459,14 +459,14 @@ namespace {
         auto later = startup_process(2U, package_value, 30U);
         later.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("00000010") },
-            WriteBlocking { package_value, 0U },
+            WriteBlocking { SignalRef::direct(package_value), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(later));
         auto earlier = startup_process(3U, package_value, 10U);
         earlier.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("00000001") },
-            WriteBlocking { package_value, 0U },
+            WriteBlocking { SignalRef::direct(package_value), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(earlier));
@@ -529,14 +529,14 @@ namespace {
         auto process = startup_process(0U, target, 7U);
         process.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { target, 0U },
+            WriteBlocking { SignalRef::direct(target), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(process));
         auto duplicate = startup_process(1U, target, 7U);
         duplicate.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { target, 0U },
+            WriteBlocking { SignalRef::direct(target), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(duplicate));
@@ -559,7 +559,7 @@ namespace {
         auto completed = startup_process(0U, allowed, 1U);
         completed.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { allowed, 0U },
+            WriteBlocking { SignalRef::direct(allowed), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(completed));
@@ -567,7 +567,7 @@ namespace {
         auto failing = startup_process(1U, allowed, 2U);
         failing.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { denied, 0U },
+            WriteBlocking { SignalRef::direct(denied), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(failing));
@@ -596,7 +596,7 @@ namespace {
         process.register_count = 1U;
         process.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { denied, 0U },
+            WriteBlocking { SignalRef::direct(denied), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(process));
@@ -628,7 +628,7 @@ namespace {
                 LoadStringConstant { 0U, "after" },
                 WriteStringObject { object, 0U },
                 LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-                WriteBlocking { target, 0U },
+                WriteBlocking { SignalRef::direct(target), 0U },
                 Halt { },
             };
             process.startup_writable_string_object_ids = { object };
@@ -941,7 +941,8 @@ namespace {
             process.startup_writable_container_object_ids = { object };
             process.operations = {
                 ReadContainerObject { 0U, object },
-                WriteContainerObject { object, 0U, target, false },
+                WriteContainerObject {
+                    object, 0U, SignalRef::direct(target), false },
                 Halt { },
             };
             require_invalid_argument(
@@ -1329,7 +1330,7 @@ namespace {
         process.register_count = 1U;
         process.operations = {
             LoadConstant { 0U, std::move(value) },
-            WriteBlocking { target, 0U },
+            WriteBlocking { SignalRef::direct(target), 0U },
             Halt { },
         };
         process.driver_regions.push_back({ target, 0U, 0U, true });
@@ -1382,10 +1383,10 @@ namespace {
         process.name = "first_cycle_observer";
         process.register_count = 2U;
         process.operations = {
-            SignalActive { 0U, target },
-            WriteBlocking { observer.active, 0U },
-            SignalEvent { 1U, target },
-            WriteBlocking { observer.event, 1U },
+            SignalActive { 0U, SignalRef::direct(target) },
+            WriteBlocking { SignalRef::direct(observer.active), 0U },
+            SignalEvent { 1U, SignalRef::direct(target) },
+            WriteBlocking { SignalRef::direct(observer.event), 1U },
             Halt { },
         };
         process.scheduling_domain = ProcessSchedulingDomain::systemverilog;
@@ -1574,7 +1575,7 @@ namespace {
             auto process = startup_process(0U, target, 1U);
             process.operations = {
                 LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-                WriteAfter { target, 0U, 1U },
+                WriteAfter { SignalRef::direct(target), 0U, 1U },
                 Halt { },
             };
             (void)interpreter.add_process(std::move(process));
@@ -1596,7 +1597,7 @@ namespace {
             process.operations = {
                 LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
                 WriteUpdate {
-                    target, 0U, SignalUpdateDomain::systemverilog_active },
+                    SignalRef::direct(target), 0U, SignalUpdateDomain::systemverilog_active },
                 Halt { },
             };
             (void)interpreter.add_process(std::move(process));

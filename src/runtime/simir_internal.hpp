@@ -617,8 +617,15 @@ struct Interpreter::Impl : SchedulerBatchTask {
             std::shared_ptr<ProcessFrame> frame;
             const ProcessProgramOverlay* program { };
             InstructionIndex pc { };
+            std::uint32_t signal_binding_base { };
         };
         std::vector<SubprogramActivation> subprogram_activations;
+        // The signal bindings of the contextual programs the process runs
+        // (REPLAN R3, InvokeSubprogram::signals), innermost last: slot k of
+        // the running program denotes signal_bindings[signal_binding_base
+        // + k]; an activation's binding ends where the next begins.
+        std::vector<SignalId> signal_bindings;
+        std::uint32_t signal_binding_base { };
         ProcessId design_process { };
         std::optional<ProcessDeferredExecutor> deferred_executor;
         SourceLocation current_source;
@@ -3697,6 +3704,19 @@ struct Interpreter::Impl : SchedulerBatchTask {
         ProcessState& process,
         const InvokeSubprogram& operation);
     void return_subprogram(ProcessState& process);
+    // The design signal an operand of the program `process` runs denotes:
+    // a direct operand's own, a slot's through the running program's
+    // binding (REPLAN R3).
+    [[nodiscard]] SignalId signal_of(
+        const ProcessState& process, const SignalRef ref) const
+    {
+        if (!ref.is_slot()) [[likely]] {
+            return ref.id();
+        }
+        return bound_signal(process, ref.slot_index());
+    }
+    [[nodiscard]] SignalId bound_signal(
+        const ProcessState& process, SignalSlot slot) const;
 
     void push_callable_frame(
         ProcessState& process,

@@ -142,7 +142,7 @@ private:
     }
     process.operations = {
         WriteUpdate {
-            output, 0U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(output), 0U, SignalUpdateDomain::systemverilog_active },
         WaitSensitivity { },
         Jump { 0U },
     };

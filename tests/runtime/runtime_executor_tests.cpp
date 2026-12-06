@@ -99,7 +99,7 @@ void test_simir_deferred_executor_state_handoff()
     process.operations = {
         LoadConstant { 0, PackedLogic4::from_msb_string("1010") },
         WaitFor { 1 },
-        WriteBlocking { output, 0 },
+        WriteBlocking { SignalRef::direct(output), 0 },
         Halt { },
     };
     const auto process_id = interpreter.add_process(std::move(process));
@@ -136,10 +136,10 @@ void test_simir_deferred_executor_state_handoff()
         LoadConstant { 0, PackedLogic4::from_msb_string("0000") },
         LoadConstant { 1, PackedLogic4::from_msb_string("1") },
         Fork { { 8 }, ForkJoinKind::none },
-        WriteBlocking { shared_ready, 1 },
+        WriteBlocking { SignalRef::direct(shared_ready), 1 },
         WaitFor { 1 },
         WaitFor { 2 },
-        WriteBlocking { shared_output, 0 },
+        WriteBlocking { SignalRef::direct(shared_output), 0 },
         Halt { },
         WaitFor { 2 },
         LoadConstant { 0, PackedLogic4::from_msb_string("0101") },
@@ -835,7 +835,7 @@ void test_simir_execution_point_ordering()
             LoadConstant {
                 0,
                 PackedLogic4::from_msb_string(id == 0 ? "0" : "1") },
-            WriteBlocking { signal, 0 },
+            WriteBlocking { SignalRef::direct(signal), 0 },
             Halt { },
         };
         (void)interpreter.add_process(std::move(process));
@@ -1199,7 +1199,7 @@ void test_simir_display_output()
             {
                 MonitorValue {
                     MonitorValueKind::signal,
-                    monitored_signal,
+                    SignalRef::direct(monitored_signal),
                     OutputFormat::binary,
                     "value=" },
             },
@@ -1210,7 +1210,7 @@ void test_simir_display_output()
         MonitorInstall {
             { }, "literal replacement", true, false, std::nullopt },
         LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-        WriteBlocking { monitored_signal, 0 },
+        WriteBlocking { SignalRef::direct(monitored_signal), 0 },
         Halt { },
     };
     static_cast<void>(
@@ -1296,13 +1296,13 @@ void test_deterministic_random_values()
                     RandomKind::urandom,
                     std::nullopt,
                     std::nullopt },
-                WriteBlocking { outputs[0], 0 },
+                WriteBlocking { SignalRef::direct(outputs[0]), 0 },
                 RandomValue {
                     1,
                     RandomKind::random,
                     std::nullopt,
                     std::nullopt },
-                WriteBlocking { outputs[1], 1 },
+                WriteBlocking { SignalRef::direct(outputs[1]), 1 },
                 LoadConstant {
                     2, PackedLogic4::from_aval_bval(32, 9, 0) },
                 RandomValue {
@@ -1310,7 +1310,7 @@ void test_deterministic_random_values()
                     RandomKind::urandom_range,
                     2,
                     std::nullopt },
-                WriteBlocking { outputs[2], 3 },
+                WriteBlocking { SignalRef::direct(outputs[2]), 3 },
                 LoadConstant {
                     4, PackedLogic4::from_aval_bval(32, 3, 0) },
                 LoadConstant {
@@ -1320,7 +1320,7 @@ void test_deterministic_random_values()
                     RandomKind::urandom_range,
                     4,
                     5 },
-                WriteBlocking { outputs[3], 3 },
+                WriteBlocking { SignalRef::direct(outputs[3]), 3 },
                 Halt { },
             };
             static_cast<void>(
@@ -1374,7 +1374,7 @@ void test_deterministic_random_values()
                         0,
                         std::nullopt });
                 process.operations.emplace_back(
-                    WriteBlocking { unknown_output, 1 });
+                    WriteBlocking { SignalRef::direct(unknown_output), 1 });
             }
             process.operations.emplace_back(
                 RandomValue {
@@ -1383,7 +1383,7 @@ void test_deterministic_random_values()
                     std::nullopt,
                     std::nullopt });
             process.operations.emplace_back(
-                WriteBlocking { random_output, 2 });
+                WriteBlocking { SignalRef::direct(random_output), 2 });
             process.operations.emplace_back(Halt { });
             static_cast<void>(
                 interpreter.add_process(std::move(process)));
@@ -1420,7 +1420,7 @@ void test_deterministic_random_values()
                 std::nullopt,
                 std::nullopt },
             WriteBlocking {
-                id == 0 ? first_process_output : second_process_output,
+                SignalRef::direct(id == 0 ? first_process_output : second_process_output),
                 0 },
             Halt { },
         };
@@ -1513,17 +1513,17 @@ void test_simir_named_event_origin_cross_domain()
         consumer.scheduling_domain = domain;
         consumer.register_count = 1U;
         consumer.operations = {
-            WaitOn { { event } },
-            EventTriggered { 0U, event },
-            WriteBlocking { first, 0U },
+            WaitOn { { SignalRef::direct(event) } },
+            EventTriggered { 0U, SignalRef::direct(event) },
+            WriteBlocking { SignalRef::direct(first), 0U },
             Display { std::string { name } + ".first", true },
             WaitFor { 0U },
-            EventTriggered { 0U, event },
-            WriteBlocking { inactive, 0U },
+            EventTriggered { 0U, SignalRef::direct(event) },
+            WriteBlocking { SignalRef::direct(inactive), 0U },
             Display { std::string { name } + ".inactive", true },
             WaitFor { 1U },
-            EventTriggered { 0U, event },
-            WriteBlocking { later, 0U },
+            EventTriggered { 0U, SignalRef::direct(event) },
+            WriteBlocking { SignalRef::direct(later), 0U },
             Display { std::string { name } + ".later", true },
             Halt { },
         };

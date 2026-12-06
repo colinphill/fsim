@@ -34,8 +34,8 @@ Process transfer(ProcessId id, SignalId input, SignalId output)
     process.static_sensitivity = { { input, EdgeKind::any } };
     process.driver_regions = { { output, 0U, 0U, true } };
     process.operations = {
-        ReadSignal { 0U, input },
-        WriteUpdate { output, 0U, SignalUpdateDomain::systemverilog_active },
+        ReadSignal { 0U, SignalRef::direct(input) },
+        WriteUpdate { SignalRef::direct(output), 0U, SignalUpdateDomain::systemverilog_active },
         WaitSensitivity { },
         Jump { 0U },
     };
@@ -62,10 +62,10 @@ void check_driver_classes()
     left.driver_regions = { { 2U, 0U, 65U, false } };
     right.driver_regions = { { 2U, 65U, 129U, false } };
     left.operations[1] = WriteUpdateSlice {
-        2U, 0U, 0U, SignalUpdateDomain::systemverilog_active
+        SignalRef::direct(2U), 0U, 0U, SignalUpdateDomain::systemverilog_active
     };
     right.operations[1] = WriteUpdateSlice {
-        2U, 0U, 65U, SignalUpdateDomain::systemverilog_active
+        SignalRef::direct(2U), 0U, 65U, SignalUpdateDomain::systemverilog_active
     };
     std::vector<Process> processes { left, right };
     require(build(processes, signals).signals()[2].drivers
@@ -73,7 +73,7 @@ void check_driver_classes()
         "disjoint word-crossing ownership must not be classified as overlap");
     processes[1].driver_regions.front().offset = 64U;
     processes[1].operations[1] = WriteUpdateSlice {
-        2U, 0U, 64U, SignalUpdateDomain::systemverilog_active
+        SignalRef::direct(2U), 0U, 64U, SignalUpdateDomain::systemverilog_active
     };
     require(build(processes, signals).signals()[2].drivers == RegionDriverClass::resolved,
         "one overlapping bit requires ordinary resolution");
@@ -101,10 +101,10 @@ void check_cycles_and_domains()
 
     processes = { transfer(0U, 0U, 1U), transfer(1U, 1U, 2U) };
     processes[0].operations[1] = WriteUpdate {
-        1U, 0U, SignalUpdateDomain::systemverilog_nba
+        SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_nba
     };
     processes[1].scheduling_domain = ProcessSchedulingDomain::generic;
-    processes[1].operations[1] = WriteProjected { 2U, 0U };
+    processes[1].operations[1] = WriteProjected { SignalRef::direct(2U), 0U };
     const auto mixed = build(processes, signals);
     require(!mixed.processes()[0].pure
             && mixed.processes()[0].update_kind == RegionUpdateKind::systemverilog_nba,
@@ -112,10 +112,10 @@ void check_cycles_and_domains()
     require(mixed.processes()[1].pure
             && mixed.processes()[1].update_kind == RegionUpdateKind::vhdl_projected,
         "VHDL pure regions must retain their projected cycle contract");
-    processes[1].operations[1] = WriteProjectedSlice { 2U, 0U, 0U };
+    processes[1].operations[1] = WriteProjectedSlice { SignalRef::direct(2U), 0U, 0U };
     require(build(processes, signals).signals()[2].partial_projected_transactions,
         "partial projected writes retain their separate publication requirement");
-    processes[1].operations[1] = WriteProjected { 2U, 0U, 1U };
+    processes[1].operations[1] = WriteProjected { SignalRef::direct(2U), 0U, 1U };
     require(!build(processes, signals).processes()[1].pure,
         "delayed projected transactions cannot be pure immediate region effects");
 }
@@ -145,17 +145,17 @@ void check_projected_operation_inventory()
             "partial and dynamically selected projected writes stay boundaries");
     };
 
-    check(WriteProjected { 2U, 0U, 0U, 0U,
+    check(WriteProjected { SignalRef::direct(2U), 0U, 0U, 0U,
               ProjectedDelayMode::inertial }, false);
-    check(WriteProjectedWaveform { 2U, { { 0U, 0U } }, 0U,
+    check(WriteProjectedWaveform { SignalRef::direct(2U), { { 0U, 0U } }, 0U,
               ProjectedDelayMode::inertial }, false);
-    check(WriteProjectedSlice { 2U, 0U, 0U, 0U, 0U,
+    check(WriteProjectedSlice { SignalRef::direct(2U), 0U, 0U, 0U, 0U,
               ProjectedDelayMode::inertial }, true);
-    check(WriteProjectedWaveformSlice { 2U, { { 0U, 0U } }, 0U, 0U,
+    check(WriteProjectedWaveformSlice { SignalRef::direct(2U), { { 0U, 0U } }, 0U, 0U,
               ProjectedDelayMode::inertial }, true);
-    check(WriteProjectedDynamicSlice { 2U, 0U, { 0U, 0, 63, 0U, true },
+    check(WriteProjectedDynamicSlice { SignalRef::direct(2U), 0U, { 0U, 0, 63, 0U, true },
               0U, 0U, ProjectedDelayMode::inertial }, true);
-    check(WriteProjectedWaveformDynamicSlice { 2U, { { 0U, 0U } },
+    check(WriteProjectedWaveformDynamicSlice { SignalRef::direct(2U), { { 0U, 0U } },
               { 0U, 0, 63, 0U, true }, 0U,
               ProjectedDelayMode::inertial }, true);
 }
@@ -170,7 +170,7 @@ void check_sequential_and_language_boundaries()
     };
     processes[2].static_sensitivity = { { 3U, EdgeKind::posedge } };
     processes[2].operations[1] = WriteUpdate {
-        0U, 0U, SignalUpdateDomain::systemverilog_nba
+        SignalRef::direct(0U), 0U, SignalUpdateDomain::systemverilog_nba
     };
     const auto sequential = build(processes, signals);
     require(!sequential.processes()[2].pure
@@ -185,7 +185,7 @@ void check_sequential_and_language_boundaries()
     // two domain-local DAGs. Each must still yield at its own cycle boundary.
     processes = { transfer(0U, 1U, 0U), transfer(1U, 0U, 1U) };
     processes[1].scheduling_domain = ProcessSchedulingDomain::generic;
-    processes[1].operations[1] = WriteProjected { 1U, 0U };
+    processes[1].operations[1] = WriteProjected { SignalRef::direct(1U), 0U };
     const auto mixed = build(processes, signals);
     require(mixed.processes()[0].pure && mixed.processes()[1].pure
             && !mixed.processes()[0].cyclic_or_dependent_on_cycle
@@ -195,11 +195,11 @@ void check_sequential_and_language_boundaries()
     // Publication contracts also form a boundary when both process domains
     // use the generic scheduler (for example a VHDL/SystemC crossing).
     processes[0].scheduling_domain = ProcessSchedulingDomain::generic;
-    processes[0].operations[1] = WriteUpdate { 0U, 0U };
+    processes[0].operations[1] = WriteUpdate { SignalRef::direct(0U), 0U };
     require(!build(processes, signals).processes()[0]
                 .cyclic_or_dependent_on_cycle,
         "distinct publication contracts must remain separate in a shared scheduler");
-    processes[0].operations[1] = WriteProjected { 0U, 0U };
+    processes[0].operations[1] = WriteProjected { SignalRef::direct(0U), 0U };
     const auto projected_loop = build(processes, signals);
     require(projected_loop.processes()[0].cyclic_or_dependent_on_cycle
             && projected_loop.processes()[1].cyclic_or_dependent_on_cycle,
@@ -219,7 +219,7 @@ void check_invalid_ranges_and_effects()
     }
     require(rejected, "out-of-bounds dependency metadata must be rejected");
     process.static_sensitivity = { { 0U, EdgeKind::any } };
-    process.operations[0] = ReadSignal { 0U, 0U, SignalReadKind::past };
+    process.operations[0] = ReadSignal { 0U, SignalRef::direct(0U), SignalReadKind::past };
     const auto graph = build({ process }, signals);
     require(!graph.processes()[0].pure
             && !graph.processes()[0].dependencies_unknown
@@ -238,7 +238,7 @@ void check_invalid_ranges_and_effects()
         "a whole write must not be admitted under narrower ownership metadata");
     process.operations = {
         LoadConstant { 0U, PackedLogic4 { 1024U, Logic4::zero } },
-        WriteUpdate { 1U, 0U, SignalUpdateDomain::systemverilog_active },
+        WriteUpdate { SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active },
         Halt { },
     };
     const auto initial_understated = build({ process }, signals);
@@ -300,10 +300,10 @@ void check_fork_ownership()
     process.driver_regions = { { 0U, 64U, 1U, false } };
     process.operations = {
         LoadConstant { 0U, PackedLogic4(1U, Logic4::zero) },
-        WriteUpdateSlice { 0U, 0U, 64U },
+        WriteUpdateSlice { SignalRef::direct(0U), 0U, 64U },
         WaitFor { 1U }, Fork { { 5U }, ForkJoinKind::all }, Halt { },
         LoadConstant { 0U, PackedLogic4(1U, Logic4::one) },
-        WriteUpdateSlice { 0U, 0U, 64U }, ForkEnd { },
+        WriteUpdateSlice { SignalRef::direct(0U), 0U, 64U }, ForkEnd { },
     };
     const auto checked = build({ process }, signals);
     require(!checked.processes()[0].pure
@@ -315,9 +315,9 @@ void check_fork_ownership()
 
     process.operations = {
         LoadConstant { 0U, PackedLogic4(1U, Logic4::zero) },
-        WriteUpdateSlice { 0U, 0U, 64U }, WaitFor { 1U },
+        WriteUpdateSlice { SignalRef::direct(0U), 0U, 64U }, WaitFor { 1U },
         LoadConstant { 0U, PackedLogic4(1U, Logic4::one) },
-        WriteUpdateSlice { 0U, 0U, 64U }, Halt { },
+        WriteUpdateSlice { SignalRef::direct(0U), 0U, 64U }, Halt { },
     };
     require(build({ process }, signals).signals()[0].drivers
             == RegionDriverClass::single_partial,
@@ -366,7 +366,7 @@ void check_known_nonpure_accesses()
         Binary { BinaryOperator::add_unsigned, 0U, 0U, 1U },
         SystemVerilogScalarBinary { },
         SystemVerilogMath { },
-        WriteUpdate { 1U, 0U, SignalUpdateDomain::systemverilog_active },
+        WriteUpdate { SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active },
         Call { 4U, 5U, { 0U, 1U, 1U } },
         WaitFor { 1U },
         WaitSensitivity { },
@@ -406,14 +406,14 @@ void check_process_local_register_effects()
     plusarg.query = 0U;
     plusarg.selected = 1U;
     register_work.operations = {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Call { 6U, 2U, { } },
-        WriteUpdate { 1U, 0U, SignalUpdateDomain::systemverilog_active },
+        WriteUpdate { SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active },
         WaitSensitivity { },
         Jump { 0U },
         Halt { },
         frame_push,
-        ReadSignal { 1U, 2U },
+        ReadSignal { 1U, SignalRef::direct(2U) },
         LoadStringConstant { 0U, "callee-local" },
         plusarg,
         CopyContainerRegister { 0U, 1U },
@@ -447,8 +447,8 @@ void check_output_callbacks_keep_access_inventory_known()
     assertion.condition = 0U;
     assertion.severity = AssertionSeverity::warning;
     output.operations = {
-        ReadSignal { 0U, 0U },
-        WriteUpdate { 1U, 0U, SignalUpdateDomain::systemverilog_active },
+        ReadSignal { 0U, SignalRef::direct(0U) },
+        WriteUpdate { SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active },
         Display { "literal output", true, false },
         FormatDisplay { },
         StringDisplay { },
@@ -478,18 +478,18 @@ void check_fork_access_inventory_is_signal_local()
     forked.driver_regions.push_back({ 3U, 0U, 0U, true });
     forked.driver_regions.push_back({ 5U, 0U, 0U, true });
     forked.operations = {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Fork { { 7U, 10U }, ForkJoinKind::none },
-        WriteUpdate { 1U, 0U, SignalUpdateDomain::systemverilog_active },
+        WriteUpdate { SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active },
         WaitSensitivity { },
         Jump { 0U },
         Halt { },
         DebugPoint { },
-        ReadSignal { 1U, 2U },
-        WriteUpdate { 3U, 1U, SignalUpdateDomain::systemverilog_active },
+        ReadSignal { 1U, SignalRef::direct(2U) },
+        WriteUpdate { SignalRef::direct(3U), 1U, SignalUpdateDomain::systemverilog_active },
         ForkEnd { },
-        ReadSignal { 2U, 4U },
-        WriteUpdate { 5U, 2U, SignalUpdateDomain::systemverilog_active },
+        ReadSignal { 2U, SignalRef::direct(4U) },
+        WriteUpdate { SignalRef::direct(5U), 2U, SignalUpdateDomain::systemverilog_active },
         ForkEnd { },
     };
     const std::vector<Process> processes {
@@ -577,33 +577,33 @@ void check_fixed_signal_effects()
         { vital_output, 0U, 0U, true },
     };
     VitalTimingCheck timing_check;
-    timing_check.test_signal = 9U;
-    timing_check.reference_signal = 10U;
-    timing_check.trigger_signal = vital_trigger;
+    timing_check.test_signal = SignalRef::direct(9U);
+    timing_check.reference_signal = SignalRef::direct(10U);
+    timing_check.trigger_signal = SignalRef::direct(vital_trigger);
     VitalDelay vital_delay;
-    vital_delay.output = vital_output;
+    vital_delay.output = SignalRef::direct(vital_output);
     process.operations = {
-        ReadSignal { 0U, 0U, SignalReadKind::past, 1U,
-            std::optional<SignalId> { 1U }, SampledClockEdge::any,
-            std::optional<SignalId> { 2U } },
-        SignalEvent { 0U, 3U },
-        SignalLastValue { 0U, 4U },
-        SignalLastEvent { 0U, 5U },
-        SignalActive { 0U, 6U },
-        SignalLastActive { 0U, 7U },
-        SignalDriving { 0U, output },
-        SignalDrivingValue { 0U, output },
+        ReadSignal { 0U, SignalRef::direct(0U), SignalReadKind::past, 1U,
+            std::optional<SignalRef> { SignalRef::direct(1U) }, SampledClockEdge::any,
+            std::optional<SignalRef> { SignalRef::direct(2U) } },
+        SignalEvent { 0U, SignalRef::direct(3U) },
+        SignalLastValue { 0U, SignalRef::direct(4U) },
+        SignalLastEvent { 0U, SignalRef::direct(5U) },
+        SignalActive { 0U, SignalRef::direct(6U) },
+        SignalLastActive { 0U, SignalRef::direct(7U) },
+        SignalDriving { 0U, SignalRef::direct(output) },
+        SignalDrivingValue { 0U, SignalRef::direct(output) },
         WaitOn { std::vector<SignalId> { 8U } },
-        WaitOrder { { 11U }, 0U },
-        EventAlias { 17U, 8U, true },
-        EventTriggered { 0U, 11U },
-        WriteBlocking { output, 0U },
-        WriteUpdateDynamicSlice { dynamic_output, 0U,
+        WaitOrder { { SignalRef::direct(11U) }, 0U },
+        EventAlias { SignalRef::direct(17U), SignalRef::direct(8U), true },
+        EventTriggered { 0U, SignalRef::direct(11U) },
+        WriteBlocking { SignalRef::direct(output), 0U },
+        WriteUpdateDynamicSlice { SignalRef::direct(dynamic_output), 0U,
             DynamicIndex { 1U, 7, 0, 0U, false },
             SignalUpdateDomain::systemverilog_active },
         timing_check,
         vital_delay,
-        ForceSignalSlice { forced, 0U, 0U, std::nullopt, false },
+        ForceSignalSlice { SignalRef::direct(forced), 0U, 0U, std::nullopt, false },
         Halt { },
     };
 
@@ -698,7 +698,7 @@ void check_bound_container_accesses()
         ReadContainerObject { 0U, 0U },
         WriteContainerObject { 0U, 0U, std::nullopt },
         WriteContainerObjectElement {
-            1U, 0U, 2U, true, false, false, 7U, std::nullopt, { }, { }
+            1U, 0U, 2U, true, false, false, SignalRef::direct(7U), std::nullopt, { }, { }
         },
         WriteContainerObjectElement {
             2U, 0U, 2U, true, false, false, std::nullopt, std::nullopt, { }, { }
@@ -791,7 +791,7 @@ void check_bound_container_accesses()
         LoadConstant { 0U, PackedLogic4 { 32U, Logic4::zero } },
         LoadConstant { 1U, PackedLogic4 { 8U, Logic4::zero } },
         WriteContainerObjectElement {
-            5U, 0U, 1U, true, false, false, 8U, std::nullopt, { }, { }
+            5U, 0U, 1U, true, false, false, SignalRef::direct(8U), std::nullopt, { }, { }
         },
         Halt { },
     };

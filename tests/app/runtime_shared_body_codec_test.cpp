@@ -85,9 +85,9 @@ ElaboratedDesignState make_state()
     CoverageAccess access;
     access.instance_context = "top.template_access";
     representative.operations = {
-        Operation { ReadSignal { 0U, input_a } },
+        Operation { ReadSignal { 0U, fsim::runtime::simir::SignalRef::direct(input_a) } },
         Operation { WriteUpdateSlice {
-            input_a, 0U, 1U,
+            fsim::runtime::simir::SignalRef::direct(input_a), 0U, 1U,
             SignalUpdateDomain::systemverilog_active } },
         Operation { WaitSensitivity { } },
         Operation { control },
@@ -108,10 +108,10 @@ ElaboratedDesignState make_state()
         { input_b, 2U, 1U, false }
     };
     auto sibling_read = sibling.operations.expanded(0U);
-    operation_get_if<ReadSignal>(&sibling_read)->signal = input_b;
+    operation_get_if<ReadSignal>(&sibling_read)->signal = fsim::runtime::simir::SignalRef::direct(input_b);
     sibling.operations.replace(0U, std::move(sibling_read));
     auto sibling_write = sibling.operations.expanded(1U);
-    operation_get_if<WriteUpdateSlice>(&sibling_write)->signal = input_b;
+    operation_get_if<WriteUpdateSlice>(&sibling_write)->signal = fsim::runtime::simir::SignalRef::direct(input_b);
     sibling.operations.replace(1U, std::move(sibling_write));
     auto sibling_point = sibling.operations.expanded(5U);
     operation_get_if<DebugPoint>(&sibling_point)->scope = "top.sibling_scope";
@@ -792,15 +792,16 @@ void test_default_codec_uses_expanded_operation_content()
         == std::move(independent_writer).finish());
 
     const OperationList signal_template {
-        Operation { fsim::runtime::simir::ReadSignal { 0U, 0U } }
+        Operation { fsim::runtime::simir::ReadSignal { 0U, fsim::runtime::simir::SignalRef::direct(0U) } }
     };
     auto specialized = signal_template;
     auto specialized_read = specialized.expanded(0U);
     fsim::runtime::simir::operation_get_if<
-        fsim::runtime::simir::ReadSignal>(&specialized_read)->signal = 1U;
+        fsim::runtime::simir::ReadSignal>(&specialized_read)->signal
+        = fsim::runtime::simir::SignalRef::direct(1U);
     specialized.replace(0U, std::move(specialized_read));
     const OperationList independent_specialization {
-        Operation { fsim::runtime::simir::ReadSignal { 0U, 1U } }
+        Operation { fsim::runtime::simir::ReadSignal { 0U, fsim::runtime::simir::SignalRef::direct(1U) } }
     };
     codec_detail::Writer specialized_writer;
     specialized_writer.write(specialized);
@@ -852,7 +853,7 @@ void test_operation_override_copy_isolation_and_artifact_bytes()
         7U, { 1U, 2U, 3U, 4U }, 16U
     } });
     original.replace(1U, Operation { WriteUpdate {
-        5U, 6U, SignalUpdateDomain::systemverilog_active
+        fsim::runtime::simir::SignalRef::direct(5U), 6U, SignalUpdateDomain::systemverilog_active
     } });
 
     const auto row_copy = original;
@@ -921,7 +922,7 @@ void test_operation_override_copy_isolation_and_artifact_bytes()
     assert(runtime_copy.access_revision() != original_revision);
 
     snapshot_copy[1U] = Operation { WriteUpdate {
-        9U, 10U, SignalUpdateDomain::systemverilog_nba
+        fsim::runtime::simir::SignalRef::direct(9U), 10U, SignalUpdateDomain::systemverilog_nba
     } };
     assert(has_write_update(
         snapshot_copy, 9U, 10U, SignalUpdateDomain::systemverilog_nba));
@@ -949,7 +950,7 @@ void test_operation_override_copy_isolation_and_artifact_bytes()
         7U, original_operands, 16U
     } });
     independently_built.replace(1U, Operation { WriteUpdate {
-        5U, 6U, SignalUpdateDomain::systemverilog_active
+        fsim::runtime::simir::SignalRef::direct(5U), 6U, SignalUpdateDomain::systemverilog_active
     } });
     const auto encode = [](const OperationList& operations) {
         codec_detail::Writer writer;

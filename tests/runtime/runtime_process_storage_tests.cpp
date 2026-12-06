@@ -297,22 +297,22 @@ void check_process_program_sharing_and_facade()
     };
     ReadSignal read;
     read.destination = 0U;
-    read.signal = data;
+    read.signal = SignalRef::direct(data);
     read.kind = SignalReadKind::sampled;
-    read.clock = clock;
-    read.gate = gate;
+    read.clock = SignalRef::direct(clock);
+    read.gate = SignalRef::direct(gate);
     if (invert) {
         process.operations = {
             read,
             UnaryNot { 1U, 0U },
-            WriteUpdate { output, 1U },
+            WriteUpdate { SignalRef::direct(output), 1U },
             Halt { },
         };
     } else {
         process.operations = {
             read,
             CopyRegister { 1U, 0U },
-            WriteUpdate { output, 1U },
+            WriteUpdate { SignalRef::direct(output), 1U },
             Halt { },
         };
     }
@@ -335,7 +335,7 @@ void check_process_program_sharing_and_facade()
         { 14U, EdgeKind::transaction },
     };
     process.operations = {
-        SignalActive { 0U, 12U },
+        SignalActive { 0U, SignalRef::direct(12U) },
         WaitOn { std::vector<SignalId> { 13U },
             std::vector<EdgeKind> { EdgeKind::any } },
         Halt { },

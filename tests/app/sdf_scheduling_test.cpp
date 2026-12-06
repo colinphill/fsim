@@ -84,10 +84,10 @@ fsim::elaboration::ElaboratedDesign make_runtime_design()
     stimulus.driver_regions = { { 0U, 0U, 1U, true } };
     stimulus.operations = {
         LoadConstant { 0U, runtime::PackedLogic4::from_msb_string("1") },
-        WriteUpdate { 0U, 0U },
+        WriteUpdate { fsim::runtime::simir::SignalRef::direct(0U), 0U },
         WaitFor { 1U },
         LoadConstant { 1U, runtime::PackedLogic4::from_msb_string("0") },
-        WriteUpdate { 0U, 1U },
+        WriteUpdate { fsim::runtime::simir::SignalRef::direct(0U), 1U },
         WaitFor { 10U },
         Halt { }
     };
@@ -98,7 +98,7 @@ fsim::elaboration::ElaboratedDesign make_runtime_design()
     driver.register_count = 1U;
     driver.static_sensitivity = { { 0U, EdgeKind::any } };
     driver.driver_regions = { { 1U, 0U, 1U, true } };
-    driver.operations = { ReadSignal { 0U, 0U }, WriteUpdate { 1U, 0U },
+    driver.operations = { ReadSignal { 0U, fsim::runtime::simir::SignalRef::direct(0U) }, WriteUpdate { fsim::runtime::simir::SignalRef::direct(1U), 0U },
         WaitSensitivity { }, Jump { 0U } };
     state.processes.push_back(std::move(driver));
 

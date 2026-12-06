@@ -110,8 +110,8 @@ fsim::elaboration::ElaboratedDesign make_design(const FixtureOptions& options)
             runtime::simir::VitalTimingCheck check;
             check.destination = 0U;
             check.kind = runtime::simir::VitalTimingCheckKind::setup_hold;
-            check.test_signal = 0U;
-            check.reference_signal = 1U;
+            check.test_signal = fsim::runtime::simir::SignalRef::direct(0U);
+            check.reference_signal = fsim::runtime::simir::SignalRef::direct(1U);
             check.limits = { 5U, 7U, 11U, 13U };
             check.source = { "buf.vhd", 42U, 9U };
             process.operations.emplace_back(std::move(check));
@@ -121,7 +121,7 @@ fsim::elaboration::ElaboratedDesign make_design(const FixtureOptions& options)
                 7U, runtime::simir::ValueKind::logic4);
             process.register_value_kinds[0] = runtime::simir::ValueKind::logic9;
             process.driver_regions = { { 1U, 0U, 1U, true } };
-            process.operations.emplace_back(runtime::simir::ReadSignal { 0U, 0U });
+            process.operations.emplace_back(runtime::simir::ReadSignal { 0U, fsim::runtime::simir::SignalRef::direct(0U) });
             const std::array<std::uint64_t, 6> delays { 5U, 7U, 0U, 0U, 0U, 0U };
             for (std::size_t index = 0; index < delays.size(); ++index) {
                 process.operations.emplace_back(runtime::simir::LoadConstant {
@@ -132,7 +132,7 @@ fsim::elaboration::ElaboratedDesign make_design(const FixtureOptions& options)
             runtime::simir::VitalDelay delay;
             delay.kind = runtime::simir::VitalDelayKind::path;
             delay.shape = runtime::simir::VitalDelayShape::delay01;
-            delay.output = 1U;
+            delay.output = fsim::runtime::simir::SignalRef::direct(1U);
             delay.source = 0U;
             delay.default_delays = { 1U, 2U, 3U, 4U, 5U, 6U };
             delay.source_location = { "buf.vhd", 31U, 7U };

@@ -3914,7 +3914,7 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
         const auto binding = hir_runtime_binding(
             *record->systemverilog->referenced_name->selected, scope, false);
         if (binding && binding->signal) {
-            keyed = binding->signal;
+            keyed = hir_identity_signal(binding->signal, "sensitivity");
         }
     }
     if (semantic::lookup_verify_enabled()) {
@@ -3979,8 +3979,8 @@ std::optional<SignalId> Lowerer::hir_named_signal(
         if (resolution.status == semantic::CompiledResolutionStatus::unique) {
             const auto binding = hir_runtime_binding(
                 resolution.candidates.front(), scope, false);
-            return binding && binding->signal
-                ? binding->signal
+            return binding
+                ? hir_identity_signal(binding->signal, "named signal")
                 : std::nullopt;
         }
         if (resolution.status != semantic::CompiledResolutionStatus::not_found) {
@@ -4003,7 +4003,7 @@ std::optional<SignalId> Lowerer::hir_named_signal(
             // hierarchical call, not a caller homograph (IEEE 1800-2017
             // 23.8).
             if (binding) {
-                return binding->signal;
+                return hir_identity_signal(binding->signal, "named signal");
             }
         }
     }
@@ -4052,7 +4052,8 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     const auto binding = declaration
         ? hir_runtime_binding(*declaration, scope, false)
         : std::nullopt;
-    const auto keyed = binding && binding->signal ? binding->signal
+    const auto keyed = binding && binding->signal
+        ? hir_identity_signal(binding->signal, "named signal")
                                                   : std::nullopt;
     if (systemverilog
         && (hierarchical_verifying_ || semantic::lookup_verify_enabled())) {
@@ -11634,7 +11635,7 @@ void Lowerer::transfer_hir_static_formals(
                     *frame.container_result, *result->container });
             } else if (result->signal) {
                 process_.operations.emplace_back(ReadSignal {
-                    frame.result, *result->signal });
+                    frame.result, runtime::simir::SignalRef::direct(*result->signal) });
             }
         }
     }
@@ -11666,10 +11667,12 @@ void Lowerer::transfer_hir_static_formals(
         } else if (storage->signal) {
             if (copy_in) {
                 process_.operations.emplace_back(WriteBlocking {
-                    *storage->signal, frame.arguments[index] });
+                    runtime::simir::SignalRef::direct(*storage->signal),
+                    frame.arguments[index] });
             } else {
                 process_.operations.emplace_back(ReadSignal {
-                    frame.arguments[index], *storage->signal });
+                    frame.arguments[index],
+                    runtime::simir::SignalRef::direct(*storage->signal) });
             }
         }
     }
@@ -12328,7 +12331,8 @@ bool Lowerer::lower_hir_class_task_call(
             process_.operations.size());
         process_.operations.emplace_back(Branch {
             ended, 0U, branch + 1U, UnknownBranchPolicy::when_false });
-        process_.operations.emplace_back(WaitOn { { *notifier } });
+        process_.operations.emplace_back(WaitOn {
+            { runtime::simir::SignalRef::direct(*notifier) } });
         process_.operations.emplace_back(Jump { check });
         process_.operations[branch] = Branch {
             ended,
@@ -12796,7 +12800,8 @@ bool Lowerer::lower_hir_class_task_call(
             process_.operations.size());
         process_.operations.emplace_back(Branch {
             ready, 0U, branch + 1U, UnknownBranchPolicy::when_false });
-        process_.operations.emplace_back(WaitOn { { *notifier } });
+        process_.operations.emplace_back(WaitOn {
+            { runtime::simir::SignalRef::direct(*notifier) } });
         process_.operations.emplace_back(Jump { check });
         process_.operations[branch] = Branch {
             ready,
@@ -13954,12 +13959,15 @@ Lowerer::lower_hir_class_callable_invocation(
             || binding->width != actual.width) {
             continue;
         }
-        ref_key.add(CallableKey::Part::ref_signal, index, *binding->signal);
+        ref_key.add(CallableKey::Part::ref_signal, index, binding->signal->word());
         ref_signals[index] = std::move(binding);
     }
     auto frame_index = hir_callable_frames_.size();
     bool new_frame { true };
     CallableKeyReservation key_reservation;
+    // The key this frame is found by among the process's frames, which a
+    // shared program's lowering also finds it by (hir_shared_subprogram).
+    CallableKey frame_memo_key;
     if (!profile.interface_receiver.empty()) {
         if (!profile.interface_receiver.occurrence
             && support::trace_enabled(support::TraceChannel::hir_hierarchical)) {
@@ -14000,6 +14008,7 @@ Lowerer::lower_hir_class_callable_invocation(
             }
         }
         key.append(ref_key);
+        frame_memo_key = key;
         const auto found = hir_callable_indices_.find(key);
         if (found != hir_callable_indices_.end()) {
             frame_index = found->second;
@@ -14043,6 +14052,7 @@ Lowerer::lower_hir_class_callable_invocation(
             frame.type.automatic = profile.automatic;
         }
         frame.interface_receiver = profile.interface_receiver;
+        frame.memo_key = std::move(frame_memo_key);
         frame.formals = formals;
         bind_hir_instance_parameters(frame);
         frame.debug_name = callable.name;
@@ -14288,8 +14298,14 @@ Lowerer::lower_hir_class_callable_invocation(
             return std::nullopt;
         }
     }
+    // A task or function body every caller with this frame key lowers
+    // alike runs as the design's subprogram program (gate BF P1, REPLAN
+    // R3); a method call keeps its receiver's body.
+    const auto shared = receiver
+        ? std::nullopt
+        : hir_shared_subprogram(frame_index);
     auto& frame = hir_callable_frames_[frame_index];
-    if (frame.type.automatic) {
+    if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(CallableFramePush {
@@ -14376,17 +14392,21 @@ Lowerer::lower_hir_class_callable_invocation(
     flush_hir_vhdl_protected_caches();
     const auto call_site = static_cast<InstructionIndex>(
         process_.operations.size());
-    process_.operations.emplace_back(Call {
-        frame.target.value_or(0U),
-        static_cast<InstructionIndex>(call_site + 1U),
-        { },
-    });
+    if (shared) {
+        emit_hir_shared_invocation(frame);
+    } else {
+        process_.operations.emplace_back(Call {
+            frame.target.value_or(0U),
+            static_cast<InstructionIndex>(call_site + 1U),
+            { },
+        });
+    }
     reload_hir_vhdl_protected_caches();
     transfer_hir_static_formals(frame, false);
-    if (!frame.target) {
+    if (!frame.target && !shared) {
         frame.call_sites.push_back(call_site);
     }
-    if (!frame.queued && !frame.lowered) {
+    if (!frame.queued && !frame.lowered && !shared) {
         frame.queued = true;
         pending_hir_callables_.push_back(frame_index);
     }
@@ -14457,7 +14477,8 @@ Lowerer::lower_hir_class_callable_invocation(
             *result.packed, frame.result });
         preserve_packed.push_back(*result.packed);
     }
-    if (frame.type.automatic) {
+    // A shared program's frame is its own (InvokeSubprogram).
+    if (frame.type.automatic && !shared) {
         process_.operations.emplace_back(CallableFramePop {
             frame.invocation_identity,
             std::move(preserve_packed),
@@ -25223,6 +25244,38 @@ Lowerer::lower_hir_function_call_value(
     for (std::size_t index { }; index < formals.size(); ++index) {
         const auto formal = specialized_hir_unit_->find_declaration(
             formals[index]);
+        // A SystemVerilog `ref` formal whose actual is a whole static
+        // variable denotes that variable for the whole call (IEEE 1800-2023
+        // 13.5.2): the body reads and writes it, and sees a write the call
+        // makes to it by another name; no copy (as a task's,
+        // lower_hir_class_task_invocation).
+        if (formal && formal->systemverilog != nullptr
+            && class_method_direction(formal->systemverilog->direction)
+                == frontend::PortDirection::Ref) {
+            const auto actual_expression
+                = specialized_hir_unit_->find_expression((*actuals)[index]);
+            const auto actual_declaration = actual_expression
+                    && actual_expression->systemverilog != nullptr
+                    && actual_expression->systemverilog->kind
+                        == semantic::sv::ExpressionKind::name
+                ? hir_referenced_declaration((*actuals)[index])
+                : std::nullopt;
+            auto binding = actual_declaration
+                ? hir_runtime_binding(
+                      *actual_declaration, hir_process_scope_, true)
+                : std::nullopt;
+            const auto actual_width = binding
+                ? hir_expression_width((*actuals)[index], hir_process_scope_)
+                : std::nullopt;
+            if (binding && binding->kind == HirRuntimeBindingKind::signal
+                && binding->signal && !binding->signal_selection
+                && actual_width && *actual_width == binding->width) {
+                signal_actual_key.add(CallableKey::Part::ref_signal, index,
+                    binding->signal->word());
+                signal_actuals[index] = std::move(binding);
+            }
+            continue;
+        }
         if (!formal || formal->vhdl == nullptr
             || formal->vhdl->object_class
                 != semantic::vhdl::ObjectClass::signal) {
@@ -25365,7 +25418,7 @@ Lowerer::lower_hir_function_call_value(
             return std::nullopt;
         }
         signal_actual_key.add(
-            CallableKey::Part::signal_formal, index, *binding->signal);
+            CallableKey::Part::signal_formal, index, binding->signal->word());
         if (selected_signal_actual) {
             binding->signal_selection = *actual_selection;
             binding->signal_selection_expression = (*actuals)[index];
@@ -25980,7 +26033,8 @@ Lowerer::lower_hir_function_call_value(
             continue;
         }
         if (!frame.argument_is_string[index]
-            && class_method_copy_out(frame.directions[index])) {
+            && class_method_copy_out(frame.directions[index])
+            && !signal_actuals[index]) {
             packed_copy_out_targets[index]
                 = capture_hir_packed_update_target(
                     (*actuals)[index]);
@@ -26197,8 +26251,9 @@ Lowerer::lower_hir_function_call_value(
     std::vector<RegisterId> preserve_packed;
     std::vector<ContainerRegisterId> preserve_containers;
     for (std::size_t index = 0U; index < actuals->size(); ++index) {
+        // A `ref` formal bound to its variable wrote it directly.
         if (!class_method_copy_out(frame.directions[index])
-            || standard_output_files[index]) {
+            || standard_output_files[index] || signal_actuals[index]) {
             continue;
         }
         if (frame.argument_is_container[index]) {
@@ -29858,7 +29913,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         }
         if (binding->signal) {
             signal_actual_key.add(
-                CallableKey::Part::signal_formal, index, *binding->signal);
+                CallableKey::Part::signal_formal, index, binding->signal->word());
         } else {
             signal_actual_key.add(CallableKey::Part::signal_formal_parts, index);
         }
@@ -29866,7 +29921,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             ++part) {
             const auto& piece = binding->signal_parts[part];
             signal_actual_key.add(CallableKey::Part::signal_part,
-                *piece.signal, binding->signal_part_offsets[part]);
+                piece.signal->word(), binding->signal_part_offsets[part]);
             if (piece.signal_selection) {
                 signal_actual_key.add(CallableKey::Part::signal_part_selection,
                     piece.signal_selection->offset,
@@ -30359,9 +30414,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                       hir_process_scope_, false)
                 : std::nullopt;
             if (actual_binding && actual_binding->signal
-                && *actual_binding->signal < design_.signal_info_.size()) {
+                && hir_signal_info_id(*actual_binding->signal) < design_.signal_info_.size()) {
                 const auto* occurrence_array
-                    = design_.signal_info_[*actual_binding->signal]
+                    = design_.signal_info_[hir_signal_info_id(*actual_binding->signal)]
                           .vhdl_array.get();
                 if (occurrence_array != nullptr
                     && !occurrence_array->dimensions.empty()) {
@@ -31777,7 +31832,8 @@ bool Lowerer::lower_hir_callable_return(
     }
     const auto& frame = hir_callable_frames_[index];
     if (const auto storage = hir_static_variable_signal(frame.declaration, &frame)) {
-        process_.operations.emplace_back(WriteBlocking { *storage, *lowered });
+        process_.operations.emplace_back(WriteBlocking {
+            runtime::simir::SignalRef::direct(*storage), *lowered });
     } else {
         process_.operations.emplace_back(CopyRegister { frame.result, *lowered });
     }

@@ -382,7 +382,7 @@ Process constant_driver_process(
         process.operations.emplace_back(CopyRegister { 0U, 0U });
     }
     process.operations.emplace_back(WriteUpdate {
-        target, 0U, SignalUpdateDomain::systemverilog_active
+        SignalRef::direct(target), 0U, SignalUpdateDomain::systemverilog_active
     });
     process.operations.emplace_back(Halt { });
     return process;
@@ -417,7 +417,7 @@ Process two_register_constant_driver_process(
         LoadConstant { 0U, std::move(value) },
         CopyRegister { 1U, 0U },
         WriteUpdate {
-            target, 1U, SignalUpdateDomain::systemverilog_active
+            SignalRef::direct(target), 1U, SignalUpdateDomain::systemverilog_active
         },
     };
     if (include_coverage_hit) {
@@ -531,7 +531,7 @@ Process constant_driver_slice_process(
         DebugPoint { DebugPointKind::process_entry, { } },
         LoadConstant { 0U, std::move(value) },
         WriteUpdateSlice {
-            target, 0U, offset, SignalUpdateDomain::systemverilog_active
+            SignalRef::direct(target), 0U, offset, SignalUpdateDomain::systemverilog_active
         },
         Halt { },
     };
@@ -567,7 +567,7 @@ Process vhdl_projected_logic9_constant_driver_process(
     process.operations = {
         DebugPoint { DebugPointKind::process_entry, { } },
         LoadConstant { 0U, std::move(value) },
-        WriteProjected { target, 0U, delay, rejection, mode },
+        WriteProjected { SignalRef::direct(target), 0U, delay, rejection, mode },
         Halt { },
     };
     return process;
@@ -607,7 +607,7 @@ Process vhdl_projected_slice_constant_driver_process(
         process.operations.emplace_back(CopyRegister { 0U, 0U });
     }
     process.operations.emplace_back(WriteProjectedSlice {
-        target, 0U, offset, delay, rejection, mode
+        SignalRef::direct(target), 0U, offset, delay, rejection, mode
     });
     process.operations.emplace_back(Halt { });
     return process;
@@ -918,8 +918,8 @@ void test_constant_driver_startup_bank()
     waiter.static_sensitivity = { { target, EdgeKind::any } };
     waiter.driver_regions = { { observed, 0U, 0U, true } };
     waiter.operations = {
-        ReadSignal { 0U, target },
-        WriteUpdate { observed, 0U,
+        ReadSignal { 0U, SignalRef::direct(target) },
+        WriteUpdate { SignalRef::direct(observed), 0U,
             SignalUpdateDomain::systemverilog_active },
         WaitSensitivity { },
         Jump { 0U },
@@ -1409,7 +1409,7 @@ void test_constant_driver_startup_bank_slice()
         DebugPoint { DebugPointKind::process_entry, { } },
         LoadConstant { 0U, value },
         WriteUpdateSlice {
-            target, 0U, 2U, SignalUpdateDomain::systemverilog_active
+            SignalRef::direct(target), 0U, 2U, SignalUpdateDomain::systemverilog_active
         },
         Halt { },
     };
@@ -2083,12 +2083,12 @@ void test_multiwrite_projected_slice_remains_checked()
         DebugPoint { DebugPointKind::process_entry, { } },
         LoadConstant { 0U, first },
         WriteProjectedSlice {
-            target, 0U, offset, delay, delay,
+            SignalRef::direct(target), 0U, offset, delay, delay,
             ProjectedDelayMode::inertial
         },
         LoadConstant { 0U, second },
         WriteProjectedSlice {
-            target, 0U, offset, delay, delay,
+            SignalRef::direct(target), 0U, offset, delay, delay,
             ProjectedDelayMode::inertial
         },
         Halt { },

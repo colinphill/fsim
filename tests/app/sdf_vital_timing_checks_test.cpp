@@ -68,9 +68,9 @@ fsim::elaboration::ElaboratedDesign make_design()
         VitalTimingCheck check;
         check.destination = 0U;
         check.kind = kinds[index];
-        check.test_signal = 0U;
+        check.test_signal = SignalRef::direct(0U);
         if (check.kind != VitalTimingCheckKind::period_pulse)
-            check.reference_signal = 1U;
+            check.reference_signal = SignalRef::direct(1U);
         const auto offset = static_cast<std::int64_t>(index);
         check.limits = { 3 + offset, 5 + offset, 7 + offset, 9 + offset };
         check.check_enabled = index != 1U;
@@ -252,9 +252,9 @@ void test_publication_state_and_violations()
     checker.driver_regions = { { violation, 0U, 1U, true } };
     auto runtime_check = *period;
     runtime_check.destination = 0U;
-    runtime_check.test_signal = test;
+    runtime_check.test_signal = SignalRef::direct(test);
     runtime_check.message = "annotated period/pulse violation";
-    checker.operations = { runtime_check, WriteUpdate { violation, 0U },
+    checker.operations = { runtime_check, WriteUpdate { SignalRef::direct(violation), 0U },
         WaitSensitivity { }, Jump { 0U } };
     (void)interpreter.add_process(std::move(checker));
     Process stimulus;
@@ -268,7 +268,7 @@ void test_publication_state_and_violations()
             runtime::PackedLogic4::from_logic9_msb_string("1") },
         LoadConstant { 1U,
             runtime::PackedLogic4::from_logic9_msb_string("0") },
-        WriteAfter { test, 0U, 5U }, WriteAfter { test, 1U, 10U },
+        WriteAfter { SignalRef::direct(test), 0U, 5U }, WriteAfter { SignalRef::direct(test), 1U, 10U },
         WaitFor { 15U }, Halt { }
     };
     (void)interpreter.add_process(std::move(stimulus));

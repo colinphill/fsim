@@ -500,7 +500,7 @@ public:
             if (row.output != semantic::sv::UdpOutput::no_change) {
                 process_.operations.emplace_back(
                     runtime::simir::WriteBlocking {
-                        value_, constant(output_value(row.output))
+                        runtime::simir::SignalRef::direct(value_), constant(output_value(row.output))
                     });
             }
             exits.push_back(instruction());
@@ -513,7 +513,7 @@ public:
         }
         if (!declaration_.sequential) {
             process_.operations.emplace_back(runtime::simir::WriteBlocking {
-                value_, constant(runtime::Logic4::x)
+                runtime::simir::SignalRef::direct(value_), constant(runtime::Logic4::x)
             });
         } else if (!inputs_.empty()) {
             // An input change that no row covers makes the output x
@@ -532,7 +532,7 @@ public:
             });
             const auto when_true = instruction();
             process_.operations.emplace_back(runtime::simir::WriteBlocking {
-                value_, constant(runtime::Logic4::x)
+                runtime::simir::SignalRef::direct(value_), constant(runtime::Logic4::x)
             });
             const auto when_false = instruction();
             process_.operations[branch] = runtime::simir::Branch {
@@ -550,7 +550,7 @@ public:
                 const auto current = read(inputs_[index]);
                 process_.operations.emplace_back(
                     runtime::simir::WriteBlocking {
-                        previous_[index], current
+                        runtime::simir::SignalRef::direct(previous_[index]), current
                     });
             }
         }
@@ -594,7 +594,7 @@ private:
     {
         const auto result = allocate();
         process_.operations.emplace_back(runtime::simir::ReadSignal {
-            result, signal
+            result, runtime::simir::SignalRef::direct(signal)
         });
         return result;
     }
@@ -752,10 +752,10 @@ private:
         });
         const auto when_true = instruction();
         process_.operations.emplace_back(runtime::simir::WriteBlocking {
-            value_, constant(output_value(*declaration_.initial_output))
+            runtime::simir::SignalRef::direct(value_), constant(output_value(*declaration_.initial_output))
         });
         process_.operations.emplace_back(runtime::simir::WriteBlocking {
-            *initialized_, constant(runtime::Logic4::one)
+            runtime::simir::SignalRef::direct(*initialized_), constant(runtime::Logic4::one)
         });
         const auto exit = instruction();
         process_.operations.emplace_back(runtime::simir::Jump { 0U });
@@ -1233,7 +1233,7 @@ bool HierarchyBuilder::instantiate_compiled_udp(
             actual.signal, runtime::simir::EdgeKind::any
         });
         process.operations.emplace_back(runtime::simir::ReadSignal {
-            0U, actual.signal
+            0U, runtime::simir::SignalRef::direct(actual.signal)
         });
         auto value = runtime::simir::RegisterId { 0U };
         std::vector<std::size_t> widths {
@@ -1251,7 +1251,7 @@ bool HierarchyBuilder::instantiate_compiled_udp(
             });
         }
         process.operations.emplace_back(runtime::simir::WriteUpdate {
-            destination,
+            runtime::simir::SignalRef::direct(destination),
             value,
             runtime::simir::SignalUpdateDomain::systemverilog_active,
         });
@@ -1279,16 +1279,16 @@ bool HierarchyBuilder::instantiate_compiled_udp(
             value, runtime::simir::EdgeKind::any
         });
         process.operations.emplace_back(runtime::simir::ReadSignal {
-            0U, value
+            0U, runtime::simir::SignalRef::direct(value)
         });
         if (actual.selected) {
             process.operations.emplace_back(runtime::simir::WriteUpdateSlice {
-                actual.signal, 0U, actual.offset,
+                runtime::simir::SignalRef::direct(actual.signal), 0U, actual.offset,
                 runtime::simir::SignalUpdateDomain::systemverilog_active,
             });
         } else {
             process.operations.emplace_back(runtime::simir::WriteUpdate {
-                actual.signal, 0U,
+                runtime::simir::SignalRef::direct(actual.signal), 0U,
                 runtime::simir::SignalUpdateDomain::systemverilog_active,
             });
         }

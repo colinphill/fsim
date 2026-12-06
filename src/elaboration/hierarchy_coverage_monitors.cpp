@@ -397,9 +397,9 @@ void HierarchyBuilder::append_toggle_coverage_monitors()
                     + ".$toggle_coverage",
                 language, *signal, 2U, design_.signals_[*signal].value_kind);
             monitor.origin = support::GeneratedObjectOrigin::toggle_coverage;
-            monitor.operations.emplace_back(ReadSignal { 0U, *signal });
+            monitor.operations.emplace_back(ReadSignal { 0U, runtime::simir::SignalRef::direct(*signal) });
             monitor.operations.emplace_back(WaitSensitivity { });
-            monitor.operations.emplace_back(ReadSignal { 1U, *signal });
+            monitor.operations.emplace_back(ReadSignal { 1U, runtime::simir::SignalRef::direct(*signal) });
             monitor.operations.emplace_back(std::move(toggle));
             monitor.operations.emplace_back(CopyRegister { 0U, 1U });
             monitor.operations.emplace_back(Jump { 1U });
@@ -569,11 +569,11 @@ void HierarchyBuilder::append_fsm_coverage_monitors()
             // The state at initialization is visited; afterwards each change
             // visits a state and takes a transition. A change to or from a
             // value that is no state counts in no bin.
-            operations.emplace_back(ReadSignal { 0U, machine.signal });
+            operations.emplace_back(ReadSignal { 0U, runtime::simir::SignalRef::direct(machine.signal) });
             count_state(0U, false);
             const auto waiting = here();
             operations.emplace_back(runtime::simir::WaitSensitivity { });
-            operations.emplace_back(ReadSignal { 1U, machine.signal });
+            operations.emplace_back(ReadSignal { 1U, runtime::simir::SignalRef::direct(machine.signal) });
             operations.emplace_back(Binary {
                 BinaryOperator::case_equal, 3U, 0U, 1U });
             PendingBranch unchanged { here(), Branch { 3U, 0U,

@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 
 namespace fsim::runtime::simir {
@@ -548,14 +549,40 @@ void Interpreter::Impl::invoke_subprogram(
                 && subprogram_copy_moves(copies, index),
             failure);
     }
+    // The callee's slots denote what the caller's operands denote, resolved
+    // now through the caller's binding (IEEE 1076-2008 4.2.2.3).
+    const auto caller_binding = cold.signal_binding_base;
+    const auto callee_binding = cold.signal_bindings.size();
+    if (callee_binding > std::numeric_limits<std::uint32_t>::max()
+            - operation.signals.size()) {
+        fail(process, "subprogram signal bindings overflow");
+    }
+    for (const auto operand : operation.signals) {
+        const auto signal = signal_of(process, operand);
+        cold.signal_bindings.push_back(signal);
+    }
     // The program runs in the process's own loop (Impl::execute) from its
     // first operation, under the process's identity; ReturnSubprogram
     // (return_subprogram) comes back here.
     cold.subprogram_activations.push_back(ProcessColdState::SubprogramActivation {
-        std::move(process.frame), cold.invoked_program, process.pc });
+        std::move(process.frame), cold.invoked_program, process.pc,
+        caller_binding });
+    cold.signal_binding_base = static_cast<std::uint32_t>(callee_binding);
     process.frame = std::move(frame);
     cold.invoked_program = &callee;
     process.pc = 0U;
+}
+
+SignalId Interpreter::Impl::bound_signal(
+    const ProcessState& process, const SignalSlot slot) const
+{
+    const auto& cold = process.cold();
+    const auto index = std::size_t { cold.signal_binding_base } + slot.index;
+    if (cold.invoked_program == nullptr || index >= cold.signal_bindings.size()) {
+        fail(process, "signal slot " + std::to_string(slot.index)
+            + " has no binding in the running program");
+    }
+    return cold.signal_bindings[index];
 }
 
 void Interpreter::Impl::return_subprogram(ProcessState& process)
@@ -566,6 +593,8 @@ void Interpreter::Impl::return_subprogram(ProcessState& process)
     }
     auto activation = std::move(cold.subprogram_activations.back());
     cold.subprogram_activations.pop_back();
+    cold.signal_bindings.resize(cold.signal_binding_base);
+    cold.signal_binding_base = activation.signal_binding_base;
     const auto callee = std::move(process.frame);
     process.frame = std::move(activation.frame);
     cold.invoked_program = activation.program;

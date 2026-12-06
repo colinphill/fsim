@@ -314,9 +314,9 @@ namespace {
 
         Process replay;
         replay.operations.emplace_back(
-            ReadSignal { 0U, source_b->at(0U).signal });
+            ReadSignal { 0U, SignalRef::direct(source_b->at(0U).signal) });
         replay.operations.emplace_back(WriteUpdate {
-            source_b->at(1U).signal,
+            SignalRef::direct(source_b->at(1U).signal),
             0U,
             SignalUpdateDomain::systemverilog_active,
         });

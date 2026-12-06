@@ -1033,11 +1033,11 @@ void test_simir() {
   process.register_count = 1;
   process.operations.emplace_back(
       LoadConstant{0, PackedLogic4::from_msb_string("1")});
-  process.operations.emplace_back(WriteUpdate{signal, 0});
+  process.operations.emplace_back(WriteUpdate{SignalRef::direct(signal), 0});
   process.operations.emplace_back(WaitFor{5});
   process.operations.emplace_back(
       LoadConstant{0, PackedLogic4::from_msb_string("0")});
-  process.operations.emplace_back(WriteBlocking{signal, 0});
+  process.operations.emplace_back(WriteBlocking{SignalRef::direct(signal), 0});
   process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(process));
 
@@ -1110,7 +1110,7 @@ void test_simir_permanent_wait() {
   process.operations = {
       WaitForever{},
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
-      WriteBlocking{signal, 0},
+      WriteBlocking{SignalRef::direct(signal), 0},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -1151,10 +1151,10 @@ void test_simir_update_coalescing() {
   process.register_count = 2;
   process.operations.emplace_back(
       LoadConstant{0, PackedLogic4::from_msb_string("0")});
-  process.operations.emplace_back(WriteUpdate{signal, 0});
+  process.operations.emplace_back(WriteUpdate{SignalRef::direct(signal), 0});
   process.operations.emplace_back(
       LoadConstant{1, PackedLogic4::from_msb_string("1")});
-  process.operations.emplace_back(WriteUpdate{signal, 1});
+  process.operations.emplace_back(WriteUpdate{SignalRef::direct(signal), 1});
   process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(process));
 
@@ -1182,8 +1182,8 @@ void test_simir_update_coalescing() {
   reverse_writer.register_count = 1;
   reverse_writer.operations = {
       LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-      WriteUpdate { higher_id, 0 },
-      WriteUpdate { lower_id, 0 },
+      WriteUpdate { SignalRef::direct(higher_id), 0 },
+      WriteUpdate { SignalRef::direct(lower_id), 0 },
       Halt { },
   };
   (void)reverse_order.add_process(std::move(reverse_writer));
@@ -1235,12 +1235,12 @@ void test_simir_update_coalescing() {
       0,
       "cross_process_first",
       PackedLogic4::from_msb_string("0"),
-      WriteUpdate{cross_process, 0});
+      WriteUpdate{SignalRef::direct(cross_process), 0});
   add_writer(
       1,
       "cross_process_last",
       PackedLogic4::from_msb_string("1"),
-      WriteUpdate{cross_process, 0});
+      WriteUpdate{SignalRef::direct(cross_process), 0});
 
   Process zero_writer;
   zero_writer.id = 2;
@@ -1248,9 +1248,9 @@ void test_simir_update_coalescing() {
   zero_writer.register_count = 2;
   zero_writer.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("0")},
-      WriteUpdate{zero_delay, 0},
+      WriteUpdate{SignalRef::direct(zero_delay), 0},
       LoadConstant{1, PackedLogic4::from_msb_string("1")},
-      WriteAfter{zero_delay, 1, 0},
+      WriteAfter{SignalRef::direct(zero_delay), 1, 0},
       Halt{}};
   (void)ordered.add_process(std::move(zero_writer));
 
@@ -1258,32 +1258,32 @@ void test_simir_update_coalescing() {
       3,
       "equal_deadline_first",
       PackedLogic4::from_msb_string("0"),
-      WriteAfter{equal_deadline, 0, 5});
+      WriteAfter{SignalRef::direct(equal_deadline), 0, 5});
   add_writer(
       4,
       "equal_deadline_last",
       PackedLogic4::from_msb_string("1"),
-      WriteAfter{equal_deadline, 0, 5});
+      WriteAfter{SignalRef::direct(equal_deadline), 0, 5});
   add_writer(
       5,
       "whole_before_slice",
       PackedLogic4::from_msb_string("1010"),
-      WriteUpdate{whole_then_slice, 0});
+      WriteUpdate{SignalRef::direct(whole_then_slice), 0});
   add_writer(
       6,
       "slice_after_whole",
       PackedLogic4::from_msb_string("11"),
-      WriteUpdateSlice{whole_then_slice, 0, 1});
+      WriteUpdateSlice{SignalRef::direct(whole_then_slice), 0, 1});
   add_writer(
       7,
       "slice_before_whole",
       PackedLogic4::from_msb_string("11"),
-      WriteUpdateSlice{slice_then_whole, 0, 1});
+      WriteUpdateSlice{SignalRef::direct(slice_then_whole), 0, 1});
   add_writer(
       8,
       "whole_after_slice",
       PackedLogic4::from_msb_string("1010"),
-      WriteUpdate{slice_then_whole, 0});
+      WriteUpdate{SignalRef::direct(slice_then_whole), 0});
 
   struct OrderedChange {
     SignalId signal{};
@@ -1459,9 +1459,9 @@ void test_mixed_signal_id_alignment() {
   waiter.name = "mixed_signal_event_waiter";
   waiter.register_count = 1U;
   waiter.operations = {
-      WaitOn{ { named_event } },
+      WaitOn{ { SignalRef::direct(named_event) } },
       LoadConstant{ 0U, PackedLogic4::from_msb_string("1") },
-      WriteBlocking{ event_seen, 0U },
+      WriteBlocking{ SignalRef::direct(event_seen), 0U },
       Halt{ }};
   (void)interpreter.add_process(std::move(waiter));
 
@@ -1474,15 +1474,15 @@ void test_mixed_signal_id_alignment() {
   publisher.register_value_kinds[0] = ValueKind::logic9;
   publisher.operations = {
       LoadConstant{ 0U, PackedLogic4::from_logic9_msb_string("H") },
-      WriteBlocking{ logic9, 0U },
+      WriteBlocking{ SignalRef::direct(logic9), 0U },
       LoadConstant{ 1U, PackedLogic4::from_msb_string("1") },
-      WriteBlocking{ narrow, 1U },
+      WriteBlocking{ SignalRef::direct(narrow), 1U },
       LoadConstant{ 2U, published_time_payload.value },
-      WriteBlocking{ scalar, 2U },
+      WriteBlocking{ SignalRef::direct(scalar), 2U },
       LoadConstant{ 3U, wide_value },
-      WriteBlocking{ wide, 3U },
+      WriteBlocking{ SignalRef::direct(wide), 3U },
       LoadConstant{ 4U, PackedLogic4::from_msb_string("1") },
-      WriteBlocking{ named_event, 4U },
+      WriteBlocking{ SignalRef::direct(named_event), 4U },
       Halt{ }};
   (void)interpreter.add_process(std::move(publisher));
 
@@ -1493,7 +1493,7 @@ void test_mixed_signal_id_alignment() {
   weak_driver.drive_strength = { StrengthRank::weak, StrengthRank::weak };
   weak_driver.operations = {
       LoadConstant{ 0U, PackedLogic4::from_msb_string("0") },
-      WriteUpdate{ charged, 0U },
+      WriteUpdate{ SignalRef::direct(charged), 0U },
       Halt{ }};
   const auto weak_driver_id =
       interpreter.add_process(std::move(weak_driver));
@@ -1506,7 +1506,7 @@ void test_mixed_signal_id_alignment() {
       StrengthRank::strong, StrengthRank::strong };
   strong_driver.operations = {
       LoadConstant{ 0U, PackedLogic4::from_msb_string("1") },
-      WriteUpdate{ charged, 0U },
+      WriteUpdate{ SignalRef::direct(charged), 0U },
       Halt{ }};
   const auto strong_driver_id =
       interpreter.add_process(std::move(strong_driver));
@@ -1569,9 +1569,9 @@ void test_force_release_word_boundary() {
   writer.operations = {
       WaitFor{ 1U },
       LoadConstant{ 0U, driven_64 },
-      WriteBlocking{ signal_64, 0U },
+      WriteBlocking{ SignalRef::direct(signal_64), 0U },
       LoadConstant{ 1U, driven_65 },
-      WriteBlocking{ signal_65, 1U },
+      WriteBlocking{ SignalRef::direct(signal_65), 1U },
       Halt{ }};
   const auto writer_id = interpreter.add_process(std::move(writer));
 
@@ -1628,7 +1628,7 @@ void test_simir_expressions_and_edges() {
   edge_process.operations.emplace_back(WaitSensitivity{});
   edge_process.operations.emplace_back(
       LoadConstant{0, PackedLogic4::from_msb_string("1")});
-  edge_process.operations.emplace_back(WriteBlocking{edge_seen, 0});
+  edge_process.operations.emplace_back(WriteBlocking{SignalRef::direct(edge_seen), 0});
   edge_process.operations.emplace_back(Jump{0});
   (void)interpreter.add_process(std::move(edge_process));
 
@@ -1643,7 +1643,7 @@ void test_simir_expressions_and_edges() {
   expression_process.operations.emplace_back(
       Binary{BinaryOperator::add_unsigned, 2, 0, 1});
   expression_process.operations.emplace_back(UnaryNot{3, 2});
-  expression_process.operations.emplace_back(WriteBlocking{expression, 3});
+  expression_process.operations.emplace_back(WriteBlocking{SignalRef::direct(expression), 3});
   expression_process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(expression_process));
 
@@ -1682,23 +1682,23 @@ void test_simir_expressions_and_edges() {
       { sampled_clock, EdgeKind::posedge });
   const ReadSignal past_sample {
       .destination = 0U,
-      .signal = sampled_data,
+      .signal = SignalRef::direct(sampled_data),
       .kind = SignalReadKind::past,
       .ticks = 1U,
-      .clock = sampled_clock,
+      .clock = SignalRef::direct(sampled_clock),
       .clock_edge = SampledClockEdge::positive,
-      .gate = sampled_gate,
+      .gate = SignalRef::direct(sampled_gate),
   };
   sampled_reader.operations = {
       WaitSensitivity { },
       past_sample,
-      WriteBlocking { first_past, 0U },
+      WriteBlocking { SignalRef::direct(first_past), 0U },
       WaitSensitivity { },
       past_sample,
-      WriteBlocking { second_past, 0U },
+      WriteBlocking { SignalRef::direct(second_past), 0U },
       WaitSensitivity { },
       past_sample,
-      WriteBlocking { gated_past, 0U },
+      WriteBlocking { SignalRef::direct(gated_past), 0U },
       Halt { },
   };
   (void)sampled.add_process(std::move(sampled_reader));
@@ -1750,17 +1750,17 @@ void test_simir_expressions_and_edges() {
       { skipped_clock, EdgeKind::posedge });
   skipped_reader.operations = {
       WaitSensitivity { },
-      ReadSignal { 0U, skipped_data },
+      ReadSignal { 0U, SignalRef::direct(skipped_data) },
       Branch { 0U, 3U, 6U },
       ReadSignal {
           1U,
-          skipped_data,
+          SignalRef::direct(skipped_data),
           SignalReadKind::past,
           1U,
-          skipped_clock,
+          SignalRef::direct(skipped_clock),
           SampledClockEdge::positive,
           std::nullopt },
-      WriteBlocking { skipped_result, 1U },
+      WriteBlocking { SignalRef::direct(skipped_result), 1U },
       Halt { },
       Jump { 0U }
   };
@@ -1801,7 +1801,7 @@ void test_simir_noninitializing_static_process() {
   process.static_sensitivity.push_back({trigger, EdgeKind::any});
   process.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
-      WriteBlocking{observed, 0},
+      WriteBlocking{SignalRef::direct(observed), 0},
       Halt{},
   };
   process.initialize = false;
@@ -1841,7 +1841,7 @@ void test_simir_initial_static_wait_activation_order() {
       process.register_count = 1U;
       process.operations = {
           LoadConstant {0U, PackedLogic4::from_msb_string("1")},
-          WriteBlocking {trigger, 0U},
+          WriteBlocking {SignalRef::direct(trigger), 0U},
           Halt { },
       };
       (void)interpreter.add_process(std::move(process));
@@ -1856,8 +1856,8 @@ void test_simir_initial_static_wait_activation_order() {
           {trigger, EdgeKind::any});
       process.operations = {
           WaitSensitivity { },
-          ReadSignal {0U, trigger},
-          WriteBlocking {observed, 0U},
+          ReadSignal {0U, SignalRef::direct(trigger)},
+          WriteBlocking {SignalRef::direct(observed), 0U},
           Halt { },
       };
       (void)interpreter.add_process(std::move(process));
@@ -1976,7 +1976,7 @@ void test_simir_cohort_discard_before_final_scheduling() {
   trigger.register_count = 1U;
   trigger.operations = {
       LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-      WriteBlocking { clock, 0U },
+      WriteBlocking { SignalRef::direct(clock), 0U },
       Halt { },
   };
   (void)interpreter.add_process(std::move(trigger));
@@ -1989,7 +1989,7 @@ void test_simir_cohort_discard_before_final_scheduling() {
   final.final = true;
   final.operations = {
       LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-      WriteBlocking { final_marker, 0U },
+      WriteBlocking { SignalRef::direct(final_marker), 0U },
       Halt { },
   };
   (void)interpreter.add_process(std::move(final));
@@ -2094,7 +2094,7 @@ void test_simir_cohort_external_discard_and_reset() {
       member.operations = {
           WaitSensitivity { },
           LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-          WriteBlocking { markers[id], 0U },
+          WriteBlocking { SignalRef::direct(markers[id]), 0U },
           Halt { },
       };
       (void)interpreter.add_process(std::move(member));
@@ -2248,7 +2248,7 @@ void test_simir_static_sensitivity_cohort() {
     process.static_sensitivity.push_back({clock, EdgeKind::posedge});
     process.operations = {
         LoadConstant{0, PackedLogic4::from_msb_string("1")},
-        WriteBlocking{observed[index], 0},
+        WriteBlocking{SignalRef::direct(observed[index]), 0},
         WaitSensitivity{},
         Jump{0},
     };
@@ -2339,7 +2339,7 @@ void test_simir_static_sensitivity_cohort() {
         {mixed_clock, EdgeKind::posedge});
     process.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
-        WriteBlocking { mixed_observed[index], 0U },
+        WriteBlocking { SignalRef::direct(mixed_observed[index]), 0U },
         WaitSensitivity { },
         Jump { 0U },
     };
@@ -2634,14 +2634,14 @@ void test_simir_wide_truth_and_comparison() {
           1, PackedLogic4::from_msb_string(
                  "0" + std::string(64, '1'))},
       Binary{BinaryOperator::greater_unsigned, 2, 0, 1},
-      WriteBlocking{greater, 2},
+      WriteBlocking{SignalRef::direct(greater), 2},
       LogicalNot{3, 0},
-      WriteBlocking{logical_not_known, 3},
+      WriteBlocking{SignalRef::direct(logical_not_known), 3},
       LoadConstant{
           4, PackedLogic4::from_msb_string(
                  "X" + std::string(64, '0'))},
       LogicalNot{5, 4},
-      WriteBlocking{logical_not_unknown, 5},
+      WriteBlocking{SignalRef::direct(logical_not_unknown), 5},
       LoadConstant{
           6, PackedLogic4::from_msb_string(
                  "X" + std::string(64, '0'))},
@@ -2649,14 +2649,14 @@ void test_simir_wide_truth_and_comparison() {
           7, PackedLogic4::from_msb_string(
                  "X" + std::string(64, '0'))},
       Binary{BinaryOperator::case_equal, 8, 6, 7},
-      WriteBlocking{case_equal_unknown, 8},
+      WriteBlocking{SignalRef::direct(case_equal_unknown), 8},
       LoadConstant{
           9, PackedLogic4::from_msb_string(
                  "Z" + std::string(64, '0'))},
       Binary{BinaryOperator::case_equal, 10, 6, 9},
-      WriteBlocking{case_equal_distinct, 10},
+      WriteBlocking{SignalRef::direct(case_equal_distinct), 10},
       UnaryNot{11, 10},
-      WriteBlocking{case_not_equal_distinct, 11},
+      WriteBlocking{SignalRef::direct(case_not_equal_distinct), 11},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -2724,7 +2724,7 @@ void test_simir_wildcard_case_matching() {
         1, PackedLogic4::from_msb_string(matches[index].rhs)});
     process.operations.emplace_back(
         Binary{matches[index].operation, 2, 0, 1});
-    process.operations.emplace_back(WriteBlocking{results[index], 2});
+    process.operations.emplace_back(WriteBlocking{SignalRef::direct(results[index]), 2});
   }
   process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(process));
@@ -2782,7 +2782,7 @@ void test_simir_wildcard_equality() {
         PackedLogic4::from_msb_string(comparisons[index].rhs)});
     process.operations.emplace_back(Binary{
         comparisons[index].operation, 2, 0, 1});
-    process.operations.emplace_back(WriteBlocking{results[index], 2});
+    process.operations.emplace_back(WriteBlocking{SignalRef::direct(results[index]), 2});
   }
   process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(process));
@@ -2855,7 +2855,7 @@ void test_simir_vhdl_matching_equality() {
         PackedLogic4::from_logic9_msb_string(comparisons[index].rhs)});
     process.operations.emplace_back(Binary{
         BinaryOperator::vhdl_match_equal, 2, 0, 1});
-    process.operations.emplace_back(WriteBlocking{results[index], 2});
+    process.operations.emplace_back(WriteBlocking{SignalRef::direct(results[index]), 2});
   }
   process.operations.emplace_back(Halt{});
   (void)interpreter.add_process(std::move(process));
@@ -2932,46 +2932,46 @@ void test_simir_wide_reduction_and_shift() {
       LoadConstant{
           1, PackedLogic4::from_msb_string("0000001")},
       Reduction{ReductionOperator::bit_and, 2, 0},
-      WriteBlocking{reduced_and, 2},
+      WriteBlocking{SignalRef::direct(reduced_and), 2},
       Reduction{ReductionOperator::bit_or, 3, 0},
-      WriteBlocking{reduced_or, 3},
+      WriteBlocking{SignalRef::direct(reduced_or), 3},
       Reduction{ReductionOperator::bit_xor, 4, 0},
-      WriteBlocking{reduced_xor, 4},
+      WriteBlocking{SignalRef::direct(reduced_xor), 4},
       Reduction{ReductionOperator::one_hot, 18, 0},
-      WriteBlocking{one_hot, 18},
+      WriteBlocking{SignalRef::direct(one_hot), 18},
       Reduction{
           ReductionOperator::one_hot_or_zero, 19, 0},
-      WriteBlocking{one_hot_or_zero, 19},
+      WriteBlocking{SignalRef::direct(one_hot_or_zero), 19},
       CountOnes{20, 0},
-      WriteBlocking{one_count, 20},
+      WriteBlocking{SignalRef::direct(one_count), 20},
       CountBits{21, 0, 0x9U},
-      WriteBlocking{selected_count, 21},
+      WriteBlocking{SignalRef::direct(selected_count), 21},
       Shift{ShiftOperator::logical_left, 5, 0, 1},
-      WriteBlocking{shifted_left, 5},
+      WriteBlocking{SignalRef::direct(shifted_left), 5},
       Shift{ShiftOperator::logical_right, 6, 0, 1},
-      WriteBlocking{shifted_right, 6},
+      WriteBlocking{SignalRef::direct(shifted_right), 6},
       LoadConstant{
           7, PackedLogic4::from_msb_string("00000X1")},
       Shift{ShiftOperator::logical_left, 8, 0, 7},
-      WriteBlocking{shifted_unknown, 8},
+      WriteBlocking{SignalRef::direct(shifted_unknown), 8},
       LoadConstant{
           9, PackedLogic4::from_msb_string("1000001")},
       Shift{ShiftOperator::logical_right, 10, 0, 9},
-      WriteBlocking{shifted_oversized, 10},
+      WriteBlocking{SignalRef::direct(shifted_oversized), 10},
       Shift{ShiftOperator::arithmetic_right, 11, 0, 1},
-      WriteBlocking{shifted_arithmetic, 11},
+      WriteBlocking{SignalRef::direct(shifted_arithmetic), 11},
       Shift{ShiftOperator::arithmetic_right, 12, 0, 9},
-      WriteBlocking{shifted_arithmetic_oversized, 12},
+      WriteBlocking{SignalRef::direct(shifted_arithmetic_oversized), 12},
       Shift{ShiftOperator::arithmetic_left, 13, 0, 1},
-      WriteBlocking{shifted_arithmetic_left, 13},
+      WriteBlocking{SignalRef::direct(shifted_arithmetic_left), 13},
       Shift{ShiftOperator::arithmetic_left, 14, 0, 9},
-      WriteBlocking{shifted_arithmetic_left_oversized, 14},
+      WriteBlocking{SignalRef::direct(shifted_arithmetic_left_oversized), 14},
       Shift{ShiftOperator::rotate_left, 15, 0, 1},
-      WriteBlocking{rotated_left, 15},
+      WriteBlocking{SignalRef::direct(rotated_left), 15},
       Shift{ShiftOperator::rotate_right, 16, 0, 1},
-      WriteBlocking{rotated_right, 16},
+      WriteBlocking{SignalRef::direct(rotated_right), 16},
       Shift{ShiftOperator::rotate_left, 17, 0, 9},
-      WriteBlocking{rotated_full_width, 17},
+      WriteBlocking{SignalRef::direct(rotated_full_width), 17},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -3080,22 +3080,22 @@ void test_simir_signed_shift_counts() {
               std::string(70, '1'))},
       Shift{
           ShiftOperator::logical_left, 2, 0, 1, true},
-      WriteBlocking{outputs[0], 2},
+      WriteBlocking{SignalRef::direct(outputs[0]), 2},
       Shift{
           ShiftOperator::logical_right, 3, 0, 1, true},
-      WriteBlocking{outputs[1], 3},
+      WriteBlocking{SignalRef::direct(outputs[1]), 3},
       Shift{
           ShiftOperator::arithmetic_left, 4, 0, 1, true},
-      WriteBlocking{outputs[2], 4},
+      WriteBlocking{SignalRef::direct(outputs[2]), 4},
       Shift{
           ShiftOperator::arithmetic_right, 5, 0, 1, true},
-      WriteBlocking{outputs[3], 5},
+      WriteBlocking{SignalRef::direct(outputs[3]), 5},
       Shift{
           ShiftOperator::rotate_left, 6, 0, 1, true},
-      WriteBlocking{outputs[4], 6},
+      WriteBlocking{SignalRef::direct(outputs[4]), 6},
       Shift{
           ShiftOperator::rotate_right, 7, 0, 1, true},
-      WriteBlocking{outputs[5], 7},
+      WriteBlocking{SignalRef::direct(outputs[5]), 7},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -3143,24 +3143,24 @@ void test_simir_wide_unsigned_arithmetic() {
       LoadConstant{0, PackedLogic4::from_msb_string(lhs)},
       LoadConstant{1, PackedLogic4::from_msb_string(rhs)},
       Binary{BinaryOperator::add_unsigned, 2, 0, 1},
-      WriteBlocking{outputs[0], 2},
+      WriteBlocking{SignalRef::direct(outputs[0]), 2},
       Binary{BinaryOperator::subtract_unsigned, 3, 0, 1},
-      WriteBlocking{outputs[1], 3},
+      WriteBlocking{SignalRef::direct(outputs[1]), 3},
       Binary{BinaryOperator::multiply_unsigned, 4, 0, 1},
-      WriteBlocking{outputs[2], 4},
+      WriteBlocking{SignalRef::direct(outputs[2]), 4},
       Binary{BinaryOperator::divide_unsigned, 5, 0, 1},
-      WriteBlocking{outputs[3], 5},
+      WriteBlocking{SignalRef::direct(outputs[3]), 5},
       Binary{BinaryOperator::modulo_unsigned, 6, 0, 1},
-      WriteBlocking{outputs[4], 6},
+      WriteBlocking{SignalRef::direct(outputs[4]), 6},
       LoadConstant{
           7,
           PackedLogic4::from_msb_string(
               "X" + std::string(64, '0'))},
       Binary{BinaryOperator::add_unsigned, 8, 7, 1},
-      WriteBlocking{outputs[5], 8},
+      WriteBlocking{SignalRef::direct(outputs[5]), 8},
       LoadConstant{9, PackedLogic4(65, Logic4::zero)},
       Binary{BinaryOperator::divide_unsigned, 10, 0, 9},
-      WriteBlocking{outputs[6], 10},
+      WriteBlocking{SignalRef::direct(outputs[6]), 10},
       LoadConstant{
           11,
           PackedLogic4::from_msb_string(
@@ -3170,9 +3170,9 @@ void test_simir_wide_unsigned_arithmetic() {
           PackedLogic4::from_msb_string(
               std::string(62, '0') + "100")},
       Binary{BinaryOperator::power_unsigned, 13, 11, 12},
-      WriteBlocking{outputs[7], 13},
+      WriteBlocking{SignalRef::direct(outputs[7]), 13},
       Binary{BinaryOperator::power_unsigned, 14, 7, 12},
-      WriteBlocking{outputs[8], 14},
+      WriteBlocking{SignalRef::direct(outputs[8]), 14},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -3254,54 +3254,54 @@ void test_simir_wide_signed_arithmetic() {
       LoadConstant{0, signed_value(-5, 65)},
       LoadConstant{1, signed_value(3, 65)},
       Binary{BinaryOperator::add_signed, 2, 0, 1},
-      WriteBlocking{outputs[0], 2},
+      WriteBlocking{SignalRef::direct(outputs[0]), 2},
       Binary{BinaryOperator::subtract_signed, 3, 0, 1},
-      WriteBlocking{outputs[1], 3},
+      WriteBlocking{SignalRef::direct(outputs[1]), 3},
       Binary{BinaryOperator::multiply_signed, 4, 0, 1},
-      WriteBlocking{outputs[2], 4},
+      WriteBlocking{SignalRef::direct(outputs[2]), 4},
       Binary{BinaryOperator::divide_signed, 5, 0, 1},
-      WriteBlocking{outputs[3], 5},
+      WriteBlocking{SignalRef::direct(outputs[3]), 5},
       Binary{BinaryOperator::remainder_signed, 6, 0, 1},
-      WriteBlocking{outputs[4], 6},
+      WriteBlocking{SignalRef::direct(outputs[4]), 6},
       Binary{BinaryOperator::modulo_signed, 7, 0, 1},
-      WriteBlocking{outputs[5], 7},
+      WriteBlocking{SignalRef::direct(outputs[5]), 7},
       Binary{BinaryOperator::less_signed, 8, 0, 1},
-      WriteBlocking{outputs[6], 8},
+      WriteBlocking{SignalRef::direct(outputs[6]), 8},
       Binary{BinaryOperator::greater_signed, 9, 0, 1},
-      WriteBlocking{outputs[7], 9},
+      WriteBlocking{SignalRef::direct(outputs[7]), 9},
       LoadConstant{10, std::move(minimum)},
       LoadConstant{11, signed_value(-1, 65)},
       Binary{BinaryOperator::divide_signed, 12, 10, 11},
-      WriteBlocking{outputs[8], 12},
+      WriteBlocking{SignalRef::direct(outputs[8]), 12},
       LoadConstant{13, std::move(unknown)},
       Binary{BinaryOperator::divide_signed, 14, 13, 1},
-      WriteBlocking{outputs[9], 14},
+      WriteBlocking{SignalRef::direct(outputs[9]), 14},
       LoadConstant{15, signed_value(5, 65)},
       LoadConstant{16, signed_value(-3, 65)},
       Binary{BinaryOperator::divide_signed, 17, 15, 16},
-      WriteBlocking{outputs[10], 17},
+      WriteBlocking{SignalRef::direct(outputs[10]), 17},
       Binary{BinaryOperator::remainder_signed, 18, 15, 16},
-      WriteBlocking{outputs[11], 18},
+      WriteBlocking{SignalRef::direct(outputs[11]), 18},
       Binary{BinaryOperator::modulo_signed, 19, 15, 16},
-      WriteBlocking{outputs[12], 19},
+      WriteBlocking{SignalRef::direct(outputs[12]), 19},
       Binary{BinaryOperator::divide_signed, 20, 0, 16},
-      WriteBlocking{outputs[13], 20},
+      WriteBlocking{SignalRef::direct(outputs[13]), 20},
       Binary{BinaryOperator::remainder_signed, 21, 0, 16},
-      WriteBlocking{outputs[14], 21},
+      WriteBlocking{SignalRef::direct(outputs[14]), 21},
       Binary{BinaryOperator::modulo_signed, 22, 0, 16},
-      WriteBlocking{outputs[15], 22},
+      WriteBlocking{SignalRef::direct(outputs[15]), 22},
       Binary{BinaryOperator::divide_signed, 27, 15, 1},
-      WriteBlocking{outputs[16], 27},
+      WriteBlocking{SignalRef::direct(outputs[16]), 27},
       Binary{BinaryOperator::remainder_signed, 28, 15, 1},
-      WriteBlocking{outputs[17], 28},
+      WriteBlocking{SignalRef::direct(outputs[17]), 28},
       Binary{BinaryOperator::modulo_signed, 29, 15, 1},
-      WriteBlocking{outputs[18], 29},
+      WriteBlocking{SignalRef::direct(outputs[18]), 29},
       LoadConstant{23, PackedLogic4(65, Logic4::zero)},
       Binary{BinaryOperator::divide_signed, 24, 15, 23},
-      WriteBlocking{outputs[19], 24},
+      WriteBlocking{SignalRef::direct(outputs[19]), 24},
       LoadConstant{25, std::move(high_z)},
       Binary{BinaryOperator::divide_signed, 26, 25, 1},
-      WriteBlocking{outputs[20], 26},
+      WriteBlocking{SignalRef::direct(outputs[20]), 26},
       Halt{},
   };
   (void)interpreter.add_process(std::move(process));
@@ -3399,7 +3399,7 @@ void test_simir_wide_signed_arithmetic() {
       division_process.operations.emplace_back(
           Binary { operations[index], destination, 0U, 1U });
       division_process.operations.emplace_back(
-          WriteBlocking { outputs[index], destination });
+          WriteBlocking { SignalRef::direct(outputs[index]), destination });
     }
     division_process.operations.emplace_back(Halt { });
     (void)division_interpreter.add_process(std::move(division_process));

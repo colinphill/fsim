@@ -303,8 +303,8 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             return std::nullopt;
         }
         SignalActual result;
-        result.signal = *binding->signal;
-        result.width = design_.signal_info_[*binding->signal].width;
+        result.signal = *hir_identity_signal(binding->signal, "vital");
+        result.width = design_.signal_info_[hir_signal_info_id(*binding->signal)].width;
         // The element an indexed or sliced name, or a record element name,
         // selects, as signal attributes of such a name find it (16.2.4,
         // hir_vhdl_signal_attribute_profile): the binding names the
@@ -469,7 +469,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         operation.delays = { static_time("testdelay", 4U, 0U), 0U };
         const auto test = signal_actual("testsignal", 2U);
         if (test) {
-            operation.test_signal = test->signal;
+            operation.test_signal = SignalRef::direct(test->signal);
             test_offset = test->offset;
             test_width = test->width;
             operation.test_selection = element_selection(test);
@@ -498,7 +498,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         const auto test = signal_actual("testsignal", 2U);
         const auto reference = signal_actual("refsignal", 5U);
         if (test) {
-            operation.test_signal = test->signal;
+            operation.test_signal = SignalRef::direct(test->signal);
             test_offset = test->offset;
             test_width = test->width;
             // The std_logic_vector overload (:10455-10610) names an element
@@ -517,7 +517,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             }
         }
         if (reference) {
-            operation.reference_signal = reference->signal;
+            operation.reference_signal = SignalRef::direct(reference->signal);
             operation.reference_offset
                 = static_cast<std::uint32_t>(reference->offset);
             if (reference->width != 1U) {
@@ -582,13 +582,13 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         const auto signal1 = signal_actual("signal1", 2U);
         const auto signal2 = signal_actual("signal2", 5U);
         if (signal1) {
-            operation.test_signal = signal1->signal;
+            operation.test_signal = SignalRef::direct(signal1->signal);
             test_offset = signal1->offset;
             test_width = signal1->width;
             operation.test_selection = element_selection(signal1);
         }
         if (signal2) {
-            operation.reference_signal = signal2->signal;
+            operation.reference_signal = SignalRef::direct(signal2->signal);
             operation.reference_offset
                 = static_cast<std::uint32_t>(signal2->offset);
             operation.reference_selection = element_selection(signal2);
@@ -631,7 +631,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
                     statement_span);
                 valid = false;
             } else {
-                operation.trigger_signal = trigger->signal;
+                operation.trigger_signal = SignalRef::direct(trigger->signal);
                 operation.trigger_selection = element_selection(trigger);
             }
         }

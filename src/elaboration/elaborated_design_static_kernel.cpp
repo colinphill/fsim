@@ -1063,7 +1063,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                           return std::is_same_v<T, ReadSimulationTime> ? nullptr
                                                                        : "signal";
                       } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
-                          return !self(self, value.callee, vhdl) ? "callee" : nullptr;
+                          // (A contextual callee: hosted, as above.)
+                          return !value.signals.empty() ? "contextual_callee"
+                              : !self(self, value.callee, vhdl) ? "callee" : nullptr;
                       } else {
                           return nullptr;
                       }
@@ -2025,11 +2027,15 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     failed_reason = "operation";
                     break;
                 }
+                // A contextual program (signal slots, REPLAN R3) is hosted
+                // until the kernel addresses signals through a binding.
                 if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
                     invoke != nullptr
-                    && !subprogram_supported(invoke->callee, false)) {
+                    && (!invoke->signals.empty()
+                        || !subprogram_supported(invoke->callee, false))) {
                     supported = false;
-                    failed_reason = "invoked_subprogram";
+                    failed_reason = invoke->signals.empty()
+                        ? "invoked_subprogram" : "invoked_contextual_subprogram";
                     break;
                 }
                 if (branch_target_outside(operation, count)) {
@@ -2319,11 +2325,15 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     failed_reason = "operation";
                     break;
                 }
+                // A contextual program (signal slots, REPLAN R3) is hosted
+                // until the kernel addresses signals through a binding.
                 if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
                     invoke != nullptr
-                    && !subprogram_supported(invoke->callee, true)) {
+                    && (!invoke->signals.empty()
+                        || !subprogram_supported(invoke->callee, true))) {
                     supported = false;
-                    failed_reason = "invoked_subprogram";
+                    failed_reason = invoke->signals.empty()
+                        ? "invoked_subprogram" : "invoked_contextual_subprogram";
                     break;
                 }
                 if (branch_target_outside(operation, count)) {

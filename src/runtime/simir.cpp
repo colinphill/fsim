@@ -279,16 +279,21 @@ namespace {
 template <typename Mapper>
 void remap_program_signals(Operation& operation, Mapper&& mapper)
 {
+    // A slot operand is rebound per activation, never renamed
+    // (rewrite_signal leaves it).
+    const auto remap = [&](SignalRef& ref) {
+        rewrite_signal(ref, [&](SignalId& signal) { signal = mapper(signal); });
+    };
     visit_operation(
         [&](auto& value) {
             using Type = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<Type, ReadSignal>) {
-                value.signal = mapper(value.signal.id());
+                remap(value.signal);
                 if (value.clock) {
-                    value.clock = mapper(value.clock->id());
+                    remap(*value.clock);
                 }
                 if (value.gate) {
-                    value.gate = mapper(value.gate->id());
+                    remap(*value.gate);
                 }
             } else if constexpr (
                 std::is_same_v<Type, WriteBlocking>
@@ -298,7 +303,7 @@ void remap_program_signals(Operation& operation, Mapper&& mapper)
                 || std::is_same_v<Type, WriteUpdateSlice>
                 || std::is_same_v<Type, WriteProjectedSlice>
                 || std::is_same_v<Type, WriteUpdateDynamicPartSlice>) {
-                value.signal = mapper(value.signal.id());
+                remap(value.signal);
             }
         },
         operation);

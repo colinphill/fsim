@@ -240,7 +240,7 @@ ElaboratedDesignState make_alias_validation_state()
         fsim::runtime::simir::LoadConstant {
             0U, fsim::runtime::PackedLogic4 { 4U,
                 fsim::runtime::Logic4::zero } },
-        fsim::runtime::simir::WriteUpdate { first, 0U,
+        fsim::runtime::simir::WriteUpdate { fsim::runtime::simir::SignalRef::direct(first), 0U,
             fsim::runtime::simir::SignalUpdateDomain::systemverilog_active },
         fsim::runtime::simir::Halt { }
     };

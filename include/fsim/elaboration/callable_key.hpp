@@ -153,6 +153,32 @@ public:
         return static_cast<std::size_t>(state);
     }
 
+    // The key with each part's values passed through map(part, position,
+    // value): a part's value that names a signal by identity becomes its
+    // shape (Lowerer::hir_shared_subprogram_key, REPLAN R3).
+    template <typename Map>
+    [[nodiscard]] CallableKey with_values_mapped(Map&& map) const
+    {
+        CallableKey result;
+        result.identifiers_ = identifiers_;
+        result.words_.reserve(words_.size());
+        for (std::size_t index { }; index < words_.size();) {
+            const auto word = words_[index++];
+            result.words_.push_back(word);
+            const auto part = static_cast<Part>(word & 0xffU);
+            const auto count = static_cast<std::size_t>(word >> 8U);
+            for (std::size_t value { }; value < count && index < words_.size();
+                 ++value) {
+                result.words_.push_back(map(part, value, words_[index++]));
+            }
+            if (count == 0U && index < words_.size()
+                && words_[index] == identifier_marker) {
+                result.words_.push_back(words_[index++]);
+            }
+        }
+        return result;
+    }
+
     // The parts in readable form, for trace output only.
     [[nodiscard]] std::string debug_text() const
     {

@@ -233,11 +233,11 @@ OperationList ProcessStartupWriteBank::materialize_operations() const
         = constant_copy ? constant_copy->destination : 0U;
     if (slice) {
         operations.emplace_back(WriteUpdateSlice {
-            signal, write_source, offset, update_domain
+            SignalRef::direct(signal), write_source, offset, update_domain
         });
     } else {
         operations.emplace_back(WriteUpdate {
-            signal, write_source, update_domain
+            SignalRef::direct(signal), write_source, update_domain
         });
     }
     operations.emplace_back(Halt { });
@@ -332,11 +332,11 @@ const OperationList& ProcessStartupWriteBank::operations() const
             if (slice) {
                 instance.replace(write_index,
                     WriteUpdateSlice {
-                        signal, write_source, offset, update_domain
+                        SignalRef::direct(signal), write_source, offset, update_domain
                     });
             } else {
                 instance.replace(write_index,
-                    WriteUpdate { signal, write_source, update_domain });
+                    WriteUpdate { SignalRef::direct(signal), write_source, update_domain });
             }
             candidate = std::make_shared<const OperationList>(
                 std::move(instance));

@@ -2589,7 +2589,7 @@ void Interpreter::Impl::handle_boundary(
         dynamic_wait.dynamic_sensitivity.clear();
         dynamic_wait.dynamic_sensitivity.reserve(wait->signals.size());
         for (std::size_t index = 0; index < wait->signals.size(); ++index) {
-            const auto source_signal = wait->signals[index].id();
+            const auto source_signal = signal_of(process, wait->signals[index]);
             const auto& source = get_signal(source_signal);
             const auto identity = source.event_variable
                 ? event_identities.at(source_signal)
@@ -2825,7 +2825,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalEvent>(&operation);
         event && event->selection) {
         const auto* selected = find_signal_selection_history(
-            event->signal.id(), *event->selection);
+            signal_of(process, event->signal), *event->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2844,7 +2844,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalLastEvent>(&operation);
         last_event && last_event->selection) {
         const auto* selected = find_signal_selection_history(
-            last_event->signal.id(), *last_event->selection);
+            signal_of(process, last_event->signal), *last_event->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2861,7 +2861,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalActive>(&operation);
         active && active->selection) {
         const auto* selected = find_signal_selection_history(
-            active->signal.id(), *active->selection);
+            signal_of(process, active->signal), *active->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2881,7 +2881,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalLastActive>(&operation);
         last_active && last_active->selection) {
         const auto* selected = find_signal_selection_history(
-            last_active->signal.id(), *last_active->selection);
+            signal_of(process, last_active->signal), *last_active->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2903,10 +2903,10 @@ void Interpreter::Impl::handle_boundary(
     }
     if (const auto* last_value
         = operation_get_if<SignalLastValue>(&operation)) {
-        (void)get_signal(last_value->signal.id());
+        (void)get_signal(signal_of(process, last_value->signal));
         const auto* selected = last_value->selection
             ? find_signal_selection_history(
-                  last_value->signal.id(), *last_value->selection)
+                  signal_of(process, last_value->signal), *last_value->selection)
             : nullptr;
         if (last_value->selection && selected == nullptr) {
             process.pc = instruction;
@@ -2917,7 +2917,7 @@ void Interpreter::Impl::handle_boundary(
             process, last_value->destination,
             selected != nullptr
                 ? selected->last_value
-                : signal_last_values[last_value->signal.id()]);
+                : signal_last_values[signal_of(process, last_value->signal)]);
         return;
     }
     if (const auto* driving_value
@@ -2956,9 +2956,9 @@ void Interpreter::Impl::handle_boundary(
     if (const auto* strength
         = fsim::runtime::simir::operation_get_if<
             SignalStrengthText>(&operation)) {
-        (void)get_signal(strength->signal.id());
+        (void)get_signal(signal_of(process, strength->signal));
         auto text = signal_strength_text(
-            strength->signal.id(), strength->offset, strength->width);
+            signal_of(process, strength->signal), strength->offset, strength->width);
         if (process.executor) {
             process.executor->write_string_register(
                 strength->destination, text);

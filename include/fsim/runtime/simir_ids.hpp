@@ -56,20 +56,15 @@ public:
     enum class Kind : std::uint8_t { direct, slot };
 
     constexpr SignalRef() noexcept = default;
-    // A design signal is a direct operand. Exactly a SignalId: a constrained
-    // template so that field reflection (boost::pfr's any-type converter)
-    // sees only the copy constructor.
-    template <typename Signal>
-        requires std::same_as<Signal, SignalId>
-    // NOLINTNEXTLINE(google-explicit-constructor)
-    constexpr SignalRef(const Signal signal) noexcept
-        : value_(signal)
-    {
-    }
 
+    /// A design signal as a direct operand. The only way to make one from a
+    /// SignalId (no implicit conversion, owner 12-06): every producer states
+    /// that it names a design signal, never a slot.
     [[nodiscard]] static constexpr SignalRef direct(const SignalId signal) noexcept
     {
-        return SignalRef { signal };
+        SignalRef ref;
+        ref.value_ = signal;
+        return ref;
     }
 
     [[nodiscard]] static constexpr SignalRef slot(const SignalSlot slot) noexcept
@@ -97,6 +92,20 @@ public:
         return value_;
     }
 
+    /// The tagged word (keys, hashes): equal words denote equal operands.
+    [[nodiscard]] constexpr std::uint32_t word() const noexcept
+    {
+        return value_;
+    }
+    /// The operand a word() denotes (a key's value read back).
+    [[nodiscard]] static constexpr SignalRef from_word(
+        const std::uint32_t word) noexcept
+    {
+        SignalRef ref;
+        ref.value_ = word;
+        return ref;
+    }
+
     /// The slot of a contextual body's operand.
     [[nodiscard]] constexpr SignalSlot slot_index() const noexcept
     {
@@ -115,13 +124,10 @@ public:
         requires std::same_as<Signal, SignalId>
     friend auto operator<=>(SignalRef, Signal) = delete;
 
-    // The artifact codec stores a design signal as before (the wire form of a
-    // SignalId); a slot is not persisted until contextual bodies are (R3
-    // step 5 / R8, with a schema bump): writing one is fatal; a stored word
-    // (below 2^31) reads back as the same design signal.
+    // The codecs store the tagged word: a design signal has the wire form of
+    // a SignalId, a slot (a contextual program's operand) its tag bit.
     friend auto archive_fields(const SignalRef& ref)
     {
-        static_cast<void>(ref.id());
         return std::tie(ref.value_);
     }
     friend auto archive_fields(SignalRef& ref)
@@ -155,7 +161,12 @@ struct DebugFrameProgram {
 [[nodiscard]] inline std::vector<SignalRef> direct_signal_refs(
     const std::span<const SignalId> signals)
 {
-    return { signals.begin(), signals.end() };
+    std::vector<SignalRef> refs;
+    refs.reserve(signals.size());
+    for (const auto signal : signals) {
+        refs.push_back(SignalRef::direct(signal));
+    }
+    return refs;
 }
 
 /// The design signals of a direct body's operand list (`id()` of each).
@@ -171,13 +182,20 @@ template <typename Refs>
 template <typename Rewrite>
 auto rewrite_signal(SignalRef& ref, Rewrite&& rewrite)
 {
-    SignalId signal = ref.id();
     if constexpr (std::is_void_v<std::invoke_result_t<Rewrite&, SignalId&>>) {
+        if (ref.is_slot()) {
+            return;
+        }
+        SignalId signal = ref.id();
         rewrite(signal);
-        ref = signal;
+        ref = SignalRef::direct(signal);
     } else {
+        if (ref.is_slot()) {
+            return std::invoke_result_t<Rewrite&, SignalId&> { true };
+        }
+        SignalId signal = ref.id();
         auto result = rewrite(signal);
-        ref = signal;
+        ref = SignalRef::direct(signal);
         return result;
     }
 }

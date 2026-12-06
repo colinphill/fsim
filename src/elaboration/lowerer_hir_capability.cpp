@@ -3368,11 +3368,11 @@ Lowerer::hir_vhdl_elaborated_slice_constant_element(
     const auto binding = hir_runtime_binding(
         *named, hir_process_scope_, false);
     if (!binding || !binding->signal || binding->signal_selection
-        || !read_only_signals_.contains(*binding->signal)
-        || *binding->signal >= design_.signals_.size()) {
+        || !hir_read_only_signal(*binding->signal)
+        || binding->signal->id() >= design_.signals_.size()) {
         return std::nullopt;
     }
-    const auto& value = design_.signals_[*binding->signal].initial_value;
+    const auto& value = design_.signals_[binding->signal->id()].initial_value;
     const auto count = static_cast<std::uint64_t>(high - low) + 1U;
     if (value.width() != count * *element_width) {
         return std::nullopt;
@@ -3460,11 +3460,11 @@ std::optional<std::int64_t> Lowerer::hir_vhdl_elaborated_constant_element(
     const auto binding = hir_runtime_binding(
         selection->declaration, hir_process_scope_, false);
     if (!binding || !binding->signal || binding->signal_selection
-        || !read_only_signals_.contains(*binding->signal)
-        || *binding->signal >= design_.signals_.size()) {
+        || !hir_read_only_signal(*binding->signal)
+        || binding->signal->id() >= design_.signals_.size()) {
         return std::nullopt;
     }
-    const auto& value = design_.signals_[*binding->signal].initial_value;
+    const auto& value = design_.signals_[binding->signal->id()].initial_value;
     if (value.width() != selection->root_width
         || selection->offset > value.width() - selection->width) {
         return std::nullopt;
@@ -5528,8 +5528,8 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
             : std::nullopt;
         const VhdlArrayMetadata* occurrence_array = nullptr;
         if (binding && binding->signal
-            && *binding->signal < design_.signal_info_.size()) {
-            occurrence_array = design_.signal_info_[*binding->signal]
+            && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()) {
+            occurrence_array = design_.signal_info_[hir_signal_info_id(*binding->signal)]
                                    .vhdl_array.get();
         }
         if (occurrence_array != nullptr
@@ -6155,10 +6155,10 @@ std::optional<bool> Lowerer::hir_vhdl_range_direction(
             const auto binding = hir_runtime_binding(
                 *prefix_declaration, process_scope, false);
             if (binding && binding->signal
-                && static_cast<std::size_t>(*binding->signal)
+                && static_cast<std::size_t>(hir_signal_info_id(*binding->signal))
                     < design_.signal_info_.size()) {
                 const auto& signal = design_.signal_info_[
-                    static_cast<std::size_t>(*binding->signal)];
+                    static_cast<std::size_t>(hir_signal_info_id(*binding->signal))];
                 if (signal.vhdl_array
                     && dimension
                         < signal.vhdl_array->dimensions.size()) {
@@ -11978,7 +11978,8 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             // Package variables are not local static storage. When their
             // declaration-specific materialization exists, return that exact
             // signal instead of falling through to a same-named module signal.
-            return package_signal ? package_signal : lexical->signal;
+            return package_signal ? package_signal
+                                  : hir_identity_signal(lexical->signal, "signal by name");
         }
         // A task or function called on another instance (`u.t()`, 23.8;
         // `ifc.t()`, 25.7) reads that instance's object, not a caller
@@ -11987,7 +11988,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             && *active_hir_callable_ < hir_callable_frames_.size()
             && !hir_callable_frames_[*active_hir_callable_]
                     .interface_receiver.empty()) {
-            return lexical->signal;
+            return hir_identity_signal(lexical->signal, "signal by name");
         }
     }
     const auto& name = expression->systemverilog->text;
@@ -13064,7 +13065,7 @@ Lowerer::hir_direct_signal_binding(
     result.domain = info.source_domain;
     result.signed_value = info.is_signed;
     result.integer_range = info.integer_range;
-    result.signal = *signal;
+    result.signal = runtime::simir::SignalRef::direct(*signal);
     const auto declaration = specialized_hir_unit_->find_declaration(
         result.declaration);
     if (declaration && declaration->systemverilog != nullptr
@@ -13367,7 +13368,9 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal(
         decided = true;
         const auto binding
             = hir_runtime_binding(*declaration, process_scope, false);
-        keyed = event_of(binding ? binding->signal : std::nullopt);
+        keyed = event_of(binding
+                ? hir_identity_signal(binding->signal, "event")
+                : std::nullopt);
     } else if (record != nullptr && receiver_components >= 2U) {
         decided = true;
         (void)hir_walk_occurrence_hierarchical_name(*record,
@@ -13494,10 +13497,10 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal_by_text(
             ? hir_runtime_binding(*declaration, process_scope, false)
             : std::nullopt;
         return binding && binding->signal
-                && *binding->signal < design_.signal_info_.size()
-                && design_.signal_info_[*binding->signal].systemverilog_builtin
+                && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()
+                && design_.signal_info_[hir_signal_info_id(*binding->signal)].systemverilog_builtin
                     == support::SystemVerilogBuiltinType::event
-            ? binding->signal
+            ? hir_identity_signal(binding->signal, "event")
             : std::nullopt;
     }
     if (resolution.status != semantic::CompiledResolutionStatus::not_found) {
@@ -14299,7 +14302,7 @@ Lowerer::hir_runtime_binding(
             if (const auto storage = hir_static_variable_signal(declaration_id)) {
                 result.kind = HirRuntimeBindingKind::signal;
                 result.local.reset();
-                result.signal = *storage;
+                result.signal = runtime::simir::SignalRef::direct(*storage);
                 result.name = design_.signal_info_[*storage].name;
             }
             return result;
@@ -14981,7 +14984,7 @@ Lowerer::hir_runtime_binding(
             return std::nullopt;
         }
         result.kind = HirRuntimeBindingKind::signal;
-        result.signal = *signal_id;
+        result.signal = runtime::simir::SignalRef::direct(*signal_id);
         result.name = design_.signal_info_[*signal_id].name;
         const auto& signal = design_.signal_info_[*signal_id];
         result.width = signal.width;
@@ -21198,10 +21201,10 @@ Lowerer::hir_vhdl_attribute_profile(
                     // its actual. Leave the profile unresolved for that pass.
                     return std::nullopt;
                 }
-                if (static_cast<std::size_t>(*binding->signal)
+                if (static_cast<std::size_t>(hir_signal_info_id(*binding->signal))
                         < design_.signal_info_.size()) {
                     const auto& actual = design_.signal_info_[
-                        static_cast<std::size_t>(*binding->signal)];
+                        static_cast<std::size_t>(hir_signal_info_id(*binding->signal))];
                     if (actual.vhdl_array
                         && index < actual.vhdl_array->dimensions.size()) {
                         const auto& actual_dimension
@@ -22393,7 +22396,7 @@ Lowerer::hir_vhdl_signal_attribute_profile(
         : std::nullopt;
     if (!binding || binding->kind != HirRuntimeBindingKind::signal
         || !binding->signal
-        || *binding->signal >= design_.signal_info_.size()) {
+        || hir_signal_info_id(*binding->signal) >= design_.signal_info_.size()) {
         return rejected(__LINE__);
     }
 
@@ -22418,7 +22421,7 @@ Lowerer::hir_vhdl_signal_attribute_profile(
     }
 
     HirVhdlSignalAttributeProfile result;
-    result.signal = *binding->signal;
+    result.signal = *hir_identity_signal(binding->signal, "signal attribute");
     if (hir_attribute_is(source, Attribute::driving_value)) {
         result.signal_declaration = binding->declaration;
         result.driving_process_scope = hir_vhdl_current_process_scope();
@@ -34255,9 +34258,9 @@ Lowerer::compute_hir_vhdl_array_selection(
     }
     const VhdlArrayMetadata* runtime_array = nullptr;
     if (!parent && !static_member_base && binding && binding->signal
-        && *binding->signal < design_.signal_info_.size()) {
+        && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()) {
         runtime_array
-            = design_.signal_info_[*binding->signal].vhdl_array.get();
+            = design_.signal_info_[hir_signal_info_id(*binding->signal)].vhdl_array.get();
     }
     // A port formal of a constrained subtype has its own index ranges
     // (IEEE 1076-2008 6.5.6.3), also when it is bound to the signal of its
@@ -36759,8 +36762,7 @@ bool Lowerer::can_lower_hir_expression(
                 && seed_binding && seed_binding->width >= 32U
                 && (seed_binding->kind == HirRuntimeBindingKind::local
                     || (seed_binding->signal
-                        && !read_only_signals_.contains(
-                            *seed_binding->signal)))
+                        && !hir_read_only_signal(*seed_binding->signal)))
                 && std::ranges::all_of(
                     std::span { source.operands }.subspan(1U),
                     integral_argument);
@@ -36851,7 +36853,7 @@ bool Lowerer::can_lower_hir_expression(
             supported = binding && binding->width == 64U
                 && (binding->kind == HirRuntimeBindingKind::local
                     || (binding->signal
-                        && !read_only_signals_.contains(*binding->signal)))
+                        && !hir_read_only_signal(*binding->signal)))
                 && hir_expression_width(
                        source.operands.front(), process_scope)
                     == std::optional<std::size_t> { 64U }

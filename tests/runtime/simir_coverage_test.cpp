@@ -588,14 +588,14 @@ void test_scheduling_domain_operation_sharing()
         = ProcessSchedulingDomain::systemverilog;
     representative.operations = {
         Operation { WriteUpdate {
-            0U, 0U, SignalUpdateDomain::systemverilog_active } }
+            SignalRef::direct(0U), 0U, SignalUpdateDomain::systemverilog_active } }
     };
     Process candidate;
     candidate.scheduling_domain
         = ProcessSchedulingDomain::systemverilog;
     candidate.operations = {
         Operation { WriteUpdate {
-            1U, 0U, SignalUpdateDomain::systemverilog_active } }
+            SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active } }
     };
 
     require(share_process_operations(
@@ -610,7 +610,7 @@ void test_scheduling_domain_operation_sharing()
         = ProcessSchedulingDomain::systemverilog;
     different_domain.operations = {
         Operation { WriteUpdate {
-            1U, 0U, SignalUpdateDomain::systemverilog_nba } }
+            SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_nba } }
     };
     require(!share_process_operations(
                 representative, different_domain, signals, nullptr),
@@ -619,7 +619,7 @@ void test_scheduling_domain_operation_sharing()
     Process generic_domain;
     generic_domain.operations = {
         Operation { WriteUpdate {
-            1U, 0U, SignalUpdateDomain::systemverilog_active } }
+            SignalRef::direct(1U), 0U, SignalUpdateDomain::systemverilog_active } }
     };
     require(!share_process_operations(
                 representative, generic_domain, signals, nullptr),

@@ -23,7 +23,7 @@ void check_binding_identity()
     Process registered;
     registered.id = 7U;
     registered.name = "registered_executor_body";
-    registered.operations = { ReadSignal { 0U, 1U }, Halt { } };
+    registered.operations = { ReadSignal { 0U, SignalRef::direct(1U) }, Halt { } };
     const ProcessExecutorProgramBinding binding {
         registered, registered, registered.id
     };
@@ -31,7 +31,7 @@ void check_binding_identity()
         "the exact body and revision match their binding");
 
     auto wrong_registered = registered;
-    wrong_registered.operations.replace(0U, ReadSignal { 0U, 2U });
+    wrong_registered.operations.replace(0U, ReadSignal { 0U, SignalRef::direct(2U) });
     require(!binding.matches_registered_program(
                 wrong_registered.id, wrong_registered),
         "a changed registered operation body and revision are rejected");
@@ -40,7 +40,7 @@ void check_binding_identity()
         "a binding is not accepted for another process identity");
 
     auto wrong_generated = registered;
-    wrong_generated.operations.replace(0U, ReadSignal { 0U, 2U });
+    wrong_generated.operations.replace(0U, ReadSignal { 0U, SignalRef::direct(2U) });
     const ProcessExecutorProgramBinding wrong_generated_binding {
         registered, wrong_generated, registered.id
     };

@@ -343,12 +343,12 @@ void check_pending_and_independent_history(const std::size_t width,
     observer.register_count = 3U;
     observer.operations = {
         WaitFor { 3U },
-        SignalLastValue { 0U, family.first },
-        SignalLastValue { 1U, family.second },
-        SignalLastValue { 2U, family.aggregate },
-        WriteBlocking { first_last, 0U },
-        WriteBlocking { second_last, 1U },
-        WriteBlocking { aggregate_last, 2U },
+        SignalLastValue { 0U, SignalRef::direct(family.first) },
+        SignalLastValue { 1U, SignalRef::direct(family.second) },
+        SignalLastValue { 2U, SignalRef::direct(family.aggregate) },
+        WriteBlocking { SignalRef::direct(first_last), 0U },
+        WriteBlocking { SignalRef::direct(second_last), 1U },
+        WriteBlocking { SignalRef::direct(aggregate_last), 2U },
         Halt { },
     };
     (void)family.interpreter.add_process(std::move(observer));
@@ -389,12 +389,12 @@ void check_reentrant_whole_family(const std::size_t width,
     observer.register_count = 3U;
     observer.operations = {
         WaitFor { 1U },
-        SignalLastValue { 0U, family.first },
-        SignalLastValue { 1U, family.second },
-        SignalLastValue { 2U, family.aggregate },
-        WriteBlocking { first_last, 0U },
-        WriteBlocking { second_last, 1U },
-        WriteBlocking { aggregate_last, 2U },
+        SignalLastValue { 0U, SignalRef::direct(family.first) },
+        SignalLastValue { 1U, SignalRef::direct(family.second) },
+        SignalLastValue { 2U, SignalRef::direct(family.aggregate) },
+        WriteBlocking { SignalRef::direct(first_last), 0U },
+        WriteBlocking { SignalRef::direct(second_last), 1U },
+        WriteBlocking { SignalRef::direct(aggregate_last), 2U },
         Halt { },
     };
     (void)family.interpreter.add_process(std::move(observer));
@@ -502,10 +502,10 @@ void check_transaction_waiters_for_whole_write(const std::size_t width)
         waiter.static_sensitivity = { { watched, EdgeKind::transaction } };
         waiter.operations = {
             WaitSensitivity { },
-            ReadSignal { 0U, counter },
+            ReadSignal { 0U, SignalRef::direct(counter) },
             LoadConstant { 1U, PackedLogic4::from_msb_string("01") },
             Binary { BinaryOperator::add_unsigned, 2U, 0U, 1U },
-            WriteBlocking { counter, 2U },
+            WriteBlocking { SignalRef::direct(counter), 2U },
             Jump { 0U },
         };
         (void)family.interpreter.add_process(std::move(waiter));

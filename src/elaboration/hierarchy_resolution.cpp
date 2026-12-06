@@ -1596,7 +1596,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
 
             if (const auto mapped = map_leaf_interval(
                     read->signal.id(), extract->offset, extract->width)) {
-                read->signal = mapped->first;
+                read->signal = SignalRef::direct(mapped->first);
                 extract->offset = mapped->second;
                 operation_changed[index] = true;
                 operation_changed[index + 1U] = true;
@@ -1723,11 +1723,11 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                     ? SignalUpdateDomain::systemverilog_nba
                     : SignalUpdateDomain::generic;
                 operations[index] = WriteUpdate {
-                    leaf, write->source, domain
+                    SignalRef::direct(leaf), write->source, domain
                 };
             } else {
                 operations[index] = WriteBlocking {
-                    leaf, write->source
+                    SignalRef::direct(leaf), write->source
                 };
             }
             operation_changed[index] = true;
@@ -1802,7 +1802,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                         census.slice_write_range_fallbacks);
                     return;
                 }
-                value.signal = mapped->first;
+                value.signal = SignalRef::direct(mapped->first);
                 value.offset = mapped->second;
                 remapped_regions[*region_index].signal = mapped->first;
                 remapped_regions[*region_index].offset = mapped->second;
@@ -3368,7 +3368,7 @@ void HierarchyBuilder::validate_process_drivers()
                 driver.operations.emplace_back(LoadConstant {
                     reg, value.extract_bits(bit, end - bit) });
                 driver.operations.emplace_back(WriteUpdateSlice {
-                    signal, reg, static_cast<std::uint32_t>(bit) });
+                    SignalRef::direct(signal), reg, static_cast<std::uint32_t>(bit) });
                 driver.driver_regions.push_back(Process::DriverRegion {
                     signal, static_cast<std::uint32_t>(bit),
                     static_cast<std::uint32_t>(end - bit), false });

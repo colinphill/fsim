@@ -64,7 +64,7 @@ fsim::elaboration::ElaboratedDesign make_drive_design(
     if (!omit_strong_region)
         strong.driver_regions = { { 1U, 0U, 2U, true } };
     strong.drive_strength = { StrengthRank::strong, StrengthRank::strong };
-    strong.operations = { ReadSignal { 0U, 0U }, WriteUpdate { 1U, 0U },
+    strong.operations = { ReadSignal { 0U, SignalRef::direct(0U) }, WriteUpdate { SignalRef::direct(1U), 0U },
         WaitSensitivity { }, Jump { 0U } };
     state.processes.push_back(std::move(strong));
 
@@ -76,7 +76,7 @@ fsim::elaboration::ElaboratedDesign make_drive_design(
     weak.drive_strength = { StrengthRank::weak, StrengthRank::weak };
     weak.operations = {
         LoadConstant { 0U, runtime::PackedLogic4::from_msb_string("00") },
-        WriteUpdate { 1U, 0U }, Halt { }
+        WriteUpdate { SignalRef::direct(1U), 0U }, Halt { }
     };
     state.processes.push_back(std::move(weak));
 
@@ -89,7 +89,7 @@ fsim::elaboration::ElaboratedDesign make_drive_design(
     mos.switch_source = 1U;
     mos.switch_target = 2U;
     mos.switch_width = 2U;
-    mos.operations = { ReadSignal { 0U, 1U }, WriteUpdate { 2U, 0U },
+    mos.operations = { ReadSignal { 0U, SignalRef::direct(1U) }, WriteUpdate { SignalRef::direct(2U), 0U },
         WaitSensitivity { }, Jump { 0U } };
     state.processes.push_back(std::move(mos));
 
@@ -287,9 +287,9 @@ RuntimeCapture run_forced_path(const std::string_view ones,
         static_cast<std::uint32_t>(zeros.size()), true } };
     stimulus.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string(ones) },
-        WriteUpdate { source, 0U }, WaitFor { 4U },
+        WriteUpdate { SignalRef::direct(source), 0U }, WaitFor { 4U },
         LoadConstant { 1U, PackedLogic4 { zeros.size(), Logic4::z } },
-        WriteUpdate { source, 1U }, Halt { }
+        WriteUpdate { SignalRef::direct(source), 1U }, Halt { }
     };
     (void)interpreter.add_process(std::move(stimulus));
 
@@ -302,8 +302,8 @@ RuntimeCapture run_forced_path(const std::string_view ones,
         static_cast<std::uint32_t>(zeros.size()), true } };
     strong.drive_strength = { StrengthRank::strong, StrengthRank::strong };
     strong.initialize = false;
-    strong.operations = { ReadSignal { 0U, source },
-        WriteUpdate { output, 0U }, WaitSensitivity { }, Jump { 0U } };
+    strong.operations = { ReadSignal { 0U, SignalRef::direct(source) },
+        WriteUpdate { SignalRef::direct(output), 0U }, WaitSensitivity { }, Jump { 0U } };
     (void)interpreter.add_process(std::move(strong));
 
     Process weak;
@@ -315,7 +315,7 @@ RuntimeCapture run_forced_path(const std::string_view ones,
     weak.drive_strength = { StrengthRank::weak, StrengthRank::weak };
     weak.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string(zeros) },
-        WriteUpdate { output, 0U }, Halt { }
+        WriteUpdate { SignalRef::direct(output), 0U }, Halt { }
     };
     (void)interpreter.add_process(std::move(weak));
 

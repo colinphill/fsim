@@ -1323,7 +1323,8 @@ endmodule
         if (read == nullptr) {
             continue;
         }
-        read->signal = right_zero->driver_regions.front().signal;
+        read->signal = fsim::runtime::simir::SignalRef::direct(
+            right_zero->driver_regions.front().signal);
         isolated_binding.operations.replace(index, std::move(operation));
         changed_read_index = index;
         changed_read_binding = true;

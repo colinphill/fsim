@@ -74,7 +74,7 @@ fsim::runtime::simir::Process delay_process()
     process.register_value_kinds.assign(7U, ValueKind::logic4);
     process.register_value_kinds[0] = ValueKind::logic9;
     process.driver_regions = { { 1U, 0U, 1U, true } };
-    process.operations.emplace_back(ReadSignal { 0U, 0U });
+    process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(0U) });
     const std::array<std::uint64_t, 6> delays { 3U, 5U, 0U, 0U, 0U, 0U };
     for (std::size_t index = 0; index < delays.size(); ++index) {
         process.operations.emplace_back(LoadConstant {
@@ -85,7 +85,7 @@ fsim::runtime::simir::Process delay_process()
     VitalDelay delay;
     delay.kind = VitalDelayKind::path;
     delay.shape = VitalDelayShape::delay01;
-    delay.output = 1U;
+    delay.output = SignalRef::direct(1U);
     delay.source = 0U;
     delay.default_delays = { 1U, 2U, 3U, 4U, 5U, 6U };
     delay.source_location = { "mystery.vhd", 50U, 3U };
@@ -108,8 +108,8 @@ fsim::runtime::simir::Process state_table_process()
         ValueKind::logic4,
         ValueKind::logic9,
     };
-    process.operations.emplace_back(ReadSignal { 0U, 0U });
-    process.operations.emplace_back(SignalLastValue { 1U, 0U });
+    process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(0U) });
+    process.operations.emplace_back(SignalLastValue { 1U, SignalRef::direct(0U) });
     process.operations.emplace_back(Binary {
         BinaryOperator::case_equal, 2U, 0U, 1U });
     process.operations.emplace_back(ConditionalSelect { 3U, 2U, 0U, 1U });

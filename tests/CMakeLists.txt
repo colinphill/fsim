@@ -10352,6 +10352,21 @@ set_tests_properties(fsim.application.vhdl-std-logic-textio PROPERTIES
   LABELS "application;vhdl;positive"
   TIMEOUT 600)
 
+# Contextual subprogram programs (REPLAN R3): a VHDL procedure with a signal
+# formal of mode in and a SystemVerilog function with a `const ref` formal,
+# on every engine with and without FSIM_SHARED_SUBPROGRAMS=1.
+add_test(
+  NAME fsim.application.contextual-subprograms
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/contextual_subprograms"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake"
+)
+set_tests_properties(fsim.application.contextual-subprograms PROPERTIES
+  LABELS "application;vhdl;systemverilog;positive"
+  TIMEOUT 600)
+
 # Application cases can create Tcl interpreters directly or launch the CLI
 # from a temporary working directory. Cover both Tcl's native initializer and
 # fsim's override; the separate installed/relocation tests must remain unseeded.

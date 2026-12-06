@@ -420,12 +420,12 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             return true;
         }
         data_width = data_binding->width;
-        data_signal = data_binding->signal;
+        data_signal = hir_identity_signal(data_binding->signal, "vital");
         if (data_width != 0U) {
             data_register = allocate_register(
                 data_width, frontend::ValueDomain::Logic9);
             process_.operations.emplace_back(
-                ReadSignal { *data_register, *data_signal });
+                ReadSignal { *data_register, SignalRef::direct(*data_signal) });
         }
         record_implicit_signal_dependency(*data_signal);
     }
@@ -478,7 +478,7 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         previous_register = allocate_register(
             data_width, frontend::ValueDomain::Logic9);
         process_.operations.emplace_back(
-            SignalLastValue { *previous_register, *data_signal });
+            SignalLastValue { *previous_register, SignalRef::direct(*data_signal) });
     }
     if (!valid) {
         return true;

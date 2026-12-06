@@ -4440,14 +4440,14 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         program.register_value_kinds.assign(
             program.register_count, ValueKind::logic4);
         if (stable) {
-            program.operations.emplace_back(SignalEvent { 0U, source });
+            program.operations.emplace_back(SignalEvent { 0U, SignalRef::direct(source) });
         } else {
-            program.operations.emplace_back(SignalActive { 0U, source });
+            program.operations.emplace_back(SignalActive { 0U, SignalRef::direct(source) });
         }
         program.operations.emplace_back(UnaryNot { 1U, 0U });
         RegisterId output = 1U;
         if (duration != 0U) {
-            program.operations.emplace_back(ReadSignal { 2U, *trigger });
+            program.operations.emplace_back(ReadSignal { 2U, SignalRef::direct(*trigger) });
             program.operations.emplace_back(Binary {
                 BinaryOperator::bit_and, 3U, 2U, 1U });
             output = 3U;
@@ -4480,7 +4480,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         program.initialize = false;
         program.register_count = 4U;
         program.register_value_kinds.assign(4U, ValueKind::logic4);
-        SignalActive active { 0U, source };
+        SignalActive active { 0U, SignalRef::direct(source) };
         if (element) {
             active.selection = runtime::simir::SignalSelection {
                 static_cast<std::uint32_t>(element->offset),
@@ -4488,7 +4488,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
             };
         }
         program.operations.emplace_back(std::move(active));
-        program.operations.emplace_back(ReadSignal { 1U, derived });
+        program.operations.emplace_back(ReadSignal { 1U, SignalRef::direct(derived) });
         program.operations.emplace_back(UnaryNot { 2U, 1U });
         program.operations.emplace_back(ConditionalSelect { 3U, 0U, 2U, 1U });
         program.operations.emplace_back(Halt { });
@@ -4534,10 +4534,10 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         // source, when S'STABLE(0) or S'QUIET(0) returns to TRUE.
         driver.register_count = 2U;
         driver.register_value_kinds.assign(2U, ValueKind::logic4);
-        driver.operations.emplace_back(ReadSignal { 0U, derived });
+        driver.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(derived) });
         driver.operations.emplace_back(UnaryNot { 1U, 0U });
         driver.operations.emplace_back(WriteProjected {
-            derived,
+            SignalRef::direct(derived),
             1U,
             0U,
             0U,
@@ -4547,9 +4547,9 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         driver.register_count = 1U;
         driver.register_value_kinds.push_back(
             design_.signals_[source].value_kind);
-        driver.operations.emplace_back(ReadSignal { 0U, source });
+        driver.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(source) });
         driver.operations.emplace_back(WriteProjected {
-            derived,
+            SignalRef::direct(derived),
             0U,
             duration,
             0U,
@@ -4563,7 +4563,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         driver.operations.emplace_back(LoadConstant {
             1U, PackedLogic4(1U, Logic4::one) });
         driver.operations.emplace_back(WriteProjectedWaveform {
-            derived,
+            SignalRef::direct(derived),
             { { 0U, 0U, std::nullopt, 0U },
                 { 1U, duration, std::nullopt, 0U } },
             0U,
@@ -4761,7 +4761,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const HirRuntimeBinding& binding)
             -> std::optional<HirConstantSelection> {
             if (binding.kind != HirRuntimeBindingKind::signal
-                || !binding.signal || *binding.signal != attribute->signal
+                || !binding.signal
+                || hir_identity_signal(binding.signal, "signal attribute")
+                    != std::optional { attribute->signal }
                 || binding.declaration != declaration) {
                 return std::nullopt;
             }
@@ -5009,7 +5011,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             selected_delayed_value ? attribute->storage_domain
                                    : attribute->domain);
         process_.operations.emplace_back(ReadSignal {
-            destination, *derived });
+            destination, SignalRef::direct(*derived) });
         return selected_delayed_value
             ? select_signal_value(destination)
             : std::optional { resize(destination) };
@@ -5028,7 +5030,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const auto destination = allocate_register(
                 1U, frontend::ValueDomain::Boolean);
             process_.operations.emplace_back(SignalEvent {
-                destination, *derived });
+                destination, SignalRef::direct(*derived) });
             return resize(destination);
         }
         // S'STABLE(0) is FALSE exactly in a cycle with an event on S (and
@@ -5049,17 +5051,17 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto current = allocate_register(
             1U, frontend::ValueDomain::Boolean);
         if (stable) {
-            SignalEvent operation { current, attribute->signal };
+            SignalEvent operation { current, SignalRef::direct(attribute->signal) };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         } else {
-            SignalActive operation { current, attribute->signal };
+            SignalActive operation { current, SignalRef::direct(attribute->signal) };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         }
         const auto previous = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        process_.operations.emplace_back(SignalEvent { previous, *settle });
+        process_.operations.emplace_back(SignalEvent { previous, SignalRef::direct(*settle) });
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
         process_.operations.emplace_back(Binary {
@@ -5070,7 +5072,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::event: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalEvent operation { destination, attribute->signal };
+        SignalEvent operation { destination, SignalRef::direct(attribute->signal) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         if (attribute->element && !runtime_selection) {
@@ -5087,7 +5089,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const auto destination = allocate_register(
                 attribute->width, attribute->domain);
             SignalLastValue operation {
-                destination, attribute->signal
+                destination, SignalRef::direct(attribute->signal)
             };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
@@ -5112,7 +5114,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
                 offset != 0U; offset -= *element_width) {
                 const auto element = allocate_register(
                     *element_width, attribute->storage_domain);
-                SignalLastValue operation { element, attribute->signal };
+                SignalLastValue operation { element, SignalRef::direct(attribute->signal) };
                 operation.selection = runtime::simir::SignalSelection {
                     static_cast<std::uint32_t>(offset - *element_width),
                     static_cast<std::uint32_t>(*element_width),
@@ -5133,13 +5135,13 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto destination = allocate_register(
             attribute->storage_width, attribute->storage_domain);
         process_.operations.emplace_back(SignalLastValue {
-            destination, attribute->signal });
+            destination, SignalRef::direct(attribute->signal) });
         return select_signal_value(destination);
     }
     case HirVhdlSignalAttributeKind::last_event: {
         const auto destination = allocate_register(
             64U, frontend::ValueDomain::Bit2);
-        SignalLastEvent operation { destination, attribute->signal };
+        SignalLastEvent operation { destination, SignalRef::direct(attribute->signal) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5147,7 +5149,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::last_active: {
         const auto destination = allocate_register(
             64U, frontend::ValueDomain::Bit2);
-        SignalLastActive operation { destination, attribute->signal };
+        SignalLastActive operation { destination, SignalRef::direct(attribute->signal) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5155,7 +5157,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::driving: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalDriving operation { destination, attribute->signal };
+        SignalDriving operation { destination, SignalRef::direct(attribute->signal) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5165,7 +5167,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const auto destination = allocate_register(
                 attribute->width, attribute->domain);
             SignalDrivingValue operation {
-                destination, attribute->signal
+                destination, SignalRef::direct(attribute->signal)
             };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
@@ -5174,7 +5176,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto destination = allocate_register(
             attribute->storage_width, attribute->storage_domain);
         process_.operations.emplace_back(SignalDrivingValue {
-            destination, attribute->signal });
+            destination, SignalRef::direct(attribute->signal) });
         return select_signal_value(destination);
     }
     case HirVhdlSignalAttributeKind::stable:
@@ -5194,11 +5196,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const auto changed = allocate_register(
                 1U, frontend::ValueDomain::Boolean);
             if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
-                SignalEvent operation { changed, attribute->signal };
+                SignalEvent operation { changed, SignalRef::direct(attribute->signal) };
                 operation.selection = runtime_selection;
                 process_.operations.emplace_back(std::move(operation));
             } else {
-                SignalActive operation { changed, attribute->signal };
+                SignalActive operation { changed, SignalRef::direct(attribute->signal) };
                 operation.selection = runtime_selection;
                 process_.operations.emplace_back(std::move(operation));
             }
@@ -5236,11 +5238,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto changed = allocate_register(
             1U, frontend::ValueDomain::Boolean);
         if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
-            SignalEvent operation { changed, attribute->signal };
+            SignalEvent operation { changed, SignalRef::direct(attribute->signal) };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         } else {
-            SignalActive operation { changed, attribute->signal };
+            SignalActive operation { changed, SignalRef::direct(attribute->signal) };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         }
@@ -5253,7 +5255,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::active: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalActive operation { destination, attribute->signal };
+        SignalActive operation { destination, SignalRef::direct(attribute->signal) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -14982,8 +14984,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
                 const auto binding = hir_runtime_binding(
                     *prefix_declaration, hir_process_scope_, false);
                 const auto actual = binding && binding->signal
-                        && *binding->signal < design_.signal_info_.size()
-                    ? &design_.signal_info_[*binding->signal]
+                        && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()
+                    ? &design_.signal_info_[hir_signal_info_id(*binding->signal)]
                     : nullptr;
                 const auto* dimensions = actual && actual->vhdl_array
                     ? &actual->vhdl_array->dimensions
@@ -16336,13 +16338,13 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_read(
             const auto whole = allocate_register(
                 design_.signal_info_[signal].width, member.domain);
             process_.operations.emplace_back(ReadSignal {
-                whole, signal, SignalReadKind::current });
+                whole, SignalRef::direct(signal), SignalReadKind::current });
             process_.operations.emplace_back(Extract { value, whole,
                 *member.select_offset,
                 static_cast<std::uint32_t>(member.width) });
         } else {
             process_.operations.emplace_back(ReadSignal {
-                value, signal, SignalReadKind::current });
+                value, SignalRef::direct(signal), SignalReadKind::current });
         }
         record_implicit_signal_dependency(signal);
         const auto next = allocate_register(member.width, member.domain);
@@ -16493,7 +16495,7 @@ Lowerer::lower_hir_virtual_interface_member_handle_value(
     if (member.handle_signal) {
         const auto handle = allocate_register(64U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(ReadSignal {
-            handle, *member.handle_signal, SignalReadKind::current });
+            handle, SignalRef::direct(*member.handle_signal), SignalReadKind::current });
         record_implicit_signal_dependency(*member.handle_signal);
         return handle;
     }
@@ -17973,7 +17975,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     hir_source_span(triggered->systemverilog->source),
                     [&](const SignalId event) {
                         process_.operations.emplace_back(
-                            EventTriggered { destination, event });
+                            EventTriggered { destination, SignalRef::direct(event) });
                         return true;
                     },
                     std::move(element))) {
@@ -18048,7 +18050,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             if (const auto* read
                 = operation_get_if<ReadSignal>(&process_.operations[index])) {
                 auto replacement = *read;
-                replacement.signal = *delayed;
+                replacement.signal = SignalRef::direct(*delayed);
                 process_.operations[index] = std::move(replacement);
             }
         }
@@ -18332,7 +18334,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 ? frontend::ValueDomain::Bit2
                 : frontend::ValueDomain::Logic4);
         process_.operations.emplace_back(ReadSignal {
-            whole, member->signal, SignalReadKind::current });
+            whole, SignalRef::direct(member->signal), SignalReadKind::current });
         // A member or select of a load port named hierarchically reads the
         // port's delayed copy there too (IEEE 1364-2005 16.2.4).
         if (hierarchical_last_found_
@@ -19451,7 +19453,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             info.width, info.source_domain);
         process_.operations.emplace_back(ReadSignal {
             destination,
-            *external_signal,
+            SignalRef::direct(*external_signal),
             sample_concurrent_assertion_reads_
                 ? SignalReadKind::sampled
                 : SignalReadKind::current,
@@ -19499,7 +19501,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             info.width, info.source_domain);
         process_.operations.emplace_back(ReadSignal {
             destination,
-            *signal,
+            SignalRef::direct(*signal),
             sample_concurrent_assertion_reads_
                 ? SignalReadKind::sampled
                 : SignalReadKind::current,
@@ -20954,12 +20956,14 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             result_width, result_domain);
         process_.operations.emplace_back(ReadSignal {
             destination,
-            *signal,
+            SignalRef::direct(*signal),
             kind,
             ticks,
-            clock,
+            clock ? std::optional<SignalRef> { SignalRef::direct(*clock) }
+                  : std::nullopt,
             clock_edge,
-            gate,
+            gate ? std::optional<SignalRef> { SignalRef::direct(*gate) }
+                 : std::nullopt,
         });
         if (sampled_property) {
             // The samples carry the presence bit above the value: a sample
@@ -20982,7 +20986,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto current = allocate_register(
                 value_width + 1U, result_domain);
             process_.operations.emplace_back(ReadSignal {
-                current, *signal, SignalReadKind::sampled });
+                current, SignalRef::direct(*signal), SignalReadKind::sampled });
             emit_sampled_property_presence_check(*sampled_property, current);
         }
         return destination;
@@ -21888,7 +21892,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 selected->width, element->domain);
             process_.operations.emplace_back(runtime::simir::ReadSignal {
                 destination,
-                selected->signal,
+                SignalRef::direct(selected->signal),
                 runtime::simir::SignalReadKind::current,
             });
             record_implicit_signal_dependency(
@@ -21904,7 +21908,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 extract->source_width, extract->domain);
             process_.operations.emplace_back(runtime::simir::ReadSignal {
                 source_register,
-                extract->signal,
+                SignalRef::direct(extract->signal),
                 runtime::simir::SignalReadKind::current,
             });
             const auto destination = allocate_register(
@@ -23815,7 +23819,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(EventTriggered {
-            destination, *event });
+            destination, SignalRef::direct(*event) });
         result = destination;
     } else if (expression->systemverilog != nullptr
         && (expression->systemverilog->kind
@@ -27818,7 +27822,7 @@ report(
             : std::nullopt;
         if (!seed_binding || seed_binding->width < 32U
             || (seed_binding->signal
-                && read_only_signals_.contains(*seed_binding->signal))) {
+                && hir_read_only_signal(*seed_binding->signal))) {
             report(
                 "FSIM-ELAB-SVRAND-008",
                 call.text
@@ -33166,7 +33170,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
             ? hir_runtime_binding(*root_declaration, hir_process_scope_, false)
             : std::nullopt;
         if (root_binding && root_binding->kind == HirRuntimeBindingKind::signal
-            && root_binding->signal == signal
+            && hir_identity_signal(root_binding->signal, "selection root")
+                == std::optional { signal }
             && root_binding->width == design_.signal_info_[signal].width
             && selection->offset <= root_binding->width
             && selection->width
@@ -33175,7 +33180,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
                 root_binding->width, root_binding->domain);
             process_.operations.emplace_back(ReadSignal {
                 current_storage,
-                signal,
+                SignalRef::direct(signal),
                 sample_concurrent_assertion_reads_
                     ? SignalReadKind::sampled
                     : SignalReadKind::current,
@@ -33192,7 +33197,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
                 root_binding->width, root_binding->domain);
             record_implicit_signal_dependency(signal);
             process_.operations.emplace_back(SignalLastValue {
-                previous_storage, signal });
+                previous_storage, SignalRef::direct(signal) });
             const auto previous = allocate_register(
                 *element_width, root_binding->domain);
             process_.operations.emplace_back(Extract {
@@ -33252,7 +33257,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
         design_.signal_info_[signal].width,
         register_domain(extract->source));
     record_implicit_signal_dependency(signal);
-    process_.operations.emplace_back(SignalLastValue { whole, signal });
+    process_.operations.emplace_back(SignalLastValue { whole, SignalRef::direct(signal) });
     const auto previous = allocate_register(
         width, register_domain(*current));
     process_.operations.emplace_back(
@@ -38591,9 +38596,9 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 if (actual_binding
                     && actual_binding->kind == HirRuntimeBindingKind::signal
                     && actual_binding->signal && actual_binding->width == 0U
-                    && *actual_binding->signal < design_.signal_info_.size()) {
+                    && hir_signal_info_id(*actual_binding->signal) < design_.signal_info_.size()) {
                     const auto* array
-                        = design_.signal_info_[*actual_binding->signal]
+                        = design_.signal_info_[hir_signal_info_id(*actual_binding->signal)]
                               .vhdl_array.get();
                     null_occurrence_range = array != nullptr
                         && array->dimensions.size() == 1U
@@ -39794,7 +39799,7 @@ Lowerer::capture_hir_packed_update_target(
         return std::nullopt;
     }
     if (binding->signal
-        && read_only_signals_.contains(*binding->signal)) {
+        && hir_read_only_signal(*binding->signal)) {
         return std::nullopt;
     }
 
@@ -41720,7 +41725,8 @@ bool Lowerer::lower_hir_packed_copy_out(
                     return false;
                 }
                 const bool delayed = *delays != TransitionDelays { };
-                initialize_delayed_net_driver(*update.binding.signal,
+                initialize_delayed_net_driver(
+                    *hir_identity_signal(update.binding.signal, "delayed net driver"),
                     update.destination_offset.value_or(0U), update.width,
                     delayed);
                 if (update.destination_offset) {
@@ -43313,7 +43319,7 @@ RegisterId Lowerer::lower_hir_sampled_class_property_read(
         : frontend::ValueDomain::Logic4;
     const auto sampled_word = allocate_register(value_width + 1U, domain);
     process_.operations.emplace_back(
-        ReadSignal { sampled_word, *sampled.signal, SignalReadKind::sampled });
+        ReadSignal { sampled_word, SignalRef::direct(*sampled.signal), SignalReadKind::sampled });
     emit_sampled_property_presence_check(sampled, sampled_word);
     const auto value = allocate_register(property.width, property.domain);
     process_.operations.emplace_back(

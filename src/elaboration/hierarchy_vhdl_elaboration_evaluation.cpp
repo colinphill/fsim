@@ -626,7 +626,8 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_vhdl_resolver_null_value(
         return std::nullopt;
     }
     const auto scratch = static_cast<SignalId>(design_.signals_.size());
-    program.operations.push_back(WriteBlocking { scratch, output });
+    program.operations.push_back(WriteBlocking {
+        SignalRef::direct(scratch), output });
     program.operations.push_back(Halt { });
     auto image = design_.signals_[signal];
     image.vhdl_resolver.reset();

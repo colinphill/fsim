@@ -172,7 +172,7 @@ std::optional<RegisterId> Lowerer::lower_hir_sva_call(
         // A disabled operand that is a signal is the directive's disable
         // net, which the engine watches between the ticks (16.12).
         if (const auto net = hir_direct_signal(call.operands[5])) {
-            operation.disable_signal = *net;
+            operation.disable_signal = SignalRef::direct(*net);
         }
         // The bounds, the local variables' witnesses, then (for a monitor
         // that also evaluates between its clock ticks) the wake bit, the
@@ -191,11 +191,11 @@ std::optional<RegisterId> Lowerer::lower_hir_sva_call(
             // start of a time step without a clock tick, and the abort net
             // whose changes make it do so (16.12.14); a literal names none.
             if (const auto wake = hir_direct_signal(call.operands[wake_at])) {
-                operation.wake_signal = *wake;
+                operation.wake_signal = SignalRef::direct(*wake);
             }
             if (const auto abort
                 = hir_direct_signal(call.operands[wake_at + 1U])) {
-                operation.abort_signal = *abort;
+                operation.abort_signal = SignalRef::direct(*abort);
             }
             const auto flags = hir_constant_integer(call.operands[wake_at + 2U]);
             if (!flags || *flags < 0 || *flags > 0xff) {

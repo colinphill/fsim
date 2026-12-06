@@ -1009,7 +1009,7 @@ Lowerer::lower_hir_synchronization_expression(
               const auto handle
                   = allocate_register(64U, frontend::ValueDomain::Bit2);
               process_.operations.emplace_back(
-                  ReadSignal { handle, *hierarchical->storage });
+                  ReadSignal { handle, SignalRef::direct(*hierarchical->storage) });
               return handle;
           }() }
         : lower_hir_expression(source.operands.front(), 64U,
@@ -1525,7 +1525,7 @@ std::optional<bool> Lowerer::lower_hir_hierarchical_synchronization_task(
     // The handle the declaring instance's variable holds.
     const auto receiver = allocate_register(64U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
-        runtime::simir::ReadSignal { receiver, *object->storage });
+        runtime::simir::ReadSignal { receiver, SignalRef::direct(*object->storage) });
     const auto attempt = lower_hir_synchronization_method(type, receiver,
         method, arguments, span, 0U, object->type_unit, object->type_scope);
     return attempt.handled ? std::optional { attempt.succeeded }

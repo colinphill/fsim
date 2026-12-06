@@ -1538,7 +1538,7 @@ void test_simir_containers()
             waiter.name = name;
             waiter.scheduling_domain = domain;
             waiter.operations = {
-                WaitOn { { signal } },
+                WaitOn { { SignalRef::direct(signal) } },
                 Display { std::string { name }, true },
                 Halt { },
             };
@@ -1568,7 +1568,7 @@ void test_simir_containers()
             LoadConstant { 1U, value(8U, 0xaaU) },
             WriteContainerObjectElement {
                 object, 0U, 1U, true, false, true,
-                transaction, std::nullopt, { }, { }
+                SignalRef::direct(transaction), std::nullopt, { }, { }
             },
             Halt { },
         };
@@ -1699,7 +1699,7 @@ void test_simir_containers()
         ReadContainerObject { 0U, element_net_object },
         LoadConstant { 0U, value(32U, 3U) },
         ContainerRead { 1U, 0U, 0U, true },
-        WriteBlocking { dynamic_element_observation, 1U },
+        WriteBlocking { SignalRef::direct(dynamic_element_observation), 1U },
         Halt { }
     };
     (void)element_nets.add_process(std::move(dynamic_element_reader));
@@ -2980,11 +2980,11 @@ void test_simir_containers()
     empty_queue_pop_process.operations = {
         ReadContainerObject { 0, empty_queue_object },
         PopContainer { 0, 0, true },
-        WriteBlocking { pop_front_value, 0 },
+        WriteBlocking { SignalRef::direct(pop_front_value), 0 },
         PopContainer { 0, 0, false },
-        WriteBlocking { pop_back_value, 0 },
+        WriteBlocking { SignalRef::direct(pop_back_value), 0 },
         ContainerSize { 1, 0 },
-        WriteBlocking { empty_queue_size, 1 },
+        WriteBlocking { SignalRef::direct(empty_queue_size), 1 },
         WriteContainerObject { empty_queue_object, 0, std::nullopt },
         Halt { }
     };
@@ -3020,7 +3020,7 @@ void test_simir_containers()
         LoadConstant { 1, value(32, 1) },
         PushContainer { 0, 0, false, 1 },
         ContainerSize { 2, 0 },
-        WriteBlocking { size_after_empty_insert, 2 },
+        WriteBlocking { SignalRef::direct(size_after_empty_insert), 2 },
         LoadConstant { 0, value(8, 0x11) },
         PushContainer { 0, 0, false },
         LoadConstant { 0, value(8, 0x22) },
@@ -3064,7 +3064,7 @@ void test_simir_containers()
         candidate.operations = {
             LoadConstant { 0, std::move(index) },
             ContainerRead { 1, 0, 0, true },
-            WriteBlocking { observed, 1 },
+            WriteBlocking { SignalRef::direct(observed), 1 },
             Halt { }
         };
         (void)candidate_interpreter.add_process(std::move(candidate));
@@ -3530,7 +3530,7 @@ void test_simir_resolved_driver_hook_maturity_and_reentrancy()
         first.register_count = 1U;
         first.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("0") },
-            WriteBlocking { signal, 0U },
+            WriteBlocking { SignalRef::direct(signal), 0U },
             Halt { }
         };
         const auto first_id = interpreter.add_process(std::move(first));
@@ -3544,7 +3544,7 @@ void test_simir_resolved_driver_hook_maturity_and_reentrancy()
         second.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("1") },
             WriteAfter {
-                signal, 0U, 2U, SignalUpdateDomain::systemverilog_nba
+                SignalRef::direct(signal), 0U, 2U, SignalUpdateDomain::systemverilog_nba
             },
             Halt { }
         };

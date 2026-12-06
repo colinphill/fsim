@@ -362,7 +362,8 @@ VitalWireSourcesResult apply_vital_wire_sources(ElaboratedDesignState& state,
                 for (const auto position : positions.at(writer)) {
                     auto operation = process.operations.expanded(position);
                     if (auto* const vital = operation_get_if<VitalDelay>(&operation)) {
-                        vital->wire.edit().mirrors.push_back(shadow);
+                        vital->wire.edit().mirrors.push_back(
+                            runtime::simir::SignalRef::direct(shadow));
                         process.operations.replace(position, std::move(operation));
                         continue;
                     }
@@ -401,7 +402,7 @@ VitalWireSourcesResult apply_vital_wire_sources(ElaboratedDesignState& state,
                     }
                 }
                 VitalWireSource wire_source;
-                wire_source.shadow = shadow;
+                wire_source.shadow = runtime::simir::SignalRef::direct(shadow);
                 for (std::size_t index = 0U; index < slots->size(); ++index) {
                     wire_source.delays[index] = (*slots)[index] < 0
                         ? SimulationTick { }

@@ -168,12 +168,12 @@ void test_simir_inertial_transition_writes() {
   pulse.register_count = 2;
   pulse.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
-      WriteInertial{output, 0, {5, 7, 9}},
+      WriteInertial{SignalRef::direct(output), 0, {5, 7, 9}},
       WaitFor{2},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
-      WriteInertial{output, 1, {5, 7, 9}},
+      WriteInertial{SignalRef::direct(output), 1, {5, 7, 9}},
       WaitFor{10},
-      WriteInertial{output, 0, {5, 7, 9}},
+      WriteInertial{SignalRef::direct(output), 0, {5, 7, 9}},
       WaitFor{6},
       Halt{},
   };
@@ -204,10 +204,10 @@ void test_simir_inertial_transition_writes() {
   rejected_pulse.register_count = 2;
   rejected_pulse.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
-      WriteInertial{rejected_output, 0, {5, 7, 9}},
+      WriteInertial{SignalRef::direct(rejected_output), 0, {5, 7, 9}},
       WaitFor{2},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
-      WriteInertial{rejected_output, 1, {5, 7, 9}},
+      WriteInertial{SignalRef::direct(rejected_output), 1, {5, 7, 9}},
       Halt{},
   };
   static_cast<void>(
@@ -230,10 +230,10 @@ void test_simir_inertial_transition_writes() {
   vector.register_count = 2;
   vector.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1Z00")},
-      WriteInertial{vector_output, 0, {5, 7, 3}},
+      WriteInertial{SignalRef::direct(vector_output), 0, {5, 7, 3}},
       WaitFor{4},
       LoadConstant{1, PackedLogic4::from_msb_string("11")},
-      WriteInertialSlice{vector_output, 1, 1, {2, 6, 8}},
+      WriteInertialSlice{SignalRef::direct(vector_output), 1, 1, {2, 6, 8}},
       WaitFor{3},
       Halt{},
   };
@@ -291,7 +291,7 @@ void test_simir_net_delay_writes() {
           static_cast<RegisterId>(index),
           PackedLogic4::from_msb_string(values[index].second)});
       writer.operations.emplace_back(WriteNetDelay{
-          output, static_cast<RegisterId>(index), std::nullopt,
+          SignalRef::direct(output), static_cast<RegisterId>(index), std::nullopt,
           table.values()});
     }
     writer.operations.emplace_back(Halt{});
@@ -351,9 +351,9 @@ void test_simir_projected_writes() {
   stable.register_count = 1;
   stable.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
-      WriteInertial{stable_output, 0, {5, 5, 5}},
+      WriteInertial{SignalRef::direct(stable_output), 0, {5, 5, 5}},
       WaitFor{2},
-      WriteInertial{stable_output, 0, {5, 5, 5}},
+      WriteInertial{SignalRef::direct(stable_output), 0, {5, 5, 5}},
       WaitFor{4},
       Halt{},
   };
@@ -382,7 +382,7 @@ void test_simir_projected_writes() {
   rejected.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
       WriteProjected{
-          default_output,
+          SignalRef::direct(default_output),
           0,
           5,
           5,
@@ -390,7 +390,7 @@ void test_simir_projected_writes() {
       WaitFor{2},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
       WriteProjected{
-          default_output,
+          SignalRef::direct(default_output),
           1,
           5,
           5,
@@ -420,7 +420,7 @@ void test_simir_projected_writes() {
         process.operations = {
             LoadConstant{0, PackedLogic4::from_msb_string("1")},
             WriteProjected{
-                output,
+                SignalRef::direct(output),
                 0,
                 5,
                 2,
@@ -428,7 +428,7 @@ void test_simir_projected_writes() {
             WaitFor{second_write_time},
             LoadConstant{1, PackedLogic4::from_msb_string("0")},
             WriteProjected{
-                output,
+                SignalRef::direct(output),
                 1,
                 5,
                 2,
@@ -467,7 +467,7 @@ void test_simir_projected_writes() {
   transported.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
       WriteProjected{
-          transport_output,
+          SignalRef::direct(transport_output),
           0,
           5,
           0,
@@ -475,7 +475,7 @@ void test_simir_projected_writes() {
       WaitFor{2},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
       WriteProjected{
-          transport_output,
+          SignalRef::direct(transport_output),
           1,
           5,
           0,
@@ -507,7 +507,7 @@ void test_simir_projected_writes() {
   vector.operations = {
       LoadConstant{0, PackedLogic4::from_msb_string("10")},
       WriteProjectedSlice{
-          packed_output,
+          SignalRef::direct(packed_output),
           0,
           0,
           5,
@@ -515,7 +515,7 @@ void test_simir_projected_writes() {
           ProjectedDelayMode::transport},
       LoadConstant{1, PackedLogic4::from_msb_string("01")},
       WriteProjectedSlice{
-          packed_output,
+          SignalRef::direct(packed_output),
           1,
           0,
           7,
@@ -523,7 +523,7 @@ void test_simir_projected_writes() {
           ProjectedDelayMode::transport},
       LoadConstant{2, PackedLogic4::from_msb_string("00")},
       WriteProjectedSlice{
-          packed_output,
+          SignalRef::direct(packed_output),
           2,
           0,
           10,
@@ -531,7 +531,7 @@ void test_simir_projected_writes() {
           ProjectedDelayMode::inertial},
       LoadConstant{3, PackedLogic4::from_msb_string("11")},
       WriteProjectedSlice{
-          packed_output,
+          SignalRef::direct(packed_output),
           3,
           2,
           3,
@@ -570,7 +570,7 @@ void test_simir_projected_writes() {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
       WriteProjectedWaveform{
-          waveform_output,
+          SignalRef::direct(waveform_output),
           {{0, 5}, {1, 8}},
           5,
           ProjectedDelayMode::inertial},
@@ -605,7 +605,7 @@ void test_simir_projected_writes() {
       LoadConstant{0, PackedLogic4::from_msb_string("10")},
       LoadConstant{1, PackedLogic4::from_msb_string("01")},
       WriteProjectedWaveformSlice{
-          waveform_slice_output,
+          SignalRef::direct(waveform_slice_output),
           {{0, 2}, {1, 5}},
           1,
           0,
@@ -643,7 +643,7 @@ void test_simir_projected_writes() {
       LoadConstant{0, PackedLogic4::from_msb_string("1")},
       LoadConstant{1, PackedLogic4::from_msb_string("0")},
       WriteProjectedWaveform{
-          invalid_output,
+          SignalRef::direct(invalid_output),
           {{0, 5}, {1, 5}},
           0,
           ProjectedDelayMode::transport},
@@ -733,7 +733,7 @@ void test_vital_timing_checks() {
   VitalTimingCheck check;
   check.destination = 0;
   check.kind = VitalTimingCheckKind::period_pulse;
-  check.test_signal = test;
+  check.test_signal = SignalRef::direct(test);
   check.limits = {10, 6, 6, 0};
   check.message = "period/pulse violation";
   auto report_without_x = check;
@@ -743,7 +743,7 @@ void test_vital_timing_checks() {
   checker.operations = {
       check,
       report_without_x,
-      WriteUpdate{violation, 0},
+      WriteUpdate{SignalRef::direct(violation), 0},
       WaitSensitivity{},
       Jump{0}};
   static_cast<void>(interpreter.add_process(std::move(checker)));
@@ -758,9 +758,9 @@ void test_vital_timing_checks() {
   stimulus.operations = {
       LoadConstant{0, PackedLogic4::from_logic9_msb_string("1")},
       LoadConstant{1, PackedLogic4::from_logic9_msb_string("0")},
-      WriteAfter{test, 0, 5},
-      WriteAfter{test, 1, 10},
-      WriteAfter{test, 0, 20},
+      WriteAfter{SignalRef::direct(test), 0, 5},
+      WriteAfter{SignalRef::direct(test), 1, 10},
+      WriteAfter{SignalRef::direct(test), 0, 20},
       WaitFor{25},
       Halt{}};
   static_cast<void>(interpreter.add_process(std::move(stimulus)));
@@ -856,7 +856,7 @@ void test_vital_delay_scheduling() {
     delay_process.register_value_kinds[map_register] = ValueKind::logic9;
     delay_process.static_sensitivity = {{input, EdgeKind::any}};
     delay_process.driver_regions = {{output, 0, 1, true}};
-    delay_process.operations.emplace_back(ReadSignal{source_register, input});
+    delay_process.operations.emplace_back(ReadSignal{source_register, SignalRef::direct(input)});
     for (std::size_t index = 0; index < defaults.size(); ++index) {
       delay_process.operations.emplace_back(LoadConstant{
           static_cast<RegisterId>(default_begin + index),
@@ -874,13 +874,13 @@ void test_vital_delay_scheduling() {
               64U, *explicit_input_change_time, 0U)});
     } else {
       delay_process.operations.emplace_back(
-          SignalLastEvent{last_event_register, input});
+          SignalLastEvent{last_event_register, SignalRef::direct(input)});
     }
 
     VitalDelay delay;
     delay.kind = kind;
     delay.shape = shape;
-    delay.output = output;
+    delay.output = SignalRef::direct(output);
     delay.source = source_register;
     delay.output_map = map_register;
     delay.mode = mode;
@@ -928,7 +928,7 @@ void test_vital_delay_scheduling() {
           static_cast<RegisterId>(index),
           std::move(value)});
       driver.operations.emplace_back(WriteAfter{
-          input, static_cast<RegisterId>(index), stimulus[index].first});
+          SignalRef::direct(input), static_cast<RegisterId>(index), stimulus[index].first});
     }
     driver.operations.emplace_back(Halt{});
     static_cast<void>(interpreter.add_process(std::move(driver)));

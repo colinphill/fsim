@@ -263,9 +263,15 @@ struct SubprogramCopy {
 /// The copies give the callee its actuals and the caller the results and
 /// the actuals of its out and inout formals (IEEE 1076-2008 4.2.2.2, 14.6;
 /// IEEE 1800-2023 13.5). A program a process invokes never suspends.
+/// `signals` binds the callee's signal slots (a contextual program, REPLAN
+/// R3/R4: its signal formals): slot k denotes the signal the caller's
+/// operand `signals[k]` denotes (a design signal, or a slot of the caller
+/// when the caller is itself a contextual program), resolved when the
+/// invocation starts (IEEE 1076-2008 4.2.2.3: the formal denotes the actual).
 struct InvokeSubprogram {
     SubprogramId callee { };
     RareVector<SubprogramCopy> copies;
+    RareVector<SignalRef> signals;
 };
 
 /// End the activation of the subprogram program that is running; the

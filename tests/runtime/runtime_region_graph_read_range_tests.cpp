@@ -44,7 +44,7 @@ void check_static_extract_ranges()
 {
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Extract { 1U, 0U, 3U, 5U },
         Halt { },
     });
@@ -55,7 +55,7 @@ void check_static_extract_ranges()
         "a current whole read used only by one constant Extract records that exact demand");
 
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         CopyRegister { 1U, 0U },
         Extract { 2U, 1U, 0U, 2U },
         Extract { 3U, 1U, 9U, 4U },
@@ -73,7 +73,7 @@ void check_ambiguous_reads_stay_whole()
 {
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Extract { 1U, 0U, 3U, 5U },
         UnaryNot { 2U, 0U },
         Halt { },
@@ -84,7 +84,7 @@ void check_ambiguous_reads_stay_whole()
         "an additional full-value use keeps the whole read dependency");
 
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         DynamicExtract { 1U, 0U, DynamicIndex { 2U, 15, 0, 0U, false } },
         Halt { },
     });
@@ -94,7 +94,7 @@ void check_ambiguous_reads_stay_whole()
         "a dynamic Extract keeps the whole read dependency");
 
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         LoadConstant { 0U, PackedLogic4(16U, Logic4::zero) },
         Extract { 1U, 0U, 3U, 5U },
         Halt { },
@@ -105,7 +105,7 @@ void check_ambiguous_reads_stay_whole()
         "a read register redefinition keeps the original read conservative");
 
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Extract { 1U, 0U, 3U, 5U },
         Branch { 0U, 2U, 2U, UnknownBranchPolicy::when_false },
         Halt { },
@@ -116,7 +116,7 @@ void check_ambiguous_reads_stay_whole()
         "a raw read value used as branch control keeps the whole read");
 
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Extract { 1U, 0U, 14U, 4U },
         Halt { },
     });
@@ -130,7 +130,7 @@ void check_explicit_sensitivity_is_preserved()
 {
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) },
         Extract { 1U, 0U, 3U, 5U },
         Halt { },
     }, { { 0U, EdgeKind::any } });
@@ -147,15 +147,15 @@ void check_wait_operands_keep_reads_whole()
     delay.source = 0U;
     waits.push_back(delay);
     WaitOn event_wait;
-    event_wait.signals = { 1U };
+    event_wait.signals = { SignalRef::direct(1U) };
     event_wait.timeout = 1U;
     event_wait.timeout_result = 0U;
     waits.push_back(event_wait);
-    waits.push_back(WaitOrder { { 1U }, 0U });
+    waits.push_back(WaitOrder { { SignalRef::direct(1U) }, 0U });
     for (const auto& wait : waits) {
         Process process;
         set_program(process, {
-            ReadSignal { 0U, 0U }, wait,
+            ReadSignal { 0U, SignalRef::direct(0U) }, wait,
             Extract { 1U, 0U, 3U, 5U }, Halt { },
         });
         const auto graph = build_read_graph(process);
@@ -166,7 +166,7 @@ void check_wait_operands_keep_reads_whole()
 
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U }, CopyRegister { 1U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) }, CopyRegister { 1U, 0U },
         LoadConstant { 1U, PackedLogic4(16U, Logic4::zero) },
         Extract { 2U, 1U, 3U, 5U }, Halt { },
     });
@@ -179,15 +179,15 @@ void check_wait_operands_keep_reads_whole()
 void check_read_metadata_and_debug_exposure()
 {
     for (unsigned variant = 0U; variant < 4U; ++variant) {
-        ReadSignal read { 0U, 0U };
+        ReadSignal read { 0U, SignalRef::direct(0U) };
         if (variant == 0U) {
             read.kind = SignalReadKind::past;
         } else if (variant == 1U) {
             read.ticks = 2U;
         } else if (variant == 2U) {
-            read.clock = 1U;
+            read.clock = SignalRef::direct(1U);
         } else {
-            read.gate = 1U;
+            read.gate = SignalRef::direct(1U);
         }
         Process process;
         set_program(process, {
@@ -201,7 +201,7 @@ void check_read_metadata_and_debug_exposure()
 
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U }, CopyRegister { 1U, 0U },
+        ReadSignal { 0U, SignalRef::direct(0U) }, CopyRegister { 1U, 0U },
         Extract { 2U, 1U, 3U, 5U }, Halt { },
     });
     DebugLocal local;
@@ -219,7 +219,7 @@ void check_partial_sensitivity_does_not_prove_value_demand()
 {
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U }, Extract { 1U, 0U, 3U, 5U },
+        ReadSignal { 0U, SignalRef::direct(0U) }, Extract { 1U, 0U, 3U, 5U },
         UnaryNot { 2U, 0U }, Halt { },
     }, { { 0U, EdgeKind::any, 3U, 5U } });
     const auto graph = build_read_graph(process);
@@ -232,7 +232,7 @@ void check_alias_range_projection()
 {
     Process process;
     set_program(process, {
-        ReadSignal { 0U, 0U }, Extract { 1U, 0U, 6U, 4U }, Halt { },
+        ReadSignal { 0U, SignalRef::direct(0U) }, Extract { 1U, 0U, 6U, 4U }, Halt { },
     });
     const std::array<const Process*, 1U> processes { &process };
     const std::array<RegionSignalDescriptor, 3U> signals {
@@ -267,11 +267,11 @@ void check_shared_operation_signal_mapping_and_override()
 {
     Process representative;
     set_program(representative, {
-        ReadSignal { 0U, 0U }, Extract { 1U, 0U, 3U, 5U }, Halt { },
+        ReadSignal { 0U, SignalRef::direct(0U) }, Extract { 1U, 0U, 3U, 5U }, Halt { },
     });
     Process instance;
     set_program(instance, {
-        ReadSignal { 0U, 1U }, Extract { 1U, 0U, 3U, 5U }, Halt { },
+        ReadSignal { 0U, SignalRef::direct(1U) }, Extract { 1U, 0U, 3U, 5U }, Halt { },
     });
     const std::array<Signal, 2U> signals {
         Signal { "canonical", PackedLogic4(16U, Logic4::zero) },

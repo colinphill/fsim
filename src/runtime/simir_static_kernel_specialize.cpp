@@ -1148,7 +1148,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
                     join.width = families_[family_of_signal_[read->signal.id()]].width;
                     for (const auto& leaf : *leaves) {
                         leaf_read.destination = fresh();
-                        leaf_read.signal = slots_[leaf.slot].signal;
+                        leaf_read.signal = SignalRef::direct(slots_[leaf.slot].signal);
                         block.emplace_back(leaf_read);
                         join.operands.push_back(leaf_read.destination);
                     }
@@ -1161,22 +1161,22 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             expanded = family_of_signal_[w1->signal.id()] != no_slot
                 && write_pieces(w1->signal.id(), w1->source, 0U, count,
                     [](const SignalId signal, const RegisterId piece) {
-                        return Operation { WriteBlocking { signal, piece } };
+                        return Operation { WriteBlocking { SignalRef::direct(signal), piece } };
                     },
                     [](const SignalId signal, const RegisterId piece,
                         const std::uint32_t at) {
-                        return Operation { WriteBlockingSlice { signal, piece, at } };
+                        return Operation { WriteBlockingSlice { SignalRef::direct(signal), piece, at } };
                     });
         } else if (const auto* w2 = operation_get_if<WriteBlockingSlice>(&ops[pc])) {
             const auto count = read_wide(w2->source);
             expanded = family_of_signal_[w2->signal.id()] != no_slot
                 && write_pieces(w2->signal.id(), w2->source, w2->offset, count,
                     [](const SignalId signal, const RegisterId piece) {
-                        return Operation { WriteBlocking { signal, piece } };
+                        return Operation { WriteBlocking { SignalRef::direct(signal), piece } };
                     },
                     [](const SignalId signal, const RegisterId piece,
                         const std::uint32_t at) {
-                        return Operation { WriteBlockingSlice { signal, piece, at } };
+                        return Operation { WriteBlockingSlice { SignalRef::direct(signal), piece, at } };
                     });
         } else if (const auto* w3 = operation_get_if<WriteUpdate>(&ops[pc])) {
             const auto domain = w3->domain;
@@ -1184,11 +1184,11 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             expanded = family_of_signal_[w3->signal.id()] != no_slot
                 && write_pieces(w3->signal.id(), w3->source, 0U, count,
                     [domain](const SignalId signal, const RegisterId piece) {
-                        return Operation { WriteUpdate { signal, piece, domain } };
+                        return Operation { WriteUpdate { SignalRef::direct(signal), piece, domain } };
                     },
                     [domain](const SignalId signal, const RegisterId piece,
                         const std::uint32_t at) {
-                        return Operation { WriteUpdateSlice { signal, piece, at, domain } };
+                        return Operation { WriteUpdateSlice { SignalRef::direct(signal), piece, at, domain } };
                     });
         } else if (const auto* w4 = operation_get_if<WriteUpdateSlice>(&ops[pc])) {
             const auto domain = w4->domain;
@@ -1196,30 +1196,30 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             expanded = family_of_signal_[w4->signal.id()] != no_slot
                 && write_pieces(w4->signal.id(), w4->source, w4->offset, count,
                     [domain](const SignalId signal, const RegisterId piece) {
-                        return Operation { WriteUpdate { signal, piece, domain } };
+                        return Operation { WriteUpdate { SignalRef::direct(signal), piece, domain } };
                     },
                     [domain](const SignalId signal, const RegisterId piece,
                         const std::uint32_t at) {
-                        return Operation { WriteUpdateSlice { signal, piece, at, domain } };
+                        return Operation { WriteUpdateSlice { SignalRef::direct(signal), piece, at, domain } };
                     });
         } else if (const auto* d1 = operation_get_if<WriteBlockingDynamicSlice>(&ops[pc])) {
             expanded = index_write(d1->signal.id(), d1->source, d1->selection,
                 [](const SignalId signal, const RegisterId piece, const DynamicIndex& selection) {
-                    return Operation { WriteBlockingDynamicSlice { signal, piece, selection } };
+                    return Operation { WriteBlockingDynamicSlice { SignalRef::direct(signal), piece, selection } };
                 });
         } else if (const auto* d2 = operation_get_if<WriteUpdateDynamicSlice>(&ops[pc])) {
             const auto domain = d2->domain;
             expanded = index_write(d2->signal.id(), d2->source, d2->selection,
                 [domain](const SignalId signal, const RegisterId piece,
                     const DynamicIndex& selection) {
-                    return Operation { WriteUpdateDynamicSlice { signal, piece, selection,
+                    return Operation { WriteUpdateDynamicSlice { SignalRef::direct(signal), piece, selection,
                         domain } };
                 });
         } else if (const auto* d3 = operation_get_if<WriteBlockingDynamicPartSlice>(&ops[pc])) {
             expanded = part_write(d3->signal.id(), d3->source, d3->selection,
                 [](const SignalId signal, const RegisterId piece,
                     const DynamicPartIndex& selection) {
-                    return Operation { WriteBlockingDynamicPartSlice { signal, piece,
+                    return Operation { WriteBlockingDynamicPartSlice { SignalRef::direct(signal), piece,
                         selection } };
                 });
         } else if (const auto* d4 = operation_get_if<WriteUpdateDynamicPartSlice>(&ops[pc])) {
@@ -1227,7 +1227,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             expanded = part_write(d4->signal.id(), d4->source, d4->selection,
                 [domain](const SignalId signal, const RegisterId piece,
                     const DynamicPartIndex& selection) {
-                    return Operation { WriteUpdateDynamicPartSlice { signal, piece,
+                    return Operation { WriteUpdateDynamicPartSlice { SignalRef::direct(signal), piece,
                         selection, domain } };
                 });
         } else if (const auto* d5 = operation_get_if<WriteProjectedDynamicSlice>(&ops[pc])) {
@@ -1237,7 +1237,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             expanded = index_write(d5->signal.id(), d5->source, d5->selection,
                 [=](const SignalId signal, const RegisterId piece,
                     const DynamicIndex& selection) {
-                    return Operation { WriteProjectedDynamicSlice { signal, piece, selection,
+                    return Operation { WriteProjectedDynamicSlice { SignalRef::direct(signal), piece, selection,
                         delay, rejection, mode } };
                 });
         }

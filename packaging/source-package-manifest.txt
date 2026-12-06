@@ -3492,6 +3492,11 @@ tests/fixtures/compliance/vhdl_user_function_standard_type_name_20261126.vhd
 tests/fixtures/compliance/vhdl_user_integer_physical_signed_20261126.vhd
 tests/fixtures/compliance/vhdl_user_resolved_port_driver_initial_20261127.vhd
 tests/fixtures/compliance/vhdl_wait_on_stored_names_20261128.vhd
+tests/fixtures/contextual_subprograms/const_ref.sv
+tests/fixtures/contextual_subprograms/count_ones.vhd
+tests/fixtures/contextual_subprograms/ref_write.sv
+tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake
+tests/fixtures/contextual_subprograms/task_const_ref.sv
 tests/fixtures/engine_config/run_engine_config.cmake
 tests/fixtures/engine_config/top.sv
 tests/fixtures/foreign/foreign_dpi_aggregates.expected

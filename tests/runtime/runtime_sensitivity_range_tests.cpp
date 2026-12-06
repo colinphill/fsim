@@ -135,10 +135,10 @@ void test_filtered_fanout()
             };
             reader.operations = {
                 WaitSensitivity { },
-                ReadSignal { 0U, counts[id] },
+                ReadSignal { 0U, SignalRef::direct(counts[id]) },
                 LoadConstant { 1U, PackedLogic4::from_aval_bval(8U, 1U, 0U) },
                 Binary { BinaryOperator::add_unsigned, 2U, 0U, 1U },
-                WriteBlocking { counts[id], 2U },
+                WriteBlocking { SignalRef::direct(counts[id]), 2U },
                 Jump { 0U },
             };
             static_cast<void>(interpreter.add_process(std::move(reader)));
@@ -156,7 +156,7 @@ void test_filtered_fanout()
             value.set(bit, state);
             driver.operations.emplace_back(WaitFor { 1U });
             driver.operations.emplace_back(LoadConstant { 0U, value });
-            driver.operations.emplace_back(WriteBlocking { aggregate, 0U });
+            driver.operations.emplace_back(WriteBlocking { SignalRef::direct(aggregate), 0U });
         }
         driver.operations.emplace_back(Halt { });
         static_cast<void>(interpreter.add_process(std::move(driver)));

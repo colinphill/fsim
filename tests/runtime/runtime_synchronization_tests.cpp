@@ -230,10 +230,10 @@ void test_mailbox_waiter_fairness() {
         WaitFork{},
         Halt{},
         MailboxGet{1, 3, 8, std::nullopt, false},
-        WriteBlocking{first, 3},
+        WriteBlocking{SignalRef::direct(first), 3},
         ForkEnd{},
         MailboxGet{1, 4, 8, std::nullopt, false},
-        WriteBlocking{second, 4},
+        WriteBlocking{SignalRef::direct(second), 4},
         ForkEnd{},
     };
     (void)interpreter.add_process(std::move(process));
@@ -270,7 +270,7 @@ void test_semaphore_operations_and_fairness() {
       LoadConstant{2, PackedLogic4::from_aval_bval(32, 1, 0)},
       SemaphorePut{1, 2},
       WaitFor{1},
-      ReadSignal{5, second},
+      ReadSignal{5, SignalRef::direct(second)},
       LoadConstant{2, PackedLogic4::from_aval_bval(32, 2, 0)},
       SemaphorePut{1, 2},
       WaitFork{},
@@ -278,12 +278,12 @@ void test_semaphore_operations_and_fairness() {
       LoadConstant{3, PackedLogic4::from_aval_bval(32, 2, 0)},
       SemaphoreGet{1, 3, std::nullopt},
       LoadConstant{4, PackedLogic4::from_aval_bval(1, 1, 0)},
-      WriteBlocking{first, 4},
+      WriteBlocking{SignalRef::direct(first), 4},
       ForkEnd{},
       LoadConstant{3, PackedLogic4::from_aval_bval(32, 1, 0)},
       SemaphoreGet{1, 3, std::nullopt},
       LoadConstant{4, PackedLogic4::from_aval_bval(1, 1, 0)},
-      WriteBlocking{second, 4},
+      WriteBlocking{SignalRef::direct(second), 4},
       ForkEnd{},
   };
   (void)interpreter.add_process(std::move(process));

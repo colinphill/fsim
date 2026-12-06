@@ -374,7 +374,7 @@ bool rename_marked_read(Process& process, const runtime::simir::RegisterId reg,
         if (read == nullptr || read->destination != reg || read->signal.id() != net) {
             continue;
         }
-        read->signal = copy;
+        read->signal = SignalRef::direct(copy);
         process.operations.replace(index, std::move(operation));
         return true;
     }
@@ -1440,15 +1440,15 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
                     = ProcessSchedulingDomain::systemverilog;
                 process.drive_strength = feeds[number].strength;
                 process.static_sensitivity.push_back({ read, EdgeKind::any });
-                process.operations.emplace_back(ReadSignal { 0U, read });
+                process.operations.emplace_back(ReadSignal { 0U, runtime::simir::SignalRef::direct(read) });
                 process.register_value_kinds.push_back(kind);
                 std::vector<std::size_t> widths { delays.size() };
                 if (whole) {
                     if (is_zero(delay)) {
-                        process.operations.emplace_back(WriteUpdate { id, 0U,
+                        process.operations.emplace_back(WriteUpdate { runtime::simir::SignalRef::direct(id), 0U,
                             SignalUpdateDomain::systemverilog_active });
                     } else {
-                        process.operations.emplace_back(WriteNetDelay { id, 0U,
+                        process.operations.emplace_back(WriteNetDelay { runtime::simir::SignalRef::direct(id), 0U,
                             std::nullopt, delay.values(),
                             SignalUpdateDomain::systemverilog_active });
                     }
@@ -1458,10 +1458,10 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
                     widths.push_back(end - begin);
                     process.register_value_kinds.push_back(kind);
                     if (is_zero(delay)) {
-                        process.operations.emplace_back(WriteUpdateSlice { id,
+                        process.operations.emplace_back(WriteUpdateSlice { runtime::simir::SignalRef::direct(id),
                             1U, begin, SignalUpdateDomain::systemverilog_active });
                     } else {
-                        process.operations.emplace_back(WriteNetDelay { id, 1U,
+                        process.operations.emplace_back(WriteNetDelay { runtime::simir::SignalRef::direct(id), 1U,
                             begin, delay.values(),
                             SignalUpdateDomain::systemverilog_active });
                     }
@@ -1948,9 +1948,9 @@ std::optional<SdfNetDelayGraft> plan_tranif_control_graft(
     driver.gate_driver_instance = std::string { switch_name };
     driver.scheduling_domain = ProcessSchedulingDomain::systemverilog;
     driver.static_sensitivity.push_back({ *control, EdgeKind::any });
-    driver.operations.emplace_back(ReadSignal { 0U, *control });
+    driver.operations.emplace_back(ReadSignal { 0U, runtime::simir::SignalRef::direct(*control) });
     driver.register_value_kinds.push_back(kind);
-    driver.operations.emplace_back(WriteNetDelay { copy_id, 0U, std::nullopt,
+    driver.operations.emplace_back(WriteNetDelay { runtime::simir::SignalRef::direct(copy_id), 0U, std::nullopt,
         table.values(), SignalUpdateDomain::systemverilog_active });
     driver.operations.emplace_back(WaitSensitivity { });
     driver.operations.emplace_back(Jump { 0U });

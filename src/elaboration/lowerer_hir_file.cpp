@@ -474,9 +474,9 @@ bool Lowerer::set_hir_packed_scan_target(
         target.id = *binding.local;
         return true;
     }
-    if (binding.signal && !read_only_signals_.contains(*binding.signal)) {
+    if (binding.signal && !hir_read_only_signal(*binding.signal)) {
         target.kind = InputScanTargetKind::packed_signal;
-        target.id = *binding.signal;
+        target.id = *hir_identity_signal(binding.signal, "file target");
         return true;
     }
     return false;
@@ -1977,7 +1977,7 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
         (const HirRuntimeBinding& binding) {
             return binding.kind == HirRuntimeBindingKind::local
                 || (binding.signal
-                    && !read_only_signals_.contains(*binding.signal));
+                    && !hir_read_only_signal(*binding.signal));
         };
     const auto writable_string_binding = [&]
         (const HirStringBinding& binding) {
@@ -2970,10 +2970,10 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_file_call(
             };
         }
         if (binding->signal
-            && !read_only_signals_.contains(*binding->signal)) {
+            && !hir_read_only_signal(*binding->signal)) {
             return TextTarget {
                 FileTextTargetKind::packed_signal,
-                *binding->signal,
+                *hir_identity_signal(binding->signal, "file target"),
                 static_cast<std::uint32_t>(binding->width),
                 std::nullopt,
             };
@@ -3606,10 +3606,10 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_file_call(
                     = FileBinaryTargetKind::packed_register;
                 operation.target = *binding->local;
             } else if (binding->signal
-                && !read_only_signals_.contains(*binding->signal)) {
+                && !hir_read_only_signal(*binding->signal)) {
                 operation.target_kind
                     = FileBinaryTargetKind::packed_signal;
-                operation.target = *binding->signal;
+                operation.target = *hir_identity_signal(binding->signal, "file target");
             } else {
                 return fail("FSIM-ELAB-SVFILE-014",
                     "$fread target is read-only");

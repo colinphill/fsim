@@ -167,7 +167,7 @@ void test_systemverilog_scalar_execution_surfaces() {
       SystemVerilogScalarKind::Real});
   process.operations = {
       LoadConstant{0, written_payload.value},
-      WriteBlocking{real_signal, 0},
+      WriteBlocking{SignalRef::direct(real_signal), 0},
       Halt{}};
   (void)interpreter.add_process(std::move(process));
 

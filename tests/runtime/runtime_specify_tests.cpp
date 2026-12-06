@@ -655,7 +655,7 @@ void test_simir_module_timing_checks()
         { overflow_source, EdgeKind::any });
     overflow_driver.operations = {
         LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-        WriteBlocking { overflow_output, 0 },
+        WriteBlocking { SignalRef::direct(overflow_output), 0 },
         Halt { },
     };
     static_cast<void>(overflow.add_process(std::move(overflow_driver)));
@@ -705,13 +705,13 @@ void test_simir_module_paths()
     };
     stimulus.operations = {
         LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-        WriteUpdate { input, 0 },
+        WriteUpdate { SignalRef::direct(input), 0 },
         WaitFor { 10 },
         LoadConstant { 1, PackedLogic4::from_msb_string("1") },
-        WriteUpdate { enable, 1 },
+        WriteUpdate { SignalRef::direct(enable), 1 },
         WaitFor { 10 },
         LoadConstant { 2, PackedLogic4::from_msb_string("0") },
-        WriteUpdate { input, 2 },
+        WriteUpdate { SignalRef::direct(input), 2 },
         WaitFor { 20 },
         Halt { }
     };
@@ -724,8 +724,8 @@ void test_simir_module_paths()
     driver.static_sensitivity = { { input, EdgeKind::any } };
     driver.driver_regions = { { output, 0, 1, true } };
     driver.operations = {
-        ReadSignal { 0, input },
-        WriteInertial { output, 0, { 2, 4, 6 } },
+        ReadSignal { 0, SignalRef::direct(input) },
+        WriteInertial { SignalRef::direct(output), 0, { 2, 4, 6 } },
         WaitSensitivity { },
         Jump { 0 }
     };
@@ -809,7 +809,7 @@ void test_simir_module_paths()
         packed_stimulus.driver_regions = { { source, 0, 2, true } };
         packed_stimulus.operations = {
             LoadConstant { 0, PackedLogic4::from_msb_string("01") },
-            WriteUpdate { source, 0 },
+            WriteUpdate { SignalRef::direct(source), 0 },
             WaitFor { 10 },
             Halt { }
         };
@@ -821,11 +821,11 @@ void test_simir_module_paths()
         swap.static_sensitivity = { { source, EdgeKind::any } };
         swap.driver_regions = { { destination, 0, 2, true } };
         swap.operations = {
-            ReadSignal { 0, source },
+            ReadSignal { 0, SignalRef::direct(source) },
             Extract { 1, 0, 0, 1 },
             Extract { 2, 0, 1, 1 },
             Concatenate { 3, { 1, 2 }, 2 },
-            WriteUpdate { destination, 3 },
+            WriteUpdate { SignalRef::direct(destination), 3 },
             WaitSensitivity { },
             Jump { 0 }
         };
@@ -867,10 +867,10 @@ void test_simir_module_paths()
     pulse_stimulus.driver_regions = { { pulse_source, 0, 1, true } };
     pulse_stimulus.operations = {
         LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-        WriteUpdate { pulse_source, 0 },
+        WriteUpdate { SignalRef::direct(pulse_source), 0 },
         WaitFor { 2 },
         LoadConstant { 1, PackedLogic4::from_msb_string("0") },
-        WriteUpdate { pulse_source, 1 },
+        WriteUpdate { SignalRef::direct(pulse_source), 1 },
         WaitFor { 10 },
         Halt { }
     };
@@ -882,8 +882,8 @@ void test_simir_module_paths()
     pulse_driver.static_sensitivity = { { pulse_source, EdgeKind::any } };
     pulse_driver.driver_regions = { { pulse_output, 0, 1, true } };
     pulse_driver.operations = {
-        ReadSignal { 0, pulse_source },
-        WriteUpdate { pulse_output, 0 },
+        ReadSignal { 0, SignalRef::direct(pulse_source) },
+        WriteUpdate { SignalRef::direct(pulse_output), 0 },
         WaitSensitivity { },
         Jump { 0 }
     };
@@ -930,16 +930,16 @@ void test_simir_module_paths()
         corrupt_stimulus.driver_regions = { { source, 0, 1, true } };
         corrupt_stimulus.operations = {
             LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-            WriteUpdate { source, 0 },
+            WriteUpdate { SignalRef::direct(source), 0 },
             WaitFor { 4 },
             LoadConstant { 1, PackedLogic4::from_msb_string("0") },
-            WriteUpdate { source, 1 }
+            WriteUpdate { SignalRef::direct(source), 1 }
         };
         if (overlap) {
             corrupt_stimulus.operations.emplace_back(WaitFor { 2 });
             corrupt_stimulus.operations.emplace_back(LoadConstant {
                 2, PackedLogic4::from_msb_string("1") });
-            corrupt_stimulus.operations.emplace_back(WriteUpdate { source, 2 });
+            corrupt_stimulus.operations.emplace_back(WriteUpdate { SignalRef::direct(source), 2 });
         }
         corrupt_stimulus.operations.emplace_back(WaitFor { 20 });
         corrupt_stimulus.operations.emplace_back(Halt { });
@@ -951,8 +951,8 @@ void test_simir_module_paths()
         corrupt_driver.static_sensitivity = { { source, EdgeKind::any } };
         corrupt_driver.driver_regions = { { destination, 0, 1, true } };
         corrupt_driver.operations = {
-            ReadSignal { 0, source },
-            WriteUpdate { destination, 0 },
+            ReadSignal { 0, SignalRef::direct(source) },
+            WriteUpdate { SignalRef::direct(destination), 0 },
             WaitSensitivity { },
             Jump { 0 }
         };
@@ -1038,10 +1038,10 @@ void test_simir_module_paths()
         edge_stimulus.driver_regions = { { source, 0, 1, true } };
         edge_stimulus.operations = {
             LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-            WriteUpdate { source, 0 },
+            WriteUpdate { SignalRef::direct(source), 0 },
             WaitFor { 10 },
             LoadConstant { 1, PackedLogic4::from_msb_string("0") },
-            WriteUpdate { source, 1 },
+            WriteUpdate { SignalRef::direct(source), 1 },
             WaitFor { 10 },
             Halt { }
         };
@@ -1053,8 +1053,8 @@ void test_simir_module_paths()
         edge_driver.static_sensitivity = { { source, EdgeKind::any } };
         edge_driver.driver_regions = { { destination, 0, 1, true } };
         edge_driver.operations = {
-            ReadSignal { 0, source },
-            WriteUpdate { destination, 0 },
+            ReadSignal { 0, SignalRef::direct(source) },
+            WriteUpdate { SignalRef::direct(destination), 0 },
             WaitSensitivity { },
             Jump { 0 }
         };

@@ -69,7 +69,7 @@ fsim::elaboration::ElaboratedDesign make_design(
     initial.driver_regions = { { 0U, 0U, 1U, true } };
     initial.operations = {
         LoadConstant { 0U, runtime::PackedLogic4::from_msb_string("1") },
-        WriteUpdate { 0U, 0U }, Halt { }
+        WriteUpdate { SignalRef::direct(0U), 0U }, Halt { }
     };
     state.processes.push_back(std::move(initial));
 
@@ -81,8 +81,8 @@ fsim::elaboration::ElaboratedDesign make_design(
         { 4U, 0U, 1U, true }, { 6U, 0U, 1U, true } };
     concurrent.operations = { WaitFor { 2U },
         LoadConstant { 0U, runtime::PackedLogic4::from_msb_string("1") },
-        WriteUpdate { 2U, 0U }, WriteUpdate { 4U, 0U },
-        WriteUpdate { 6U, 0U }, Halt { } };
+        WriteUpdate { SignalRef::direct(2U), 0U }, WriteUpdate { SignalRef::direct(4U), 0U },
+        WriteUpdate { SignalRef::direct(6U), 0U }, Halt { } };
     state.processes.push_back(std::move(concurrent));
 
     for (std::size_t index = 0; index < instances.size(); ++index) {
@@ -96,8 +96,8 @@ fsim::elaboration::ElaboratedDesign make_design(
         driver.static_sensitivity = { { source, EdgeKind::any } };
         driver.driver_regions = { { output, 0U, 1U, true } };
         driver.initialize = false;
-        driver.operations = { ReadSignal { 0U, source },
-            WriteUpdate { output, 0U }, WaitSensitivity { }, Jump { 0U } };
+        driver.operations = { ReadSignal { 0U, SignalRef::direct(source) },
+            WriteUpdate { SignalRef::direct(output), 0U }, WaitSensitivity { }, Jump { 0U } };
         state.processes.push_back(std::move(driver));
 
         elaboration::VerilogSpecifyPathInfo path;

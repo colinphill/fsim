@@ -174,7 +174,7 @@ void test_simir_fork_process_lifecycle()
         };
         for (auto& operation : operations) {
             if (auto* write = fsim::runtime::simir::operation_get_if<WriteBlocking>(&operation)) {
-                write->signal = output;
+                write->signal = SignalRef::direct(output);
             }
         }
         process.operations = std::move(operations);
@@ -194,7 +194,7 @@ void test_simir_fork_process_lifecycle()
         {
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 0, 0) },
             Fork { { 4, 7 }, ForkJoinKind::all },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             Halt { },
             WaitFor { 2 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 1, 0) },
@@ -209,7 +209,7 @@ void test_simir_fork_process_lifecycle()
         {
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 0, 0) },
             Fork { { 5, 8 }, ForkJoinKind::any },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             WaitFork { },
             Halt { },
             WaitFor { 1 },
@@ -227,7 +227,7 @@ void test_simir_fork_process_lifecycle()
             Fork { { 6, 9 }, ForkJoinKind::none },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
             WaitFork { },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             Halt { },
             WaitFor { 2 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 1, 0) },
@@ -247,7 +247,7 @@ void test_simir_fork_process_lifecycle()
             Halt { },
             WaitFor { 1 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             ForkEnd { },
         },
         "00", 2, 0);
@@ -259,7 +259,7 @@ void test_simir_fork_process_lifecycle()
             Fork { { 12 }, ForkJoinKind::none },
             DisableFork { 1 },
             WaitFork { },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             Halt { },
             Halt { },
             WaitFor { 1 },
@@ -283,7 +283,7 @@ void test_simir_fork_process_lifecycle()
             Halt { },
             WaitFor { 1 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
-            WriteBlocking { 0U, 0 },
+            WriteBlocking { SignalRef::direct(0U), 0 },
             ForkEnd { },
         },
         "00", 0, 0);
@@ -431,7 +431,7 @@ void test_simir_fork_process_lifecycle()
             process.operations.emplace_back(LoadConstant {
                 1, PackedLogic4::from_msb_string("1")
             });
-            process.operations.emplace_back(WriteBlocking { trigger, 1 });
+            process.operations.emplace_back(WriteBlocking { SignalRef::direct(trigger), 1 });
         }
         process.operations.emplace_back(WaitFor { 1 });
         process.operations.emplace_back(ProcessStatusQuery { 2, 0 });
@@ -440,12 +440,12 @@ void test_simir_fork_process_lifecycle()
         if (wait_on_container) {
             process.operations.emplace_back(WaitPla { memory, { } });
         } else {
-            process.operations.emplace_back(WaitOn { { trigger } });
+            process.operations.emplace_back(WaitOn { { SignalRef::direct(trigger) } });
         }
         process.operations.emplace_back(LoadConstant {
             1, PackedLogic4::from_msb_string("1")
         });
-        process.operations.emplace_back(WriteBlocking { observed, 1 });
+        process.operations.emplace_back(WriteBlocking { SignalRef::direct(observed), 1 });
         process.operations.emplace_back(ForkEnd { });
         (void)interpreter.add_process(std::move(process));
 
@@ -577,11 +577,11 @@ void test_simir_fork_process_lifecycle()
             Halt { },
             WaitSensitivity { },
             LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { observed, 0 },
+            WriteBlocking { SignalRef::direct(observed), 0 },
             ForkEnd { },
             WaitFor { 1 },
             LoadConstant { 0, PackedLogic4::from_msb_string("1") },
-            WriteBlocking { trigger, 0 },
+            WriteBlocking { SignalRef::direct(trigger), 0 },
             ForkEnd { },
         };
         (void)interpreter.add_process(std::move(process));
@@ -604,11 +604,11 @@ void test_simir_fork_process_lifecycle()
         process.operations = {
             Fork { { 5 }, ForkJoinKind::none },
             LoadConstant { 0, PackedLogic4::from_msb_string("11") },
-            WriteBlocking { observed, 0 },
+            WriteBlocking { SignalRef::direct(observed), 0 },
             Halt { },
             Halt { },
             LoadConstant { 0, PackedLogic4::from_msb_string("01") },
-            WriteBlocking { observed, 0 },
+            WriteBlocking { SignalRef::direct(observed), 0 },
             ForkEnd { },
         };
         (void)interpreter.add_process(std::move(process));
@@ -635,10 +635,10 @@ void test_simir_fork_process_lifecycle()
         process.register_count = 1U;
         process.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("01") },
-            WriteBlocking { observed, 0U },
+            WriteBlocking { SignalRef::direct(observed), 0U },
             Fork { { 9U }, ForkJoinKind::none },
             LoadConstant { 0U, PackedLogic4::from_msb_string("10") },
-            WriteBlocking { observed, 0U },
+            WriteBlocking { SignalRef::direct(observed), 0U },
             Fork { { 10U }, ForkJoinKind::none },
             Halt { }, Halt { }, Halt { }, ForkEnd { }, ForkEnd { },
         };
@@ -674,10 +674,10 @@ void test_simir_fork_process_lifecycle()
         process.register_count = 1U;
         process.operations = {
             LoadConstant { 0U, PackedLogic4::from_msb_string("01") },
-            WriteBlocking { observed, 0U },
+            WriteBlocking { SignalRef::direct(observed), 0U },
             Fork { { 9U }, ForkJoinKind::none },
             LoadConstant { 0U, PackedLogic4::from_msb_string("10") },
-            WriteBlocking { observed, 0U },
+            WriteBlocking { SignalRef::direct(observed), 0U },
             Fork { { 10U }, ForkJoinKind::none },
             Halt { }, Halt { }, Halt { }, ForkEnd { }, ForkEnd { },
         };

@@ -56,7 +56,7 @@ fsim::elaboration::ElaboratedDesign make_design()
         process.register_value_kinds[0] = ValueKind::logic9;
         process.static_sensitivity = { { process_id, EdgeKind::any } };
         process.driver_regions = { { process_id + 4U, 0U, 1U, true } };
-        process.operations.emplace_back(ReadSignal { 0U, process_id });
+        process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(process_id) });
         for (RegisterId delay_index = 1U; delay_index < 7U;
             ++delay_index) {
             process.operations.emplace_back(LoadConstant { delay_index,
@@ -66,7 +66,7 @@ fsim::elaboration::ElaboratedDesign make_design()
         VitalDelay delay;
         delay.kind = VitalDelayKind::path;
         delay.shape = VitalDelayShape::single;
-        delay.output = process_id + 4U;
+        delay.output = SignalRef::direct(process_id + 4U);
         delay.source = 0U;
         delay.default_delays = { 1U, 2U, 3U, 4U, 5U, 6U };
         delay.mode = VitalGlitchMode::transport;
@@ -87,7 +87,7 @@ fsim::elaboration::ElaboratedDesign make_design()
     VitalTimingCheck check;
     check.destination = 0U;
     check.kind = VitalTimingCheckKind::period_pulse;
-    check.test_signal = 8U;
+    check.test_signal = SignalRef::direct(8U);
     check.limits = { 10U, 0U, 0U, 0U };
     check.message = "live VITAL period violation";
     check.source = { "fixture.vhd", 30U, 3U };

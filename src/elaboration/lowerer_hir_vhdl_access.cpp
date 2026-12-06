@@ -670,7 +670,7 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
         const auto binding = hir_runtime_binding(
             declaration.id, hir_process_scope_, false);
         if (!binding || !binding->signal
-            || *binding->signal >= design_.signal_info_.size()) {
+            || hir_signal_info_id(*binding->signal) >= design_.signal_info_.size()) {
             return;
         }
         auto* heap = hir_vhdl_access_heap(
@@ -681,7 +681,7 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
         // One heap per access type and declaring instance or package: the
         // occurrence owning the shared variable (gate BE H5).
         const auto owner_occurrence = ElaboratedDesign::owner_of(
-            design_.signal_owners_, *binding->signal);
+            design_.signal_owners_, *hir_identity_signal(binding->signal, "owner"));
         if (!owner_occurrence) {
             throw std::logic_error {
                 "a VHDL shared variable has no owning occurrence"

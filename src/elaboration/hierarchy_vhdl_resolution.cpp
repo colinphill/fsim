@@ -42,6 +42,10 @@ HierarchyBuilder::register_compiled_vhdl_resolution(
         ? binding.source
         : declaration_source;
 
+    if (binding.body.valid() && signal < design_.signal_info_.size()) {
+        design_.signal_info_[signal].vhdl_resolution_functions
+            = { binding.body };
+    }
     if (binding.kind == ResolutionKind::user_function) {
         vhdl_function_resolvers_.insert_or_assign(signal,
             PendingVhdlResolver { binding.body, source,
@@ -114,6 +118,13 @@ void HierarchyBuilder::register_compiled_vhdl_record_resolution(
     resolver_by_signal_.insert_or_assign(
         signal, SignalResolver { std::nullopt, { }, true });
     const auto body = segments.front().function;
+    if (signal < design_.signal_info_.size()) {
+        auto& functions = design_.signal_info_[signal].vhdl_resolution_functions;
+        functions.clear();
+        for (const auto& segment : segments) {
+            functions.push_back(segment.function);
+        }
+    }
     vhdl_function_resolvers_.insert_or_assign(signal,
         PendingVhdlResolver { body, source,
             std::make_shared<const semantic::SpecializedHirUnit>(
@@ -739,7 +750,8 @@ void HierarchyBuilder::compose_vhdl_output_routes()
             if (inserted) {
                 formal->second = allocate(kind);
                 program.operations.emplace_back(
-                    ReadSignal { formal->second, route.formal });
+                    ReadSignal { formal->second,
+                        runtime::simir::SignalRef::direct(route.formal) });
                 result.sources.push_back(route.formal);
             }
             if (route.formal_offset == 0U
@@ -1055,6 +1067,12 @@ void HierarchyBuilder::read_vhdl_formal_driving_values(
             changed = retarget(read->signal);
         } else if (auto* const wait = operation_get_if<WaitOn>(&operation)) {
             for (auto& signal : wait->signals) {
+                changed = retarget(signal) || changed;
+            }
+        } else if (auto* const invoke
+            = operation_get_if<InvokeSubprogram>(&operation)) {
+            // The signals a contextual program's slots read (REPLAN R3).
+            for (auto& signal : invoke->signals) {
                 changed = retarget(signal) || changed;
             }
         }

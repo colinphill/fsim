@@ -429,15 +429,15 @@ void check_proxy_slice_matches_full_leaf_write()
         writer.driver_regions = { { proxy, 0U, 0U, true } };
         if (write_physical_leaf) {
             writer.operations = {
-                ReadSignal { 0U, input },
-                WriteUpdate { low_leaf, 0U,
+                ReadSignal { 0U, SignalRef::direct(input) },
+                WriteUpdate { SignalRef::direct(low_leaf), 0U,
                     SignalUpdateDomain::systemverilog_active },
                 WaitSensitivity { }, Jump { 0U },
             };
         } else {
             writer.operations = {
-                ReadSignal { 0U, input },
-                WriteUpdateSlice { proxy, 0U, 0U,
+                ReadSignal { 0U, SignalRef::direct(input) },
+                WriteUpdateSlice { SignalRef::direct(proxy), 0U, 0U,
                     SignalUpdateDomain::systemverilog_active },
                 WaitSensitivity { }, Jump { 0U },
             };
@@ -690,10 +690,10 @@ void run_aggregate_proxy_sampled_data_matches_packed_reference()
 
         const ReadSignal past {
             .destination = 0U,
-            .signal = data,
+            .signal = SignalRef::direct(data),
             .kind = SignalReadKind::past,
             .ticks = 1U,
-            .clock = clock,
+            .clock = SignalRef::direct(clock),
             .clock_edge = SampledClockEdge::positive,
             .gate = std::nullopt,
         };
@@ -706,33 +706,33 @@ void run_aggregate_proxy_sampled_data_matches_packed_reference()
         reader.static_sensitivity.push_back({ clock, EdgeKind::posedge });
         reader.operations = {
             past,
-            WriteBlocking { outputs[0], 0U },
+            WriteBlocking { SignalRef::direct(outputs[0]), 0U },
             ReadSignal {
                 .destination = 0U,
-                .signal = data,
+                .signal = SignalRef::direct(data),
                 .kind = SignalReadKind::future,
                 .ticks = 1U,
                 .clock = std::nullopt,
                 .clock_edge = SampledClockEdge::any,
                 .gate = std::nullopt,
             },
-            WriteBlocking { outputs[1], 0U },
+            WriteBlocking { SignalRef::direct(outputs[1]), 0U },
             WaitSensitivity { },
             past,
-            WriteBlocking { outputs[2], 0U },
+            WriteBlocking { SignalRef::direct(outputs[2]), 0U },
             WaitSensitivity { },
             past,
-            WriteBlocking { outputs[3], 0U },
+            WriteBlocking { SignalRef::direct(outputs[3]), 0U },
             ReadSignal {
                 .destination = 0U,
-                .signal = data,
+                .signal = SignalRef::direct(data),
                 .kind = SignalReadKind::sampled,
                 .ticks = 1U,
-                .clock = clock,
+                .clock = SignalRef::direct(clock),
                 .clock_edge = SampledClockEdge::positive,
                 .gate = std::nullopt,
             },
-            WriteBlocking { outputs[4], 0U },
+            WriteBlocking { SignalRef::direct(outputs[4]), 0U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(reader));
@@ -835,28 +835,28 @@ void run_aggregate_proxy_sampled_clock_matches_packed_reference()
 
         const ReadSignal past_one {
             .destination = 0U,
-            .signal = data,
+            .signal = SignalRef::direct(data),
             .kind = SignalReadKind::past,
             .ticks = 1U,
-            .clock = clock,
+            .clock = SignalRef::direct(clock),
             .clock_edge = SampledClockEdge::positive,
             .gate = std::nullopt,
         };
         const ReadSignal past_two {
             .destination = 1U,
-            .signal = data,
+            .signal = SignalRef::direct(data),
             .kind = SignalReadKind::past,
             .ticks = 2U,
-            .clock = clock,
+            .clock = SignalRef::direct(clock),
             .clock_edge = SampledClockEdge::positive,
             .gate = std::nullopt,
         };
         const ReadSignal sampled_now {
             .destination = 0U,
-            .signal = data,
+            .signal = SignalRef::direct(data),
             .kind = SignalReadKind::sampled,
             .ticks = 1U,
-            .clock = clock,
+            .clock = SignalRef::direct(clock),
             .clock_edge = SampledClockEdge::positive,
             .gate = std::nullopt,
         };
@@ -871,13 +871,13 @@ void run_aggregate_proxy_sampled_clock_matches_packed_reference()
         reader.operations = {
             WaitFor { 6U },
             past_one,
-            WriteBlocking { results[0], 0U },
+            WriteBlocking { SignalRef::direct(results[0]), 0U },
             past_two,
-            WriteBlocking { results[1], 1U },
+            WriteBlocking { SignalRef::direct(results[1]), 1U },
             sampled_now,
-            WriteBlocking { results[2], 0U },
+            WriteBlocking { SignalRef::direct(results[2]), 0U },
             past_two,
-            WriteBlocking { results[3], 1U },
+            WriteBlocking { SignalRef::direct(results[3]), 1U },
             Halt { },
         };
         (void)interpreter.add_process(std::move(reader));
@@ -1042,10 +1042,10 @@ void test_sparse_element_alias_dispatch()
         ReadContainerObject { 0U, plain_object },
         LoadConstant { 0U, packed_index(0U) },
         ContainerRead { 1U, 0U, 0U, true },
-        WriteBlocking { first_read, 1U },
+        WriteBlocking { SignalRef::direct(first_read), 1U },
         LoadConstant { 0U, packed_index(1U) },
         ContainerRead { 2U, 0U, 0U, true },
-        WriteBlocking { second_read, 2U },
+        WriteBlocking { SignalRef::direct(second_read), 2U },
         LoadConstant { 0U, packed_index(1U) },
         LoadConstant { 1U, PackedLogic4::from_msb_string("1010") },
         WriteContainerObjectElement {
@@ -1140,10 +1140,10 @@ void test_sparse_element_alias_dispatch()
         ReadContainerObject { 0U, partial_object },
         LoadConstant { 0U, packed_index(1U) },
         ContainerRead { 1U, 0U, 0U, true },
-        WriteBlocking { owned_read, 1U },
+        WriteBlocking { SignalRef::direct(owned_read), 1U },
         LoadConstant { 0U, packed_index(0U) },
         ContainerRead { 2U, 0U, 0U, true },
-        WriteBlocking { unowned_read, 2U },
+        WriteBlocking { SignalRef::direct(unowned_read), 2U },
         LoadConstant { 0U, packed_index(1U) },
         LoadConstant { 1U, PackedLogic4::from_msb_string("1010") },
         WriteContainerObjectElement {
@@ -1308,37 +1308,37 @@ void test_aggregate_proxy_mixed_target_order_matches_packed_reference()
                 writer.operations = {
                     LoadConstant {
                         0U, PackedLogic4::from_msb_string(whole_value) },
-                    WriteUpdate { logical_signal, 0U },
+                    WriteUpdate { SignalRef::direct(logical_signal), 0U },
                     LoadConstant {
                         1U, PackedLogic4::from_msb_string(leaf_value) },
-                    WriteUpdate { second_leaf, 1U }, Halt { }
+                    WriteUpdate { SignalRef::direct(second_leaf), 1U }, Halt { }
                 };
             } else if (use_aliases) {
                 writer.operations = {
                     LoadConstant {
                         1U, PackedLogic4::from_msb_string(leaf_value) },
-                    WriteUpdate { second_leaf, 1U },
+                    WriteUpdate { SignalRef::direct(second_leaf), 1U },
                     LoadConstant {
                         0U, PackedLogic4::from_msb_string(whole_value) },
-                    WriteUpdate { logical_signal, 0U }, Halt { }
+                    WriteUpdate { SignalRef::direct(logical_signal), 0U }, Halt { }
                 };
             } else if (whole_first) {
                 writer.operations = {
                     LoadConstant {
                         0U, PackedLogic4::from_msb_string(whole_value) },
-                    WriteUpdate { logical_signal, 0U },
+                    WriteUpdate { SignalRef::direct(logical_signal), 0U },
                     LoadConstant {
                         1U, PackedLogic4::from_msb_string(leaf_value) },
-                    WriteUpdateSlice { logical_signal, 1U, 0U }, Halt { }
+                    WriteUpdateSlice { SignalRef::direct(logical_signal), 1U, 0U }, Halt { }
                 };
             } else {
                 writer.operations = {
                     LoadConstant {
                         1U, PackedLogic4::from_msb_string(leaf_value) },
-                    WriteUpdateSlice { logical_signal, 1U, 0U },
+                    WriteUpdateSlice { SignalRef::direct(logical_signal), 1U, 0U },
                     LoadConstant {
                         0U, PackedLogic4::from_msb_string(whole_value) },
-                    WriteUpdate { logical_signal, 0U }, Halt { }
+                    WriteUpdate { SignalRef::direct(logical_signal), 0U }, Halt { }
                 };
             }
             return interpreter.add_process(std::move(writer));
@@ -1614,18 +1614,18 @@ void test_aggregate_proxy_queued_updates_preserve_per_driver_force()
             LoadConstant {
                 0U, PackedLogic4::from_msb_string("1010") },
             ForceSignalSlice {
-                target, 0U, 4U, std::nullopt, true },
+                SignalRef::direct(target), 0U, 4U, std::nullopt, true },
             LoadConstant {
                 1U, PackedLogic4::from_msb_string("00100000") },
-            WriteUpdate { target, 1U },
+            WriteUpdate { SignalRef::direct(target), 1U },
             LoadConstant {
                 2U, PackedLogic4::from_msb_string("0110") },
         };
         if (use_aliases) {
-            writer.operations.push_back(WriteUpdate { low_leaf, 2U });
+            writer.operations.push_back(WriteUpdate { SignalRef::direct(low_leaf), 2U });
         } else {
             writer.operations.push_back(
-                WriteUpdateSlice { target, 2U, 0U });
+                WriteUpdateSlice { SignalRef::direct(target), 2U, 0U });
         }
         writer.operations.push_back(Halt { });
         const auto writer_id = interpreter.add_process(std::move(writer));
@@ -1700,9 +1700,9 @@ void test_aggregate_proxy_selected_slices_preserve_unselected_sibling()
     };
     writer.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string("1100") },
-        WriteUpdateSlice { proxy, 0U, 8U },
+        WriteUpdateSlice { SignalRef::direct(proxy), 0U, 8U },
         LoadConstant { 1U, PackedLogic4::from_msb_string("0110") },
-        WriteUpdate { leaves[1U], 1U },
+        WriteUpdate { SignalRef::direct(leaves[1U]), 1U },
         Halt { },
     };
     (void)interpreter.add_process(std::move(writer));
@@ -1815,20 +1815,20 @@ void test_generic_queue_ordering_control()
             writer.operations = {
                 LoadConstant {
                     0U, PackedLogic4::from_msb_string("1010") },
-                WriteUpdate { output, 0U },
+                WriteUpdate { SignalRef::direct(output), 0U },
                 LoadConstant {
                     1U, PackedLogic4::from_msb_string("01") },
-                WriteUpdateSlice { output, 1U, 0U },
+                WriteUpdateSlice { SignalRef::direct(output), 1U, 0U },
                 Halt { }
             };
         } else {
             writer.operations = {
                 LoadConstant {
                     1U, PackedLogic4::from_msb_string("01") },
-                WriteUpdateSlice { output, 1U, 0U },
+                WriteUpdateSlice { SignalRef::direct(output), 1U, 0U },
                 LoadConstant {
                     0U, PackedLogic4::from_msb_string("1010") },
-                WriteUpdate { output, 0U },
+                WriteUpdate { SignalRef::direct(output), 0U },
                 Halt { }
             };
         }
@@ -1932,10 +1932,10 @@ void test_generic_queue_ordering_control()
         writer.operations = {
             LoadConstant {
                 0U, PackedLogic4::from_msb_string(initial) },
-            WriteUpdate { shared_output, 0U },
+            WriteUpdate { SignalRef::direct(shared_output), 0U },
             LoadConstant {
                 1U, PackedLogic4::from_msb_string("1001") },
-            WriteUpdateSlice { shared_output, 1U, 4U },
+            WriteUpdateSlice { SignalRef::direct(shared_output), 1U, 4U },
             Halt { }
         };
         return multiple_owners.add_process(std::move(writer));
@@ -2101,7 +2101,7 @@ void test_aggregate_proxy_leaf_publications_are_not_coalesced()
     first_writer.register_count = 1U;
     first_writer.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string("1010") },
-        WriteUpdate { first, 0U }, Halt { }
+        WriteUpdate { SignalRef::direct(first), 0U }, Halt { }
     };
     (void)interpreter.add_process(std::move(first_writer));
 
@@ -2111,7 +2111,7 @@ void test_aggregate_proxy_leaf_publications_are_not_coalesced()
     second_writer.register_count = 1U;
     second_writer.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string("0101") },
-        WriteUpdate { second, 0U }, Halt { }
+        WriteUpdate { SignalRef::direct(second), 0U }, Halt { }
     };
     (void)interpreter.add_process(std::move(second_writer));
 
@@ -2161,9 +2161,9 @@ void test_aggregate_proxy_leaf_publications_are_not_coalesced()
     same_owner_writer.register_count = 2U;
     same_owner_writer.operations = {
         LoadConstant { 0U, PackedLogic4::from_msb_string("1010") },
-        WriteUpdate { same_owner_first, 0U },
+        WriteUpdate { SignalRef::direct(same_owner_first), 0U },
         LoadConstant { 1U, PackedLogic4::from_msb_string("0101") },
-        WriteUpdate { same_owner_second, 1U },
+        WriteUpdate { SignalRef::direct(same_owner_second), 1U },
         Halt { }
     };
     const auto same_owner_process

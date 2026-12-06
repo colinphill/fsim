@@ -616,6 +616,11 @@ struct VhdlModeViewElementBinding {
 struct VhdlModeViewBinding {
     std::string formal;
     std::string view;
+    // The mode view declaration the indication names (IEEE 1076-2019
+    // 6.5.2), and whether it names its 'CONVERSE (16.2.6): the typed
+    // identity of the view (REPLAN R3 contextual shapes, owner 12-06).
+    std::optional<semantic::DeclarationId> view_declaration { };
+    bool converse { };
     frontend::VhdlModeViewIndicationKind kind {
         frontend::VhdlModeViewIndicationKind::record
     };
@@ -703,6 +708,19 @@ struct SignalInfo {
     // the specialization's unit), so later stages reach the declaration by
     // identity and never by the storage's name.
     std::optional<semantic::DeclarationId> hir_declaration { };
+    // The semantic type a SystemVerilog declaration's type resolves to in
+    // its specialization (a structure, union, enumeration, typedef or
+    // nettype declaration; type parameters followed), when it names one:
+    // the typed identity of the facts its spellings carry (members,
+    // literals, nettype resolution), for a contextual shape (REPLAN R3,
+    // owner 12-06).
+    std::optional<semantic::TypeId> declared_type_id { };
+    // The VHDL resolution functions (IEEE 1076-2008 4.6) that resolve this
+    // signal: its subtype's, or each resolved element's of an unresolved
+    // record subtype in element order (14.7.3.2); empty when it is
+    // unresolved or resolved by IEEE.STD_LOGIC_1164 RESOLVED. The typed
+    // identity for a contextual shape (REPLAN R3, owner 12-06).
+    std::vector<semantic::DeclarationId> vhdl_resolution_functions { };
     // The VHDL signal's type is STD_LOGIC or STD_LOGIC_VECTOR, resolved by
     // IEEE.STD_LOGIC_1164 RESOLVED (PackedTypeMetadata::
     // vhdl_std_logic_resolved), recorded when the signal is created.
@@ -2877,13 +2895,26 @@ private:
     // subprogram's, CallableKey::Part::package_body), so every instance
     // that invokes the program means the same body; a process template
     // replays only such invocations (HierarchyBuilder).
+    // A contextual program (REPLAN R3/R4) has `signal_slots` slots, bound by
+    // each invocation (InvokeSubprogram::signals); `slot_reads` are the reads
+    // of slot `first` (the Sensitivity's signal unused), which a call reads
+    // of the signal its operand for that slot denotes.
     struct SubprogramRecord {
         std::vector<runtime::simir::SubprogramCopy> interface;
         std::vector<runtime::simir::Sensitivity> reads;
         bool instance_independent { };
+        std::uint32_t signal_slots { };
+        std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
+            slot_reads;
     };
     std::unordered_map<CallableKey, SubprogramKey, CallableKeyHash>
         subprogram_keys_;
+    // The shapes of signals a contextual program's slot is bound to (REPLAN
+    // R3): the typed declaration facts a body's lowering reads of a signal
+    // formal's actual (widths, domains, ranges, type ids, standard marks,
+    // resolution kind, port mode, read-only), exactly and never a spelling
+    // (owner 12-06); a sharing key names a shape by its index here.
+    std::map<std::vector<std::int64_t>, std::uint32_t> signal_shapes_;
     std::vector<SubprogramRecord> subprogram_records_;
     // The interface instance handle each interface port of a child
     // occurrence is bound to, and each handle's interface instance

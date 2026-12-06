@@ -73,8 +73,8 @@ FailureResult run_case(const std::size_t failure_index)
             { target, owner_offsets[index], owner_widths[index], false }
         };
         owner.operations = {
-            ReadSignal { 0U, inputs[index] },
-            WriteUpdateSlice { target, 0U, owner_offsets[index] },
+            ReadSignal { 0U, SignalRef::direct(inputs[index]) },
+            WriteUpdateSlice { SignalRef::direct(target), 0U, owner_offsets[index] },
             WaitSensitivity { }, Jump { 0U }
         };
         (void)interpreter.add_process(std::move(owner));

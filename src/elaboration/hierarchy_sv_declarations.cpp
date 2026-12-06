@@ -2687,6 +2687,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 configure_net_signal(signal, declaration, net_type.kind);
             }
             info.hir_declaration = declaration_id;
+            if (effective_type.target.target.valid()) {
+                info.declared_type_id = effective_type.target.target;
+            }
             ElaboratedDesign::record_owner(design_.signal_owners_,
                 design_.signal_info_.size(), materialization_owner(materialization)); // gate BE H5
             design_.signal_info_.push_back(std::move(info));
@@ -3198,6 +3201,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     signal.event_variable = event_variable;
     configure_net_signal(signal, declaration, net_type.kind);
     info.hir_declaration = declaration_id;
+    if (effective_type.target.target.valid()) {
+        info.declared_type_id = effective_type.target.target;
+    }
     ElaboratedDesign::record_owner(design_.signal_owners_,
         design_.signal_info_.size(), materialization_owner(materialization)); // gate BE H5
     design_.signal_info_.push_back(std::move(info));

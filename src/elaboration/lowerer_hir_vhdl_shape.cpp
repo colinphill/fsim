@@ -558,8 +558,8 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
         const auto binding
             = hir_runtime_binding(declaration, hir_process_scope_, false);
         if (binding && binding->signal && !binding->signal_selection
-            && *binding->signal < design_.signal_info_.size()) {
-            const auto& info = design_.signal_info_[*binding->signal];
+            && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()) {
+            const auto& info = design_.signal_info_[hir_signal_info_id(*binding->signal)];
             PackedTypeMetadata layout;
             layout.vhdl_array = info.vhdl_array;
             layout.packed_members = info.packed_members;

@@ -17347,7 +17347,7 @@ HierarchyBuilder::connect_compiled_boundary_port(
             adapter.operations.emplace_back(Jump { 2 });
             conversion_start = 2U;
         }
-        adapter.operations.emplace_back(ReadSignal { 0, source });
+        adapter.operations.emplace_back(ReadSignal { 0, SignalRef::direct(source) });
         RegisterId converted = 1;
         if (destination_domain == frontend::ValueDomain::Boolean) {
             adapter.register_count = 3;
@@ -17440,7 +17440,7 @@ HierarchyBuilder::connect_compiled_boundary_port(
             });
         }
         adapter.operations.emplace_back(
-            WriteUpdate { destination, converted });
+            WriteUpdate { SignalRef::direct(destination), converted });
         adapter.operations.emplace_back(WaitSensitivity { });
         adapter.operations.emplace_back(Jump { conversion_start });
         adapter.driver_regions.push_back(Process::DriverRegion {
@@ -17471,7 +17471,7 @@ HierarchyBuilder::connect_compiled_boundary_port(
         };
         undriven.operations.emplace_back(LoadConstant {
             0, PackedLogic4(actual_info.width, Logic4::z) });
-        undriven.operations.emplace_back(WriteUpdate { actual, 0 });
+        undriven.operations.emplace_back(WriteUpdate { SignalRef::direct(actual), 0 });
         undriven.operations.emplace_back(Halt { });
         undriven.driver_regions.push_back(Process::DriverRegion {
             actual,
@@ -18280,13 +18280,13 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
         if (!initialize) {
             process.operations.emplace_back(WaitSensitivity { });
         }
-        process.operations.emplace_back(ReadSignal { 0U, source });
+        process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(source) });
         if (delay == 0U) {
             process.operations.emplace_back(WriteBlocking {
-                destination, 0U });
+                SignalRef::direct(destination), 0U });
         } else {
             process.operations.emplace_back(WriteAfter {
-                destination, 0U, delay });
+                SignalRef::direct(destination), 0U, delay });
         }
         if (initialize) {
             process.operations.emplace_back(WaitSensitivity { });
@@ -18380,17 +18380,17 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             { pending, runtime::simir::EdgeKind::any });
         process.initialize = true;
         process.operations.emplace_back(WaitSensitivity { });
-        process.operations.emplace_back(ReadSignal { 0U, pending });
+        process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(pending) });
         process.operations.emplace_back(Branch {
             0U, 3U, 0U, UnknownBranchPolicy::when_false });
-        process.operations.emplace_back(SignalLastEvent { 1U, event });
+        process.operations.emplace_back(SignalLastEvent { 1U, SignalRef::direct(event) });
         process.operations.emplace_back(LoadConstant {
             2U, unsigned_value(0U, 64U) });
         process.operations.emplace_back(Binary {
             BinaryOperator::equal, 3U, 1U, 2U });
         runtime::simir::RegisterId condition = 3U;
         if (edge != runtime::simir::EdgeKind::any) {
-            process.operations.emplace_back(ReadSignal { 4U, event });
+            process.operations.emplace_back(ReadSignal { 4U, SignalRef::direct(event) });
             process.operations.emplace_back(LoadConstant {
                 5U,
                 unsigned_value(
@@ -18406,18 +18406,18 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             process.operations.size() + 1U);
         process.operations.emplace_back(Branch {
             condition, apply, 0U, UnknownBranchPolicy::when_false });
-        process.operations.emplace_back(ReadSignal { 8U, request });
+        process.operations.emplace_back(ReadSignal { 8U, SignalRef::direct(request) });
         if (delay == 0U) {
             process.operations.emplace_back(WriteUpdate {
-                destination, 8U, SignalUpdateDomain::systemverilog_nba });
+                SignalRef::direct(destination), 8U, SignalUpdateDomain::systemverilog_nba });
         } else {
             process.operations.emplace_back(WriteAfter {
-                destination, 8U, delay,
+                SignalRef::direct(destination), 8U, delay,
                 SignalUpdateDomain::systemverilog_nba });
         }
         process.operations.emplace_back(LoadConstant {
             9U, unsigned_value(0U, 1U) });
-        process.operations.emplace_back(WriteBlocking { pending, 9U });
+        process.operations.emplace_back(WriteBlocking { SignalRef::direct(pending), 9U });
         process.operations.emplace_back(Jump { 0U });
         for (const auto signal : { destination, pending }) {
             process.driver_regions.push_back({
@@ -18796,12 +18796,12 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             process.initialize = true;
             process.observed = true;
             process.operations.emplace_back(WaitSensitivity { });
-            process.operations.emplace_back(ReadSignal { 0U, *flag });
+            process.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(*flag) });
             process.operations.emplace_back(runtime::simir::LoadConstant {
                 1U, unsigned_value(1U, 1U) });
             process.operations.emplace_back(runtime::simir::Binary {
                 runtime::simir::BinaryOperator::bit_xor, 0U, 0U, 1U });
-            process.operations.emplace_back(WriteBlocking { *flag, 0U });
+            process.operations.emplace_back(WriteBlocking { SignalRef::direct(*flag), 0U });
             process.operations.emplace_back(Jump { 0U });
             process.driver_regions.push_back({ *flag, 0U, 1U, true });
             process.origin = support::GeneratedObjectOrigin::clocking_event;
@@ -25825,7 +25825,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                     program.register_value_kinds.assign(
                         1U, design_.signals_[id].value_kind);
                     program.initialize = false;
-                    program.operations.emplace_back(ReadSignal { 0U, id });
+                    program.operations.emplace_back(ReadSignal { 0U, SignalRef::direct(id) });
                     program.operations.emplace_back(Halt { });
                     install_compiled_vhdl_formal_conversion(std::move(program),
                         0U, 0U, { id }, driven_actual->signal,
@@ -39154,6 +39154,10 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
                 = child_path + "." + formal_declaration.name;
             view_binding.view
                 = formal_declaration.interface_view->view.spelling;
+            view_binding.view_declaration
+                = formal_declaration.interface_view->view.selected;
+            view_binding.converse
+                = formal_declaration.interface_view->converse;
             view_binding.kind = formal_declaration.interface_view->form
                     == semantic::vhdl::ModeViewElementForm::array_view
                 ? frontend::VhdlModeViewIndicationKind::array

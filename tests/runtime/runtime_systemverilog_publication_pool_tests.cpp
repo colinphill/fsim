@@ -106,9 +106,9 @@ PublicationCase run_case(
     if (preallocate) {
         process.operations = {
             WriteUpdate {
-                output, 0U, SignalUpdateDomain::systemverilog_active },
+                SignalRef::direct(output), 0U, SignalUpdateDomain::systemverilog_active },
             WriteUpdate {
-                output, 1U, SignalUpdateDomain::systemverilog_active },
+                SignalRef::direct(output), 1U, SignalUpdateDomain::systemverilog_active },
             Halt { },
         };
     } else {
@@ -211,9 +211,9 @@ void test_publication_hook_reentrant_queue()
         LoadConstant { 0U, PackedLogic4(1U, Logic4::one) },
         LoadConstant { 1U, PackedLogic4(1U, Logic4::zero) },
         WriteUpdate {
-            output, 0U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(output), 0U, SignalUpdateDomain::systemverilog_active },
         WriteUpdate {
-            output, 1U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(output), 1U, SignalUpdateDomain::systemverilog_active },
         Halt { },
     };
     const auto writer_id = interpreter.add_process(std::move(writer));
@@ -228,7 +228,7 @@ void test_publication_hook_reentrant_queue()
         WaitSensitivity { },
         LoadConstant { 0U, PackedLogic4(1U, Logic4::one) },
         WriteUpdate {
-            followup, 0U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(followup), 0U, SignalUpdateDomain::systemverilog_active },
         Halt { },
     };
     const auto waiter_id = interpreter.add_process(std::move(waiter));
@@ -304,9 +304,9 @@ void test_publication_stop_resume()
         LoadConstant { 0U, PackedLogic4(1U, Logic4::one) },
         LoadConstant { 1U, PackedLogic4(1U, Logic4::zero) },
         WriteAfter {
-            output, 0U, 5U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(output), 0U, 5U, SignalUpdateDomain::systemverilog_active },
         WriteAfter {
-            output, 1U, 5U, SignalUpdateDomain::systemverilog_active },
+            SignalRef::direct(output), 1U, 5U, SignalUpdateDomain::systemverilog_active },
         Halt { },
     };
     const auto process_id = interpreter.add_process(std::move(process));

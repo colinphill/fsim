@@ -1349,7 +1349,7 @@ std::size_t ElaboratedDesign::bind_primitive_delay_slots()
                 continue;
             }
             WriteDelayed slotted;
-            slotted.signal = signal;
+            slotted.signal = SignalRef::direct(signal);
             slotted.source = source;
             slotted.delay = delayed(delays.rise);
             slotted.offset = offset;

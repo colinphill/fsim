@@ -714,6 +714,8 @@ process.cold	invoked_program	S	the subprogram program a suspended process contin
 process.cold	hosted_tier_body	Cfg	program binding from the artifact
 process.cold	hosted_tier_size	Cfg	program binding from the artifact
 process.cold	subprogram_activations	S	the invoking activations of a process suspended inside an invoked subprogram program (gate BF P1): empty at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
+process.cold	signal_bindings	S	the signals the slots of the contextual programs a suspended process runs denote (REPLAN R3): empty at every save point, since invoked_program is null there (the save audit refuses with FSIM-SAVE-0011 when it is not)
+process.cold	signal_binding_base	S	the running contextual program's first binding (REPLAN R3): 0 at every save point, as signal_bindings
 process.dynamic_wait	waiting_process	P	dynamic wait registration
 process.dynamic_wait	process_waiters	P	dynamic wait registration
 process.dynamic_wait	dynamic_sensitivity	P	dynamic wait registration

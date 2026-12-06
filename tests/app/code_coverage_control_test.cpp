@@ -427,7 +427,7 @@ void test_counter_control_semantics()
             { 0U } },
         LoadConstant { 0U, constant(3U) },
         CoverageControl { 2U, 0U, 1U, 3U, 0U, "top", true },
-        WriteBlocking { status, 2U },
+        WriteBlocking { SignalRef::direct(status), 2U },
         Halt { },
     };
     interpreter.set_code_coverage_counters({ 0U, 0U });
@@ -491,8 +491,8 @@ void test_coverage_access_semantics()
         CoverageAccess { 2U, SystemVerilogCoverageAccessKind::get,
             0U, RegisterId { 2U }, StringRegisterId { 0U }, "top", true,
             std::nullopt },
-        WriteBlocking { maximum, 1U },
-        WriteBlocking { current, 2U },
+        WriteBlocking { SignalRef::direct(maximum), 1U },
+        WriteBlocking { SignalRef::direct(current), 2U },
         Halt { },
     };
     interpreter.set_code_coverage_counters({ 0U, 0U });
@@ -522,11 +522,11 @@ void test_coverage_access_semantics()
         CoverageAccess { 1U, SystemVerilogCoverageAccessKind::save,
             0U, std::nullopt, std::nullopt, "", false,
             StringRegisterId { 0U } },
-        WriteBlocking { save, 1U },
+        WriteBlocking { SignalRef::direct(save), 1U },
         CoverageAccess { 1U, SystemVerilogCoverageAccessKind::merge,
             0U, std::nullopt, std::nullopt, "", false,
             StringRegisterId { 0U } },
-        WriteBlocking { merge, 1U },
+        WriteBlocking { SignalRef::direct(merge), 1U },
         Halt { },
     };
     (void)service.add_process(std::move(file_process));

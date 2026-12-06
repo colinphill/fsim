@@ -48,7 +48,7 @@ void test_simir_nested_calls()
         LoadConstant { 3, PackedLogic4::from_aval_bval(8, 10, 0) },
         LoadConstant { 4, PackedLogic4::from_aval_bval(8, 0, 0) },
         Call { 9, 6, stack },
-        WriteBlocking { output, 4 },
+        WriteBlocking { SignalRef::direct(output), 4 },
         Halt { },
         Halt { },
         DebugPoint {
@@ -91,8 +91,8 @@ void test_simir_nested_calls()
             LoadConstant { 0, PackedLogic4 { 137, Logic4::one } },
             LoadConstant { 1, PackedLogic4::from_msb_string(result_value) },
             CallableFramePop { 17, { 1 }, { }, { } },
-            WriteBlocking { restored, 0 },
-            WriteBlocking { preserved, 1 },
+            WriteBlocking { SignalRef::direct(restored), 0 },
+            WriteBlocking { SignalRef::direct(preserved), 1 },
             Halt { },
         };
         (void)framed.add_process(std::move(automatic));
@@ -331,7 +331,7 @@ void test_simir_validated_static_wait_completion()
     process.name = "validated_static_wait";
     process.static_sensitivity.push_back({ clock, EdgeKind::posedge });
     process.operations = {
-        WaitOn { { dynamic_trigger } }, WaitSensitivity { }, Halt { }
+        WaitOn { { SignalRef::direct(dynamic_trigger) } }, WaitSensitivity { }, Halt { }
     };
     const auto bound = process;
     const auto id = interpreter.add_process(std::move(process));
@@ -430,7 +430,7 @@ void test_simir_system_command()
     process.operations = {
         LoadStringConstant { 0, "command with spaces" },
         SystemCommand { StringRegisterId { 0 }, RegisterId { 0 } },
-        WriteBlocking { status, 0 },
+        WriteBlocking { SignalRef::direct(status), 0 },
         SystemCommand { std::nullopt, std::nullopt },
         Halt { },
     };
@@ -555,30 +555,30 @@ void test_simir_stochastic_queues()
     load(5, 102);
     add_queue();
     queue_full();
-    process.operations.emplace_back(WriteBlocking { full_before, 6 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(full_before), 6 });
     load(7, 2);
     examine_queue();
-    process.operations.emplace_back(WriteBlocking { mean_interarrival, 8 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(mean_interarrival), 8 });
     load(7, 3);
     examine_queue();
-    process.operations.emplace_back(WriteBlocking { maximum_occupancy, 8 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(maximum_occupancy), 8 });
     process.operations.emplace_back(WaitFor { 6 });
     remove_queue();
-    process.operations.emplace_back(WriteBlocking { removed_job, 9 });
-    process.operations.emplace_back(WriteBlocking { removed_information, 10 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(removed_job), 9 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(removed_information), 10 });
     for (const auto& [code, signal] : std::array {
              std::pair { 4U, shortest_wait },
              std::pair { 5U, longest_wait },
              std::pair { 6U, average_wait } }) {
         load(7, code);
         examine_queue();
-        process.operations.emplace_back(WriteBlocking { signal, 8 });
+        process.operations.emplace_back(WriteBlocking { SignalRef::direct(signal), 8 });
     }
     remove_queue();
     queue_full();
-    process.operations.emplace_back(WriteBlocking { full_after, 6 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(full_after), 6 });
     remove_queue();
-    process.operations.emplace_back(WriteBlocking { empty_status, 3 });
+    process.operations.emplace_back(WriteBlocking { SignalRef::direct(empty_status), 3 });
     process.operations.emplace_back(Halt { });
     (void)interpreter.add_process(std::move(process));
     require(

@@ -19,6 +19,7 @@
 #include <optional>
 #include <queue>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -384,8 +385,11 @@ infer_static_read_ranges(
 // proof that the whole signal inventory is complete.
 // An invocation of a shared subprogram program (gate BF P1) accesses what
 // the program does (`invoke`).
+// `resolve` gives the design signal an operand denotes (a contextual
+// program's slot through its invocation's binding, REPLAN R3).
 template<typename FindContainer, typename Observe, typename ObserveRead,
-    typename RecordWrite, typename RecordContainerWrite, typename Invoke>
+    typename RecordWrite, typename RecordContainerWrite, typename Invoke,
+    typename Resolve>
 bool visit_known_region_accesses(
     const Operation& operation,
     FindContainer&& find_container,
@@ -393,7 +397,8 @@ bool visit_known_region_accesses(
     ObserveRead&& observe_read,
     RecordWrite&& record_write,
     RecordContainerWrite&& record_container_write,
-    Invoke&& invoke)
+    Invoke&& invoke,
+    Resolve&& resolve)
 {
     return visit_operation([&](const auto& value) -> bool {
         using T = std::decay_t<decltype(value)>;
@@ -402,30 +407,30 @@ bool visit_known_region_accesses(
         } else if constexpr (std::is_same_v<T, ReturnSubprogram>) {
             return true;
         } else if constexpr (std::is_same_v<T, ReadSignal>) {
-            observe_read(value, value.kind == SignalReadKind::current
+            observe_read(value, resolve(value.signal), value.kind == SignalReadKind::current
                     ? RegionObservation::none
                     : RegionObservation::previous | RegionObservation::events);
             if (value.clock) {
-                observe(value.clock->id(), RegionObservation::events);
+                observe(resolve(*value.clock), RegionObservation::events);
             }
             if (value.gate) {
-                observe(value.gate->id(), RegionObservation::current);
+                observe(resolve(*value.gate), RegionObservation::current);
             }
             return true;
         } else if constexpr (std::is_same_v<T, SignalEvent>) {
-            observe(value.signal.id(), RegionObservation::events);
+            observe(resolve(value.signal), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, SignalLastValue>) {
-            observe(value.signal.id(), RegionObservation::previous);
+            observe(resolve(value.signal), RegionObservation::previous);
             return true;
         } else if constexpr (std::is_same_v<T, SignalLastEvent>
             || std::is_same_v<T, SignalActive>
             || std::is_same_v<T, SignalLastActive>) {
-            observe(value.signal.id(), RegionObservation::events);
+            observe(resolve(value.signal), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, SignalDriving>
             || std::is_same_v<T, SignalDrivingValue>) {
-            observe(value.signal.id(), RegionObservation::drivers);
+            observe(resolve(value.signal), RegionObservation::drivers);
             return true;
         } else if constexpr (std::is_same_v<T, WriteBlocking>
             || std::is_same_v<T, WriteUpdate>
@@ -451,11 +456,11 @@ bool visit_known_region_accesses(
             || std::is_same_v<T, WriteBlockingDynamicPartSlice>
             || std::is_same_v<T, WriteUpdateDynamicPartSlice>
             || std::is_same_v<T, WriteAfterDynamicPartSlice>) {
-            record_write(value.signal.id());
+            record_write(resolve(value.signal));
             return true;
         } else if constexpr (std::is_same_v<T, ForceSignalSlice>
             || std::is_same_v<T, ReleaseSignalSlice>) {
-            observe(value.signal.id(), RegionObservation::mutation);
+            observe(resolve(value.signal), RegionObservation::mutation);
             return true;
         } else if constexpr (std::is_same_v<T, WaitOn>) {
             for (const auto signal : signal_ids(value.signals)) {
@@ -474,14 +479,14 @@ bool visit_known_region_accesses(
             }
             return true;
         } else if constexpr (std::is_same_v<T, EventAlias>) {
-            observe(value.target.id(),
+            observe(resolve(value.target),
                 RegionObservation::events | RegionObservation::mutation);
             if (value.has_source) {
-                observe(value.source.id(), RegionObservation::events);
+                observe(resolve(value.source), RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, EventTriggered>) {
-            observe(value.event.id(), RegionObservation::events);
+            observe(resolve(value.event), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, EventArrayElement>) {
             // Any element the index may select: a trigger reads and writes
@@ -500,26 +505,26 @@ bool visit_known_region_accesses(
         } else if constexpr (std::is_same_v<T, MonitorInstall>) {
             for (const auto& item : value.values) {
                 if (item.kind == MonitorValueKind::signal) {
-                    observe(item.signal.id(), RegionObservation::current);
+                    observe(resolve(item.signal), RegionObservation::current);
                 }
             }
             return true;
         } else if constexpr (std::is_same_v<T, VitalTimingCheck>) {
-            observe(value.test_signal.id(), RegionObservation::events);
-            observe(runtime::simir::optional_signal_id(value.reference_signal).value_or(value.test_signal.id()),
+            observe(resolve(value.test_signal), RegionObservation::events);
+            observe((value.reference_signal ? resolve(*value.reference_signal) : resolve(value.test_signal)),
                 RegionObservation::events);
             if (value.trigger_signal) {
-                observe(value.trigger_signal->id(), RegionObservation::events);
-                record_write(value.trigger_signal->id());
+                observe(resolve(*value.trigger_signal), RegionObservation::events);
+                record_write(resolve(*value.trigger_signal));
             }
             return true;
         } else if constexpr (std::is_same_v<T, VitalDelay>) {
-            record_write(value.output.id());
+            record_write(resolve(value.output));
             for (const auto mirror : signal_ids(value.wire->mirrors)) {
                 record_write(mirror);
             }
             for (const auto& wire_source : value.wire->wire_sources) {
-                observe(wire_source.shadow.id(), RegionObservation::events);
+                observe(resolve(wire_source.shadow), RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
@@ -543,7 +548,7 @@ bool visit_known_region_accesses(
                 }
             }
             if (value.transaction_signal) {
-                record_write(value.transaction_signal->id());
+                record_write(resolve(*value.transaction_signal));
             }
             return descriptor != nullptr && descriptor->complete;
         } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>
@@ -558,7 +563,7 @@ bool visit_known_region_accesses(
             }
             if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                 if (value.transaction_signal) {
-                    record_write(value.transaction_signal->id());
+                    record_write(resolve(*value.transaction_signal));
                 }
             }
             return descriptor != nullptr && descriptor->complete;
@@ -838,7 +843,7 @@ bool visit_known_region_accesses(
         } else if constexpr (std::is_same_v<T, SignalStrengthText>) {
             // Reads the signal's current value and the strength of every
             // driver (Interpreter::Impl::signal_strength_text).
-            observe(value.signal.id(),
+            observe(resolve(value.signal),
                 RegionObservation::current | RegionObservation::drivers);
             return true;
         } else if constexpr (std::is_same_v<T, ClassStaticMethodCall>) {
@@ -1685,6 +1690,8 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
             effects.push_back({ signal, SignalEffectKind::observe, observations, { } });
         };
         std::vector<SignalId> full_writes;
+        // The contextual program invocations visited (program, binding).
+        std::set<std::pair<SubprogramId, std::vector<SignalId>>> contextual_seen;
         std::string first_impurity;
         const auto note_impurity = [&](const bool pure_now, std::string reason) {
             if (purity_profile && !pure_now && first_impurity.empty()) {
@@ -1799,27 +1806,29 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
         const auto& operations = program.operations();
         std::size_t current_instruction { };
         const auto observe_read = [&](const ReadSignal& read,
+                                      const SignalId read_signal,
                                       const RegionObservation capability) {
-            require_signal(read.signal.id(), descriptors.size());
+            static_cast<void>(read);
+            require_signal(read_signal, descriptors.size());
             const auto found = read_ranges.find(current_instruction);
             if (found != read_ranges.end()) {
-                const auto width = descriptors[read.signal.id()].width;
+                const auto width = descriptors[read_signal].width;
                 if (std::ranges::any_of(found->second,
                         [width](const StaticReadRange& range) {
                             return range.width == 0U || range.offset >= width
                                 || range.width > width - range.offset;
                         })) {
-                    observe_access(read.signal.id(), capability, 0U, 0U);
+                    observe_access(read_signal, capability, 0U, 0U);
                     return;
                 }
                 for (const auto& range : found->second) {
-                    observe_access(read.signal.id(), capability,
+                    observe_access(read_signal, capability,
                         range.offset,
                         range.offset == 0U && range.width == width
                             ? 0U : range.width);
                 }
             } else {
-                observe_access(read.signal.id(), capability, 0U, 0U);
+                observe_access(read_signal, capability, 0U, 0U);
             }
         };
         const auto record_write_access = [&](SignalId signal) {
@@ -1942,17 +1951,42 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
             // A shared subprogram program's accesses are the invoking
             // process's (its reads; the lowering leaves it no writes), each
             // program visited once per process.
+            // A contextual program (REPLAN R3) accesses the signals its
+            // invocation binds: visited once per process and binding.
             auto& subprogram_seen = worker_subprogram_seen[worker];
             const auto stamp = static_cast<std::uint32_t>(index) + 1U;
+            const auto resolve_in = [](const std::span<const SignalId> binding,
+                                       const SignalRef ref) -> SignalId {
+                if (!ref.is_slot()) {
+                    return ref.id();
+                }
+                if (ref.slot_index().index >= binding.size()) {
+                    throw std::runtime_error(
+                        "signal slot without a binding in a subprogram program");
+                }
+                return binding[ref.slot_index().index];
+            };
             const auto invoked = [&](const auto& self,
-                                     const InvokeSubprogram& invoke) -> bool {
+                                     const InvokeSubprogram& invoke,
+                                     const std::span<const SignalId> caller)
+                -> bool {
                 if (invoke.callee >= subprograms.size()) {
                     return false;
                 }
-                if (subprogram_seen[invoke.callee] == stamp) {
+                std::vector<SignalId> binding;
+                binding.reserve(invoke.signals.size());
+                for (const auto operand : invoke.signals) {
+                    binding.push_back(resolve_in(caller, operand));
+                }
+                if (binding.empty()) {
+                    if (subprogram_seen[invoke.callee] == stamp) {
+                        return true;
+                    }
+                    subprogram_seen[invoke.callee] = stamp;
+                } else if (!contextual_seen.emplace(invoke.callee, binding)
+                                .second) {
                     return true;
                 }
-                subprogram_seen[invoke.callee] = stamp;
                 const auto& callee = subprograms[invoke.callee].operations;
                 Operation callee_scratch;
                 for (std::size_t at = 0U; at < callee.size(); ++at) {
@@ -1961,7 +1995,11 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                             find_container, observe, observe_read,
                             record_write_access, record_container_write_access,
                             [&](const InvokeSubprogram& nested) {
-                                return self(self, nested);
+                                return self(self, nested,
+                                    std::span<const SignalId> { binding });
+                            },
+                            [&](const SignalRef ref) {
+                                return resolve_in(binding, ref);
                             })) {
                         return false;
                     }
@@ -1974,8 +2012,9 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                 record_write_access,
                 record_container_write_access,
                 [&](const InvokeSubprogram& invoke) {
-                    return invoked(invoked, invoke);
-                });
+                    return invoked(invoked, invoke, std::span<const SignalId> { });
+                },
+                [](const SignalRef ref) { return ref.id(); });
             if (!access_known) {
                 node.dependencies_unknown = true;
                 if (node.unknown_dependency_instruction

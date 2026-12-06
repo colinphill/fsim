@@ -358,9 +358,9 @@ void populate_counter(Interpreter& interpreter, SignalId& counter, SignalId& mir
     ticker.operations = {
         LoadConstant { 1, PackedLogic4::from_aval_bval(32, 1, 0) },
         WaitFor { 5 },
-        ReadSignal { 0, counter },
+        ReadSignal { 0, SignalRef::direct(counter) },
         Binary { BinaryOperator::add_unsigned, 2, 0, 1 },
-        WriteBlocking { counter, 2 },
+        WriteBlocking { SignalRef::direct(counter), 2 },
         Jump { 1 },
     };
     (void)interpreter.add_process(std::move(ticker));
@@ -371,8 +371,8 @@ void populate_counter(Interpreter& interpreter, SignalId& counter, SignalId& mir
     follower.static_sensitivity = { { counter, EdgeKind::any } };
     follower.operations = {
         WaitSensitivity { },
-        ReadSignal { 0, counter },
-        WriteBlocking { mirror, 0 },
+        ReadSignal { 0, SignalRef::direct(counter) },
+        WriteBlocking { SignalRef::direct(mirror), 0 },
         Jump { 0 },
     };
     (void)interpreter.add_process(std::move(follower));
@@ -648,7 +648,7 @@ struct ActivityRun {
         nba.scheduling_domain = ProcessSchedulingDomain::systemverilog;
         nba.operations = {
             LoadConstant { 0, word32(5) },
-            WriteAfter { delayed, 0, 25, SignalUpdateDomain::systemverilog_nba },
+            WriteAfter { SignalRef::direct(delayed), 0, 25, SignalUpdateDomain::systemverilog_nba },
             Halt { },
         };
         (void)interpreter.add_process(std::move(nba));
@@ -661,7 +661,7 @@ struct ActivityRun {
         fork.operations = {
             LoadConstant { 0, word32(9) },
             Fork { { 4, 7 }, ForkJoinKind::all },
-            WriteBlocking { joined, 0 },
+            WriteBlocking { SignalRef::direct(joined), 0 },
             Halt { },
             WaitFor { 10 },
             LoadConstant { 0, word32(9) },
@@ -680,8 +680,8 @@ struct ActivityRun {
         waiter.static_sensitivity = { { delayed, EdgeKind::any } };
         waiter.operations = {
             WaitSensitivity { },
-            ReadSignal { 0, delayed },
-            WriteBlocking { waited, 0 },
+            ReadSignal { 0, SignalRef::direct(delayed) },
+            WriteBlocking { SignalRef::direct(waited), 0 },
             Jump { 0 },
         };
         (void)interpreter.add_process(std::move(waiter));
@@ -694,7 +694,7 @@ struct ActivityRun {
         driver.operations = {
             LoadConstant { 0, word32(3) },
             LoadConstant { 1, word32(6) },
-            WriteProjectedWaveform { projected,
+            WriteProjectedWaveform { SignalRef::direct(projected),
                 { ProjectedWaveformElement { 0, 15, std::nullopt, 0U },
                     ProjectedWaveformElement { 1, 30, std::nullopt, 0U } },
                 0, ProjectedDelayMode::transport },

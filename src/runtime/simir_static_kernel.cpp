@@ -2384,7 +2384,7 @@ void Interpreter::Impl::StaticKernel::rewrite_conversion(Member& member,
             operation = Operation { Jump { write } };
         }
     }
-    member.operations().emplace_back(WriteUpdate { target, output,
+    member.operations().emplace_back(WriteUpdate { SignalRef::direct(target), output,
         SignalUpdateDomain::generic });
     member.operations().emplace_back(WaitSensitivity { });
     member.operations().emplace_back(Jump { 0U });
@@ -5474,7 +5474,7 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
                 continue;
             }
             const ReadSignal read { last->destination,
-                slots_[histories_[index].last_value_slot].signal };
+                SignalRef::direct(slots_[histories_[index].last_value_slot].signal) };
             operation = Operation { read };
         }
     }
@@ -14237,7 +14237,10 @@ void visit_read_signals(Operation& operation, Visit&& visit)
             if (op.gate) {
                 visit(*op.gate);
             }
-        } else if constexpr (std::is_same_v<T, WaitOn>) {
+        } else if constexpr (std::is_same_v<T, WaitOn>
+            || std::is_same_v<T, InvokeSubprogram>) {
+            // An invocation's signals bind a contextual program's slots,
+            // which it reads (REPLAN R3: in formals only).
             for (auto& signal : op.signals) {
                 visit(signal);
             }

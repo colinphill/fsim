@@ -569,6 +569,11 @@ bool remap_operation_signals(
             || std::is_same_v<Type, EventArrayElement>) {
             // Names signals in ways this renaming does not cover.
             accepted = false;
+        } else if constexpr (std::is_same_v<Type, InvokeSubprogram>) {
+            // The signals the call binds the program's slots to (REPLAN R3);
+            // the program names no instance's objects (its sharing key).
+            accepted = std::ranges::all_of(value.signals,
+                [&](auto& signal) { return map_signal(signal); });
         } else {
             // In place (no hierarchy), an operation that names no signal
             // keeps its meaning; a template moved to another hierarchy
@@ -1884,7 +1889,10 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                     }
                     return false;
                 }
-                continue;
+                // The signals it binds are this instance's: renamed below.
+                if (invoke->signals.empty()) {
+                    continue;
+                }
             }
             if (!remap_concurrent_operation(
                     operation, formal_signals,

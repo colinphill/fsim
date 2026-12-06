@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Contextual subprogram programs (REPLAN R3): a subprogram whose signal
+# formals are read-only (VHDL `signal ... in`, IEEE 1076-2008 4.2.2.3;
+# SystemVerilog `const ref`, IEEE 1800-2023 13.5.2) and bound to whole
+# signals is lowered once per declared shape and invoked with the signals each
+# call binds. The reports of every engine, with and without
+# FSIM_SHARED_SUBPROGRAMS=1, must equal the values nvc 1.23.1 (VHDL) and
+# Vivado xsim 2025.2.1 (SystemVerilog) print; with sharing, the hir-frames
+# trace must show the shared programs: two for the VHDL procedure (x and y
+# share one shape, z has its own), one for the SystemVerilog `const ref`
+# function and one for the `const ref` task (a and b share each), and none
+# for functions writing through a plain `ref` (not read-only).
+
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
+
+if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
+  message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
+endif()
+if(NOT DEFINED FSIM_FIXTURE_DIR OR NOT IS_DIRECTORY "${FSIM_FIXTURE_DIR}")
+  message(FATAL_ERROR "FSIM_FIXTURE_DIR must name the contextual subprogram fixture directory")
+endif()
+foreach(variable IN ITEMS FSIM_STATIC_KERNEL FSIM_KERNEL_VERIFY
+    FSIM_PROFILE_PHASES FSIM_PROFILE_KERNEL FSIM_VERIFY_ARTIFACT
+    FSIM_SHARED_SUBPROGRAMS FSIM_TRACE)
+  unset(ENV{${variable}})
+endforeach()
+
+string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef workspace_id)
+set(workspace "${CMAKE_CURRENT_BINARY_DIR}/fsim-contextual-subprograms-${workspace_id}")
+fsim_test_workspace("${workspace}")
+
+function(run_fsim_step CASE_DIR STEP_NAME)
+  execute_process(
+    COMMAND "${FSIM_EXECUTABLE}" ${ARGN}
+    WORKING_DIRECTORY "${CASE_DIR}"
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE stdout
+    ERROR_VARIABLE stderr)
+  if(NOT "${result}" STREQUAL "0")
+    message(FATAL_ERROR
+      "${STEP_NAME} failed (${result})\n"
+      "stdout:\n${stdout}\nstderr:\n${stderr}\nworkspace: ${CASE_DIR}")
+  endif()
+  # The reports, in sorted order (processes of one time step may report in
+  # either order).
+  string(REGEX MATCHALL "ctx [a-z0-9]+=[0-9a-f]+" reports "${stdout}\n${stderr}")
+  list(SORT reports)
+  list(JOIN reports ";" reports)
+  set(${STEP_NAME}_reports "${reports}" PARENT_SCOPE)
+  # The shared programs the elaboration made (FSIM_TRACE=hir-frames).
+  string(REGEX MATCHALL "shared-subprogram new [^\n]*" programs "${stderr}")
+  set(${STEP_NAME}_programs "${programs}" PARENT_SCOPE)
+endfunction()
+
+# Each case: name|source|top|compile options (',' separated, '-' for
+# none)|expected reports (sorted, ',' separated)|shared programs|key part
+# naming the signal actual (10: a VHDL signal formal, 18: a ref signal).
+set(cases
+  "count_ones|count_ones.vhd|work.tb|--standard,2008|ctx w0=7,ctx w1=1,ctx x2=4,ctx x=3,ctx y=7,ctx z=2|2|10"
+  "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
+  "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
+  "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
+
+foreach(entry IN LISTS cases)
+  string(REPLACE "|" ";" parts "${entry}")
+  list(GET parts 0 case)
+  list(GET parts 1 source)
+  list(GET parts 2 top)
+  list(GET parts 3 options)
+  list(GET parts 4 expected)
+  list(GET parts 5 program_count)
+  list(GET parts 6 key_part)
+  if(options STREQUAL "-")
+    set(options "")
+  else()
+    string(REPLACE "," ";" options "${options}")
+  endif()
+  string(REPLACE "," ";" expected "${expected}")
+  set(case_dir "${workspace}/${case}")
+  file(MAKE_DIRECTORY "${case_dir}")
+  file(COPY_FILE "${FSIM_FIXTURE_DIR}/${source}" "${case_dir}/${source}")
+  run_fsim_step("${case_dir}" compile compile -q ${options} "${source}")
+  foreach(share IN ITEMS 0 1)
+    set(ENV{FSIM_SHARED_SUBPROGRAMS} ${share})
+    set(ENV{FSIM_TRACE} hir-frames)
+    run_fsim_step("${case_dir}" elaborate elaborate -q ${top} --no-aot)
+    unset(ENV{FSIM_TRACE})
+    unset(ENV{FSIM_SHARED_SUBPROGRAMS})
+    if(share)
+      set(shared 0)
+      foreach(program IN LISTS elaborate_programs)
+        if(program MATCHES "\\|${key_part}:")
+          math(EXPR shared "${shared} + 1")
+        endif()
+      endforeach()
+      if(NOT shared EQUAL program_count)
+        message(FATAL_ERROR
+          "${case}: ${shared} contextual programs (key part ${key_part}), "
+          "expected ${program_count}\ntrace:\n${elaborate_programs}\n"
+          "workspace: ${case_dir}")
+      endif()
+    endif()
+    foreach(engine IN ITEMS interpreter v4)
+      run_fsim_step("${case_dir}" run simulate --engine ${engine})
+      if(NOT "${run_reports}" STREQUAL "${expected}")
+        message(FATAL_ERROR
+          "${case} (FSIM_SHARED_SUBPROGRAMS=${share}, ${engine}): reports "
+          "differ\nExpected: ${expected}\nActual:   ${run_reports}\n"
+          "workspace: ${case_dir}")
+      endif()
+    endforeach()
+  endforeach()
+endforeach()
+
+# Passed: remove this run's workspaces (a failure above keeps them).
+fsim_test_workspace_cleanup()

@@ -1938,7 +1938,7 @@ Lowerer::hir_vhdl_lazy_global_constant(
     if (const auto binding = hir_runtime_binding(
             declaration_id, hir_process_scope_, false);
         binding && binding->signal && !binding->signal_selection
-        && read_only_signals_.contains(*binding->signal)) {
+        && hir_read_only_signal(*binding->signal)) {
         return std::nullopt;
     }
     // Only declarations outside processes and subprograms; their locals

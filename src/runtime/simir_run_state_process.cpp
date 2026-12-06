@@ -534,10 +534,16 @@ void audit_processes(const Impl& impl, const Findings& findings)
         // in the invoked program, which the image does not name yet: the
         // save is refused rather than resuming the process elsewhere. The
         // reference interpreter runs it (no alternate executor).
+        // The signals a contextual program's slots denote (REPLAN R3) live
+        // only while it runs.
         FSIM_RS_IDLE("process.cold", subprogram_activations);
         FSIM_RS_IDLE("process.cold", invoked_program);
+        FSIM_RS_IDLE("process.cold", signal_bindings);
+        FSIM_RS_IDLE("process.cold", signal_binding_base);
         if (!state->cold().subprogram_activations.empty()
-            || state->cold().invoked_program != nullptr) {
+            || state->cold().invoked_program != nullptr
+            || !state->cold().signal_bindings.empty()
+            || state->cold().signal_binding_base != 0U) {
             findings.add("FSIM-SAVE-0011: process " + std::to_string(id)
                 + " is suspended inside an invoked subprogram program, which "
                   "the run-state image does not describe");

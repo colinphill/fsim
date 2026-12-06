@@ -760,12 +760,12 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                     process, op.destination));
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, ReadSignal>) {
-            (void)get_signal(op.signal.id());
+            (void)get_signal(signal_of(process, op.signal));
             if (op.kind == SignalReadKind::current) {
                 // A SystemVerilog reader sees a std_logic value through the
                 // Logic4 mapping (IEEE 1800-2023 21.2.1.3): 'H' is 1, 'L' is
                 // 0, 'U', 'W' and '-' are x.
-                auto value = logical_signal_value(op.signal.id());
+                auto value = logical_signal_value(signal_of(process, op.signal));
                 if (value.is_logic9()
                     && process.program().scheduling_domain()
                         == ProcessSchedulingDomain::systemverilog) {
@@ -783,9 +783,9 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             bool value {};
             try {
                 if constexpr (std::is_same_v<OperationType, SignalEvent>) {
-                    value = signal_event_attribute(op.signal.id(), op.selection);
+                    value = signal_event_attribute(signal_of(process, op.signal), op.selection);
                 } else {
-                    value = signal_active_attribute(op.signal.id(), op.selection);
+                    value = signal_active_attribute(signal_of(process, op.signal), op.selection);
                 }
             } catch (const std::invalid_argument& error) {
                 fail(process, error.what());
@@ -796,7 +796,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
         } else if constexpr (std::is_same_v<OperationType, SignalLastValue>) {
             try {
                 get_register(process, op.destination) = coerce_value_kind(
-                    signal_last_value_attribute(op.signal.id(), op.selection),
+                    signal_last_value_attribute(signal_of(process, op.signal), op.selection),
                     register_value_kind(process, op.destination));
             } catch (const std::invalid_argument& error) {
                 fail(process, error.what());
@@ -808,10 +808,10 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             try {
                 if constexpr (std::is_same_v<OperationType, SignalLastEvent>) {
                     elapsed = signal_last_event_attribute(
-                        op.signal.id(), op.selection);
+                        signal_of(process, op.signal), op.selection);
                 } else {
                     elapsed = signal_last_active_attribute(
-                        op.signal.id(), op.selection);
+                        signal_of(process, op.signal), op.selection);
                 }
             } catch (const std::invalid_argument& error) {
                 fail(process, error.what());
@@ -1468,20 +1468,20 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             commit_driver(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value));
         } else if constexpr (std::is_same_v<OperationType, WriteUpdate>) {
             auto value = get_register(process, op.source);
             ++process.pc;
             stage_update(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 op.domain);
         } else if constexpr (std::is_same_v<OperationType, WriteAfter>) {
             auto value = get_register(process, op.source);
             ++process.pc;
-            schedule_after_update(process.id, op.signal.id(), std::move(value),
+            schedule_after_update(process.id, signal_of(process, op.signal), std::move(value),
                 std::nullopt, op.domain, op.delay);
         } else if constexpr (std::is_same_v<OperationType, WriteDelayed>) {
             auto value = get_register(process, op.source);
@@ -1496,7 +1496,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_inertial(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 std::nullopt,
                 op.delays,
@@ -1506,7 +1506,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 value,
                 std::nullopt,
                 op.delay,
@@ -1526,7 +1526,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected_waveform(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 elements,
                 std::nullopt,
                 rejection,
@@ -1536,7 +1536,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             commit_driver_slice(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 op.offset);
         } else if constexpr (std::is_same_v<OperationType, WriteUpdateSlice>) {
@@ -1544,21 +1544,21 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             stage_update_slice(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 op.offset,
                 op.domain);
         } else if constexpr (std::is_same_v<OperationType, WriteAfterSlice>) {
             auto value = get_register(process, op.source);
             ++process.pc;
-            schedule_after_update(process.id, op.signal.id(), std::move(value),
+            schedule_after_update(process.id, signal_of(process, op.signal), std::move(value),
                 op.offset, op.domain, op.delay);
         } else if constexpr (std::is_same_v<OperationType, WriteInertialSlice>) {
             auto value = get_register(process, op.source);
             ++process.pc;
             schedule_inertial(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 op.offset,
                 op.delays,
@@ -1572,7 +1572,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 value,
                 op.offset,
                 op.delay,
@@ -1592,7 +1592,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected_waveform(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 elements,
                 op.offset,
                 rejection,
@@ -1604,7 +1604,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             if (offset) {
                 commit_driver_slice(
                     process.id,
-                    op.signal.id(),
+                    signal_of(process, op.signal),
                     std::move(value),
                     *offset);
             }
@@ -1615,7 +1615,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             if (offset) {
                 stage_update_slice(
                     process.id,
-                    op.signal.id(),
+                    signal_of(process, op.signal),
                     std::move(value),
                     *offset,
                     op.domain);
@@ -1627,7 +1627,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             const auto written = written_offset(op.selection);
             ++process.pc;
             if (written) {
-                schedule_after_update(process.id, op.signal.id(),
+                schedule_after_update(process.id, signal_of(process, op.signal),
                     std::move(value), *written, op.domain, op.delay);
             }
         } else if constexpr (std::is_same_v<OperationType, WriteBlockingDynamicPartSlice>) {
@@ -1640,7 +1640,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 if (write) {
                     commit_driver_slice(
                         process.id,
-                        op.signal.id(),
+                        signal_of(process, op.signal),
                         write->value,
                         write->offset);
                 }
@@ -1657,7 +1657,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 if (write) {
                     stage_update_slice(
                         process.id,
-                        op.signal.id(),
+                        signal_of(process, op.signal),
                         write->value,
                         write->offset,
                         op.domain);
@@ -1673,7 +1673,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                     op.selection);
                 ++process.pc;
                 if (write) {
-                    schedule_after_update(process.id, op.signal.id(),
+                    schedule_after_update(process.id, signal_of(process, op.signal),
                         std::move(write->value), write->offset, op.domain,
                         op.delay);
                 }
@@ -1685,7 +1685,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 const auto offset = op.selection
                     ? selected_offset(*op.selection)
                     : op.offset;
-                force_slice_from_process(process.id, op.signal.id(),
+                force_slice_from_process(process.id, signal_of(process, op.signal),
                     get_register(process, op.source), offset,
                     op.driving_value, op.port_segment);
             } catch (const std::invalid_argument& error) {
@@ -1697,7 +1697,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 const auto offset = op.selection
                     ? selected_offset(*op.selection)
                     : op.offset;
-                release_slice_from_process(process.id, op.signal.id(),
+                release_slice_from_process(process.id, signal_of(process, op.signal),
                     offset, op.width, op.driving_value,
                     op.port_segment);
             } catch (const std::invalid_argument& error) {
@@ -1710,7 +1710,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_inertial(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 std::move(value),
                 offset,
                 op.delays,
@@ -1727,7 +1727,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 if (write) {
                     schedule_inertial(
                         process.id,
-                        op.signal.id(),
+                        signal_of(process, op.signal),
                         std::move(write->value),
                         write->offset,
                         op.delays,
@@ -1742,7 +1742,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 value,
                 offset,
                 op.delay,
@@ -1763,7 +1763,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
             schedule_projected_waveform(
                 process.id,
-                op.signal.id(),
+                signal_of(process, op.signal),
                 elements,
                 offset,
                 rejection,

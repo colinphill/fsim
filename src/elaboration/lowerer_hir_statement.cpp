@@ -2594,7 +2594,7 @@ bool Lowerer::lower_hir_systemverilog_event_array_dispatch(
     element.left = elements.empty() ? 0 : elements.front().first;
     element.elements.reserve(elements.size());
     for (const auto& entry : elements) {
-        element.elements.push_back(entry.second);
+        element.elements.push_back(SignalRef::direct(entry.second));
     }
     const bool wait = element.operation == EventArrayOperation::wait;
     process_.operations.emplace_back(std::move(element));
@@ -2837,7 +2837,7 @@ bool Lowerer::lower_hir_force_release(
             const auto width = design_.signal_info_[*signal].width;
             if (!force) {
                 process_.operations.emplace_back(ReleaseSignalSlice {
-                    *signal, 0U, static_cast<std::uint32_t>(width),
+                    SignalRef::direct(*signal), 0U, static_cast<std::uint32_t>(width),
                     std::nullopt, vhdl_driving_value });
                 return true;
             }
@@ -2853,7 +2853,7 @@ bool Lowerer::lower_hir_force_release(
                     value && hir_expression_signed(*value));
             }
             process_.operations.emplace_back(ForceSignalSlice {
-                *signal, *force_value, 0U, std::nullopt,
+                SignalRef::direct(*signal), *force_value, 0U, std::nullopt,
                 vhdl_driving_value });
             return true;
         }
@@ -3188,7 +3188,7 @@ bool Lowerer::lower_hir_force_release(
             bridged.width = info.width;
             bridged.domain = info.source_domain;
             bridged.signed_value = info.is_signed;
-            bridged.signal = image->signal;
+            bridged.signal = SignalRef::direct(image->signal);
             binding = bridged;
             hierarchical_element = image->selection;
             placed = true;
@@ -3259,7 +3259,7 @@ bool Lowerer::lower_hir_force_release(
                     = design_.signal_info_[*signal].source_domain;
                 hierarchical.signed_value
                     = design_.signal_info_[*signal].is_signed;
-                hierarchical.signal = signal;
+                hierarchical.signal = SignalRef::direct(*signal);
                 binding = hierarchical;
                 const auto& merged = design_.signal_info_[*signal].name;
                 port_segment = merged != path
@@ -3420,7 +3420,7 @@ bool Lowerer::lower_hir_force_release(
     if (!force) {
         // IEEE 1800-2017 10.6.2: a released variable keeps its forced value
         // until its next assignment; a released net takes its drivers' value.
-        const auto& released = design_.signal_info_.at(*binding->signal);
+        const auto& released = design_.signal_info_.at(hir_signal_info_id(*binding->signal));
         // A variable driven by a continuous assignment re-evaluates instead.
         const auto continuously_assigned = [&] {
             // A hierarchical target (`release sub.v`) has no declaration in
@@ -3547,7 +3547,7 @@ bool Lowerer::lower_hir_force_release(
         return frontend::is_real_scalar_kind(kind);
     };
     auto target_kind = !member && !constant_selection && !dynamic_selection
-        ? design_.signal_info_.at(*binding->signal).systemverilog_scalar
+        ? design_.signal_info_.at(hir_signal_info_id(*binding->signal)).systemverilog_scalar
         : frontend::SystemVerilogScalarKind::None;
     // A selected element or member of a real type (an element of an array
     // of real nettype nets) takes a real value too.
@@ -4603,7 +4603,7 @@ Lowerer::lower_hir_wake_guard(
          ++index) {
         const auto signal = terms[index].signal;
         const auto event = allocate_register(1U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(SignalEvent { event, signal });
+        process_.operations.emplace_back(SignalEvent { event, SignalRef::direct(signal) });
         auto fired = event;
         if (terms[index].edge != runtime::simir::EdgeKind::any) {
             const bool positive
@@ -4611,9 +4611,9 @@ Lowerer::lower_hir_wake_guard(
             const auto domain = design_.signal_info_[signal].source_domain;
             const auto previous = allocate_register(1U, domain);
             process_.operations.emplace_back(
-                SignalLastValue { previous, signal });
+                SignalLastValue { previous, SignalRef::direct(signal) });
             const auto current = allocate_register(1U, domain);
-            process_.operations.emplace_back(ReadSignal { current, signal });
+            process_.operations.emplace_back(ReadSignal { current, SignalRef::direct(signal) });
             const auto zero = allocate_register(1U, frontend::ValueDomain::Bit2);
             const auto one = allocate_register(1U, frontend::ValueDomain::Bit2);
             process_.operations.emplace_back(
@@ -4824,7 +4824,7 @@ bool Lowerer::lower_hir_sensitivity_wait(
                 hir_source_span(sensitivities.front().source),
                 [&](const SignalId event) {
                     process_.operations.emplace_back(WaitOn {
-                        { event },
+                        { SignalRef::direct(event) },
                         { runtime::simir::EdgeKind::any },
                     });
                     emit_deferred_flush_point();
@@ -5112,7 +5112,7 @@ bool Lowerer::lower_hir_sensitivity_wait(
                 state.width,
                 design_.signal_info_[*state.signal].source_domain);
             process_.operations.emplace_back(ReadSignal {
-                *baseline, *state.signal });
+                *baseline, SignalRef::direct(*state.signal) });
         }
         if (!baseline) {
             return false;
@@ -5212,7 +5212,7 @@ bool Lowerer::lower_hir_sensitivity_wait(
                 state.width,
                 design_.signal_info_[*state.signal].source_domain);
             process_.operations.emplace_back(ReadSignal {
-                *current, *state.signal });
+                *current, SignalRef::direct(*state.signal) });
         }
         if (!current) {
             return false;
@@ -5901,7 +5901,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             info.width, info.source_domain);
         process_.operations.emplace_back(ReadSignal {
             destination,
-            signal->second,
+            SignalRef::direct(signal->second),
             sample_concurrent_assertion_reads_
                 ? SignalReadKind::sampled
                 : SignalReadKind::current,
@@ -6749,10 +6749,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     member->offset);
                 if (nonblocking || signal_assignment) {
                     process_.operations.emplace_back(WriteUpdateSlice {
-                        member->signal, *lowered, offset, update_domain });
+                        SignalRef::direct(member->signal), *lowered, offset, update_domain });
                 } else {
                     process_.operations.emplace_back(WriteBlockingSlice {
-                        member->signal, *lowered, offset });
+                        SignalRef::direct(member->signal), *lowered, offset });
                 }
                 hierarchical_reference_used_ = true;
                 return true;
@@ -8158,7 +8158,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             const auto binding = hir_runtime_binding(
                 *declaration, hir_process_scope_, true);
-            if (!binding || binding->signal != signal) {
+            if (!binding
+                || hir_identity_signal(binding->signal, "signal match")
+                    != std::optional { signal }) {
                 return std::nullopt;
             }
             return binding;
@@ -8197,7 +8199,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             process_.operations.emplace_back(EventAlias {
                 *event_target->signal,
-                null_event ? SignalId { } : *event_source->signal,
+                null_event ? SignalRef::direct(SignalId { }) : *event_source->signal,
                 !null_event,
             });
             return true;
@@ -8415,7 +8417,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : std::nullopt;
             const auto* base_info = base_binding && base_binding->signal
                     && !hir_container_object_binding(select.operands.front())
-                ? &design_.signal_info_.at(*base_binding->signal)
+                ? &design_.signal_info_.at(hir_signal_info_id(*base_binding->signal))
                 : nullptr;
             // An automatic variable held in a register.
             const bool local_base = base_binding && !base_binding->signal
@@ -8909,7 +8911,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             lowered = converted;
                         }
                         process_.operations.emplace_back(WriteUpdateSlice {
-                            target_signal,
+                            SignalRef::direct(target_signal),
                             *lowered,
                             static_cast<std::uint32_t>(packed_offset),
                             update_domain,
@@ -10946,14 +10948,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         element->width,
                         *continuous_delays != TransitionDelays { });
                     process_.operations.emplace_back(WriteInertialSlice {
-                        target_signal, *lowered, offset, *continuous_delays,
+                        SignalRef::direct(target_signal), *lowered, offset, *continuous_delays,
                         update_domain });
                 } else if (has_element_alias) {
                     process_.operations.emplace_back(WriteUpdate {
-                        target_signal, *lowered, update_domain });
+                        SignalRef::direct(target_signal), *lowered, update_domain });
                 } else {
                     process_.operations.emplace_back(WriteUpdateSlice {
-                        target_signal, *lowered, offset, update_domain });
+                        SignalRef::direct(target_signal), *lowered, offset, update_domain });
                 }
                 return true;
             }
@@ -12344,7 +12346,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 binding.domain = info.source_domain;
                 binding.signed_value = info.is_signed;
                 binding.integer_range = info.integer_range;
-                binding.signal = *signal;
+                binding.signal = SignalRef::direct(*signal);
                 return binding;
             }
             // A declaration of another scope (a generate block's object
@@ -12653,7 +12655,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
         if (statement->vhdl != nullptr && signal_assignment
             && mode_view_target_binding
             && mode_view_target_binding->signal
-            && *mode_view_target_binding->signal
+            && hir_signal_info_id(*mode_view_target_binding->signal)
                 < design_.signal_info_.size()) {
             // The driver covers every scalar subelement of the target's
             // longest static prefix (IEEE 1076-2008 8.1, 10.5.2.2): a
@@ -12746,7 +12748,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     = normalize_path(full_target);
                 const auto& info
                     = design_.signal_info_[
-                        *mode_view_target_binding->signal];
+                        hir_signal_info_id(*mode_view_target_binding->signal)];
                 for (const auto& view_binding :
                      info.vhdl_mode_view_bindings) {
                     for (const auto& endpoint : view_binding.elements) {
@@ -14210,16 +14212,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
         // A synchronous drive of an inout clockvar writes the signal, not
         // its sampled copy (IEEE 1800-2017 14.16).
         if (binding && binding->signal && nonblocking
-            && *binding->signal < design_.signal_info_.size()) {
-            if (const auto drive = signal_companion(*binding->signal,
+            && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()) {
+            if (const auto drive = signal_companion(*hir_identity_signal(binding->signal, "clocking drive"),
                     CompanionRole::clocking_drive, 0U, 0U, "$drive")) {
-                binding->signal = *drive;
+                binding->signal = SignalRef::direct(*drive);
             }
         }
         // Any write of an output clockvar's request is a synchronous drive
         // (14.16).
         if (binding && binding->signal) {
-            emit_clocking_drive_pending(*binding->signal);
+            emit_clocking_drive_pending(*hir_identity_signal(binding->signal, "clocking drive"));
         }
         // A whole unpacked structure from its packed image, as a class
         // property holds it (IEEE 1800-2017 7.2, 10.4.1).
@@ -14490,11 +14492,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 || target_expression->vhdl->kind
                     != semantic::vhdl::ExpressionKind::call
                 || !binding->signal
-                || *binding->signal >= design_.signal_info_.size()) {
+                || hir_signal_info_id(*binding->signal) >= design_.signal_info_.size()) {
                 return std::nullopt;
             }
             const auto& vhdl_expression = *target_expression->vhdl;
-            const auto& info = design_.signal_info_[*binding->signal];
+            const auto& info = design_.signal_info_[hir_signal_info_id(*binding->signal)];
             const auto* array = info.vhdl_array.get();
             if (array == nullptr
                 || array->dimensions.size()
@@ -17838,7 +17840,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 vhdl_projected_assignment->mode,
             });
         } else if (runtime_delay && (constant_selection || (!index && !slice))) {
-            initialize_delayed_net_driver(*binding->signal,
+            initialize_delayed_net_driver(*hir_identity_signal(binding->signal, "delayed net driver"),
                 constant_selection ? constant_selection->offset : 0U,
                 register_width(*lowered), continuous_assignment);
             process_.operations.emplace_back(WriteDelayed {
@@ -17881,7 +17883,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 span);
             return true;
         } else if (constant_selection && transition_delays) {
-            initialize_delayed_net_driver(*binding->signal,
+            initialize_delayed_net_driver(*hir_identity_signal(binding->signal, "delayed net driver"),
                 constant_selection->offset, register_width(*lowered),
                 continuous_assignment && *transition_delays != TransitionDelays { });
             process_.operations.emplace_back(WriteInertialSlice {
@@ -17928,7 +17930,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     update_domain,
                 });
         } else if (transition_delays) {
-            initialize_delayed_net_driver(*binding->signal, 0U,
+            initialize_delayed_net_driver(*hir_identity_signal(binding->signal, "delayed net driver"), 0U,
                 register_width(*lowered),
                 continuous_assignment && *transition_delays != TransitionDelays { });
             process_.operations.emplace_back(WriteInertial {
@@ -23144,10 +23146,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                         loop_statement.scope, false);
                                     if (binding && binding->signal
                                         && static_cast<std::size_t>(
-                                               *binding->signal)
+                                               hir_signal_info_id(*binding->signal))
                                             < design_.signal_info_.size()) {
                                         const auto& actual = design_.signal_info_[static_cast<std::size_t>(
-                                            *binding->signal)];
+                                            hir_signal_info_id(*binding->signal))];
                                         if (actual.vhdl_array
                                             && actual.vhdl_array->dimensions.size()
                                                 == 1U) {
@@ -26821,10 +26823,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     auto monitored = plain_name && binding && binding->signal
                         ? binding->signal
-                        : std::optional<SignalId> { };
+                        : std::optional<SignalRef> { };
                     if (expression && !monitored) {
-                        monitored = hir_monitor_expression_signal(
-                            *expression);
+                        const auto monitored_signal
+                            = hir_monitor_expression_signal(*expression);
+                        if (monitored_signal) {
+                            monitored = SignalRef::direct(*monitored_signal);
+                        }
                     }
                     if (!expression || !monitored) {
                         report(
@@ -27360,7 +27365,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     const auto elapsed = allocate_register(
                         64U, frontend::ValueDomain::Bit2);
                     process_.operations.emplace_back(
-                        SignalLastEvent { elapsed, *signal });
+                        SignalLastEvent { elapsed, SignalRef::direct(*signal) });
                     const auto zero = load_constant(
                         unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
                     auto occurred = allocate_register(
@@ -27373,7 +27378,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         const auto clock_value = allocate_register(
                             clock_width, frontend::ValueDomain::Logic4);
                         process_.operations.emplace_back(ReadSignal {
-                            clock_value, *signal, SignalReadKind::current });
+                            clock_value, SignalRef::direct(*signal), SignalReadKind::current });
                         const auto level = load_constant(
                             unsigned_value(
                                 event.edge == semantic::sv::EdgeKind::positive
@@ -27575,7 +27580,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto toggled = allocate_register(
                     1U, frontend::ValueDomain::Logic4);
                 process_.operations.emplace_back(ReadSignal {
-                    current, event });
+                    current, SignalRef::direct(event) });
                 process_.operations.emplace_back(UnaryNot {
                     toggled, current });
                 if (input.assignment_kind
@@ -27587,21 +27592,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             return false;
                         }
                         process_.operations.emplace_back(WriteAfter {
-                            event,
+                            SignalRef::direct(event),
                             toggled,
                             *delay,
                             SignalUpdateDomain::systemverilog_nba,
                         });
                     } else {
                         process_.operations.emplace_back(WriteUpdate {
-                            event,
+                            SignalRef::direct(event),
                             toggled,
                             SignalUpdateDomain::systemverilog_nba,
                         });
                     }
                 } else {
                     process_.operations.emplace_back(WriteBlocking {
-                        event, toggled });
+                        SignalRef::direct(event), toggled });
                 }
                 return true;
             };
@@ -27661,7 +27666,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             = design_.signal_info_[*signal].width;
                         hierarchical.domain
                             = design_.signal_info_[*signal].source_domain;
-                        hierarchical.signal = signal;
+                        hierarchical.signal = SignalRef::direct(*signal);
                         binding = hierarchical;
                     } else if (hierarchical_reference_missed_) {
                         return false;
@@ -27677,9 +27682,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             auto event = hir_systemverilog_event_signal(
                 *input.target, hir_process_scope_);
-            if (!event && *binding->signal < design_.signals_.size()
-                && design_.signals_[*binding->signal].event_variable) {
-                event = binding->signal;
+            if (!event && hir_signal_info_id(*binding->signal) < design_.signals_.size()
+                && design_.signals_[hir_signal_info_id(*binding->signal)].event_variable) {
+                event = hir_identity_signal(binding->signal, "event");
             }
             if (!event) {
                 report(
@@ -29691,14 +29696,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             && member->width < binding->width
                             && member->offset
                                 <= binding->width - member->width) {
-                            parts.emplace_back(*sensitivity_expression,
-                                *binding->signal);
-                            waited_signals.push_back(*binding->signal);
+                            const auto waited = *hir_identity_signal(binding->signal, "wait");
+                            parts.emplace_back(*sensitivity_expression, waited);
+                            waited_signals.push_back(waited);
                             continue;
                         }
                     }
                     if (binding) {
-                        signal = binding->signal;
+                        signal = hir_identity_signal(binding->signal, "wait");
                     }
                     if (!signal) {
                         auto dependencies = hir_signal_dependencies(
@@ -29731,7 +29736,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     // denotes.
                     if (const auto binding = hir_runtime_binding(
                             *named, hir_process_scope_, true)) {
-                        signal = binding->signal;
+                        signal = hir_identity_signal(binding->signal, "wait");
                     }
                 }
                 if (!signal) {
@@ -29808,11 +29813,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     if (std::ranges::find(transaction_signals, signal)
                         != transaction_signals.end()) {
                         process_.operations.emplace_back(
-                            SignalActive { event, signal });
+                            SignalActive { event, SignalRef::direct(signal) });
                         return event;
                     }
                     process_.operations.emplace_back(
-                        SignalEvent { event, signal });
+                        SignalEvent { event, SignalRef::direct(signal) });
                     return event;
                 };
                 bool filtered { true };
@@ -30383,7 +30388,7 @@ bool Lowerer::lower_hir_procedural_force(
     if (owner) {
         const auto zero = load_constant(
             unsigned_value(0U, 32U), frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(WriteBlocking { *owner, zero });
+        process_.operations.emplace_back(WriteBlocking { SignalRef::direct(*owner), zero });
     }
     if (!lower_hir_force_release(
             target,
@@ -30398,7 +30403,7 @@ bool Lowerer::lower_hir_procedural_force(
             = load_constant(unsigned_value(assignment->owner, 32U),
                 frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(
-            WriteBlocking { assignment->active, selected });
+            WriteBlocking { SignalRef::direct(assignment->active), selected });
     }
     return true;
 }
@@ -30441,7 +30446,7 @@ bool Lowerer::lower_hir_procedural_continuous_assignment(
     // A new assign replaces the active one; deassign ends it (10.6.1).
     const auto zero
         = load_constant(unsigned_value(0U, 32U), frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(WriteBlocking { *owner, zero });
+    process_.operations.emplace_back(WriteBlocking { SignalRef::direct(*owner), zero });
 
     if (source.kind == semantic::sv::StatementKind::deassign) {
         const auto width = hir_expression_width(
@@ -30483,7 +30488,7 @@ bool Lowerer::lower_hir_procedural_continuous_assignment(
         const auto forced = allocate_register(
             32U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(
-            ReadSignal { forced, *force_owner });
+            ReadSignal { forced, SignalRef::direct(*force_owner) });
         unforced = allocate_register(1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(Binary {
             BinaryOperator::case_equal, unforced, forced, zero });
@@ -30510,7 +30515,7 @@ bool Lowerer::lower_hir_procedural_continuous_assignment(
         unsigned_value(
             procedural_continuous_assignments_[found->second].owner, 32U),
         frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(WriteBlocking { *owner, selected });
+    process_.operations.emplace_back(WriteBlocking { SignalRef::direct(*owner), selected });
     return true;
 }
 
@@ -30546,8 +30551,8 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
             return false;
         }
         key += (key.empty() ? "" : "|")
-            + design_.signal_info_.at(*binding->signal).name;
-        targets.push_back(*binding->signal);
+            + design_.signal_info_.at(hir_signal_info_id(*binding->signal)).name;
+        targets.push_back(*hir_identity_signal(binding->signal, "target key"));
         return true;
     };
     if (!collect(collect, target) || key.empty()) {
@@ -31697,7 +31702,7 @@ void Lowerer::finish_hir_change_notification(const HirChangeWatch& watch)
         process_.operations.emplace_back(UnaryNot { *changed, same });
     }
     const auto current = allocate_register(1U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(ReadSignal { current, watch.notifier });
+    process_.operations.emplace_back(ReadSignal { current, SignalRef::direct(watch.notifier) });
     const auto toggled = allocate_register(1U, frontend::ValueDomain::Bit2);
     if (changed) {
         process_.operations.emplace_back(Binary {
@@ -31705,7 +31710,7 @@ void Lowerer::finish_hir_change_notification(const HirChangeWatch& watch)
     } else {
         process_.operations.emplace_back(UnaryNot { toggled, current });
     }
-    process_.operations.emplace_back(WriteBlocking { watch.notifier, toggled });
+    process_.operations.emplace_back(WriteBlocking { SignalRef::direct(watch.notifier), toggled });
 }
 
 std::optional<SignalId> Lowerer::hir_monitor_expression_signal(
@@ -31948,17 +31953,17 @@ bool Lowerer::lower_hir_virtual_interface_select_write(
         if (dynamic) {
             if (nonblocking) {
                 process_.operations.emplace_back(WriteUpdateDynamicSlice {
-                    signal, *lowered, *dynamic, update_domain });
+                    SignalRef::direct(signal), *lowered, *dynamic, update_domain });
             } else {
                 process_.operations.emplace_back(WriteBlockingDynamicSlice {
-                    signal, *lowered, *dynamic });
+                    SignalRef::direct(signal), *lowered, *dynamic });
             }
         } else if (nonblocking) {
             process_.operations.emplace_back(WriteUpdateSlice {
-                signal, *lowered, *offset, update_domain });
+                SignalRef::direct(signal), *lowered, *offset, update_domain });
         } else {
             process_.operations.emplace_back(WriteBlockingSlice {
-                signal, *lowered, *offset });
+                SignalRef::direct(signal), *lowered, *offset });
         }
         if (nonblocking) {
             emit_clocking_drive_pending(signal);
@@ -32044,7 +32049,7 @@ void Lowerer::emit_clocking_drive_pending(const SignalId request)
     const auto one = load_constant(
         unsigned_value(1U, 1U), frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(WriteUpdate {
-        *pending, one, SignalUpdateDomain::systemverilog_nba });
+        SignalRef::direct(*pending), one, SignalUpdateDomain::systemverilog_nba });
 }
 
 bool Lowerer::lower_hir_virtual_interface_write(
@@ -32070,17 +32075,17 @@ bool Lowerer::lower_hir_virtual_interface_write(
             selected, branch + 1U, 0U, UnknownBranchPolicy::when_false });
         if (member.select_offset && nonblocking) {
             process_.operations.emplace_back(WriteUpdateSlice {
-                signal, value, *member.select_offset, update_domain });
+                SignalRef::direct(signal), value, *member.select_offset, update_domain });
             emit_clocking_drive_pending(signal);
         } else if (member.select_offset) {
             process_.operations.emplace_back(WriteBlockingSlice {
-                signal, value, *member.select_offset });
+                SignalRef::direct(signal), value, *member.select_offset });
         } else if (nonblocking) {
             process_.operations.emplace_back(WriteUpdate {
-                signal, value, update_domain });
+                SignalRef::direct(signal), value, update_domain });
             emit_clocking_drive_pending(signal);
         } else {
-            process_.operations.emplace_back(WriteBlocking { signal, value });
+            process_.operations.emplace_back(WriteBlocking { SignalRef::direct(signal), value });
         }
         ++hir_virtual_interface_writes_[signal];
         process_.operations[branch] = Branch {

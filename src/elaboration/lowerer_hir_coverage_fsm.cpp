@@ -136,7 +136,7 @@ void Lowerer::record_hir_coverage_fsm(const semantic::ExpressionId selector,
                    *object, hir_process_scope_, true);
         binding && binding->kind == HirRuntimeBindingKind::signal
         && !binding->signal_selection) {
-        signal = binding->signal;
+        signal = hir_identity_signal(binding->signal, "coverage");
     }
     if (!signal || *signal >= design_.signal_info_.size()) {
         return;
