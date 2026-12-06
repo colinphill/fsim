@@ -2109,6 +2109,31 @@ std::optional<DynamicIndex> Lowerer::lower_hir_dynamic_index(
             source_id, index_id, hir_process_scope_)
         || index_distance(range->left, range->right) + 1U
             != source_width) {
+        // Which condition refused the index (hir-lower-failures).
+        if (support::trace_enabled(
+                support::TraceChannel::hir_lower_failures)) {
+            support::trace(support::TraceChannel::hir_lower_failures,
+                "dynamic-index source=" + std::to_string(source_id.value())
+                    + " index=" + std::to_string(index_id.value())
+                    + " range=" + (range
+                        ? std::to_string(range->left) + ':'
+                            + std::to_string(range->right)
+                        : std::string { "none" })
+                    + " index-width=" + (index_width
+                        ? std::to_string(*index_width)
+                        : std::string { "none" })
+                    + " supported="
+                    + (hir_dynamic_index_supported(
+                           source_id, index_id, hir_process_scope_)
+                            ? "1" : "0")
+                    + " source-width=" + std::to_string(source_width)
+                    + " expression-width=" + [&] {
+                          const auto width = hir_expression_width(
+                              source_id, hir_process_scope_);
+                          return width ? std::to_string(*width)
+                                       : std::string { "none" };
+                      }());
+        }
         return std::nullopt;
     }
     auto lowered = lower_hir_expression(index_id, *index_width);
@@ -2750,7 +2775,7 @@ std::optional<DynamicPartIndex> Lowerer::lower_hir_vhdl_dynamic_part(
         const auto failure = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(Report {
-            "VHDL value length does not match the length of its target",
+            "VHDL array length does not match its target's length",
             runtime::simir::AssertionSeverity::failure,
             runtime_source_location(*length_check_span),
             runtime::simir::RunTimeCheck::length,
@@ -2969,7 +2994,7 @@ bool Lowerer::lower_hir_vhdl_runtime_slice_copy(
     const auto failure = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations.emplace_back(Report {
-        "VHDL value length does not match the length of its target",
+        "VHDL array length does not match its target's length",
         runtime::simir::AssertionSeverity::failure,
         runtime_source_location(span),
         runtime::simir::RunTimeCheck::length,
@@ -3041,7 +3066,8 @@ bool Lowerer::lower_hir_vhdl_runtime_slice_copy(
 
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_runtime_slice_equality(
     const semantic::ExpressionId left,
-    const semantic::ExpressionId right)
+    const semantic::ExpressionId right,
+    const frontend::SourceSpan* const match_span)
 {
     struct Operand {
         RegisterId source { };
@@ -3079,10 +3105,41 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_runtime_slice_equality(
             > std::numeric_limits<std::uint32_t>::max()) {
         return std::nullopt;
     }
+    if (match_span != nullptr
+        && (register_domain(lhs->source) != frontend::ValueDomain::Logic9
+            || register_domain(rhs->source) != frontend::ValueDomain::Logic9)) {
+        return std::nullopt;
+    }
     // Equal lengths and equal elements; the bounds do not matter (9.2.3).
-    const auto result = allocate_register(1U, frontend::ValueDomain::Boolean);
+    auto result = allocate_register(1U, frontend::ValueDomain::Boolean);
     process_.operations.emplace_back(Binary {
         BinaryOperator::equal, result, lhs->slice.length, rhs->slice.length });
+    if (match_span != nullptr) {
+        // STD_MATCH: a null argument, then unequal lengths, warn and give
+        // FALSE (numeric_std-body STD_MATCH, `assert NO_WARNING`).
+        const auto location = runtime_source_location(*match_span);
+        const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
+        const auto flag = [&](const BinaryOperator operation,
+                              const RegisterId a, const RegisterId b) {
+            const auto destination
+                = allocate_register(1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary { operation, destination, a, b });
+            return destination;
+        };
+        const auto left_null = flag(BinaryOperator::equal, lhs->slice.length, zero);
+        const auto right_null = flag(BinaryOperator::equal, rhs->slice.length, zero);
+        const auto any_null = flag(BinaryOperator::bit_or, left_null, right_null);
+        const auto present = allocate_register(1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(UnaryNot { present, any_null });
+        process_.operations.emplace_back(Assert { present,
+            "NUMERIC_STD.STD_MATCH: null detected, returning FALSE",
+            AssertionSeverity::warning, location });
+        process_.operations.emplace_back(Assert {
+            flag(BinaryOperator::bit_or, any_null, result),
+            "NUMERIC_STD.STD_MATCH: L'LENGTH /= R'LENGTH, returning FALSE",
+            AssertionSeverity::warning, location });
+        result = flag(BinaryOperator::bit_and, present, result);
+    }
     const auto length_branch = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations.emplace_back(Branch {
@@ -3134,10 +3191,23 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_runtime_slice_equality(
     };
     const auto left_element = element_of(*lhs);
     const auto right_element = element_of(*rhs);
-    // Enumeration elements are equal exactly when their encodings are.
+    // Enumeration elements are equal exactly when their encodings are;
+    // STD_MATCH elements match when their matching equality is '1' (the
+    // MATCH_TABLE of std_logic_1164: '-' matches all, 0/L and 1/H are the
+    // two classes, 9.2.3).
     const auto same = allocate_register(1U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(Binary {
-        BinaryOperator::case_equal, same, left_element, right_element });
+    if (match_span != nullptr) {
+        const auto matched = allocate_register(1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::vhdl_match_equal, matched, left_element, right_element });
+        PackedLogic4 match_one(1U);
+        match_one.fill(runtime::Logic9::one);
+        process_.operations.emplace_back(Binary { BinaryOperator::case_equal, same,
+            matched, load_constant(std::move(match_one), frontend::ValueDomain::Logic9) });
+    } else {
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, same, left_element, right_element });
+    }
     const auto element_branch = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations.emplace_back(Branch {
@@ -8737,7 +8807,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                 ? specialized_hir_unit_->find_declaration(*selected)
                 : std::nullopt;
             if (!declaration || declaration->vhdl == nullptr) {
-                return false;
+                // An enumeration literal of a STD.STANDARD type (NUL of
+                // CHARACTER, 16.3) has no declaration of the design: a name
+                // with a static value is the same for every element.
+                return hir_vhdl_character_literal_code(id, 0U).has_value()
+                    || specialized_hir_unit_->evaluate_vhdl_constant_expression(id)
+                           .has_value();
             }
             using Form = semantic::vhdl::DeclarationForm;
             const auto form = declaration->vhdl->form;
@@ -8749,6 +8824,17 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                 [&](const auto& association) {
                     return support::with_stack([&] { return self(self, association.value, depth + 1U); });
                 });
+        // An element or a slice of such a value with such indices or bounds
+        // (`C(1 to WIDTH)` of a constant, 8.4, 8.5): no body runs, so it
+        // names the same value for every element.
+        case Kind::index:
+        case Kind::slice:
+            return !node.operands.empty()
+                && std::ranges::all_of(node.operands,
+                    [&](const semantic::ExpressionId operand) {
+                        return support::with_stack(
+                            [&] { return self(self, operand, depth + 1U); });
+                    });
         // A predefined operator of such values (`-1`, 9.2; an operation
         // STD.STANDARD declares, 16.3): no function body runs, so its value
         // is the same for every element. An operator function a design
@@ -12334,7 +12420,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
         const auto left_width = operand_width(source.operands[0]);
         const auto right_width = operand_width(source.operands[1]);
         if (!left_width || !right_width) {
-            return std::nullopt;
+            // Slices whose lengths are known only at run time match element
+            // by element (`std_match(a(n - 1 downto 0), b(n - 1 downto 0))`).
+            const auto span = hir_source_span(source.source);
+            return lower_hir_vhdl_runtime_slice_equality(
+                source.operands[0], source.operands[1], &span);
         }
         // A result the lengths decide still evaluates the actuals, before
         // the body warns (9.3.4, F-K-V125).
@@ -12421,6 +12511,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
             });
     };
     const bool null_source = source_width && *source_width == 0U;
+    // TO_BITVECTOR, TO_STDLOGICVECTOR and TO_STDULOGICVECTOR of a null
+    // array are null arrays (IEEE 1076-2008 16.7: the body's result has the
+    // argument's length).
+    const bool null_vector_conversion
+        = (profile.kind == HirVhdlStandardFunctionKind::bit_conversion
+              || profile.kind
+                  == HirVhdlStandardFunctionKind::logic_conversion)
+        && (profile.name == semantic::VhdlNativeName::to_bitvector
+            || profile.name == semantic::VhdlNativeName::to_stdlogicvector
+            || profile.name == semantic::VhdlNativeName::to_stdulogicvector);
     const bool known_result = (null_source && profile.width != 0U
             && profile.kind == HirVhdlStandardFunctionKind::numeric_resize
             && profile.name == semantic::VhdlNativeName::resize)
@@ -12429,7 +12529,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
         || (profile.kind == HirVhdlStandardFunctionKind::numeric_resize
             && profile.width == 0U)
         || (null_source
-            && profile.kind == HirVhdlStandardFunctionKind::logic_mapping)
+            && (profile.kind == HirVhdlStandardFunctionKind::logic_mapping
+                || null_vector_conversion))
         || (null_source
             && profile.kind
                 == HirVhdlStandardFunctionKind::logic_unknown_predicate);
@@ -12480,8 +12581,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
                   PackedLogic4::from_logic9_msb_string(""), profile.domain)
             : load_constant(PackedLogic4(0U, Logic4::zero), profile.domain);
     };
-    if (profile.kind == HirVhdlStandardFunctionKind::numeric_resize
-        && profile.width == 0U) {
+    if ((profile.kind == HirVhdlStandardFunctionKind::numeric_resize
+            && profile.width == 0U)
+        || (null_source && null_vector_conversion)) {
         return null_result();
     }
     if (null_source
@@ -12584,6 +12686,41 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
                 source.operands[0], signed_operand, profile.width,
                 hir_source_span(source.source))) {
             return *shaped;
+        }
+    }
+    // IS_X of a vector whose length is known only when it is evaluated
+    // (16.7): its elements as TO_STRING gives them, one of which is neither
+    // '0', '1', 'L' nor 'H'.
+    if (!source_width
+        && profile.kind
+            == HirVhdlStandardFunctionKind::logic_unknown_predicate) {
+        if (const auto pattern = lower_hir_vhdl_runtime_image(
+                source.operands[0], std::nullopt,
+                runtime::simir::OutputFormat::binary, false)) {
+            return lower_hir_vhdl_text_has_metavalue(*pattern);
+        }
+    }
+    // A reduction function (`xnor(v)`, IEEE 1076-2008 9.2.2, 16.7) of a
+    // value whose length is known only when it is evaluated: its elements
+    // are folded at run time.
+    if (!source_width
+        && profile.kind == HirVhdlStandardFunctionKind::reduction
+        && hir_vhdl_shaped_reducible(source.operands[0])) {
+        using ReduceName = semantic::VhdlNativeName;
+        const auto operation = profile.name == ReduceName::and_reduce
+                || profile.name == ReduceName::nand_reduce
+            ? BinaryOperator::bit_and
+            : profile.name == ReduceName::or_reduce
+                || profile.name == ReduceName::nor_reduce
+            ? BinaryOperator::bit_or
+            : BinaryOperator::bit_xor;
+        if (const auto folded = lower_hir_vhdl_shaped_reduction(
+                source.operands[0], operation,
+                profile.name == ReduceName::nand_reduce
+                    || profile.name == ReduceName::nor_reduce
+                    || profile.name == ReduceName::xnor_reduce,
+                hir_source_span(source.source))) {
+            return *folded;
         }
     }
     if (!source_width || *source_width == 0U) {
@@ -14170,8 +14307,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
         return *shaped;
     }
     // A conversion of a call whose result is shaped is shaped wherever it
-    // is evaluated (9.3.6, 4.2.1).
-    if (hir_vhdl_shaped_active() || hir_vhdl_shaped_conversion(expression_id)) {
+    // is evaluated (9.3.6, 4.2.1), and so is a STD_LOGIC_1164 vector
+    // conversion of such a value (16.7).
+    if (hir_vhdl_shaped_active() || hir_vhdl_shaped_conversion(expression_id)
+        || hir_vhdl_shaped_logic_conversion(expression_id)) {
         if (auto shaped = lower_hir_vhdl_shaped_expression(
                 expression_id, expected_width)) {
             return *shaped;
@@ -14732,7 +14871,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
                 : std::nullopt;
         element && element->vhdl != nullptr
         && element->vhdl->kind == semantic::vhdl::ExpressionKind::index
-        && element->vhdl->operands.size() == 2U) {
+        && element->vhdl->operands.size() == 2U
+        // `s(r'RANGE)` is a slice (8.5), never an element.
+        && element->vhdl->interpretation
+            != semantic::vhdl::Interpretation::slice) {
         const auto alias_target = hir_vhdl_alias_target_expression(element->vhdl->operands[0]);
         const auto prefix_declaration = alias_target
             ? hir_referenced_declaration(element->vhdl->operands[0])
@@ -14758,7 +14900,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
             // static or of the running activation (4.2.2.2), or the slice's.
             const auto base = slice
                 ? std::optional { HirVhdlStringIndexBase {
-                      slice->left, std::nullopt, slice->descending } }
+                      slice->left, slice->descending_register,
+                      slice->descending } }
                 : lower_hir_vhdl_string_index_base(
                       hir_vhdl_runtime_string_bounds(element->vhdl->operands[0]));
             if (!base) {
@@ -18273,6 +18416,31 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         return expected_width == 0U || expected_width == 64U
             ? std::optional { now }
             : resize_register(now, expected_width, true);
+    }
+    // A STRING object held only as text (an unconstrained STRING formal of
+    // a callable), or a slice of one, read where packed characters are
+    // wanted (a record element, a slice of one): its characters, of exactly
+    // the length the context takes (IEEE 1076-2008 10.6.2.1).
+    if (expected_width != 0U && expected_width % 8U == 0U) {
+        const auto text_source = specialized_hir_unit_->find_expression(
+            expression_id);
+        const auto root = text_source && text_source->vhdl != nullptr
+                && (text_source->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::name
+                    || text_source->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::slice)
+            ? hir_target_declaration(expression_id)
+            : std::nullopt;
+        if (root
+            && hir_string_binding(*root, hir_process_scope_, false)
+            && !hir_runtime_binding(*root, hir_process_scope_, false)) {
+            if (const auto subtype = hir_vhdl_expression_subtype(expression_id);
+                subtype && subtype->domain == semantic::vhdl::ValueDomain::string
+                && hir_vhdl_predefined_string_type(*subtype)) {
+                return lower_hir_string_to_packed(
+                    expression_id, expected_width, &*subtype);
+            }
+        }
     }
     if (hir_vhdl_function_name(expression_id)) {
         // A STRING function called without parameters feeds packed
@@ -28695,7 +28863,18 @@ report(
             }
             select_element(*offset);
         } else {
-            if (source.index && *result_width > 1U) {
+            // A VHDL index whose value is known here but lies outside the
+            // prefix's index range (the constant selection declined it) is
+            // an error only when the name is evaluated (IEEE 1076-2008 8.4):
+            // `p.print(l)` under `if l /= NO_ALERT`, in a body specialized
+            // for the actual NO_ALERT. The element offset path checks the
+            // index against the range when it runs, for an element of any
+            // width.
+            const bool vhdl_declined_constant_index = source.index
+                && expression->vhdl != nullptr
+                && hir_constant_integer(source.operands[1]).has_value();
+            if (source.index
+                && (*result_width > 1U || vhdl_declined_constant_index)) {
                 if (*source_width - 1U
                     > static_cast<std::size_t>(
                         std::numeric_limits<std::int64_t>::max())) {
@@ -28873,8 +29052,14 @@ report(
             && !lower_hir_vhdl_discarded_value(dropped)) {
             return std::nullopt;
         }
-        const auto domain = hir_expression_domain(
+        // Without a context type (an aggregate element, say) the kept
+        // operand's element domain is the result's (9.2.5), as for two
+        // non-null operands below.
+        auto domain = hir_expression_domain(
             expression_id, hir_process_scope_);
+        if (!domain && operand) {
+            domain = register_domain(*operand);
+        }
         if (!operand || !domain) {
             return std::nullopt;
         }
@@ -29608,6 +29793,27 @@ report(
             result = destination;
             }
         }
+    } else if (source.unary && source.operands.size() == 1U
+        && expression->vhdl != nullptr && hir_reduction_operator(source)
+        && !hir_expression_width(source.operands[0], hir_process_scope_)
+        && hir_vhdl_shaped_reducible(source.operands[0])) {
+        // A reduction (9.2.2) of a value whose length is known only when it
+        // is evaluated: its elements are folded at run time.
+        const auto operation = source.vhdl(VhdlOperator::and_)
+                || source.vhdl(VhdlOperator::nand)
+            ? BinaryOperator::bit_and
+            : source.vhdl(VhdlOperator::or_) || source.vhdl(VhdlOperator::nor)
+            ? BinaryOperator::bit_or
+            : BinaryOperator::bit_xor;
+        const auto reduced = lower_hir_vhdl_shaped_reduction(source.operands[0],
+            operation,
+            source.vhdl(VhdlOperator::nand) || source.vhdl(VhdlOperator::nor)
+                || source.vhdl(VhdlOperator::xnor),
+            hir_source_span(source.source));
+        if (!reduced || !*reduced) {
+            return std::nullopt;
+        }
+        result = **reduced;
     } else if (source.unary && source.operands.size() == 1U) {
         using ScalarKind = frontend::SystemVerilogScalarKind;
         const auto scalar_kind = hir_systemverilog_scalar_kind(
@@ -31216,11 +31422,81 @@ report(
             }
             return lower_hir_expression(operand, scalar_width(kind), kind);
         };
-        // Time operands wrap as 64-bit unsigned integrals (6.11).
-        if (scalar_operation && lhs_scalar != ScalarKind::None
+        // "*" of a VHDL physical value and a REAL, and "/" of a physical
+        // value by a REAL, have the physical type (IEEE 1076-2008 9.2.7):
+        // the physical value in primary units converts to REAL, and the
+        // REAL result back to the physical type, to the nearest value, a
+        // half away from zero (nvc 1.23.1 agrees). The physical operand is
+        // an integer, never read as a REAL.
+        const auto vhdl_physical_typed
+            = [&](const semantic::ExpressionId operand) {
+                  const auto node
+                      = specialized_hir_unit_->find_expression(operand);
+                  if (!node || node->vhdl == nullptr) {
+                      return false;
+                  }
+                  const auto& type = node->vhdl->type;
+                  if (type.kind
+                      == semantic::vhdl::TypeIdentity::Kind::standard) {
+                      return type.standard
+                          == support::StandardDeclaration::time;
+                  }
+                  if (type.kind
+                      != semantic::vhdl::TypeIdentity::Kind::declared) {
+                      return false;
+                  }
+                  const auto definition
+                      = specialized_hir_unit_->find_type(type.declared);
+                  return definition && definition->vhdl != nullptr
+                      && definition->vhdl->form
+                          == semantic::vhdl::TypeForm::physical;
+              };
+        const bool vhdl_physical_real = expression->vhdl != nullptr
+            && scalar_operation
+            && (*scalar_operation == ScalarOperator::Multiply
+                || *scalar_operation == ScalarOperator::Divide)
+            && vhdl_physical_typed(expression_id)
+            && (vhdl_physical_typed(source.operands[0])
+                ? hir_vhdl_expression_is_real(source.operands[1])
+                : *scalar_operation == ScalarOperator::Multiply
+                    && vhdl_physical_typed(source.operands[1])
+                    && hir_vhdl_expression_is_real(source.operands[0]));
+        if (vhdl_physical_real) {
+            const bool left_physical
+                = vhdl_physical_typed(source.operands[0]);
+            const auto physical_operand
+                = source.operands[left_physical ? 0U : 1U];
+            const auto physical_width = hir_expression_width(
+                physical_operand, hir_process_scope_)
+                                            .value_or(64U);
+            const auto physical_value
+                = lower_hir_expression(physical_operand, physical_width);
+            const auto real_value = lower_hir_expression(
+                source.operands[left_physical ? 1U : 0U], 64U,
+                ScalarKind::Real);
+            if (!physical_value || !real_value) {
+                return std::nullopt;
+            }
+            const auto physical_real = convert_hir_integral_to_real(
+                *physical_value, true, ScalarKind::Real);
+            const auto product = allocate_register(
+                64U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(SystemVerilogScalarBinary {
+                *scalar_operation,
+                product,
+                left_physical ? physical_real : *real_value,
+                left_physical ? *real_value : physical_real,
+                ScalarKind::Real,
+                ScalarKind::Real,
+                ScalarKind::Real,
+            });
+            result = convert_hir_real_to_integral(
+                product, ScalarKind::Real, physical_width);
+        } else if (scalar_operation && lhs_scalar != ScalarKind::None
             && rhs_scalar != ScalarKind::None
             && (lhs_scalar != ScalarKind::Time
                 || rhs_scalar != ScalarKind::Time)) {
+            // Time operands wrap as 64-bit unsigned integrals (6.11).
             const auto lhs = lower_scalar_operand(
                 source.operands[0], lhs_scalar);
             const auto rhs = lower_scalar_operand(
@@ -31516,6 +31792,29 @@ report(
                                            const std::size_t width,
                                            const semantic::ExpressionId context,
                                            const bool unsigned_extension) {
+                // The INTEGER or NATURAL operand of a NUMERIC_STD or
+                // NUMERIC_BIT operator with a vector (IEEE 1076-2008
+                // 16.8.5.3) is an INTEGER expression, computed at its own
+                // width; the package bodies then convert its value to the
+                // operation's length (TO_SIGNED, TO_UNSIGNED), by its sign.
+                if (numeric_integer_sized
+                    && operand
+                        == source.operands[numeric_integer->vector_side == 0U
+                                ? 1U
+                                : 0U]) {
+                    const auto own_width = hir_expression_width(
+                        operand, hir_process_scope_)
+                                               .value_or(32U);
+                    if (own_width != 0U && own_width <= 64U
+                        && own_width < width) {
+                        const auto narrow
+                            = lower_hir_expression(operand, own_width);
+                        return narrow
+                            ? std::optional { resize_register(
+                                  *narrow, width, true) }
+                            : std::nullopt;
+                    }
+                }
                 const auto selected
                     = specialized_hir_unit_->find_expression(operand);
                 const auto subtype = language_
@@ -33063,6 +33362,23 @@ bool Lowerer::hir_vhdl_time_expression(
         && source.text == "now" && !hir_target_declaration(value);
 }
 
+std::optional<std::uint32_t> Lowerer::hir_vhdl_time_unit_index(
+    const semantic::ExpressionId unit) const
+{
+    // TIME values fold in femtoseconds, the factors of the unit table.
+    const auto value = specialized_hir_unit_->evaluate_integral_expression(unit);
+    if (!value || *value <= 0) {
+        return std::nullopt;
+    }
+    const auto found = std::ranges::find(vhdl_time_units,
+        static_cast<std::uint64_t>(*value),
+        &std::pair<std::string_view, std::uint64_t>::second);
+    if (found == vhdl_time_units.end()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(found - vhdl_time_units.begin());
+}
+
 bool Lowerer::append_hir_vhdl_time_text(const StringRegisterId target,
     const semantic::ExpressionId value, const std::uint32_t unit_index)
 {
@@ -33076,6 +33392,54 @@ bool Lowerer::append_hir_vhdl_time_text(const StringRegisterId target,
     operation.first = *lowered;
     operation.precision = unit_index;
     process_.operations.emplace_back(operation);
+    return true;
+}
+
+bool Lowerer::append_hir_vhdl_time_text_runtime_unit(
+    const StringRegisterId target, const semantic::ExpressionId value,
+    const semantic::ExpressionId unit, const frontend::SourceSpan& span)
+{
+    const auto lowered = lower_hir_expression(value, 64U);
+    const auto unit_value = lowered ? lower_hir_expression(unit, 64U)
+                                    : std::nullopt;
+    if (!lowered || !unit_value) {
+        return false;
+    }
+    std::vector<std::size_t> exits;
+    for (std::uint32_t index { }; index < vhdl_time_units.size(); ++index) {
+        const auto factor = load_constant(
+            unsigned_value(vhdl_time_units[index].second, 64U),
+            register_domain(*unit_value));
+        const auto same = allocate_register(1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(
+            Binary { BinaryOperator::case_equal, same, *unit_value, factor });
+        const auto branch = process_.operations.size();
+        process_.operations.emplace_back(
+            Branch { same, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto body = static_cast<InstructionIndex>(process_.operations.size());
+        StringMethod operation;
+        operation.operation = StringMethodOperator::format_vhdl_time;
+        operation.source = target;
+        operation.first = *lowered;
+        operation.precision = index;
+        process_.operations.emplace_back(operation);
+        exits.push_back(process_.operations.size());
+        process_.operations.emplace_back(Jump { 0U });
+        process_.operations[branch] = Branch { same, body,
+            static_cast<InstructionIndex>(process_.operations.size()),
+            UnknownBranchPolicy::when_false };
+    }
+    process_.operations.emplace_back(Report {
+        "VHDL UNIT is not a unit of TIME",
+        runtime::simir::AssertionSeverity::failure,
+        runtime_source_location(span),
+        runtime::simir::RunTimeCheck::value_range,
+    });
+    process_.operations.emplace_back(Halt { false });
+    const auto end = static_cast<InstructionIndex>(process_.operations.size());
+    for (const auto exit : exits) {
+        process_.operations[exit] = Jump { end };
+    }
     return true;
 }
 
@@ -34050,6 +34414,190 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text_by_text(
         return text({ }) + ":";
     }
     return std::nullopt;
+}
+
+RegisterId Lowerer::lower_hir_vhdl_text_has_metavalue(
+    const StringRegisterId pattern)
+{
+    using frontend::ValueDomain;
+    const auto word = [&](const std::uint64_t value) {
+        return load_constant(unsigned_value(value, 32U), ValueDomain::Bit2);
+    };
+    const auto boolean = [&](const BinaryOperator operation,
+                             const RegisterId lhs, const RegisterId rhs) {
+        const auto destination = allocate_register(1U, ValueDomain::Boolean);
+        process_.operations.emplace_back(
+            Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto found = allocate_register(1U, ValueDomain::Boolean);
+    process_.operations.emplace_back(CopyRegister { found,
+        load_constant(unsigned_value(0U, 1U), ValueDomain::Boolean) });
+    const auto length = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(StringLength { length, pattern });
+    const auto position = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(CopyRegister { position, word(0U) });
+    const auto head = static_cast<InstructionIndex>(process_.operations.size());
+    const auto more = boolean(BinaryOperator::less_unsigned, position, length);
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        more, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    const auto code = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(
+        StringIndex { code, pattern, position, false });
+    const auto byte = allocate_register(8U, ValueDomain::Bit2);
+    process_.operations.emplace_back(Extract { byte, code, 0U, 8U });
+    const auto character = resize_register(byte, 32U, false);
+    auto known = boolean(BinaryOperator::equal, character, word('0'));
+    for (const char state : { '1', 'L', 'H' }) {
+        known = boolean(BinaryOperator::bit_or, known,
+            boolean(BinaryOperator::equal, character,
+                word(static_cast<unsigned char>(state))));
+    }
+    const auto unknown = allocate_register(1U, ValueDomain::Boolean);
+    process_.operations.emplace_back(LogicalNot { unknown, known });
+    process_.operations.emplace_back(CopyRegister { found,
+        boolean(BinaryOperator::bit_or, found, unknown) });
+    const auto next = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::add_unsigned, next, position, word(1U) });
+    process_.operations.emplace_back(CopyRegister { position, next });
+    process_.operations.emplace_back(Jump { head });
+    const auto end = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[branch] = Branch {
+        more, body, end, UnknownBranchPolicy::when_false };
+    return found;
+}
+
+StringRegisterId Lowerer::lower_hir_vhdl_radix_text(
+    const StringRegisterId pattern, const unsigned group,
+    const bool sign_extend)
+{
+    using frontend::ValueDomain;
+    const auto binary = [&](const BinaryOperator operation,
+                            const RegisterId lhs, const RegisterId rhs,
+                            const std::size_t width) {
+        const auto destination = allocate_register(width, ValueDomain::Bit2);
+        process_.operations.emplace_back(
+            Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto select = [&](const RegisterId condition,
+                            const RegisterId when_true,
+                            const RegisterId when_false) {
+        const auto destination = allocate_register(
+            register_width(when_true), ValueDomain::Bit2);
+        process_.operations.emplace_back(ConditionalSelect {
+            destination, condition, when_true, when_false });
+        return destination;
+    };
+    const auto word = [&](const std::uint64_t value) {
+        return load_constant(unsigned_value(value, 32U), ValueDomain::Bit2);
+    };
+    const auto is = [&](const RegisterId code, const char character) {
+        return binary(BinaryOperator::equal, code,
+            word(static_cast<unsigned char>(character)), 1U);
+    };
+    // The character code at a 0-based position of the pattern.
+    const auto character_at = [&](const RegisterId position) {
+        const auto code = allocate_register(32U, ValueDomain::Bit2);
+        process_.operations.emplace_back(
+            StringIndex { code, pattern, position, true });
+        const auto byte = allocate_register(8U, ValueDomain::Bit2);
+        process_.operations.emplace_back(Extract { byte, code, 0U, 8U });
+        return resize_register(byte, 32U, false);
+    };
+    const auto result = allocate_string_register();
+    process_.operations.emplace_back(LoadStringConstant { result, "" });
+    const auto length = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(StringLength { length, pattern });
+    const auto size = word(group);
+    // (length + group - 1) / group digits; the leftmost is padded on its
+    // left with pad elements.
+    const auto digits = binary(BinaryOperator::divide_unsigned,
+        binary(BinaryOperator::add_unsigned, length, word(group - 1U), 32U),
+        size, 32U);
+    const auto pad = binary(BinaryOperator::subtract_unsigned,
+        binary(BinaryOperator::multiply_unsigned, digits, size, 32U), length,
+        32U);
+    const auto empty = binary(BinaryOperator::equal, length, word(0U), 1U);
+    const auto guard = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        empty, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto start = static_cast<InstructionIndex>(process_.operations.size());
+    // The pad element: the sign bit of a SIGNED value, else 'Z' after a
+    // leftmost 'Z', else '0'.
+    const auto leftmost = character_at(word(0U));
+    const auto pad_code = sign_extend
+        ? leftmost
+        : select(is(leftmost, 'Z'), word('Z'), word('0'));
+    const auto digit = allocate_register(32U, ValueDomain::Bit2);
+    process_.operations.emplace_back(CopyRegister { digit, word(0U) });
+    const auto head = static_cast<InstructionIndex>(process_.operations.size());
+    const auto more = binary(BinaryOperator::less_unsigned, digit, digits, 1U);
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        more, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    const auto base = binary(BinaryOperator::subtract_signed,
+        binary(BinaryOperator::multiply_unsigned, digit, size, 32U), pad, 32U);
+    auto value = word(0U);
+    auto unknown = load_constant(unsigned_value(0U, 1U), ValueDomain::Bit2);
+    auto high_impedance = unknown;
+    auto all_high_impedance = load_constant(
+        unsigned_value(1U, 1U), ValueDomain::Bit2);
+    for (unsigned element { }; element < group; ++element) {
+        const auto position = binary(BinaryOperator::add_signed, base,
+            word(element), 32U);
+        const auto before = binary(BinaryOperator::less_signed, position,
+            word(0U), 1U);
+        const auto code = select(before, pad_code,
+            character_at(select(before, word(0U), position)));
+        // TO_X01Z (16.7): L is 0, H is 1, Z stays, any other is X.
+        const auto zero = binary(BinaryOperator::bit_or, is(code, '0'),
+            is(code, 'L'), 1U);
+        const auto one = binary(BinaryOperator::bit_or, is(code, '1'),
+            is(code, 'H'), 1U);
+        const auto z = is(code, 'Z');
+        const auto known = binary(BinaryOperator::bit_or,
+            binary(BinaryOperator::bit_or, zero, one, 1U), z, 1U);
+        unknown = binary(BinaryOperator::bit_or, unknown,
+            binary(BinaryOperator::equal, known,
+                load_constant(unsigned_value(0U, 1U), ValueDomain::Bit2), 1U),
+            1U);
+        high_impedance = binary(BinaryOperator::bit_or, high_impedance, z, 1U);
+        all_high_impedance = binary(BinaryOperator::bit_and,
+            all_high_impedance, z, 1U);
+        value = binary(BinaryOperator::add_unsigned,
+            binary(BinaryOperator::add_unsigned, value, value, 32U),
+            resize_register(one, 32U, false), 32U);
+    }
+    // A digit 0-9 or A-F; 'Z' when every element is Z; else 'X'.
+    const auto numeral = select(
+        binary(BinaryOperator::less_unsigned, value, word(10U), 1U),
+        binary(BinaryOperator::add_unsigned, value, word('0'), 32U),
+        binary(BinaryOperator::add_unsigned, value, word('A' - 10U), 32U));
+    const auto code = select(all_high_impedance, word('Z'),
+        select(binary(BinaryOperator::bit_or, unknown, high_impedance, 1U),
+            word('X'), numeral));
+    const auto character = allocate_string_register();
+    process_.operations.emplace_back(LoadStringConstant { character, "0" });
+    process_.operations.emplace_back(
+        StringReplaceByte { character, word(0U), code, true });
+    const auto joined = allocate_string_register();
+    process_.operations.emplace_back(
+        ConcatenateStrings { joined, { result, character } });
+    process_.operations.emplace_back(CopyStringRegister { result, joined });
+    process_.operations.emplace_back(CopyRegister { digit,
+        binary(BinaryOperator::add_unsigned, digit, word(1U), 32U) });
+    process_.operations.emplace_back(Jump { head });
+    const auto end = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[branch] = Branch {
+        more, body, end, UnknownBranchPolicy::when_false };
+    process_.operations[guard] = Branch {
+        empty, end, start, UnknownBranchPolicy::when_false };
+    return result;
 }
 
 std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
@@ -35801,23 +36349,8 @@ StringRegisterId Lowerer::lower_hir_packed_characters_to_string(
     using namespace runtime::simir;
     const auto destination = allocate_string_register();
     process_.operations.emplace_back(LoadStringConstant { destination, { } });
-    const auto character_width
-        = load_constant(unsigned_value(8U, 32U), frontend::ValueDomain::Bit2);
-    const auto byte_count = width / 8U;
-    for (std::size_t index = 0U; index < byte_count; ++index) {
-        const auto offset = (byte_count - index - 1U) * 8U;
-        const auto character = allocate_register(
-            8U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(Extract {
-            character, packed, static_cast<std::uint32_t>(offset), 8U });
-        StringMethod append;
-        append.operation = StringMethodOperator::format_packed;
-        append.source = destination;
-        append.first = character;
-        append.second = character_width;
-        append.format = runtime::simir::OutputFormat::character;
-        process_.operations.emplace_back(append);
-    }
+    process_.operations.emplace_back(hir_format_packed(destination, packed,
+        width, runtime::simir::OutputFormat::vhdl_characters));
     return destination;
 }
 
@@ -35944,15 +36477,125 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_string_piece(
         runtime::simir::OutputFormat::character, false);
 }
 
+std::optional<Lowerer::HirVhdlSliceBounds>
+Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
+{
+    const auto slice = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(slice_id)
+        : std::nullopt;
+    if (!slice || slice->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    // `s(r'RANGE)`, a name typing decided is a slice (8.5), has the bounds
+    // and direction of the range the attribute denotes.
+    const bool range_selector
+        = slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+        && slice->vhdl->operands.size() == 2U
+        && slice->vhdl->interpretation
+            == semantic::vhdl::Interpretation::slice;
+    if (!range_selector
+        && (slice->vhdl->kind != semantic::vhdl::ExpressionKind::slice
+            || slice->vhdl->operands.size() != 3U
+            || slice->vhdl->range_direction
+                == semantic::vhdl::WrittenRangeDirection::none)) {
+        return std::nullopt;
+    }
+    std::optional<RegisterId> left;
+    std::optional<RegisterId> right;
+    bool descending = slice->vhdl->range_direction
+        == semantic::vhdl::WrittenRangeDirection::downto;
+    std::optional<RegisterId> descending_register;
+    if (range_selector) {
+        const auto selector = slice->vhdl->operands[1];
+        const auto attribute = hir_vhdl_attribute_profile(
+            selector, hir_process_scope_);
+        const auto selector_node = specialized_hir_unit_->find_expression(
+            selector);
+        if (attribute && attribute->discrete_range) {
+            left = load_integer(attribute->discrete_range->left, 32U,
+                frontend::ValueDomain::Integer);
+            right = load_integer(attribute->discrete_range->right, 32U,
+                frontend::ValueDomain::Integer);
+            descending = attribute->discrete_range->descending;
+        } else if (selector_node && selector_node->vhdl != nullptr
+            && !selector_node->vhdl->operands.empty()
+            && hir_vhdl_runtime_string_prefix(
+                selector_node->vhdl->operands.front())) {
+            // The range of a STRING whose index range is known only at run
+            // time (an unconstrained formal's, 4.2.2.2): its left bound,
+            // direction and length.
+            const auto range_prefix = selector_node->vhdl->operands.front();
+            const auto range_base = lower_hir_vhdl_string_index_base(
+                hir_vhdl_runtime_string_bounds(range_prefix));
+            const auto range_text = lower_hir_string_expression(range_prefix);
+            if (!range_base || !range_text) {
+                return std::nullopt;
+            }
+            const auto length = allocate_register(
+                32U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(
+                StringLength { length, *range_text });
+            const auto last = allocate_register(
+                32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::subtract_signed, last, length,
+                load_integer(1, 32U, frontend::ValueDomain::Integer) });
+            // The right bound: the left one moved length - 1 positions in
+            // the range's direction, static or of the activation.
+            const auto other
+                = lower_hir_vhdl_string_index_at(*range_base, last);
+            const bool reverse = hir_attribute_is(*selector_node->vhdl,
+                Attribute::reverse_range);
+            left = reverse ? other : range_base->left;
+            right = reverse ? range_base->left : other;
+            descending = range_base->descending != reverse;
+            if (range_base->descending_register) {
+                descending_register = *range_base->descending_register;
+                if (reverse) {
+                    const auto flipped = allocate_register(
+                        1U, frontend::ValueDomain::Bit2);
+                    process_.operations.emplace_back(
+                        UnaryNot { flipped, *range_base->descending_register });
+                    descending_register = flipped;
+                }
+            }
+        }
+    } else {
+        left = lower_hir_expression(slice->vhdl->operands[1], 32U);
+        right = lower_hir_expression(slice->vhdl->operands[2], 32U);
+    }
+    if (!left || !right) {
+        return std::nullopt;
+    }
+    if (register_width(*left) != 32U) {
+        left = resize_register(*left, 32U, true);
+    }
+    if (register_width(*right) != 32U) {
+        right = resize_register(*right, 32U, true);
+    }
+    return HirVhdlSliceBounds {
+        *left, *right, descending, descending_register };
+}
+
 std::optional<Lowerer::HirVhdlStringSlice>
 Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
 {
     const auto slice = specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_expression(slice_id)
         : std::nullopt;
-    if (!slice || slice->vhdl == nullptr
-        || slice->vhdl->kind != semantic::vhdl::ExpressionKind::slice
-        || slice->vhdl->operands.size() != 3U) {
+    if (!slice || slice->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    // `s(r'RANGE)`, a name typing decided is a slice (8.5), has the bounds
+    // and direction of the range the attribute denotes.
+    const bool range_selector
+        = slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+        && slice->vhdl->operands.size() == 2U
+        && slice->vhdl->interpretation
+            == semantic::vhdl::Interpretation::slice;
+    if (!range_selector
+        && (slice->vhdl->kind != semantic::vhdl::ExpressionKind::slice
+            || slice->vhdl->operands.size() != 3U)) {
         return std::nullopt;
     }
     // The prefix's index range: a runtime string's
@@ -35985,8 +36628,14 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
             std::nullopt, prefix_descending };
     }
     const auto source_string = lower_hir_string_expression(slice->vhdl->operands[0]);
-    auto left = lower_hir_expression(slice->vhdl->operands[1], 32U);
-    auto right = lower_hir_expression(slice->vhdl->operands[2], 32U);
+    const auto bounds = lower_hir_vhdl_slice_bounds(slice_id);
+    if (!bounds) {
+        return std::nullopt;
+    }
+    std::optional<RegisterId> left = bounds->left;
+    std::optional<RegisterId> right = bounds->right;
+    const bool descending = bounds->descending;
+    const auto descending_register = bounds->descending_register;
     if (!source_string || !left || !right) {
         return std::nullopt;
     }
@@ -36003,8 +36652,6 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
     const auto second = offset(*right);
     // A slice that is not null has both bounds in the prefix's index range
     // (8.5): each at a position from 0 to the length less one.
-    const bool descending = slice->vhdl->range_direction
-        == semantic::vhdl::WrittenRangeDirection::downto;
     const auto length = allocate_register(32U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(StringLength { length, *source_string });
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
@@ -36019,18 +36666,35 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
             compare(BinaryOperator::less_signed, position, zero),
             compare(BinaryOperator::greater_equal_signed, position, length));
     };
-    const auto not_null = compare(descending
+    auto not_null = compare(descending
             ? BinaryOperator::greater_equal_signed
             : BinaryOperator::less_equal_signed,
         *left, *right);
+    if (descending_register) {
+        // The direction is the activation's: the null test of either.
+        const auto ascending_not_null = compare(
+            BinaryOperator::less_equal_signed, *left, *right);
+        const auto descending_not_null = compare(
+            BinaryOperator::greater_equal_signed, *left, *right);
+        not_null = allocate_register(1U, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(ConditionalSelect {
+            not_null, *descending_register, descending_not_null,
+            ascending_not_null });
+    }
     // A slice that is not null has the direction of the prefix's index
     // range (8.5).
     std::optional<RegisterId> wrong_direction;
-    if (base->descending_register) {
+    if (base->descending_register || descending_register) {
+        const auto direction = [&](const std::optional<RegisterId> runtime,
+                                   const bool fixed) {
+            return runtime ? *runtime
+                           : load_integer(fixed ? 1 : 0, 1U,
+                                 frontend::ValueDomain::Bit2);
+        };
         wrong_direction = compare(BinaryOperator::bit_and, not_null,
-            compare(BinaryOperator::bit_xor, *base->descending_register,
-                load_integer(descending ? 1 : 0, 1U,
-                    frontend::ValueDomain::Bit2)));
+            compare(BinaryOperator::bit_xor,
+                direction(base->descending_register, base->descending),
+                direction(descending_register, descending)));
     } else if (base->descending != descending) {
         wrong_direction = not_null;
     }
@@ -36070,7 +36734,8 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
     method.first = first;
     method.second = second;
     process_.operations.emplace_back(method);
-    return HirVhdlStringSlice { method.string_destination, *left, descending };
+    return HirVhdlStringSlice {
+        method.string_destination, *left, descending, descending_register };
 }
 
 std::optional<Lowerer::HirVhdlStringCharacterConversion>
@@ -36233,6 +36898,51 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
     }
     if (const auto target = hir_vhdl_alias_target_expression(expression_id)) {
         return lower_hir_string_expression(*target, contextual_subtype);
+    }
+    // `a when c else b` (IEEE 1076-2008 10.5.3, 10.6.3): the STRING value
+    // the condition chooses; the other operand is not evaluated.
+    if (const auto chosen = specialized_hir_unit_->find_expression(
+            expression_id);
+        chosen && chosen->vhdl != nullptr
+        && chosen->vhdl->kind == semantic::vhdl::ExpressionKind::conditional
+        && chosen->vhdl->operands.size() == 3U) {
+        const auto operands = chosen->vhdl->operands;
+        const auto condition = lower_hir_expression(operands[0], 1U);
+        if (!condition || register_width(*condition) != 1U) {
+            return std::nullopt;
+        }
+        const auto destination = allocate_string_register();
+        const auto branch
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            *condition, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto when_true
+            = static_cast<InstructionIndex>(process_.operations.size());
+        const auto true_value
+            = lower_hir_string_expression(operands[1], contextual_subtype);
+        if (!true_value) {
+            return std::nullopt;
+        }
+        process_.operations.emplace_back(
+            CopyStringRegister { destination, *true_value });
+        const auto finish
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Jump { 0U });
+        const auto when_false
+            = static_cast<InstructionIndex>(process_.operations.size());
+        const auto false_value
+            = lower_hir_string_expression(operands[2], contextual_subtype);
+        if (!false_value) {
+            return std::nullopt;
+        }
+        process_.operations.emplace_back(
+            CopyStringRegister { destination, *false_value });
+        const auto end
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations[branch] = Branch {
+            *condition, when_true, when_false, UnknownBranchPolicy::when_false };
+        process_.operations[finish] = Jump { end };
+        return destination;
     }
     // A STRING of run-time length (5.3.2.2).
     if (const auto text = lower_hir_vhdl_shaped_image(expression_id, true)) {
@@ -36401,8 +37111,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
     // prefix's index range (IEEE 1076-2008 8.5).
     if (const auto slice = specialized_hir_unit_->find_expression(expression_id);
         slice && slice->vhdl != nullptr
-        && slice->vhdl->kind == semantic::vhdl::ExpressionKind::slice
-        && slice->vhdl->operands.size() == 3U
+        && ((slice->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                && slice->vhdl->operands.size() == 3U)
+            || (slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                && slice->vhdl->operands.size() == 2U
+                && slice->vhdl->interpretation
+                    == semantic::vhdl::Interpretation::slice))
         && hir_expression_is_string(slice->vhdl->operands[0], hir_process_scope_)) {
         const auto lowered = lower_hir_vhdl_string_slice(expression_id);
         return lowered ? std::optional { lowered->text } : std::nullopt;
@@ -37646,6 +38360,35 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 return lower_hir_vhdl_runtime_image(
                     operand_id, std::nullopt, format, false);
             }
+            // TO_OSTRING / TO_HSTRING of an array whose length is known
+            // only at run time (a formal of an unconstrained array type,
+            // 4.2.2.2): its elements as TO_STRING gives them, grouped into
+            // digits from the right (16.7, STD_LOGIC_1164; 16.8.1,
+            // NUMERIC_STD SIGNED extends its sign bit).
+            if (!width && !literal && !logic_string_function->is_to_string
+                && operand && operand->vhdl != nullptr) {
+                if (const auto pattern = lower_hir_vhdl_runtime_image(
+                        operand_id, std::nullopt,
+                        runtime::simir::OutputFormat::binary, false)) {
+                    const auto subtype = hir_vhdl_expression_subtype(operand_id);
+                    const auto* const entry = subtype
+                            && subtype->type_mark.resolved()
+                        ? semantic::vhdl_native_type_of(
+                              *specialized_hir_unit_,
+                              subtype->type_mark.target)
+                        : nullptr;
+                    const bool sign_extend = entry != nullptr
+                        && (entry->name == semantic::VhdlNativeName::signed_
+                            || entry->name
+                                == semantic::VhdlNativeName::unresolved_signed);
+                    return lower_hir_vhdl_radix_text(*pattern,
+                        logic_string_function->radix
+                                == VhdlLogicStringRadix::octal
+                            ? 3U
+                            : 4U,
+                        sign_extend);
+                }
+            }
             if (!width || *width == 0U || !operand
                 || operand->vhdl == nullptr || !literal) {
                 report(
@@ -37718,17 +38461,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
         }
         if (const auto width = hir_vhdl_string_element_width(expression_id)) {
             // A STRING element of an array is held as packed CHARACTER
-            // positions; its text is those bytes in order.
+            // positions; its text is those bytes in order, NUL included.
             const auto packed = lower_hir_expression(expression_id, *width);
             if (!packed) {
                 return std::nullopt;
             }
-            const auto destination = allocate_string_register();
-            process_.operations.emplace_back(LoadStringConstant {
-                destination, { } });
-            process_.operations.emplace_back(hir_format_packed(destination,
-                *packed, *width, runtime::simir::OutputFormat::string));
-            return destination;
+            return lower_hir_packed_characters_to_string(*packed, *width);
         }
         if (source.kind != semantic::vhdl::ExpressionKind::name) {
             return std::nullopt;
@@ -37760,6 +38498,20 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 destination, std::move(*text) });
             return destination;
         }
+        // A constant whose value is computed when its declaration is
+        // elaborated (14.4.2.5) is read from the object made then, never by
+        // evaluating its initializer again at the read.
+        if (const auto constant_declaration
+            = specialized_hir_unit_->find_declaration(*declaration);
+            constant_declaration && constant_declaration->vhdl != nullptr
+            && hir_vhdl_elaborated_constant(*constant_declaration->vhdl)) {
+            if (const auto binding = hir_string_binding(
+                    *declaration, hir_process_scope_, true);
+                binding && binding->kind == HirStringBindingKind::local
+                && binding->local) {
+                return binding->local;
+            }
+        }
         if (const auto initializer = hir_constant_initializer(*declaration);
             initializer && *initializer != expression_id) {
             std::optional<semantic::vhdl::SubtypeIndication>
@@ -37786,9 +38538,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
             && binding->local) {
             return binding->local;
         }
-        // A VHDL STRING signal is packed storage, not a local StringRegister.
-        // Materialize its CHARACTER elements one byte at a time so the value
-        // retains embedded NULs and its full length; OutputFormat::string is
+        // A VHDL STRING signal (or unprotected shared variable, held in
+        // design storage the same way) is packed storage, not a local
+        // StringRegister.
+        // Materialize its CHARACTER elements as they are (vhdl_characters) so
+        // the value retains embedded NULs and its full length; OutputFormat::string is
         // the SystemVerilog display conversion and maps zero bytes to spaces.
         const auto object = specialized_hir_unit_->find_declaration(
             *declaration);
@@ -37796,7 +38550,10 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
             || (object->vhdl->form
                     != semantic::vhdl::DeclarationForm::port
                 && object->vhdl->form
-                    != semantic::vhdl::DeclarationForm::signal)
+                    != semantic::vhdl::DeclarationForm::signal
+                && !(object->vhdl->form
+                        == semantic::vhdl::DeclarationForm::variable
+                    && object->vhdl->shared))
             || !object->vhdl->subtype) {
             return std::nullopt;
         }
@@ -38667,6 +39424,14 @@ std::optional<RegisterId> Lowerer::lower_hir_string_to_packed(
     const auto bytes = contextual_subtype != nullptr
         ? width / 8U
         : (width + 7U) / 8U;
+    const auto result = lower_hir_text_to_packed(*text, length, bytes);
+    return bytes * 8U == width ? result
+                               : resize_register(result, width, false);
+}
+
+RegisterId Lowerer::lower_hir_text_to_packed(const StringRegisterId text,
+    const RegisterId length, const std::size_t bytes)
+{
     const auto result = load_constant(
         PackedLogic4(bytes * 8U, Logic4::zero), frontend::ValueDomain::Bit2);
     for (std::size_t byte { }; byte < bytes; ++byte) {
@@ -38678,7 +39443,7 @@ std::optional<RegisterId> Lowerer::lower_hir_string_to_packed(
         const auto indexed = allocate_register(
             32U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(StringIndex {
-            indexed, *text, index, true });
+            indexed, text, index, true });
         const auto character = allocate_register(
             8U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(Extract {
@@ -38687,8 +39452,102 @@ std::optional<RegisterId> Lowerer::lower_hir_string_to_packed(
             result, result, character,
             static_cast<std::uint32_t>(byte * 8U) });
     }
-    return bytes * 8U == width ? result
-                               : resize_register(result, width, false);
+    return result;
+}
+
+std::optional<bool> Lowerer::lower_hir_vhdl_packed_string_slice_assignment(
+    const semantic::ExpressionId target, const semantic::ExpressionId value,
+    const frontend::SourceSpan& span)
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(target)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->operands.empty()) {
+        return std::nullopt;
+    }
+    const auto& slice = *expression->vhdl;
+    const bool written = slice.kind == semantic::vhdl::ExpressionKind::slice
+        && slice.operands.size() == 3U
+        && slice.range_direction != semantic::vhdl::WrittenRangeDirection::none;
+    const bool selector = slice.kind == semantic::vhdl::ExpressionKind::index
+        && slice.operands.size() == 2U
+        && slice.interpretation == semantic::vhdl::Interpretation::slice;
+    if (!written && !selector) {
+        return std::nullopt;
+    }
+    // A slice has its prefix's type (8.5): the prefix is a STRING. (The
+    // slice's own subtype is unknown until its range is evaluated.)
+    const auto prefix = slice.operands.front();
+    const auto subtype = hir_vhdl_expression_subtype(prefix);
+    const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
+                                   : std::nullopt;
+    // A slice of static length, and any slice of an object held as text,
+    // is lowered as any other part.
+    if (!effective || effective->domain != semantic::vhdl::ValueDomain::string
+        || !hir_vhdl_predefined_string_type(*effective)
+        || hir_expression_width(target, hir_process_scope_)
+        || hir_vhdl_runtime_string_prefix(prefix)) {
+        return std::nullopt;
+    }
+    const auto update = capture_hir_packed_update_target(prefix);
+    if (!update || update->width == 0U || update->width % 8U != 0U) {
+        return std::nullopt;
+    }
+    // The slice's positions within p, and its value read as text, which
+    // checks its bounds and direction against p's index range (8.5).
+    const auto positions = lower_hir_vhdl_slice_positions(target);
+    const auto selected = positions ? lower_hir_string_expression(target)
+                                    : std::nullopt;
+    const auto lowered = selected ? lower_hir_string_expression(value)
+                                  : std::nullopt;
+    if (!lowered) {
+        return false;
+    }
+    emit_hir_vhdl_string_length_check(*selected, *lowered, span);
+    const auto text = lower_hir_packed_characters_to_string(
+        update->captured, update->width);
+    const auto arithmetic = [&](const IntegerBinaryOperator operation,
+                                const RegisterId lhs, const RegisterId rhs) {
+        const auto result = allocate_register(
+            32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(
+            IntegerBinary { operation, result, lhs, rhs });
+        return result;
+    };
+    const auto length = [&](const StringRegisterId of) {
+        const auto result = allocate_register(
+            32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(StringLength { result, of });
+        return result;
+    };
+    const auto substring = [&](const RegisterId from, const RegisterId to) {
+        StringMethod method;
+        method.operation = StringMethodOperator::substr;
+        method.source = text;
+        method.string_destination = allocate_string_register();
+        method.first = from;
+        method.second = to;
+        process_.operations.emplace_back(method);
+        return method.string_destination;
+    };
+    const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
+    const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    const auto head = substring(zero,
+        arithmetic(IntegerBinaryOperator::subtract, positions->first, one));
+    const auto tail = substring(
+        arithmetic(IntegerBinaryOperator::add, positions->first,
+            length(*lowered)),
+        load_integer(static_cast<std::int64_t>(update->width / 8U) - 1, 32U,
+            frontend::ValueDomain::Integer));
+    const auto updated = allocate_string_register();
+    process_.operations.emplace_back(
+        ConcatenateStrings { updated, { head, *lowered, tail } });
+    const auto packed = lower_hir_text_to_packed(updated,
+        load_integer(static_cast<std::int64_t>(update->width / 8U), 32U,
+            frontend::ValueDomain::Integer),
+        update->width / 8U);
+    return write_hir_packed_update_target(*update, packed);
 }
 
 std::optional<Lowerer::HirPackedUpdateTarget>
@@ -38703,7 +39562,30 @@ Lowerer::capture_hir_packed_update_target(
     }
     if (expression->vhdl != nullptr) {
         const auto& source = *expression->vhdl;
-        if (source.kind != semantic::vhdl::ExpressionKind::name) {
+        // A record element (`v.f`) is a static part of its object, and so
+        // is an element of an element at a static index (`v(1).f`, 8.3,
+        // 8.4); one at a run-time index (`v(i).f`) is the element the
+        // index, evaluated at the call, selects (4.2.2.2), its offset
+        // checked against the prefix's index range.
+        const auto member = hir_vhdl_member_selection(target);
+        const auto root = member && member->root.valid()
+            ? specialized_hir_unit_->find_expression(member->root)
+            : std::nullopt;
+        const bool element_member = root && root->vhdl != nullptr
+            && root->vhdl->kind == semantic::vhdl::ExpressionKind::index
+            && root->vhdl->operands.size() == 2U
+            && root->vhdl->interpretation
+                != semantic::vhdl::Interpretation::slice;
+        const bool static_member = member && !member->root.valid();
+        // An element of the object itself at an index (`v(i)`, 8.4): the
+        // element the index, evaluated now, selects, its offset checked
+        // against the prefix's index range.
+        const bool indexed_element = !member
+            && source.kind == semantic::vhdl::ExpressionKind::index
+            && source.operands.size() == 2U
+            && source.interpretation != semantic::vhdl::Interpretation::slice;
+        if (source.kind != semantic::vhdl::ExpressionKind::name
+            && !static_member && !element_member && !indexed_element) {
             return std::nullopt;
         }
         const auto declaration = hir_target_declaration(target);
@@ -38715,11 +39597,105 @@ Lowerer::capture_hir_packed_update_target(
             || binding->width == 0U) {
             return std::nullopt;
         }
-        // A record element (`v.f`) is a static part of its object.
-        const auto member = hir_vhdl_member_selection(target);
+        if (indexed_element) {
+            const auto prefix = source.operands.front();
+            const auto element_width
+                = hir_expression_width(target, hir_process_scope_);
+            const auto prefix_offset = hir_vhdl_static_part_offset(prefix);
+            if (hir_target_declaration(prefix) != declaration
+                || !element_width || *element_width == 0U
+                || *element_width > binding->width || !prefix_offset
+                || *prefix_offset > std::numeric_limits<std::int32_t>::max()
+                || binding->width - 1U
+                    > static_cast<std::size_t>(
+                        std::numeric_limits<std::int32_t>::max())) {
+                return std::nullopt;
+            }
+            const auto element_offset = lower_hir_vhdl_dynamic_element_offset(
+                prefix, source.operands[1], *element_width,
+                static_cast<std::uint32_t>(*prefix_offset));
+            if (!element_offset) {
+                return std::nullopt;
+            }
+            const auto whole = allocate_register(
+                binding->width, binding->domain);
+            if (binding->kind == HirRuntimeBindingKind::local) {
+                if (!binding->local) {
+                    return std::nullopt;
+                }
+                process_.operations.emplace_back(CopyRegister {
+                    whole, *binding->local });
+            } else {
+                if (!binding->signal) {
+                    return std::nullopt;
+                }
+                process_.operations.emplace_back(ReadSignal {
+                    whole, *binding->signal });
+            }
+            const auto object_left
+                = static_cast<std::int64_t>(binding->width - 1U);
+            const auto captured
+                = allocate_register(*element_width, binding->domain);
+            process_.operations.emplace_back(DynamicPartSelect {
+                captured,
+                whole,
+                *element_offset,
+                object_left,
+                0,
+                static_cast<std::uint32_t>(*element_width),
+                true,
+                true,
+                is_two_state_domain(binding->domain),
+                0U,
+            });
+            return HirPackedUpdateTarget {
+                std::move(*binding),
+                std::nullopt,
+                runtime::simir::DynamicIndex {
+                    *element_offset, object_left, 0, 0U, true },
+                std::nullopt,
+                source.text,
+                *element_width,
+                register_domain(captured),
+                false,
+                true,
+                false,
+                captured,
+            };
+        }
         if (member && (member->index || member->width == 0U
-                || member->offset + member->width > binding->width)) {
+                || (member->root.valid() && !element_member
+                    && source.kind != semantic::vhdl::ExpressionKind::name)
+                || (!element_member
+                    && member->offset + member->width > binding->width))) {
             return std::nullopt;
+        }
+        // The element's bit offset within the object, member included.
+        std::optional<RegisterId> element_offset;
+        if (element_member) {
+            const auto prefix = root->vhdl->operands.front();
+            const auto element_width = hir_expression_width(
+                member->root, hir_process_scope_);
+            // The indexed prefix may be a static part of the object
+            // (`v.bv(i).n`, 8.1): the element's offset counts from it.
+            const auto prefix_offset = hir_vhdl_static_part_offset(prefix);
+            if (hir_target_declaration(prefix) != declaration
+                || !element_width || *element_width == 0U
+                || member->offset + member->width > *element_width
+                || !prefix_offset
+                || *prefix_offset + member->offset
+                    > std::numeric_limits<std::int32_t>::max()
+                || binding->width - 1U
+                    > static_cast<std::size_t>(
+                        std::numeric_limits<std::int32_t>::max())) {
+                return std::nullopt;
+            }
+            element_offset = lower_hir_vhdl_dynamic_element_offset(prefix,
+                root->vhdl->operands[1], *element_width,
+                static_cast<std::uint32_t>(*prefix_offset + member->offset));
+            if (!element_offset) {
+                return std::nullopt;
+            }
         }
         const auto whole = allocate_register(
             binding->width, binding->domain);
@@ -38738,7 +39714,28 @@ Lowerer::capture_hir_packed_update_target(
         }
         auto captured = whole;
         std::optional<HirConstantSelection> selection;
-        if (member) {
+        std::optional<runtime::simir::DynamicIndex> dynamic_selection;
+        if (element_offset) {
+            // Bit positions object_width-1 downto 0; the element's offset
+            // is the position of its rightmost bit.
+            const auto object_left
+                = static_cast<std::int64_t>(binding->width - 1U);
+            captured = allocate_register(member->width, member->domain);
+            process_.operations.emplace_back(DynamicPartSelect {
+                captured,
+                whole,
+                *element_offset,
+                object_left,
+                0,
+                static_cast<std::uint32_t>(member->width),
+                true,
+                true,
+                is_two_state_domain(member->domain),
+                0U,
+            });
+            dynamic_selection = runtime::simir::DynamicIndex {
+                *element_offset, object_left, 0, 0U, true };
+        } else if (member) {
             captured = allocate_register(member->width, member->domain);
             process_.operations.emplace_back(Extract {
                 captured,
@@ -38754,13 +39751,13 @@ Lowerer::capture_hir_packed_update_target(
         return HirPackedUpdateTarget {
             std::move(*binding),
             selection,
-            std::nullopt,
+            dynamic_selection,
             std::nullopt,
             source.text,
             register_width(captured),
             register_domain(captured),
             signed_value,
-            false,
+            element_offset.has_value(),
             false,
             captured,
         };
@@ -40089,6 +41086,15 @@ bool Lowerer::lower_hir_packed_copy_out(
             return *written;
         }
     }
+    // A part of an object an access value designates (`p.next`, 8.3): the
+    // object is updated in place.
+    if (expression->vhdl != nullptr && mode == HirPackedCopyOutMode::blocking
+        && !delays) {
+        if (const auto written = write_hir_vhdl_designated_part(
+                target, copied_source)) {
+            return *written;
+        }
+    }
     // An index of a null array: evaluating the actual at the call already
     // failed (freeze_hir_vhdl_actual_name_operands, 8.4); nothing is
     // written.
@@ -40109,6 +41115,15 @@ bool Lowerer::lower_hir_packed_copy_out(
     // those elements of the prefix's value, which is then copied out to the
     // prefix. The bounds are checked against the prefix's index range; their
     // expressions were evaluated at the call (hir_vhdl_actual_operands_).
+    // A record element of a variable (`v.f`, `v(i).f`, 8.3) is a part of
+    // the object, updated in place.
+    if (expression->vhdl != nullptr && mode == HirPackedCopyOutMode::blocking
+        && !delays && hir_vhdl_member_selection(target)) {
+        if (const auto element = capture_hir_packed_update_target(target)) {
+            return register_width(copied_source) == element->width
+                && write_hir_packed_update_target(*element, copied_source);
+        }
+    }
     const bool vhdl_selected_target = expression->vhdl != nullptr
         && ((expression->vhdl->kind == semantic::vhdl::ExpressionKind::slice
                 && expression->vhdl->operands.size() == 3U)
@@ -40148,10 +41163,12 @@ bool Lowerer::lower_hir_packed_copy_out(
         const auto prefix = selected.operands[0];
         const auto prefix_expression
             = specialized_hir_unit_->find_expression(prefix);
+        // A record element (`v.f`, 8.3) is a part of its object too.
         const bool selected_prefix = prefix_expression
             && prefix_expression->vhdl != nullptr
-            && prefix_expression->vhdl->kind
-                != semantic::vhdl::ExpressionKind::name;
+            && (prefix_expression->vhdl->kind
+                    != semantic::vhdl::ExpressionKind::name
+                || hir_vhdl_member_selection(prefix));
         // The rightmost selected element, and the leftmost of a slice.
         const auto rightmost = selected.operands.back();
         const bool dynamic_bounds = !hir_constant_integer(rightmost)
@@ -41052,6 +42069,20 @@ bool Lowerer::lower_hir_packed_copy_out(
                         != declaration)))) {
         return false;
     }
+    // A VHDL slice or element (8.4, 8.5) of a record element (`v.f(3
+    // downto 0)`) is placed by the selected-target merge above, within the
+    // element; never at the whole object's offsets.
+    if (expression->vhdl != nullptr && selected && !static_vhdl_element
+        && (expression->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+            || expression->vhdl->kind
+                == semantic::vhdl::ExpressionKind::index)) {
+        const auto prefix_node
+            = specialized_hir_unit_->find_expression(operands.front());
+        if (!prefix_node || prefix_node->vhdl == nullptr
+            || hir_vhdl_member_selection(operands.front())) {
+            return false;
+        }
+    }
     const auto member = hir_systemverilog_member_selection(
         selected ? operands.front() : target);
     auto constant_selection = static_vhdl_element
@@ -41239,7 +42270,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_real_to_string(
         }
     }
     if (value && option && hir_vhdl_time_expression(*value)) {
-        // TO_STRING (VALUE: TIME; UNIT: TIME) writes VALUE in UNIT.
+        // TO_STRING (VALUE: TIME; UNIT: TIME) writes VALUE in UNIT, the unit
+        // of TIME whose value UNIT has (IEEE 1076-2008 5.2.6).
+        if (const auto index = hir_vhdl_time_unit_index(*option)) {
+            const auto destination = allocate_string_register();
+            process_.operations.emplace_back(LoadStringConstant {
+                destination, { } });
+            if (!append_hir_vhdl_time_text(destination, *value, *index)) {
+                return std::nullopt;
+            }
+            return destination;
+        }
         const auto unit_expression = specialized_hir_unit_->find_expression(
             *option);
         auto text = unit_expression && unit_expression->vhdl != nullptr
@@ -41267,7 +42308,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_real_to_string(
         const auto unit = std::ranges::find(vhdl_time_units, unit_name,
             &std::pair<std::string_view, std::uint64_t>::first);
         if (unit == vhdl_time_units.end()) {
-            return std::nullopt;
+            const auto destination = allocate_string_register();
+            process_.operations.emplace_back(LoadStringConstant {
+                destination, { } });
+            if (!append_hir_vhdl_time_text_runtime_unit(destination, *value,
+                    *option, hir_source_span(source.source))) {
+                return std::nullopt;
+            }
+            return destination;
         }
         const auto destination = allocate_string_register();
         process_.operations.emplace_back(LoadStringConstant {

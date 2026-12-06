@@ -9859,6 +9859,21 @@ public:
                 ++hierarchy_reads_;
                 result = hierarchy->second;
             }
+        } else if (view && view->vhdl != nullptr
+            && view->vhdl->form == vhdl::DeclarationForm::alias
+            && !view->vhdl->alias_signature) {
+            // An object alias has the value of the object it denotes: the
+            // part it names, or the object or alias it names, whose own
+            // value is that of what it denotes (IEEE 1076-2008 6.6.2,
+            // 1076-2019 6.6.2: `alias c is v; alias e is c;`).
+            if (view->vhdl->initializer) {
+                result = evaluate(*view->vhdl->initializer);
+            } else if (view->vhdl->alias_target
+                && view->vhdl->alias_target->selected
+                && *view->vhdl->alias_target->selected != declaration) {
+                result = evaluate_declaration(
+                    *view->vhdl->alias_target->selected);
+            }
         } else if (view && view->vhdl != nullptr) {
             const auto form = view->vhdl->form;
             const auto constant
@@ -13094,6 +13109,15 @@ private:
                 || !target->vhdl->referenced_name->selected) {
                 return StatementFlow::failed;
             }
+            // Only a name of the whole variable is its new value (10.6.2.1):
+            // a record element (`r.e`, the suffixes after the object's
+            // parts, 8.3) or an indexed or sliced name is a part of it, which
+            // these values do not track.
+            if (target->vhdl->kind != vhdl::ExpressionKind::name
+                || target->vhdl->referenced_name->part_count
+                    > target->vhdl->referenced_name->object_parts) {
+                return StatementFlow::failed;
+            }
             const auto value = evaluate(*statement.value);
             if (!value) {
                 return StatementFlow::failed;
@@ -13458,6 +13482,51 @@ private:
     // without evaluating its elements: a string literal, a positional
     // aggregate, a constant with such a value, or a call of a parameterless
     // function whose return statements all have such values.
+    /// The left bound and direction (true: descending) of the index subtype
+    /// of the one-dimensional array type `subtype` names (5.3.2.2): a
+    /// STD.STANDARD array type's POSITIVE or NATURAL (16.3) by its stored
+    /// row, else the index subtype of `definition` when it is POSITIVE or
+    /// NATURAL or a subtype declared with a range known here.
+    [[nodiscard]] std::optional<std::pair<std::int64_t, bool>> index_subtype_start(
+        const vhdl::SubtypeIndication* const subtype, const vhdl::TypeDefinition* const definition)
+    {
+        using SD = support::StandardDeclaration;
+        const auto from_row = [](const SD row) -> std::optional<std::pair<std::int64_t, bool>> {
+            if (row == SD::positive) {
+                return std::pair { std::int64_t { 1 }, false };
+            }
+            if (row == SD::natural) {
+                return std::pair { std::int64_t { 0 }, false };
+            }
+            return std::nullopt;
+        };
+        if (subtype != nullptr && subtype->written_type_mark) {
+            const auto index = vhdl::standard_array_index(subtype->written_type_mark->standard);
+            if (index != SD::none) {
+                return from_row(index);
+            }
+        }
+        if (definition == nullptr || definition->array_dimensions.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto& mark = definition->array_dimensions.front().index_subtype;
+        if (mark.standard != SD::none) {
+            return from_row(mark.standard);
+        }
+        const auto declared = mark.selected ? unit_.find_declaration(*mark.selected) : std::nullopt;
+        if (!declared || declared->vhdl == nullptr
+            || declared->vhdl->form != vhdl::DeclarationForm::subtype
+            || !declared->vhdl->subtype || declared->vhdl->subtype->constraints.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto& range = declared->vhdl->subtype->constraints.front();
+        auto left = range.left;
+        if (!left && range.left_expression) {
+            left = evaluate(*range.left_expression);
+        }
+        return left ? std::optional { std::pair { *left, range.descending } } : std::nullopt;
+    }
+
     [[nodiscard]] std::optional<std::int64_t> vhdl_value_shape_length(
         const ExpressionId id, const std::size_t depth)
     {
@@ -13968,11 +14037,17 @@ private:
         std::optional<vhdl::RangeConstraint> range;
         // STANDARD's BIT_VECTOR (the indication's provided type, 12.3, 16.3)
         // or a native logic vector type has no retained definition.
+        // The other STD.STANDARD array types (STRING, BOOLEAN_VECTOR,
+        // INTEGER_VECTOR, REAL_VECTOR, TIME_VECTOR; 16.3) by the row the
+        // mark's analysis stored (12.3), never by its spelling.
         const auto predefined_array = subtype != nullptr
             && (subtype->provided_type == vhdl::ProvidedType::bit_vector
                 || subtype->builtin_type
                     == vhdl::BuiltinTypeIdentity::std_standard_bit_vector
-                || vhdl_native_logic_vector(*subtype));
+                || vhdl_native_logic_vector(*subtype)
+                || (subtype->written_type_mark
+                    && vhdl::standard_array_element(subtype->written_type_mark->standard)
+                        != support::StandardDeclaration::none));
         const auto constrained_array = subtype != nullptr
             && std::ranges::any_of(
                 subtype->constraints,
@@ -14029,24 +14104,51 @@ private:
             }
             // An unconstrained constant has the bounds of its value (IEEE
             // 1076-2008 5.3.2.2): a packed value holds its two bounds, a
-            // null one the bounds its producer declares.
+            // null one the bounds its producer declares; an array value
+            // (STRING, INTEGER_VECTOR, ...) its index bounds.
             if (!range && index == 0U
-                && (attribute == Attribute::left || attribute == Attribute::right)
+                && (attribute == Attribute::left || attribute == Attribute::right
+                    || attribute == Attribute::high || attribute == Attribute::low)
                 && (definition == nullptr || definition->array_dimensions.empty()
                     || definition->array_dimensions.front().unconstrained)
                 && declaration && declaration->vhdl != nullptr
                 && declaration->vhdl->form == vhdl::DeclarationForm::constant
                 && declaration->vhdl->initializer) {
-                if (const auto value
-                    = evaluate_vhdl_value(*declaration->vhdl->initializer);
-                    value && value->kind == VhdlConstantValue::Kind::packed
+                const auto value = evaluate_vhdl_value(*declaration->vhdl->initializer);
+                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
+                if (value && value->kind == VhdlConstantValue::Kind::packed
                     && (value->packed.bits.empty()
                         || vhdl_range_width(value->packed.left_bound,
                                value->packed.right_bound)
                             == value->packed.bits.size())) {
-                    return attribute == Attribute::left
-                        ? value->packed.left_bound
-                        : value->packed.right_bound;
+                    bounds = std::pair { value->packed.left_bound, value->packed.right_bound };
+                } else if (value && value->kind == VhdlConstantValue::Kind::array
+                    && (!value->array_null || attribute == Attribute::left
+                        || attribute == Attribute::right)) {
+                    bounds = std::pair { value->array_left, value->array_right };
+                }
+                // A string literal or a positional aggregate whose context
+                // is the unconstrained array type (9.3.2, 9.3.3.3): the left
+                // bound and direction of the index subtype of the type, as
+                // many elements as the value has.
+                const auto written = unit_.find_expression(*declaration->vhdl->initializer);
+                if (!bounds && written && written->vhdl != nullptr
+                    && (written->vhdl->kind == vhdl::ExpressionKind::string_literal
+                        || (written->vhdl->kind == vhdl::ExpressionKind::aggregate
+                            && vhdl::positional_aggregate(*written->vhdl)))) {
+                    const auto length = vhdl_value_shape_length(*declaration->vhdl->initializer, 0U);
+                    const auto start = index_subtype_start(subtype, definition);
+                    if (length && *length > 0 && start) {
+                        const auto right = start->second ? start->first - (*length - 1)
+                                                         : start->first + (*length - 1);
+                        bounds = std::pair { start->first, right };
+                    }
+                }
+                if (bounds) {
+                    return attribute == Attribute::left ? bounds->first
+                        : attribute == Attribute::right ? bounds->second
+                        : attribute == Attribute::high  ? std::max(bounds->first, bounds->second)
+                                                        : std::min(bounds->first, bounds->second);
                 }
             }
             // An unconstrained generic constant has the bounds of the

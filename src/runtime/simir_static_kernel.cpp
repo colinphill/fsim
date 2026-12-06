@@ -30,6 +30,8 @@
 #include "fsim/support/trace.hpp"
 #include "fsim/frontend/design_core.hpp"
 
+#include <cxxabi.h>
+#include <typeinfo>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -334,6 +336,10 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         batch_profile_.barrier_pair_ns = std::strtod(barrier, nullptr);
     }
     check_inputs_ = std::getenv("FSIM_KERNEL_CHECK_INPUTS") != nullptr;
+    if (const char* threshold = std::getenv("FSIM_KERNEL_TIER_THRESHOLD")) {
+        operation_tier_threshold_ = static_cast<std::uint32_t>(
+            std::clamp(std::strtol(threshold, nullptr, 10), 0L, 1L << 30));
+    }
     if (const char* census = std::getenv("FSIM_KERNEL_UNKNOWN_CENSUS")) {
         unknown_census_.stride = std::max<std::uint64_t>(
             1U, std::strtoull(census, nullptr, 10));
@@ -1272,6 +1278,40 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         }
         return inputs_[input_of_signal_[signal]];
     };
+    // A behavioral wait's signal: kernel slots stay observable (never
+    // silent), host signals become inputs.
+    const auto waitable = [&](const SignalId signal, const EdgeKind edge) {
+        if (signal >= signal_count) {
+            throw std::invalid_argument(
+                "static kernel behavioral wait targets an unsupported signal");
+        }
+        if (const auto family = family_of_signal_[signal];
+            family != no_slot) {
+            // An alias proxy has no edge; an any-change wait waits
+            // on its leaves (wait_on).
+            if (edge != EdgeKind::any) {
+                throw std::invalid_argument(
+                    "static kernel proxy edge wait is unsupported");
+            }
+            slot_waitable_.resize(slots_.size(), 0U);
+            for (const auto& leaf : families_[family].leaves) {
+                slot_waitable_[leaf.slot] = 1U;
+            }
+        } else if (const auto slot = slot_of_signal_[signal]; slot != no_slot) {
+            // A transaction wait is woken by the slot's history
+            // (build_histories, history_transaction).
+            slot_waitable_.resize(slots_.size(), 0U);
+            slot_waitable_[slot] = 1U;
+        } else {
+            (void)input_for(signal);
+            const auto input = input_of_signal_[signal];
+            if (edge == EdgeKind::transaction
+                && std::ranges::find(transaction_inputs_, input)
+                    == transaction_inputs_.end()) {
+                transaction_inputs_.push_back(input);
+            }
+        }
+    };
 
     const bool stage_profile = std::getenv("FSIM_PROFILE_PHASES") != nullptr;
     stage("slots");
@@ -1589,38 +1629,6 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
             vhdl_threads_ = vhdl_threads_ || member.vhdl;
             member.strings.assign(program.string_register_count(), KernelString { });
             member.wait_sensitivity = member_spec.sensitivity;
-            const auto waitable = [&](const SignalId signal, const EdgeKind edge) {
-                if (signal >= signal_count) {
-                    throw std::invalid_argument(
-                        "static kernel behavioral wait targets an unsupported signal");
-                }
-                if (const auto family = family_of_signal_[signal];
-                    family != no_slot) {
-                    // An alias proxy has no edge; an any-change wait waits
-                    // on its leaves (wait_on).
-                    if (edge != EdgeKind::any) {
-                        throw std::invalid_argument(
-                            "static kernel proxy edge wait is unsupported");
-                    }
-                    slot_waitable_.resize(slots_.size(), 0U);
-                    for (const auto& leaf : families_[family].leaves) {
-                        slot_waitable_[leaf.slot] = 1U;
-                    }
-                } else if (const auto slot = slot_of_signal_[signal]; slot != no_slot) {
-                    // A transaction wait is woken by the slot's history
-                    // (build_histories, history_transaction).
-                    slot_waitable_.resize(slots_.size(), 0U);
-                    slot_waitable_[slot] = 1U;
-                } else {
-                    (void)input_for(signal);
-                    const auto input = input_of_signal_[signal];
-                    if (edge == EdgeKind::transaction
-                        && std::ranges::find(transaction_inputs_, input)
-                            == transaction_inputs_.end()) {
-                        transaction_inputs_.push_back(input);
-                    }
-                }
-            };
             for (const auto& entry : member.wait_sensitivity) {
                 waitable(entry.signal, entry.edge);
             }
@@ -1736,6 +1744,20 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                 region.whole ? width : static_cast<std::uint32_t>(region.width) });
         }
         members_.push_back(std::move(member));
+    }
+    const auto scheduled_members = static_cast<std::uint32_t>(members_.size());
+    add_subprogram_members(keep_names);
+    // A program's wait (gate BF P1) waits on its signals as a thread of
+    // the invoking member does.
+    for (auto index = scheduled_members; index < members_.size(); ++index) {
+        for (const auto& operation : members_[index].operations()) {
+            if (const auto* wait = operation_get_if<WaitOn>(&operation)) {
+                for (std::size_t entry = 0U; entry < wait->signals.size(); ++entry) {
+                    waitable(wait->signals[entry], wait->edges.empty()
+                        ? EdgeKind::any : wait->edges[entry]);
+                }
+            }
+        }
     }
     stage("member_loop");
     member_process_.reserve(members_.size());
@@ -3189,6 +3211,103 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
             std::cerr << ' ' << ranked[rank].second << '=' << ranked[rank].first;
         }
         std::cerr << '\n';
+    }
+    {
+        // Reference steps by member, then by source statement (the
+        // DebugPoint before each pc) and by the lexical scope it names.
+        std::vector<std::pair<std::uint64_t, std::size_t>> by_member;
+        std::map<std::string, std::uint64_t> by_line;
+        std::map<std::string, std::uint64_t> by_scope;
+        std::uint64_t steps_total { };
+        for (std::size_t member { }; member < profile_pc_steps_.size(); ++member) {
+            const auto& steps = profile_pc_steps_[member];
+            if (steps.empty() || member >= members_.size()) {
+                continue;
+            }
+            const auto& operations = members_[member].operations();
+            std::uint64_t sum { };
+            std::string line { "(prologue)" };
+            std::string scope { "(prologue)" };
+            for (std::size_t pc { }; pc < steps.size() && pc < operations.size(); ++pc) {
+                if (const auto* point = operation_get_if<DebugPoint>(&operations[pc])) {
+                    line = point->source.path.str() + ':'
+                        + std::to_string(point->source.line);
+                    scope = point->scope.str();
+                }
+                if (steps[pc] != 0U) {
+                    sum += steps[pc];
+                    by_line[line] += steps[pc];
+                    by_scope[scope] += steps[pc];
+                }
+            }
+            steps_total += sum;
+            by_member.emplace_back(sum, member);
+        }
+        const auto print_top = [&](const char* label, auto& table) {
+            std::vector<std::pair<std::uint64_t, std::string>> ranked;
+            for (const auto& [key, count] : table) {
+                ranked.emplace_back(count, key);
+            }
+            std::ranges::sort(ranked, std::greater<> { });
+            for (std::size_t rank { }; rank < ranked.size() && rank < 40U; ++rank) {
+                std::cerr << "fsim-kernel: steps-" << label << ' '
+                          << ranked[rank].first << ' ' << ranked[rank].second << '\n';
+            }
+        };
+        std::ranges::sort(by_member, std::greater<> { });
+        std::cerr << "fsim-kernel: reference steps total=" << steps_total << '\n';
+        for (std::size_t rank { }; rank < by_member.size() && rank < 16U; ++rank) {
+            const auto member = by_member[rank].second;
+            std::cerr << "fsim-kernel: steps-member " << by_member[rank].first << ' '
+                      << (member < profile_names_.size() ? profile_names_[member]
+                                                         : std::string { "?" })
+                      << '\n';
+        }
+        print_top("line", by_line);
+        print_top("scope", by_scope);
+        // By operation kind, and the hottest pcs of the busiest member with
+        // their kinds and statements.
+        const auto kind_name = [](const Operation& operation) {
+            return visit_operation([](const auto& op) {
+                int status = 0;
+                char* name = abi::__cxa_demangle(typeid(op).name(), nullptr, nullptr, &status);
+                std::string text = name != nullptr ? name : "?";
+                std::free(name);
+                return text.substr(text.rfind(':') + 1U);
+            }, operation);
+        };
+        std::map<std::string, std::uint64_t> by_kind;
+        for (std::size_t member { }; member < profile_pc_steps_.size() && member < members_.size();
+             ++member) {
+            const auto& steps = profile_pc_steps_[member];
+            const auto& operations = members_[member].operations();
+            for (std::size_t pc { }; pc < steps.size() && pc < operations.size(); ++pc) {
+                if (steps[pc] != 0U) {
+                    by_kind[kind_name(operations[pc])] += steps[pc];
+                }
+            }
+        }
+        print_top("kind", by_kind);
+        if (!by_member.empty() && by_member.front().second < members_.size()) {
+            const auto member = by_member.front().second;
+            const auto& steps = profile_pc_steps_[member];
+            const auto& operations = members_[member].operations();
+            std::vector<std::pair<std::uint64_t, std::size_t>> hot;
+            for (std::size_t pc { }; pc < steps.size() && pc < operations.size(); ++pc) {
+                if (steps[pc] != 0U) {
+                    hot.emplace_back(steps[pc], pc);
+                }
+            }
+            std::ranges::sort(hot, std::greater<> { });
+            if (hot.size() > 80U) {
+                hot.resize(80U);
+            }
+            std::ranges::sort(hot, { }, &std::pair<std::uint64_t, std::size_t>::second);
+            for (const auto& [count, pc] : hot) {
+                std::cerr << "fsim-kernel: steps-pc " << pc << ' ' << count << ' '
+                          << kind_name(operations[pc]) << '\n';
+            }
+        }
     }
     {
         // Run distribution over templates: the code generation each
@@ -9062,7 +9181,11 @@ Interpreter::Impl::StaticKernel::ReferenceContainerScope::ReferenceContainerScop
     if (!active) {
         return;
     }
-    member.dynamic_containers.assign(member.container_registers.size(), nullptr);
+    // A compiled member's VHDL arrays with run-time ranges are already
+    // reference-format registers (commit_dynamic_containers keeps them).
+    if (member.dynamic_containers.size() < member.container_registers.size()) {
+        member.dynamic_containers.resize(member.container_registers.size());
+    }
     for (const auto& [id, value] : values) {
         member.dynamic_containers[id] = std::make_shared<ContainerValue>(value);
     }
@@ -9070,7 +9193,18 @@ Interpreter::Impl::StaticKernel::ReferenceContainerScope::ReferenceContainerScop
 
 Interpreter::Impl::StaticKernel::ReferenceContainerScope::~ReferenceContainerScope()
 {
-    if (active) {
+    if (!active) {
+        return;
+    }
+    bool kept = false;
+    for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
+        if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
+            kept = true;
+        } else {
+            member.dynamic_containers[id].reset();
+        }
+    }
+    if (!kept) {
         member.dynamic_containers.clear();
     }
 }
@@ -9501,8 +9635,12 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_generic(
 {
     if (profile_) {
         profile_operations_ += 1U;
+        profile_pc_step(member_index, pc);
     }
     ++interpreted_operations_;
+    if (member_index < member_interpreted_steps_.size()) {
+        ++member_interpreted_steps_[member_index];
+    }
     ++interpreted_by_cause_[static_cast<std::size_t>(interpreting_)];
     // The writes of the statements before reach a watching observer
     // (CompiledBody::statement_starts).
@@ -14893,6 +15031,7 @@ ReplanResult Interpreter::Impl::StaticKernel::graft_net_delay(const NetDelayGraf
             member_guard_.resize(members_.size(), 0U);
         }
         try {
+            spill_resident_stack(static_cast<std::uint32_t>(member_index));
             members_[member_index].compiled = compile(member_index);
         } catch (...) {
             throw std::logic_error("static kernel graft: a driver does not compile");
@@ -15115,6 +15254,7 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
     } else if (!member.compiled && compiled) {
         ++compiled_members_;
     }
+    spill_resident_stack(static_cast<std::uint32_t>(found));
     member.compiled = std::move(compiled);
     // The member's own native unit over the new body.
     detach_native_unit(member.native);

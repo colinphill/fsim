@@ -347,6 +347,21 @@ namespace fsim::runtime::simir {
         }
         return text;
     }
+    case OutputFormat::vhdl_characters: {
+        const auto byte_count = value.width() / 8U;
+        std::string text;
+        text.reserve(byte_count);
+        for (std::size_t byte = byte_count; byte-- > 0;) {
+            unsigned character { };
+            for (std::size_t bit = 0; bit < 8U; ++bit) {
+                if (value.get(byte * 8U + bit) == Logic4::one) {
+                    character |= 1U << bit;
+                }
+            }
+            text.push_back(static_cast<char>(character));
+        }
+        return text;
+    }
     case OutputFormat::unformatted4: {
         const auto word_count = (value.width() + 31U) / 32U;
         std::string text;
@@ -508,6 +523,21 @@ namespace fsim::runtime::simir {
 
 bool has_unknown_bits(const PackedLogic4& value) noexcept
 {
+    // A Logic4 bit is X or Z exactly when its bval bit is set.
+    if (!value.is_logic9()) {
+        const auto words = value.bval_words();
+        const auto width = value.width();
+        for (std::size_t word = 0; word * 64U < width && word < words.size(); ++word) {
+            auto bits = words[word];
+            if (width - word * 64U < 64U) {
+                bits &= (std::uint64_t { 1 } << (width - word * 64U)) - 1U;
+            }
+            if (bits != 0U) {
+                return true;
+            }
+        }
+        return false;
+    }
     for (std::size_t bit = 0; bit < value.width(); ++bit) {
         const auto state = value.get(bit);
         if (state == Logic4::x || state == Logic4::z) {

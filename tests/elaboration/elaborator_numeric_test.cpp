@@ -1735,7 +1735,7 @@ end architecture;
             static_cast<void>(interpreter->run());
         } catch (const fsim::runtime::simir::InterpreterError& error) {
             return std::string_view { error.what() }.find(
-                       "subtype range check failed")
+                       "VHDL value outside of the INTEGER subtype range")
                 != std::string_view::npos;
         }
         return false;

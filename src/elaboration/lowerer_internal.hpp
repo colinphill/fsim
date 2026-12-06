@@ -12,6 +12,7 @@
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/dpi_identity.hpp"
 #include "fsim/support/active_set.hpp"
+#include "fsim/elaboration/callable_key.hpp"
 #include "fsim/elaboration/coverage_hir_points.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
@@ -65,8 +66,9 @@ public:
             indices_->erase(key_);
         }
     }
-    void reserve(std::unordered_map<std::string, std::size_t>& indices,
-        std::string key)
+    void reserve(
+        std::unordered_map<CallableKey, std::size_t, CallableKeyHash>& indices,
+        CallableKey key)
     {
         indices_ = &indices;
         key_ = std::move(key);
@@ -74,8 +76,8 @@ public:
     void commit() noexcept { indices_ = nullptr; }
 
 private:
-    std::unordered_map<std::string, std::size_t>* indices_ { };
-    std::string key_;
+    std::unordered_map<CallableKey, std::size_t, CallableKeyHash>* indices_ { };
+    CallableKey key_;
 };
 
 // The value a function's result variable holds before its body assigns it:
@@ -458,6 +460,10 @@ struct HirCallableBodyRecording {
     const semantic::SpecializedHirUnit& unit,
     std::span<const semantic::DeclarationId> candidates);
 
+// FSIM_SHARED_SUBPROGRAMS=1: shareable bodies lower as the design's
+// subprogram programs (gate BF P1; lowerer_hir_shared_subprogram.cpp).
+[[nodiscard]] bool shared_subprograms_enabled() noexcept;
+
 class Lowerer;
 
 // The instance a call of an interface or module-instance callable runs on:
@@ -506,16 +512,17 @@ struct InterfaceReceiver {
             ? text
             : std::string { hierarchy } + "." + text;
     }
-    // A string that tells receivers apart in frame keys: the instance's
-    // occurrence (gate BE 46-BE), else the receiver's text.
-    [[nodiscard]] std::string key() const
+    // Adds the parts that tell receivers apart in frame keys: the
+    // instance's occurrence (gate BE 46-BE), else the receiver's path.
+    void add_key(CallableKey& key) const
     {
         if (occurrence) {
-            return std::to_string(static_cast<unsigned>(kind)) + ":o"
-                + std::to_string(occurrence->value());
+            key.add(CallableKey::Part::receiver_occurrence,
+                static_cast<unsigned>(kind), occurrence->value());
+            return;
         }
-        return std::to_string(static_cast<unsigned>(kind)) + ":"
-            + std::to_string(text.size()) + ":" + text;
+        key.add(CallableKey::Part::receiver_path, static_cast<unsigned>(kind));
+        key.add_identifier(CallableKey::Part::receiver_path, text);
     }
     // The occurrence is the path's: receivers compare by path.
     [[nodiscard]] friend bool operator==(
@@ -874,6 +881,13 @@ public:
     {
         hierarchical_reference_retry_ = retry;
     }
+    // Whether calls may invoke the design's subprogram programs
+    // (hir_shared_subprogram); off for a program that runs elsewhere than
+    // in the design's interpreter.
+    void set_shared_subprograms_allowed(const bool allowed) noexcept
+    {
+        hir_shared_subprograms_allowed_ = allowed;
+    }
     [[nodiscard]] std::uint32_t next_hir_callable_invocation_identity()
         const noexcept;
     [[nodiscard]] bool advance_hir_callable_invocation_identity(
@@ -1113,6 +1127,7 @@ public:
         package_constant_signal_ = other.package_constant_signal_;
         package_container_object_ = other.package_container_object_;
         package_string_object_ = other.package_string_object_;
+        package_protected_object_ = other.package_protected_object_;
     }
     // Materializes a SystemVerilog package unpacked-array variable as a
     // design-global container object on its first use.
@@ -1127,6 +1142,14 @@ public:
     void set_package_string_object(PackageStringObject materialize)
     {
         package_string_object_ = std::move(materialize);
+    }
+    // The object (its protected anchor) of a VHDL package's shared variable
+    // of a protected type, materialized on its first use (IEEE 1076-2008
+    // 14.2): an elaboration-time evaluation may call a method of an object
+    // of a package elaborated after the region that names it.
+    void set_package_protected_object(PackageContainerObject materialize)
+    {
+        package_protected_object_ = std::move(materialize);
     }
 
 private:
@@ -1261,6 +1284,8 @@ private:
     struct HirVhdlExpressionSubtypeCacheEntry {
         semantic::ScopeId scope;
         std::optional<std::size_t> callable;
+        // hir_vhdl_shaped_generation_ when the subtype was computed.
+        std::uint64_t shaped_generation { };
         // Null when the expression has no subtype.
         std::shared_ptr<const semantic::vhdl::SubtypeIndication> result;
     };
@@ -1535,9 +1560,9 @@ private:
     {
         return hir_range_bound(range.right, range.right_expression);
     }
-    // Append a callable-cache key fragment for an actual's VHDL element
-    // constraints: each constraint's path, folded bounds and direction.
-    void append_vhdl_element_constraint_key(std::string& key,
+    // Add a callable key's parts for an actual's VHDL element constraints:
+    // each constraint's path, folded bounds and direction.
+    void append_vhdl_element_constraint_key(CallableKey& key,
         const std::vector<semantic::vhdl::ElementConstraint>& constraints)
         const;
     // The value of a STRING generic whose actual was evaluated when the
@@ -1789,9 +1814,12 @@ private:
     // `open_array`: the profile of an unconstrained array type, whose
     // bounds every object supplies. STRING objects otherwise keep their
     // lengths in string storage; `string_elements` shapes them too.
+    // `static_bounds`: a subtype whose bounds fold is shaped too (an alias
+    // of a shaped object through a constrained subtype, 6.6.2).
     [[nodiscard]] std::optional<HirVhdlShapedProfile> hir_vhdl_shaped_profile(
         const semantic::vhdl::SubtypeIndication& subtype,
-        bool open_array = false, bool string_elements = false) const;
+        bool open_array = false, bool string_elements = false,
+        bool static_bounds = false) const;
     // The profile of the objects of an access type that designates an
     // unconstrained array (IEEE 1076-2008 5.4.1), or nullopt.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
@@ -1967,6 +1995,77 @@ private:
     lower_hir_vhdl_shaped_to_integer(semantic::ExpressionId operand,
         bool signed_operand, std::size_t width,
         const frontend::SourceSpan& span);
+    // Whether `operand` is a one-dimensional array value of scalar BIT,
+    // BOOLEAN or STD_ULOGIC elements whose length is known only when it is
+    // evaluated (a shaped value): the operand of a reduction folded at run
+    // time (lower_hir_vhdl_shaped_reduction).
+    // `l op r` (AND, OR, NAND, NOR, XOR, XNOR) or `not v` of
+    // one-dimensional arrays of BIT, BOOLEAN or STD_ULOGIC elements, an
+    // operand of which has a length known only at run time (IEEE 1076-2008
+    // 9.2.2): the result's profile, with the left operand's index range.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_logical_profile(semantic::ExpressionId expression) const;
+    // Such an operation into a container of the left operand's shape, the
+    // lengths checked when it is evaluated.
+    [[nodiscard]] std::optional<ContainerRegisterId>
+    lower_hir_vhdl_shaped_logical(semantic::ExpressionId expression,
+        const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span);
+    // Whether `aggregate` is `(c => e, ..., others => f)` with one-value
+    // choices or `(e, ..., others => f)` (IEEE 1076-2008 9.3.3.1).
+    [[nodiscard]] bool hir_vhdl_shaped_choices_aggregate(
+        const semantic::vhdl::Expression& aggregate) const;
+    // `(a to b => e)` or `(a downto b => e)` of a one-dimensional array
+    // type, its one choice a range known only at run time: the profile of a
+    // value whose index range is that range (IEEE 1076-2008 9.3.3.3).
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_range_aggregate_profile(
+        semantic::ExpressionId expression) const;
+    // Whether `expression` is such an aggregate, whatever its context gives
+    // its type; and the aggregate as a value of `profile`'s type.
+    [[nodiscard]] bool hir_vhdl_shaped_range_aggregate(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] std::optional<ContainerRegisterId>
+    lower_hir_vhdl_shaped_range_aggregate(semantic::ExpressionId expression,
+        const HirVhdlShapedProfile& profile);
+    [[nodiscard]] bool hir_vhdl_shaped_reducible(
+        semantic::ExpressionId operand) const;
+    // The unary logical operators (reductions, IEEE 1076-2008 9.2.2) of such
+    // a value: RESULT from the operator's identity, each element combined
+    // with it by `operation` (the STD_LOGIC_1164 and STANDARD bodies' loop),
+    // complemented for NAND, NOR and XNOR. None when `operand` is not such a
+    // value; an inner none when it is and could not be lowered.
+    [[nodiscard]] std::optional<std::optional<RegisterId>>
+    lower_hir_vhdl_shaped_reduction(semantic::ExpressionId operand,
+        runtime::simir::BinaryOperator operation, bool inverted,
+        const frontend::SourceSpan& span);
+    // An IEEE.STD_LOGIC_1164 vector conversion or mapping (TO_BITVECTOR,
+    // TO_STDULOGICVECTOR, TO_STDLOGICVECTOR, TO_X01, TO_X01Z, TO_UX01; the
+    // native callee typing stored) of a value whose length is known only
+    // when it is evaluated: its result has the argument's length, indexed
+    // LENGTH-1 downto 0, or 1 to LENGTH for the mappings, and each element
+    // is the package body's conversion of the element at the same position
+    // (IEEE 1076-2008 16.7).
+    // The value `v` of `new T'(v)` (inside its qualifications) when its
+    // length is known only when it is evaluated and its elements are held
+    // as `profile`'s (IEEE 1076-2008 9.3.5, 9.3.7).
+    [[nodiscard]] std::optional<semantic::ExpressionId>
+    hir_vhdl_shaped_qualified_value(semantic::ExpressionId initializer,
+        const HirVhdlShapedProfile& profile,
+        const semantic::vhdl::SubtypeIndication& designated) const;
+    struct HirVhdlShapedLogicConversion {
+        semantic::ExpressionId operand;
+        std::optional<semantic::ExpressionId> xmap;
+        semantic::VhdlNativeName name { };
+        bool ascending { };
+        frontend::ValueDomain operand_domain { frontend::ValueDomain::Unknown };
+        HirVhdlShapedProfile profile;
+    };
+    [[nodiscard]] std::optional<HirVhdlShapedLogicConversion>
+    hir_vhdl_shaped_logic_conversion(semantic::ExpressionId expression) const;
+    [[nodiscard]] std::optional<ContainerRegisterId>
+    lower_hir_vhdl_shaped_logic_conversion(
+        const HirVhdlShapedLogicConversion& conversion,
+        const frontend::SourceSpan& span);
     // An IEEE.NUMERIC_STD or IEEE.NUMERIC_BIT function (the native callee
     // typing stored, never its spelling) whose result length, or for a
     // relation an operand's length, is known only at run time: computed by
@@ -2032,8 +2131,9 @@ private:
     // dynamic slice.
     [[nodiscard]] bool hir_vhdl_shaped_runtime_value(
         semantic::ExpressionId expression) const;
+    // `static_bounds`: as hir_vhdl_shaped_profile's.
     [[nodiscard]] bool lower_hir_vhdl_shaped_declaration(
-        semantic::DeclarationId declaration);
+        semantic::DeclarationId declaration, bool static_bounds = false);
     // An object alias of a shaped object (IEEE 1076-2008 6.6.2): without a
     // subtype indication (or with an unconstrained one) it names the same
     // shaped object; with one it views the object's elements through that
@@ -2083,6 +2183,29 @@ private:
     [[nodiscard]] std::optional<HirVhdlShapedAccess> hir_vhdl_shaped_access(
         semantic::ExpressionId expression) const;
     // `v(i)` of an array of open arrays: a row of run-time length.
+    // `p(i).m` (`p(i).a.b`): a record element (nested) of an element of a
+    // shaped array, as the bits it occupies in that element (8.3, 5.3.3).
+    struct HirVhdlShapedElementMember {
+        HirVhdlShapedAccess element;
+        std::size_t offset { };
+        std::size_t width { };
+        bool signed_value { };
+    };
+    [[nodiscard]] std::optional<HirVhdlShapedElementMember>
+    hir_vhdl_shaped_element_member(semantic::ExpressionId expression) const;
+    // An out or inout array formal `source` back into its actual, a slice of
+    // a whole variable whose length is known only at run time: element by
+    // element after a length check (IEEE 1076-2008 4.2.2.2, 10.6.2.1).
+    [[nodiscard]] bool lower_hir_vhdl_shaped_runtime_slice_copy_out(
+        semantic::ExpressionId actual,
+        runtime::simir::ContainerRegisterId source,
+        const HirVhdlShapedProfile& profile,
+        const frontend::SourceSpan& span);
+    // Whether `expression` is a part (a selected element, an indexed name or
+    // a slice, at any depth, IEEE 1076-2008 8.3-8.5) of an element of an
+    // array with run-time bounds (`p(i).m(j).f`).
+    [[nodiscard]] bool hir_vhdl_shaped_element_part(
+        semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<HirVhdlShapedAccess> hir_vhdl_shaped_row(
         semantic::ExpressionId expression) const;
     // The profile of the elements of an array of open arrays.
@@ -2090,6 +2213,15 @@ private:
         const HirVhdlShapedProfile& profile) const;
     // TO_STRING of a one-dimensional shaped value of bit, logic or (with
     // `characters`, only) CHARACTER elements (IEEE 1076-2008 5.7).
+    // Whether a TO_STRING image of a standard-logic vector holds an element
+    // other than '0', '1', 'L' or 'H' (IS_X, IEEE 1076-2008 16.7).
+    [[nodiscard]] RegisterId lower_hir_vhdl_text_has_metavalue(
+        StringRegisterId pattern);
+    // The octal (group 3) or hexadecimal (group 4) digits of a bit
+    // pattern of run-time length, as TO_OSTRING / TO_HSTRING give them
+    // (IEEE 1076-2008 16.7, 16.8.1).
+    [[nodiscard]] StringRegisterId lower_hir_vhdl_radix_text(
+        StringRegisterId pattern, unsigned group, bool sign_extend);
     [[nodiscard]] std::optional<StringRegisterId> lower_hir_vhdl_shaped_image(
         semantic::ExpressionId expression, bool characters);
     // A call of a function whose result is a one-dimensional array of
@@ -2121,6 +2253,12 @@ private:
         semantic::ExpressionId expression, std::size_t expected_width);
     [[nodiscard]] std::optional<VhdlShaped> lower_hir_vhdl_shaped_access(
         const HirVhdlShapedAccess& access, VhdlShapedOperation operation);
+    // target(first to/downto last) := source, a one-dimensional value whose
+    // length and bounds are known only at run time (10.6.2.1, 8.5).
+    void lower_hir_vhdl_shaped_slice_copy(
+        const runtime::simir::VhdlShaped& slice,
+        const HirVhdlShapedProfile& profile, ContainerRegisterId source,
+        const frontend::SourceSpan& span);
     [[nodiscard]] std::optional<std::size_t> hir_vhdl_shaped_width(
         semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<frontend::ValueDomain> hir_vhdl_shaped_domain(
@@ -2495,6 +2633,15 @@ private:
     lower_hir_vhdl_runtime_slice(
         semantic::ExpressionId expression,
         std::size_t source_width);
+    // The elements of the one-dimensional array value `source`, by
+    // position, into `target`, a slice of run-time bounds of the packed
+    // value `destination` (`destination_width` bits), after the lengths
+    // are checked (IEEE 1076-2008 10.6.2.1, 8.5).
+    [[nodiscard]] bool lower_hir_vhdl_shaped_elements_into_runtime_slice(
+        RegisterId destination, std::size_t destination_width,
+        const HirVhdlRuntimeSlice& target, ContainerRegisterId source,
+        frontend::ValueDomain element_domain,
+        const frontend::SourceSpan& span);
     /// `target_slice := value_slice` of two run-time-length slices, one
     /// element at a time after a length check (10.6.2.1). `write` stores
     /// one element given its bit offset within the target object.
@@ -2507,11 +2654,15 @@ private:
         const std::function<void(RegisterId offset, RegisterId element)>&
             write);
     /// Predefined `=` of two one-dimensional run-time-length slices
-    /// (9.2.3); the result is one bit.
+    /// (9.2.3); the result is one bit. With `match_span`, NUMERIC_STD
+    /// STD_MATCH of two STD_ULOGIC_VECTOR slices instead (16.8.5: a null
+    /// argument or unequal lengths warn and give FALSE; elements match by
+    /// MATCH_TABLE).
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_vhdl_runtime_slice_equality(
         semantic::ExpressionId left,
-        semantic::ExpressionId right);
+        semantic::ExpressionId right,
+        const frontend::SourceSpan* match_span = nullptr);
     [[nodiscard]] std::optional<RegisterId>
     lower_hir_vhdl_array_offset(
         const HirVhdlArraySelection& selection);
@@ -2692,6 +2843,26 @@ private:
     [[nodiscard]] std::optional<RegisterId> lower_hir_string_to_packed(
         semantic::ExpressionId operand, std::size_t width,
         const semantic::vhdl::SubtypeIndication* contextual_subtype = nullptr);
+    // The last `bytes` characters of `text` (of length `length`) as a value
+    // of `bytes * 8` bits, the last character in the least significant byte.
+    [[nodiscard]] RegisterId lower_hir_text_to_packed(
+        StringRegisterId text, RegisterId length, std::size_t bytes);
+    // `p(r) := v` for a predefined STRING slice (written, or `p(x'RANGE)`,
+    // 8.5) whose length is known only at run time, of a packed part `p` of
+    // an object (`v(i).s`, 8.3) that is not held as text: p's characters
+    // with the slice's positions replaced by v's (10.6.2.1), written back to
+    // p. Nullopt when the assignment is not of that form; false when it is
+    // but cannot be lowered.
+    [[nodiscard]] std::optional<bool> lower_hir_vhdl_packed_string_slice_assignment(
+        semantic::ExpressionId target, semantic::ExpressionId value,
+        const frontend::SourceSpan& span);
+    // The same for a one-dimensional array of any other element type
+    // (`m(i)(w - 1 downto 0) := t(i)(w - 1 downto 0)`, a dynamic slice,
+    // hir_vhdl_shaped_dynamic_slice): p as a shaped value of its own index
+    // range, the slice assigned in it, p written back.
+    [[nodiscard]] std::optional<bool> lower_hir_vhdl_packed_dynamic_slice_assignment(
+        semantic::ExpressionId target, semantic::ExpressionId value,
+        const frontend::SourceSpan& span);
     // A VHDL function call whose result has a static shape assigned to a
     // target of another length fails (IEEE 1076-2008 10.6.2.1, 14.7.3.4):
     // emits the run-time failure and returns true.
@@ -3002,8 +3173,24 @@ private:
         StringRegisterId text { };
         RegisterId left { };
         bool descending { };
+        // The direction known only at run time (1 when descending): that of
+        // a range-attribute selector's prefix whose index range its actual
+        // gives (`s(f'RANGE)`, 4.2.2.2, 8.5).
+        std::optional<RegisterId> descending_register;
     };
     [[nodiscard]] std::optional<HirVhdlStringSlice> lower_hir_vhdl_string_slice(
+        semantic::ExpressionId slice);
+    // A VHDL slice's bounds as signed 32-bit registers and its direction: a
+    // written slice's, or those of the range a range-attribute selector
+    // denotes (`s(r'RANGE)`, 8.5), static or of a run-time STRING prefix.
+    struct HirVhdlSliceBounds {
+        RegisterId left { };
+        RegisterId right { };
+        bool descending { };
+        // The direction known only at run time (1 when descending).
+        std::optional<RegisterId> descending_register;
+    };
+    [[nodiscard]] std::optional<HirVhdlSliceBounds> lower_hir_vhdl_slice_bounds(
         semantic::ExpressionId slice);
     // The left bound and direction of the index range of a STRING actual
     // (IEEE 1076-2008 4.2.2.2): a slice's own, a runtime string's
@@ -3213,6 +3400,10 @@ private:
     // inferred through concatenations or function results.
     [[nodiscard]] std::optional<HirPackedRange>
     hir_vhdl_constant_string_literal_range(semantic::ExpressionId actual);
+    // A concatenation operand that is a call of a non-STRING result of
+    // run-time length: its result profile.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_concatenation_call(semantic::ExpressionId operand) const;
     [[nodiscard]] bool hir_vhdl_predefined_string_type(
         const semantic::vhdl::SubtypeIndication& subtype) const;
     // Whether an expression is T'VALUE(X) of STD.STANDARD STRING or a
@@ -3325,6 +3516,9 @@ private:
         // The object's key in its storage: zero for a declared object, the
         // access value for one in a protected pool.
         RegisterId index { };
+        // A STRING private variable: its string local (string storage, as
+        // a STRING variable has); `value` is unused.
+        std::optional<StringRegisterId> text;
     };
     // The protected type of the object a method call is selected from.
     [[nodiscard]] const semantic::vhdl::TypeDefinition*
@@ -4237,6 +4431,12 @@ private:
     [[nodiscard]] std::optional<HirVhdlMemberSelection>
     hir_vhdl_member_selection(
         semantic::ExpressionId expression) const;
+    // The bit offset within its object of a name that denotes a static
+    // part of the object (IEEE 1076-2008 8.1): the object, a record element,
+    // an element at a static index, or such a part of one. None for a part
+    // selected at a run-time index or through an access value.
+    [[nodiscard]] std::optional<std::size_t> hir_vhdl_static_part_offset(
+        semantic::ExpressionId expression) const;
     struct HirCasePatternBinding {
         // The pattern variable the identifier declares (IEEE 1800-2023
         // 12.6); its uses resolve to it.
@@ -4850,6 +5050,15 @@ private:
         semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_file_call(
         semantic::ExpressionId expression);
+    // The mode string register FILE_OPEN opens with for open kind `kind`
+    // (READ_MODE when absent; IEEE 1076-2019 5.5.2, 16.3): a static kind
+    // loads its mode; any other kind (a formal of a body lowered without
+    // its actuals' values, 9.4.3) selects it by the kind's position when the
+    // call executes. Nullopt (diagnosed by the caller) for a static kind
+    // that is no FILE_OPEN_KIND position or an expression that fails to
+    // lower.
+    [[nodiscard]] std::optional<StringRegisterId> lower_hir_vhdl_file_open_mode(
+        std::optional<semantic::ExpressionId> kind);
     // A FILE_SEEK, FILE_TRUNCATE, FILE_POSITION or other VHDL-2019 file
     // operation on the file object held in `file`, as a 32-bit result; a
     // missing amount is 0 and a missing origin FILE_ORIGIN_BEGIN (IEEE
@@ -5019,6 +5228,23 @@ private:
     void load_hir_vhdl_shared_access_heaps();
     void store_hir_vhdl_shared_access_heaps();
     void reload_hir_vhdl_shared_access_heaps();
+    // The heap of an access type whose values the private variables of a
+    // protected object hold, directly, as elements or through designated
+    // objects (IEEE 1076-2008 5.6.2): its design storage, one per access
+    // type and owner of the object, is loaded where a method of the
+    // object starts and stored where the method ends or calls another
+    // subprogram, as the private variables are; every process running a
+    // method designates the same objects.
+    struct HirVhdlProtectedHeap {
+        std::uint32_t type { };
+        ContainerObjectId objects { };
+        ContainerObjectId handles { };
+    };
+    std::vector<HirVhdlProtectedHeap> hir_vhdl_protected_heaps_;
+    void load_hir_vhdl_protected_heaps(
+        std::span<const HirVhdlProtectedMember> members);
+    void flush_hir_vhdl_protected_heaps();
+    void reload_hir_vhdl_protected_heaps();
     [[nodiscard]] bool hir_vhdl_shared_access_heaps_active() const;
     [[nodiscard]] HirVhdlAccessHeap* hir_vhdl_access_heap(
         const semantic::vhdl::TypeDefinition& type,
@@ -5121,6 +5347,26 @@ private:
     [[nodiscard]] std::optional<HirVhdlAccessWriteBase>
     open_hir_vhdl_access_write_base(semantic::ExpressionId prefix,
         const frontend::SourceSpan& span, std::size_t depth);
+    // An element of an array with run-time bounds (`p(i)`, 8.4) read for an
+    // update, written back into its element by the commit; nullopt when
+    // `prefix` is no such element.
+    [[nodiscard]] std::optional<HirVhdlAccessWriteBase>
+    open_hir_vhdl_shaped_element_write_base(semantic::ExpressionId prefix,
+        const frontend::SourceSpan& span);
+    // `p(l to r) := v`, a slice of run-time length of a part of an element
+    // of an array with run-time bounds or of a designated object (8.5):
+    // the prefix is read for an update, the lengths checked, and the
+    // elements replaced by position (10.6.2.1).
+    [[nodiscard]] bool lower_hir_vhdl_access_runtime_slice_assignment(
+        semantic::ExpressionId target, semantic::ExpressionId value,
+        const frontend::SourceSpan& span);
+    // The characters of the STRING held as `text`, by position, into
+    // `target`, a slice of run-time bounds of the packed STRING value
+    // `destination`, after the lengths are checked (10.6.2.1).
+    [[nodiscard]] bool lower_hir_vhdl_text_into_runtime_slice(
+        RegisterId destination, std::size_t destination_width,
+        const HirVhdlRuntimeSlice& target, StringRegisterId text,
+        const frontend::SourceSpan& span);
     // The part of a designated object the name `target` (an indexed name,
     // a slice name or a selected element, at any depth, IEEE 1076-2008 8.4,
     // 8.5, 8.3) denotes, by the selection model of reads.
@@ -5129,6 +5375,12 @@ private:
         const frontend::SourceSpan& span, std::size_t depth);
     [[nodiscard]] bool write_hir_vhdl_access_part(
         const HirVhdlAccessWritePart& part, RegisterId value);
+    // `value` written to `target`, a part of an object an access value
+    // designates (`p.next`, `p.a(i)`, an element of a shaped record, IEEE
+    // 1076-2008 8.3, 8.4, 5.3.3): the copy-out of an out or inout actual
+    // (6.5.7.1). nullopt when the target is no such part.
+    [[nodiscard]] std::optional<bool> write_hir_vhdl_designated_part(
+        semantic::ExpressionId target, RegisterId value);
     // A variable assignment to a part of an object an access value
     // designates (`p(i) := v`, `p(1 to 2) := a`, `q.a(1) := b`,
     // `q(0).f := c`, 10.6.2.1): nullopt when the target is not such a part.
@@ -6151,8 +6403,10 @@ private:
     [[nodiscard]] std::optional<frontend::IntegerRange> hir_vhdl_logic9_range(
         const semantic::vhdl::SubtypeIndication& effective) const;
     // A run-time check that nine-value scalar `value` is one of the values
-    // at positions `range` (5.2.2.1; failure is the subtype check failure).
-    void emit_hir_vhdl_logic9_check(RegisterId value, const frontend::IntegerRange& range);
+    // at positions `range` (5.2.2.1; failure is the subtype check failure,
+    // reported at `location`).
+    void emit_hir_vhdl_logic9_check(RegisterId value, const frontend::IntegerRange& range,
+        const SourceLocation& location);
     enum class HirStringBindingKind : std::uint8_t {
         local,
         object,
@@ -7080,6 +7334,13 @@ private:
         semantic::DeclarationId body,
         const std::vector<semantic::DeclarationId>& formals,
         const std::vector<semantic::ExpressionId>& actuals) const;
+    // The static index range a STRING formal of unconstrained subtype
+    // `formal_subtype` takes from `actual` (IEEE 1076-2008 4.2.2.2): the
+    // actual's constraint, a function result's, or 1 to the length of a
+    // predefined concatenation or static value.
+    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_string_actual_range(
+        const semantic::vhdl::SubtypeIndication& formal_subtype,
+        semantic::ScopeId formal_scope, semantic::ExpressionId actual) const;
     [[nodiscard]] std::optional<HirFunctionCallValue>
     lower_hir_function_call_value(
         semantic::ExpressionId expression,
@@ -7171,8 +7432,19 @@ private:
         semantic::ExpressionId value) const;
     // Append the runtime text of a TIME value written in the unit whose
     // index in fs..hr is unit_index (fs for 'IMAGE) to `target`.
+    // The index in support::vhdl_time_units of the TIME unit whose value a
+    // static UNIT expression has (IEEE 1076-2008 5.2.6: UNIT shall equal one
+    // of the units of TIME); nullopt when it is not static or no unit.
+    [[nodiscard]] std::optional<std::uint32_t> hir_vhdl_time_unit_index(
+        semantic::ExpressionId unit) const;
     [[nodiscard]] bool append_hir_vhdl_time_text(StringRegisterId target,
         semantic::ExpressionId value, std::uint32_t unit_index);
+    // The same with a UNIT known only at run time (`get_time_unit(v)`,
+    // 5.2.6, 16.4): the unit of TIME whose value UNIT has is selected when
+    // the text is made; a value that is no unit of TIME is a failure.
+    [[nodiscard]] bool append_hir_vhdl_time_text_runtime_unit(
+        StringRegisterId target, semantic::ExpressionId value,
+        semantic::ExpressionId unit, const frontend::SourceSpan& span);
     [[nodiscard]] std::optional<StringRegisterId> lower_hir_vhdl_runtime_image(
         semantic::ExpressionId value,
         std::optional<semantic::ExpressionId> type_prefix,
@@ -8135,6 +8407,14 @@ private:
     std::unordered_map<SignalId, std::size_t> hir_virtual_interface_writes_;
     // VHDL objects with run-time index ranges, by declaration.
     std::unordered_map<std::uint32_t, HirVhdlShapedLocal> hir_vhdl_shaped_locals_;
+    // Changes whenever hir_vhdl_shaped_locals_ or
+    // hir_vhdl_shaped_context_profile_ changes (never back to an earlier
+    // value): an expression's subtype computed under one generation holds
+    // for that generation (lookup_hir_vhdl_expression_subtype).
+    mutable std::uint64_t hir_vhdl_shaped_generation_ { };
+    // Verify mode: a cache hit's fresh computation is running
+    // (lookup_hir_vhdl_expression_subtype).
+    mutable bool hir_vhdl_expression_subtype_verifying_ { };
     // A VHDL object of an unconstrained STRING subtype held as text whose
     // initial value's index range is known only when it is evaluated (a
     // shaped call result): that value, by declaration. The object keeps
@@ -8228,6 +8508,7 @@ private:
     PackageConstantSignal package_constant_signal_;
     PackageContainerObject package_container_object_;
     PackageStringObject package_string_object_;
+    PackageContainerObject package_protected_object_;
     mutable std::size_t package_object_requests_ { };
     std::uint64_t profile_serial_ { next_lowerer_profile_serial() };
 
@@ -8252,6 +8533,13 @@ private:
     {
         ++package_object_requests_;
         return package_string_object_(declaration);
+    }
+    [[nodiscard]] std::optional<ContainerObjectId>
+    request_package_protected_object(
+        const semantic::DeclarationId declaration) const
+    {
+        ++package_object_requests_;
+        return package_protected_object_(declaration);
     }
     const StringObjectBindings& string_objects_;
     const ReadOnlyStringBindings& read_only_string_objects_;
@@ -8400,9 +8688,9 @@ private:
         // Static values by formal, the body formal and its profile formal
         // alike; sorted, one entry per formal.
         std::vector<std::pair<semantic::DeclarationId, std::int64_t>> values;
-        // Canonical constrained-subtype text by formal (type mark, index
-        // ranges, element constraints); sorted, one entry per formal.
-        std::vector<std::pair<semantic::DeclarationId, std::string>> shapes;
+        // The constrained shape by formal (index ranges, element
+        // constraints); sorted, one entry per formal.
+        std::vector<std::pair<semantic::DeclarationId, CallableKey>> shapes;
         friend bool operator==(const HirVhdlParameterUnitKey&,
             const HirVhdlParameterUnitKey&) = default;
     };
@@ -9019,7 +9307,7 @@ private:
         std::string debug_name;
         // The frame key of a function call, from which
         // hir_callable_body_memo_key derives the body key.
-        std::string memo_key;
+        CallableKey memo_key;
         // Signal-class procedure formals denote their actual signal for the
         // whole call. Frames are specialized per actual signal set.
         std::unordered_map<std::uint32_t, HirRuntimeBinding> signal_formals;
@@ -9054,6 +9342,11 @@ private:
         bool queued { };
         bool lowered { };
         bool snapshot_complete { };
+        // The design's subprogram program this frame's calls invoke instead
+        // of a body of the process's own (gate BF P1), once
+        // hir_shared_subprogram has decided.
+        std::optional<runtime::simir::SubprogramId> shared_subprogram;
+        bool shared_decided { };
         bool function { true };
         // The design-level name prefix of this class method's static
         // locals; empty for any other callable (IEEE 1800-2017 6.21, 8.25).
@@ -9063,13 +9356,46 @@ private:
         std::string class_static_identity;
     };
     void inherit_enclosing_hir_frame_facts(HirCallableFrame& frame) const;
+    // The design's subprogram program for frame `callable`'s body (gate BF
+    // P1): one lowered body every process with a frame of the same key
+    // invokes, instead of a body of its own. Nullopt when the body is
+    // lowered in the process: a frame whose interface is more than its
+    // result and its packed, string and container formals, a body outside a
+    // package, or a body whose program does more than compute (it suspends,
+    // writes or reads a signal that is no constant, starts a process, or
+    // reports a diagnostic while it lowers).
+    [[nodiscard]] std::optional<runtime::simir::SubprogramId>
+    hir_shared_subprogram(std::size_t callable);
+    // The sharing key of frame `callable`, or nullopt when its frame cannot
+    // be shared.
+    [[nodiscard]] std::optional<CallableKey> hir_shared_subprogram_key(
+        const HirCallableFrame& frame) const;
+    // A frame's interface registers in frame order: its result, then each
+    // formal's register; `callee` holds the register, `out` whether the
+    // body's value comes back. Nullopt when a formal has no such register.
+    [[nodiscard]] std::optional<std::vector<runtime::simir::SubprogramCopy>>
+    hir_shared_frame_interface(const HirCallableFrame& frame) const;
+    struct HirSharedSubprogram {
+        runtime::simir::Process program;
+        std::vector<runtime::simir::SubprogramCopy> interface;
+        std::vector<runtime::simir::Sensitivity> reads;
+    };
+    // Lower frame `frame`'s body as a subprogram program of its own, in a
+    // lowerer with this one's context; nullopt when its program does more
+    // than compute.
+    [[nodiscard]] std::optional<HirSharedSubprogram>
+    lower_hir_shared_subprogram(const HirCallableFrame& frame,
+        const CallableKey& key);
+    // The call of a shared frame: its interface copied into the program and
+    // its result and out formals back.
+    void emit_hir_shared_invocation(const HirCallableFrame& frame);
     // The design-wide key under which the body of `frame` may be recorded
     // and replayed: a package-level VHDL function, or a SystemVerilog
     // function declared at the top of the module being lowered, within
     // unit_callable_body_scope_; its frame reads no process state
     // (signals, protected objects, generics bound from an instance,
     // enclosing callables) and holds no string or container.
-    [[nodiscard]] std::optional<std::string> hir_callable_body_memo_key(
+    [[nodiscard]] std::optional<CallableKey> hir_callable_body_memo_key(
         const HirCallableFrame& frame) const;
     // The module instance whose processes, its generate blocks' included,
     // share the recorded bodies of its module-level functions; empty when
@@ -9195,7 +9521,7 @@ private:
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_register_call(
         semantic::DeclarationId function, RegisterId argument,
         std::size_t contextual_width,
-        std::optional<HirPackedRange> formal_range, std::string callable_key,
+        std::optional<HirPackedRange> formal_range, CallableKey callable_key,
         const std::pair<ContainerRegisterId, HirVhdlShapedProfile>* shaped
             = nullptr);
     // The body of a resolver program whose driver count is a run-time value
@@ -9307,11 +9633,12 @@ private:
     // A callable of another module instance (`u.f()`) reads that
     // instance's parameter values.
     void bind_hir_instance_parameters(HirCallableFrame& frame) const;
-    std::unordered_map<std::string, std::size_t> hir_callable_indices_;
+    std::unordered_map<CallableKey, std::size_t, CallableKeyHash>
+        hir_callable_indices_;
     // Distinct frames per callable body; bounds a specialization that never
     // repeats (a recursion whose actuals keep changing).
     std::unordered_map<std::uint32_t, std::size_t> hir_callable_body_frames_;
-    std::unordered_map<std::string, std::size_t>
+    std::unordered_map<CallableKey, std::size_t, CallableKeyHash>
         hir_interface_callable_indices_;
     std::deque<std::size_t> pending_hir_callables_;
     std::optional<std::size_t> active_hir_callable_;
@@ -9656,6 +9983,27 @@ private:
     // every instance exists.
     mutable bool hir_class_dispatch_deferred_ { };
     bool hierarchical_reference_retry_ { };
+    bool hir_shared_subprograms_allowed_ { true };
+    // This Lowerer lowers a shared subprogram program
+    // (lower_hir_shared_subprogram); `poisoned` once its body calls one
+    // whose content was refused: the program is refused without lowering
+    // the rest of what it calls.
+    bool hir_shared_child_ { };
+    bool hir_shared_child_poisoned_ { };
+    // An access reclamation was lowered (emit_hir_vhdl_access_reclamation).
+    bool hir_vhdl_access_reclaimed_ { };
+    // The driver regions of the subprogram programs this lowering's process
+    // (or program) invokes: its own, as if it ran their writes in line
+    // (emit_hir_shared_invocation; gate BF P1).
+    std::vector<runtime::simir::Process::DriverRegion> hir_invoked_driver_regions_;
+    // The programs whose regions are in it (once each).
+    std::unordered_set<runtime::simir::SubprogramId> hir_invoked_programs_;
+    // The support storage of package file objects and package constants
+    // (vhdl_support_storage_ under the all-ones owner) this lowering names:
+    // design-wide state, the same for every process (IEEE 1076-2008
+    // 6.4.2.5, 14.4.2.1), which a shared subprogram program may write.
+    std::unordered_set<runtime::simir::ContainerObjectId>
+        hir_vhdl_package_support_objects_;
     // `g[1].h[2].x` as a hierarchical name when every index is constant.
     // A task or function of a module instance named by a hierarchical
     // receiver (`u.t`): its declaration and the instance path.

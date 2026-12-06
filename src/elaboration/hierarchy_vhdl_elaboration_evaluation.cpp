@@ -25,6 +25,70 @@
 namespace fsim::elaboration {
 namespace {
 
+// Whether the failed `check` of `instruction` of `program` (the calls
+// `call_sites` active, outermost first) converts the value the program
+// writes into the subtype of the signal it initializes (10.6.2.1,
+// 14.4.2.5): a shaped value's conversion (to_packed, to_result) whose
+// result the program writes to a signal, or the conversion of a function's
+// returned value into the result its call's context gave it, climbed as
+// statement_source climbs it (F-K-V178) to a call the program makes, when
+// no other call follows it before the program's Halt. A check of another operation
+// (an operator's operands, a body's own statement) is not the value's.
+bool vhdl_value_conversion(const runtime::simir::Process& program,
+    const runtime::simir::InstructionIndex instruction,
+    const std::span<const runtime::simir::InstructionIndex> call_sites,
+    const runtime::simir::RunTimeCheck check)
+{
+    using runtime::simir::Call;
+    using runtime::simir::VhdlShaped;
+    using runtime::simir::VhdlShapedOperation;
+    using runtime::simir::Halt;
+    using runtime::simir::WriteBlocking;
+    using runtime::simir::WriteUpdate;
+    auto at = instruction;
+    auto callers = call_sites.size();
+    while (callers != 0U
+        && runtime::simir::result_conversion(program, at, check)) {
+        at = call_sites[--callers];
+    }
+    if (callers != 0U || at >= program.operations.size()) {
+        return false;
+    }
+    const auto operation = program.operations.expanded(at);
+    const auto* const shaped = operation_get_if<VhdlShaped>(&operation);
+    const bool call = operation_get_if<Call>(&operation) != nullptr;
+    if (!call
+        && (shaped == nullptr
+            || (shaped->operation != VhdlShapedOperation::to_packed
+                && shaped->operation != VhdlShapedOperation::to_result))) {
+        return false;
+    }
+    // The program's own operations end at its Halt (the bodies it calls
+    // follow).
+    for (auto index = std::size_t { at } + 1U;
+         index < program.operations.size(); ++index) {
+        const auto later = program.operations.expanded(index);
+        if (operation_get_if<Call>(&later) != nullptr) {
+            return false;
+        }
+        if (operation_get_if<Halt>(&later) != nullptr) {
+            return call;
+        }
+        if (shaped == nullptr) {
+            continue;
+        }
+        if (const auto* const write = operation_get_if<WriteBlocking>(&later);
+            write != nullptr && write->source == shaped->value) {
+            return true;
+        }
+        if (const auto* const write = operation_get_if<WriteUpdate>(&later);
+            write != nullptr && write->source == shaped->value) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void trace_evaluation(const std::string_view stage, const std::string_view detail)
 {
     if (elaboration_detail::trace_lowering_failures()) {
@@ -120,6 +184,9 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
+    // The program runs on its own interpreter, which holds no subprogram
+    // programs of the design.
+    lowerer.set_shared_subprograms_allowed(false);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     // The design entity instance (or region) being elaborated, whose
@@ -131,6 +198,11 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(
                 specialization, constant);
+        });
+    lowerer.set_package_protected_object(
+        [&](const semantic::DeclarationId object) {
+            return compiled_vhdl_package_protected_object(
+                specialization, object);
         });
     auto process = bound
         ? lowerer.lower_hir_vhdl_result_bound(
@@ -155,8 +227,9 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     // The reports of this run only: a run that fails for another reason
     // issues none (its value is computed another way or not at all).
     VhdlElaborationReports issued;
+    // Outside the run: a failed check is placed in its program.
+    runtime::simir::Interpreter interpreter;
     try {
-        runtime::simir::Interpreter interpreter;
         if (reports != nullptr) {
             // A report statement or a failed assertion of severity note,
             // warning or error (and any of a 2019 report) reaches the hook
@@ -188,6 +261,37 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
             issued.failure = VhdlElaborationReport { error.severity(),
                 error.message(), error.source(), error.check(),
                 error.reported() };
+            *reports = std::move(issued);
+        }
+        return std::nullopt;
+    } catch (const runtime::simir::InterpreterError& error) {
+        // A failed language check ends the evaluation as it ends the
+        // simulation at run time (FSIM-RUN-CHECK, F-K-V174): the value is
+        // computed when the declaration is elaborated (IEEE 1076-2008
+        // 14.4.2.1), never again at run time.
+        trace_evaluation("run", error.what());
+        diagnostics_.resize(diagnostics_before);
+        if (reports != nullptr
+            && error.check() != runtime::simir::RunTimeCheck::none) {
+            const auto& program = interpreter.process_program(error.process());
+            // A check the program places at no statement is the evaluated
+            // expression's.
+            auto source = runtime::simir::statement_source(program,
+                error.instruction(), error.call_sites(), error.check());
+            if (!source) {
+                if (const auto evaluated
+                    = specialization.find_expression(expression);
+                    evaluated && evaluated->vhdl != nullptr) {
+                    source = runtime_source_location(compiled_source_span(
+                        *compiled_, evaluated->vhdl->source));
+                }
+            }
+            issued.failure = VhdlElaborationReport {
+                runtime::simir::AssertionSeverity::failure, error.message(),
+                source.value_or(runtime::simir::SourceLocation { }),
+                error.check(), false,
+                vhdl_value_conversion(program, error.instruction(),
+                    error.call_sites(), error.check()) };
             *reports = std::move(issued);
         }
         return std::nullopt;
@@ -461,10 +565,16 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
         // A run an assertion or check of severity failure ends is not kept
         // when its reports are collected: the evaluation reports it
         // (VhdlElaborationReports::failure), which a kept error would not.
+        // Nor is one a failed language check ends (F-K-V174).
+        const auto* const interpreter_error
+            = dynamic_cast<const runtime::simir::InterpreterError*>(&error);
         if (memo_entry
             && (reports == nullptr
-                || dynamic_cast<const runtime::simir::AssertionError*>(&error)
-                    == nullptr)
+                || interpreter_error == nullptr
+                || (dynamic_cast<const runtime::simir::AssertionError*>(
+                        &error) == nullptr
+                    && interpreter_error->check()
+                        == runtime::simir::RunTimeCheck::none))
             && vhdl_elaboration_program_memo_entries_
                 < maximum_memo_entries) {
             memo_entry->failure = error.what();
@@ -683,6 +793,9 @@ std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
+    // The program runs on its own interpreter, which holds no subprogram
+    // programs of the design.
+    lowerer.set_shared_subprograms_allowed(false);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
@@ -692,6 +805,11 @@ std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(
                 specialization, constant);
+        });
+    lowerer.set_package_protected_object(
+        [&](const semantic::DeclarationId object) {
+            return compiled_vhdl_package_protected_object(
+                specialization, object);
         });
     auto process = lowerer.lower_hir_elaboration_string(
         expression, scratch, path);
@@ -745,6 +863,9 @@ HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
+    // The program runs on its own interpreter, which holds no subprogram
+    // programs of the design.
+    lowerer.set_shared_subprograms_allowed(false);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
@@ -754,6 +875,11 @@ HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(
                 specialization, constant);
+        });
+    lowerer.set_package_protected_object(
+        [&](const semantic::DeclarationId object) {
+            return compiled_vhdl_package_protected_object(
+                specialization, object);
         });
     auto subtype = lowerer.hir_vhdl_initialized_object_subtype(
         initializer, declared, scope);

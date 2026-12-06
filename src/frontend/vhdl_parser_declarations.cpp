@@ -30,39 +30,9 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
     parse_vhdl_generics(protected_region, previous(), true);
   }
 
-  auto argument_requires_vhdl_2019 = [&](const Type &type) {
-    const auto separator = type.spelling.find_last_of('.');
-    const auto simple_name = type.spelling.substr(
-        separator == std::string::npos ? 0 : separator + 1);
-    const auto found = vhdl_named_type_kinds_.find(simple_name);
-    return found != vhdl_named_type_kinds_.end() &&
-           (found->second == TypeDeclarationKind::VhdlAccess ||
-            found->second == TypeDeclarationKind::VhdlFile ||
-            found->second == TypeDeclarationKind::VhdlProtected);
-  };
-  auto require_extended_method_parameters = [&](const auto &arguments) {
-    for (const auto &argument : arguments) {
-      bool extended = argument_requires_vhdl_2019(argument.type);
-      if constexpr (std::same_as<std::remove_cvref_t<decltype(argument)>,
-                                 FunctionArgument>) {
-        extended = extended || argument.vhdl_file;
-      } else {
-        extended = extended ||
-                   argument.object_class == InterfaceObjectClass::File;
-      }
-      if (!extended) {
-        continue;
-      }
-      Token parameter;
-      parameter.kind = TokenKind::Identifier;
-      parameter.text = argument.name;
-      parameter.span = argument.span;
-      require_vhdl_standard(
-          parameter, VhdlStandard::Vhdl2019,
-          "an access, file, or protected parameter on a protected method",
-          "select VHDL-2019 or use a scalar or composite value parameter");
-    }
-  };
+  // A method's formal parameters and return type (IEEE 1076-2008 5.6.2;
+  // lifted in 1076-2019) are checked on their resolved types by the
+  // analysis Validator (FSIM-ELAB-VHPROTECTED-026), not here by spelling.
 
   std::vector<VariableDeclaration> variables;
   std::vector<SignalAliasDeclaration> method_aliases;
@@ -80,33 +50,15 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
         (void)match_keyword("impure", true);
       }
       const auto function_start = expect_keyword("function", true);
-      const auto prior_size = protected_region.functions.size();
       parse_vhdl_function_item(protected_region, function_start, pure, !body);
-      for (auto index = prior_size; index < protected_region.functions.size();
-           ++index) {
-        require_extended_method_parameters(
-            protected_region.functions[index].arguments);
-      }
       continue;
     }
     if (match_keyword("function", true)) {
-      const auto prior_size = protected_region.functions.size();
       parse_vhdl_function_item(protected_region, previous(), true, !body);
-      for (auto index = prior_size; index < protected_region.functions.size();
-           ++index) {
-        require_extended_method_parameters(
-            protected_region.functions[index].arguments);
-      }
       continue;
     }
     if (match_keyword("procedure", true)) {
-      const auto prior_size = protected_region.procedures.size();
       parse_vhdl_procedure_item(protected_region, previous(), !body);
-      for (auto index = prior_size; index < protected_region.procedures.size();
-           ++index) {
-        require_extended_method_parameters(
-            protected_region.procedures[index].arguments);
-      }
       continue;
     }
     if (match_keyword("alias", true)) {
@@ -2055,33 +2007,12 @@ void VhdlParser::parse_vhdl_object_alias(
             || keyword("designated_subtype", lookahead + 1, true));
   };
   // An alias without a subtype indication whose name denotes a type is a
-  // nonobject alias of that type (IEEE 1076-2008 6.6.3).
-  const auto is_type_name_alias = [&]() {
-    if (!keyword("is", 0, true) || !at(TokenKind::Identifier, 1)) {
-      return false;
-    }
-    std::size_t lookahead = 2;
-    while (at(TokenKind::Dot, lookahead)
-           && at(TokenKind::Identifier, lookahead + 1)) {
-      lookahead += 2;
-    }
-    if (!at(TokenKind::Semicolon, lookahead)) {
-      return false;
-    }
-    static constexpr std::array predefined_types {
-      "boolean", "bit", "character", "severity_level", "integer", "natural",
-      "positive", "real", "time", "delay_length", "string", "boolean_vector",
-      "bit_vector", "integer_vector", "real_vector", "time_vector",
-      "std_ulogic", "std_logic", "std_ulogic_vector", "std_logic_vector",
-      "signed", "unsigned", "unresolved_signed", "unresolved_unsigned",
-      "u_signed", "u_unsigned", "line", "text"
-    };
-    const auto target = vhdl_name(current(lookahead - 1U).text);
-    return vhdl_source_declares_type(target)
-        || std::ranges::find(predefined_types, target)
-            != predefined_types.end();
-  };
-  if (is_subtype_attribute_alias() || is_type_name_alias()) {
+  // nonobject alias of that type (IEEE 1076-2008 6.6.3). What the name
+  // denotes is decided by name analysis (the type may be declared in any
+  // library unit), never here by spelling: such an alias is parsed as every
+  // nonobject alias, and analysis declares the implicit aliases of its
+  // literals, units and predefined operations (Regions::declare_type_alias).
+  if (is_subtype_attribute_alias()) {
     (void)match_keyword("is", true);
     auto type = parse_vhdl_type(true, true);
     expect(TokenKind::Semicolon, "';' after alias declaration",

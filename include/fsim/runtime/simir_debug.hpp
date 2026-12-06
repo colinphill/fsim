@@ -123,6 +123,11 @@ struct CallSiteFrame {
       const CallSiteFrame&, const CallSiteFrame&) = default;
 };
 
+/// The frame number of the body of a shared subprogram program (gate BF P1)
+/// in its call-frame map: a call the invoking process makes through the
+/// program runs this frame of the program, whatever the caller's site says.
+inline constexpr std::uint32_t shared_program_body_frame = 1U;
+
 /// The table of a process's debug locals a frame-local binding indexes when
 /// it is not in the frame-local table: the packed locals, the string locals
 /// or the container locals.

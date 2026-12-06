@@ -465,6 +465,130 @@ void Interpreter::Impl::execute_dynamic_return(
     process.pc = target;
 }
 
+namespace {
+
+// One SubprogramCopy between an activation's frames (gate BF P1).
+template <typename Frame, typename Fail>
+void copy_subprogram_register(const SubprogramCopy& entry, Frame& from,
+    Frame& to, const std::uint32_t source, const std::uint32_t target,
+    const bool move, const Fail& fail)
+{
+    switch (entry.kind) {
+    case SubprogramRegisterKind::packed:
+        if (source >= from.registers.size() || target >= to.registers.size()) {
+            fail("subprogram copy names an invalid register");
+        }
+        to.registers[target] = from.registers[source];
+        return;
+    case SubprogramRegisterKind::string:
+        if (source >= from.string_registers.size()
+            || target >= to.string_registers.size()) {
+            fail("subprogram copy names an invalid string register");
+        }
+        if (move) {
+            to.string_registers[target] = std::move(from.string_registers[source]);
+        } else {
+            to.string_registers[target] = from.string_registers[source];
+        }
+        return;
+    case SubprogramRegisterKind::container:
+        if (source >= from.container_registers.size()
+            || target >= to.container_registers.size()) {
+            fail("subprogram copy names an invalid container register");
+        }
+        if (move) {
+            to.container_registers[target]
+                = std::move(from.container_registers[source]);
+        } else {
+            to.container_registers[target] = from.container_registers[source];
+        }
+        return;
+    }
+    fail("subprogram copy has an invalid register kind");
+}
+
+} // namespace
+
+void Interpreter::Impl::invoke_subprogram(
+    ProcessState& process,
+    const InvokeSubprogram& operation)
+{
+    if (operation.callee >= subprograms.size()) {
+        fail(process, "invoked subprogram program is not in the design");
+    }
+    auto& cold = process.cold();
+    constexpr std::size_t maximum_depth { 2000U };
+    if (cold.subprogram_activations.size() >= maximum_depth) {
+        fail(process, "subprogram calls nest deeper than "
+            + std::to_string(maximum_depth) + " activations");
+    }
+    const auto& callee = *subprograms[operation.callee];
+    const ProcessProgramView program { process.cold().program(), callee };
+    auto frame = std::make_shared<ProcessFrame>();
+    frame->registers.assign(program.register_count(), PackedLogic4 { });
+    frame->string_registers.assign(program.string_register_count(), { });
+    frame->container_registers.reserve(program.container_register_count());
+    for (const auto& type : process_layout_detail::ProcessLayoutAccess::view(
+             program.container_register_types())) {
+        frame->container_registers.push_back(default_container_register(type));
+    }
+    auto& caller = ensure_process_frame(process);
+    const auto failure = [&](const char* message) { fail(process, message); };
+    const auto& copies = operation.copies;
+    for (std::size_t index { }; index < copies.size(); ++index) {
+        const auto& entry = copies[index];
+        if (entry.out) {
+            continue;
+        }
+        // A container copied in and back (its out copy next) moves: the
+        // caller's register is overwritten when the activation returns.
+        copy_subprogram_register(entry, caller, *frame, entry.caller,
+            entry.callee,
+            entry.kind == SubprogramRegisterKind::container
+                && subprogram_copy_moves(copies, index),
+            failure);
+    }
+    // The program runs in the process's own loop (Impl::execute) from its
+    // first operation, under the process's identity; ReturnSubprogram
+    // (return_subprogram) comes back here.
+    cold.subprogram_activations.push_back(ProcessColdState::SubprogramActivation {
+        std::move(process.frame), cold.invoked_program, process.pc });
+    process.frame = std::move(frame);
+    cold.invoked_program = &callee;
+    process.pc = 0U;
+}
+
+void Interpreter::Impl::return_subprogram(ProcessState& process)
+{
+    auto& cold = process.cold();
+    if (cold.invoked_program == nullptr || cold.subprogram_activations.empty()) {
+        fail(process, "subprogram return outside a subprogram program");
+    }
+    auto activation = std::move(cold.subprogram_activations.back());
+    cold.subprogram_activations.pop_back();
+    const auto callee = std::move(process.frame);
+    process.frame = std::move(activation.frame);
+    cold.invoked_program = activation.program;
+    process.pc = activation.pc;
+    const auto& operations = process.program().operations();
+    const auto* invoke = activation.pc < operations.size()
+        ? operation_get_if<InvokeSubprogram>(
+              &std::as_const(operations)[activation.pc])
+        : nullptr;
+    if (invoke == nullptr || callee == nullptr || process.frame == nullptr) {
+        fail(process, "subprogram return without its invocation");
+    }
+    const auto failure = [&](const char* message) { fail(process, message); };
+    // The activation's frame ends here: its results move.
+    for (const auto& entry : invoke->copies) {
+        if (entry.out) {
+            copy_subprogram_register(entry, *callee, *process.frame,
+                entry.callee, entry.caller, true, failure);
+        }
+    }
+    ++process.pc;
+}
+
 std::size_t Interpreter::Impl::callable_storage_bytes_in_use(
     const ProcessState& process,
     const ProcessState::CallableFrameState* additional_context) const

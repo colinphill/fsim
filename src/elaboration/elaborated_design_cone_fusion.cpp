@@ -184,7 +184,7 @@ ConeFusionPlan ElaboratedDesign::plan_cone_fusion() const
         container_aggregate_signal_aliases_);
     const auto graph = region_graph_detail::RegionGraphProgramBuilder::build(
         views, descriptors, graph_bindings.containers,
-        access_complete, graph_bindings.alias_families);
+        access_complete, graph_bindings.alias_families, subprograms_);
     const auto graph_signals = graph.signals();
     const auto graph_processes = graph.processes();
     if (std::getenv("FSIM_PROFILE_KERNEL_CENSUS") != nullptr) {

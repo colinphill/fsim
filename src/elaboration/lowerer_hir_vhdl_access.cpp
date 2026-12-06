@@ -746,6 +746,166 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
     }
 }
 
+void Lowerer::load_hir_vhdl_protected_heaps(
+    const std::span<const HirVhdlProtectedMember> members)
+{
+    if (members.empty() || specialized_hir_unit_ == nullptr) {
+        return;
+    }
+    // The access types the private variables reach: an access type's
+    // designated subtype, an array's element subtype and a record's element
+    // subtypes are followed; a private protected object and a protected
+    // pool keep their own state.
+    std::vector<std::pair<const semantic::vhdl::TypeDefinition*,
+        frontend::SourceSpan>>
+        types;
+    std::unordered_set<std::uint32_t> seen;
+    const auto walk = [&](const auto& self,
+                          const semantic::vhdl::SubtypeIndication& subtype,
+                          const frontend::SourceSpan& span,
+                          const std::size_t depth) -> void {
+        if (depth > 64U) {
+            return;
+        }
+        if (const auto* access = hir_vhdl_named_type(*specialized_hir_unit_,
+                subtype, semantic::vhdl::TypeForm::access)) {
+            if (compiler_owned_textio_line_type(
+                    *specialized_hir_unit_, subtype, { }, access)
+                || hir_vhdl_designated_protected_type(*access) != nullptr
+                || !seen.insert(access->id.value()).second) {
+                return;
+            }
+            types.emplace_back(access, span);
+            if (access->designated_subtype) {
+                self(self, *access->designated_subtype, span, depth + 1U);
+            }
+            return;
+        }
+        if (const auto* array = hir_vhdl_named_type(*specialized_hir_unit_,
+                subtype, semantic::vhdl::TypeForm::array)) {
+            if (array->element_subtype) {
+                self(self, *array->element_subtype, span, depth + 1U);
+            }
+            return;
+        }
+        if (const auto* record = hir_vhdl_named_type(*specialized_hir_unit_,
+                subtype, semantic::vhdl::TypeForm::record)) {
+            for (const auto& element : record->record_elements) {
+                self(self, element.subtype, span, depth + 1U);
+            }
+        }
+    };
+    for (const auto& member : members.subspan(1U)) {
+        const auto found
+            = specialized_hir_unit_->find_declaration(member.declaration);
+        const auto* declaration = found ? found->vhdl : nullptr;
+        if (declaration == nullptr
+            || declaration->form != semantic::vhdl::DeclarationForm::variable
+            || !declaration->subtype
+            || hir_vhdl_subtype_protected_type(*declaration->subtype)) {
+            continue;
+        }
+        walk(walk, *declaration->subtype, hir_source_span(declaration->source),
+            0U);
+    }
+    if (types.empty()) {
+        return;
+    }
+    const auto anchor = members.front().storage;
+    const auto owner_occurrence
+        = ElaboratedDesign::owner_of(design_.container_owners_, anchor);
+    const auto owner_key = owner_occurrence
+        ? owner_occurrence->value()
+        : std::numeric_limits<std::uint32_t>::max();
+    const auto owner_name = owner_occurrence
+        ? design_.occurrences_.at(*owner_occurrence).path
+        : std::string { "@vhdl-protected-pool" };
+    // Each frame loads once (hir_vhdl_protected_heaps_ is the frame's).
+    for (const auto& [type, span] : types) {
+        // A heap this method never uses may have a designated subtype no
+        // access operation supports: it is then left to the operation
+        // that uses it, which reports it.
+        const auto reported = diagnostics_.size();
+        auto* heap = hir_vhdl_access_heap(*type, span);
+        if (heap == nullptr) {
+            diagnostics_.erase(
+                diagnostics_.begin()
+                    + static_cast<std::ptrdiff_t>(reported),
+                diagnostics_.end());
+            continue;
+        }
+        const auto storage = [&](const ContainerRegisterId value,
+                                 const bool handles) {
+            const auto key = std::tuple { owner_key, type->id.value(), handles };
+            if (const auto found = design_.vhdl_shared_heap_storage_.find(key);
+                found != design_.vhdl_shared_heap_storage_.end()) {
+                return found->second;
+            }
+            const auto name = owner_name + ".@vhdl-heap."
+                + std::to_string(type->id.value())
+                + (handles ? ".handles" : ".objects");
+            const auto& container_type = process_.container_register_types
+                [static_cast<std::size_t>(value)];
+            guard_design_write();
+            const auto object = static_cast<ContainerObjectId>(
+                design_.container_objects_.size());
+            ElaboratedDesign::record_owner(design_.container_owners_,
+                design_.container_object_info_.size(), owner_occurrence);
+            design_.container_object_info_.push_back(ContainerObjectInfo {
+                object, name, container_type, span, false,
+                frontend::PortDirection::Unknown, std::nullopt });
+            design_.container_objects_.push_back(ContainerObject {
+                name, default_container_value(container_type),
+                std::nullopt });
+            design_.container_by_name_.emplace(name, object);
+            design_.vhdl_shared_heap_storage_.emplace(key, object);
+            return object;
+        };
+        // A heap shared variables hold is already the design's.
+        const auto objects = heap->shared_objects
+            ? *heap->shared_objects
+            : storage(heap->objects, false);
+        const auto handles = heap->shared_handles
+            ? *heap->shared_handles
+            : storage(heap->issued_handles, true);
+        process_.operations.emplace_back(
+            ReadContainerObject { heap->objects, objects });
+        process_.operations.emplace_back(
+            ReadContainerObject { heap->issued_handles, handles });
+        hir_vhdl_protected_heaps_.push_back(
+            { type->id.value(), objects, handles });
+    }
+}
+
+void Lowerer::flush_hir_vhdl_protected_heaps()
+{
+    for (const auto& synced : hir_vhdl_protected_heaps_) {
+        const auto found = hir_vhdl_access_heaps_.find(synced.type);
+        if (found == hir_vhdl_access_heaps_.end()) {
+            continue;
+        }
+        process_.operations.emplace_back(WriteContainerObject {
+            synced.objects, found->second.objects, std::nullopt, false });
+        process_.operations.emplace_back(WriteContainerObject {
+            synced.handles, found->second.issued_handles, std::nullopt,
+            false });
+    }
+}
+
+void Lowerer::reload_hir_vhdl_protected_heaps()
+{
+    for (const auto& synced : hir_vhdl_protected_heaps_) {
+        const auto found = hir_vhdl_access_heaps_.find(synced.type);
+        if (found == hir_vhdl_access_heaps_.end()) {
+            continue;
+        }
+        process_.operations.emplace_back(ReadContainerObject {
+            found->second.objects, synced.objects });
+        process_.operations.emplace_back(ReadContainerObject {
+            found->second.issued_handles, synced.handles });
+    }
+}
+
 bool Lowerer::hir_vhdl_shared_access_heaps_active() const
 {
     return std::ranges::any_of(hir_vhdl_access_heaps_,
@@ -1054,12 +1214,12 @@ Lowerer::HirVhdlAccessHeap* Lowerer::hir_vhdl_access_heap(
         object_range = fixed_multidimensional_ranges.front();
     }
     if (!normalized_allocator_ranges.empty()) {
-        const bool predefined_bit_vector
+        // Every array type of STD.STANDARD is one-dimensional (16.3).
+        const bool predefined_array
             = !designated.type_mark.target.valid()
-            && designated.builtin_type
-                == semantic::vhdl::BuiltinTypeIdentity::
-                    std_standard_bit_vector;
-        const bool one_dimensional_array = predefined_bit_vector
+            && semantic::vhdl::is_standard_array_builtin(
+                designated.builtin_type);
+        const bool one_dimensional_array = predefined_array
             || string_payload
             || (array != nullptr && array->array_dimensions.size() == 1U);
         if (!one_dimensional_array
@@ -1092,15 +1252,21 @@ Lowerer::HirVhdlAccessHeap* Lowerer::hir_vhdl_access_heap(
             = allocator_range.left && allocator_range.right
             && positive_index_subtype.contains(*allocator_range.left)
             && positive_index_subtype.contains(*allocator_range.right);
-        // BIT_VECTOR is indexed by NATURAL and STRING by POSITIVE (16.3).
-        if ((predefined_bit_vector || string_payload)
+        // STRING is indexed by POSITIVE, the other array types of
+        // STD.STANDARD by NATURAL (16.3).
+        const bool positive_index = string_payload
+            || (predefined_array
+                && designated.builtin_type
+                    == semantic::vhdl::BuiltinTypeIdentity::
+                        std_standard_string);
+        if ((predefined_array || string_payload)
             && (!endpoints_in_integer_base
                 || (!allocator_range.null
-                    && !(string_payload ? endpoints_in_positive
+                    && !(positive_index ? endpoints_in_positive
                                         : endpoints_in_natural)))) {
             report(
                 "FSIM-ELAB-VHACCESS-023",
-                "the BIT_VECTOR allocator bounds are outside its predefined NATURAL index subtype",
+                "the allocator bounds are outside the predefined index subtype of the array type",
                 span);
             return nullptr;
         }
@@ -1926,7 +2092,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
             ? hir_vhdl_named_type(*specialized_hir_unit_,
                   *designated_subtype, semantic::vhdl::TypeForm::array)
             : nullptr;
+        // Every array type of STD.STANDARD is one-dimensional (16.3).
         const bool one_dimensional_array = predefined_bit_vector
+            || (designated_subtype
+                && !designated_subtype->type_mark.target.valid()
+                && semantic::vhdl::is_standard_array_builtin(
+                    designated_subtype->builtin_type))
             || (designated_subtype
                 && designated_subtype->domain
                     == semantic::vhdl::ValueDomain::string)
@@ -2020,10 +2191,20 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
         // would; an unconstrained T leaves the bounds to v's value. A
         // range whose bounds are known only when the allocator is
         // evaluated is checked then against a fixed designated subtype.
+        // `new T` without a value (9.3.7) on a heap of objects of
+        // differing shapes takes the index range of the constrained
+        // subtype T denotes, as `new T'(v)` does.
+        const bool qualified_allocator
+            = source.marker == support::ExpressionMarker::vhdl_new_qualified
+            && source.operands.size() == 2U;
+        const bool shaped_uninitialized_allocator
+            = source.marker != support::ExpressionMarker::vhdl_new_qualified
+            && source.operands.size() == 1U
+            && hir_vhdl_shaped_heap_profile(*type);
         std::optional<semantic::vhdl::RangeConstraint> dynamic_qualified_range;
         if (one_dimensional_array && allocator_constraints.empty()
-            && source.marker == support::ExpressionMarker::vhdl_new_qualified
-            && source.operands.size() == 2U && allocator_subtype
+            && (qualified_allocator || shaped_uninitialized_allocator)
+            && allocator_subtype
             && allocator_subtype->vhdl != nullptr
             && allocator_subtype->vhdl->marker
                 == support::ExpressionMarker::vhdl_subtype) {
@@ -2465,6 +2646,9 @@ void Lowerer::emit_hir_vhdl_access_reclamation(
     if (!type.reclaim_when_unreachable || heap.shared_objects) {
         return;
     }
+    // Its roots are this lowering's variables: a subprogram program has
+    // none of its invoking process's (lower_hir_shared_subprogram).
+    hir_vhdl_access_reclaimed_ = true;
     const auto zero
         = load_constant(unsigned_value(0U, 32U), frontend::ValueDomain::Bit2);
     auto reachable = allocate_register(
@@ -3680,6 +3864,38 @@ Lowerer::open_hir_vhdl_access_write_base(const semantic::ExpressionId prefix,
                             *access_subtype, *handle, span)
                       : std::nullopt;
     }
+    // An element of an array with run-time bounds (`p(i)` of a designated
+    // array whose bounds the allocator gave, 8.4).
+    if (auto element = open_hir_vhdl_shaped_element_write_base(prefix, span)) {
+        return element;
+    }
+    // A statically laid-out element of a record with run-time shaped
+    // elements (IEEE 1076-2008 5.3.3), designated by an access value or
+    // held in a shaped record object (`p.e.counters`): its value now, stored
+    // back after the update.
+    if (const auto path = hir_vhdl_shaped_record_path(prefix);
+        path && !path->shaped && path->member != nullptr) {
+        const auto root = lower_hir_vhdl_shaped_record_root(*path, span);
+        if (!root) {
+            return std::nullopt;
+        }
+        const auto [objects, handle] = *root;
+        const auto& member = *path->member;
+        const auto value = allocate_register(member.width, member.domain);
+        process_.operations.emplace_back(ContainerAggregateRead {
+            value, objects, handle, path->members, false });
+        return HirVhdlAccessWriteBase {
+            value,
+            member.width,
+            member.subtype,
+            [this, objects, handle, members = path->members](
+                const RegisterId updated) {
+                process_.operations.emplace_back(ContainerAggregateWrite {
+                    objects, handle, updated, members, false });
+                return true;
+            },
+        };
+    }
     // A part of such an object: its value now, stored back after the
     // update.
     const auto part = locate_hir_vhdl_access_write_part(
@@ -4058,6 +4274,91 @@ bool Lowerer::write_hir_vhdl_access_part(
     return part.base.commit(updated);
 }
 
+std::optional<bool> Lowerer::write_hir_vhdl_designated_part(
+    const semantic::ExpressionId target_id, RegisterId value)
+{
+    const auto target = specialized_hir_unit_->find_expression(target_id);
+    if (!target || target->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto& node = *target->vhdl;
+    const bool part = node.kind == semantic::vhdl::ExpressionKind::index
+        || node.kind == semantic::vhdl::ExpressionKind::slice
+        || (node.kind == semantic::vhdl::ExpressionKind::call
+            && (node.marker == support::ExpressionMarker::vhdl_member
+                || (node.marker == support::ExpressionMarker::none
+                    && hir_vhdl_call_text_unmarked(node.text))));
+    if (!part || !hir_dereferenced_name(*specialized_hir_unit_, node)) {
+        return std::nullopt;
+    }
+    const auto span = hir_source_span(node.source);
+    // A statically laid-out element of a designated record with run-time
+    // shaped elements (5.3.3).
+    if (const auto path = hir_vhdl_shaped_record_path(target_id);
+        path && !path->shaped && path->member != nullptr) {
+        const auto root = lower_hir_vhdl_shaped_record_root(*path, span);
+        if (!root) {
+            return false;
+        }
+        const auto& member = *path->member;
+        if (register_width(value) != member.width) {
+            value = resize_register(value, member.width, member.signed_value);
+        }
+        process_.operations.emplace_back(ContainerAggregateWrite {
+            root->first, root->second, value, path->members, false });
+        return true;
+    }
+    // An element of a designated record (`p.f`), or a part of a designated
+    // object of a constrained subtype other than a STRING (the access part
+    // assignment's targets; STD.TEXTIO.LINE's strings have string storage).
+    const auto member = hir_vhdl_member_selection(target_id);
+    bool designated_part = member && member->access_object_root;
+    if (!designated_part) {
+        if (const auto access_value = hir_dereferenced_access_value(
+                *specialized_hir_unit_, node)) {
+            const auto access_subtype = hir_vhdl_expression_subtype(
+                *access_value);
+            const auto* access_type = access_subtype
+                ? hir_vhdl_named_type(*specialized_hir_unit_,
+                      *access_subtype, semantic::vhdl::TypeForm::access)
+                : nullptr;
+            const auto designated = access_type != nullptr
+                    && !compiler_owned_textio_line_type(
+                        *specialized_hir_unit_, *access_subtype,
+                        hir_process_scope_, access_type)
+                ? hir_vhdl_designated_subtype(*access_subtype)
+                : std::nullopt;
+            designated_part = designated
+                && designated->domain != semantic::vhdl::ValueDomain::string
+                && vhdl_subtype_width(*designated).has_value();
+        }
+    }
+    if (!designated_part) {
+        return std::nullopt;
+    }
+    const auto located = locate_hir_vhdl_access_write_part(target_id, span, 0U);
+    if (!located) {
+        return false;
+    }
+    if (register_width(value) != located->width) {
+        value = resize_register(value, located->width,
+            hir_expression_domain(target_id, hir_process_scope_)
+                == frontend::ValueDomain::Integer);
+    }
+    if (register_domain(value) != located->domain) {
+        if (is_two_state_domain(located->domain)
+            && !is_two_state_domain(register_domain(value))) {
+            value = convert_to_two_state(value);
+        } else {
+            const auto converted = allocate_register(
+                located->width, located->domain);
+            process_.operations.emplace_back(CopyRegister { converted, value });
+            value = converted;
+        }
+    }
+    return write_hir_vhdl_access_part(*located, value);
+}
+
 std::optional<bool> Lowerer::lower_hir_vhdl_access_part_assignment(
     const semantic::ExpressionId target_id,
     const semantic::ExpressionId value_id)
@@ -4074,8 +4375,11 @@ std::optional<bool> Lowerer::lower_hir_vhdl_access_part_assignment(
     const bool sliced = node.kind == semantic::vhdl::ExpressionKind::slice;
     const bool selected = node.kind == semantic::vhdl::ExpressionKind::call
         && node.marker == support::ExpressionMarker::vhdl_member;
+    // A part of a designated object, or of an element of an array with
+    // run-time bounds at any depth (`p(i).m(j)`, 8.3-8.5).
     if ((!indexed && !sliced && !selected)
-        || !hir_dereferenced_name(*specialized_hir_unit_, node)) {
+        || (!hir_dereferenced_name(*specialized_hir_unit_, node)
+            && !hir_vhdl_shaped_element_part(target_id))) {
         return std::nullopt;
     }
     // An element of a designated record itself (`p.f`, `p.all.f`) is
@@ -4100,6 +4404,12 @@ std::optional<bool> Lowerer::lower_hir_vhdl_access_part_assignment(
     auto width = sliced
         ? hir_vhdl_static_slice_width(target_id, hir_process_scope_)
         : std::nullopt;
+    // A slice whose length is known only at run time (8.5).
+    if (sliced && !width && node.operands.size() == 3U
+        && (node.implicit_dereferences & 1U) == 0U) {
+        return lower_hir_vhdl_access_runtime_slice_assignment(
+            target_id, value_id, span);
+    }
     if (!width && target_subtype) {
         width = vhdl_subtype_width(*target_subtype);
     }
@@ -4183,6 +4493,225 @@ std::optional<bool> Lowerer::lower_hir_vhdl_access_part_assignment(
         }
     }
     return write_hir_vhdl_access_part(*part, *value);
+}
+
+bool Lowerer::lower_hir_vhdl_access_runtime_slice_assignment(
+    const semantic::ExpressionId target_id,
+    const semantic::ExpressionId value_id, const frontend::SourceSpan& span)
+{
+    using runtime::simir::BinaryOperator;
+    const auto target = specialized_hir_unit_->find_expression(target_id);
+    if (!target || target->vhdl == nullptr
+        || target->vhdl->kind != semantic::vhdl::ExpressionKind::slice
+        || target->vhdl->operands.size() != 3U) {
+        return false;
+    }
+    // The value first: it may read the object it is written into
+    // (10.6.2.1). One of static length is a packed value; another one is
+    // held in a container of its own shape.
+    std::optional<RegisterId> packed;
+    std::optional<std::pair<ContainerRegisterId, HirVhdlShapedProfile>> shaped;
+    std::optional<StringRegisterId> text;
+    const auto value_subtype = hir_vhdl_expression_subtype(value_id);
+    if (const auto value_width
+        = hir_expression_width(value_id, hir_process_scope_)) {
+        packed = lower_hir_expression(value_id, *value_width);
+        if (!packed) {
+            return false;
+        }
+    } else if (value_subtype && hir_vhdl_predefined_string_type(*value_subtype)
+        && !hir_vhdl_shaped_value_profile(value_id)
+        && can_lower_hir_string_expression(value_id, hir_process_scope_)) {
+        // A STRING held as text (a formal whose actual's length is known
+        // only at run time, 'INSTANCE_NAME, 16.2.5).
+        text = lower_hir_string_expression(value_id);
+        if (!text) {
+            return false;
+        }
+    } else {
+        shaped = lower_hir_vhdl_shaped_container(value_id, span);
+        if (!shaped || !shaped->second.members.empty()
+            || !shaped->second.inner.empty() || shaped->second.outer_rank != 0U
+            || shaped->second.constraints.size() != 1U) {
+            return false;
+        }
+    }
+    auto base = open_hir_vhdl_access_write_base(
+        target->vhdl->operands.front(), span, 0U);
+    if (!base || base->width == 0U) {
+        return false;
+    }
+    const auto slice = lower_hir_vhdl_runtime_slice(target_id, base->width);
+    if (!slice || slice->element_width == 0U) {
+        return false;
+    }
+    const auto updated = allocate_register(
+        base->width, register_domain(base->value));
+    process_.operations.emplace_back(CopyRegister { updated, base->value });
+    if (text) {
+        if (slice->element_width != 8U
+            || !lower_hir_vhdl_text_into_runtime_slice(
+                updated, base->width, *slice, *text, span)) {
+            return false;
+        }
+        return base->commit(updated);
+    }
+    if (shaped) {
+        if (shaped->second.element_width != slice->element_width
+            || !lower_hir_vhdl_shaped_elements_into_runtime_slice(updated,
+                base->width, *slice, shaped->first,
+                shaped->second.element_domain, span)) {
+            return false;
+        }
+        return base->commit(updated);
+    }
+    const auto value_width = register_width(*packed);
+    if (value_width % slice->element_width != 0U
+        || value_width > base->width) {
+        return false;
+    }
+    auto value = *packed;
+    if (register_domain(value) != register_domain(updated)) {
+        if (is_two_state_domain(register_domain(updated))
+            && !is_two_state_domain(register_domain(value))) {
+            value = convert_to_two_state(value);
+        } else {
+            const auto converted
+                = allocate_register(value_width, register_domain(updated));
+            process_.operations.emplace_back(CopyRegister { converted, value });
+            value = converted;
+        }
+    }
+    const auto same = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::case_equal, same, slice->length,
+        load_integer(static_cast<std::int64_t>(
+                         value_width / slice->element_width),
+            32U, frontend::ValueDomain::Integer) });
+    const auto check
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        same, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto mismatch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    lower_hir_vhdl_statement_failure(
+        "VHDL array length does not match its target's length", span,
+        runtime::simir::RunTimeCheck::length);
+    const auto matched
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[check]
+        = Branch { same, matched, mismatch, UnknownBranchPolicy::when_false };
+    if (value_width != 0U) {
+        process_.operations.emplace_back(DynamicPartInsert {
+            updated,
+            updated,
+            value,
+            DynamicPartIndex {
+                slice->base,
+                static_cast<std::int64_t>(base->width - 1U),
+                0,
+                0U,
+                static_cast<std::uint32_t>(value_width),
+                true,
+                true,
+            },
+        });
+    }
+    return base->commit(updated);
+}
+
+bool Lowerer::lower_hir_vhdl_text_into_runtime_slice(
+    const RegisterId destination, const std::size_t destination_width,
+    const HirVhdlRuntimeSlice& target, const StringRegisterId text,
+    const frontend::SourceSpan& span)
+{
+    using runtime::simir::BinaryOperator;
+    if (target.element_width != 8U || destination_width == 0U
+        || destination_width - 1U
+            > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        return false;
+    }
+    // The lengths match (10.6.2.1).
+    const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(StringLength { length, text });
+    const auto same = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::case_equal, same, length, target.length });
+    const auto check
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        same, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto mismatch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    lower_hir_vhdl_statement_failure(
+        "VHDL array length does not match its target's length", span,
+        runtime::simir::RunTimeCheck::length);
+    const auto matched
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[check]
+        = Branch { same, matched, mismatch, UnknownBranchPolicy::when_false };
+    // Character `counter` from the right of the text goes to the slice's
+    // element `counter` left of its right element (target.base), by
+    // position.
+    const auto counter = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister {
+        counter, load_integer(0, 32U, frontend::ValueDomain::Integer) });
+    const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    const auto eight = load_integer(8, 32U, frontend::ValueDomain::Integer);
+    const auto loop = static_cast<InstructionIndex>(process_.operations.size());
+    const auto active = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::less_signed, active, counter, length });
+    const auto loop_branch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        active, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    const auto last = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, last, length, one });
+    const auto position = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, position, last, counter });
+    const auto code = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(
+        StringIndex { code, text, position, true });
+    auto character = resize_register(code, 8U, false);
+    if (register_domain(character) != register_domain(destination)) {
+        const auto converted
+            = allocate_register(8U, register_domain(destination));
+        process_.operations.emplace_back(CopyRegister { converted, character });
+        character = converted;
+    }
+    const auto step = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::multiply, step, counter, eight });
+    const auto offset = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, offset, target.base, step });
+    process_.operations.emplace_back(DynamicPartInsert {
+        destination,
+        destination,
+        character,
+        DynamicPartIndex {
+            offset,
+            static_cast<std::int64_t>(destination_width - 1U),
+            0,
+            0U,
+            8U,
+            true,
+            true,
+        },
+    });
+    const auto next = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, next, counter, one });
+    process_.operations.emplace_back(CopyRegister { counter, next });
+    process_.operations.emplace_back(Jump { loop });
+    const auto done = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[loop_branch]
+        = Branch { active, body, done, UnknownBranchPolicy::when_false };
+    return true;
 }
 
 bool Lowerer::lower_hir_vhdl_access_assignment(
@@ -4678,20 +5207,42 @@ bool Lowerer::lower_hir_vhdl_access_deallocation(
               *specialized_hir_unit_, *subtype,
               semantic::vhdl::TypeForm::access)
         : nullptr;
-    if (!binding || !binding->local || type == nullptr
-        || !type->designated_subtype) {
+    // The actual may be a part of an object (a record element `c.p`, an
+    // element `a(i)`, an element of a designated object `p.all.next`; 8.1,
+    // 8.3, 8.4): the access value released is that part's, and only that
+    // part becomes null (5.4.3).
+    const auto actual_expression
+        = specialized_hir_unit_->find_expression(actual);
+    const bool part = !(actual_expression
+        && actual_expression->vhdl != nullptr
+        && actual_expression->vhdl->kind
+            == semantic::vhdl::ExpressionKind::name
+        && hir_vhdl_stored_suffixes(*actual_expression->vhdl).empty());
+    if ((part
+            ? hir_expression_width(actual, hir_process_scope_)
+                != std::optional<std::size_t> { 32U }
+            : !binding || !binding->local)
+        || type == nullptr || !type->designated_subtype) {
         report(
             "FSIM-ELAB-VHACCESS-022",
             "VHDL access deallocation requires a writable access variable",
             hir_source_span(statement->vhdl->source));
         return true;
     }
+    const auto write_null = [&]() -> bool {
+        if (!part) {
+            process_.operations.emplace_back(LoadConstant {
+                *binding->local, unsigned_value(0U, 32U) });
+            return true;
+        }
+        return lower_hir_packed_copy_out(actual,
+            load_constant(unsigned_value(0U, 32U),
+                frontend::ValueDomain::Bit2));
+    };
     if (hir_vhdl_designated_protected_type(*type) != nullptr) {
         // The designated object ceases to exist and the variable becomes
         // null (IEEE 1076-2008 5.4.3); a stale access value is erroneous.
-        process_.operations.emplace_back(LoadConstant {
-            *binding->local, unsigned_value(0U, 32U) });
-        return true;
+        return write_null();
     }
     // Deallocating a null handle is legal before any allocation has occurred
     // (and process declarations may allocate later in source order). Create
@@ -4702,18 +5253,26 @@ bool Lowerer::lower_hir_vhdl_access_deallocation(
     if (heap == nullptr) {
         return false;
     }
-    const auto released = allocate_register(
-        32U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(CopyRegister {
-        released, *binding->local });
+    std::optional<RegisterId> released;
+    if (part) {
+        released = lower_hir_expression(actual, 32U);
+        if (!released) {
+            return false;
+        }
+    } else {
+        released = allocate_register(32U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(CopyRegister {
+            *released, *binding->local });
+    }
     if (type->deallocate_releases_storage) {
         process_.operations.emplace_back(DeleteContainer {
-            heap->objects, released, false });
+            heap->objects, *released, false });
     }
-    process_.operations.emplace_back(LoadConstant {
-        *binding->local, unsigned_value(0U, 32U) });
+    if (!write_null()) {
+        return false;
+    }
     emit_hir_vhdl_access_reclamation(
-        *type, *heap, released);
+        *type, *heap, *released);
     return true;
 }
 

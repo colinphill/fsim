@@ -1031,7 +1031,8 @@ void test_vhdl_revision_expression_profiles()
             && vhdl_2008_statements[1].value.text == "??",
         "VHDL-2008 unary condition retains its source operation");
     require(
-        vhdl_2008_statements[3].value.text == "?:",
+        vhdl_2008_statements[3].value.kind == ExpressionKind::Conditional
+            && vhdl_2008_statements[3].value.text == "when",
         "VHDL-2008 conditional and case expressions retain typed source "
         "structure");
 

@@ -229,8 +229,9 @@ Lowerer::lower_hir_systemverilog_resolution_call(
         return std::nullopt;
     }
     const auto formal = declaration->systemverilog->callable->formals.front();
-    const std::string callable_key
-        = "sv-resolver:" + std::to_string(function.value());
+    CallableKey callable_key;
+    callable_key.add(
+        CallableKey::Part::systemverilog_resolver, function.value());
     auto frame_index = hir_callable_frames_.size();
     CallableKeyReservation key_reservation;
     if (const auto found = hir_callable_indices_.find(callable_key);

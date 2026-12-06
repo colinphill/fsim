@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_dynamic_slice_length_20261128 std=2008
--- fsim-expect-text: VHDL value length does not match the length of its target
+-- fsim-expect-text: does not match its target's length
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.5, 10.6.2.1: the slice v(n downto 0) with the variable
 -- n = 5 has 6 elements, the target w 4: a length mismatch, reported as one

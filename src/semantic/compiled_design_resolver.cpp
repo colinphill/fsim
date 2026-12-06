@@ -6446,10 +6446,43 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
             std::uint64_t width { };
             auto domain = vhdl::ValueDomain::unknown;
             bool concrete = !definition.record_elements.empty();
+            // Whether every element's domain is known: a record's domain is
+            // its elements' (5.3.3), whatever their constraints, so an open
+            // record (an element left unconstrained) has one too.
+            bool typed = concrete;
+            const auto merge_domain = [&](const vhdl::ValueDomain value) {
+                // A record is a composite of its elements' bits, never a
+                // string value itself, even when its only element is one.
+                const auto element_domain
+                    = value == vhdl::ValueDomain::string
+                    ? vhdl::ValueDomain::bit2
+                    : value;
+                if (element_domain == vhdl::ValueDomain::unknown) {
+                    typed = false;
+                } else if (domain == vhdl::ValueDomain::unknown) {
+                    domain = element_domain;
+                } else if (domain != element_domain) {
+                    const auto rank = [](const vhdl::ValueDomain candidate) {
+                        return candidate == vhdl::ValueDomain::logic9 ? 3
+                            : candidate == vhdl::ValueDomain::logic4 ? 2
+                            : 1;
+                    };
+                    const auto merged = std::max(
+                        rank(domain), rank(element_domain));
+                    domain = merged == 3 ? vhdl::ValueDomain::logic9
+                        : merged == 2 ? vhdl::ValueDomain::logic4
+                                      : vhdl::ValueDomain::bit2;
+                }
+            };
             for (const auto& element : definition.record_elements) {
                 const auto effective = resolve(
                     vhdl::constrained_element_subtype(result, element),
                     definition_scope);
+                if (!effective) {
+                    concrete = false;
+                    typed = false;
+                    break;
+                }
                 // A null array element has no scalar subelements and adds
                 // no bits (IEEE 1076-2008 5.3.2.1).
                 const bool null_array = effective
@@ -6466,52 +6499,32 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                 if (null_array) {
                     continue;
                 }
+                merge_domain(effective->domain);
+                if (!concrete) {
+                    continue;
+                }
                 // An element left unconstrained has no layout of its own
                 // (5.3.3); its nominal width is not its size.
-                const bool open_element = effective
-                    && effective->unconstrained
+                const bool open_element = effective->unconstrained
                     && std::ranges::none_of(effective->constraints,
                         [](const vhdl::RangeConstraint& range) {
                             return range.kind == vhdl::RangeKind::array_index;
                         });
-                if (!effective || open_element || !effective->executable_width
+                if (open_element || !effective->executable_width
                     || *effective->executable_width == 0U
                     || width > std::numeric_limits<std::uint64_t>::max()
                             - *effective->executable_width) {
                     concrete = false;
-                    break;
+                    continue;
                 }
                 width += *effective->executable_width;
-                // A record is a composite of its elements' bits, never a
-                // string value itself, even when its only element is one.
-                const auto element_domain
-                    = effective->domain == vhdl::ValueDomain::string
-                    ? vhdl::ValueDomain::bit2
-                    : effective->domain;
-                if (domain == vhdl::ValueDomain::unknown) {
-                    domain = element_domain;
-                } else if (domain != element_domain) {
-                    const auto rank = [](const vhdl::ValueDomain value) {
-                        return value == vhdl::ValueDomain::logic9 ? 3
-                            : value == vhdl::ValueDomain::logic4 ? 2
-                            : value == vhdl::ValueDomain::unknown
-                                || value == vhdl::ValueDomain::string
-                            ? 0
-                            : 1;
-                    };
-                    const auto merged = std::max(
-                        rank(domain), rank(element_domain));
-                    domain = merged == 3 ? vhdl::ValueDomain::logic9
-                        : merged == 2 ? vhdl::ValueDomain::logic4
-                        : merged == 1 ? vhdl::ValueDomain::bit2
-                                      : vhdl::ValueDomain::unknown;
-                }
             }
             if (concrete && width != 0U) {
                 result.executable_width = width;
-                if (result.domain == vhdl::ValueDomain::unknown) {
-                    result.domain = domain;
-                }
+            }
+            if (((concrete && width != 0U) || typed)
+                && result.domain == vhdl::ValueDomain::unknown) {
+                result.domain = domain;
             }
         } else if (definition.form == vhdl::TypeForm::array
             && definition.element_subtype) {
@@ -8273,6 +8286,65 @@ CompiledDesignResolver::resolve_vhdl_callable(
                 return { CompiledResolutionStatus::unique,
                     { { requested, *declaration->vhdl->completion, std::nullopt,
                         { } } } };
+            }
+        }
+        // A method of a protected type declaration (IEEE 1076-2008 5.6.2)
+        // is completed by the conforming subprogram body of the protected
+        // type body (5.6.3, 4.10), which may be in another library unit
+        // (a package body) than the declaration; a name written in the
+        // body before that subprogram body denotes the declaration (12.3).
+        if (const auto method_owner = design_->declaration_owner(selected)) {
+            const auto owner_declaration
+                = find_declaration(*design_, effective_, *method_owner);
+            const auto protected_type = owner_declaration
+                    && owner_declaration->vhdl != nullptr
+                    && owner_declaration->vhdl->declared_type
+                ? find_type(*design_, effective_,
+                      *owner_declaration->vhdl->declared_type)
+                : std::nullopt;
+            if (protected_type && protected_type->vhdl != nullptr
+                && protected_type->vhdl->form
+                    == vhdl::TypeForm::protected_type) {
+                const auto symbol
+                    = vhdl::declared_identifier_symbol(*declaration->vhdl);
+                const auto& types = design_->vhdl_hir.types();
+                std::vector<DeclarationId> bodies;
+                for (const auto position : design_->vhdl_protected_bodies_of(
+                         protected_type->vhdl->id)) {
+                    const auto body = position < types.size()
+                        ? find_type(*design_, effective_, types[position].id)
+                        : std::nullopt;
+                    if (!body || body->vhdl == nullptr
+                        || body->vhdl->form != vhdl::TypeForm::protected_body
+                        || body->vhdl->base.type_mark.target
+                            != protected_type->vhdl->id) {
+                        continue;
+                    }
+                    for (const auto id : body->vhdl->protected_members) {
+                        const auto candidate
+                            = find_declaration(*design_, effective_, id);
+                        if (candidate && candidate->vhdl != nullptr
+                            && candidate->vhdl->callable
+                            && candidate->vhdl->callable->defined
+                            && candidate->vhdl->callable->function
+                                == declaration->vhdl->callable->function
+                            && vhdl::declared_identifier_symbol(
+                                   *candidate->vhdl) == symbol
+                            && vhdl_callable_profile_matches(
+                                requested, id, true)) {
+                            bodies.push_back(id);
+                        }
+                    }
+                }
+                sort_unique(bodies);
+                std::vector<CompiledVhdlCallableResolution> methods;
+                for (const auto body : bodies) {
+                    methods.push_back({ requested, body, std::nullopt, { } });
+                }
+                if (methods.empty()) {
+                    return { CompiledResolutionStatus::not_found, { } };
+                }
+                return { status_for(methods.size()), std::move(methods) };
             }
         }
         const auto* scope = find_scope(

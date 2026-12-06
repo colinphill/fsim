@@ -694,7 +694,8 @@ Interpreter::Impl::ensure_process_frame(ProcessState& process)
                || (process.frame.use_count() == 1
                    && process.frame->vital_memories.empty()))
         && process.cold().dynamic_call_stack.empty()
-        && process.cold().callable_frames.empty();
+        && process.cold().callable_frames.empty()
+        && process.cold().subprogram_activations.empty();
 }
 
 [[nodiscard]] PackedLogic4& Interpreter::Impl::get_register(ProcessState& process,
@@ -2774,6 +2775,17 @@ void Interpreter::Impl::notify_execution_point(
             std::string { scope }, program.language_standard(),
             program.compatibility_profile(), std::string { callee },
             parent };
+        // A point of an invoked shared subprogram program names it and the
+        // activation running it (DebugFrameProgram, gate BF P1).
+        if (const auto* const state = processes.full_state_if_present(process);
+            state != nullptr && state->cold_state != nullptr) {
+            const auto& cold = state->cold();
+            if (cold.invoked_program != nullptr) {
+                point.frame_program.subprogram = cold.invoked_program->subprogram;
+            }
+            point.frame_program.activation_depth = static_cast<std::uint32_t>(
+                cold.subprogram_activations.size());
+        }
         if (frame != nullptr) {
             point.callee_declaration = frame->callee_declaration;
             point.callee_receiver = frame->callee_receiver.str();

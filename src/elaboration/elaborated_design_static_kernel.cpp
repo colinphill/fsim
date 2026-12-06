@@ -996,6 +996,98 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
     }
 
+    // A shared subprogram program (InvokeSubprogram, gate BF P1) runs in the
+    // kernel as a member of its own that the invoking thread runs to its
+    // ReturnSubprogram (StaticKernel::invoke_subprogram). The kernel takes
+    // a program whose operations a thread of the invoking language runs
+    // (a VHDL subprogram's program is invoked from VHDL processes, a
+    // SystemVerilog subroutine's from SystemVerilog ones), that only reads
+    // signals (with no sensitivity of its own; a wait suspends the invoking
+    // thread inside it, StaticKernel::invoke_boundary); and so
+    // does every program it invokes. Its container registers, and the
+    // invoking member's that an invocation copies, are reference-format
+    // values (StaticKernel::plan_reference_containers).
+    // (By program and invoking language: [2 * id + vhdl].)
+    std::vector<std::uint8_t> subprogram_state(2U * subprograms_.size(), 0U);
+    const auto subprogram_check = [&](const auto& self,
+                                      const SubprogramId id,
+                                      const bool vhdl) -> bool {
+        if (id >= subprograms_.size()) {
+            return false;
+        }
+        // 1: being checked (a recursive invocation takes the outer
+        // verdict), 2: supported, 3: not.
+        auto& state = subprogram_state[2U * id + (vhdl ? 1U : 0U)];
+        if (state != 0U) {
+            return state != 3U;
+        }
+        state = 1U;
+        const auto& program = subprograms_[id];
+        // Its container registers stay reference-format, fresh at each
+        // activation (StaticKernel::add_subprogram_members).
+        const char* refused = nullptr;
+        const auto count = program.operations.size();
+        std::size_t at = 0U;
+        for (; at < count && refused == nullptr; ++at) {
+            Operation expanded_scratch;
+            const auto& operation = program.operations.expanded_ref(at, expanded_scratch);
+            refused = !(vhdl ? static_kernel_vhdl_behavioral_operation_supported(operation)
+                             : static_kernel_behavioral_operation_supported(operation))
+                ? "operation"
+                // A SystemVerilog member with assertion operations runs on
+                // the operation tier (see above); a program's would not.
+                : !vhdl && static_kernel_assertion_operation(operation) ? "assertion"
+                // (A file operation runs on the program's registers through
+                // the reference's run_file, as a behavioral member's.)
+                : branch_target_outside(operation, count) ? "branch_target"
+                : [&] {
+                      const auto* call = operation_get_if<Call>(&operation);
+                      return call != nullptr
+                          && (call->target >= count || call->return_target >= count);
+                  }() ? "call_target"
+                : visit_operation([&](const auto& value) -> const char* {
+                      using T = std::decay_t<decltype(value)>;
+                      if constexpr (operation_group_contains_v<T,
+                                        SignalOperationGroup>) {
+                          // A read of a signal's value or attribute, or a
+                          // VHDL shared variable's blocking write (the
+                          // lowering admits no other): a thread reads or
+                          // writes it where it is, with no sensitivity of
+                          // its own.
+                          if constexpr (requires { value.signal; }) {
+                              if constexpr (std::is_same_v<
+                                                std::decay_t<decltype(value.signal)>,
+                                                SignalId>) {
+                                  return value.signal < signal_count ? nullptr
+                                                                     : "signal";
+                              }
+                          }
+                          return std::is_same_v<T, ReadSimulationTime> ? nullptr
+                                                                       : "signal";
+                      } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                          return !self(self, value.callee, vhdl) ? "callee" : nullptr;
+                      } else {
+                          return nullptr;
+                      }
+                  }, operation);
+        }
+        if (refused != nullptr && plan_profile) {
+            std::cerr << "fsim-kernel-plan: subprogram refused id=" << id
+                      << " reason=" << refused;
+            if (at != 0U && at <= count) {
+                Operation expanded_scratch;
+                std::cerr << " kind=" << operation_type_name(
+                    program.operations.expanded_ref(at - 1U, expanded_scratch));
+            }
+            std::cerr << " name=" << program.name << '\n';
+        }
+        state = refused == nullptr ? 2U : 3U;
+        return refused == nullptr;
+    };
+    const auto subprogram_supported = [&](const SubprogramId id, const bool vhdl) {
+        return subprogram_check(subprogram_check, id, vhdl);
+    };
+
     stage("pre_classify");
     // 1. Classify member candidates.
     std::vector<std::optional<Candidate>> candidates(process_count);
@@ -1939,6 +2031,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     failed_reason = "operation";
                     break;
                 }
+                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                    invoke != nullptr
+                    && !subprogram_supported(invoke->callee, false)) {
+                    supported = false;
+                    failed_reason = "invoked_subprogram";
+                    break;
+                }
                 if (branch_target_outside(operation, count)) {
                     supported = false;
                     failed_reason = "branch_target";
@@ -2226,6 +2325,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         operation)) {
                     supported = false;
                     failed_reason = "operation";
+                    break;
+                }
+                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                    invoke != nullptr
+                    && !subprogram_supported(invoke->callee, true)) {
+                    supported = false;
+                    failed_reason = "invoked_subprogram";
                     break;
                 }
                 if (branch_target_outside(operation, count)) {

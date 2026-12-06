@@ -113,6 +113,9 @@ Lowerer::hir_vhdl_shaped_record_profile(
             member_type.element_width = static_cast<std::uint32_t>(*width);
             member_type.two_state = member.domain != frontend::ValueDomain::Logic4
                 && member.domain != frontend::ValueDomain::Logic9;
+            // A nine-valued element keeps its 'U' (6.4.2.3, 16.7).
+            member_type.logic9_elements
+                = member.domain == frontend::ValueDomain::Logic9;
             member_type.signed_elements = member.signed_value;
             member_type.fixed = true;
             member_type.dimensions = { { 0, 0 } };
@@ -885,8 +888,10 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         && profile.outer_rank == 0U
         && hir_vhdl_single_dynamic_range_aggregate(*source->vhdl)) {
         auto saved = std::exchange(hir_vhdl_shaped_context_profile_, profile);
+        ++hir_vhdl_shaped_generation_;
         const auto shaped = lower_hir_vhdl_shaped_container(value, span);
         hir_vhdl_shaped_context_profile_ = std::move(saved);
+        ++hir_vhdl_shaped_generation_;
         if (shaped && shaped->second.type == profile.type) {
             return shaped->first;
         }
@@ -924,7 +929,12 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         const auto container = width || null_value
             ? lower_hir_vhdl_shaped_create(profile, shaped_subtype)
             : std::nullopt;
+        // Its value is still evaluated, so the functions it calls run
+        // (IEEE 1076-2008 9.3.4, 10.5.2.1; F-K-V125).
         if (container && null_value) {
+            if (!lower_hir_vhdl_discarded_value(value)) {
+                return std::nullopt;
+            }
             return container;
         }
         auto packed = !container ? std::nullopt
@@ -1320,12 +1330,14 @@ std::optional<bool> Lowerer::lower_hir_vhdl_shaped_record_declaration(
     local.profile = std::move(*profile);
     hir_vhdl_shaped_locals_.insert_or_assign(
         declaration_id.value(), std::move(local));
+    ++hir_vhdl_shaped_generation_;
     if (declaration->vhdl->initializer
         && !lower_hir_vhdl_shaped_record_assign(*container,
             hir_vhdl_shaped_locals_.at(declaration_id.value()).profile,
             *declaration->vhdl->initializer,
             hir_source_span(declaration->vhdl->source))) {
         hir_vhdl_shaped_locals_.erase(declaration_id.value());
+        ++hir_vhdl_shaped_generation_;
         return false;
     }
     return true;

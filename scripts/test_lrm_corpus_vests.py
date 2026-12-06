@@ -479,7 +479,7 @@ class NvcScopeClassificationTests(unittest.TestCase):
 
 
 class NvcExpectedRuntimeErrorTests(unittest.TestCase):
-    expected = ("FSIM-RUN-CHECK", "VHDL integer subtype range check failed", 1)
+    expected = ("FSIM-RUN-CHECK", "VHDL value outside of the INTEGER subtype range", 1)
 
     def make_case(self) -> lrm_corpus.Case:
         return lrm_corpus.Case(
@@ -520,7 +520,7 @@ class NvcExpectedRuntimeErrorTests(unittest.TestCase):
             [self.step("compile", 0), self.step("elaborate", 0),
              self.step("simulate", 1,
                        "issue502.vhd:16:9: fatal[FSIM-RUN-CHECK]: "
-                       "VHDL integer subtype range check failed; "
+                       "VHDL value outside of the INTEGER subtype range; "
                        "process 'issue502.g[1].u.p1'")],
             Path("."),
         )
@@ -530,10 +530,10 @@ class NvcExpectedRuntimeErrorTests(unittest.TestCase):
         for failed_stage, failed_steps in (
             ("compile", [self.step(
                 "compile", 1,
-                "fatal[FSIM-RUN-CHECK]: VHDL integer subtype range check failed")]),
+                "fatal[FSIM-RUN-CHECK]: VHDL value outside of the INTEGER subtype range")]),
             ("elaborate", [self.step("compile", 0), self.step(
                 "elaborate", 1,
-                "fatal[FSIM-RUN-CHECK]: VHDL integer subtype range check failed")]),
+                "fatal[FSIM-RUN-CHECK]: VHDL value outside of the INTEGER subtype range")]),
         ):
             with self.subTest(failed_stage=failed_stage):
                 status, detail = lrm_corpus.check_outcome(
@@ -546,7 +546,7 @@ class NvcExpectedRuntimeErrorTests(unittest.TestCase):
         for output, returncode in (
             ("error[FSIM-RUN-0002]: unsupported operation", 1),
             ("fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix", 1),
-            ("fatal[FSIM-RUN-CHECK]: VHDL integer subtype range check failed", 0),
+            ("fatal[FSIM-RUN-CHECK]: VHDL value outside of the INTEGER subtype range", 0),
         ):
             with self.subTest(output=output, returncode=returncode):
                 status, _ = lrm_corpus.check_outcome(
@@ -560,7 +560,7 @@ class NvcExpectedRuntimeErrorTests(unittest.TestCase):
         frontend = [self.step("compile", 0), self.step("elaborate", 0)]
         diagnostic = (
             "issue502.vhd:16:9: fatal[FSIM-RUN-CHECK]: "
-            "VHDL integer subtype range check failed; "
+            "VHDL value outside of the INTEGER subtype range; "
             "process 'issue502.g[1].u.p1'"
         )
         cases = (

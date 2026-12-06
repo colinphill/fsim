@@ -565,6 +565,9 @@ struct Object final : Handle {
     // The debug local is in the process program's frame-local table (a
     // formal or local of a function, a loop parameter), not its debug locals.
     mutable bool local_in_frame_table { };
+    // The program whose tables `local` indexes and the activation holding
+    // its registers (a shared subprogram program's, gate BF P1).
+    mutable runtime::simir::DebugFrameProgram local_program;
 
     // A stack frame (class stackFrame, IEEE 1076-2019 19.10, Figure 35): the
     // design process whose call stack it is in, its level there (0 for a call
@@ -3663,6 +3666,7 @@ private:
             frames_.erase(point.design_process);
             return;
         }
+        note_callee_program(point);
         if (point.kind == Kind::call || point.kind == Kind::call_return) {
             deliver_call(point.kind == Kind::call ? vhpiCbStartOfSubpCall
                                                   : vhpiCbEndOfSubpCall,
@@ -3972,6 +3976,11 @@ private:
         std::uint32_t line { };
         std::uint32_t column { };
         Object* frame { };
+        // The program the call is made in (its call point's), and the
+        // shared subprogram program the call runs once a point of it shows
+        // (gate BF P1): its frame is that program's body frame.
+        runtime::simir::DebugFrameProgram caller_program;
+        std::optional<runtime::simir::DebugFrameProgram> callee_program;
     };
 
     struct ScopedForce {
@@ -4106,7 +4115,24 @@ private:
         }
         suspend_scoped_forces(point.design_process, callee);
         frames_[point.design_process].push_back(CallRecord { call, callee,
-            point.source.line, point.source.column, nullptr });
+            point.source.line, point.source.column, nullptr,
+            point.frame_program, std::nullopt });
+    }
+
+    // A point of a newer activation than the innermost call's caller runs
+    // in the shared subprogram program that call invoked (gate BF P1).
+    void note_callee_program(const runtime::simir::ExecutionPoint& point)
+    {
+        const auto found = frames_.find(point.design_process);
+        if (found == frames_.end() || found->second.empty()) {
+            return;
+        }
+        auto& record = found->second.back();
+        if (!record.callee_program && point.frame_program.subprogram
+            && point.frame_program.activation_depth
+                > record.caller_program.activation_depth) {
+            record.callee_program = point.frame_program;
+        }
     }
 
     // The return of the call that began where the point is: it and the
@@ -4346,18 +4372,35 @@ private:
     // 1076-2019 14.6 b). A level whose call has no recorded site, or whose
     // site the lowering made several frames for, has no frame, and nor have
     // the levels below it.
+    // A call that runs a shared subprogram program runs the program's body
+    // frame, in the program's map (gate BF P1); any other call's frame is in
+    // the map of the program it is made in.
     static constexpr std::uint32_t no_frame = 0xFFFFFFFFU;
-    [[nodiscard]] std::vector<std::uint32_t> frame_chain(
+    struct ChainFrame {
+        std::uint32_t frame { no_frame };
+        runtime::simir::DebugFrameProgram program;
+    };
+    [[nodiscard]] std::vector<ChainFrame> frame_chain(
         const runtime::simir::ProcessId process) const
     {
         const auto& stack = frames_.at(process);
-        const auto& sites = simulation_.process_program(process).call_frames.sites;
-        std::vector<std::uint32_t> chain;
+        std::vector<ChainFrame> chain;
         std::uint32_t caller { };
+        runtime::simir::DebugFrameProgram context;
         for (const auto& record : stack) {
+            if (record.callee_program) {
+                chain.push_back({ runtime::simir::shared_program_body_frame,
+                    *record.callee_program });
+                caller = chain.back().frame;
+                context = chain.back().program;
+                continue;
+            }
             std::uint32_t frame = no_frame;
             const auto* const call = record.call;
+            const auto& sites = simulation_.frame_program(
+                process, record.caller_program).call_frames.sites;
             if (caller != no_frame && call != nullptr
+                && record.caller_program == context
                 && (call->expression != nullptr || call->statement != nullptr)) {
                 const bool expression = call->expression != nullptr;
                 const auto site = expression ? call->expression->id.value()
@@ -4374,8 +4417,9 @@ private:
                     }
                 }
             }
-            chain.push_back(frame);
+            chain.push_back({ frame, record.caller_program });
             caller = frame;
+            context = record.caller_program;
         }
         return chain;
     }
@@ -4387,18 +4431,22 @@ private:
     struct FrameIdentity {
         std::uint32_t frame { };
         std::size_t newer { };
+        runtime::simir::DebugFrameProgram program;
     };
     [[nodiscard]] std::optional<FrameIdentity> frame_identity(
         const Object& frame) const
     {
         const auto chain = frame_chain(frame.frame_process);
         if (frame.frame_level >= chain.size()
-            || chain[frame.frame_level] == no_frame) {
+            || chain[frame.frame_level].frame == no_frame) {
             return std::nullopt;
         }
-        FrameIdentity result { chain[frame.frame_level], 0U };
+        const auto& own = chain[frame.frame_level];
+        FrameIdentity result { own.frame, 0U, own.program };
+        // (Another activation of a shared program has registers of its own.)
         for (auto level = frame.frame_level + 1U; level < chain.size(); ++level) {
-            if (chain[level] == result.frame) {
+            if (chain[level].frame == result.frame
+                && chain[level].program == result.program) {
                 ++result.newer;
             }
         }
@@ -4423,11 +4471,14 @@ private:
             return std::nullopt;
         }
         try {
-            if (!object.local_resolved) {
+            if (!object.local_resolved
+                || object.local_program != identity->program) {
                 object.local_resolved = true;
-                const auto& locals
-                    = simulation_.process_program(frame.frame_process)
-                          .call_frames.locals;
+                object.local.reset();
+                object.local_program = identity->program;
+                const auto& locals = simulation_.frame_program(
+                    frame.frame_process, identity->program)
+                                         .call_frames.locals;
                 const auto bound = std::ranges::find_if(locals,
                     [&](const runtime::simir::FrameLocalBinding& binding) {
                         return binding.frame == identity->frame
@@ -4446,10 +4497,10 @@ private:
             if (object.local_in_frame_table) {
                 return simulation_.read_process_frame_local(
                     object.local->first, object.local->second,
-                    identity->newer);
+                    identity->newer, identity->program);
             }
-            return simulation_.read_process_local(
-                object.local->first, object.local->second, identity->newer);
+            return simulation_.read_process_local(object.local->first,
+                object.local->second, identity->newer, identity->program);
         } catch (const std::exception&) {
             return std::nullopt;
         }
@@ -5667,6 +5718,14 @@ private:
         case vhdl::StatementKind::variable_assignment:
             return vhpiVarAssignStmtK;
         case vhdl::StatementKind::conditional:
+            // A conditional variable assignment with an unaffected
+            // alternative is held as its equivalent if statement (IEEE
+            // 1076-2008 10.6.3); it is one variable assignment statement.
+            if (statement.conditional_assignment
+                && assignment_of(statement).kind
+                    == vhdl::StatementKind::variable_assignment) {
+                return vhpiVarAssignStmtK;
+            }
             return vhpiIfStmtK;
         case vhdl::StatementKind::selection:
             return vhpiCaseStmtK;
@@ -6683,8 +6742,26 @@ private:
     {
         const vhdl::Statement* leaf = nullptr;
         if (statement.kind == vhdl::StatementKind::conditional
-            && statement.conditional_assignment && !statement.statements.empty()) {
-            leaf = hir_statement(statement.statements.front());
+            && statement.conditional_assignment) {
+            // The first part that assigns: an unaffected alternative of a
+            // conditional variable assignment holds no statement.
+            for (const auto* node = &statement; node != nullptr && leaf == nullptr;) {
+                if (!node->statements.empty()) {
+                    leaf = hir_statement(node->statements.front());
+                    break;
+                }
+                const vhdl::Statement* next = nullptr;
+                if (!node->else_statements.empty()) {
+                    const auto* const child = hir_statement(node->else_statements.front());
+                    if (child != nullptr && child->kind == vhdl::StatementKind::conditional
+                        && child->conditional_assignment) {
+                        next = child;
+                    } else {
+                        leaf = child;
+                    }
+                }
+                node = next;
+            }
         } else if (statement.kind == vhdl::StatementKind::selection
             && statement.selected_assignment && !statement.alternatives.empty()
             && !statement.alternatives.front().statements.empty()) {
@@ -10280,8 +10357,9 @@ private:
                 return std::nullopt;
             }
         case vhpiRhsExpr:
-            return object.kind == vhpiVarAssignStmtK ? statement->value
-                                                     : std::nullopt;
+            return object.kind == vhpiVarAssignStmtK
+                ? assignment_of(*statement).value
+                : std::nullopt;
         case vhpiCaseExpr:
             return object.kind == vhpiCaseStmtK ? statement->condition
                                                 : std::nullopt;
@@ -17459,8 +17537,11 @@ private:
             const auto identity = frame_identity(*object.activation);
             // The frame-local table has no write access: a local of a
             // function is read through it only.
+            // (A shared subprogram program's frame takes no deposit yet:
+            // gate BF P1.)
             if (!object.local || !identity || identity->newer != 0U
-                || object.local_in_frame_table) {
+                || object.local_in_frame_table
+                || identity->program.subprogram) {
                 return std::nullopt;
             }
             return object.local;
@@ -17524,7 +17605,7 @@ private:
         (void)activation_value(*root);
         const auto identity = frame_identity(*root->activation);
         if (!root->local || !identity || identity->newer == 0U
-            || root->local_in_frame_table) {
+            || root->local_in_frame_table || identity->program.subprogram) {
             return std::nullopt;
         }
         return std::pair { *root->local, identity->newer };

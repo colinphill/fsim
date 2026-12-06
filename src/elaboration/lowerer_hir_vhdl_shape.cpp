@@ -697,6 +697,14 @@ bool Lowerer::hir_vhdl_null_value(
     if (value->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal) {
         return value->vhdl->decoded_string && value->vhdl->decoded_string->empty();
     }
+    // A qualified expression's value is its operand's (IEEE 1076-2008
+    // 9.3.5): `std_logic_vector'("")` is null when its operand is.
+    if (value->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && value->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+        && value->vhdl->operands.size() == 1U
+        && hir_vhdl_null_value(value->vhdl->operands.front())) {
+        return true;
+    }
     // An aggregate whose named choices are all static null ranges has no
     // elements (IEEE 1076-2008 9.3.3.3).
     if (value->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
@@ -729,6 +737,20 @@ bool Lowerer::hir_vhdl_null_value(
                         });
             })) {
         return true;
+    }
+    // A predefined concatenation is a null array only when both operands
+    // are null arrays (IEEE 1076-2008 9.2.5); an element operand makes it
+    // non-null. Asking the operands, not the whole shape, keeps a long `&`
+    // chain from recomputing each operand's subtree at every level.
+    if (const auto applied = semantic::vhdl::applied_operator(*value->vhdl);
+        value->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+        && value->vhdl->operands.size() == 2U
+        && applied.application
+            == semantic::vhdl::OperatorApplication::predefined
+        && applied.operation
+            == semantic::vhdl::PredefinedOperation::concatenate) {
+        return hir_vhdl_null_value(value->vhdl->operands.front())
+            && hir_vhdl_null_value(value->vhdl->operands.back());
     }
     const auto shape = hir_vhdl_shape(expression_id);
     return shape && shape->null();

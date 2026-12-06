@@ -308,7 +308,7 @@ void test_checked_vhdl_integer_operations()
         { LoadConstant { 0, integer(8) },
             IntegerCheck { 0, -5, 7 },
             Halt { } },
-        "VHDL integer subtype range check failed");
+        "VHDL value outside of the INTEGER subtype range -5 to 7 (value 8)");
     auto unknown = integer(0);
     unknown.set(4, Logic4::x);
     expect_failure(

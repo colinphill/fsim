@@ -62,6 +62,12 @@ reuses the bounded legacy storage and scheduling behavior. It applies to
 declarations in the opted-in unit, including its generated blocks, and is
 recorded in compiled-unit, artifact, and cache identities. It adds no new
 cross-process ordering guarantee. Other protected-type checks remain active.
+Such a legacy unprotected shared variable also keeps the VHDL-1993 rule for
+reads during elaboration (1076-1993 12.3 has no shared-variable restriction):
+an expression of a declarative item may read it and gets its initial value.
+A shared variable of a protected type, and any shared variable of a unit that
+did not select the option, still receives `FSIM-VHDL-ELAB-001` when read there
+(IEEE 1076-2008 14.4.1).
 Protected private storage and public method calls
 execute under both older protected-type revisions. Methods are atomic because
 the bounded executable profile rejects suspension and reentry, and every fresh

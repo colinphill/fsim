@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=m45_run_check_string_subtype_conversion_length std=2008
--- fsim-expect-text: m45_run_check_string_subtype_conversion_length.vhd:22:5: fatal[FSIM-RUN-CHECK]: VHDL value length does not match the length of its target
+-- fsim-expect-text: m45_run_check_string_subtype_conversion_length.vhd:22:5: fatal[FSIM-RUN-CHECK]: VHDL array length
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 9.3.6: a conversion to a constrained array subtype checks
 -- "that for each element of the operand there is a matching element of the

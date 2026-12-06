@@ -5,6 +5,25 @@
 
 namespace fsim::runtime::simir {
 
+// Whether the in copy at `index` of an InvokeSubprogram moves its value: a
+// container register whose out copy (same registers) follows it, as the
+// lowering emits an inout interface register (emit_hir_shared_invocation).
+// The caller's register is overwritten by the out copy when the activation
+// returns, and nothing of the caller runs before that; a halted activation
+// ends the invoking process.
+template <typename Copies>
+[[nodiscard]] bool subprogram_copy_moves(
+    const Copies& copies, const std::size_t index) noexcept
+{
+    if (index + 1U >= copies.size()) {
+        return false;
+    }
+    const auto& in = copies[index];
+    const auto& out = copies[index + 1U];
+    return in.kind == SubprogramRegisterKind::container && !in.out && out.out
+        && out.kind == in.kind && out.caller == in.caller && out.callee == in.callee;
+}
+
 [[nodiscard]] PackedLogic4 resize_class_value(
     const PackedLogic4& value, std::size_t width);
 [[nodiscard]] SimulationTick normalized_dynamic_wait_delay(

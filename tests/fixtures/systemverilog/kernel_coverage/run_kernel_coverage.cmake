@@ -108,7 +108,7 @@ foreach(engine IN ITEMS v4 interpreter)
     ERROR_VARIABLE rejected_output)
   if("${rejected_result}" STREQUAL "0"
       OR NOT rejected_output MATCHES
-        "kernel_coverage\\.vhd:45:7: fatal\\[FSIM-RUN-CHECK\\]: VHDL value length does not match the length of its target")
+        "kernel_coverage\\.vhd:45:7: fatal\\[FSIM-RUN-CHECK\\]: VHDL array length( [0-9]+)? does not match its target's length")
     message(FATAL_ERROR
       "kernel_coverage.vhd did not fail at run time on ${engine} with the "
       "length error\n${rejected_output}\nworkspace: ${case_dir}")

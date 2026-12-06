@@ -1750,6 +1750,12 @@ ElaboratedDesign::process_random_ordinals() const noexcept
     return process_random_ordinals_;
 }
 
+const std::vector<runtime::simir::Process>&
+ElaboratedDesign::subprograms() const noexcept
+{
+    return subprograms_;
+}
+
 void ElaboratedDesign::record_class_container_type(
     std::string identity, runtime::simir::ContainerType type)
 {
@@ -2100,6 +2106,11 @@ void ElaboratedDesign::populate_interpreter(
 {
     if (interpreter != nullptr) {
         interpreter->set_process_random_ordinals(process_random_ordinals_);
+        // The programs the processes invoke, before the processes that
+        // invoke them (gate BF P1).
+        for (const auto& subprogram : subprograms_) {
+            (void)interpreter->add_subprogram(subprogram);
+        }
     }
     // Fused-cone substitutions: the sink runs the fused body, dormant members
     // keep their original programs without sensitivity or initialization.
@@ -2368,6 +2379,7 @@ ElaboratedDesignState ElaboratedDesign::state() const&
         class_container_rows(class_container_types_),
         process_random_ordinals_,
         class_static_storage_name_rows(class_static_storage_names_),
+        subprograms_,
     };
     if (process_rows_) {
         result.processes.reserve(process_rows_->rows.size());
@@ -2434,6 +2446,7 @@ detail::ElaboratedDesignProcessAccess::artifact_state(
         class_container_rows(design.class_container_types_),
         design.process_random_ordinals_,
         class_static_storage_name_rows(design.class_static_storage_names_),
+        design.subprograms_,
     };
     result.signal_names.reserve(design.signal_by_path_.size());
     for (const auto& [path, signal] : design.signal_by_path_) {
@@ -2501,6 +2514,7 @@ detail::ElaboratedDesignProcessAccess::take_artifact_state(
         class_container_rows(design.class_container_types_),
         design.process_random_ordinals_,
         class_static_storage_name_rows(design.class_static_storage_names_),
+        design.subprograms_,
     };
     result.signal_names.reserve(design.signal_by_path_.size());
     for (const auto& [path, signal] : design.signal_by_path_) {
@@ -2574,6 +2588,7 @@ ElaboratedDesignState ElaboratedDesign::state() &&
         class_container_rows(class_container_types_),
         process_random_ordinals_,
         class_static_storage_name_rows(class_static_storage_names_),
+        subprograms_,
     };
     result.signal_names.reserve(signal_by_path_.size());
     for (const auto& [path, signal] : signal_by_path_) {
@@ -3223,6 +3238,7 @@ ElaboratedDesign::from_state_with_process_rows(
     result.hierarchical_reads_ = std::move(state.hierarchical_reads);
     result.uses_simulation_control_ = state.uses_simulation_control;
     result.process_random_ordinals_ = std::move(state.process_random_ordinals);
+    result.subprograms_ = std::move(state.subprograms);
     for (auto& [identity, type] : state.class_container_types) {
         result.class_container_types_.emplace(
             std::move(identity), std::move(type));
@@ -3472,7 +3488,8 @@ detail::ElaboratedDesignProcessAccess::region_graph(
     auto graph = std::make_shared<const RegionGraph>(
         region_graph_detail::RegionGraphProgramBuilder::build(
             programs, descriptors, graph_bindings.containers,
-            access_complete, graph_bindings.alias_families));
+            access_complete, graph_bindings.alias_families,
+            design.subprograms_));
     if (rows && !design.process_builder_) {
         rows->region_graph = graph;
         rows->region_graph_key = key;

@@ -963,7 +963,7 @@ void Interpreter::Impl::StaticKernel::execute_body(
             registers[inst.x] = { depth + save.pairs, 0U };
             if (inst.sub != 0U) {
                 // The frame's strings, containers and private arrays.
-                frame_storage(member_index, inst.y, true);
+                frame_storage(member_index, inst.y, true, &body, &body, inst.aux);
             }
             break;
         }
@@ -987,7 +987,7 @@ void Interpreter::Impl::StaticKernel::execute_body(
             }
             registers[inst.x] = { top, 0U };
             if (inst.sub != 0U) {
-                frame_storage(member_index, inst.y, false);
+                frame_storage(member_index, inst.y, false, &body, &body, inst.aux);
             }
             break;
         }
@@ -1392,42 +1392,81 @@ bool Interpreter::Impl::StaticKernel::execute_generic(CompiledBody& body,
     Word* registers, const KInst& inst, const std::uint32_t member_index,
     const bool two_state_code)
 {
+    // The bytecode runs the operation helper native code calls
+    // (execute_generic_kind), so both tiers run one implementation of every
+    // generic instruction.
+    using Kind = bool (StaticKernel::*)(CompiledBody&, Word*, const KInst&,
+        std::uint32_t, bool);
+    static const auto kinds = []<std::size_t... K>(std::index_sequence<K...>) {
+        std::array<Kind, static_kernel_detail::operation_kind_count> table { };
+        ((table[K] = &StaticKernel::execute_generic_kind<K>), ...);
+        return table;
+    }(std::make_index_sequence<static_kernel_detail::operation_kind_count> { });
+    const auto kind = operation_kind_ordinal(members_[member_index].operations()[inst.x]);
+    return (this->*kinds[kind])(body, registers, inst, member_index, two_state_code);
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::shaped_element_read_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const VhdlShaped& op, const bool two_state_code)
+{
+    // v(i) of a one-dimensional array with run-time index ranges (IEEE
+    // 1076-2008 5.3.2.2, 8.4) whose element fits a register: the element is
+    // read from the reference-format register in place, without the generic
+    // bridge's register copies. Any other case (an unknown or out-of-range
+    // index, a result the body cannot hold) takes the bridge, which reports
+    // or deoptimizes as it does for every generic instruction.
     auto& member = members_[member_index];
-    const auto& operation = member.operations()[inst.x];
-    auto& reads = scratch().generic_reads;
-    std::optional<RegisterId> write;
-    operation_registers(operation, reads, write);
-    auto& writes = scratch().generic_writes;
-    operation_written_registers(operation, writes);
-    if (profile_) {
-        visit_operation([&](const auto& op) {
-            note_generic_profile(body, inst, member_index, typeid(op).name(),
-                reads, write);
-        }, operation);
+    if (op.operation != VhdlShapedOperation::element_read || op.operands.size() != 1U
+        || !op.inner.empty() || profile_ || shadow_ != nullptr
+        || reference_stores_reported() || !member.dynamic_container(op.source)) {
+        return std::nullopt;
     }
-    if (const auto* insert = operation_get_if<DynamicPartInsert>(&operation);
-        insert != nullptr
-        && wide_part_insert(body, registers, *insert, inst.y,
-            insert->source < member.register_kinds.size()
-                && member.register_kinds[insert->source] == ValueKind::logic9)) {
-        return false;
+    const auto& source = *member.dynamic_containers[op.source];
+    const auto width = source.type.element_width;
+    const auto index_at = inst.y + op.operands.front();
+    const auto value_at = inst.y + op.value;
+    if (source.shape.size() != 1U || source.elements.empty() || width == 0U
+        || width > 64U || width != op.width || index_at >= body.register_widths.size()
+        || value_at >= body.register_widths.size()
+        || body.register_widths[value_at] != width) {
+        return std::nullopt;
     }
-    generic_load_operands(body, registers, inst, member_index, reads);
-    generic_load_written(body, registers, inst, member_index, reads, writes);
-    if (shadow_ != nullptr && !shadow_->reference) {
-        shadow_note_reads(member_index, inst.x, reads);
+    const auto index_width = body.register_widths[index_at];
+    const auto tracked_at = [&](const std::uint32_t at) {
+        return body.shadow_base != 0U && at < body.tracked.size()
+            && body.tracked[at] != 0U;
+    };
+    const auto index_word = registers[index_at];
+    if (index_width == 0U || index_width > 64U || index_word.b != 0U
+        || (tracked_at(index_at) && registers[body.shadow_base + index_at].a != 0U)) {
+        return std::nullopt;
     }
-    // Behavioral runtime-library operations (output, strings, plusargs)
-    // run on the thread's reference state.
-    if (member.kind != StaticKernelMemberKind::behavioral
-        || !behavioral_step(member_index, inst.x)) {
-        (void)step_generic(member_index, inst.x);
+    const auto shift = 64U - index_width;
+    const auto index = static_cast<std::int64_t>(index_word.a << shift) >> shift;
+    const auto& range = source.shape.front();
+    const auto low = range.descending ? range.right : range.left;
+    const auto high = range.descending ? range.left : range.right;
+    if (index < low || index > high) {
+        return std::nullopt;
     }
-    if (shadow_ != nullptr && !shadow_->reference) {
-        shadow_record_generic(member_index, inst.x, writes);
+    const auto position = range.descending
+        ? static_cast<std::uint64_t>(range.left - index)
+        : static_cast<std::uint64_t>(index - range.left);
+    const auto& payload = source.elements.front();
+    const auto offset = payload.width() - static_cast<std::size_t>(position + 1U) * width;
+    const auto word = exact_uword(payload.extract_bits(offset, width));
+    const bool tracked = tracked_at(value_at);
+    if (!word || (word->weak != 0U && body.weak == 0U)
+        || ((word->unknown | word->weak) != 0U && !tracked)) {
+        return std::nullopt;
     }
-    return generic_store_results(body, registers, inst, member_index, writes,
-        two_state_code);
+    registers[value_at] = word->value;
+    if (tracked) {
+        registers[body.shadow_base + value_at] = { word->unknown,
+            body.weak != 0U ? word->weak : 0U };
+    }
+    return two_state_code && (word->value.b != 0U || word->unknown != 0U);
 }
 
 template <std::size_t K>
@@ -1438,11 +1477,26 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     using T = OperationKindAt<K>;
     auto& member = members_[member_index];
     const auto& op = operation_get<T>(member.operations()[inst.x]);
+    if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+        // An invocation copies its actuals and results between the
+        // compiled register files (a verified run records the generic
+        // operation's reads and writes below).
+        if (shadow_ == nullptr && inst.y == 0U
+            && member.kind == StaticKernelMemberKind::behavioral) {
+            return invoke_compiled(body, registers, inst, member_index, op,
+                two_state_code);
+        }
+    }
+    if constexpr (std::is_same_v<T, VhdlShaped>) {
+        if (const auto stop = shaped_element_read_in_place(
+                body, registers, inst, member_index, op, two_state_code)) {
+            return *stop;
+        }
+    }
     auto& reads = scratch().generic_reads;
     std::optional<RegisterId> write;
-    operation_registers_of(op, reads, write);
     auto& writes = scratch().generic_writes;
-    operation_written_registers_of(op, writes);
+    generic_registers_of(op, reads, write, writes);
     if (profile_) {
         note_generic_profile(body, inst, member_index, typeid(T).name(), reads,
             write);
@@ -1485,6 +1539,11 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
         && (member.kind != StaticKernelMemberKind::behavioral
             || !(this->*behavioral_operation_steps()[K])(member_index, inst.x))) {
         (void)(this->*operation_steps()[K])(member_index, inst.x);
+    }
+    if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+        // The invoked program's own generic operations used the scratch
+        // lists (invoke_subprogram): this operation's again.
+        generic_registers_of(op, reads, write, writes);
     }
     if (shadow_ != nullptr && !shadow_->reference) {
         shadow_record_generic(member_index, inst.x, writes);
@@ -3474,7 +3533,8 @@ void Interpreter::Impl::StaticKernel::native_effect(
                 // The runtime's part of the frame (sub 1): its strings,
                 // containers and private arrays.
                 kernel.frame_storage(frame->member, inst.y,
-                    Op == KOp::frame_push);
+                    Op == KOp::frame_push, static_cast<CompiledBody*>(frame->instance),
+                    &body, inst.aux);
                 return;
             }
         }

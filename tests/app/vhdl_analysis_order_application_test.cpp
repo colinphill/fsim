@@ -317,17 +317,20 @@ void test_structural_conformance(
     // structural expectations identified by SRC-IEEE-P1076 and SRC-UVVM.
     // FSIM-CONFORMANCE CF-VHDL-COMPONENT-001 source=SRC-UVVM expectation=accept
     // FSIM-CONFORMANCE CF-VHDL-GENERATE-001 source=SRC-IEEE-P1076 expectation=accept
-    constexpr std::string_view source = R"(package structural_types is
+    // The package and the context are in library SUPPORT: a context
+    // declaration names no library as WORK (IEEE 1076-2008 13.3).
+    constexpr std::string_view support_source = R"(package structural_types is
   subtype element_t is integer range 0 to 15;
   constant lane_count : integer := 2;
 end package structural_types;
 
 context structural_context is
-  library work;
-  use work.structural_types.all;
+  library support;
+  use support.structural_types.all;
 end context structural_context;
-
-context work.structural_context;
+)";
+    constexpr std::string_view source = R"(library support;
+context support.structural_context;
 entity structural_leaf is
   generic (offset : element_t := 1);
   port (
@@ -335,18 +338,21 @@ entity structural_leaf is
     observed : out integer);
 end entity structural_leaf;
 
-context work.structural_context;
+library support;
+context support.structural_context;
 architecture rtl of structural_leaf is
 begin
   observed <= value + offset;
 end architecture rtl;
 
-context work.structural_context;
+library support;
+context support.structural_context;
 entity structural_top is
   generic (lanes : integer := lane_count);
 end entity structural_top;
 
-context work.structural_context;
+library support;
+context support.structural_context;
 architecture structure of structural_top is
   component structural_leaf is
     generic (offset : element_t := 1);
@@ -376,22 +382,35 @@ configuration structural_selected of structural_top is
   end for;
 end configuration structural_selected;
 )";
+    const auto support_parsed = fsim::frontend::parse_text(
+        "structural-conformance-support.vhd",
+        support_source,
+        fsim::frontend::Language::Vhdl2008);
+    assert(support_parsed.ok());
+    assert(support_parsed.design.units.size() == 2);
+    assert(support_parsed.design.find(
+        fsim::frontend::UnitKind::VhdlPackage,
+        "structural_types"));
+    assert(support_parsed.design.find(
+        fsim::frontend::UnitKind::VhdlContext,
+        "structural_context"));
     const auto parsed = fsim::frontend::parse_text(
         "structural-conformance.vhd",
         source,
         fsim::frontend::Language::Vhdl2008);
     assert(parsed.ok());
-    assert(parsed.design.units.size() == 7);
-    assert(parsed.design.find(
-        fsim::frontend::UnitKind::VhdlPackage,
-        "structural_types"));
-    assert(parsed.design.find(
-        fsim::frontend::UnitKind::VhdlContext,
-        "structural_context"));
+    assert(parsed.design.units.size() == 5);
     assert(parsed.design.find(
         fsim::frontend::UnitKind::VhdlConfiguration,
         "structural_selected"));
 
+    const auto support_path
+        = directory / "structural-conformance-support.vhd";
+    {
+        std::ofstream output(support_path, std::ios::binary);
+        output << support_source;
+        assert(output.good());
+    }
     const auto path = directory / "structural-conformance.vhd";
     {
         std::ofstream output(path, std::ios::binary);
@@ -402,6 +421,12 @@ end configuration structural_selected;
     config.base_directory = directory;
     config.project.name = "vhdl-structural-conformance";
     config.build.jobs = 8;
+    fsim::project::SourceSet support_set;
+    support_set.language = fsim::project::Language::vhdl;
+    support_set.standard = "2008";
+    support_set.library = "support";
+    support_set.files = { support_path };
+    config.source_sets.push_back(std::move(support_set));
     fsim::project::SourceSet source_set;
     source_set.language = fsim::project::Language::vhdl;
     source_set.standard = "2008";

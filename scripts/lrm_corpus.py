@@ -2596,8 +2596,6 @@ NVC_NONSTANDARD = {
     "issue677": "uses UNAFFECTED in a sequential signal assignment, which "
         "needs VHDL-2008 (IEEE 1076-2008 10.5.2.1); the test runs as "
         "VHDL-1993",
-    "issue589": "declares an access parameter on a protected method, which "
-        "needs VHDL-2019 (IEEE 1076-2019 5.6.2); the test runs as VHDL-2000",
     # `a ~& b` and `a ~| b` are not binary operators in IEEE 1364 or 1800.
     "binary8": "uses ~& and ~| as binary operators",
     "wide7": "uses ~& and ~| as binary operators",
@@ -2666,7 +2664,7 @@ NVC_SKIP_FLAGS = {
 # record-element subtype check during aggregate evaluation, so this one NVC
 # regression case is expected to report the runtime constraint failure.
 NVC_EXPECTED_RUNTIME_ERRORS = {
-    "issue502": ("FSIM-RUN-CHECK", "VHDL integer subtype range check failed", 1),
+    "issue502": ("FSIM-RUN-CHECK", "VHDL value outside of the INTEGER subtype range", 1),
 }
 
 

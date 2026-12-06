@@ -268,10 +268,10 @@ end architecture;
     const auto compiled_failure = run_dynamic_failure(
         config, fsim::app::SimulationEngine::compiled);
     assert(reference_failure.find(
-               "VHDL integer subtype range check failed")
+               "value outside of the INTEGER subtype range")
            != std::string::npos);
     assert(compiled_failure.find(
-               "VHDL integer subtype range check failed")
+               "value outside of the INTEGER subtype range")
            != std::string::npos);
 #if defined(FSIM_HAS_LLVM)
     assert(cold.cache.hits == 0);

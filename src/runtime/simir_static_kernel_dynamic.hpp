@@ -65,6 +65,15 @@ inline constexpr std::uint32_t dynamic_aggregate_flag = 1024U;
 /// Why `type` is no container the kernel holds: nullptr when it is one.
 [[nodiscard]] const char* native_dynamic_type_reason(
     const ContainerType& type) noexcept;
+/// Whether a compiled member keeps a container register of this type in
+/// the reference's format (Member::dynamic_containers): any type the
+/// kernel holds no native container for, a VHDL array with run-time index
+/// ranges among them. The operations naming only such registers run the
+/// reference's operation (KOp::generic, dynamic_containers_reason).
+[[nodiscard]] inline bool reference_format_container(const ContainerType& type) noexcept
+{
+    return !native_dynamic_type(type);
+}
 
 /// Whether `type` is a flat unpacked aggregate (dyn_layout_aggregate): a
 /// structure value, or a dense fixed-size array of structures, whose

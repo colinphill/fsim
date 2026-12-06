@@ -987,14 +987,18 @@ namespace {
                     }
                 }
             }
-            WorkspaceObjectSelection selected { *path, { } };
             for (const auto& owned : record.units) {
-                selected.active_units.push_back(owned.unit);
                 select_package_body(location(index).name, owned.unit);
             }
+            // The selection reads only the object's own instances,
+            // references and anchors: the object is decoded alone, without
+            // the precompiled STD/IEEE packages and the link against them
+            // that the build's load of the whole selection makes (and
+            // validates) once.
             diagnostic::Engine load_diagnostics;
-            const auto design = load_workspace_objects(
-                std::array { selected }, load_diagnostics, false, config_.base_directory);
+            const std::array paths { *path };
+            const auto design = load_object_workspace(
+                paths, load_diagnostics, false, config_.base_directory);
             if (!design) {
                 if (!outdated()) {
                     for (const auto& diagnostic : load_diagnostics.diagnostics()) {

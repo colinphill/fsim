@@ -521,6 +521,15 @@ public:
     /// payloads transfer out of the elaborated adapter at simulation setup.
     [[nodiscard]] const runtime::simir::Process& process_program(
         runtime::simir::ProcessId process) const;
+    /// The program whose debug tables a frame indexes (gate BF P1): the
+    /// design process's own, or the shared subprogram program the frame
+    /// runs (runtime::simir::DebugFrameProgram).
+    [[nodiscard]] const runtime::simir::Process& frame_program(
+        runtime::simir::ProcessId design_process,
+        const runtime::simir::DebugFrameProgram& frame) const;
+    /// The number of shared subprogram programs (frame_program with
+    /// DebugFrameProgram::subprogram below it).
+    [[nodiscard]] std::size_t subprogram_program_count() const noexcept;
     /// The net a nettype resolution function's process resolves (IEEE
     /// 1800-2023 6.6.7, 37.43 detail 6).
     [[nodiscard]] std::optional<runtime::simir::SignalId>
@@ -574,26 +583,34 @@ public:
         runtime::simir::SignalId signal) const;
     /// `newer_activations` reads an outer activation of a recursive callable
     /// (VHPI stack frames, IEEE 1076-2019 19.10).
+    /// `frame` names the program whose table the index is of and the
+    /// activation holding the registers (runtime::simir::DebugFrameProgram;
+    /// the process's own program by default).
     [[nodiscard]] runtime::PackedLogic4 read_process_local(
         runtime::simir::ProcessId process, std::size_t local_index,
-        std::size_t newer_activations = 0U) const;
+        std::size_t newer_activations = 0U,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     /// The value slot `local_index` of the process program's frame-local table
     /// holds (`Process::frame_locals`, IEEE 1076-2019 14.6): a formal or local
     /// of a VHDL function or the parameter of a `for` loop of a running call.
     [[nodiscard]] runtime::PackedLogic4 read_process_frame_local(
         runtime::simir::ProcessId process, std::size_t local_index,
-        std::size_t newer_activations = 0U) const;
+        std::size_t newer_activations = 0U,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     /// The value slot `slot` of the process program's call-result table holds
     /// (`Process::call_results`, IEEE 1800-2023 37.42, 38.15).
     [[nodiscard]] runtime::PackedLogic4 read_process_call_result(
-        runtime::simir::ProcessId process, std::size_t slot) const;
+        runtime::simir::ProcessId process, std::size_t slot,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     // The string or container such a slot holds when the function returns
     // one (its DebugLocalStorage).
     [[nodiscard]] std::string read_process_call_result_string(
-        runtime::simir::ProcessId process, std::size_t slot) const;
+        runtime::simir::ProcessId process, std::size_t slot,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     [[nodiscard]] runtime::simir::ContainerValue
     read_process_call_result_container(
-        runtime::simir::ProcessId process, std::size_t slot) const;
+        runtime::simir::ProcessId process, std::size_t slot,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     /// Deposit a value into a variable of a process (VHPI 22.5.2).
     void write_process_local(runtime::simir::ProcessId process,
         std::size_t local_index, const runtime::PackedLogic4& value,
@@ -614,10 +631,12 @@ public:
     void set_process_local_change_hook(
         runtime::simir::DebugLocalChangeHook hook);
     [[nodiscard]] runtime::SystemVerilogScalarValue read_process_scalar_local(
-        runtime::simir::ProcessId process, std::size_t local_index) const;
+        runtime::simir::ProcessId process, std::size_t local_index,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     [[nodiscard]] std::string read_process_string_local(
         runtime::simir::ProcessId process, std::size_t local_index,
-        std::size_t newer_activations = 0U) const;
+        std::size_t newer_activations = 0U,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     void write_process_string_local(runtime::simir::ProcessId process,
         std::size_t local_index, std::string_view value,
         std::size_t newer_activations = 0U);
@@ -653,7 +672,8 @@ public:
         std::size_t local_index, const runtime::simir::ContainerValue& value);
     [[nodiscard]] runtime::simir::ContainerValue
     read_process_container_local(
-        runtime::simir::ProcessId process, std::size_t local_index) const;
+        runtime::simir::ProcessId process, std::size_t local_index,
+        const runtime::simir::DebugFrameProgram& frame = { }) const;
     [[nodiscard]] const std::string& read_string_object(
         runtime::simir::StringObjectId object) const;
     [[nodiscard]] const runtime::simir::ContainerValue&

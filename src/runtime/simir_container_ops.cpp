@@ -465,19 +465,28 @@ void apply_container_aggregate_member(
         selected = &selected->nested_elements[member];
     }
     // A part of the packed leaf: the rest keeps the leaf's current bits.
-    const auto value = selection != nullptr && selected->type.fixed
-            && selected->elements.size() == 1U
-        ? dynamic_part_insert_value(
-              selected->elements.front(), written, *base, *selection)
+    // A nine-valued leaf (a VHDL std_ulogic element, 16.7) keeps the Logic9
+    // encoding (ContainerType::logic9_elements): a four-state value written
+    // to it is promoted first.
+    std::optional<PackedLogic4> promoted_written;
+    const auto& stored_written = selection != nullptr
+        ? stored_container_element(selected->type, written, promoted_written)
         : written;
+    const auto inserted = selection != nullptr && selected->type.fixed
+            && selected->elements.size() == 1U
+        ? std::optional { dynamic_part_insert_value(
+              selected->elements.front(), stored_written, *base, *selection) }
+        : std::nullopt;
+    const auto& candidate = inserted ? *inserted : written;
     if (!selected->type.fixed || selected->elements.size() != 1U
-        || value.width() != selected->type.element_width
-        || value.is_logic9()
-        || (selected->type.two_state && has_unknown(value))) {
+        || !container_element_admissible(selected->type, candidate)) {
         container_error(
             process, instruction,
             "aggregate member write leaf type mismatch");
     }
+    std::optional<PackedLogic4> promoted;
+    const auto value
+        = stored_container_element(selected->type, candidate, promoted);
     selected->elements.front() = value;
     if (direct_union != nullptr) {
         for (auto& sibling : direct_union->nested_elements) {

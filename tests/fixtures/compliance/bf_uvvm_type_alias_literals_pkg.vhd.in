@@ -1,0 +1,15 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The types of bf_uvvm_type_alias_literals*.vhd, declared in another source
+-- than the aliases of them (UVVM: transaction_pkg.vhd and vvc_cmd_pkg.vhd).
+package bf_uvvm_type_alias_ops is
+  type t_op is (NO_OP, WRITE_OP, AWAIT_DONE);
+  type t_span is range 0 to 1000000
+    units
+      tick;
+      tock = 10 tick;
+    end units;
+end package;
+
+package bf_uvvm_type_alias_cmds is
+  type t_cmd is (NO_CMD, AWAIT_DONE);
+end package;

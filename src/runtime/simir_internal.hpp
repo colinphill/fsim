@@ -604,6 +604,21 @@ struct Interpreter::Impl : SchedulerBatchTask {
             return retained_program_storage != nullptr
                 ? *retained_program_storage : local_program_storage;
         }
+        // The subprogram program an InvokeSubprogram is running for this
+        // process (gate BF P1): program() is its program until its
+        // ReturnSubprogram.
+        const ProcessProgramOverlay* invoked_program { };
+        // The invoking activations, innermost last: the frame, program and
+        // InvokeSubprogram position each continues at when the program it
+        // invoked returns. They live with the process, so an invoked
+        // program may suspend it (a wait, a stop: IEEE 1076-2008 10.2,
+        // 16.5) and resume inside the program.
+        struct SubprogramActivation {
+            std::shared_ptr<ProcessFrame> frame;
+            const ProcessProgramOverlay* program { };
+            InstructionIndex pc { };
+        };
+        std::vector<SubprogramActivation> subprogram_activations;
         ProcessId design_process { };
         std::optional<ProcessDeferredExecutor> deferred_executor;
         SourceLocation current_source;
@@ -2620,6 +2635,14 @@ struct Interpreter::Impl : SchedulerBatchTask {
     bool late_process_kernel_member { };
     bool package_static_startup_actions_entered { };
     bool start_in_progress { };
+    /// The subprogram programs processes invoke (Interpreter::add_subprogram),
+    /// by SubprogramId; heap-stable for the program views that borrow them.
+    std::vector<std::unique_ptr<const ProcessProgramOverlay>> subprograms;
+    // Each subprogram program's debug tables (its debug, frame and call-result
+    // locals, string, container and static locals, call frames), without its
+    // code, which `subprograms` holds: a frame the program runs reads its
+    // names and registers from them (DebugFrameProgram, gate BF P1).
+    std::vector<Process> subprogram_tables;
     /// Interpreter::start_for_restore(): start() builds the tables only.
     bool start_restoring { };
     /// Runs at the end of static initialization inside start(): the start of
@@ -3661,6 +3684,19 @@ struct Interpreter::Impl : SchedulerBatchTask {
     void execute_dynamic_return(
         ProcessState& process,
         const Return& operation);
+
+    // One operation of the program `process` is running: the interpreter
+    // loop's step, also the step of an invoked subprogram program. True
+    // when the operation is a boundary (continue_after_boundary).
+    [[nodiscard]] bool interpret_operation(ProcessState& process,
+        InstructionIndex instruction, const Operation& operation);
+
+    // Enter a subprogram program for `process` on a frame of its own (gate
+    // BF P1); its ReturnSubprogram (return_subprogram) leaves it.
+    void invoke_subprogram(
+        ProcessState& process,
+        const InvokeSubprogram& operation);
+    void return_subprogram(ProcessState& process);
 
     void push_callable_frame(
         ProcessState& process,

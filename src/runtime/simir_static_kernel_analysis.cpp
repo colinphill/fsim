@@ -284,7 +284,7 @@ bool Interpreter::Impl::StaticKernel::debug_register_defined(
             work.pop_back();
             std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(pc * words),
                 words, out.begin());
-            operation_registers(member.operations()[pc], reads, write);
+            complete_operation_registers(member.operations()[pc], reads, write);
             if (write && *write < registers && executed(pc)) {
                 out[*write / 64U] |= std::uint64_t { 1 } << (*write % 64U);
             }
@@ -339,7 +339,7 @@ bool Interpreter::Impl::StaticKernel::debug_register_defined(
             in.begin() + static_cast<std::ptrdiff_t>((at + 1U) * words));
         if (has_fork) {
             for (std::uint32_t pc = 0U; pc < at; ++pc) {
-                operation_registers(member.operations()[pc], reads, write);
+                complete_operation_registers(member.operations()[pc], reads, write);
                 if (write && *write < registers && executed(pc)) {
                     member.debug_defined[*write / 64U]
                         |= std::uint64_t { 1 } << (*write % 64U);
@@ -462,7 +462,7 @@ void Interpreter::Impl::StaticKernel::prune_operations(
             }
             continue;
         }
-        operation_registers(operation, reads, write);
+        complete_operation_registers(operation, reads, write);
         uses[pc].assign(reads.begin(), reads.end());
         if (write) {
             defs[pc] = *write;
@@ -594,7 +594,12 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             // and weak elements in place (generic_store_result) instead of
             // leaving compiled execution. A SystemVerilog file operation
             // writes four-state values only.
-            if (member.vhdl && inst.op == KOp::file
+            // So is every packed result of an invocation at a thread boundary
+            // (invoke_boundary stores them with their masks).
+            if (member.vhdl
+                && (inst.op == KOp::file
+                    || (inst.op == KOp::suspend && inst.x < member.operations().size()
+                        && operation_holds<InvokeSubprogram>(member.operations()[inst.x])))
                 && inst.x < member.operations().size()) {
                 std::vector<WrittenRegister> written;
                 operation_written_registers(member.operations()[inst.x], written);

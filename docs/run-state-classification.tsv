@@ -138,6 +138,8 @@ interp.impl	root_seed	Cfg	configuration from the artifact or command line
 interp.impl	process_random_ordinals	Cfg	configuration from the artifact
 interp.impl	signals	P	signal values, driver contributions, forces and history
 interp.impl	signal_cold	Cfg	signal declarations from the artifact
+interp.impl	subprograms	Cfg	shared subprogram programs from the artifact (gate BF P1)
+interp.impl	subprogram_tables	Cfg	debug tables of the shared subprogram programs, from the artifact (gate BF P1)
 interp.impl	switch_connections	Cfg	configuration from the artifact or command line
 interp.impl	switch_endpoint_adjacency	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	switch_control_adjacency	D	derived tables rebuilt from the artifact or from saved values
@@ -708,8 +710,10 @@ process.cold	interpreter_operations	Prof	profile counters
 process.cold	dynamic_call_stack	P	process cold state
 process.cold	hosted_tier	Cfg	program binding from the artifact
 process.cold	hosted_tier_list	Cfg	program binding from the artifact
+process.cold	invoked_program	S	the subprogram program a suspended process continues in (gate BF P1): null at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
 process.cold	hosted_tier_body	Cfg	program binding from the artifact
 process.cold	hosted_tier_size	Cfg	program binding from the artifact
+process.cold	subprogram_activations	S	the invoking activations of a process suspended inside an invoked subprogram program (gate BF P1): empty at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
 process.dynamic_wait	waiting_process	P	dynamic wait registration
 process.dynamic_wait	process_waiters	P	dynamic wait registration
 process.dynamic_wait	dynamic_sensitivity	P	dynamic wait registration
@@ -1190,6 +1194,17 @@ kernel.impl	split_programs_	D	derived from the artifact or rebuilt after restore
 kernel.impl	nettype_pending_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	nettype_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue against a parallel batch
+kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
+kernel.impl	subprogram_interface_widths_	D	static: interface register widths of each shared program, from the plan
+kernel.impl	subprogram_container_defaults_	D	static: default container values of each shared program, from the artifact types
+kernel.impl	subprogram_returned_	W	set on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included (Activation::restore): false at rest
+kernel.impl	subprogram_depth_	W	incremented on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included: 0 at rest
+kernel.impl	subprogram_suspends_	D	static: whether each shared program may suspend its invoker, from the plan
+kernel.impl	parked_activations_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (no parked subprogram activation; gate BF P1)
+kernel.impl	free_parked_activations_	D	free slots of parked_activations_, which is empty at every save point (checked): a restored run starts both empty
+kernel.impl	member_interpreted_steps_	Prof	operation-tier step counts (operation_tier_due): a restored run counts afresh; results do not depend on them
+kernel.impl	profile_pc_steps_	Prof	FSIM_PROFILE_KERNEL counters
+kernel.impl	operation_tier_threshold_	Cfg	FSIM_KERNEL_TIER_THRESHOLD from the same environment
 kernel.member	process	D	static member structure from the artifact
 kernel.member	kind	D	static member structure from the artifact
 kernel.member	vhdl	D	static member structure from the artifact
@@ -1269,6 +1284,11 @@ kernel.member	debug_hit	D	static member structure from the artifact
 kernel.member	debug_defined	W	debugger scratch of the member being stepped
 kernel.member	debug_defined_pc	W	debugger scratch of the member being stepped
 kernel.member	retired_partition	D	plan structure: set when a member leaves its partition, rebuilt with the plan
+kernel.member	subprogram	D	static member structure from the artifact (the shared program it runs)
+kernel.member	subprogram_active	W	set on entry to an activation and restored on every exit, a suspension included (Activation::restore): false at rest
+kernel.member	kernel_dynamic_lent	W	set for one run of reference operations (HeldContainerLoan) and cleared at its end: false at rest
+kernel.member	reference_containers	D	static: the plan's reference-format registers
+kernel.member	resident_thread	D	run_state_io spills every resident stack first (spill_resident_stack): no_slot in the saved and the restored state
 kernel.partition	members	D	partition structure from the artifact
 kernel.partition	level	D	partition structure from the artifact
 kernel.partition	program	D	partition structure from the artifact
@@ -1373,6 +1393,9 @@ kernel.thread	stack	P	kernel thread state
 kernel.thread	last_point	P	last debug point passed; saved with the thread
 kernel.thread	debug_process	P	debugger process number of a fork child; saved with the thread
 kernel.thread	order	P	kernel thread state
+kernel.thread	parked_activation	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (gate BF P1)
+kernel.thread	awaited_activation	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (gate BF P1)
+kernel.thread	stack_resident	D	run_state_io spills every resident stack first, so the saved stack is the thread's whole call stack; false after a restore
 kernel.fork_group	parent	P	kernel fork group
 kernel.fork_group	join	P	kernel fork group
 kernel.fork_group	remaining	P	kernel fork group

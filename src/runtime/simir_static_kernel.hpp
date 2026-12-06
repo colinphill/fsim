@@ -970,6 +970,15 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
                 mark(write->target);
             }
         }
+        // A shared subprogram program's container copies share the values
+        // with its reference-format registers (gate BF P1).
+        if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind == SubprogramRegisterKind::container) {
+                    mark(copy.caller);
+                }
+            }
+        }
         if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
             bind != nullptr && host_object(bind->object)) {
             mark(bind->destination);
@@ -1121,6 +1130,13 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             // A static method or DPI function call (IEEE 1800-2023 8.10,
             // 35.5) through the application's services; its body may touch
             // any signal, which the planner's publish-all mode covers.
+            return true;
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>
+            || std::is_same_v<T, ReturnSubprogram>) {
+            // A shared subprogram program's invocation and end (gate BF
+            // P1), as for a VHDL thread: the planner checks the program the
+            // invocation names (StaticKernel::invoke_subprogram).
+            (void)value;
             return true;
         } else {
             return std::is_same_v<T, WaitFor>
@@ -1451,6 +1467,13 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             return value.domain == SignalUpdateDomain::systemverilog_active;
         } else if constexpr (std::is_same_v<T, Halt>) {
             return !value.program_exit;
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>
+            || std::is_same_v<T, ReturnSubprogram>) {
+            // A shared subprogram program's invocation and end (gate BF
+            // P1): the planner checks the program the invocation names
+            // (StaticKernel::invoke_subprogram).
+            (void)value;
+            return true;
         } else if constexpr (std::is_same_v<T, SystemVerilogMath>) {
             // `now` (IEEE 1076-2019 16.3): the time query.
             return value.function >= SystemVerilogMathFunction::Time;

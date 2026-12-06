@@ -8,6 +8,8 @@
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <cxxabi.h>
+#include <typeinfo>
 #include <iostream>
 #include <algorithm>
 #include <cctype>
@@ -1420,8 +1422,30 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
     const auto candidates = indexed == concurrent_process_template_index_.end()
         ? std::span<const std::size_t> { }
         : std::span<const std::size_t> { indexed->second };
+    // The census reason of the last candidate that did not replay.
+    using Reason = TemplateCensusReason;
+    Reason lookup_reason = candidates.empty()
+        ? Reason::lookup_no_entry : Reason::lookup_none;
     for (const auto candidate : candidates) {
         const auto& cached = concurrent_process_templates_[candidate];
+        if (lowering_census_enabled_) {
+            lookup_reason = cached.callable_invocation_before
+                    != invocation_before
+                ? Reason::lookup_invocation_identity
+                : (cached.exact
+                        ? (iteration_invariant
+                                ? !same_overlay_except_hierarchy(cached.overlay,
+                                    specialized.specialization())
+                                : cached.overlay
+                                    != specialized.specialization())
+                        : !scalar
+                            || !same_concurrent_scalar_actuals(
+                                cached.overlay, specialized.specialization(),
+                                iteration_invariant))
+                ? (cached.exact ? Reason::lookup_exact_overlay
+                                : Reason::lookup_scalar_actuals)
+                : Reason::lookup_key_other;
+        }
         if (cached.unit != owner.id || cached.statement != statement
             || cached.process_source != process_source
             || cached.generate_relative_discriminator != discriminator
@@ -1461,8 +1485,10 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             signal_remap.emplace(original, *actual);
         }
         if (!compatible) {
+            lookup_reason = Reason::lookup_formals;
             continue;
         }
+        lookup_reason = Reason::lookup_replay;
         const auto remap_replay = [&]<typename ProcessRecord>(
                                       ProcessRecord replay,
                                       const std::string& cached_name)
@@ -1487,7 +1513,10 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             }
             // The cached template's operations all passed
             // remap_concurrent_operation (same hierarchy and formals) when
-            // it was stored; only signal operands and debug scopes change.
+            // it was stored, or are the instance-independent ones
+            // collect_formals admits (shaped values, VHDL check reports,
+            // package subprogram invocations); only signal operands and
+            // debug scopes change.
             if (!remap_template_operations(replay.operations, signal_remap,
                     cached_name, replay.name,
                     [](const auto& value) {
@@ -1558,6 +1587,7 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         if (!lowerer.advance_hir_callable_invocation_identity(
                 invocation_before,
                 cached.callable_invocation_after)) {
+            lookup_reason = Reason::lookup_advance_invocation;
             continue;
         }
         record_lowering_census(process_source
@@ -1572,6 +1602,7 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
 
     record_lowering_census(process_source
         ? vhdl_process_template_misses_ : concurrent_template_misses_);
+    record_template_reason(process_source.has_value(), lookup_reason);
     const auto diagnostics_before = diagnostics_.size();
     const bool measure = lowering_census_enabled_;
     const auto started = measure
@@ -1587,11 +1618,42 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             : concurrent_template_lower_cpu_ns_;
         lower_cpu_ns += static_cast<std::uint64_t>(elapsed->count());
     }
+    if (lowering_census_enabled_) {
+        const auto reason = !lowered ? std::optional { Reason::store_not_lowered }
+            : diagnostics_.size() != diagnostics_before
+            ? std::optional { Reason::store_diagnostics }
+            : lowerer.has_generated_processes()
+            ? std::optional { Reason::store_generated_processes }
+            : lowerer.hir_instance_path_uses() != instance_path_uses_before
+            ? std::optional { Reason::store_instance_path }
+            : lowered->string_register_count != 0U
+            ? std::optional { Reason::store_string_registers }
+            : !lowered->startup_writable_container_object_ids.empty()
+            ? std::optional { Reason::store_startup_container_objects }
+            : !lowered->static_trigger_regions.empty()
+            ? std::optional { Reason::store_trigger_regions }
+            : invocation_after < invocation_before
+            ? std::optional { Reason::store_invocation_identity }
+            : (process_source
+                  && (lowered->static_sensitivity.empty()
+                      || !lowered->debug_string_locals.empty()
+                      || !lowered->debug_container_locals.empty()
+                      || lowered->switch_source || lowered->switch_target
+                      || lowered->switch_control))
+            ? std::optional { Reason::store_process_shape }
+            : std::nullopt;
+        if (reason) {
+            record_template_reason(process_source.has_value(), *reason);
+        }
+    }
     if (!lowered || diagnostics_.size() != diagnostics_before
         || lowerer.has_generated_processes()
         || lowerer.hir_instance_path_uses() != instance_path_uses_before
         || lowered->string_register_count != 0U
-        || lowered->container_register_count != 0U
+        // Container registers are the process's own (their types travel in
+        // the record); an operation that names a container object or
+        // anything else per instance fails collect_formals below.
+        || !lowered->startup_writable_container_object_ids.empty()
         || !lowered->static_trigger_regions.empty()
         || invocation_after < invocation_before
         || (process_source
@@ -1628,6 +1690,9 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 });
     };
     std::map<SignalId, SignalId> formal_signals;
+    // FSIM_PROFILE_PHASES census: why an exact entry refused an operation.
+    std::optional<Reason> refused_reason;
+    std::optional<Operation> refused_operation;
     std::vector<std::pair<semantic::DeclarationId, SignalId>> formals;
     std::vector<bool> read_only_roles;
     // The signals an entry rebinds, and whether every operation, sensitivity
@@ -1703,9 +1768,46 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                     || operation_holds<CallableFramePop>(operation))) {
                 return false;
             }
+            if (operation_holds<VhdlShaped>(operation)
+                || operation_holds<CopyContainerRegister>(operation)) {
+                // Shaped values and copies between the process's own
+                // container registers: registers and a ContainerType
+                // value, no signal, object or path (gate BF budget 0).
+                continue;
+            }
+            if (operation_holds<Report>(operation)) {
+                // A VHDL run-time check's report: a source location, a
+                // check kind and a message the lowering composes from fixed
+                // text and declaration names, never an instance path.
+                continue;
+            }
+            if (const auto* const invoke
+                = operation_get_if<InvokeSubprogram>(&operation)) {
+                // A package subprogram's program names no instance's
+                // objects (IEEE 1076-2008 4.7, 12.1), so another instance
+                // invoking it means the same body; the invocation's copies
+                // are the process's registers. A program whose key names
+                // an occurrence is that instance's alone. A scalar process
+                // entry takes no calls, as above.
+                if ((process_source && !exact)
+                    || invoke->callee >= design_.subprogram_records_.size()
+                    || !design_.subprogram_records_[invoke->callee]
+                            .instance_independent) {
+                    if (exact && lowering_census_enabled_) {
+                        refused_reason
+                            = Reason::store_instance_subprogram_invocation;
+                    }
+                    return false;
+                }
+                continue;
+            }
             if (!remap_concurrent_operation(
                     operation, formal_signals,
                     lowered->name, lowered->name)) {
+                if (exact && lowering_census_enabled_) {
+                    refused_reason = Reason::store_formals_operation;
+                    refused_operation = operation;
+                }
                 return false;
             }
         }
@@ -1721,6 +1823,30 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
     bool exact = false;
     if (!(scalar && scalar_admissible() && collect_formals(false))) {
         if (!collect_formals(true)) {
+            record_template_reason(process_source.has_value(),
+                refused_reason.value_or(Reason::store_formals));
+            if (refused_operation) {
+                auto& entry = template_refused_operations_[std::tuple {
+                    process_source.has_value(),
+                    operation_group_index(*refused_operation),
+                    operation_alternative_index(*refused_operation) }];
+                if (entry.first.empty()) {
+                    entry.first = visit_operation(
+                        [](const auto& value) {
+                            int status = 0;
+                            char* name = abi::__cxa_demangle(
+                                typeid(value).name(), nullptr, nullptr,
+                                &status);
+                            // The demangled type name whole (gate BE R5).
+                            std::string result = status == 0 && name != nullptr
+                                ? std::string { name }
+                                : std::string { typeid(value).name() };
+                            std::free(name);
+                            return result;
+                        }, *refused_operation);
+                }
+                ++entry.second;
+            }
             return lowered;
         }
         exact = true;

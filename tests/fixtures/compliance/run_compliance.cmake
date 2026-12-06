@@ -4,7 +4,10 @@
 # The fixture's first lines carry its options:
 #
 #   // fsim: top=<top> [std=<standard>] [lang=<language>]
-#   -- fsim: top=<entity(architecture)> [std=2008]
+#   -- fsim: top=<entity(architecture)> [std=2008] [compat=<profile>]
+#
+# optimization=<level> elaborates at that level (--optimization O0..O3);
+# the default is the configuration's.
 #
 # Each bind=<instance>=<target> option becomes a project binding of the
 # workspace configuration script, `fsim::bind add <instance> -target
@@ -41,9 +44,12 @@ file(STRINGS "${FSIM_FIXTURE}" header LIMIT_COUNT 3)
 set(top "")
 set(standard "")
 set(language "")
+set(compatibility "")
 set(before "")
+set(with "")
 set(generics "")
 set(bindings "")
+set(optimization "")
 foreach(line IN LISTS header)
   if(line MATCHES "fsim:(.*)$")
     string(STRIP "${CMAKE_MATCH_1}" options)
@@ -55,6 +61,12 @@ foreach(line IN LISTS header)
         set(standard "${CMAKE_MATCH_1}")
       elseif(option MATCHES "^lang=(.+)$")
         set(language "${CMAKE_MATCH_1}")
+      elseif(option MATCHES "^compat=(.+)$")
+        # A VHDL compatibility option (--vhdl-compatibility).
+        set(compatibility "${CMAKE_MATCH_1}")
+      elseif(option MATCHES "^optimization=(O[0-3])$")
+        # The optimization level elaborate builds at (--optimization).
+        set(optimization --optimization "${CMAKE_MATCH_1}")
       elseif(option MATCHES "^generic=(.+)$")
         # A top-level generic override passed to elaborate as --generic.
         list(APPEND generics --generic "${CMAKE_MATCH_1}")
@@ -62,6 +74,10 @@ foreach(line IN LISTS header)
         # A project binding (fsim::bind) retargeting one instance path.
         string(APPEND bindings
           "fsim::bind add ${CMAKE_MATCH_1} -target ${CMAKE_MATCH_2}\n")
+      elseif(option MATCHES "^with=(.+)$")
+        # A source compiled into the same library in the same invocation,
+        # ahead of the fixture (its units are analyzed in this compile).
+        set(with "${CMAKE_MATCH_1}")
       elseif(option MATCHES "^before=(.+)$")
         # A source compiled into the same library first, for example to
         # exercise re-analysis of a unit it defines.
@@ -84,8 +100,12 @@ file(COPY_FILE "${FSIM_FIXTURE}" "${workspace}/${fixture_file}")
 if(NOT bindings STREQUAL "")
   file(WRITE "${workspace}/fsim.tcl" "${bindings}")
 endif()
+get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)
+if(NOT with STREQUAL "")
+  string(REGEX REPLACE "\\.in$" "" with_file "${with}")
+  file(COPY_FILE "${fixture_directory}/${with}" "${workspace}/${with_file}")
+endif()
 if(NOT before STREQUAL "")
-  get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)
   string(REGEX REPLACE "\\.in$" "" before_file "${before}")
   file(COPY_FILE "${fixture_directory}/${before}" "${workspace}/${before_file}")
 endif()
@@ -96,6 +116,12 @@ if(NOT language STREQUAL "")
 endif()
 if(NOT standard STREQUAL "")
   list(APPEND compile_args --standard "${standard}")
+endif()
+if(NOT compatibility STREQUAL "")
+  list(APPEND compile_args --vhdl-compatibility "${compatibility}")
+endif()
+if(NOT with STREQUAL "")
+  list(APPEND compile_args "${with_file}")
 endif()
 list(APPEND compile_args "${fixture_file}")
 
@@ -121,7 +147,8 @@ if(NOT before STREQUAL "")
   run_step(compile-before ${before_args})
 endif()
 run_step(compile ${compile_args})
-run_step(elaborate elaborate -q --no-aot --top "${top}" ${generics})
+run_step(elaborate elaborate -q --no-aot --top "${top}" ${optimization}
+  ${generics})
 # A report an elaboration-time evaluation issues (a signal's initial value,
 # IEEE 1076-2008 14.4.2.5) prints in the elaborate step.
 set(elaborate_output "${step_output}")

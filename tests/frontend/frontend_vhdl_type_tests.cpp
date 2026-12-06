@@ -865,8 +865,13 @@ end package;
               std::ranges::count_if(
                   rejected.diagnostics, [](const Diagnostic &diagnostic) {
                     return diagnostic.code == "FSIM-FE-VHSTD-003";
-                  }) >= 6,
+                  }) >= 3,
           "VHDL-2019 protected type updates stay isolated from VHDL-2008");
+  // The parser rejects the generic interface, the private variable and the
+  // method alias; the method parameters (file Source, access Pointer) are
+  // checked on their resolved types at analysis (IEEE 1076-2008 5.6.2,
+  // FSIM-ELAB-VHPROTECTED-026; fixture vhdl2008_protected_method_parameters),
+  // and a parameter of a protected type (Peer) is legal in VHDL-2008.
 
   const auto legacy_private = parse_text(
       "vhdl2008-private-name.vhd",

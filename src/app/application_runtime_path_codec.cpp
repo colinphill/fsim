@@ -671,6 +671,7 @@ bool visit_runtime_paths(StateType& state, Callback&& callback)
         state.systemverilog_interface_handles, state.hierarchical_reads,
         state.uses_simulation_control, state.class_container_types,
         state.process_random_ordinals, state.class_static_storage_names,
+        state.subprograms,
     };
 }
 

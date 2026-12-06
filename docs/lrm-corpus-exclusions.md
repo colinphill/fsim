@@ -14,7 +14,7 @@ Exclusions never count as closures.
 | verilator | 63 | 300 |
 | ivtest | 7 | 324 |
 | vests | 6 | 0 |
-| nvc | 230 | 0 |
+| nvc | 229 | 0 |
 | vhdl-compliance | 9 | 0 |
 
 ## sv-tests
@@ -898,7 +898,6 @@ Exclusions never count as closures.
 | `issue550` | not run | nvc-specific test kind relaxed |
 | `issue571` | not run | nvc-specific test kind relaxed |
 | `issue586` | not run | nvc-specific test kind shell |
-| `issue589` | not run | declares an access parameter on a protected method, which needs VHDL-2019 (IEEE 1076-2019 5.6.2); the test runs as VHDL-2000 |
 | `issue612` | not run | binds a foreign subprogram with nvc's single-token VHPIDIRECT form and calling convention; IEEE 1076-2019 20.2.4.3 defines VHPIDIRECT with an object library and execution specifier |
 | `issue646` | not run | nvc-specific test kind relaxed |
 | `issue677` | not run | uses UNAFFECTED in a sequential signal assignment, which needs VHDL-2008 (IEEE 1076-2008 10.5.2.1); the test runs as VHDL-1993 |

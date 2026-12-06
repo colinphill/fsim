@@ -4,7 +4,30 @@
 
 namespace fsim::runtime::simir {
 
+namespace {
+
+// Whether any bit of `words` below `width` is set (a Logic4 value's planes
+// keep no bits above its width, but the last word is masked regardless).
+[[nodiscard]] bool any_bit_below(const std::span<const std::uint64_t> words,
+                                 const std::size_t width) {
+  const auto full = width / 64U;
+  for (std::size_t word = 0; word < full && word < words.size(); ++word) {
+    if (words[word] != 0U) {
+      return true;
+    }
+  }
+  const auto rest = width % 64U;
+  return rest != 0U && full < words.size()
+      && (words[full] & ((std::uint64_t{1} << rest) - 1U)) != 0U;
+}
+
+}  // namespace
+
 [[nodiscard]] bool has_unknown(const PackedLogic4& value) {
+  // A Logic4 bit is X or Z exactly when its bval bit is set.
+  if (!value.is_logic9()) {
+    return any_bit_below(value.bval_words(), value.width());
+  }
   for (std::size_t index = 0; index < value.width(); ++index) {
     const auto bit = value.get(index);
     if (bit == Logic4::x || bit == Logic4::z) {
@@ -15,6 +38,23 @@ namespace fsim::runtime::simir {
 }
 
 [[nodiscard]] bool is_zero(const PackedLogic4& value) {
+  // A Logic4 bit is 1 exactly when its aval bit is set and its bval bit
+  // clear.
+  if (!value.is_logic9()) {
+    const auto aval = value.aval_words();
+    const auto bval = value.bval_words();
+    const auto width = value.width();
+    for (std::size_t word = 0; word * 64U < width && word < aval.size(); ++word) {
+      auto ones = aval[word] & ~(word < bval.size() ? bval[word] : 0U);
+      if (width - word * 64U < 64U) {
+        ones &= (std::uint64_t{1} << (width - word * 64U)) - 1U;
+      }
+      if (ones != 0U) {
+        return false;
+      }
+    }
+    return true;
+  }
   for (std::size_t index = 0; index < value.width(); ++index) {
     if (value.get(index) == Logic4::one) {
       return false;
@@ -828,13 +868,17 @@ void check_integer_range(
         "VHDL integer operand contains an unknown or "
         "high-impedance value");
   }
+  // One message per check whichever lowering reports it (Q-BF-10): the
+  // length and range forms of the shaped and captured-subtype checks.
   if (*value < lower || *value > upper) {
     throw RunTimeCheckError(check,
         check == RunTimeCheck::index_range
-            ? "VHDL index is outside the index range of its prefix"
+            ? std::string { "VHDL index is outside the index range of its prefix" }
         : check == RunTimeCheck::length
-            ? "VHDL value length does not match the length of its target"
-            : "VHDL integer subtype range check failed");
+            ? std::string { "VHDL array length does not match its target's length" }
+            : "VHDL value outside of the INTEGER subtype range "
+                + std::to_string(lower) + " to " + std::to_string(upper)
+                + " (value " + std::to_string(*value) + ")");
   }
 }
 

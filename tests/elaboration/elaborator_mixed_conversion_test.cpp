@@ -367,7 +367,7 @@ endmodule
     (void)range_interpreter->run();
   } catch (const fsim::runtime::simir::InterpreterError& error) {
     rejected_range = std::string_view{error.what()}.find(
-        "integer subtype range check failed") != std::string_view::npos;
+        "value outside of the INTEGER subtype range") != std::string_view::npos;
   }
   assert(rejected_range);
 

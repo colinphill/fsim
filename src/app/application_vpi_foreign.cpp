@@ -13116,8 +13116,8 @@ private:
         }
         // The slots of the program's call-result table, not its debug
         // locals (owner decision 2026-11-07).
-        const auto& locals
-            = simulation_.process_program(frame.design_process).call_results;
+        const auto& locals = simulation_.frame_program(
+            frame.design_process, frame.program).call_results;
         for (std::size_t index = 0U; index < locals.size(); ++index) {
             const auto& slot_frame = locals[index].frame;
             if (slot_frame.role != runtime::simir::DebugFrameRole::result
@@ -13131,14 +13131,14 @@ private:
                 if (locals[index].storage == DebugLocalStorage::string) {
                     value.kind = Value::Kind::string;
                     value.text = simulation_.read_process_call_result_string(
-                        owner->process, index);
+                        owner->process, index, frame.program);
                 } else if (locals[index].storage
                     == DebugLocalStorage::container) {
                     container = simulation_.read_process_call_result_container(
-                        owner->process, index);
+                        owner->process, index, frame.program);
                 } else {
                     value.bits = simulation_.read_process_call_result(
-                        owner->process, index);
+                        owner->process, index, frame.program);
                     if (support::systemverilog_real_family(
                             locals[index].systemverilog_builtin)) {
                         value.kind = Value::Kind::real;
@@ -13171,8 +13171,8 @@ private:
     // position like a user function's.
     void record_system_call_value(const runtime::simir::ExecutionPoint& point)
     {
-        const auto& locals
-            = simulation_.process_program(point.design_process).call_results;
+        const auto& locals = simulation_.frame_program(
+            point.design_process, point.frame_program).call_results;
         for (std::size_t index = 0U; index < locals.size(); ++index) {
             if (!runtime::simir::is_system_call_value_slot(locals[index])
                 || locals[index].source.line != point.source.line
@@ -13182,8 +13182,8 @@ private:
             }
             try {
                 Value value;
-                value.bits
-                    = simulation_.read_process_call_result(point.process, index);
+                value.bits = simulation_.read_process_call_result(
+                    point.process, index, point.frame_program);
                 value.is_signed = frame_variable_signed(locals[index]);
                 auto& slot = call_results_[{ point.source.line,
                     point.source.column }];
@@ -13216,10 +13216,7 @@ private:
     {
         if (!system_value_sites_built_) {
             system_value_sites_built_ = true;
-            for (const auto& occurrence : simulation_.design_ir().processes()) {
-                const auto& program = simulation_.process_program(
-                    static_cast<runtime::simir::ProcessId>(
-                        occurrence.runtime_index));
+            const auto note = [&](const runtime::simir::Process& program) {
                 for (const auto& local : program.call_results) {
                     if (runtime::simir::is_system_call_value_slot(local)) {
                         system_value_sites_.insert_or_assign(
@@ -13229,6 +13226,17 @@ private:
                                 frame_variable_signed(local) });
                     }
                 }
+            };
+            for (const auto& occurrence : simulation_.design_ir().processes()) {
+                note(simulation_.process_program(
+                    static_cast<runtime::simir::ProcessId>(
+                        occurrence.runtime_index)));
+            }
+            // The calls a shared subprogram program makes (gate BF P1).
+            for (std::size_t program = 0U;
+                 program < simulation_.subprogram_program_count(); ++program) {
+                note(simulation_.frame_program(0U,
+                    { static_cast<runtime::simir::SubprogramId>(program), 0U }));
             }
         }
         const auto line = statement_model_->property(node, vpiLineNo);
@@ -13825,7 +13833,8 @@ private:
         }
         try {
             const auto value = simulation_.read_process_container_local(
-                owner->process, variable->local);
+                owner->process, variable->local,
+                frame_variable_program(*variable));
             if (static_cast<std::uint64_t>(index)
                 >= runtime::simir::container_element_count(value)) {
                 return 0U;
@@ -13866,6 +13875,15 @@ private:
         return frames_->frame(variable.frame) != nullptr ? &variable : nullptr;
     }
 
+    // The program and activation of a frame variable's frame (gate BF P1).
+    [[nodiscard]] runtime::simir::DebugFrameProgram frame_variable_program(
+        const FrameVariable& variable) const
+    {
+        const auto* const frame = frames_->frame(variable.frame);
+        return frame != nullptr ? frame->program
+                                : runtime::simir::DebugFrameProgram { };
+    }
+
     [[nodiscard]] const runtime::simir::DebugLocal* frame_variable_local(
         const FrameVariable& variable) const
     {
@@ -13877,7 +13895,7 @@ private:
             return nullptr;
         }
         const auto& locals
-            = simulation_.process_program(frame->design_process).debug_locals;
+            = simulation_.frame_program(frame->design_process, frame->program).debug_locals;
         return variable.local < locals.size() ? &locals[variable.local]
                                               : nullptr;
     }
@@ -13889,7 +13907,7 @@ private:
         if (frame == nullptr || variable.storage != FrameStorage::string) {
             return nullptr;
         }
-        const auto& locals = simulation_.process_program(frame->design_process)
+        const auto& locals = simulation_.frame_program(frame->design_process, frame->program)
                                  .debug_string_locals;
         return variable.local < locals.size() ? &locals[variable.local]
                                               : nullptr;
@@ -13902,7 +13920,7 @@ private:
         if (frame == nullptr || variable.storage != FrameStorage::container) {
             return nullptr;
         }
-        const auto& locals = simulation_.process_program(frame->design_process)
+        const auto& locals = simulation_.frame_program(frame->design_process, frame->program)
                                  .debug_container_locals;
         return variable.local < locals.size() ? &locals[variable.local]
                                               : nullptr;
@@ -13966,7 +13984,7 @@ private:
         if (owner == nullptr) {
             return std::nullopt;
         }
-        const auto& program = simulation_.process_program(frame.design_process);
+        const auto& program = simulation_.frame_program(frame.design_process, frame.program);
         for (const auto& binding : program.call_frames.locals) {
             if (!binding.receiver || binding.frame_table
                 || binding.declaration + 1U != frame.callee_declaration
@@ -13983,7 +14001,7 @@ private:
             variable.local = binding.index;
             try {
                 const auto value = simulation_.read_process_local(owner->process,
-                    binding.index, frame_variable_newer(variable));
+                    binding.index, frame_variable_newer(variable), frame.program);
                 if (value.width() == 0U || value.low_word().bval != 0U
                     || value.low_word().aval == 0U) {
                     return std::nullopt;
@@ -14098,7 +14116,7 @@ private:
         if (const auto serial = host_frame_serial(frame)) {
             return host_frame_automatics(frame, *serial, scope_name);
         }
-        const auto& program = simulation_.process_program(frame.design_process);
+        const auto& program = simulation_.frame_program(frame.design_process, frame.program);
         bool own_pass { true };
         const auto consider = [&](const runtime::simir::DebugFrameLocal& owner,
                                   const runtime::simir::SourceLocation& source,
@@ -14231,7 +14249,10 @@ private:
                 if (const auto* const later = frames_->frame(serial);
                     later != nullptr
                     && later->callee_declaration == frame->callee_declaration
-                    && later->lowering == frame->lowering) {
+                    && later->lowering == frame->lowering
+                    // (Each activation of a shared program has registers
+                    // of its own: gate BF P1.)
+                    && later->program == frame->program) {
                     ++newer;
                 }
             }
@@ -14259,8 +14280,9 @@ private:
             return std::nullopt;
         }
         try {
-            return simulation_.read_process_local(
-                owner->process, variable.local, frame_variable_newer(variable));
+            return simulation_.read_process_local(owner->process,
+                variable.local, frame_variable_newer(variable),
+                frame_variable_program(variable));
         } catch (const std::exception&) {
             return std::nullopt;
         }
@@ -14310,7 +14332,8 @@ private:
                 value.kind = Value::Kind::string;
                 value.text = simulation_.read_process_string_local(
                     owner->process, variable.local,
-                    frame_variable_newer(variable));
+                    frame_variable_newer(variable),
+                    frame_variable_program(variable));
                 return value;
             }
             const auto* const local = frame_variable_local(variable);
@@ -14318,8 +14341,9 @@ private:
                 || variable.class_handle) {
                 return std::nullopt;
             }
-            value.bits = simulation_.read_process_local(
-                owner->process, variable.local, frame_variable_newer(variable));
+            value.bits = simulation_.read_process_local(owner->process,
+                variable.local, frame_variable_newer(variable),
+                frame_variable_program(variable));
             value.is_signed = frame_variable_signed(*local);
             return value;
         } catch (const std::exception&) {
@@ -14352,6 +14376,14 @@ private:
         if (const auto serial = host_frame_of(*variable)) {
             return put_host_frame_variable(*variable, *serial, input, result);
         }
+        if (frame->program.subprogram) {
+            // A put to a variable of a shared subprogram program's frame
+            // (gate BF P1) is not supported yet.
+            error_message_ = "vpi_put_value: the variable belongs to a frame "
+                             "of a shared subprogram program";
+            error_ = true;
+            return FSIM_VPI_STATUS_INVALID_ARGUMENT;
+        }
         const auto newer = frame_variable_newer(*variable);
         try {
             // An element of an event array: the event object the array's
@@ -14359,7 +14391,8 @@ private:
             // waiter).
             if (variable->element) {
                 const auto elements = simulation_.read_process_container_local(
-                    owner->process, variable->local);
+                    owner->process, variable->local,
+                    frame_variable_program(*variable));
                 if (*variable->element
                     >= runtime::simir::container_element_count(elements)) {
                     return FSIM_VPI_STATUS_NOT_FOUND;
@@ -14398,7 +14431,8 @@ private:
             // event object its register holds.
             if (local != nullptr && frame_variable_event(*variable)) {
                 const auto event = simulation_.read_process_local(
-                    owner->process, variable->local, newer);
+                    owner->process, variable->local, newer,
+                    frame_variable_program(*variable));
                 if (event.width() != 64U
                     || !simulation_.trigger_dynamic_event(
                         event.low_word().aval)) {
@@ -14647,7 +14681,8 @@ private:
                         : succeed(result, 0U,
                               simulation_
                                   .read_process_string_local(
-                                      owner->process, variable->local)
+                                      owner->process, variable->local, 0U,
+                                      frame_variable_program(*variable))
                                   .size());
                 } catch (const std::exception&) {
                     return succeed(result, 0U, undefined);
@@ -23390,13 +23425,17 @@ private:
                     != runtime::simir::ContainerElementKind::Packed
                 && local->type.element_kind
                     != runtime::simir::ContainerElementKind::Scalar)
-            || frame_variable_newer(*variable) != 0U) {
+            || frame_variable_newer(*variable) != 0U
+            // (A shared subprogram program's frame takes no array put yet:
+            // gate BF P1.)
+            || frame_variable_program(*variable).subprogram) {
             return std::nullopt;
         }
         try {
             FrameSection section;
             section.container = simulation_.read_process_container_local(
-                owner->process, variable->local);
+                owner->process, variable->local,
+                frame_variable_program(*variable));
             section.process = owner->process;
             section.local = variable->local;
             section.start = static_cast<std::size_t>(arguments.indexes[0]);

@@ -526,8 +526,24 @@ void audit_processes(const Impl& impl, const Findings& findings)
 {
     for (ProcessId id = 0U; id < impl.processes.size(); ++id) {
         const auto* const state = impl.processes.full_state_if_present(id);
-        if (state == nullptr || !state->executor || state->halted
-            || state->killed) {
+        if (state == nullptr || state->halted || state->killed) {
+            continue;
+        }
+        // A process suspended inside a subprogram program it invoked (a
+        // VHDL procedure's wait: IEEE 1076-2008 10.2; gate BF P1) continues
+        // in the invoked program, which the image does not name yet: the
+        // save is refused rather than resuming the process elsewhere. The
+        // reference interpreter runs it (no alternate executor).
+        FSIM_RS_IDLE("process.cold", subprogram_activations);
+        FSIM_RS_IDLE("process.cold", invoked_program);
+        if (!state->cold().subprogram_activations.empty()
+            || state->cold().invoked_program != nullptr) {
+            findings.add("FSIM-SAVE-0011: process " + std::to_string(id)
+                + " is suspended inside an invoked subprogram program, which "
+                  "the run-state image does not describe");
+            return;
+        }
+        if (!state->executor) {
             continue;
         }
         // IEEE 1800-2023 D.9: $save keeps the whole state of the simulation

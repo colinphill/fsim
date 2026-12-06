@@ -1559,6 +1559,12 @@ struct CompiledBody {
         std::uint32_t pairs { };
         std::uint32_t register_begin { };
         std::uint32_t register_end { };
+        /// The frame operation's SimIR position.
+        std::uint32_t pc { };
+        /// Its registers held as reference values (wide_registers, no
+        /// chunks): frame_wide entries the runtime's part saves.
+        std::uint32_t wide_begin { };
+        std::uint32_t wide_end { };
     };
     struct FrameItem {
         std::uint32_t index { };
@@ -1566,6 +1572,9 @@ struct CompiledBody {
         std::uint32_t offset { };
     };
     std::vector<FrameSave> frame_saves;
+    /// Register-file indices of FrameSave's wide range; bit 31 marks one
+    /// a pop keeps (the call's result).
+    std::vector<std::uint32_t> frame_wide;
     std::vector<FrameItem> frame_items;
     std::vector<std::uint32_t> frame_registers;
     /// Behavioral bodies: instructions a thread may start at (operation 0,

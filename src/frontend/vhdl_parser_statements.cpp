@@ -1215,6 +1215,7 @@ std::optional<Statement> VhdlParser::parse_assignment(bool concurrent) {
   }
 
   Statement statement;
+  bool unaffected_alternative = false;
   statement.kind = StatementKind::Assignment;
   statement.assignment_kind = kind;
   statement.target = std::move(target);
@@ -1313,30 +1314,24 @@ std::optional<Statement> VhdlParser::parse_assignment(bool concurrent) {
     statement = parse_conditional_signal_assignment(std::move(statement));
   } else {
     statement.value = parse_conditional_assignment_value();
-    // `unaffected` as an alternative of a conditional variable assignment
-    // leaves the variable's value as it is (IEEE 1076-2019 10.6.3): it
-    // reads back the target.
-    {
-      std::vector<Expression*> pending{&statement.value};
-      while (!pending.empty()) {
-        auto* expression = pending.back();
-        pending.pop_back();
-        if (expression->kind != ExpressionKind::Call
-            || expression->text != "?:") {
-          continue;
-        }
-        for (std::size_t index = 1U; index < expression->operands.size();
-             ++index) {
-          auto& alternative = expression->operands[index];
-          if (alternative.kind == ExpressionKind::Identifier
-              && vhdl_name(alternative.text) == "unaffected") {
-            const auto span = alternative.span;
-            alternative = statement.target;
-            alternative.span = span;
-          } else {
-            pending.push_back(&alternative);
-          }
-        }
+    // A conditional variable assignment some alternative of which is
+    // `unaffected` (written, IEEE 1076-2019 9.1, or implied by a missing
+    // final else, 1076-2008 10.6.3) becomes its equivalent if statement
+    // below, once the statement is complete.
+    for (const auto* node = &statement.value;
+         node->kind == ExpressionKind::Conditional;
+         node = &node->operands.back()) {
+      const auto unaffected = [&](const Expression& alternative) {
+        return alternative.kind == ExpressionKind::Identifier
+            && vhdl_name(alternative.text) == "unaffected";
+      };
+      if (node->operands.size() == 2U || unaffected(node->operands[1])
+          || (node->operands.size() == 3U && unaffected(node->operands[2]))) {
+        unaffected_alternative = true;
+        break;
+      }
+      if (node->operands.size() != 3U) {
+        break;
       }
     }
     diagnose_misplaced_vhdl_delay_mechanism();
@@ -1347,6 +1342,54 @@ std::optional<Statement> VhdlParser::parse_assignment(bool concurrent) {
   expect(TokenKind::Semicolon, "';' after assignment",
          "FSIM-VHDL-PARSE-029");
   statement.span = span_from(start, previous());
+  // The equivalent if statement of a conditional variable assignment
+  // (IEEE 1076-2008 10.6.3): each alternative assigns the target only when
+  // its condition is the first to hold; an `unaffected` alternative
+  // (1076-2019 9.1, 10.6.2.1) is a null statement, so the target is neither
+  // evaluated nor assigned there.
+  if (unaffected_alternative) {
+    const auto is_unaffected = [&](const Expression& alternative) {
+      return alternative.kind == ExpressionKind::Identifier
+          && vhdl_name(alternative.text) == "unaffected";
+    };
+    const auto assigning = [&](Expression value) {
+      Statement assignment = statement;
+      assignment.value = std::move(value);
+      return assignment;
+    };
+    std::vector<Expression*> arms;
+    for (auto* node = &statement.value;
+         node->kind == ExpressionKind::Conditional;
+         node = &node->operands.back()) {
+      arms.push_back(node);
+      if (node->operands.size() != 3U) {
+        break;
+      }
+    }
+    std::optional<Statement> tail;
+    if (arms.back()->operands.size() == 3U
+        && !is_unaffected(arms.back()->operands[2])) {
+      tail = assigning(std::move(arms.back()->operands[2]));
+    }
+    for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
+      Statement conditional;
+      conditional.kind = StatementKind::If;
+      // One conditional assignment (VHPI vhpiVarAssignStmtK, one
+      // coverage assignment chain), not if statements of the source.
+      conditional.vhdl_conditional_assignment = true;
+      conditional.condition = std::move((*arm)->operands[0]);
+      if (!is_unaffected((*arm)->operands[1])) {
+        conditional.statements.push_back(
+            assigning(std::move((*arm)->operands[1])));
+      }
+      if (tail) {
+        conditional.else_statements.push_back(std::move(*tail));
+      }
+      conditional.span = statement.span;
+      tail = std::move(conditional);
+    }
+    return std::move(*tail);
+  }
   // A guarded target is assigned only by a guarded concurrent assignment,
   // and an aggregate target names only guarded or only unguarded signals
   // (IEEE 1076-2008 11.6).
@@ -1811,12 +1854,27 @@ Expression VhdlParser::parse_conditional_assignment_value() {
         "replace the assignment with a sequential if statement");
     const auto begin_span = when_true.span;
     auto condition = parse_expression();
-    expect_keyword("else", true, "FSIM-VHDL-PARSE-115");
+    // The final `else` is optional (IEEE 1076-2008 10.6.3
+    // conditional_expressions; 1076-2019 9.1 conditional_or_unaffected_
+    // expression): without it the last alternative keeps only its
+    // condition and value (an implicit `unaffected`); parse_assignment
+    // turns the assignment into its equivalent if statement.
+    if (!match_keyword("else", true)) {
+        const auto span = cover(begin_span, condition.span);
+        Expression conditional {
+            ExpressionKind::Conditional,
+            "when",
+            { std::move(condition), std::move(when_true) },
+            span
+        };
+        conditional.vhdl_not_a_name = true;
+        return conditional;
+    }
     auto when_false = parse_conditional_assignment_value();
     const auto span = cover(begin_span, when_false.span);
     Expression conditional {
-        ExpressionKind::Call,
-        "?:",
+        ExpressionKind::Conditional,
+        "when",
         { std::move(condition),
             std::move(when_true),
             std::move(when_false) },

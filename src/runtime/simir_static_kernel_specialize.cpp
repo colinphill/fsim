@@ -2112,6 +2112,7 @@ void Interpreter::Impl::StaticKernel::pin_member(const std::uint32_t index)
         member.partition = no_slot;
     }
     if (compiled) {
+        spill_resident_stack(index);
         member.compiled = std::move(compiled);
         member.frames_elided = member.compiled->frame_stack_base == 0U;
         detach_native_unit(member.native);

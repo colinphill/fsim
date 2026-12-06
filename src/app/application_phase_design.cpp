@@ -1674,6 +1674,17 @@ void warn_changed_snapshot_settings(
 namespace fsim::app::application_detail {
 namespace {
 
+/// The tier a design is built and run at for the -O level `requested`:
+/// unoptimized (O0) or optimized, which O1 to O3 all select and every
+/// identity records as O2 (the design metadata holds O0 or O2).
+[[nodiscard]] project::Optimization built_optimization(
+    const project::Optimization requested) noexcept
+{
+    return requested == project::Optimization::o0
+        ? project::Optimization::o0
+        : project::Optimization::o2;
+}
+
 /// Loads a design artifact for a simulation (or the ahead-of-time build of
 /// one). Its checksums and producing build already match, so derived state
 /// it carries is adopted; the interpreter built from it validates every
@@ -1750,7 +1761,7 @@ int elaborate_built_workspace(
         if (!reloaded) {
             return 1;
         }
-        reloaded->optimization = config.build.optimization;
+        reloaded->optimization = built_optimization(config.build.optimization);
         elaboration::detail::ElaboratedDesignProcessAccess::adopt_region_graph(
             reloaded->design, std::move(region_graph), region_graph_key);
         if (invocation.cache_directory) {
@@ -1841,7 +1852,7 @@ static int handle_simulate_impl(
     // Native lowering is a simulation-time choice. The design artifact keeps
     // the elaborated HDL state, while an explicit standalone -O selection
     // must govern the JIT pipeline and native-cache identity for this run.
-    built->optimization = config.build.optimization;
+    built->optimization = built_optimization(config.build.optimization);
     if (invocation.cache_directory) {
         built->cache_path = *invocation.cache_directory;
     }

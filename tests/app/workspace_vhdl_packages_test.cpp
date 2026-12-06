@@ -709,12 +709,20 @@ void test_workspace_compile_environment_isolation(const std::filesystem::path& d
 package legacy_values is
   constant base : integer := 17;
 end package;
-context legacy_context is
-  library work;
-  use work.legacy_values.all;
-end context;
 entity legacy_entity is end entity;
 )");
+    // A VHDL-2008 context declaration names its library, never WORK (IEEE
+    // 1076-2008 13.3): it and its package are in library LEGACY_CONTEXTS.
+    compile_source("legacy_context.vhd", "vhdl", "2008", R"(
+package legacy_context_values is
+  constant base : integer := 17;
+end package;
+context legacy_context is
+  library legacy_contexts;
+  use legacy_contexts.legacy_context_values.all;
+end context;
+)",
+        true, "legacy_contexts");
     compile_source("shared_values.sv", "systemverilog", "2017", R"(
 package shared_values;
   parameter int base = 5;
@@ -753,7 +761,8 @@ end entity;
     const auto family = compile_source("family.vhd", "vhdl", "2019", R"(
 use work.legacy_values.all;
 entity family_package is end entity;
-context work.legacy_context;
+library legacy_contexts;
+context legacy_contexts.legacy_context;
 entity family_context is end entity;
 architecture family_architecture of legacy_entity is
 begin
@@ -1151,7 +1160,9 @@ void test_enumeration_subtype_checks(const std::filesystem::path& directory)
         for (const std::string engine : { "v4", "interpreter" }) {
             const auto simulated = run({ "fsim", "simulate", "--engine", engine });
             const bool reached = simulated.second.find("SUBTYPE-REACHED") != std::string::npos;
-            const bool failed = simulated.second.find("subtype range check failed") != std::string::npos;
+            // The subtype check's message (Q-BF-10): the range form of the
+            // subtype's base type (STD_ULOGIC literals, CHARACTER positions).
+            const bool failed = simulated.second.find("VHDL value outside of the") != std::string::npos;
             if (reached != passes || failed == passes) {
                 std::cerr << top << ' ' << engine << ": " << simulated.second;
             }

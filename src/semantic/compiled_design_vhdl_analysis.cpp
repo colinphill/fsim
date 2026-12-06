@@ -187,6 +187,20 @@ public:
                 continue;
             }
             check_homographs(unit);
+            // 6.6.3: a nonobject alias of an enumeration or physical type
+            // declares its implicit aliases once its name is resolved, so
+            // the names after it see them (Regions::declare_type_alias).
+            std::unordered_map<const vhdl::Name*, std::size_t> alias_targets;
+            if (const auto* const items = design_.vhdl_unit_items(unit.id)) {
+                const auto& declarations = design_.vhdl_hir.declarations();
+                for (const auto position : items->declarations) {
+                    const auto& declaration = declarations[position];
+                    if (declaration.form == vhdl::DeclarationForm::alias
+                        && declaration.alias_target) {
+                        alias_targets.emplace(&*declaration.alias_target, position);
+                    }
+                }
+            }
             std::vector<StatementId> unresolved_loops;
             visit_names(design_.vhdl_hir, unit,
                 [&](const NameSite& site) {
@@ -194,6 +208,11 @@ public:
                     // names have in the template (4.9; gate BD2 E3).
                     if (!regions_.instance_copy(site.scope)) {
                         resolve(site);
+                        if (const auto found = alias_targets.find(site.name);
+                            found != alias_targets.end()) {
+                            regions_.declare_type_alias(
+                                design_.vhdl_hir.declarations()[found->second]);
+                        }
                     }
                 },
                 unresolved_loops, &move_scope);
@@ -412,6 +431,26 @@ public:
             bool viewed { };
         };
         std::unordered_map<std::uint32_t, BlockPortPart> block_port_parts;
+        // An indexed name of a multidimensional array object keeps the call
+        // form (`m(i, j)`, 8.4; complete_written_forms keeps integer
+        // indices so): its stored name denotes the object, never a
+        // subprogram.
+        const auto multidimensional_indexed_name = [&](const vhdl::Expression& e) {
+            if (e.kind != vhdl::ExpressionKind::call
+                || e.marker != support::ExpressionMarker::none || e.operands.size() < 2U
+                || attribute_call(e) || !e.referenced_name || !e.referenced_name->analyzed
+                || !e.referenced_name->selected || e.referenced_name->selected_parts != 0U
+                || std::ranges::any_of(e.argument_names,
+                    [](const std::string& argument) { return !argument.empty(); })) {
+                return false;
+            }
+            const auto* const object = hir.find_declaration(*e.referenced_name->selected);
+            using Form = vhdl::DeclarationForm;
+            return object != nullptr && !object->callable
+                && (object->form == Form::variable || object->form == Form::signal
+                    || object->form == Form::constant || object->form == Form::generic_constant
+                    || object->form == Form::port || object->form == Form::alias);
+        };
         // The name (an alias's initializer or a block port's actual) of the
         // part a name denotes, through whole-object aliases without a
         // subtype indication; none when it denotes none or when the alias
@@ -447,7 +486,8 @@ public:
                             || root->kind == vhdl::ExpressionKind::index
                             || root->kind == vhdl::ExpressionKind::slice
                             || (root->kind == vhdl::ExpressionKind::call
-                                && root->marker == support::ExpressionMarker::vhdl_member));
+                                && root->marker == support::ExpressionMarker::vhdl_member)
+                            || multidimensional_indexed_name(*root));
                     return static_name && (!viewed || whole_name) ? alias->initializer
                                                                   : std::nullopt;
                 }
@@ -1116,6 +1156,37 @@ public:
     /// variable (`sv.get`, whose name's stored object is the variable), is
     /// evaluated during the elaboration of a declarative item; VHDL-1993
     /// (12.3) has no such rule. Reports FSIM-VHDL-ELAB-001.
+    /// A shared variable of no protected type declared in a unit compiled
+    /// with the legacy-unprotected-shared-variable compatibility option
+    /// (the option's token in the unit's comma-separated profile).
+    [[nodiscard]] bool legacy_unprotected_shared(const vhdl::Declaration& declaration) const
+    {
+        if (!declaration.subtype) {
+            return false;
+        }
+        const auto* const type = base_definition(declaration.subtype->type_mark.target);
+        if (type == nullptr || type->form == vhdl::TypeForm::protected_type) {
+            return false;
+        }
+        const auto* const unit = regions_.unit_of(declaration.scope);
+        if (unit == nullptr) {
+            return false;
+        }
+        constexpr std::string_view option { "legacy-unprotected-shared-variable" };
+        std::string_view profile { unit->compatibility_profile };
+        while (!profile.empty()) {
+            const auto comma = profile.find(',');
+            if (profile.substr(0U, comma) == option) {
+                return true;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            profile.remove_prefix(comma + 1U);
+        }
+        return false;
+    }
+
     void check_elaboration_signal_reads(const std::vector<UnitId>& units)
     {
         std::unordered_set<std::uint32_t> reported;
@@ -1138,7 +1209,14 @@ public:
                         : ElaborationRead::none;
                 }
                 if (declaration.form == Form::variable && declaration.shared) {
-                    return ElaborationRead::shared_variable;
+                    // A legacy unprotected shared variable of a unit that
+                    // selected legacy-unprotected-shared-variable keeps the
+                    // VHDL-1993 rules (12.3 has no shared-variable read
+                    // rule): elaboration reads its initial value (owner
+                    // 12-04). A protected one is read only by its methods.
+                    return legacy_unprotected_shared(declaration)
+                        ? ElaborationRead::none
+                        : ElaborationRead::shared_variable;
                 }
                 // An object alias denotes its aliased object (6.6.2).
                 if (declaration.form != Form::alias || !declaration.alias_target
@@ -5133,6 +5211,7 @@ private:
         const bool was_quiet = quiet_;
         quiet_ = quiet_ || written_at.repeated;
         resolve_site(written_at);
+        denote_aliased_type(written_at);
         derive_mark_target(written_at);
         note_library_named_mark(written_at);
         quiet_ = was_quiet;
@@ -5165,6 +5244,57 @@ private:
         if (regions_.library_visible(parts.front(), scope, regions_.begin(mark.source))) {
             library_named_marks_->push_back(*written_at.declaration);
         }
+    }
+
+    /// A name that denotes a nonobject alias of a type or subtype (`alias T
+    /// is P.T;`, a whole named entity: no subtype indication, no signature)
+    /// denotes the type or subtype itself (6.6.3: the alias designator
+    /// denotes the named entity), so the stored result is that declaration
+    /// (or its STD.STANDARD row) and every reader (a subtype indication's
+    /// model type, a qualified expression, an attribute prefix) takes the
+    /// type from it; an alias of an alias is followed to the type.
+    void denote_aliased_type(const NameSite& written_at)
+    {
+        auto* const name = written_at.name;
+        if (name == nullptr || !name->analyzed || name->selected_parts != 0U || !name->selected) {
+            return;
+        }
+        const vhdl::Name* denoted = name;
+        for (std::size_t depth = 0U; depth < 64U && denoted->selected; ++depth) {
+            const auto* const declaration = design_.vhdl_hir.find_declaration(*denoted->selected);
+            if (declaration == nullptr || declaration->form != vhdl::DeclarationForm::alias
+                || declaration->subtype || declaration->alias_signature
+                || !declaration->alias_target || !declaration->alias_target->analyzed
+                || declaration->alias_target->selected_parts != 0U) {
+                break;
+            }
+            denoted = &*declaration->alias_target;
+        }
+        if (denoted == name) {
+            return;
+        }
+        // A STD.STANDARD row aliased without a signature is a type, a
+        // subtype or an attribute (6.6.3 requires a signature for a
+        // subprogram or a literal): the row is the entity either way.
+        if (denoted->standard == support::StandardDeclaration::none) {
+            const auto* const target = denoted->selected
+                ? design_.vhdl_hir.find_declaration(*denoted->selected)
+                : nullptr;
+            if (target == nullptr
+                || (target->form != vhdl::DeclarationForm::type
+                    && target->form != vhdl::DeclarationForm::subtype)) {
+                return;
+            }
+        }
+        // The alias in `overloads` (the result's one element) is the
+        // aliased declaration too; a STANDARD row has no declaration.
+        const auto alias = *name->selected;
+        std::erase_if(name->overloads, [&](const DeclarationId id) {
+            return id == alias && !denoted->selected;
+        });
+        std::ranges::replace(name->overloads, alias, denoted->selected.value_or(alias));
+        name->selected = denoted->selected;
+        name->standard = denoted->standard;
     }
 
     /// A subtype indication has one answer, its written type mark as
@@ -5200,6 +5330,17 @@ private:
             if (mark.standard != support::StandardDeclaration::none) {
                 indication->provided_type
                     = provided_type_of(mark.standard).value_or(vhdl::ProvidedType::none);
+                // STRING, BIT_VECTOR, BOOLEAN_VECTOR, INTEGER_VECTOR,
+                // REAL_VECTOR and TIME_VECTOR (16.3) by the row the mark
+                // denotes: the frontend's identity, found by the spelling's
+                // visibility before analysis, is not the denotation (a
+                // context reference, 13.4, hides nothing from it).
+                if (const auto stored = CompiledDesignResolver { design_, UnitId { } }
+                        .stored_vhdl_type_identity(mark, written_at.scope);
+                    stored && !stored->type
+                    && stored->builtin_type != vhdl::BuiltinTypeIdentity::none) {
+                    indication->builtin_type = stored->builtin_type;
+                }
             }
             // Every edition mixes (owner 11-23, rule 3): VHDL-1987 CHARACTER
             // has the 128 characters NUL to DEL (1076-1987 14.2), a subtype of

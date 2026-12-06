@@ -478,6 +478,31 @@ DesignUnit VhdlParser::parse_context_declaration(const Token& start)
     while (!at_end() && !keyword("end", 0, true)) {
         if (any_keyword({ "library", "use", "context" }, true)) {
             if (auto item = parse_context_item()) {
+                // 13.3: no library clause of a context declaration defines
+                // the library logical name WORK, and no selected name of a
+                // use clause or context reference in it has WORK as its
+                // prefix (an extended identifier \work\ is another name,
+                // 15.4.3).
+                for (const auto& selected : item->selected_names) {
+                    const auto parts
+                        = support::split_vhdl_selected_name(selected);
+                    const bool library_clause = item->kind
+                        == VhdlContextItemKind::LibraryClause;
+                    if (!parts.empty() && (library_clause || parts.size() > 1U)
+                        && support::equal_ignoring_ascii_case(parts.front(), "work")) {
+                        diagnostics_.push_back(Diagnostic {
+                            DiagnosticSeverity::Error, "FSIM-VHDL-PARSE-304",
+                            library_clause
+                                ? "a library clause in a context declaration "
+                                  "defines the library logical name WORK "
+                                  "(IEEE 1076-2008 13.3)"
+                                : "a selected name in a context declaration has "
+                                  "the library logical name WORK as its prefix "
+                                  "(IEEE 1076-2008 13.3)",
+                            item->span, { } });
+                        break;
+                    }
+                }
                 unit.vhdl_context.push_back(std::move(*item));
             }
             continue;

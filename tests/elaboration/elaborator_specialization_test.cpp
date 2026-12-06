@@ -1251,8 +1251,8 @@ end package constants;
         "package_base_context.vhd",
         R"(
 context package_base_context is
-  library work;
-  use work.constants.all;
+  library support;
+  use support.constants.all;
 end context package_base_context;
 )",
         fsim::frontend::Language::Vhdl2008);
@@ -1260,19 +1260,22 @@ end context package_base_context;
         "package_context.vhd",
         R"(
 context package_context is
-  context work.package_base_context;
+  library support;
+  context support.package_base_context;
 end context package_context;
 )",
         fsim::frontend::Language::Vhdl2008);
     const auto package_user_source = fsim::frontend::parse_text(
         "package_user.vhd",
         R"(
-context work.package_context;
+library support;
+context support.package_context;
 entity package_user is
   port (observed : out bit_vector(width - 1 downto 0));
 end entity package_user;
 
-context work.package_context;
+library support;
+context support.package_context;
 architecture rtl of package_user is
   subtype context_word_t is bit_vector(width - 1 downto 0);
   pure function natural_to_bit_vector(value : natural) return context_word_t is
@@ -1306,6 +1309,8 @@ end architecture rtl;
         package_design.units.end(),
         package_source.design.units.begin(),
         package_source.design.units.end());
+    // The packages in WORK, for the selected-name users below.
+    const auto work_package_design = package_design;
     package_design.units.insert(
         package_design.units.end(),
         package_base_context.design.units.begin(),
@@ -1318,6 +1323,15 @@ end architecture rtl;
         package_design.units.end(),
         package_user_source.design.units.begin(),
         package_user_source.design.units.end());
+    // A context declaration names no library as WORK (IEEE 1076-2008
+    // 13.3): the packages and contexts are in library SUPPORT, which the
+    // contexts and their user name (13.2).
+    for (auto& unit : package_design.units) {
+        if (unit.kind == fsim::frontend::UnitKind::VhdlPackage
+            || unit.kind == fsim::frontend::UnitKind::VhdlContext) {
+            unit.library = "support";
+        }
+    }
     const auto package_elaborated = compile_and_elaborate(
         package_design,
         "vhdl:work.package_user(rtl)");
@@ -1373,56 +1387,6 @@ end architecture rtl;
             .to_msb_string()
         == "0111");
 
-    auto cross_library_context_design = package_design;
-    for (auto& unit : cross_library_context_design.units) {
-        if (unit.kind
-                == fsim::frontend::UnitKind::VhdlPackage
-            || unit.kind
-                == fsim::frontend::UnitKind::VhdlContext) {
-            unit.library = "support";
-            continue;
-        }
-        // The moved context is named through library SUPPORT, which a
-        // library clause makes visible (IEEE 1076-2019 13.2).
-        for (std::size_t index { }; index < unit.vhdl_context.size(); ++index) {
-            bool moved = false;
-            for (auto& selected_name : unit.vhdl_context[index].selected_names) {
-                if (selected_name == "work.package_context") {
-                    selected_name = "support.package_context";
-                    moved = true;
-                }
-            }
-            if (moved) {
-                fsim::frontend::VhdlContextItem library;
-                library.kind = fsim::frontend::VhdlContextItemKind::LibraryClause;
-                library.selected_names = { "support" };
-                library.span = unit.vhdl_context[index].span;
-                library.span.end = library.span.begin;
-                unit.vhdl_context.insert(
-                    unit.vhdl_context.begin() + static_cast<std::ptrdiff_t>(index),
-                    std::move(library));
-                ++index;
-            }
-        }
-    }
-    const auto cross_library_context_elaborated = compile_and_elaborate(
-        cross_library_context_design,
-        "vhdl:work.package_user(rtl)");
-    assert(cross_library_context_elaborated.ok());
-    const auto cross_library_context_observed = cross_library_context_elaborated.design->find_signal(
-        "observed");
-    assert(cross_library_context_observed);
-    auto cross_library_context_interpreter = cross_library_context_elaborated.design
-                                                 ->create_interpreter();
-    assert(
-        cross_library_context_interpreter->run().status
-        == fsim::runtime::RunStatus::completed);
-    assert(
-        cross_library_context_interpreter
-            ->signal_value(*cross_library_context_observed)
-            .to_msb_string()
-        == "0111");
-
     const auto selected_package_user = fsim::frontend::parse_text(
         "selected_package_user.vhd",
         R"(
@@ -1459,7 +1423,7 @@ end architecture rtl;
 )",
         fsim::frontend::Language::Vhdl2008);
     assert(selected_package_user.ok());
-    auto selected_package_design = package_design;
+    auto selected_package_design = work_package_design;
     selected_package_design.units.insert(
         selected_package_design.units.end(),
         selected_package_user.design.units.begin(),
@@ -1521,7 +1485,7 @@ end architecture rtl;
 )",
         fsim::frontend::Language::Vhdl2008);
     assert(invalid_selected_package_user.ok());
-    auto invalid_selected_package_design = package_design;
+    auto invalid_selected_package_design = work_package_design;
     invalid_selected_package_design.units.insert(
         invalid_selected_package_design.units.end(),
         invalid_selected_package_user.design.units.begin(),
@@ -1686,12 +1650,15 @@ end architecture rtl;
         "invalid_contexts.vhd",
         R"(
 context first_context is
-  context work.second_context;
+  library support;
+  context support.second_context;
 end context first_context;
 context second_context is
-  context work.first_context;
+  library support;
+  context support.first_context;
 end context second_context;
-context work.first_context;
+library support;
+context support.first_context;
 entity invalid_context_user is
 end entity invalid_context_user;
 architecture rtl of invalid_context_user is
@@ -1700,8 +1667,16 @@ end architecture rtl;
 )",
         fsim::frontend::Language::Vhdl2008);
     assert(invalid_contexts.ok());
+    // The contexts name each other through library SUPPORT, never WORK
+    // (IEEE 1076-2008 13.3).
+    auto invalid_contexts_design = invalid_contexts.design;
+    for (auto& unit : invalid_contexts_design.units) {
+        if (unit.kind == fsim::frontend::UnitKind::VhdlContext) {
+            unit.library = "support";
+        }
+    }
     const auto invalid_context_result = compile_and_elaborate(
-        invalid_contexts.design,
+        invalid_contexts_design,
         "vhdl:work.invalid_context_user(rtl)");
     assert(!invalid_context_result.ok());
     assert(has_diagnostic(

@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_array_length_formal_runtime std=2008
--- fsim-expect-text: VHDL value length does not match the length of its target
+-- fsim-expect-text: does not match its target's length
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 9.4.3, 10.6.2.1: the length of an unconstrained formal is
 -- not static, so the assignment of the 3-element actual to the

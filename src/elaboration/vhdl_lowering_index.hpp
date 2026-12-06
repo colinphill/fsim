@@ -4,6 +4,7 @@
 // HIR) that a hierarchy builder shares with the lowerers it creates.
 #pragma once
 
+#include "fsim/elaboration/callable_key.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 
@@ -30,7 +31,7 @@ struct HirCallableBodyRecording;
 class HirCallableBodyStore final {
 public:
     [[nodiscard]] std::shared_ptr<const HirCallableBodyRecording> find(
-        const std::string& key) const
+        const CallableKey& key) const
     {
         const std::lock_guard lock { mutex_ };
         const auto found = bodies_.find(key);
@@ -38,17 +39,16 @@ public:
     }
 
     /// Keeps `body` unless `key` already has one. A module function's body
-    /// ("module-function|" keys) is recorded under its instance path: no
-    /// other instance's lowering can look it up, so
+    /// is recorded under its module instance (`instance`, none for a package
+    /// function's): no other instance's lowering can look it up, so
     /// release_instance_bodies drops it once the instance is lowered.
-    void record(const std::string& key,
+    void record(const CallableKey& key,
         std::shared_ptr<const HirCallableBodyRecording> body,
-        const std::string& instance)
+        const std::optional<std::string>& instance)
     {
         const std::lock_guard lock { mutex_ };
-        if (bodies_.emplace(key, std::move(body)).second
-            && key.starts_with("module-function|")) {
-            instance_bodies_[instance].push_back(key);
+        if (bodies_.emplace(key, std::move(body)).second && instance) {
+            instance_bodies_[*instance].push_back(key);
         }
     }
 
@@ -67,10 +67,10 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::unordered_map<std::string,
-        std::shared_ptr<const HirCallableBodyRecording>>
+    std::unordered_map<CallableKey,
+        std::shared_ptr<const HirCallableBodyRecording>, CallableKeyHash>
         bodies_;
-    std::unordered_map<std::string, std::vector<std::string>> instance_bodies_;
+    std::unordered_map<std::string, std::vector<CallableKey>> instance_bodies_;
 };
 
 /// Facts about one revision of the design's VHDL HIR, each derived on first

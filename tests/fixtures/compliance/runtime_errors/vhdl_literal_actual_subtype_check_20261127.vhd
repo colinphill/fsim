@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_literal_actual_subtype_check_20261127 std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: value outside of the INTEGER subtype range
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 14.4.2.1, 5.2.1, 10.6.2.1: the bounds of the subtype b are
 -- evaluated when its declaration is elaborated, from the formal hi; the

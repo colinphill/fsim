@@ -1277,6 +1277,113 @@ end architecture;
             invalid_pure_result,
             "FSIM-ELAB-VHPROTECTED-022"));
 
+    // IEEE 1076-2008 5.6.2: a method's formal parameter is neither of an
+    // access or file type nor has an access subelement, and a function
+    // method does not return one (lifted in 1076-2019). Decided on resolved
+    // types at analysis, so a subtype of an access type and a record with an
+    // access element are caught too.
+    const auto invalid_method_parameters = fsim::frontend::parse_text(
+        "vhdl_invalid_protected_method_parameters.vhd",
+        R"(
+package Method_Parameter_Types is
+  type Int_Ptr is access integer;
+  subtype Same_Ptr is Int_Ptr;
+  type Holder is record
+    Item : Int_Ptr;
+  end record;
+  type Store is protected
+    procedure Put(variable Item : inout Same_Ptr);
+    procedure Keep(constant Item : in Holder);
+    impure function Take return Int_Ptr;
+  end protected Store;
+end package;
+package body Method_Parameter_Types is
+  type Store is protected body
+    variable Cell : Int_Ptr;
+    procedure Put(variable Item : inout Same_Ptr) is
+    begin
+      Cell := Item;
+    end procedure;
+    procedure Keep(constant Item : in Holder) is
+    begin
+      Cell := Item.Item;
+    end procedure;
+    impure function Take return Int_Ptr is
+    begin
+      return Cell;
+    end function;
+  end protected body Store;
+end package body;
+entity Invalid_Method_Parameters is
+end entity;
+use work.Method_Parameter_Types.all;
+architecture rtl of Invalid_Method_Parameters is
+  shared variable Shared_Store : Store;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid_method_parameters.ok());
+    const auto invalid_method_result = compile_and_elaborate(
+        invalid_method_parameters.design,
+        "vhdl:work.invalid_method_parameters(rtl)");
+    assert(!invalid_method_result.ok());
+    assert(std::ranges::count_if(invalid_method_result.diagnostics,
+               [](const auto& diagnostic) {
+                   return diagnostic.code == "FSIM-ELAB-VHPROTECTED-026";
+               })
+        == 3);
+
+    // Not methods (5.6.2): a subprogram declared only in the protected type
+    // body may take an access parameter; and a method may take a parameter
+    // of a protected type, including its own (visible from `is`, 12.3).
+    const auto legal_method_parameters = fsim::frontend::parse_text(
+        "vhdl_legal_protected_method_parameters.vhd",
+        R"(
+package Legal_Method_Parameter_Types is
+  type Int_Ptr is access integer;
+  type Counter is protected
+    procedure Add(N : integer);
+    procedure Merge(variable Other : inout Counter);
+    impure function Get return integer;
+  end protected Counter;
+end package;
+package body Legal_Method_Parameter_Types is
+  type Counter is protected body
+    variable Value : Int_Ptr := new integer'(0);
+    procedure Bump(variable Cell : inout Int_Ptr; N : integer) is
+    begin
+      Cell.all := Cell.all + N;
+    end procedure;
+    procedure Add(N : integer) is
+    begin
+      Bump(Value, N);
+    end procedure;
+    procedure Merge(variable Other : inout Counter) is
+    begin
+      Bump(Value, Other.Get);
+    end procedure;
+    impure function Get return integer is
+    begin
+      return Value.all;
+    end function;
+  end protected body Counter;
+end package body;
+entity Legal_Method_Parameters is
+end entity;
+use work.Legal_Method_Parameter_Types.all;
+architecture rtl of Legal_Method_Parameters is
+  shared variable Left, Right : Counter;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(legal_method_parameters.ok());
+    const auto legal_method_result = compile_and_elaborate(
+        legal_method_parameters.design,
+        "vhdl:work.legal_method_parameters(rtl)");
+    assert(legal_method_result.ok());
+
     const auto invalid_execution = fsim::frontend::parse_text(
         "vhdl_invalid_protected_execution.vhd",
         R"(

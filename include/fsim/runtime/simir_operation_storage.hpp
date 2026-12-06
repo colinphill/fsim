@@ -89,7 +89,7 @@ using SchedulingOperationGroup = OperationGroup<WaitFor, WaitRegion, WaitOn, Wai
 
 using ControlOperationGroup = OperationGroup<Jump, Call, Return,
     CallableFramePush, CallableFramePop, Branch, DebugPoint, Assert, Report,
-    Pause, Stop, Halt>;
+    Pause, Stop, Halt, InvokeSubprogram, ReturnSubprogram>;
 
 using OutputOperationGroup = OperationGroup<Display, FormatDisplay, StringDisplay, StringReport,
     TimeDisplay, MonitorInstall, MonitorControl, TimeFormatControl,
@@ -348,7 +348,7 @@ static_assert(
         + std::variant_size_v<OutputOperationGroup::Storage>
         + std::variant_size_v<ClassOperationGroup::Storage>
         + std::variant_size_v<VitalOperationGroup::Storage>
-    == 207);
+    == 209);
 
 template <typename Alternative>
 [[nodiscard]] Alternative* operation_get_if(Operation* operation) noexcept

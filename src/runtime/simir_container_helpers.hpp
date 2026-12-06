@@ -46,6 +46,13 @@ namespace fsim::runtime::simir {
     if (type.element_kind == ContainerElementKind::Scalar) {
         return PackedLogic4(type.element_width, Logic4::zero);
     }
+    // A VHDL nine-valued element starts at 'U', std_ulogic'LEFT (IEEE
+    // 1076-2019 6.4.2.3, 16.7; ContainerType::logic9_elements).
+    if (type.logic9_elements) {
+        PackedLogic4 value { type.element_width, Logic4::x };
+        value.fill(Logic9::u);
+        return value;
+    }
     return type.two_state
         ? PackedLogic4(type.element_width, Logic4::zero)
         : PackedLogic4 { type.element_width, Logic4::x };

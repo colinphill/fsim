@@ -268,7 +268,11 @@ void write_shaped_record(
     auto& bits = value.elements.front();
     end -= bits.width();
     if (bits.width() != 0U) {
-        bits = packed.extract_bits(end, bits.width());
+        // A nine-valued leaf keeps the Logic9 encoding
+        // (ContainerType::logic9_elements).
+        std::optional<PackedLogic4> promoted;
+        bits = stored_container_element(value.type,
+            packed.extract_bits(end, bits.width()), promoted);
     }
 }
 
@@ -939,8 +943,7 @@ struct NumericOutcome {
         if (vector_width == 0U) {
             if (unresized_remainder) {
                 check_error(id, pc, RunTimeCheck::length,
-                    "VHDL array value length does not match its target's "
-                    "length");
+                    "VHDL array length does not match its target's length");
             }
             return null_result();
         }
@@ -963,7 +966,7 @@ struct NumericOutcome {
         }
         if (unresized_remainder && length > vector_width) {
             check_error(id, pc, RunTimeCheck::length,
-                "VHDL array value length does not match its target's length");
+                "VHDL array length does not match its target's length");
         }
         // RESIZE to the integer's length (the "/" quotient of a longer
         // dividend has the dividend's length already).
@@ -1387,7 +1390,11 @@ void execute_container_operation(const VhdlShaped& operation,
         require_shaped(id, pc, target);
         if (target.elements.front().width() != value.width()) {
             check_error(id, pc, RunTimeCheck::length,
-                "VHDL array value length does not match its target's length");
+                "VHDL array length "
+                    + std::to_string(target.type.element_width == 0U
+                            ? value.width()
+                            : value.width() / target.type.element_width)
+                    + " does not match its target's length");
         }
         target.elements.front() = value;
         break;
@@ -1460,8 +1467,9 @@ void execute_container_operation(const VhdlShaped& operation,
             if (shape_length(source.shape[dimension])
                 != shape_length(target.shape[dimension])) {
                 check_error(id, pc, RunTimeCheck::length,
-                    "VHDL array value length does not match its target's "
-                    "length");
+                    "VHDL array length "
+                        + std::to_string(shape_length(source.shape[dimension]))
+                        + " does not match its target's length");
             }
         }
         target.elements.front() = source.elements.front();

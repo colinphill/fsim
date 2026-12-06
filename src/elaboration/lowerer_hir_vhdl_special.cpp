@@ -1258,10 +1258,19 @@ std::optional<RegisterId> Lowerer::hir_vhdl_protected_call_receiver(
     const auto selected = selected_vhdl_name(call_name);
     if (!selected) {
         // An unprefixed call of a sibling method runs on the calling
-        // method's object (IEEE 1076-2008 5.6.2).
-        return active_hir_callable_
-            ? hir_callable_frames_[*active_hir_callable_]
-                  .vhdl_protected_index
+        // method's object (IEEE 1076-2008 5.6.2), also from a subprogram
+        // declared in that method (12.1): the nearest enclosing frame that
+        // runs on an object.
+        auto method_frame = active_hir_callable_;
+        for (std::size_t depth { }; method_frame
+             && hir_callable_frames_[*method_frame].vhdl_protected_members.empty()
+             && depth < hir_callable_frames_.size();
+             ++depth) {
+            method_frame = hir_enclosing_callable_frame(
+                hir_callable_frames_[*method_frame]);
+        }
+        return method_frame
+            ? hir_callable_frames_[*method_frame].vhdl_protected_index
             : std::nullopt;
     }
     if (hir_vhdl_access_protected_type(scope, selected->object, stored)
@@ -1463,8 +1472,18 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
         const auto* const copy_anchor = copied == nullptr ? nullptr
             : container_objects_.find_storage(vhdl_package_object_key(
                   *object_id, copied->name + ".@protected"));
+        // A package's shared variable not bound in this region yet: its
+        // package is elaborated after the region that names it (14.2).
+        const auto package_object = copy_anchor == nullptr
+                && copied != nullptr && package_protected_object_
+                && copied->form == semantic::vhdl::DeclarationForm::variable
+                && copied->shared
+            ? request_package_protected_object(*object_id)
+            : std::nullopt;
         if (copy_anchor != nullptr) {
             anchor = *copy_anchor;
+        } else if (package_object) {
+            anchor = *package_object;
         } else if (keyed_local != design_.declaration_containers_.end()) {
             anchor = keyed_local->second;
         } else if (storage_key) {
@@ -1691,23 +1710,38 @@ Lowerer::hir_vhdl_protected_call_members(const std::string_view call_name,
         : nullptr;
     if (body == nullptr) {
         // An unprefixed call of a sibling method runs on the active
-        // method's object (IEEE 1076-2008 5.6.2).
-        if (!active_hir_callable_) {
-            return std::nullopt;
-        }
-        const auto& frame = hir_callable_frames_[*active_hir_callable_];
-        if (frame.vhdl_protected_members.empty()) {
-            return std::nullopt;
-        }
+        // method's object (IEEE 1076-2008 5.6.2). So does a call of a
+        // subprogram declared in that method (12.1), whose body reads and
+        // writes the object's private variables (`check_received_instance`
+        // of UVVM generic_sb_pkg's check_received), and a sibling call
+        // from such a subprogram: the nearest enclosing frame that runs on
+        // an object and either is a sibling of the callee or lexically
+        // encloses it.
         const auto* callee = find_vhdl_declaration(
             *specialized_hir_unit_, method);
-        const auto* caller = find_vhdl_declaration(
-            *specialized_hir_unit_, frame.declaration);
-        if (callee == nullptr || caller == nullptr
-            || callee->scope != caller->scope) {
+        if (callee == nullptr || !callee->scope.valid()) {
             return std::nullopt;
         }
-        return frame.vhdl_protected_members;
+        const auto& semantics = specialized_hir_unit_->design().semantics;
+        auto frame_index = active_hir_callable_;
+        for (std::size_t depth { }; frame_index
+             && depth < hir_callable_frames_.size();
+             ++depth) {
+            const auto& frame = hir_callable_frames_[*frame_index];
+            if (!frame.vhdl_protected_members.empty()) {
+                const auto* caller = find_vhdl_declaration(
+                    *specialized_hir_unit_, frame.declaration);
+                if (caller != nullptr
+                    && (callee->scope == caller->scope
+                        || (frame.scope.valid()
+                            && semantic::scope_within(
+                                semantics, callee->scope, frame.scope)))) {
+                    return frame.vhdl_protected_members;
+                }
+            }
+            frame_index = hir_enclosing_callable_frame(frame);
+        }
+        return std::nullopt;
     }
     auto* const lowerer = const_cast<Lowerer*>(this);
     if (const auto* designated = hir_vhdl_access_protected_type(
@@ -2029,6 +2063,10 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
         };
         const auto flag_storage = storage_for(key + ".@opened", 1U, 0U);
         const auto handle_storage = storage_for(key + ".@handle", 32U, 1U);
+        if (package) {
+            hir_vhdl_package_support_objects_.insert(flag_storage);
+            hir_vhdl_package_support_objects_.insert(handle_storage);
+        }
         const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
         const auto flag_container = allocate_container_register(
             design_.container_object_info_[flag_storage].type);
@@ -2251,6 +2289,10 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
                      .first;
     }
     const auto value_storage = stored->second;
+    if (package) {
+        hir_vhdl_package_support_objects_.insert(flag->second);
+        hir_vhdl_package_support_objects_.insert(value_storage);
+    }
     if (design_.container_object_info_[value_storage].type.element_width
         != register_width(value)) {
         hir_local_registers_.erase(declaration_id.value());
@@ -2374,6 +2416,11 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
             type.element_width = static_cast<std::uint32_t>(*width);
             type.two_state = file
                 || is_two_state_domain(vhdl_value_domain(subtype->domain));
+            // A STRING private variable holds a string, as a STRING
+            // variable does (its length is its subtype's, 5.3.2.2).
+            if (!file && subtype->domain == semantic::vhdl::ValueDomain::string) {
+                type.element_kind = ContainerElementKind::String;
+            }
             if (pooled) {
                 type.associative = true;
                 type.index_width = 32U;
@@ -2620,6 +2667,44 @@ void Lowerer::load_hir_vhdl_protected_caches(
             ? hir_effective_vhdl_subtype(*declaration->subtype)
             : std::nullopt;
         const auto width = info.type.element_width;
+        if (info.type.element_kind == ContainerElementKind::String) {
+            // Its initial value, else CHARACTER'LEFT (NUL) in each element
+            // (6.4.2.4).
+            std::optional<StringRegisterId> text;
+            if (declaration != nullptr && declaration->initializer) {
+                // The declared subtype is the context of an aggregate or
+                // concatenation initial value (9.3.3.3), as for a variable.
+                text = lower_hir_string_expression(*declaration->initializer,
+                    declaration->subtype ? &*declaration->subtype : nullptr);
+            } else {
+                text = allocate_string_register();
+                process_.operations.emplace_back(LoadStringConstant {
+                    *text, std::string(width / 8U, '\0') });
+            }
+            if (!text) {
+                report("FSIM-ELAB-VHPROTECTED-011",
+                    "protected private variable '"
+                        + (declaration != nullptr ? declaration->name
+                                                  : std::string { })
+                        + "' has no executable initial value",
+                    declaration != nullptr ? hir_source_span(declaration->source)
+                                           : frontend::SourceSpan { });
+                return;
+            }
+            const auto container = allocate_container_register(info.type);
+            process_.operations.emplace_back(
+                ReadContainerObject { container, member.storage });
+            process_.operations.emplace_back(ContainerStringWrite {
+                container, zero, *text, true, false, false, { }, false });
+            process_.operations.emplace_back(
+                WriteContainerObject { member.storage, container, std::nullopt });
+            // Elaborated in order, its value is visible to the initial
+            // values of the variables declared after it (6.4.2.4, 14.4.2);
+            // the frame binds the members below.
+            hir_local_string_registers_.insert_or_assign(
+                member.declaration.value(), *text);
+            continue;
+        }
         std::optional<RegisterId> value;
         if (declaration != nullptr
             && declaration->form == semantic::vhdl::DeclarationForm::file) {
@@ -2693,6 +2778,12 @@ void Lowerer::load_hir_vhdl_protected_caches(
             ContainerWrite { container, zero, *value, true, false });
         process_.operations.emplace_back(
             WriteContainerObject { member.storage, container, std::nullopt });
+        // Visible to the later initial values (6.4.2.4), as for a string.
+        if (declaration == nullptr
+            || declaration->form != semantic::vhdl::DeclarationForm::file) {
+            hir_local_registers_.insert_or_assign(
+                member.declaration.value(), *value);
+        }
     }
     const auto set = load_integer(1, 1U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
@@ -2720,6 +2811,18 @@ void Lowerer::load_hir_vhdl_protected_caches(
             ? hir_effective_vhdl_subtype(*declaration->subtype)
             : std::nullopt;
         const auto container = allocate_container_register(info.type);
+        if (info.type.element_kind == ContainerElementKind::String) {
+            const auto text = allocate_string_register();
+            process_.operations.emplace_back(
+                ReadContainerObject { container, member.storage });
+            process_.operations.emplace_back(ContainerStringRead {
+                text, container, zero, true, false, false, { } });
+            hir_local_string_registers_.insert_or_assign(
+                member.declaration.value(), text);
+            hir_vhdl_protected_caches_.push_back({ member.declaration,
+                member.storage, container, RegisterId { }, zero, text });
+            continue;
+        }
         const bool file = declaration != nullptr
             && declaration->form == semantic::vhdl::DeclarationForm::file;
         const auto value = allocate_register(info.type.element_width,
@@ -2733,17 +2836,31 @@ void Lowerer::load_hir_vhdl_protected_caches(
             ContainerRead { value, container, zero, true, false });
         hir_local_registers_.insert_or_assign(
             member.declaration.value(), value);
-        hir_vhdl_protected_caches_.push_back(
-            { member.declaration, member.storage, container, value, zero });
+        hir_vhdl_protected_caches_.push_back({ member.declaration,
+            member.storage, container, value, zero, std::nullopt });
     }
 }
 
 void Lowerer::flush_hir_vhdl_protected_caches()
 {
+    flush_hir_vhdl_protected_heaps();
     if (hir_vhdl_protected_caches_.empty()) {
         return;
     }
     for (const auto& cache : hir_vhdl_protected_caches_) {
+        if (cache.text) {
+            const auto current = hir_local_string_registers_.find(
+                cache.declaration.value());
+            const auto text = current != hir_local_string_registers_.end()
+                ? current->second
+                : *cache.text;
+            process_.operations.emplace_back(ContainerStringWrite {
+                cache.container, cache.index, text, true, false, false, { },
+                false });
+            process_.operations.emplace_back(WriteContainerObject {
+                cache.storage, cache.container, std::nullopt });
+            continue;
+        }
         // The method may have rebound the member's local register.
         const auto current = hir_local_registers_.find(
             cache.declaration.value());
@@ -2773,10 +2890,23 @@ RegisterId Lowerer::hir_vhdl_protected_storage_value(const RegisterId value)
 
 void Lowerer::reload_hir_vhdl_protected_caches()
 {
+    reload_hir_vhdl_protected_heaps();
     if (hir_vhdl_protected_caches_.empty()) {
         return;
     }
     for (const auto& cache : hir_vhdl_protected_caches_) {
+        if (cache.text) {
+            const auto current = hir_local_string_registers_.find(
+                cache.declaration.value());
+            const auto text = current != hir_local_string_registers_.end()
+                ? current->second
+                : *cache.text;
+            process_.operations.emplace_back(
+                ReadContainerObject { cache.container, cache.storage });
+            process_.operations.emplace_back(ContainerStringRead {
+                text, cache.container, cache.index, true, false, false, { } });
+            continue;
+        }
         const auto current = hir_local_registers_.find(
             cache.declaration.value());
         const auto value = current != hir_local_registers_.end()

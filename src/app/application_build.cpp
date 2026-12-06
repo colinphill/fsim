@@ -1261,7 +1261,11 @@ std::optional<BuiltProject> build_checked_project(
         key,
         resolution,
         config.build.cache_path,
-        config.build.optimization,
+        // O1 to O3 all build the optimized tier, recorded as O2 (the design
+        // metadata holds O0 or O2).
+        config.build.optimization == project::Optimization::o0
+            ? project::Optimization::o0
+            : project::Optimization::o2,
         std::move(*specialization_cache_keys),
         std::move(systemc_plugins),
         std::move(systemc_hierarchy),

@@ -2244,7 +2244,7 @@ bool Lowerer::emit_hir_vhdl_call_length_check(
         return false;
     }
     process_.operations.emplace_back(Report {
-        "VHDL value length does not match the length of its target",
+        "VHDL array length does not match its target's length",
         runtime::simir::AssertionSeverity::failure,
         runtime_source_location(span),
         runtime::simir::RunTimeCheck::length,
@@ -13664,6 +13664,20 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : ProjectedDelayMode::inertial,
             };
         }
+        // A run-time-length slice of a packed STRING part (`v(i).s(x'RANGE)
+        // := y`, 8.5, 10.6.2.1).
+        if (!signal_assignment && value && target_expression->vhdl != nullptr) {
+            if (const auto lowered
+                = lower_hir_vhdl_packed_string_slice_assignment(
+                    *target, *value, span)) {
+                return *lowered || assignment_rejected(__LINE__);
+            }
+            if (const auto lowered
+                = lower_hir_vhdl_packed_dynamic_slice_assignment(
+                    *target, *value, span)) {
+                return *lowered || assignment_rejected(__LINE__);
+            }
+        }
         if (const auto string_binding = [&] {
                 if (const auto hierarchical = hir_hierarchical_string_binding(*target)) {
                     return hierarchical;
@@ -13707,11 +13721,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 }
                 return true;
             }
-            // An element of a STRING variable held as a runtime string.
+            // An element of a STRING variable held as a runtime string
+            // (`s(r'RANGE)` is a slice, 8.5).
             if (target_expression->vhdl != nullptr
                 && target_expression->vhdl->kind
                     == semantic::vhdl::ExpressionKind::index
                 && target_expression->vhdl->operands.size() == 2U
+                && target_expression->vhdl->interpretation
+                    != semantic::vhdl::Interpretation::slice
                 && hir_target_declaration(
                        target_expression->vhdl->operands.front())
                     == declaration
@@ -13925,11 +13942,18 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (!string_binding->local) {
                     return assignment_rejected(__LINE__);
                 }
+                // A written slice, or `s(r'RANGE)` typing decided is one
+                // (8.5; its bounds are lowered when it executes, below).
                 const bool vhdl_string_slice = vhdl_predefined_string_target
                     && statement->vhdl != nullptr
                     && target_expression->vhdl != nullptr
-                    && target_expression->vhdl->kind
-                        == semantic::vhdl::ExpressionKind::slice;
+                    && (target_expression->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::slice
+                        || (target_expression->vhdl->kind
+                                == semantic::vhdl::ExpressionKind::index
+                            && target_expression->vhdl->operands.size() == 2U
+                            && target_expression->vhdl->interpretation
+                                == semantic::vhdl::Interpretation::slice));
                 if (vhdl_string_slice) {
                     struct StringSliceSelection {
                         std::size_t offset { };
@@ -14298,8 +14322,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 }
                 if (length_mismatch) {
                     process_.operations.emplace_back(Report {
-                        "VHDL value length does not match the length of "
-                        "its target",
+                        "VHDL array length does not match its target's length",
                         runtime::simir::AssertionSeverity::failure,
                         runtime_source_location(span),
                         runtime::simir::RunTimeCheck::length,
@@ -14640,7 +14663,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && vhdl_array_call->dynamic_indices.empty()
             ? std::optional { HirConstantSelection {
                   vhdl_array_call->offset, vhdl_array_call->width } }
+            // A selection within a member of an element selected by a
+            // run-time index is relative to the member: it is applied with
+            // the element's offset below (vhdl_root_dynamic_index).
             : target_is_selected && !vhdl_array_call
+                && !vhdl_root_dynamic_index
             ? hir_root_constant_selection(*target, hir_process_scope_)
             : std::nullopt;
         // Elaboration evaluates the longest static prefix of a signal
@@ -14849,18 +14876,77 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         std::numeric_limits<std::int64_t>::max())) {
                 return assignment_rejected(__LINE__);
             }
-            const auto offset = lower_hir_vhdl_dynamic_element_offset(
+            // A static index or slice of the member (`v(i).f(2 to 4)`)
+            // selects within it (IEEE 1076-2008 8.4, 8.5).
+            auto selected_offset = *member_offset;
+            auto selected_width = *member_width;
+            const auto within = target_is_selected
+                ? hir_constant_element_selection(*target, hir_process_scope_)
+                : std::nullopt;
+            if (within && within->width != 0U
+                && within->offset <= *member_width
+                && within->width <= *member_width - within->offset) {
+                selected_offset += within->offset;
+                selected_width = within->width;
+            }
+            // A slice of the member with bounds known only at run time
+            // (`v(i).f(n to n + 2)`): its length is its bounds' constant
+            // difference, its position within the member is computed when
+            // the assignment executes (8.5, 9.3.3.3).
+            std::optional<DynamicPartIndex> member_slice;
+            if (target_is_selected && slice && !within
+                && target_expression->vhdl != nullptr) {
+                const auto prefix_subtype
+                    = hir_vhdl_expression_subtype(target_operands[0]);
+                const auto slice_element = prefix_subtype
+                    ? hir_vhdl_vector_element_width(*prefix_subtype)
+                    : std::nullopt;
+                const auto length = hir_vhdl_symbolic_slice_length(*target);
+                if (!length || *length == 0U || !slice_element
+                    || *length * *slice_element > *member_width) {
+                    return assignment_rejected(__LINE__);
+                }
+                const auto diagnostics_before = diagnostics_.size();
+                member_slice = lower_hir_vhdl_dynamic_slice(*target,
+                    *member_width, *length * *slice_element);
+                if (!member_slice) {
+                    return diagnostics_.size() != diagnostics_before;
+                }
+                selected_width = member_slice->width;
+            }
+            // The indexed prefix is itself a static part of the object
+            // (`v.bv(i).n`, `w(0).bv(i).n`; IEEE 1076-2008 8.1, 8.3): the
+            // element's offset counts from where that part lies.
+            const auto prefix_offset
+                = hir_vhdl_static_part_offset(root.operands[0]);
+            if (!prefix_offset
+                || selected_offset > std::numeric_limits<std::uint32_t>::max()
+                || *prefix_offset > std::numeric_limits<std::uint32_t>::max()
+                        - selected_offset) {
+                return assignment_rejected(__LINE__);
+            }
+            auto offset = lower_hir_vhdl_dynamic_element_offset(
                 root.operands[0], root.operands[1], *element_width,
-                static_cast<std::uint32_t>(*member_offset));
+                static_cast<std::uint32_t>(*prefix_offset + selected_offset));
             if (!offset) {
                 return assignment_rejected(__LINE__);
+            }
+            if (member_slice) {
+                const auto base = allocate_register(
+                    32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(IntegerBinary {
+                    IntegerBinaryOperator::add, base, member_slice->base,
+                    register_width(*offset) == 32U
+                        ? *offset
+                        : resize_register(*offset, 32U, true) });
+                offset = base;
             }
             dynamic_vhdl_selection = DynamicPartIndex {
                 *offset,
                 static_cast<std::int64_t>(binding->width - 1U),
                 0,
                 0U,
-                static_cast<std::uint32_t>(*member_width),
+                static_cast<std::uint32_t>(selected_width),
                 true,
                 true,
             };
@@ -15008,14 +15094,22 @@ bool Lowerer::lower_hir_statement_unsuspended(
             && hir_expression_width(
                    copy_prefix->vhdl->operands[0], hir_process_scope_)
                 == std::optional { binding->width };
+        // A record element of the object as the prefix (`r.v(i to j)`,
+        // 8.3): its slice's elements lie at the element's static offset.
+        const bool copy_member_prefix = copy_prefix && !copy_element_prefix
+            && vhdl_member && !vhdl_root_dynamic_index && member_offset
+            && member_width && *member_width == *copy_prefix_width
+            && *member_offset + *member_width <= binding->width;
         if (copy_prefix_width
             && ((binding->local && !binding->signal) || copy_signal_target)
-            && !member_offset && !dynamic_vhdl_selection
+            && (!member_offset || copy_member_prefix)
+            && !dynamic_vhdl_selection
             && binding->width != 0U
             && binding->width - 1U
                 <= static_cast<std::size_t>(
                     std::numeric_limits<std::int32_t>::max())
-            && (*copy_prefix_width == binding->width || copy_element_prefix)) {
+            && (*copy_prefix_width == binding->width || copy_element_prefix
+                || copy_member_prefix)) {
             const auto source = specialized_hir_unit_->find_expression(*value);
             const auto prefix = source && source->vhdl != nullptr
                     && source->vhdl->kind
@@ -15037,9 +15131,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 ? lower_hir_vhdl_dynamic_element_offset(
                       copy_prefix->vhdl->operands[0],
                       copy_prefix->vhdl->operands[1], *copy_prefix_width)
+                : value_slice && copy_member_prefix
+                ? std::optional { load_integer(
+                      static_cast<std::int64_t>(*member_offset), 32U,
+                      frontend::ValueDomain::Integer) }
                 : std::nullopt;
             const auto target_slice = value_slice
-                    && (!copy_element_prefix || element_offset)
+                    && (!(copy_element_prefix || copy_member_prefix)
+                        || element_offset)
                 ? lower_hir_vhdl_runtime_slice(*target, *copy_prefix_width)
                 : std::nullopt;
             const auto object_width = binding->width;
@@ -15104,8 +15203,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
         // the driver of each scalar subelement of the slice (10.5.2.2).
         const bool dynamic_slice_signal = binding->signal
             && !binding->local && vhdl_projected_assignment.has_value();
+        // A shared variable is held in signal storage, which a variable
+        // assignment updates at once (10.6.2.1, 6.4.2.4).
+        const bool dynamic_slice_shared_variable = binding->signal
+            && !binding->local && !signal_assignment
+            && !vhdl_projected_assignment.has_value();
         if (vhdl_dynamic_slice && !vhdl_dynamic_slice_width && value
-            && ((binding->local && !binding->signal) || dynamic_slice_signal)
+            && ((binding->local && !binding->signal) || dynamic_slice_signal
+                || dynamic_slice_shared_variable)
             && !dynamic_vhdl_selection && binding->width != 0U
             && binding->width - 1U
                 <= static_cast<std::size_t>(
@@ -15138,7 +15243,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
             const auto* const shaped_value = !others_only
                 ? hir_vhdl_shaped_name(*value)
                 : nullptr;
-            const bool element_source = others_only
+            // A STRING value held as text (a concatenation or call result
+            // of run-time length): character by character (16.3).
+            const bool text_value = !others_only && shaped_value == nullptr
+                && [&] {
+                       const auto subtype = hir_vhdl_expression_subtype(*value);
+                       return subtype
+                           && subtype->domain
+                           == semantic::vhdl::ValueDomain::string;
+                   }();
+            const bool element_source = others_only || text_value
                 || (shaped_value != nullptr
                     && shaped_value->profile.members.empty()
                     && shaped_value->profile.inner.empty()
@@ -15191,8 +15305,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && target_slice->element_width
                     <= std::numeric_limits<std::uint32_t>::max()
                 && (others_only
-                    || shaped_value->profile.element_width
-                        == target_slice->element_width)) {
+                    || (text_value ? target_slice->element_width == 8U
+                                   : shaped_value->profile.element_width
+                                       == target_slice->element_width))) {
                 using runtime::simir::BinaryOperator;
                 const auto local_width = binding->width;
                 // The shaped value's container, length, right bound and
@@ -15200,7 +15315,36 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 std::optional<ContainerRegisterId> source_container;
                 std::optional<RegisterId> source_right;
                 std::optional<RegisterId> source_ascending;
-                if (!others_only) {
+                std::optional<StringRegisterId> source_text;
+                std::optional<RegisterId> source_text_length;
+                if (text_value) {
+                    source_text = lower_hir_string_expression(*value);
+                    if (!source_text) {
+                        return assignment_rejected(__LINE__);
+                    }
+                    source_text_length = allocate_register(
+                        32U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(StringLength {
+                        *source_text_length, *source_text });
+                    const auto same = allocate_register(
+                        1U, frontend::ValueDomain::Bit2);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::case_equal, same,
+                        *source_text_length, target_slice->length });
+                    const auto check = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        same, 0U, 0U, UnknownBranchPolicy::when_false });
+                    const auto mismatch = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    lower_hir_vhdl_statement_failure(
+                        "VHDL array length does not match its target's length",
+                        span, runtime::simir::RunTimeCheck::length);
+                    const auto matched = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations[check] = Branch { same, matched,
+                        mismatch, UnknownBranchPolicy::when_false };
+                } else if (!others_only) {
                     const auto bound
                         = bind_hir_vhdl_shaped(*shaped_value, span);
                     if (!bound) {
@@ -15233,15 +15377,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     const auto mismatch = static_cast<InstructionIndex>(
                         process_.operations.size());
                     lower_hir_vhdl_statement_failure(
-                        "VHDL array value length does not match its "
-                        "assignment target",
+                        "VHDL array length does not match its target's length",
                         span, runtime::simir::RunTimeCheck::length);
                     const auto matched = static_cast<InstructionIndex>(
                         process_.operations.size());
                     process_.operations[check] = Branch { same, matched,
                         mismatch, UnknownBranchPolicy::when_false };
                 }
-                const auto local_domain = dynamic_slice_signal
+                const auto local_domain
+                    = dynamic_slice_signal || dynamic_slice_shared_variable
                     ? binding->domain
                     : register_domain(*binding->local);
                 const auto counter = allocate_register(
@@ -15270,6 +15414,30 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (others_only) {
                     element = lower_hir_expression(
                         others->value, target_slice->element_width);
+                } else if (text_value) {
+                    // The target's element `counter` counts from the slice's
+                    // right element; the text's characters count from its
+                    // left, from 0: the matching one (by position,
+                    // 10.6.2.1) is length - 1 - counter.
+                    const auto last = allocate_register(
+                        32U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::subtract_signed, last,
+                        *source_text_length,
+                        load_integer(1, 32U, frontend::ValueDomain::Integer) });
+                    const auto character_index = allocate_register(
+                        32U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::subtract_signed, character_index,
+                        last, counter });
+                    const auto code = allocate_register(
+                        32U, frontend::ValueDomain::Bit2);
+                    process_.operations.emplace_back(StringIndex {
+                        code, *source_text, character_index, true });
+                    element = allocate_register(
+                        8U, frontend::ValueDomain::Bit2);
+                    process_.operations.emplace_back(
+                        Extract { *element, code, 0U, 8U });
                 } else {
                     // The target's element `counter` counts from the slice's
                     // right element (target_slice->base), so the value's
@@ -15357,6 +15525,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             vhdl_projected_assignment->rejection,
                             vhdl_projected_assignment->mode,
                         });
+                } else if (dynamic_slice_shared_variable) {
+                    process_.operations.emplace_back(
+                        WriteBlockingDynamicPartSlice {
+                            *binding->signal, stored, part });
                 } else {
                     process_.operations.emplace_back(DynamicPartInsert {
                         *binding->local, *binding->local, stored, part });
@@ -15404,9 +15576,19 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (!within) {
                     return diagnostics_.size() != diagnostics_before;
                 }
+                // The indexed prefix may be a static part of the object
+                // (`r.a(i)(j to j + 1)`, 8.1): offsets count from it.
+                const auto prefix_offset = hir_vhdl_static_part_offset(
+                    element->vhdl->operands[0]);
+                if (!prefix_offset
+                    || *prefix_offset
+                        > std::numeric_limits<std::uint32_t>::max()) {
+                    return assignment_rejected(__LINE__);
+                }
                 const auto offset = lower_hir_vhdl_dynamic_element_offset(
                     element->vhdl->operands[0], element->vhdl->operands[1],
-                    *element_width);
+                    *element_width,
+                    static_cast<std::uint32_t>(*prefix_offset));
                 if (!offset) {
                     return assignment_rejected(__LINE__);
                 }
@@ -15511,6 +15693,28 @@ bool Lowerer::lower_hir_statement_unsuspended(
             || *assignment_width
                 > std::numeric_limits<std::uint32_t>::max()) {
             trace_assignment_failure("assignment-width");
+            if (elaboration_detail::trace_lowering_failures()) {
+                std::cerr << "[fsim-hir-lower] assignment-width inputs:"
+                          << " target_is_selected=" << target_is_selected
+                          << " slice=" << static_cast<bool>(slice)
+                          << " index=" << static_cast<bool>(index)
+                          << " dynamic_slice=" << vhdl_dynamic_slice
+                          << " dynamic_slice_width="
+                          << vhdl_dynamic_slice_width.value_or(0U)
+                          << " null_dynamic_slice=" << vhdl_null_dynamic_slice
+                          << " local=" << binding->local.has_value()
+                          << " signal=" << binding->signal.has_value()
+                          << " binding_width=" << binding->width
+                          << " signal_assignment=" << signal_assignment
+                          << " projected="
+                          << vhdl_projected_assignment.has_value()
+                          << " dynamic_vhdl_selection="
+                          << dynamic_vhdl_selection.has_value()
+                          << " dynamic_part_width="
+                          << dynamic_part_width.value_or(0U)
+                          << " assignment_width="
+                          << assignment_width.value_or(0U) << '\n';
+            }
             return assignment_rejected(__LINE__);
         }
         std::optional<DynamicIndex> dynamic_selection;
@@ -16115,13 +16319,19 @@ bool Lowerer::lower_hir_statement_unsuspended(
         // time (`(1 to i => '1') & ...`); it takes the target's array type.
         struct ShapedContextGuard {
             std::optional<HirVhdlShapedProfile>& slot;
+            std::uint64_t& generation;
             std::optional<HirVhdlShapedProfile> saved;
-            ~ShapedContextGuard() { slot = std::move(saved); }
+            ~ShapedContextGuard()
+            {
+                slot = std::move(saved);
+                ++generation;
+            }
         } shaped_context { hir_vhdl_shaped_context_profile_,
-            hir_vhdl_shaped_context_profile_ };
+            hir_vhdl_shaped_generation_, hir_vhdl_shaped_context_profile_ };
         if (vhdl_concatenation && target_subtype) {
             if (auto profile = hir_vhdl_shaped_open_profile(*target_subtype)) {
                 hir_vhdl_shaped_context_profile_ = std::move(profile);
+                ++hir_vhdl_shaped_generation_;
             }
         }
         // A VHDL array target, a predefined vector included: its value has
@@ -16362,8 +16572,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     return assignment_rejected(__LINE__);
                 }
                 lower_hir_vhdl_statement_failure(
-                    "VHDL value length does not match the length of its "
-                    "target",
+                    "VHDL array length does not match its target's length",
                     span, runtime::simir::RunTimeCheck::length);
                 return true;
             }
@@ -16728,8 +16937,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     && !vhdl_literal_array_value(
                         *specialized_hir_unit_, element.value)) {
                     lower_hir_vhdl_statement_failure(
-                        "VHDL value length does not match the length of "
-                        "its target",
+                        "VHDL array length does not match its target's length",
                         span, runtime::simir::RunTimeCheck::length);
                     return true;
                 }
@@ -16923,9 +17131,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }));
         // A packed STRING target (a signal, a variable, or an element of an
         // array of STRINGs, `m(i) := f(x);`) of the value's length.
+        // A STRING element of a record that also holds logic elements is
+        // stored in the record object's domain (a STRING object itself is
+        // BIT2); the text's bits are converted to it below like any other
+        // value.
         const bool vhdl_string_signal_call
             = statement->vhdl != nullptr
-            && binding->domain == frontend::ValueDomain::Bit2
+            && (binding->domain == frontend::ValueDomain::Bit2
+                || binding->domain == frontend::ValueDomain::Logic4
+                || binding->domain == frontend::ValueDomain::Logic9)
             && assignment_width && *assignment_width != 0U
             && *assignment_width % 8U == 0U
             && target_subtype
@@ -17096,7 +17310,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 return true;
             }
             process_.operations.emplace_back(Report {
-                "VHDL value length does not match the length of its target",
+                "VHDL array length does not match its target's length",
                 runtime::simir::AssertionSeverity::failure,
                 runtime_source_location(span),
                 runtime::simir::RunTimeCheck::length,
@@ -17347,7 +17561,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
         if (!target_is_selected && !member_width && binding->logic9_range
             && register_width(*lowered) == 1U
             && register_domain(*lowered) == frontend::ValueDomain::Logic9) {
-            emit_hir_vhdl_logic9_check(*lowered, *binding->logic9_range);
+            emit_hir_vhdl_logic9_check(*lowered, *binding->logic9_range,
+                runtime_source_location(hir_source_span(statement->vhdl->source)));
         }
         // IEEE 1076-2008 10.5.2.1 and 10.6.2.1: a REAL value assigned to a
         // whole object must belong to the target's subtype; infinities and

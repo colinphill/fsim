@@ -565,6 +565,55 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             // KOp::vhdl_assert: the leaf truths (gate BD2 F-K-V123); the
             // report Strings are string registers.
             reads.insert(reads.end(), op.leaves.begin(), op.leaves.end());
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            // A shared subprogram program's invocation (KOp::generic,
+            // StaticKernel::invoke_subprogram): the packed registers it
+            // copies in, and the first it copies back (every one in
+            // operation_written_registers_of).
+            for (const auto& copy : op.copies) {
+                if (copy.kind != SubprogramRegisterKind::packed) {
+                    continue;
+                }
+                if (!copy.out) {
+                    reads.push_back(copy.caller);
+                } else if (!write) {
+                    write = copy.caller;
+                }
+            }
+        } else if constexpr (std::is_same_v<T, VhdlShaped>) {
+            // A VHDL array with run-time index ranges (IEEE 1076-2008
+            // 5.3.2.2) in a reference-format register of a compiled member
+            // (KOp::generic): the index, bound and scalar operands, and the
+            // packed value each operation reads or writes.
+            using Shaped = VhdlShapedOperation;
+            reads.insert(reads.end(), op.operands.begin(), op.operands.end());
+            switch (op.operation) {
+            case Shaped::create:
+            case Shaped::element_write:
+            case Shaped::from_packed:
+            case Shaped::slice_write:
+                reads.push_back(op.value);
+                break;
+            case Shaped::query:
+            case Shaped::element_read:
+            case Shaped::to_packed:
+            case Shaped::to_result:
+            case Shaped::slice_read:
+            case Shaped::slice_result:
+            case Shaped::equal:
+            case Shaped::equal_packed:
+            case Shaped::numeric:
+            case Shaped::numeric_relation:
+                // A NUMERIC_STD body also writes its status (the bridge's
+                // execute_container_operation), read at its own width.
+                write = op.value;
+                break;
+            case Shaped::slice:
+            case Shaped::assign:
+            case Shaped::append:
+            case Shaped::append_packed:
+                break;
+            }
         }
     }
 }
@@ -617,6 +666,14 @@ inline void operation_written_registers_of(const T& op,
         // $dist_* writes the seed variable back (IEEE 1800-2023 20.14.2).
         writes.push_back({ op.destination, 32U });
         writes.push_back({ op.seed, 32U });
+    } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+        // The results and out formals a shared subprogram program's
+        // invocation copies back (gate BF P1).
+        for (const auto& copy : op.copies) {
+            if (copy.kind == SubprogramRegisterKind::packed && copy.out) {
+                writes.push_back({ copy.caller, copy.width });
+            }
+        }
     } else {
         std::vector<RegisterId> reads;
         std::optional<RegisterId> write;
@@ -627,11 +684,120 @@ inline void operation_written_registers_of(const T& op,
     }
 }
 
+/// The numeric registers of the container operations the generic bridge
+/// runs only on reference-format registers (reference_format_container,
+/// dynamic_containers_reason): an index (a string key is a string
+/// register), a value and a result. Whether `T` is one of them.
+template <typename T>
+inline bool reference_container_registers_of(const T& op,
+    std::vector<RegisterId>& reads, std::vector<WrittenRegister>& writes)
+{
+    reads.clear();
+    writes.clear();
+    if constexpr (std::is_same_v<T, ContainerWrite>) {
+        if (!op.string_index) {
+            reads.push_back(op.index);
+        }
+        reads.push_back(op.source);
+    } else if constexpr (std::is_same_v<T, ContainerStringRead>
+        || std::is_same_v<T, ContainerStringWrite>) {
+        if (!op.string_index) {
+            reads.push_back(op.index);
+        }
+    } else if constexpr (std::is_same_v<T, ContainerExists>) {
+        if (!op.string_index) {
+            reads.push_back(op.index);
+        }
+        writes.push_back({ op.destination, 0U });
+    } else if constexpr (std::is_same_v<T, DeleteContainer>) {
+        if (op.index && !op.string_index) {
+            reads.push_back(*op.index);
+        }
+    } else if constexpr (std::is_same_v<T, TraverseContainer>) {
+        // next and prev start from the index and every traversal writes
+        // the key it finds there (IEEE 1800-2023 7.9.4 - 7.9.7).
+        writes.push_back({ op.destination, 0U });
+        if (!op.string_index) {
+            reads.push_back(op.index);
+            writes.push_back({ op.index, 0U });
+        }
+    } else if constexpr (std::is_same_v<T, ContainerSize>
+        || std::is_same_v<T, PopContainer>) {
+        writes.push_back({ op.destination, 0U });
+    } else if constexpr (std::is_same_v<T, PushContainer>) {
+        reads.push_back(op.source);
+        if (op.index) {
+            reads.push_back(*op.index);
+        }
+    } else if constexpr (std::is_same_v<T, ResizeContainer>) {
+        reads.push_back(op.size);
+    } else if constexpr (std::is_same_v<T, AppendContainer>) {
+        if (op.value) {
+            reads.push_back(*op.value);
+        }
+    } else if constexpr (std::is_same_v<T, ContainerElementRead>
+        || std::is_same_v<T, ContainerElementWrite>) {
+        if (!op.string_index) {
+            reads.push_back(op.index);
+        }
+    } else if constexpr (std::is_same_v<T, ReadContainerObject>
+        || std::is_same_v<T, WriteContainerObject>
+        || std::is_same_v<T, CopyContainerRegister>
+        || std::is_same_v<T, FormatContainerPattern>) {
+        // Container and string registers only.
+    } else {
+        return false;
+    }
+    return true;
+}
+
 inline void operation_written_registers(const Operation& operation,
     std::vector<WrittenRegister>& writes)
 {
     visit_operation([&](const auto& op) {
         operation_written_registers_of(op, writes);
+    }, operation);
+}
+
+/// The registers a generic instruction's step reads and writes (the
+/// bytecode's execute_generic and the operation helpers'
+/// execute_generic_kind): a container operation runs generically only on a
+/// reference-format or rebound register (dynamic_containers_reason), with
+/// its registers listed apart, so the native lowering's operand checks keep
+/// their own lists.
+template <typename T>
+inline void generic_registers_of(const T& op, std::vector<RegisterId>& reads,
+    std::optional<RegisterId>& write, std::vector<WrittenRegister>& writes)
+{
+    write.reset();
+    if (reference_container_registers_of(op, reads, writes)) {
+        if (!writes.empty()) {
+            write = writes.front().reg;
+        }
+        return;
+    }
+    operation_registers_of(op, reads, write);
+    operation_written_registers_of(op, writes);
+}
+
+/// Every register an operation reads, and the one it writes, for the
+/// analyses over a member's operations (liveness, definitions): the
+/// operands the native lowering lists and those of a container operation
+/// the generic bridge runs (reference_container_registers_of), so a value
+/// only such an operation reads is not taken for dead.
+inline void complete_operation_registers(const Operation& operation,
+    std::vector<RegisterId>& reads, std::optional<RegisterId>& write)
+{
+    thread_local std::vector<RegisterId> container_reads;
+    thread_local std::vector<WrittenRegister> container_writes;
+    visit_operation([&](const auto& op) {
+        operation_registers_of(op, reads, write);
+        if (reference_container_registers_of(op, container_reads, container_writes)) {
+            reads.insert(reads.end(), container_reads.begin(), container_reads.end());
+            if (!write && !container_writes.empty()) {
+                write = container_writes.front().reg;
+            }
+        }
     }, operation);
 }
 

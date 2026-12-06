@@ -340,15 +340,15 @@ bool same_hir_callable_body(const HirCallableBodyRecording& left,
         });
 }
 
-std::optional<std::string> Lowerer::hir_callable_body_memo_key(
+std::optional<CallableKey> Lowerer::hir_callable_body_memo_key(
     const HirCallableFrame& frame) const
 {
     const auto refuse = [&](const std::string_view reason)
-        -> std::optional<std::string> {
+        -> std::optional<CallableKey> {
         if (!frame.memo_key.empty()
             && support::trace_enabled(support::TraceChannel::hir_frames)) {
             support::trace(support::TraceChannel::hir_frames,
-                "body-memo no key " + frame.memo_key + ": "
+                "body-memo no key " + frame.memo_key.debug_text() + ": "
                     + std::string { reason });
         }
         return std::nullopt;
@@ -397,10 +397,11 @@ std::optional<std::string> Lowerer::hir_callable_body_memo_key(
         return refuse("unit");
     }
     const auto& declaring_unit = semantics.units()[unit.value()];
-    std::string key;
+    CallableKey key;
     if (declaring_unit.kind == semantic::UnitKind::vhdl_package
         && specialized_hir_unit_->unit() != unit) {
-        key = frame.memo_key;
+        key.add(CallableKey::Part::package_body);
+        key.append(frame.memo_key);
     } else if ((declaring_unit.language == semantic::Language::verilog
                    || declaring_unit.language
                        == semantic::Language::system_verilog)
@@ -412,15 +413,16 @@ std::optional<std::string> Lowerer::hir_callable_body_memo_key(
         // generate block, so its body names only the module's parameters
         // and objects, the same in every generate block of the instance
         // (IEEE 1800-2017 13.4, 27.3); a recorded body holds no object.
-        key = "module-function|" + frame.memo_key + "|instance:"
-            + unit_callable_body_scope_;
+        key.add(CallableKey::Part::module_body);
+        key.append(frame.memo_key);
+        key.add_identifier(
+            CallableKey::Part::module_body, unit_callable_body_scope_);
     } else {
         return refuse("unit");
     }
-    key += "|language:";
-    key += std::to_string(static_cast<int>(language_));
+    key.add(CallableKey::Part::language, static_cast<int>(language_));
     if (coverage_hir_process_active_) {
-        key += "|coverage";
+        key.add(CallableKey::Part::coverage);
     }
     return key;
 }
@@ -460,7 +462,7 @@ std::optional<HirCallableBodyRecording> Lowerer::record_hir_callable_body(
         -> std::optional<HirCallableBodyRecording> {
         if (support::trace_enabled(support::TraceChannel::hir_frames)) {
             std::string message = "body-memo refused "
-                + hir_callable_frames_[callable].memo_key + ": "
+                + hir_callable_frames_[callable].memo_key.debug_text() + ": "
                 + std::string { reason };
             if (operation != nullptr) {
                 message += ' ';

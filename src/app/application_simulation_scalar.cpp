@@ -122,37 +122,42 @@ Simulation::scalar_signal_snapshots() const
 PackedLogic4 Simulation::read_process_local(
     const runtime::simir::ProcessId process,
     const std::size_t local_index,
-    const std::size_t newer_activations) const
+    const std::size_t newer_activations,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
     return impl_->interpreter->read_debug_local(
-        process, local_index, newer_activations);
+        process, local_index, newer_activations, frame);
 }
 
 PackedLogic4 Simulation::read_process_frame_local(
     const runtime::simir::ProcessId process,
     const std::size_t local_index,
-    const std::size_t newer_activations) const
+    const std::size_t newer_activations,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
     return impl_->interpreter->read_frame_local(
-        process, local_index, newer_activations);
+        process, local_index, newer_activations, frame);
 }
 
 PackedLogic4 Simulation::read_process_call_result(
-    const runtime::simir::ProcessId process, const std::size_t slot) const
+    const runtime::simir::ProcessId process, const std::size_t slot,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
-    return impl_->interpreter->read_call_result(process, slot);
+    return impl_->interpreter->read_call_result(process, slot, frame);
 }
 
 std::string Simulation::read_process_call_result_string(
-    const runtime::simir::ProcessId process, const std::size_t slot) const
+    const runtime::simir::ProcessId process, const std::size_t slot,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
-    return impl_->interpreter->read_call_result_string(process, slot);
+    return impl_->interpreter->read_call_result_string(process, slot, frame);
 }
 
 runtime::simir::ContainerValue Simulation::read_process_call_result_container(
-    const runtime::simir::ProcessId process, const std::size_t slot) const
+    const runtime::simir::ProcessId process, const std::size_t slot,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
-    return impl_->interpreter->read_call_result_container(process, slot);
+    return impl_->interpreter->read_call_result_container(process, slot, frame);
 }
 
 void Simulation::write_process_local(
@@ -201,9 +206,11 @@ void Simulation::set_process_local_change_hook(
 
 runtime::SystemVerilogScalarValue Simulation::read_process_scalar_local(
     const runtime::simir::ProcessId process,
-    const std::size_t local_index) const
+    const std::size_t local_index,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
-    return impl_->interpreter->read_debug_scalar_local(process, local_index);
+    return impl_->interpreter->read_debug_scalar_local(
+        process, local_index, frame);
 }
 
 void Simulation::deposit_signal(

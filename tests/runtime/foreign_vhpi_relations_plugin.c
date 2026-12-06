@@ -154,6 +154,18 @@ static void calls(void)
         (int)vhpi_get(vhpiStaticnessP, call),
         text_property(actual, vhpiKindStrP),
         text_property(actual, vhpiFullNameP));
+    // `r := 9 when e;`, `r := unaffected when f else 4;` and the chains
+    // `unaffected when e else unaffected when f else 5` and `unaffected when
+    // e else 6 when f else 7`: each is one variable assignment whose value
+    // is its first assigning alternative's.
+    for (int index = 0; index < 4; ++index) {
+        assign = vhpi_scan(statements);
+        printf("#c conditional %s lhs=%s rhs=%s %s\n",
+            text_property(assign, vhpiKindStrP),
+            text_property(vhpi_handle(vhpiLhsExpr, assign), vhpiNameP),
+            text_property(vhpi_handle(vhpiRhsExpr, assign), vhpiKindStrP),
+            text_property(vhpi_handle(vhpiRhsExpr, assign), vhpiFullNameP));
+    }
 }
 
 static void ranges(void)

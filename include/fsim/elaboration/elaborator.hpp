@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "fsim/elaboration/callable_key.hpp"
 #include "fsim/elaboration/coverage_inventory.hpp"
 #include "fsim/elaboration/storage_key.hpp"
 #include "fsim/elaboration/occurrence.hpp"
@@ -2098,6 +2099,8 @@ struct ElaboratedDesignState {
     std::vector<std::uint64_t> process_random_ordinals { };
     /// ElaboratedDesign::class_static_storage_names(), sorted by identity.
     std::vector<ClassStaticStorageName> class_static_storage_names { };
+    /// ElaboratedDesign::subprograms(), by SubprogramId.
+    std::vector<runtime::simir::Process> subprograms { };
 };
 
 /// One pure acyclic continuous-assignment cone selected for A2 fusion. The
@@ -2379,6 +2382,11 @@ public:
     /// runtime::simir::unranked_random_ordinal.
     [[nodiscard]] const std::vector<std::uint64_t>&
     process_random_ordinals() const noexcept;
+    /// The subprogram programs the processes invoke (InvokeSubprogram), by
+    /// SubprogramId: each lowered subprogram body the design shares between
+    /// its callers (gate BF P1).
+    [[nodiscard]] const std::vector<runtime::simir::Process>&
+    subprograms() const noexcept;
     [[nodiscard]] const std::vector<SystemCInstanceInfo>&
     systemc_instances() const noexcept;
     [[nodiscard]] const std::vector<SystemCProcessInfo>&
@@ -2608,6 +2616,9 @@ private:
     std::unordered_map<std::string, runtime::simir::ContainerType>
         class_container_types_;
     std::vector<ClassStaticStorageName> class_static_storage_names_;
+    // The subprogram programs the processes invoke (InvokeSubprogram), by
+    // SubprogramId (gate BF P1).
+    std::vector<runtime::simir::Process> subprograms_;
     // The row of each (specialization, property declaration) noted.
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>
         class_static_storage_rows_;
@@ -2845,6 +2856,31 @@ private:
     // id of its body, or of the type when it has none).
     std::unordered_map<std::uint32_t, runtime::simir::ContainerObjectId>
         vhdl_protected_pools_;
+    // Elaboration-time records of the subprogram programs
+    // (Lowerer::hir_shared_subprogram, gate BF P1). A sharing key maps to
+    // its program, or to none when its body is lowered in each process (a
+    // key being lowered maps to none, so a recursive call lowers in place).
+    // Each program's interface lists its result and formal registers in
+    // frame order (InvokeSubprogram copies; the caller field unused), and
+    // its reads are the signals a call reads for an implicit sensitivity.
+    // `content_refused`: the body (with what it calls) does more than
+    // compute, so no body that runs it in its own program can be shared.
+    struct SubprogramKey {
+        std::optional<runtime::simir::SubprogramId> program;
+        bool content_refused { };
+    };
+    // `instance_independent`: the key names no occurrence (a package
+    // subprogram's, CallableKey::Part::package_body), so every instance
+    // that invokes the program means the same body; a process template
+    // replays only such invocations (HierarchyBuilder).
+    struct SubprogramRecord {
+        std::vector<runtime::simir::SubprogramCopy> interface;
+        std::vector<runtime::simir::Sensitivity> reads;
+        bool instance_independent { };
+    };
+    std::unordered_map<CallableKey, SubprogramKey, CallableKeyHash>
+        subprogram_keys_;
+    std::vector<SubprogramRecord> subprogram_records_;
     // The interface instance handle each interface port of a child
     // occurrence is bound to, and each handle's interface instance
     // occurrence (gate BE H3, IEEE 1800-2023 25.5).

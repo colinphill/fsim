@@ -767,6 +767,55 @@ std::optional<std::uint64_t> Lowerer::hir_vhdl_reflection_class_literal(
     return std::uint64_t { row.position };
 }
 
+std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_file_open_mode(
+    const std::optional<semantic::ExpressionId> kind)
+{
+    // FILE_OPEN_KIND positions 0 to 3: READ_MODE, WRITE_MODE, APPEND_MODE,
+    // READ_WRITE_MODE (IEEE 1076-2019 16.3).
+    constexpr std::int64_t last_position { 3 };
+    const auto mode = allocate_string_register();
+    const auto position = kind ? hir_constant_integer(*kind)
+                               : std::optional<std::int64_t> { 0 };
+    if (position) {
+        const auto text = vhdl_file_open_mode(position);
+        if (text.empty()) {
+            return std::nullopt;
+        }
+        process_.operations.emplace_back(
+            LoadStringConstant { mode, std::string { text } });
+        return mode;
+    }
+    // The kind is known when the call executes (a formal, 9.4.3): its value
+    // is one of the four positions (5.2.2.1), each selecting its mode.
+    const auto width = hir_expression_width(*kind, hir_process_scope_);
+    const auto value = width ? lower_hir_expression(*kind, *width)
+                             : std::nullopt;
+    if (!value) {
+        return std::nullopt;
+    }
+    process_.operations.emplace_back(LoadStringConstant {
+        mode, std::string { vhdl_file_open_mode(0) } });
+    for (std::int64_t candidate { 1 }; candidate <= last_position;
+         ++candidate) {
+        const auto matches
+            = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary { BinaryOperator::equal,
+            matches, *value,
+            load_constant(unsigned_value(static_cast<std::uint64_t>(candidate),
+                              register_width(*value)),
+                frontend::ValueDomain::Bit2) });
+        const auto branch
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch { });
+        process_.operations.emplace_back(LoadStringConstant {
+            mode, std::string { vhdl_file_open_mode(candidate) } });
+        process_.operations[branch] = Branch { matches, branch + 1U,
+            static_cast<InstructionIndex>(process_.operations.size()),
+            UnknownBranchPolicy::when_false };
+    }
+    return mode;
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
     const semantic::ExpressionId expression_id)
 {
@@ -835,12 +884,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
         }
         if (function.file_open) {
             // The impure function form returns the FILE_OPEN_STATUS.
-            const auto mode_text = vhdl_file_open_mode(
-                operands.size() > 2U
-                    ? hir_constant_integer(operands[2])
-                    : std::optional<std::int64_t> { 0 });
             if (operands.size() < 2U || operands.size() > 3U
-                || mode_text.empty()
                 || !hir_expression_is_string(
                     operands[1], hir_process_scope_)) {
                 report("FSIM-ELAB-VHFILE-007",
@@ -853,13 +897,21 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
             if (!path) {
                 return std::nullopt;
             }
-            const auto mode = allocate_string_register();
-            process_.operations.emplace_back(LoadStringConstant {
-                mode, std::string { mode_text } });
+            const auto mode = lower_hir_vhdl_file_open_mode(
+                operands.size() > 2U
+                    ? std::optional { operands[2] }
+                    : std::nullopt);
+            if (!mode) {
+                report("FSIM-ELAB-VHFILE-007",
+                    "file_open requires a file object, string logical "
+                    "name, and optional file_open_kind",
+                    span);
+                return std::nullopt;
+            }
             const auto status = allocate_register(
                 2U, frontend::ValueDomain::Bit2);
             process_.operations.emplace_back(FileOpen {
-                *binding->local, *path, mode, status, true });
+                *binding->local, *path, *mode, status, true });
             return status;
         }
         const auto kind = *function.position;
@@ -4168,14 +4220,6 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 "file_open requires a file object, string logical name, "
                 "and optional file_open_kind");
         }
-        const auto mode_text = vhdl_file_open_mode(
-            kind ? hir_constant_integer(*kind)
-                 : std::optional<std::int64_t> { 0 });
-        if (mode_text.empty()) {
-            return fail("FSIM-ELAB-VHFILE-004",
-                "VHDL file open kind must be read_mode, write_mode, "
-                "append_mode, or read_write_mode");
-        }
         std::optional<RegisterId> status;
         if (status_form) {
             const auto status_actual = actual("status", 0U);
@@ -4207,11 +4251,14 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         if (!path_register) {
             return false;
         }
-        const auto mode_register = allocate_string_register();
-        process_.operations.emplace_back(LoadStringConstant {
-            mode_register, std::string { mode_text } });
+        const auto mode_register = lower_hir_vhdl_file_open_mode(kind);
+        if (!mode_register) {
+            return fail("FSIM-ELAB-VHFILE-004",
+                "VHDL file open kind must be read_mode, write_mode, "
+                "append_mode, or read_write_mode");
+        }
         process_.operations.emplace_back(FileOpen {
-            *file->second.local, *path_register, mode_register,
+            *file->second.local, *path_register, *mode_register,
             status, true });
         return true;
     }
@@ -4299,6 +4346,8 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             std::optional<std::uint32_t> selection_offset;
             // The offset of an element at a run-time index (`m(i)`).
             std::optional<RegisterId> selection_dynamic_offset;
+            // A part of the object written after the scan (`r.f`, `a(i)`).
+            std::optional<semantic::ExpressionId> selection_part;
             std::optional<HirVhdlRuntimeSlice> runtime_slice;
             if (radix_read || logic9_read) {
                 const auto target = runtime_binding(*value);
@@ -4524,6 +4573,28 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                         selection_target = *target->local;
                     }
                 }
+                // Any other part of the object (`r.f`, `a(i)`, `v.bv(i).n`;
+                // IEEE 1076-2008 8.1, 16.4): the value is read into a
+                // temporary of the part's width and, read successfully,
+                // written to that part only, never to the whole object.
+                if (!selection_target) {
+                    const auto part_width = hir_expression_width(
+                        *value, hir_process_scope_);
+                    const auto part_domain = hir_expression_domain(
+                        *value, hir_process_scope_);
+                    if (part_width && *part_width != target->width) {
+                        if (*part_width == 0U || !part_domain) {
+                            return fail("FSIM-ELAB-VHTEXTIO-004",
+                                "TextIO read value must be a writable "
+                                "bounded object");
+                        }
+                        scan_width = static_cast<std::uint32_t>(*part_width);
+                        scan_target = allocate_register(
+                            scan_width, *part_domain);
+                        selection_scan_target = scan_target;
+                        selection_part = *value;
+                    }
+                }
                 conversion.target = {
                     InputScanTargetKind::packed_register,
                     scan_target,
@@ -4673,6 +4744,31 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 scan.time_unit_femtoseconds = hir_time_unit_femtoseconds();
             }
             process_.operations.emplace_back(std::move(scan));
+            }
+            if (selection_part && selection_scan_target) {
+                // A failed read leaves VALUE undefined (16.4): the part
+                // keeps its value; the rest of the object is never written.
+                std::optional<InstructionIndex> skip;
+                if (success) {
+                    skip = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        *success, *skip + 1U, *skip + 1U,
+                        UnknownBranchPolicy::when_false });
+                }
+                if (!lower_hir_packed_copy_out(
+                        *selection_part, *selection_scan_target)) {
+                    return fail("FSIM-ELAB-VHTEXTIO-004",
+                        "TextIO read value must be a writable "
+                        "bounded object");
+                }
+                if (skip) {
+                    process_.operations[*skip] = Branch {
+                        *success, *skip + 1U,
+                        static_cast<InstructionIndex>(
+                            process_.operations.size()),
+                        UnknownBranchPolicy::when_false };
+                }
             }
             if (selection_target && selection_scan_target
                 && (selection_offset || selection_dynamic_offset)) {
@@ -5101,7 +5197,14 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             // The value is written as an integer multiple of UNIT followed
             // by the unit name; the default unit is NS.
             std::string unit_name { "ns" };
-            if (fifth) {
+            // The unit of TIME whose value UNIT has (IEEE 1076-2008 16.4,
+            // 5.2.6): a constant names it as well as a unit name does.
+            const auto unit_index = fifth
+                ? hir_vhdl_time_unit_index(*fifth)
+                : std::nullopt;
+            if (unit_index) {
+                unit_name = std::string { vhdl_time_units[*unit_index].first };
+            } else if (fifth) {
                 const auto expression
                     = specialized_hir_unit_->find_expression(*fifth);
                 const auto* vhdl_expression
@@ -5138,14 +5241,17 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             }
             const auto unit = std::ranges::find(vhdl_time_units, unit_name,
                 &std::pair<std::string_view, std::uint64_t>::first);
-            if (unit == vhdl_time_units.end()) {
-                return fail("FSIM-ELAB-VHTEXTIO-010",
-                    "TextIO write of TIME requires a static time unit");
-            }
             const auto text = allocate_string_register();
             process_.operations.emplace_back(
                 LoadStringConstant { text, std::string { } });
-            if (!append_hir_vhdl_time_text(text, *value,
+            // A UNIT known only at run time selects its unit then (16.4).
+            if (unit == vhdl_time_units.end()) {
+                if (!fifth || !append_hir_vhdl_time_text_runtime_unit(text, *value,
+                        *fifth, span)) {
+                    return fail("FSIM-ELAB-VHTEXTIO-010",
+                        "TextIO write of TIME requires a unit of TIME");
+                }
+            } else if (!append_hir_vhdl_time_text(text, *value,
                     static_cast<std::uint32_t>(unit - vhdl_time_units.begin()))) {
                 return false;
             }
@@ -5438,14 +5544,15 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
     }
     const auto expression = specialized_hir_unit_->find_expression(slice_id);
     if (!expression || expression->vhdl == nullptr
-        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::slice
-        || expression->vhdl->operands.size() != 3U
-        || expression->vhdl->range_direction
-            == semantic::vhdl::WrittenRangeDirection::none) {
+        || expression->vhdl->operands.empty()) {
         return std::nullopt;
     }
     const auto& slice = *expression->vhdl;
-    const bool descending = slice.range_direction == semantic::vhdl::WrittenRangeDirection::downto;
+    // A written slice's bounds, or a range selector's (`s(r'RANGE)`, 8.5).
+    const auto bounds = lower_hir_vhdl_slice_bounds(slice_id);
+    if (!bounds) {
+        return std::nullopt;
+    }
     const auto prefix_subtype
         = hir_vhdl_expression_subtype(slice.operands.front());
     if (!prefix_subtype) {
@@ -5455,25 +5562,62 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
         [](const semantic::vhdl::RangeConstraint& constraint) {
             return constraint.kind == semantic::vhdl::RangeKind::array_index;
         });
-    if (range == prefix_subtype->constraints.end()
-        || range->descending != descending) {
+    if (range == prefix_subtype->constraints.end()) {
         return std::nullopt;
     }
+    // A slice that is not null has its prefix's direction (8.5): a
+    // direction known only at run time (the range of a formal that takes
+    // its actual's, 4.2.2.2) is checked when the slice is evaluated, and a
+    // null slice selects no position.
+    std::optional<RegisterId> not_null;
+    if (bounds->descending_register) {
+        const auto compare = [&](const BinaryOperator operation,
+                                 const RegisterId lhs, const RegisterId rhs) {
+            const auto result
+                = allocate_register(1U, frontend::ValueDomain::Logic4);
+            process_.operations.emplace_back(
+                Binary { operation, result, lhs, rhs });
+            return result;
+        };
+        const auto ascending_not_null = compare(
+            BinaryOperator::less_equal_signed, bounds->left, bounds->right);
+        const auto descending_not_null = compare(
+            BinaryOperator::greater_equal_signed, bounds->left, bounds->right);
+        not_null = allocate_register(1U, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(ConditionalSelect { *not_null,
+            *bounds->descending_register, descending_not_null,
+            ascending_not_null });
+        const auto wrong_direction = compare(BinaryOperator::bit_and,
+            *not_null,
+            compare(BinaryOperator::bit_xor, *bounds->descending_register,
+                load_integer(range->descending ? 1 : 0, 1U,
+                    frontend::ValueDomain::Bit2)));
+        const auto branch
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch { });
+        const auto failure
+            = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Report {
+            "VHDL slice direction differs from the direction of the index "
+            "range of its prefix",
+            runtime::simir::AssertionSeverity::failure,
+            runtime_source_location(hir_source_span(slice.source)),
+            runtime::simir::RunTimeCheck::index_range,
+        });
+        process_.operations.emplace_back(Halt { false });
+        process_.operations[branch] = Branch { wrong_direction, failure,
+            static_cast<InstructionIndex>(process_.operations.size()),
+            UnknownBranchPolicy::when_false };
+    } else if (range->descending != bounds->descending) {
+        return std::nullopt;
+    }
+    const bool descending = range->descending;
     const auto base_left = hir_range_left(*range);
     if (!base_left) {
         return std::nullopt;
     }
-    auto first = lower_hir_expression(slice.operands[1], 32U);
-    auto last = lower_hir_expression(slice.operands[2], 32U);
-    if (!first || !last) {
-        return std::nullopt;
-    }
-    if (register_width(*first) != 32U) {
-        first = resize_register(*first, 32U, true);
-    }
-    if (register_width(*last) != 32U) {
-        last = resize_register(*last, 32U, true);
-    }
+    const std::optional<RegisterId> first = bounds->left;
+    const std::optional<RegisterId> last = bounds->right;
     const auto base
         = load_integer(*base_left, 32U, frontend::ValueDomain::Integer);
     const auto position = [&](const RegisterId bound) {
@@ -5484,7 +5628,22 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
             descending ? base : bound, descending ? bound : base });
         return result;
     };
-    return HirVhdlSlicePositions { position(*first), position(*last) };
+    const auto first_position = position(*first);
+    auto last_position = position(*last);
+    if (not_null) {
+        // A null slice: the position before its first.
+        const auto before
+            = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(IntegerBinary {
+            IntegerBinaryOperator::subtract, before, first_position,
+            load_integer(1, 32U, frontend::ValueDomain::Integer) });
+        const auto selected
+            = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(ConditionalSelect {
+            selected, *not_null, last_position, before });
+        last_position = selected;
+    }
+    return HirVhdlSlicePositions { first_position, last_position };
 }
 
 std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_bit_slice_text(

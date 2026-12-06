@@ -382,19 +382,26 @@ infer_static_read_ranges(
 // Access completeness is independent from the smaller pure-execution subset.
 // The default stays opaque so a newly added operation cannot silently become
 // proof that the whole signal inventory is complete.
+// An invocation of a shared subprogram program (gate BF P1) accesses what
+// the program does (`invoke`).
 template<typename FindContainer, typename Observe, typename ObserveRead,
-    typename RecordWrite, typename RecordContainerWrite>
+    typename RecordWrite, typename RecordContainerWrite, typename Invoke>
 bool visit_known_region_accesses(
     const Operation& operation,
     FindContainer&& find_container,
     Observe&& observe,
     ObserveRead&& observe_read,
     RecordWrite&& record_write,
-    RecordContainerWrite&& record_container_write)
+    RecordContainerWrite&& record_container_write,
+    Invoke&& invoke)
 {
     return visit_operation([&](const auto& value) -> bool {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, ReadSignal>) {
+        if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            return invoke(value);
+        } else if constexpr (std::is_same_v<T, ReturnSubprogram>) {
+            return true;
+        } else if constexpr (std::is_same_v<T, ReadSignal>) {
             observe_read(value, value.kind == SignalReadKind::current
                     ? RegionObservation::none
                     : RegionObservation::previous | RegionObservation::events);
@@ -1457,7 +1464,8 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
     const std::span<const RegionContainerDescriptor> container_descriptors,
     const std::span<const std::uint8_t> process_access_complete,
     const std::span<const RegionSignalAliasFamilyDescriptor>
-        signal_alias_families)
+        signal_alias_families,
+    const std::span<const Process> subprograms)
 {
     if (!process_access_complete.empty()
         && process_access_complete.size() != programs.size()) {
@@ -1661,6 +1669,9 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
     }, 16U);
     std::vector worker_graph_operations(
         support::parallel_workers(programs.size()), graph_operations);
+    std::vector<std::vector<std::uint32_t>> worker_subprogram_seen(
+        support::parallel_workers(programs.size()),
+        std::vector<std::uint32_t>(subprograms.size(), 0U));
     support::parallel_for(programs.size(),
         [&](const std::size_t worker, const std::size_t index) {
         const auto& program = programs[index];
@@ -1928,11 +1939,43 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                     }
                 }
             }, operation);
+            // A shared subprogram program's accesses are the invoking
+            // process's (its reads; the lowering leaves it no writes), each
+            // program visited once per process.
+            auto& subprogram_seen = worker_subprogram_seen[worker];
+            const auto stamp = static_cast<std::uint32_t>(index) + 1U;
+            const auto invoked = [&](const auto& self,
+                                     const InvokeSubprogram& invoke) -> bool {
+                if (invoke.callee >= subprograms.size()) {
+                    return false;
+                }
+                if (subprogram_seen[invoke.callee] == stamp) {
+                    return true;
+                }
+                subprogram_seen[invoke.callee] = stamp;
+                const auto& callee = subprograms[invoke.callee].operations;
+                Operation callee_scratch;
+                for (std::size_t at = 0U; at < callee.size(); ++at) {
+                    if (!visit_known_region_accesses(
+                            callee.expanded_ref(at, callee_scratch),
+                            find_container, observe, observe_read,
+                            record_write_access, record_container_write_access,
+                            [&](const InvokeSubprogram& nested) {
+                                return self(self, nested);
+                            })) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             const bool access_known = fork_control_known
                 && visit_known_region_accesses(
                 operation, find_container, observe, observe_read,
                 record_write_access,
-                record_container_write_access);
+                record_container_write_access,
+                [&](const InvokeSubprogram& invoke) {
+                    return invoked(invoked, invoke);
+                });
             if (!access_known) {
                 node.dependencies_unknown = true;
                 if (node.unknown_dependency_instruction

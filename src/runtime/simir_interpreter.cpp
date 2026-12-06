@@ -1457,6 +1457,36 @@ ProcessId Interpreter::add_process(Process process)
     return add_process_impl(process, &process);
 }
 
+SubprogramId Interpreter::add_subprogram(Process program)
+{
+    if (impl_->start_in_progress || impl_->started) {
+        throw std::logic_error {
+            "cannot add a SimIR subprogram program after start"
+        };
+    }
+    if (impl_->subprograms.size()
+        >= std::numeric_limits<SubprogramId>::max()) {
+        throw std::length_error("too many SimIR subprogram programs");
+    }
+    // The program runs under the invoking process's identity: only its
+    // code and register layout are its own.
+    auto overlay = std::make_unique<ProcessProgramOverlay>();
+    overlay->register_count = program.register_count;
+    overlay->container_register_count = program.container_register_count;
+    overlay->operations = std::move(program.operations);
+    overlay->register_value_kinds = std::move(program.register_value_kinds);
+    overlay->container_register_types
+        = std::move(program.container_register_types);
+    overlay->string_register_count = program.string_register_count;
+    const auto id = static_cast<SubprogramId>(impl_->subprograms.size());
+    overlay->subprogram = id;
+    impl_->subprograms.push_back(std::move(overlay));
+    // Its debug tables stay for the frames it runs (DebugFrameProgram).
+    program.operations = { };
+    impl_->subprogram_tables.push_back(std::move(program));
+    return id;
+}
+
 ProcessId Interpreter::validate_process(const Process& process)
 {
     if (!impl_->validation_only && !impl_->processes.empty()) {
@@ -4469,38 +4499,16 @@ try {
             && id < impl_->fusion_dormant_process.size()
             && impl_->fusion_dormant_process[id] == 1U;
     };
-    // A VHDL or mixed kernel with hosted VHDL processes: the initial run of
-    // a hosted process belongs to the kernel's first round, which is the
-    // initialization delta (S25a). Under the debugger the first activation
-    // is likewise queued, so it runs where the debugger can stop it.
-    const bool kernel_runs_after_hosted_start = [&] {
-        if (!impl_->static_kernel || impl_->hold_time_zero) {
-            return false;
-        }
-        // A reset's twin runs nothing at its start (D.8: every initial
-        // procedure starts again in the new life, with its output): the
-        // kernel's first activation is queued like any process, and the
-        // image the twin records holds it queued.
-        if (impl_->reset_twin) {
-            return true;
-        }
-        if (impl_->static_kernel->debug_points()
-            || impl_->static_kernel->queues_first_activation()) {
-            return true;
-        }
-        for (ProcessId id = 0; id < impl_->processes.size(); ++id) {
-            if (impl_->static_kernel_hosts(id)
-                && impl_->processes.scheduling_domain(id)
-                    != ProcessSchedulingDomain::systemverilog) {
-                return true;
-            }
-        }
-        return false;
-    }();
-    // The kernel's host process arms last: its first run is the kernel's
-    // first activation, which runs the kernel's time-zero processes, and
-    // every static wait is armed before any of those runs.
-    std::optional<ProcessId> kernel_host;
+    // The kernel's first activation runs its time-zero processes (and a VHDL
+    // kernel's initialization, S25a): it is queued for the first delta like
+    // every process's first run, whose changes the reference evaluator
+    // reports in that delta (IEEE 1800-2023 4.5, 4.7; IEEE 1076-2019
+    // 14.7.5.2), so start() itself counts no delta. Every static wait is
+    // armed in start() before any of them runs. A reset's twin queues it
+    // likewise (D.8), and under the debugger it runs where the debugger can
+    // stop it (F-BF-K-T0DELTA: a kernel whose host stub has boundary inputs
+    // ran it here, reporting time-zero changes in delta 0). Holding time
+    // zero, the hold below queues it.
     for (ProcessId id = 0; id < impl_->processes.size(); ++id) {
         if (inert(id)) {
             continue;
@@ -4520,13 +4528,7 @@ try {
         if (impl_->processes.is_compact_constant(id)) {
             continue;
         }
-        if (!kernel_runs_after_hosted_start && impl_->static_kernel
-            && id < impl_->fusion_dormant_process.size()
-            && impl_->fusion_dormant_process[id] == 2U) {
-            kernel_host = id;
-            continue;
-        }
-        if (kernel_runs_after_hosted_start
+        if (impl_->static_kernel
             && id < impl_->fusion_dormant_process.size()
             && impl_->fusion_dormant_process[id] == 2U) {
             // The kernel's first activation is the initialization of the
@@ -4542,10 +4544,6 @@ try {
             impl_->execute(id);
         }
         prearmed_static_waits[id] = true;
-    }
-    if (kernel_host) {
-        impl_->execute(*kernel_host);
-        prearmed_static_waits[*kernel_host] = true;
     }
     if (impl_->hold_time_zero) {
         // The next start() queues the time-zero processes. The kernel's own
@@ -6000,6 +5998,19 @@ std::optional<SignalId> Interpreter::nettype_resolution_signal(
     return std::nullopt;
 }
 
+const Process& Interpreter::subprogram_program(const SubprogramId program) const
+{
+    if (program >= impl_->subprogram_tables.size()) {
+        throw std::out_of_range { "invalid SimIR subprogram program" };
+    }
+    return impl_->subprogram_tables[program];
+}
+
+std::size_t Interpreter::subprogram_program_count() const noexcept
+{
+    return impl_->subprogram_tables.size();
+}
+
 const Process& Interpreter::process_program(const ProcessId process) const
 {
     // A host member runs the kernel stub on the scheduler; the debugger
@@ -6377,33 +6388,118 @@ std::size_t Interpreter::set_sva_instance_watch(
     return found;
 }
 
-PackedLogic4 Interpreter::read_call_result(
-    const ProcessId process, const std::size_t slot) const
+namespace {
+
+// The program view whose debug tables a frame indexes (DebugFrameProgram):
+// the process's own, or a shared subprogram program's (gate BF P1).
+[[nodiscard]] ProcessProgramView debug_frame_tables(
+    const auto& impl, const ProcessProgramView own,
+    const DebugFrameProgram& frame)
 {
-    return read_local_register(process, slot, 0U, LocalTable::call_result);
+    if (!frame.subprogram) {
+        return own;
+    }
+    if (*frame.subprogram >= impl.subprogram_tables.size()) {
+        throw std::out_of_range { "invalid SimIR subprogram program" };
+    }
+    return ProcessProgramView { impl.subprogram_tables[*frame.subprogram] };
+}
+
+// The registers of the frame's activation: the process's current frame for
+// the innermost one, else the frame its invocation set aside
+// (ProcessColdState::subprogram_activations, newest last; entry d holds the
+// registers of depth d). The process's own program is depth 0, so its
+// registers are found there too while it runs an invoked program.
+[[nodiscard]] auto& debug_frame_registers(
+    auto& impl, auto& state, const DebugFrameProgram& frame)
+{
+    auto& activations = state.cold().subprogram_activations;
+    if (frame.activation_depth < activations.size()) {
+        auto& held = activations[frame.activation_depth].frame;
+        if (!held) {
+            throw std::logic_error { "SimIR debug frame has no registers" };
+        }
+        return *held;
+    }
+    if (frame.activation_depth == activations.size()) {
+        return impl.ensure_process_frame(state);
+    }
+    throw std::logic_error { "SimIR debug frame's activation has returned" };
+}
+
+// A container register of the frame's activation, as
+// Impl::read_container_register reads the current frame's.
+[[nodiscard]] ContainerValue debug_frame_container(auto& impl, auto& state,
+    const DebugFrameProgram& frame, const ContainerRegisterId id)
+{
+    auto& registers = debug_frame_registers(impl, state, frame);
+    if (id >= registers.container_registers.size()
+        || !registers.container_registers[id]) {
+        throw std::logic_error { "invalid SimIR container register ID" };
+    }
+    return *registers.container_registers[id];
+}
+
+// A frame of a shared program the kernel or an alternate executor runs is
+// read in the kernel half of F-BF-P1B0-FULLCTEST (owner order 12-06).
+// The saved registers of newer activations of an inlined callable
+// (ProcessColdState::callable_frames) belong to the activation running now:
+// an older activation's are not at hand.
+void require_running_activation(const auto& state,
+    const DebugFrameProgram& frame, const std::size_t newer_activations)
+{
+    if (newer_activations != 0U
+        && frame.activation_depth
+            != state.cold().subprogram_activations.size()) {
+        throw std::logic_error {
+            "the saved frames of an invoking activation cannot be read"
+        };
+    }
+}
+
+void require_reference_frame(const DebugFrameProgram& frame, const bool other)
+{
+    if (other && frame.subprogram) {
+        throw std::logic_error {
+            "a shared subprogram frame outside the reference interpreter "
+            "cannot be read"
+        };
+    }
+}
+
+} // namespace
+
+PackedLogic4 Interpreter::read_call_result(const ProcessId process,
+    const std::size_t slot, const DebugFrameProgram& frame) const
+{
+    return read_local_register(
+        process, slot, 0U, LocalTable::call_result, frame);
 }
 
 PackedLogic4 Interpreter::read_frame_local(const ProcessId process,
-    const std::size_t local_index, const std::size_t newer_activations) const
+    const std::size_t local_index, const std::size_t newer_activations,
+    const DebugFrameProgram& frame) const
 {
     return read_local_register(
-        process, local_index, newer_activations, LocalTable::frame);
+        process, local_index, newer_activations, LocalTable::frame, frame);
 }
 
 PackedLogic4 Interpreter::read_debug_local(
     const ProcessId process,
     const std::size_t local_index,
-    const std::size_t newer_activations) const
+    const std::size_t newer_activations,
+    const DebugFrameProgram& frame) const
 {
     return read_local_register(
-        process, local_index, newer_activations, LocalTable::debug);
+        process, local_index, newer_activations, LocalTable::debug, frame);
 }
 
 PackedLogic4 Interpreter::read_local_register(
     const ProcessId process,
     const std::size_t local_index,
     const std::size_t newer_activations,
-    const LocalTable table) const
+    const LocalTable table,
+    const DebugFrameProgram& frame) const
 {
     // A kernel thread member, or a fork child of one, owns its registers.
     const auto kernel_owner = impl_->static_kernel
@@ -6411,9 +6507,11 @@ PackedLogic4 Interpreter::read_local_register(
     const bool kernel_member = kernel_owner.has_value();
     const auto* const kernel_original = kernel_member
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    require_reference_frame(frame, kernel_member);
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     const auto& locals = table == LocalTable::call_result
         ? program.call_results()
         : table == LocalTable::frame ? program.frame_locals()
@@ -6429,20 +6527,21 @@ PackedLogic4 Interpreter::read_local_register(
                 && is_system_call_value_slot(local));
     }
     auto& state = impl_->get_process(process);
+    require_running_activation(state, frame, newer_activations);
     if (newer_activations != 0U) {
         // Entering an automatic callable again saves the registers of the
         // activation it shadows (push_callable_frame), newest last, as the
         // kernel's CallableFramePush does.
         const auto& frames = state.cold().callable_frames;
         auto remaining = newer_activations;
-        for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
-            const auto saved = std::ranges::find(frame->packed_ids,
+        for (auto held = frames.rbegin(); held != frames.rend(); ++held) {
+            const auto saved = std::ranges::find(held->packed_ids,
                 local.register_id);
-            if (saved == frame->packed_ids.end() || --remaining != 0U) {
+            if (saved == held->packed_ids.end() || --remaining != 0U) {
                 continue;
             }
-            const auto& outer = frame->packed[static_cast<std::size_t>(
-                saved - frame->packed_ids.begin())];
+            const auto& outer = held->packed[static_cast<std::size_t>(
+                saved - held->packed_ids.begin())];
             if (outer.width() != local.width) {
                 throw std::logic_error {
                     "SimIR debug local has not been initialized"
@@ -6452,12 +6551,13 @@ PackedLogic4 Interpreter::read_local_register(
         }
         throw std::logic_error { "SimIR debug local has no outer activation" };
     }
+    require_reference_frame(frame, state.executor != nullptr);
     if (state.executor) {
         return state.executor->read_register(
             local.register_id, local.width);
     }
-    const auto& value
-        = impl_->ensure_process_frame(state).registers.at(local.register_id);
+    const auto& value = debug_frame_registers(*impl_, state, frame)
+                            .registers.at(local.register_id);
     if (value.width() != local.width) {
         throw std::logic_error { "SimIR debug local has not been initialized" };
     }
@@ -6765,15 +6865,18 @@ void Interpreter::watch_debug_local(const ProcessId process,
 
 SystemVerilogScalarValue Interpreter::read_debug_scalar_local(
     const ProcessId process,
-    const std::size_t local_index) const
+    const std::size_t local_index,
+    const DebugFrameProgram& frame) const
 {
     const auto kernel_owner = impl_->static_kernel
         ? impl_->static_kernel->debug_owner(process) : std::nullopt;
+    require_reference_frame(frame, kernel_owner.has_value());
     const auto* const kernel_original = kernel_owner
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     if (local_index >= program.debug_locals().size()) {
         throw std::out_of_range { "invalid SimIR debug-local index" };
     }
@@ -6781,7 +6884,7 @@ SystemVerilogScalarValue Interpreter::read_debug_scalar_local(
     if (local.systemverilog_scalar == SystemVerilogScalarKind::None) {
         throw std::logic_error { "SimIR debug local is not a scalar value" };
     }
-    const auto packed = read_debug_local(process, local_index);
+    const auto packed = read_debug_local(process, local_index, 0U, frame);
     const auto decoded = decode_systemverilog_scalar_payload(
         packed, local.systemverilog_scalar);
     if (!decoded) {
@@ -6825,17 +6928,20 @@ void Interpreter::write_debug_scalar_local(
 std::string Interpreter::read_debug_string_local(
     const ProcessId process,
     const std::size_t local_index,
-    const std::size_t newer_activations) const
+    const std::size_t newer_activations,
+    const DebugFrameProgram& frame) const
 {
     // A kernel thread member, or a fork child of one, owns its registers.
     const auto kernel_owner = impl_->static_kernel
         ? impl_->static_kernel->debug_owner(process) : std::nullopt;
     const bool kernel_member = kernel_owner.has_value();
+    require_reference_frame(frame, kernel_member);
     const auto* const kernel_original = kernel_member
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     if (local_index >= program.debug_string_locals().size()) {
         throw std::out_of_range { "invalid SimIR string debug-local index" };
     }
@@ -6845,26 +6951,28 @@ std::string Interpreter::read_debug_string_local(
             *kernel_owner, local.register_id, newer_activations);
     }
     auto& state = impl_->get_process(process);
+    require_running_activation(state, frame, newer_activations);
     if (newer_activations != 0U) {
         // Entering an automatic callable again saves the strings of the
         // activation it shadows (push_callable_frame), newest last.
         auto remaining = newer_activations;
         const auto& frames = state.cold().callable_frames;
-        for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
+        for (auto held = frames.rbegin(); held != frames.rend(); ++held) {
             const auto saved = std::ranges::find(
-                frame->string_ids, local.register_id);
-            if (saved == frame->string_ids.end() || --remaining != 0U) {
+                held->string_ids, local.register_id);
+            if (saved == held->string_ids.end() || --remaining != 0U) {
                 continue;
             }
-            return frame->strings[static_cast<std::size_t>(
-                saved - frame->string_ids.begin())];
+            return held->strings[static_cast<std::size_t>(
+                saved - held->string_ids.begin())];
         }
         throw std::logic_error { "SimIR debug string local has no outer activation" };
     }
+    require_reference_frame(frame, state.executor != nullptr);
     if (state.executor) {
         return state.executor->read_string_register(local.register_id);
     }
-    return impl_->ensure_process_frame(state).string_registers.at(
+    return debug_frame_registers(*impl_, state, frame).string_registers.at(
         local.register_id);
 }
 
@@ -6946,16 +7054,18 @@ void Interpreter::write_debug_container_local(const ProcessId process,
         state, local.register_id, std::make_shared<ContainerValue>(value));
 }
 
-std::string Interpreter::read_call_result_string(
-    const ProcessId process, const std::size_t slot) const
+std::string Interpreter::read_call_result_string(const ProcessId process,
+    const std::size_t slot, const DebugFrameProgram& frame) const
 {
     const auto kernel_owner = impl_->static_kernel
         ? impl_->static_kernel->debug_owner(process) : std::nullopt;
+    require_reference_frame(frame, kernel_owner.has_value());
     const auto* const kernel_original = kernel_owner
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     if (slot >= program.call_results().size()
         || program.call_results()[slot].storage != DebugLocalStorage::string) {
         throw std::out_of_range { "invalid SimIR string call-result slot" };
@@ -6965,22 +7075,25 @@ std::string Interpreter::read_call_result_string(
         return impl_->static_kernel->debug_string_register(*kernel_owner, reg);
     }
     auto& state = impl_->get_process(process);
+    require_reference_frame(frame, state.executor != nullptr);
     if (state.executor) {
         return state.executor->read_string_register(reg);
     }
-    return impl_->ensure_process_frame(state).string_registers.at(reg);
+    return debug_frame_registers(*impl_, state, frame).string_registers.at(reg);
 }
 
-ContainerValue Interpreter::read_call_result_container(
-    const ProcessId process, const std::size_t slot) const
+ContainerValue Interpreter::read_call_result_container(const ProcessId process,
+    const std::size_t slot, const DebugFrameProgram& frame) const
 {
     const auto kernel_owner = impl_->static_kernel
         ? impl_->static_kernel->debug_owner(process) : std::nullopt;
+    require_reference_frame(frame, kernel_owner.has_value());
     const auto* const kernel_original = kernel_owner
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     if (slot >= program.call_results().size()
         || program.call_results()[slot].storage
             != DebugLocalStorage::container) {
@@ -6991,26 +7104,29 @@ ContainerValue Interpreter::read_call_result_container(
         return impl_->static_kernel->debug_container_register(*kernel_owner, reg);
     }
     auto& state = impl_->get_process(process);
+    require_reference_frame(frame, state.executor != nullptr);
     if (state.executor) {
         return state.executor->read_container_register(reg);
     }
-    (void)impl_->ensure_process_frame(state);
-    return impl_->read_container_register(state, reg);
+    return debug_frame_container(*impl_, state, frame, reg);
 }
 
 ContainerValue Interpreter::read_debug_container_local(
     const ProcessId process,
-    const std::size_t local_index) const
+    const std::size_t local_index,
+    const DebugFrameProgram& frame) const
 {
     // A kernel thread member, or a fork child of one, owns its registers.
     const auto kernel_owner = impl_->static_kernel
         ? impl_->static_kernel->debug_owner(process) : std::nullopt;
     const bool kernel_member = kernel_owner.has_value();
+    require_reference_frame(frame, kernel_member);
     const auto* const kernel_original = kernel_member
         ? impl_->static_kernel->debug_program(*kernel_owner) : nullptr;
-    const auto program = kernel_original != nullptr
-        ? ProcessProgramView { *kernel_original }
-        : impl_->processes.program_view(kernel_owner.value_or(process));
+    const auto program = debug_frame_tables(*impl_, kernel_original != nullptr
+            ? ProcessProgramView { *kernel_original }
+            : impl_->processes.program_view(kernel_owner.value_or(process)),
+        frame);
     if (local_index >= program.debug_container_locals().size()) {
         throw std::out_of_range {
             "invalid SimIR container debug-local index"
@@ -7022,11 +7138,11 @@ ContainerValue Interpreter::read_debug_container_local(
             *kernel_owner, local.register_id);
     }
     auto& state = impl_->get_process(process);
+    require_reference_frame(frame, state.executor != nullptr);
     if (state.executor) {
         return state.executor->read_container_register(local.register_id);
     }
-    (void)impl_->ensure_process_frame(state);
-    return impl_->read_container_register(state, local.register_id);
+    return debug_frame_container(*impl_, state, frame, local.register_id);
 }
 
 bool Interpreter::stopped_by_design() const noexcept

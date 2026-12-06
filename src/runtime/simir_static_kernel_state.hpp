@@ -627,19 +627,6 @@ public:
         const std::optional<PackedLogic4>& count = std::nullopt);
     /// Debugger plan: members stop at their debug points.
     [[nodiscard]] bool debug_points() const noexcept { return debug_points_; }
-    /// A mixed kernel with a host boundary: its first round, the VHDL
-    /// initialization, runs in the first delta after the host's time-zero
-    /// SystemVerilog work it reads (vhdl_round_waits_for_host), so
-    /// Interpreter::start queues its first activation instead of running it.
-    /// A kernel whose members make delayed writes likewise: their time-zero
-    /// updates mature as host tasks of the Active region, which run between
-    /// the kernel's rounds (IEEE 1800-2023 4.5, 4.7), not before the
-    /// scheduler starts.
-    [[nodiscard]] bool queues_first_activation() const noexcept
-    {
-        return (mixed_ && host_boundary_) || vhdl_host_cycles_
-            || host_delayed_writes_;
-    }
     /// The host process the kernel runs as, a member's or the synthetic one
     /// of a design whose processes are all hosted.
     [[nodiscard]] bool is_host(const ProcessId process) const noexcept
@@ -691,6 +678,15 @@ public:
     /// member's scheduler program.
     [[nodiscard]] ProcessProgramView member_program(const std::uint32_t member) const
     {
+        // A shared subprogram program's member: the program over the
+        // invoking process's (gate BF P1).
+        if (const auto id = members_[member].subprogram;
+            id != static_kernel_detail::no_slot) {
+            return ProcessProgramView {
+                impl_.processes.program_view(members_[member].process),
+                *impl_.subprograms[id]
+            };
+        }
         const auto process = members_[member].process;
         if (const auto* original = startup_program(process)) {
             return ProcessProgramView { *original };
@@ -801,6 +797,15 @@ private:
     struct Member {
         ProcessId process { };
         StaticKernelMemberKind kind { };
+        /// A shared subprogram program's member (gate BF P1): its
+        /// SubprogramId, else no_slot. Nothing schedules it: an invoking
+        /// thread runs it to its ReturnSubprogram (invoke_subprogram), and
+        /// `process` names the invoking process meanwhile, whose reports
+        /// and failures the program's are.
+        std::uint32_t subprogram { static_kernel_detail::no_slot };
+        /// Its program runs an activation (a recursive invocation keeps
+        /// that activation's state aside).
+        bool subprogram_active { };
         /// A VHDL process (delta rounds); otherwise SystemVerilog.
         bool vhdl { };
         /// A VHDL-2019 process: reports and assertions follow the std.env
@@ -920,9 +925,34 @@ private:
         /// registers (commit_dynamic_containers): a run of its reference
         /// operations borrows them (HeldContainerLoan).
         bool holds_kernel_dynamic { };
+        /// Those registers are lent to a run of its reference operations
+        /// (HeldContainerLoan). A compiled member's reference-format
+        /// registers (reference_containers) stay so all the time (their
+        /// operations run through KOp::generic), so `dynamic_containers`
+        /// is not empty between loans.
+        bool kernel_dynamic_lent { };
+        /// Per container register (plan_reference_containers): 1 when the
+        /// compiled member keeps it in the reference's format (a type the
+        /// kernel holds no native container for, a binding of a host
+        /// object, or a register an operation moves values between with
+        /// such a register); 2 for a register of a kernel array bound to
+        /// several objects, which the reference's binding rebinds at run
+        /// time (container_registers). The operations naming either run
+        /// through KOp::generic. Empty for a member never planned.
+        std::vector<std::uint8_t> reference_containers;
         [[nodiscard]] bool dynamic_container(const ContainerRegisterId id) const
         {
             return id < dynamic_containers.size() && dynamic_containers[id];
+        }
+        [[nodiscard]] bool reference_container(const ContainerRegisterId id) const
+        {
+            return id < reference_containers.size() && reference_containers[id] == 1U
+                && dynamic_container(id);
+        }
+        /// A reference-format or rebound register (reference_containers).
+        [[nodiscard]] bool generic_container(const ContainerRegisterId id) const
+        {
+            return id < reference_containers.size() && reference_containers[id] != 0U;
         }
         /// The program's shared operation body while `operations` still
         /// expands it (null once specialization rewrote them); members
@@ -1018,6 +1048,9 @@ private:
         /// VHDL delta mode: a register holds a value compiled code cannot
         /// represent, so the member runs on the reference evaluator.
         bool generic_mode { };
+        /// The thread whose call stack the compiled body still holds since
+        /// its last run (Thread::stack_resident), or no_slot.
+        std::uint32_t resident_thread { static_kernel_detail::no_slot };
         /// Automatic frames are no-ops (isolated callables, no recursion);
         /// both tiers skip them so a deoptimization can continue mid-call.
         bool frames_elided { };
@@ -1481,6 +1514,124 @@ private:
     /// Each slot's conversion members, in the host's dependents order.
     std::vector<std::vector<std::uint32_t>> slot_conversions_;
     std::vector<std::uint32_t> conversion_members_;
+    /// The member of each shared subprogram program a member invokes, by
+    /// SubprogramId (no_slot for the others; gate BF P1), and the widths of
+    /// its interface registers the invocations copy (SubprogramCopy::width,
+    /// 0 when they differ or one is unknown).
+    std::vector<std::uint32_t> subprogram_members_;
+    std::vector<std::vector<std::pair<RegisterId, std::uint32_t>>>
+        subprogram_interface_widths_;
+    /// Each program's container registers as an activation starts: the
+    /// default value of each register's type (copy-on-write, as the
+    /// reference's invoke_subprogram makes them).
+    std::vector<std::vector<Impl::SharedContainerValue>>
+        subprogram_container_defaults_;
+    /// The ReturnSubprogram of the running activation was reached; the
+    /// activations nested on the host stack.
+    bool subprogram_returned_ { };
+    std::uint32_t subprogram_depth_ { };
+    /// Whether a program (or one it invokes) may suspend the invoking
+    /// thread (a VHDL procedure's wait, STOP, FINISH: IEEE 1076-2008 10.2,
+    /// 16.5); its invocations are thread boundaries.
+    std::vector<std::uint8_t> subprogram_suspends_;
+    [[nodiscard]] bool subprogram_suspends(const SubprogramId id) const noexcept
+    {
+        return id < subprogram_suspends_.size() && subprogram_suspends_[id] != 0U;
+    }
+    /// A program member's activation state: its compiled register file and
+    /// call stack, its reference registers, strings and containers.
+    struct SubprogramActivationState {
+        std::vector<Word> registers;
+        std::vector<PackedLogic4> wide;
+        std::vector<std::uint64_t> call_entries;
+        std::vector<std::uint64_t> frame_entries;
+        std::vector<PackedLogic4> reference;
+        std::vector<KernelString> strings;
+        std::vector<Impl::SharedContainerValue> containers;
+        bool generic_mode { };
+    };
+    void capture_activation(const Member& member, SubprogramActivationState& state) const;
+    void load_activation(Member& member, SubprogramActivationState& state);
+    /// An activation's out values, in the order of its out copies.
+    /// A narrow compiled register's value word and mask word (unknown,
+    /// weak), copied as they are into a register of another body of the
+    /// same width and kind (direct_word).
+    struct CompiledWord {
+        Word value { };
+        Word shadow { };
+        bool direct { };
+    };
+    struct SubprogramResults {
+        std::vector<PackedLogic4> packed;
+        /// By packed out copy: the compiled word stored directly into the
+        /// invoking body (CompiledWord::direct), with no packed value.
+        std::vector<CompiledWord> words;
+        std::vector<KernelString> strings;
+        std::vector<Impl::SharedContainerValue> containers;
+    };
+    /// Register `from_reg` of `from` as register `to_reg` of `to` holds it,
+    /// when both are narrow registers of one width and kind and `to` can
+    /// hold its unknown and weak elements; else not direct.
+    [[nodiscard]] static CompiledWord direct_word(const CompiledBody& from,
+        const Word* from_registers, RegisterId from_reg, ValueKind from_kind,
+        const CompiledBody& to, RegisterId to_reg, ValueKind to_kind);
+    static void store_direct_word(const CompiledBody& to, Word* to_registers,
+        RegisterId reg, const CompiledWord& word);
+    /// A compiled member's InvokeSubprogram (KOp::generic): the actuals
+    /// come from, and the results go to, its compiled register file
+    /// directly (direct_word) where they can.
+    bool invoke_compiled(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        const InvokeSubprogram& operation, bool two_state_code);
+    /// An activation whose thread suspended inside the program: its state
+    /// while other activations use the member, the invoking process, and
+    /// the invoking thread, which waits at its InvokeSubprogram.
+    struct ParkedActivation {
+        SubprogramActivationState state;
+        SubprogramResults results;
+        ProcessId process { };
+        std::uint32_t callee_member { };
+        std::uint32_t caller_member { };
+        std::uint32_t caller_pc { };
+        std::uint32_t caller_thread { };
+        bool returned { };
+        bool ended { };
+    };
+    std::vector<std::unique_ptr<ParkedActivation>> parked_activations_;
+    std::vector<std::uint32_t> free_parked_activations_;
+    /// Runs an activation for `caller_thread` of member `member` (no_slot:
+    /// the activation may not suspend); the parked activation's index when
+    /// the program's thread suspended, else no_slot with `results` filled.
+    /// `caller_body`: the actuals are read from that compiled register file
+    /// (`caller_registers`), and results the body can hold come back as
+    /// SubprogramResults::words.
+    std::uint32_t run_activation(std::uint32_t member, std::uint32_t caller_thread,
+        std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
+        const CompiledBody* caller_body = nullptr, const Word* caller_registers = nullptr);
+    /// The out values of the program member's finished activation.
+    void collect_activation_results(std::uint32_t callee_index, std::uint32_t caller,
+        std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
+        const CompiledBody* caller_body = nullptr);
+    /// Stores `results` into the invoking member's reference registers.
+    void store_activation_results(std::uint32_t member, const InvokeSubprogram& operation,
+        SubprogramResults& results);
+    /// The thread runner's part for a program thread with a parked
+    /// activation: loads it, runs the thread, parks it again or ends it and
+    /// runs the invoking thread on.
+    void resume_parked_activation(std::uint32_t thread);
+    /// Adds the members of the shared subprogram programs the members
+    /// invoke (build_fresh).
+    void add_subprogram_members(bool keep_names);
+    /// Runs an InvokeSubprogram of the member's thread at `pc`: copies the
+    /// actuals into the program's member, runs it to its ReturnSubprogram
+    /// on a thread of its own, and copies the results back into the
+    /// member's reference registers.
+    void invoke_subprogram(std::uint32_t member, std::uint32_t pc,
+        const InvokeSubprogram& operation);
+    /// An invoked program's activation ended without its ReturnSubprogram
+    /// (a halt): the invoking thread ends at the invocation, as the
+    /// reference's invoke_subprogram ends its process (run_thread).
+    struct SubprogramHalted { };
     std::vector<std::uint32_t> conversion_queue_;
     std::vector<std::uint8_t> conversion_queued_;
     bool running_conversions_ { };
@@ -1782,6 +1933,11 @@ private:
     bool execute_generic(CompiledBody& body, Word* registers,
         const static_kernel_detail::KInst& inst, std::uint32_t member,
         bool two_state_code = false);
+    /// The in-place element read of execute_generic_kind<VhdlShaped>;
+    /// nullopt when the instruction takes the generic bridge.
+    std::optional<bool> shaped_element_read_in_place(CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst,
+        std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
     /// execute_generic for operation kind K (generated code's per-kind
     /// helper native_generic_kind<K>): no dispatch over operation kinds.
     template <std::size_t K>
@@ -2410,6 +2566,8 @@ private:
     /// the kernel holds (native_dynamic_type) and every operation naming one
     /// is a KOp::dyn operation.
     [[nodiscard]] const char* dynamic_containers_reason(const Member& member) const;
+    /// Fills Member::reference_containers before dynamic_containers_reason.
+    void plan_reference_containers(Member& member) const;
     /// FSIM_PROFILE_KERNEL: the first member a reason keeps off the
     /// compiled tier, with its operations.
     void profile_not_compiled_example(std::size_t index,
@@ -3111,6 +3269,12 @@ private:
         /// whether the resumption was the timeout.
         std::optional<SimulationTick> deadline;
         std::optional<RegisterId> timeout_result;
+        /// A shared subprogram program's thread suspended inside its
+        /// activation: the parked activation (parked_activations_) its run
+        /// loads; an invoking thread waiting for that activation: the one it
+        /// waits for. no_slot otherwise (gate BF P1).
+        std::uint32_t parked_activation { static_kernel_detail::no_slot };
+        std::uint32_t awaited_activation { static_kernel_detail::no_slot };
         /// Mailbox values delivered while it waited (IEEE 1800-2023 15.4),
         /// written to its registers when it resumes.
         struct DeliveredResult {
@@ -3126,6 +3290,10 @@ private:
         /// suspended: {depth, frame pairs}, the depth return targets, then
         /// the frame pairs (CompiledBody::frame_entries).
         std::vector<Word> stack;
+        /// The call stack is still in its member's compiled body (the
+        /// thread ran last, Member::resident_thread): `stack` is stale until
+        /// spill_resident_stack.
+        bool stack_resident { };
         /// The last debug point the thread passed (a source position for
         /// its process_suspend notification); no_slot before the first.
         std::uint32_t last_point { static_kernel_detail::no_slot };
@@ -3560,8 +3728,13 @@ private:
 
     /// redirect: the thread continues at redirect_pc_ (a disabled block's
     /// end); killed: a disable ended the running thread itself.
+    /// wait_invocation: the thread waits, at the operation, for the program
+    /// activation it invoked to return (a parked activation, gate BF P1).
     enum class Boundary : std::uint8_t { none, advance, suspend, finish, redirect,
-        killed };
+        killed, wait_invocation };
+    /// The InvokeSubprogram boundary of a suspending program (gate BF P1).
+    Boundary invoke_boundary(std::uint32_t thread, std::uint32_t pc,
+        const InvokeSubprogram& operation);
     std::uint32_t redirect_pc_ { };
     /// Behavioral: the thread and position compiled code starts at, and the
     /// suspension operation it stopped at.
@@ -3642,6 +3815,33 @@ private:
     [[nodiscard]] StaticKernelTemplate operation_template(
         const OperationTier& tier) const;
     [[nodiscard]] OperationTier* operation_tier(std::uint32_t member, bool thread);
+    /// Tiered start (as nvc interprets before it compiles): whether this
+    /// entry of a member's tier should run compiled code. A member runs on
+    /// the reference steps until it has interpreted
+    /// `operation_tier_threshold_` times its operation count (scaled up
+    /// for programs over 1024 operations): the code generator's cost grows
+    /// with the program's size, the gain with the steps run (a prologue or
+    /// a run-once report never reaches it). A shared tier compiled for one
+    /// member is bound to every member sharing it.
+    /// FSIM_KERNEL_TIER_THRESHOLD sets the factor (0 compiles at once).
+    [[nodiscard]] bool operation_tier_due(std::uint32_t member, bool thread);
+    /// Reference steps each member ran (step_generic, behavioral_step).
+    std::vector<std::uint64_t> member_interpreted_steps_;
+    /// FSIM_PROFILE_KERNEL: reference steps by member and pc, reported by
+    /// the source statement (the preceding DebugPoint) that holds them.
+    std::vector<std::vector<std::uint64_t>> profile_pc_steps_;
+    void profile_pc_step(std::uint32_t member, std::uint32_t pc)
+    {
+        if (profile_pc_steps_.size() <= member) {
+            profile_pc_steps_.resize(member + 1U);
+        }
+        auto& steps = profile_pc_steps_[member];
+        if (steps.size() <= pc) {
+            steps.resize(pc + 1U, 0U);
+        }
+        ++steps[pc];
+    }
+    std::uint32_t operation_tier_threshold_ { 64U };
     /// Runs the operation tier from `pc`: the position it stopped at
     /// (operation_tier_stop: a thread boundary, operation_tier_boundary_ at
     /// operation_tier_pc_), or nothing when the member has no tier code.
@@ -3996,7 +4196,12 @@ private:
         const CallableFramePop& op, FrameResults& kept);
     void keep_frame_results(std::uint32_t member_index, std::uint32_t pc,
         const CallableFramePop& op, FrameResults& kept);
-    void frame_storage(std::uint32_t member_index, std::uint32_t pc, bool push);
+    /// With `instance`, `program` and `save` (the frame instruction's
+    /// FrameSave), also the frame's registers held as reference values
+    /// (CompiledBody::frame_wide).
+    void frame_storage(std::uint32_t member_index, std::uint32_t pc, bool push,
+        CompiledBody* instance = nullptr, const CompiledBody* program = nullptr,
+        std::uint32_t save = 0U);
     [[nodiscard]] std::uint32_t compiled_frame_count(const CompiledBody& body,
         const std::uint64_t* words, std::uint64_t pairs) const;
     [[nodiscard]] std::optional<PackedLogic4> exact_register(
@@ -4168,6 +4373,10 @@ private:
     /// counts it, its waits lapse.
     void kill_thread(std::uint32_t thread);
     void release_thread(std::uint32_t thread);
+    /// Moves the call stack a member's compiled body holds for its resident
+    /// thread into that thread's `stack` (before another thread runs the
+    /// body, the body changes, or anything reads the thread's stack).
+    void spill_resident_stack(std::uint32_t member);
     /// Copies the running thread's innermost activation of each callable
     /// between the member's registers and its contexts (load: only the
     /// escaping ones when `escaping_only`).
@@ -4202,6 +4411,8 @@ private:
     void ready_thread_in(std::uint32_t thread, SchedulerPhase phase);
     [[nodiscard]] bool run_ready_threads();
     void run_thread(std::uint32_t thread);
+    /// run_thread's loop for a thread whose member state is in place.
+    void run_thread_body(std::uint32_t thread);
     void wait_on(std::uint32_t thread, std::span<const Sensitivity> entries);
     void finish_thread(std::uint32_t thread);
     /// A program's members (IEEE 1800-2023 24.7), as the reference's
@@ -5322,8 +5533,9 @@ private:
     /// A VHDL member stages updates of host signals (a delayed assignment's
     /// target), which the host applies in its update phase, or reads a host
     /// signal's attributes from the host's history: the kernel's rounds are
-    /// the host's deltas from the initialization on (queues_first_activation)
-    /// and the kernel never owns time.
+    /// the host's deltas from the initialization on (Interpreter::start
+    /// queues every kernel's first activation) and the kernel never owns
+    /// time.
     bool vhdl_host_cycles_ { };
     /// Behavioral threads waiting for the delta after time zero to start
     /// (Member::start_late), in member order.

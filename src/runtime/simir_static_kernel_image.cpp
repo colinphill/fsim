@@ -479,8 +479,9 @@ bool Interpreter::Impl::StaticKernel::image_scope(
 {
     // Hosted processes and debug points are planned with the host; the
     // keep-names diagnostics name every member.
+    // Nor do the members of shared subprogram programs (gate BF P1).
     return spec.hosted.empty() && !spec.debug_points && !debug_points_
-        && !profile_ && !trace_
+        && !profile_ && !trace_ && impl_.subprograms.empty()
         && std::getenv("FSIM_KERNEL_DUMP") == nullptr
         && std::getenv("FSIM_KERNEL_VERIFY_BODIES") == nullptr
         && std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr;

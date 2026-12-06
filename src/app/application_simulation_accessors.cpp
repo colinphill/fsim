@@ -25,6 +25,20 @@ const runtime::simir::Process& Simulation::process_program(
     return impl_->interpreter->process_program(process);
 }
 
+std::size_t Simulation::subprogram_program_count() const noexcept
+{
+    return impl_->interpreter->subprogram_program_count();
+}
+
+const runtime::simir::Process& Simulation::frame_program(
+    const runtime::simir::ProcessId design_process,
+    const runtime::simir::DebugFrameProgram& frame) const
+{
+    return frame.subprogram
+        ? impl_->interpreter->subprogram_program(*frame.subprogram)
+        : impl_->interpreter->process_program(design_process);
+}
+
 std::optional<runtime::simir::SignalId> Simulation::nettype_resolution_signal(
     const runtime::simir::ProcessId process) const
 {
@@ -624,10 +638,11 @@ runtime::simir::DriveStrength Simulation::read_signal_strength(
 
 std::string Simulation::read_process_string_local(
     const runtime::simir::ProcessId process,
-    const std::size_t local_index, const std::size_t newer_activations) const
+    const std::size_t local_index, const std::size_t newer_activations,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
     return impl_->interpreter->read_debug_string_local(
-        process, local_index, newer_activations);
+        process, local_index, newer_activations, frame);
 }
 
 std::vector<Simulation::HostFrameVariable> Simulation::host_frame_variables(
@@ -697,10 +712,11 @@ void Simulation::write_process_container_local(
 runtime::simir::ContainerValue
 Simulation::read_process_container_local(
     const runtime::simir::ProcessId process,
-    const std::size_t local_index) const
+    const std::size_t local_index,
+    const runtime::simir::DebugFrameProgram& frame) const
 {
     return impl_->interpreter->read_debug_container_local(
-        process, local_index);
+        process, local_index, frame);
 }
 
 const std::string& Simulation::read_string_object(

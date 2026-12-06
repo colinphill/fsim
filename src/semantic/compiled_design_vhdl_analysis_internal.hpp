@@ -299,6 +299,10 @@ public:
     [[nodiscard]] const Region* find(ScopeId scope) const noexcept;
     /// The design unit whose text `scope` belongs to, or nullptr.
     [[nodiscard]] const vhdl::Unit* unit_of(ScopeId scope) const noexcept;
+    /// 6.6.3: the implicit aliases (literals, units, predefined operations)
+    /// a nonobject alias `alias` declares once its name is resolved to an
+    /// enumeration or physical type or subtype; nothing for another alias.
+    void declare_type_alias(const vhdl::Declaration& alias);
     /// The library logical name of `unit` (WORK denotes it, 13.2).
     [[nodiscard]] support::SymbolId library_of(const vhdl::Unit& unit) const noexcept;
     /// The primary units of library `library` named `name` (13.1): entity,

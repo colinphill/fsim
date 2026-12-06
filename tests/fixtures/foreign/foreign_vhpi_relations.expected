@@ -11,6 +11,10 @@
 #c call drive funcdecl=- subpdecl=:top:drive drivensigs=:top:s
 #c call "+" isoperator=1 opname="+" subpdecl=-
 #c call twice kind=vhpifunccallk funcdecl=:top:twice isoperator=0 params=1 static=1002 actual=vhpiintliteralk 2
+#c conditional vhpivarassignstmtk lhs=r rhs=vhpiintliteralk 9
+#c conditional vhpivarassignstmtk lhs=r rhs=vhpiintliteralk 4
+#c conditional vhpivarassignstmtk lhs=r rhs=vhpiintliteralk 5
+#c conditional vhpivarassignstmtk lhs=r rhs=vhpiintliteralk 6
 #c range kind=vhpiintrangek left=2 right=6
 #c simnet of s=:top:s of t=:top:t of a process=-
 #c contributors of t=1 local=1

@@ -93,7 +93,7 @@ foreach(FSIM_TOKEN IN ITEMS
     "fsim-code-coverage-foundation-v3"
     "format 9, portable schema 16, compiled-HIR bundle 15"
     "format 2, runtime ABI 1, SystemC ABI 4"
-    "runtime 148"
+    "runtime 149"
     "C++ SDK consumers must"
     "VhdlBindingIndication"
     "DesignIR 7"

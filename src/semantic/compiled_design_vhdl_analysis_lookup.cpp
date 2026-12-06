@@ -867,6 +867,62 @@ void collect(const Regions& regions, const support::SymbolId designator,
                 potential.push_back(hit);
             }
         }
+        // 12.3: an occurrence whose visible declarations all denote the
+        // same named entity is legal. Potentially visible declarations that
+        // are that entity's declaration and aliases of it (6.6: `use P.all;`
+        // with type T and `use Q.all;` with `alias T is P.T;`) are made
+        // directly visible as the one entity, not refused by 12.4 c) (owner
+        // 12-04; nvc and xsim agree). Different entities stay ambiguous.
+        if (potential.size() > 1U) {
+            const auto entity = [&](const vhdl::Declaration* declaration)
+                -> std::optional<DeclarationId> {
+                for (std::size_t steps { }; declaration != nullptr && steps < 64U; ++steps) {
+                    if (declaration->form != vhdl::DeclarationForm::alias) {
+                        return declaration->id;
+                    }
+                    // A whole-entity alias (no signature, no part, 6.6.2,
+                    // 6.6.3) whose name analysis is stored.
+                    // While names are analyzed, the parser's target
+                    // expression of a selected name is still kept
+                    // (Analysis::complete_whole_object_aliases drops it).
+                    const auto* const written = declaration->initializer
+                        ? design.vhdl_hir.find_expression(*declaration->initializer)
+                        : nullptr;
+                    if (declaration->alias_signature
+                        || (declaration->initializer
+                            && (written == nullptr
+                                || written->kind != vhdl::ExpressionKind::name))
+                        || !declaration->alias_target || !declaration->alias_target->analyzed
+                        || !declaration->alias_target->selected
+                        || declaration->alias_target->selected_parts != 0U) {
+                        return std::nullopt;
+                    }
+                    declaration = design.vhdl_hir.find_declaration(
+                        *declaration->alias_target->selected);
+                }
+                return std::nullopt;
+            };
+            std::optional<DeclarationId> common;
+            bool same = true;
+            for (const auto& entry : potential) {
+                const auto denoted = entry.declaration != nullptr && !entry.implicit
+                        && !entry.standard && !entry.served && !entry.undeclared
+                    ? entity(entry.declaration)
+                    : std::nullopt;
+                if (!denoted || (common && *common != *denoted)) {
+                    same = false;
+                    break;
+                }
+                common = denoted;
+            }
+            if (same && common) {
+                const auto own = std::ranges::find_if(potential, [&](const Potential& entry) {
+                    return entry.declaration->id == *common;
+                });
+                const Potential kept = own != potential.end() ? *own : potential.front();
+                potential.assign(1U, kept);
+            }
+        }
         // 12.4: with a non-overloadable potentially visible homograph beside
         // another potentially visible entity, neither is made visible.
         const bool any_non_overloadable = std::ranges::any_of(

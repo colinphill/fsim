@@ -30,6 +30,7 @@
 #include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1054,6 +1055,9 @@ private:
         // the report hook already issued the failure (F-K-V177).
         runtime::simir::RunTimeCheck check { runtime::simir::RunTimeCheck::none };
         bool reported { };
+        // The failed check converts the evaluated value into its
+        // destination's subtype (10.6.2.1, 14.4.2.5).
+        bool value_conversion { };
     };
     // The reports of one evaluation in order; `failure` is the assertion
     // of severity failure that ended it, as the run-time diagnostic
@@ -1104,6 +1108,16 @@ private:
     // did (F-K-V183).
     bool issue_compiled_vhdl_value_reports(
         const VhdlElaborationReports& reports, bool value_used);
+    // The initial value of `declaration`, an array object of a constrained
+    // length `width` bits, evaluated at elaboration into `value` or failing
+    // its conversion's length check (`reports`), whose length differs from
+    // the object's: FSIM-ELAB-VHINIT-002 (IEEE 1076-2008 14.4.2.5, 6.4.2.x).
+    // Whether it was reported.
+    bool issue_vhdl_initial_value_length(
+        const VhdlElaborationReports& reports,
+        const std::optional<PackedLogic4>& value, std::size_t width,
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::Declaration& declaration);
     // With `reports`, the reports the run issued are kept there, and an
     // assertion of severity failure that ends the run too (the value is
     // then nullopt); without, they are dropped.
@@ -1247,7 +1261,9 @@ private:
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
-        ContainerMap& container_objects);
+        ContainerMap& container_objects,
+        // The declaration whose initial value `expression` is.
+        const semantic::vhdl::Declaration* initialized = nullptr);
     // A composite generic actual evaluated in the parent region once it is
     // elaborated (IEEE 1076-2008 14.4.2.1), as bits of `subtype`.
     std::optional<PackedLogic4> evaluate_compiled_vhdl_composite_actual(
@@ -1290,6 +1306,18 @@ private:
         const semantic::SpecializedHirUnit& specialization,
         SignalMap& signals,
         ContainerMap& container_objects);
+    // The package object `id` materialized (once, on its first use: an
+    // initial value may read another package's object, IEEE 1076-2008 14.2,
+    // 14.4.2.5); null when it failed or is being materialized.
+    struct PackageObjectBindings;
+    const PackageObjectBindings* materialize_compiled_vhdl_package_object(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::DeclarationId id);
+    // The protected anchor of a package shared variable `id` of a protected
+    // type, materialized on its first use; nullopt for any other object.
+    std::optional<ContainerObjectId> compiled_vhdl_package_protected_object(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::DeclarationId id);
     // The copies of the package instantiations declared directly in a block
     // or generate region (`declarations`): their objects are the region's
     // own, named below `path`, bound by the copy declaration. Those of a
@@ -2001,6 +2029,41 @@ private:
     void attach_verilog_specify_drivers(
         std::size_t first_path,
         std::span<const ProcessId> processes);
+
+    /// FSIM_PROFILE_PHASES census: why a VHDL concurrent or process
+    /// occurrence missed a template or was not stored as one.
+    enum class TemplateCensusReason : std::uint8_t {
+        lookup_no_entry,
+        lookup_none,
+        lookup_invocation_identity,
+        lookup_exact_overlay,
+        lookup_scalar_actuals,
+        lookup_key_other,
+        lookup_formals,
+        lookup_replay,
+        lookup_advance_invocation,
+        store_not_lowered,
+        store_diagnostics,
+        store_generated_processes,
+        store_instance_path,
+        store_string_registers,
+        store_startup_container_objects,
+        store_trigger_regions,
+        store_invocation_identity,
+        store_process_shape,
+        store_formals,
+        store_formals_operation,
+        store_instance_subprogram_invocation,
+        count,
+    };
+    void record_template_reason(const bool process_source,
+        const TemplateCensusReason reason) noexcept
+    {
+        if (lowering_census_enabled_) {
+            ++template_reason_counts_[process_source ? 1U : 0U]
+                                     [static_cast<std::size_t>(reason)];
+        }
+    }
 
     void record_lowering_census(
         std::size_t& counter,
@@ -3434,6 +3497,8 @@ private:
         vhdl_package_objects_;
     std::unordered_map<std::uint32_t, PackageObjectBindings>
         vhdl_package_object_bindings_;
+    // Package objects being materialized, or whose materialization failed.
+    std::unordered_set<std::uint32_t> vhdl_package_objects_pending_;
     // A signal's resolver: a native resolution (a project binding's
     // resolver, or IEEE.STD_LOGIC_1164 RESOLVED, IEEE 1076-2019 16.7), a
     // VHDL resolution function designator, or a VHDL record subtype's
@@ -3642,6 +3707,16 @@ private:
     std::size_t concurrent_template_iteration_hits_ { };
     std::size_t concurrent_template_rejections_ { };
     std::uint64_t concurrent_template_lower_cpu_ns_ { };
+    /// The template census (record_template_reason), by concurrent (0) or
+    /// process (1) occurrence; and the operations exact entries refused, by
+    /// occurrence kind and operation group and alternative, with the
+    /// operation's type name for the report.
+    std::array<std::array<std::size_t,
+                   static_cast<std::size_t>(TemplateCensusReason::count)>, 2>
+        template_reason_counts_ { };
+    std::map<std::tuple<bool, std::size_t, std::size_t>,
+        std::pair<std::string, std::size_t>>
+        template_refused_operations_;
     /// The last element is the overlay class: only templates lowered in the
     /// same overlay class can be replayed, so lookups never scan the others.
     using SystemVerilogConcurrentProcessTemplateKey = std::tuple<

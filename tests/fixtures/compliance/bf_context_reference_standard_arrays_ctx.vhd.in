@@ -1,0 +1,7 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The context declaration of bf_context_reference_standard_arrays.vhd,
+-- compiled in its own compile first.
+context bf_context_reference_standard_arrays_ctx is
+  library ieee;
+  use ieee.std_logic_1164.all;
+end context;

@@ -620,7 +620,7 @@ namespace codec_detail {
                 && value <= runtime::simir::AssertionControlTask::assertvacuousoff;
         } else if constexpr (std::same_as<T, runtime::simir::OutputFormat>) {
             return value >= runtime::simir::OutputFormat::binary
-                && value <= runtime::simir::OutputFormat::unformatted4;
+                && value <= runtime::simir::OutputFormat::vhdl_characters;
         } else if constexpr (
             std::same_as<T, runtime::simir::SvaKind>) {
             return value >= runtime::simir::SvaKind::tick
@@ -943,7 +943,7 @@ namespace codec_detail {
                 && value <= fsim::runtime::simir::AssertionSeverity::failure;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::RunTimeCheck>) {
             return value >= fsim::runtime::simir::RunTimeCheck::none
-                && value <= fsim::runtime::simir::RunTimeCheck::arithmetic;
+                && value <= fsim::runtime::simir::RunTimeCheck::function_return;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::BinaryOperator>) {
             return value >= fsim::runtime::simir::BinaryOperator::bit_and
                 && value <= fsim::runtime::simir::BinaryOperator::vhdl_match_equal;
@@ -1085,6 +1085,9 @@ namespace codec_detail {
         } else if constexpr (std::same_as<T, fsim::runtime::simir::StrengthRank>) {
             return value >= fsim::runtime::simir::StrengthRank::highz
                 && value <= fsim::runtime::simir::StrengthRank::supply;
+        } else if constexpr (std::same_as<T, fsim::runtime::simir::SubprogramRegisterKind>) {
+            return value >= fsim::runtime::simir::SubprogramRegisterKind::packed
+                && value <= fsim::runtime::simir::SubprogramRegisterKind::last;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::UnknownBranchPolicy>) {
             return value >= fsim::runtime::simir::UnknownBranchPolicy::error
                 && value <= fsim::runtime::simir::UnknownBranchPolicy::when_false;

@@ -1464,6 +1464,11 @@ DebuggerFrameInfo DebuggerSession::frame(const std::size_t index) const
     break;
   }
   const auto process_id = point.process;
+  // The locals of the process's own program, then those of the shared
+  // subprogram program the point is in (gate BF P1), each read in the
+  // activation holding its registers.
+  const auto list_locals = [&](const runtime::simir::Process& program,
+                               const runtime::simir::DebugFrameProgram& frame) {
   for (std::size_t local_index = 0U;
       local_index < program.debug_locals.size(); ++local_index) {
     const auto& local = program.debug_locals[local_index];
@@ -1478,10 +1483,10 @@ DebuggerFrameInfo DebuggerSession::frame(const std::size_t index) const
       if (local.systemverilog_scalar
           != runtime::SystemVerilogScalarKind::None) {
         value = format_scalar_local(
-            simulation_, simulation_.read_process_scalar_local(process_id, local_index));
+            simulation_, simulation_.read_process_scalar_local(process_id, local_index, frame));
       } else {
         const auto packed = simulation_.read_process_local(
-            process_id, local_index);
+            process_id, local_index, 0U, frame);
         if (const auto handle = format_class_local(
                 simulation_, local.type_name, packed)) {
           value = *handle;
@@ -1500,7 +1505,7 @@ DebuggerFrameInfo DebuggerSession::frame(const std::size_t index) const
     std::string value;
     try {
       value = escaped_string(simulation_.read_process_string_local(
-          process_id, local_index));
+          process_id, local_index, 0U, frame));
     } catch (const std::logic_error&) {
       value = "<uninitialized>";
     }
@@ -1512,11 +1517,18 @@ DebuggerFrameInfo DebuggerSession::frame(const std::size_t index) const
     std::string value;
     try {
       value = format_container(simulation_.read_process_container_local(
-          process_id, local_index));
+          process_id, local_index, frame));
     } catch (const std::logic_error&) {
       value = "<uninitialized>";
     }
     result.locals.push_back({ local.name, "container", std::move(value) });
+  }
+  };
+  list_locals(program, { });
+  if (point.frame_program.subprogram) {
+    list_locals(simulation_.frame_program(point.design_process,
+                    point.frame_program),
+        point.frame_program);
   }
   for (const auto& local : program.debug_static_locals) {
     auto [type, value] = static_local_value(simulation_, local,
@@ -2104,13 +2116,19 @@ void DebuggerSession::show_locals()  {
     if (process.debug_locals.empty()
         && process.debug_string_locals.empty()
         && process.debug_container_locals.empty()
-        && process.debug_static_locals.empty()) {
+        && process.debug_static_locals.empty()
+        && !current_execution_point_->frame_program.subprogram) {
       output_ << "(no locals)\n";
       return;
     }
-    for (std::size_t index = 0; index < process.debug_locals.size();
+    // The process's own locals, then those of the shared subprogram program
+    // the point is in (gate BF P1), each read in the activation holding its
+    // registers.
+    const auto show = [&](const runtime::simir::Process& tables,
+                          const runtime::simir::DebugFrameProgram& frame) {
+    for (std::size_t index = 0; index < tables.debug_locals.size();
          ++index) {
-      const auto& local = process.debug_locals[index];
+      const auto& local = tables.debug_locals[index];
       if (local.frame.role == runtime::simir::DebugFrameRole::result
           || local.frame.role == runtime::simir::DebugFrameRole::receiver) {
         continue;
@@ -2121,11 +2139,11 @@ void DebuggerSession::show_locals()  {
             != runtime::SystemVerilogScalarKind::None) {
           output_ << format_scalar_local(
               simulation_,
-              simulation_.read_process_scalar_local(process_id, index));
+              simulation_.read_process_scalar_local(process_id, index, frame));
           output_ << '\n';
           continue;
         }
-        const auto value = simulation_.read_process_local(process_id, index);
+        const auto value = simulation_.read_process_local(process_id, index, 0U, frame);
         if (const auto handle = format_class_local(
                 simulation_, local.type_name, value)) {
           output_ << *handle;
@@ -2143,24 +2161,31 @@ void DebuggerSession::show_locals()  {
       output_ << '\n';
     }
     for (std::size_t index = 0;
-         index < process.debug_string_locals.size();
+         index < tables.debug_string_locals.size();
          ++index) {
-      const auto& local = process.debug_string_locals[index];
+      const auto& local = tables.debug_string_locals[index];
       output_ << local.name << " = "
               << escaped_string(
                      simulation_.read_process_string_local(
-                         process_id, index))
+                         process_id, index, 0U, frame))
               << '\n';
     }
     for (std::size_t index = 0;
-         index < process.debug_container_locals.size();
+         index < tables.debug_container_locals.size();
          ++index) {
-      const auto& local = process.debug_container_locals[index];
+      const auto& local = tables.debug_container_locals[index];
       output_ << local.name << " = "
               << format_container(
                      simulation_.read_process_container_local(
-                         process_id, index))
+                         process_id, index, frame))
               << '\n';
+    }
+    };
+    show(process, { });
+    if (current_execution_point_->frame_program.subprogram) {
+      show(simulation_.frame_program(current_execution_point_->design_process,
+               current_execution_point_->frame_program),
+          current_execution_point_->frame_program);
     }
     // The static variables of the process's blocks (IEEE 1800-2023 6.21).
     for (const auto& local : process.debug_static_locals) {

@@ -1,0 +1,879 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Shared subprogram programs (gate BF P1). A subprogram body that every
+// process calling it with the same frame key would lower alike is lowered
+// once, as a program of the design with registers of its own, which each
+// calling process invokes (InvokeSubprogram) instead of holding a copy of
+// the body. The caller remains the process: its drivers, its reports and
+// its identity (IEEE 1076-2008 4.2.2.2, 14.6; IEEE 1800-2023 13.5).
+#include "lowerer_driver_regions.hpp"
+#include "lowerer_internal.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <string_view>
+#include <typeinfo>
+#include <unordered_set>
+
+namespace fsim::elaboration {
+
+namespace {
+
+using runtime::simir::InvokeSubprogram;
+using runtime::simir::ReturnSubprogram;
+using runtime::simir::SubprogramCopy;
+using runtime::simir::SubprogramId;
+using runtime::simir::SubprogramRegisterKind;
+
+} // namespace
+
+// FSIM_SHARED_SUBPROGRAMS=1 lowers shareable bodies as subprogram programs;
+// read once. Off until every engine runs the invocations natively.
+bool shared_subprograms_enabled() noexcept
+{
+    static const bool enabled = [] {
+        const char* const value = std::getenv("FSIM_SHARED_SUBPROGRAMS");
+        return value != nullptr && std::string_view { value } == "1";
+    }();
+    return enabled;
+}
+
+namespace {
+
+void trace_shared(const std::string& message)
+{
+    if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+        support::trace(support::TraceChannel::hir_frames,
+            "shared-subprogram " + message);
+    }
+}
+
+} // namespace
+
+std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
+    const HirCallableFrame& frame) const
+{
+    const auto refuse = [&](const std::string_view reason)
+        -> std::optional<CallableKey> {
+        if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+            decltype(specialized_hir_unit_->find_declaration(
+                frame.declaration)) declaration { };
+            if (specialized_hir_unit_ != nullptr) {
+                declaration
+                    = specialized_hir_unit_->find_declaration(frame.declaration);
+            }
+            trace_shared("no key " + std::string { reason } + " name="
+                + (declaration && declaration->vhdl != nullptr
+                        ? declaration->vhdl->name
+                        : declaration && declaration->systemverilog != nullptr
+                        ? declaration->systemverilog->name
+                        : frame.debug_name)
+                + " frame=" + frame.memo_key.debug_text());
+        }
+        return std::nullopt;
+    };
+    // Coverage points belong to the process that runs the statements; a
+    // callable body holds none (emit_coverage_hit), but a body lowered
+    // under coverage stays in its process. A process is covered only with
+    // a coverage context (SystemVerilog marks every parsed process active).
+    if (coverage_hir_context_ != nullptr && coverage_hir_process_active_) {
+        return refuse("coverage");
+    }
+    if (frame.memo_key.empty()
+        || (frame.function && !frame.type.automatic)) {
+        return refuse("callable kind");
+    }
+    if (frame.callee_unit != nullptr || frame.class_receiver
+        || frame.class_specialization || !frame.interface_receiver.empty()) {
+        return refuse("receiver");
+    }
+    // A method frame's key names every private variable storage of its
+    // object (CallableKey::Part::protected_member): its program runs on
+    // that object, from any process. A pool object's access value is an
+    // interface copy (hir_shared_frame_interface).
+    if (!frame.vhdl_protected_formals.empty()) {
+        return refuse("receiver protected formal");
+    }
+    // A shaped formal (its actual's index ranges given at run time,
+    // 4.2.2.2) is a container interface copy, its profile part of the key;
+    // one designating a heap object names the process's heap.
+    for (const auto& [formal, local] : frame.vhdl_shaped_formals) {
+        if (local.heap_handle || local.heap_handle_declaration
+            || local.access_type != nullptr || !local.heap_members.empty()) {
+            return refuse("formals shaped heap");
+        }
+    }
+    if (frame.vhdl_shaped_result
+        && (!frame.type.container || !frame.container_result)) {
+        return refuse("formals shaped result");
+    }
+    if (!frame.signal_formals.empty() || frame.vhdl_line_result_bounds
+        || !frame.vhdl_formal_element_constraints.empty()) {
+        return refuse("formals");
+    }
+    if (frame.enclosing_callable_invocation_identity) {
+        return refuse("environment enclosing callable");
+    }
+    if (!frame.static_variables.empty()
+        || !frame.static_string_variables.empty()
+        || !frame.static_container_variables.empty()) {
+        return refuse("environment static variables");
+    }
+    if (!frame.body_vhdl_scalar_ranges.empty()) {
+        return refuse("environment scalar ranges");
+    }
+    if (frame.vhdl_parameter_parent != nullptr
+        || specialized_hir_unit_ == nullptr) {
+        return refuse("environment parameter unit");
+    }
+    const auto& semantics = specialized_hir_unit_->design().semantics;
+    const auto& scopes = semantics.scopes();
+    if (!frame.scope.valid() || frame.scope.value() >= scopes.size()) {
+        return refuse("scope");
+    }
+    const auto unit = scopes[frame.scope.value()].unit;
+    if (!unit.valid() || unit.value() >= semantics.units().size()) {
+        return refuse("unit");
+    }
+    const auto& declaring_unit = semantics.units()[unit.value()];
+    CallableKey key;
+    if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
+            || declaring_unit.kind
+                == semantic::UnitKind::systemverilog_package)
+        && specialized_hir_unit_->unit() != unit) {
+        // Declared in a package, where its body names only the package's
+        // declarations and those it uses, not a process's or an
+        // instance's (IEEE 1076-2008 4.7, 12.1; IEEE 1800-2023 26.3).
+        key.add(CallableKey::Part::package_body);
+        key.append(frame.memo_key);
+    } else if ((declaring_unit.language == semantic::Language::verilog
+                   || declaring_unit.language
+                       == semantic::Language::system_verilog)
+        && specialized_hir_unit_->unit() == unit && occurrence_
+        && scopes[frame.scope.value()].parent
+            == std::optional { declaring_unit.scope }) {
+        // Declared at the top of the module instance being lowered: its
+        // body names that instance's parameters and objects, the same for
+        // every process of the occurrence (IEEE 1800-2023 13.4, 23.8).
+        key.add(CallableKey::Part::module_body);
+        key.append(frame.memo_key);
+        key.add(CallableKey::Part::occurrence, occurrence_->value());
+    } else {
+        return refuse("unit");
+    }
+    key.add(CallableKey::Part::language, static_cast<int>(language_));
+    return key;
+}
+
+std::optional<std::vector<SubprogramCopy>>
+Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
+{
+    std::vector<SubprogramCopy> interface;
+    if (!frame.function) {
+        // A procedure has no result.
+    } else if (frame.type.container) {
+        if (!frame.container_result) {
+            return std::nullopt;
+        }
+        interface.push_back({ SubprogramRegisterKind::container, true, 0U,
+            *frame.container_result });
+    } else if (frame.type.string) {
+        interface.push_back({ SubprogramRegisterKind::string, true, 0U,
+            frame.string_result });
+    } else {
+        interface.push_back(
+            { SubprogramRegisterKind::packed, true, 0U, frame.result });
+    }
+    // A procedure's frame lists no container formals.
+    if (frame.arguments.size() != frame.directions.size()
+        || frame.argument_is_string.size() != frame.arguments.size()
+        || (!frame.argument_is_container.empty()
+            && frame.argument_is_container.size()
+                != frame.arguments.size())) {
+        return std::nullopt;
+    }
+    for (std::size_t index { }; index < frame.arguments.size(); ++index) {
+        bool out = frame.directions[index] != frontend::PortDirection::Input;
+        if (!out && frame.argument_is_string[index]
+            && index < frame.formals.size()) {
+            // A procedure frame lists its STRING formals as mode in: one of
+            // mode out or inout copies back to its actual's string variable
+            // by its declared mode (IEEE 1076-2008 4.2.2.1), as the call
+            // site's copy-out does.
+            const auto declared
+                = specialized_hir_unit_->find_declaration(frame.formals[index]);
+            out = declared && declared->vhdl != nullptr
+                && declared->vhdl->direction != semantic::vhdl::Direction::input;
+        }
+        if (index < frame.formals.size()
+            && frame.vhdl_shaped_formals.contains(frame.formals[index].value())) {
+            // A shaped formal's register only keeps argument positions
+            // aligned (nothing writes or reads it); its value is the
+            // container below.
+            continue;
+        }
+        if (!frame.argument_is_container.empty()
+            && frame.argument_is_container[index]) {
+            interface.push_back({ SubprogramRegisterKind::container, out, 0U,
+                frame.container_arguments[index] });
+        } else if (frame.argument_is_string[index]) {
+            interface.push_back({ SubprogramRegisterKind::string, out, 0U,
+                frame.string_arguments[index] });
+        } else {
+            interface.push_back({ SubprogramRegisterKind::packed, out, 0U,
+                frame.arguments[index] });
+        }
+    }
+    // The access value of the pool object a method runs on.
+    if (frame.vhdl_protected_receiver) {
+        interface.push_back({ SubprogramRegisterKind::packed, false, 0U,
+            *frame.vhdl_protected_receiver });
+    }
+    // The run-time index range of each STRING formal (4.2.2.2), in formal
+    // order; a LINE formal's handle names the process's own LINE heap.
+    std::vector<std::uint32_t> bounded;
+    bounded.reserve(frame.vhdl_string_formal_bounds.size());
+    for (const auto& [formal, bounds] : frame.vhdl_string_formal_bounds) {
+        if (bounds.handle) {
+            return std::nullopt;
+        }
+        bounded.push_back(formal);
+    }
+    std::ranges::sort(bounded);
+    for (const auto formal : bounded) {
+        const auto& bounds = frame.vhdl_string_formal_bounds.at(formal);
+        interface.push_back(
+            { SubprogramRegisterKind::packed, false, 0U, bounds.left });
+        interface.push_back(
+            { SubprogramRegisterKind::packed, false, 0U, bounds.descending });
+    }
+    // Each LINE formal's access value and its designated object's bounds
+    // (IEEE 1076-2008 4.2.2.1, 5.4.1), in formal order; one of mode out or
+    // inout copies back. The designated objects are the invoking process's
+    // (its LINE heap, appended to the program's interface when the program
+    // names it: lower_hir_shared_subprogram).
+    for (std::size_t index { }; index < frame.arguments.size()
+         && index < frame.formals.size(); ++index) {
+        if (!frame.argument_is_string[index]) {
+            continue;
+        }
+        const auto line = hir_vhdl_line_bounds_.find(frame.string_arguments[index]);
+        if (line == hir_vhdl_line_bounds_.end()) {
+            continue;
+        }
+        if (!line->second.handle) {
+            return std::nullopt;
+        }
+        const auto declared
+            = specialized_hir_unit_->find_declaration(frame.formals[index]);
+        const bool out = declared && declared->vhdl != nullptr
+            && declared->vhdl->direction != semantic::vhdl::Direction::input;
+        interface.push_back(
+            { SubprogramRegisterKind::packed, out, 0U, line->second.left });
+        interface.push_back(
+            { SubprogramRegisterKind::packed, out, 0U, line->second.descending });
+        interface.push_back(
+            { SubprogramRegisterKind::packed, out, 0U, *line->second.handle });
+    }
+    // Each shaped formal's value (its actual's index ranges with it), in
+    // container order (a formal of the subprogram declaration and of its
+    // body share one); one of mode out or inout copies back (4.2.2.2).
+    std::vector<std::pair<ContainerRegisterId, bool>> shaped;
+    shaped.reserve(frame.vhdl_shaped_formals.size());
+    for (const auto& [formal, local] : frame.vhdl_shaped_formals) {
+        const auto declared = specialized_hir_unit_->find_declaration(
+            semantic::DeclarationId::from_index(formal));
+        const bool out = declared && declared->vhdl != nullptr
+            && declared->vhdl->direction != semantic::vhdl::Direction::input;
+        shaped.emplace_back(local.container, out);
+    }
+    std::ranges::sort(shaped);
+    for (std::size_t index { }; index < shaped.size(); ++index) {
+        if (index != 0U && shaped[index - 1U].first == shaped[index].first) {
+            if (shaped[index - 1U].second != shaped[index].second) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        interface.push_back({ SubprogramRegisterKind::container,
+            shaped[index].second, 0U, shaped[index].first });
+    }
+    return interface;
+}
+
+std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
+    const std::size_t callable)
+{
+    auto& frame = hir_callable_frames_[callable];
+    if (frame.shared_decided) {
+        return frame.shared_subprogram;
+    }
+    frame.shared_decided = true;
+    // A frame some other call already queued or lowered here keeps its
+    // body.
+    if (!shared_subprograms_enabled() || !hir_shared_subprograms_allowed_) {
+        return std::nullopt;
+    }
+    if (hir_shared_child_poisoned_) {
+        return std::nullopt;
+    }
+    if (frame.queued || frame.lowered || frame.target) {
+        trace_shared("in process frame=" + frame.memo_key.debug_text());
+        return std::nullopt;
+    }
+    const auto key = hir_shared_subprogram_key(frame);
+    if (!key) {
+        return std::nullopt;
+    }
+    const auto found = design_.subprogram_keys_.find(*key);
+    std::optional<SubprogramId> program;
+    if (found != design_.subprogram_keys_.end()) {
+        program = found->second.program;
+        // A body this program would run in line does more than compute.
+        hir_shared_child_poisoned_ = hir_shared_child_
+            && found->second.content_refused;
+    } else {
+        guard_design_write();
+        design_.subprogram_keys_.emplace(*key, ElaboratedDesign::SubprogramKey { });
+        auto lowered = lower_hir_shared_subprogram(frame, *key);
+        if (!lowered) {
+            hir_shared_child_poisoned_ = hir_shared_child_
+                && design_.subprogram_keys_.at(*key).content_refused;
+            return std::nullopt;
+        }
+        if (design_.subprograms_.size()
+            >= std::numeric_limits<SubprogramId>::max()) {
+            return std::nullopt;
+        }
+        program = static_cast<SubprogramId>(design_.subprograms_.size());
+        lowered->program.name = "$subprogram_" + std::to_string(*program);
+        trace_shared("new id=" + std::to_string(*program) + " ops="
+            + std::to_string(lowered->program.operations.size())
+            + " key=" + key->debug_text());
+        design_.subprograms_.push_back(std::move(lowered->program));
+        design_.subprogram_records_.push_back(
+            { std::move(lowered->interface), std::move(lowered->reads),
+                key->starts_with(CallableKey::Part::package_body) });
+        design_.subprogram_keys_.at(*key).program = program;
+    }
+    if (!program) {
+        return std::nullopt;
+    }
+    auto& shared = hir_callable_frames_[callable];
+    shared.shared_subprogram = program;
+    // What the body reads is read by every call (IEEE 1076-2008 11.3,
+    // IEEE 1800-2023 9.2.2.2.1).
+    for (const auto& read : design_.subprogram_records_[*program].reads) {
+        implicit_signal_dependencies_.push_back(read);
+    }
+    return program;
+}
+
+std::optional<Lowerer::HirSharedSubprogram>
+Lowerer::lower_hir_shared_subprogram(
+    const HirCallableFrame& frame, const CallableKey& key)
+{
+    const auto refuse = [&](const std::string_view reason)
+        -> std::optional<HirSharedSubprogram> {
+        if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+            const auto declaration
+                = specialized_hir_unit_->find_declaration(frame.declaration);
+            trace_shared("refused " + std::string { reason } + " name="
+                + (declaration && declaration->vhdl != nullptr
+                        ? declaration->vhdl->name
+                        : declaration && declaration->systemverilog != nullptr
+                        ? declaration->systemverilog->name
+                        : frame.debug_name)
+                + " key=" + key.debug_text());
+        }
+        return std::nullopt;
+    };
+    // A refusal for what the body (with its callees) does: every body
+    // that would run it in line is refused for it too.
+    const auto refuse_content = [&](const std::string_view reason)
+        -> std::optional<HirSharedSubprogram> {
+        design_.subprogram_keys_.at(key).content_refused
+            = true;
+        return refuse(reason);
+    };
+    const auto caller_interface = hir_shared_frame_interface(frame);
+    if (!caller_interface) {
+        return refuse("interface");
+    }
+    // A diagnostic while the body lowers is reported again where the body
+    // lowers in the process.
+    std::vector<Diagnostic> diagnostics;
+    Lowerer child(design_, signals_, read_only_signals_, string_objects_,
+        read_only_string_objects_, container_objects_,
+        read_only_container_objects_, diagnostics);
+    child.set_specialized_hir_unit(specialized_hir_unit_);
+    child.vhdl_standard_ = vhdl_standard_;
+    child.vhdl_wide_integer_ = vhdl_wide_integer_;
+    child.systemverilog_standard_ = systemverilog_standard_;
+    child.unit_callable_body_scope_ = unit_callable_body_scope_;
+    child.ancestor_systemverilog_specializations_
+        = ancestor_systemverilog_specializations_;
+    child.container_declaration_bindings_ = container_declaration_bindings_;
+    child.occurrence_ = occurrence_;
+    child.hir_vhdl_declaration_signals_ = hir_vhdl_declaration_signals_;
+    child.set_systemverilog_interface_tables(
+        systemverilog_interface_handles_.get(),
+        systemverilog_interface_types_.get(),
+        systemverilog_instance_units_.get(),
+        systemverilog_interface_exports_,
+        systemverilog_design_element_instances_);
+    child.systemverilog_interface_handle_index_
+        = systemverilog_interface_handle_index_;
+    child.occurrence_interface_tables_ = occurrence_interface_tables_;
+    child.shared_vhdl_lowering_index_ = shared_vhdl_lowering_index_;
+    child.disable_target_labels_ = disable_target_labels_;
+    child.disable_declared_labels_ = disable_declared_labels_;
+    child.hierarchical_reference_retry_ = hierarchical_reference_retry_;
+    child.systemverilog_program_owner_ = systemverilog_program_owner_;
+    child.share_package_storage(*this);
+    child.language_ = language_;
+    child.hierarchy_ = hierarchy_;
+    child.hir_process_scope_ = hir_process_scope_;
+    child.hir_debug_root_scope_ = hir_debug_root_scope_;
+    child.process_kind_ = process_kind_;
+    child.process_.name = process_.name;
+    child.process_.scheduling_domain = process_.scheduling_domain;
+    child.hir_shared_child_ = true;
+
+    // The frame again, its interface in registers of the program, allocated
+    // first and in frame order.
+    HirCallableFrame adopted = frame;
+    std::unordered_map<std::uint32_t, std::uint32_t> packed;
+    std::unordered_map<std::uint32_t, std::uint32_t> strings;
+    std::unordered_map<std::uint32_t, std::uint32_t> containers;
+    const auto adopt = [&](const SubprogramRegisterKind kind,
+                           const std::uint32_t id) -> std::uint32_t {
+        switch (kind) {
+        case SubprogramRegisterKind::packed: {
+            const auto [entry, inserted] = packed.try_emplace(id, 0U);
+            if (inserted) {
+                entry->second = child.allocate_register(
+                    register_width(id), register_domain(id));
+            }
+            return entry->second;
+        }
+        case SubprogramRegisterKind::string: {
+            const auto [entry, inserted] = strings.try_emplace(id, 0U);
+            if (inserted) {
+                entry->second = child.allocate_string_register();
+            }
+            return entry->second;
+        }
+        case SubprogramRegisterKind::container: {
+            const auto [entry, inserted] = containers.try_emplace(id, 0U);
+            if (inserted) {
+                entry->second = child.allocate_container_register(
+                    process_.container_register_types[id]);
+            }
+            return entry->second;
+        }
+        }
+        return id;
+    };
+    std::vector<SubprogramCopy> interface;
+    for (const auto& entry : *caller_interface) {
+        interface.push_back({ entry.kind, entry.out, 0U,
+            adopt(entry.kind, entry.callee) });
+    }
+    if (frame.type.container) {
+        adopted.container_result = adopt(SubprogramRegisterKind::container,
+            *frame.container_result);
+        if (frame.container_result_default) {
+            adopted.container_result_default = adopt(
+                SubprogramRegisterKind::container,
+                *frame.container_result_default);
+        }
+    } else if (frame.type.string) {
+        adopted.string_result
+            = adopt(SubprogramRegisterKind::string, frame.string_result);
+    } else if (frame.function) {
+        adopted.result = adopt(SubprogramRegisterKind::packed, frame.result);
+    }
+    const std::unordered_set<RegisterId> invocation_registers(
+        frame.invocation_registers.begin(), frame.invocation_registers.end());
+    for (std::size_t index { }; index < frame.arguments.size(); ++index) {
+        if (!frame.argument_is_container.empty()
+            && frame.argument_is_container[index]) {
+            adopted.container_arguments[index] = adopt(
+                SubprogramRegisterKind::container,
+                frame.container_arguments[index]);
+            if (frame.container_output_defaults[index]) {
+                adopted.container_output_defaults[index] = adopt(
+                    SubprogramRegisterKind::container,
+                    *frame.container_output_defaults[index]);
+            }
+        } else if (frame.argument_is_string[index]) {
+            adopted.string_arguments[index] = adopt(
+                SubprogramRegisterKind::string,
+                frame.string_arguments[index]);
+            // A procedure's STRING formal also holds a packed register of
+            // its frame, which no copy fills.
+            if (invocation_registers.contains(frame.arguments[index])) {
+                adopted.arguments[index] = adopt(
+                    SubprogramRegisterKind::packed, frame.arguments[index]);
+            }
+        } else {
+            adopted.arguments[index] = adopt(
+                SubprogramRegisterKind::packed, frame.arguments[index]);
+        }
+    }
+    if (frame.vhdl_protected_receiver) {
+        adopted.vhdl_protected_receiver = adopt(
+            SubprogramRegisterKind::packed, *frame.vhdl_protected_receiver);
+    }
+    // The body's copy of the access value is the program's own.
+    adopted.vhdl_protected_index.reset();
+    // A LINE formal's view and bounds are the program's interface
+    // registers, owned by its frame (allocate_hir_vhdl_line_frame_bounds).
+    for (std::size_t index { }; index < frame.arguments.size(); ++index) {
+        if (!frame.argument_is_string[index]) {
+            continue;
+        }
+        const auto line = hir_vhdl_line_bounds_.find(frame.string_arguments[index]);
+        if (line == hir_vhdl_line_bounds_.end() || !line->second.handle) {
+            continue;
+        }
+        const auto view = adopted.string_arguments[index];
+        child.hir_vhdl_line_bounds_.insert_or_assign(view,
+            HirVhdlStringFormalBounds {
+                adopt(SubprogramRegisterKind::packed, line->second.left),
+                adopt(SubprogramRegisterKind::packed, line->second.descending),
+                adopt(SubprogramRegisterKind::packed, *line->second.handle),
+            });
+        child.hir_vhdl_line_view_owners_.insert_or_assign(view, std::size_t { 0U });
+    }
+    // A shaped formal's value is the program's interface container.
+    for (auto& [formal, local] : adopted.vhdl_shaped_formals) {
+        local.container
+            = adopt(SubprogramRegisterKind::container, local.container);
+    }
+    for (auto& [formal, bounds] : adopted.vhdl_string_formal_bounds) {
+        bounds.left = adopt(SubprogramRegisterKind::packed, bounds.left);
+        bounds.descending
+            = adopt(SubprogramRegisterKind::packed, bounds.descending);
+    }
+    // Every invocation register is part of the interface: a frame with
+    // others (statics, shaped formals) is no frame to share.
+    adopted.invocation_registers.clear();
+    adopted.invocation_strings.clear();
+    adopted.invocation_containers.clear();
+    for (const auto id : frame.invocation_registers) {
+        const auto found = packed.find(id);
+        if (found == packed.end()) {
+            return refuse("invocation register");
+        }
+        adopted.invocation_registers.push_back(found->second);
+    }
+    for (const auto id : frame.invocation_strings) {
+        const auto found = strings.find(id);
+        if (found == strings.end()) {
+            return refuse("invocation string");
+        }
+        adopted.invocation_strings.push_back(found->second);
+    }
+    for (const auto id : frame.invocation_containers) {
+        const auto found = containers.find(id);
+        if (found == containers.end()) {
+            return refuse("invocation container");
+        }
+        adopted.invocation_containers.push_back(found->second);
+    }
+    if (!frame.body_registers.empty()
+        || !frame.body_string_registers.empty()) {
+        return refuse("body registers");
+    }
+    adopted.invocation_identity = child.next_callable_invocation_identity_++;
+    adopted.invocation_push_sites.clear();
+    adopted.call_sites.clear();
+    adopted.return_jumps.clear();
+    adopted.target.reset();
+    adopted.queued = false;
+    adopted.lowered = false;
+    adopted.snapshot_complete = false;
+    adopted.shared_decided = true;
+    adopted.shared_subprogram.reset();
+
+    // The program: call the body, then return to the invoking process.
+    child.hir_callable_frames_.push_back(std::move(adopted));
+    child.hir_callable_indices_.emplace(frame.memo_key, 0U);
+    child.process_.operations.emplace_back(runtime::simir::Call {
+        0U, 1U, { } });
+    child.process_.operations.emplace_back(ReturnSubprogram { });
+    child.hir_callable_frames_.front().call_sites.push_back(0U);
+    // The body is the program's frame 1 in its call-frame map, which a
+    // debugger reads the frames of the program's invocations by
+    // (runtime::simir::shared_program_body_frame).
+    if (child.hir_call_frame_number(0U)
+        != runtime::simir::shared_program_body_frame) {
+        return refuse("body frame number");
+    }
+    child.hir_callable_frames_.front().queued = true;
+    child.pending_hir_callables_.push_back(0U);
+    bool child_lowered { };
+    {
+        // The lowering caches hold for the child's lowering, as for a
+        // process's (an expression's subtype is otherwise recomputed at
+        // every use).
+        [[maybe_unused]] const HirEffectiveVhdlSubtypeCacheScope cache_scope {
+            child
+        };
+        child_lowered = child.lower_pending_hir_callables();
+    }
+    if (!child_lowered) {
+        return refuse_content("lowering");
+    }
+    if (child.hir_shared_child_poisoned_) {
+        return refuse_content("callee");
+    }
+    if (!diagnostics.empty()) {
+        return refuse_content("diagnostics");
+    }
+    // A program that does more than compute stays in the process.
+    // The design storage of every protected object's heap (and of every
+    // shared variable's heap).
+    std::unordered_set<ContainerObjectId> heap_storage;
+    for (const auto& [heap_key, object] : design_.vhdl_shared_heap_storage_) {
+        heap_storage.insert(object);
+    }
+    // The heaps the program loads from that storage itself: a protected
+    // method's (load_hir_vhdl_protected_heaps), written back before it
+    // returns. Only those are the program's own; another heap is the
+    // invoking process's state.
+    std::unordered_map<ContainerRegisterId, ContainerObjectId> loaded_heaps;
+    for (const auto& operation : child.process_.operations) {
+        if (const auto* read
+            = runtime::simir::operation_get_if<runtime::simir::ReadContainerObject>(
+                &operation);
+            read != nullptr && heap_storage.contains(read->object)) {
+            loaded_heaps.emplace(read->destination, read->object);
+        }
+    }
+    std::unordered_set<ContainerObjectId> program_heap_storage;
+    for (const auto& [type, heap] : child.hir_vhdl_access_heaps_) {
+        const auto objects = loaded_heaps.find(heap.objects);
+        const auto handles = loaded_heaps.find(heap.issued_handles);
+        // A shared variable's heap is also the process's (loaded when it
+        // resumes, stored before it suspends): a program would leave the
+        // process's copy stale.
+        if (heap.shared_objects || objects == loaded_heaps.end()
+            || handles == loaded_heaps.end()) {
+            return refuse_content("side state access heap");
+        }
+        program_heap_storage.insert(objects->second);
+        program_heap_storage.insert(handles->second);
+    }
+    if (child.hir_vhdl_access_reclaimed_) {
+        return refuse_content("side state access reclamation");
+    }
+    // The LINE heap a program names is the invoking process's (its LINE
+    // objects designate objects there, IEEE 1076-2008 5.4.1, 16.4): its
+    // containers are the interface's last copies, in and out
+    // (emit_hir_shared_invocation appends the caller's).
+    if (child.hir_vhdl_line_heap_) {
+        const auto& heap = *child.hir_vhdl_line_heap_;
+        for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
+            interface.push_back(
+                { SubprogramRegisterKind::container, true, 0U, container });
+        }
+    }
+    if (!child.hir_static_storage_signals_.empty()) {
+        return refuse_content("side state static storage");
+    }
+    if (!child.generated_processes_.empty()
+        || !child.readonly_signal_write_operations_.empty()
+        || child.virtual_interface_reads_ != 0U
+        || !child.hir_virtual_interface_writes_.empty()
+        || !child.procedural_continuous_assignments_.empty()
+        || !child.pending_monitor_drivers_.empty()
+        || !child.process_.static_sensitivity.empty()
+        || !child.process_.static_trigger_regions.empty()) {
+        return refuse_content("side state");
+    }
+    // The private variables of the protected objects the program's method
+    // frames run on, and those objects' heaps, are the only design objects
+    // it writes (a method's effect, IEEE 1076-2008 5.6.2).
+    std::unordered_set<ContainerObjectId> protected_storage
+        = std::move(program_heap_storage);
+    for (const auto& lowered : child.hir_callable_frames_) {
+        for (const auto& member : lowered.vhdl_protected_members) {
+            protected_storage.insert(member.storage);
+        }
+    }
+    // A VHDL variable held in design storage that a program can name is a
+    // shared variable (a package's, 6.4.2.4; a process's variables are its
+    // registers, and static storage refused above): a blocking write of it
+    // is the same update whichever process runs the program.
+    const bool vhdl = language_ == frontend::Language::Vhdl2008;
+    // So is the support storage of a package file object or constant (its
+    // open flag and handle, its initialized flag and value), design-wide.
+    const auto package_object = [&](const ContainerObjectId object) {
+        return vhdl && child.hir_vhdl_package_support_objects_.contains(object);
+    };
+    for (const auto& operation : child.process_.operations) {
+        const bool computes = visit_operation(
+            [&protected_storage, &package_object, vhdl](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                using namespace runtime::simir;
+                if constexpr (std::is_same_v<T, WriteContainerObject>
+                    || std::is_same_v<T, WriteContainerObjectElement>) {
+                    return protected_storage.contains(op.object)
+                        || (package_object(op.object) && !op.nonblocking
+                            && !op.transaction_signal);
+                }
+                if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
+                    return protected_storage.contains(op.object)
+                        || (package_object(op.object) && !op.nonblocking);
+                }
+                if constexpr (std::is_same_v<T, WriteBlocking>
+                    || std::is_same_v<T, WriteBlockingSlice>
+                    || std::is_same_v<T, WriteBlockingDynamicSlice>
+                    || std::is_same_v<T, WriteBlockingDynamicPartSlice>) {
+                    return vhdl;
+                }
+                // A VHDL procedure's wait statement, and STD.ENV's STOP and
+                // FINISH, suspend or end the process calling it (IEEE
+                // 1076-2008 10.2, 16.5): the invoking process suspends inside
+                // the program and resumes there (the activations live with
+                // the process). A wait names only signals the program may
+                // read.
+                if constexpr (std::is_same_v<T, WaitFor>
+                    || std::is_same_v<T, WaitForever>
+                    || std::is_same_v<T, WaitOn>
+                    || std::is_same_v<T, Pause>
+                    || std::is_same_v<T, Stop>) {
+                    return vhdl;
+                }
+                // A signal operation only reads (the writes, forces and
+                // driver queries are the caller's process's own); no
+                // design object is written.
+                if constexpr (operation_group_contains_v<T,
+                                  SignalOperationGroup>) {
+                    return std::is_same_v<T, ReadSignal>
+                        || std::is_same_v<T, SignalEvent>
+                        || std::is_same_v<T, SignalLastValue>
+                        || std::is_same_v<T, SignalLastEvent>
+                        || std::is_same_v<T, SignalActive>
+                        || std::is_same_v<T, SignalLastActive>
+                        || std::is_same_v<T, ReadSimulationTime>;
+                } else {
+                    return !operation_group_contains_v<T,
+                               SchedulingOperationGroup>
+                        && !operation_group_contains_v<T,
+                            ClassOperationGroup>
+                        && !std::is_same_v<T, Pause>
+                        && !std::is_same_v<T, Stop>
+                        && !std::is_same_v<T, WriteStringObject>
+                        && !std::is_same_v<T, WriteContainerObject>
+                        && !std::is_same_v<T, WriteContainerObjectElement>
+                        && !std::is_same_v<T, WriteContainerObjectString>;
+                }
+            },
+            operation);
+        if (!computes) {
+            // (hir-frames: the design object a write names.)
+            const auto object = visit_operation(
+                [](const auto& op) -> std::optional<ContainerObjectId> {
+                    if constexpr (requires { op.object; }) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(op.object)>,
+                                          ContainerObjectId>) {
+                            return op.object;
+                        }
+                    }
+                    return std::nullopt;
+                },
+                operation);
+            return refuse_content(std::string { "operation " }
+                + visit_operation(
+                    [](const auto& op) { return typeid(op).name(); },
+                    operation)
+                + (object && *object < design_.container_objects_.size()
+                        ? " object=" + design_.container_objects_[*object].name
+                        : std::string { }));
+        }
+    }
+    // Its writes (a VHDL program's shared variables) are each invoking
+    // process's (emit_hir_shared_invocation), with those of the programs it
+    // invokes.
+    auto driver_regions = elaboration_detail::collect_driver_regions(
+        child.process_, child.register_widths_, design_.signals_);
+    driver_regions.insert(driver_regions.end(),
+        child.hir_invoked_driver_regions_.begin(),
+        child.hir_invoked_driver_regions_.end());
+    if (!driver_regions.empty() && language_ != frontend::Language::Vhdl2008) {
+        return refuse_content("drivers");
+    }
+    auto& program = child.process_;
+    program.driver_regions = std::move(driver_regions);
+    program.register_count = child.next_register_;
+    program.string_register_count = child.next_string_register_;
+    program.container_register_count = child.next_container_register_;
+    program.register_value_kinds.reserve(child.register_domains_.size());
+    for (const auto domain : child.register_domains_) {
+        program.register_value_kinds.push_back(value_kind(domain));
+    }
+    return HirSharedSubprogram {
+        std::move(program),
+        std::move(interface),
+        std::move(child.implicit_signal_dependencies_),
+    };
+}
+
+void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
+{
+    const auto program = *frame.shared_subprogram;
+    auto caller = hir_shared_frame_interface(frame);
+    const auto& callee = design_.subprogram_records_.at(program).interface;
+    // A program naming a LINE heap takes this process's (its interface's
+    // last three copies, lower_hir_shared_subprogram).
+    if (caller && callee.size() == caller->size() + 3U) {
+        const auto& heap = hir_vhdl_line_heap();
+        for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
+            caller->push_back(
+                { SubprogramRegisterKind::container, true, 0U, container });
+        }
+    }
+    if (!caller || caller->size() != callee.size()) {
+        throw std::logic_error {
+            "a shared subprogram frame does not match its program"
+        };
+    }
+    std::vector<SubprogramCopy> copies;
+    copies.reserve(callee.size() * 2U);
+    for (std::size_t index { }; index < callee.size(); ++index) {
+        const auto& mine = (*caller)[index];
+        const auto& theirs = callee[index];
+        if (mine.kind != theirs.kind || mine.out != theirs.out) {
+            throw std::logic_error {
+                "a shared subprogram frame does not match its program"
+            };
+        }
+        // Every interface register goes in: an out formal starts from the
+        // value the caller loaded (IEEE 1076-2008 4.2.2.1). A container's
+        // in and out copies are adjacent: the invocation moves its value
+        // (InvokeSubprogram).
+        const auto width = mine.kind == SubprogramRegisterKind::packed
+            ? static_cast<std::uint32_t>(register_width(mine.callee))
+            : 0U;
+        copies.push_back(
+            { mine.kind, false, mine.callee, theirs.callee, width });
+        if (mine.out) {
+            copies.push_back(
+                { mine.kind, true, mine.callee, theirs.callee, width });
+        }
+    }
+    process_.operations.emplace_back(
+        InvokeSubprogram { program, std::move(copies) });
+    if (hir_invoked_programs_.insert(program).second) {
+        const auto& written = design_.subprograms_.at(program).driver_regions;
+        hir_invoked_driver_regions_.insert(
+            hir_invoked_driver_regions_.end(), written.begin(), written.end());
+    }
+}
+
+} // namespace fsim::elaboration

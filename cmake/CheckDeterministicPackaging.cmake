@@ -472,6 +472,16 @@ if(NOT FSIM_RECONSTRUCT_RESULT EQUAL 0)
 endif()
 
 set(FSIM_OFFLINE_BUILD "${FSIM_WORK_DIR}/offline-configure")
+# The build downloads the pinned Boost when the host has none at 1.91 or
+# later (as CI does for Tcl). A disconnected configure cannot download, so
+# when this build fetched Boost its extracted pinned archive is handed to
+# the package's own fetch (FetchContent's FETCHCONTENT_SOURCE_DIR_<name>):
+# the extracted package still takes the fetch path, not an installed Boost.
+set(FSIM_OFFLINE_BOOST_ARGUMENTS)
+if(FSIM_BOOST_FETCHED_SOURCE_DIR)
+  list(APPEND FSIM_OFFLINE_BOOST_ARGUMENTS
+    "-DFETCHCONTENT_SOURCE_DIR_FSIM_BOOST=${FSIM_BOOST_FETCHED_SOURCE_DIR}")
+endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}"
     -S "${FSIM_EXTRACTED_SOURCE}"
@@ -486,6 +496,7 @@ execute_process(
     -DFSIM_WARNINGS_AS_ERRORS=ON
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON
     -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+    ${FSIM_OFFLINE_BOOST_ARGUMENTS}
   RESULT_VARIABLE FSIM_OFFLINE_CONFIGURE_RESULT
   OUTPUT_VARIABLE FSIM_OFFLINE_CONFIGURE_OUTPUT
   ERROR_VARIABLE FSIM_OFFLINE_CONFIGURE_ERROR)

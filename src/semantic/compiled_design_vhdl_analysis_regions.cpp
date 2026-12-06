@@ -176,12 +176,26 @@ namespace {
 // A `generated` declaration is the label of a generate statement (11.8: the
 // label implicitly declares the generate statement in the enclosing region),
 // so it is named.
-[[nodiscard]] bool declares_name(const vhdl::Declaration& d) noexcept
+[[nodiscard]] bool declares_name(
+    const CompiledDesign& design, const vhdl::Declaration& d)
 {
     // A package body declares no name (4.8): its region extends the
     // package declaration's (12.1 d).
-    return d.form != vhdl::DeclarationForm::attribute_specification
-        && d.form != vhdl::DeclarationForm::package_body;
+    if (d.form == vhdl::DeclarationForm::attribute_specification
+        || d.form == vhdl::DeclarationForm::package_body) {
+        return false;
+    }
+    // Nor does a protected type body: it completes the protected type its
+    // protected type declaration declares (5.6.1, 5.6.3; two declarations
+    // of the name in one region would be homographs, 12.3), so within the
+    // body the type's name denotes that protected type.
+    if (d.form == vhdl::DeclarationForm::type && d.declared_type) {
+        const auto* const type = design.vhdl_hir.find_type(*d.declared_type);
+        if (type != nullptr && type->form == vhdl::TypeForm::protected_body) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] support::SymbolId library_symbol_of(const vhdl::Unit& unit)
@@ -891,6 +905,102 @@ struct Regions::State {
         }
     }
 
+    /// The enumeration or physical type (6.6.3 b, c) the type or subtype
+    /// declaration `id` denotes, through subtypes to the base type; nullptr
+    /// for any other declaration.
+    [[nodiscard]] const vhdl::TypeDefinition* enumeration_or_physical_type(
+        const DeclarationId id) const
+    {
+        const auto view = design->find_declaration(id);
+        if (!view || view->vhdl == nullptr || !view->vhdl->declared_type
+            || (view->vhdl->form != vhdl::DeclarationForm::type
+                && view->vhdl->form != vhdl::DeclarationForm::subtype)) {
+            return nullptr;
+        }
+        const auto* target = design->vhdl_hir.find_type(*view->vhdl->declared_type);
+        for (std::size_t steps { }; target != nullptr
+             && target->form == vhdl::TypeForm::subtype
+             && !target->scalar_type && steps < 64U; ++steps) {
+            target = design->vhdl_hir.find_type(target->base.type_mark.target);
+        }
+        return target != nullptr
+                && (target->form == vhdl::TypeForm::enumeration
+                    || target->form == vhdl::TypeForm::physical)
+            ? target
+            : nullptr;
+    }
+
+    /// 6.6.3: the implicit alias declarations that follow an alias of the
+    /// enumeration or physical type `target` in `region`: one for
+    /// each literal or unit, and one for each predefined operation of the
+    /// type (`operations_owner`, a declaration whose type is the type,
+    /// stands for them: Operations::implicit). None when the type is
+    /// declared in the region or one enclosing it (already visible there).
+    void declare_type_alias(Region& region, const DeclarationId operations_owner,
+        const vhdl::TypeDefinition& target)
+    {
+        const auto owner = design->find_declaration(target.declaration);
+        if (!owner || owner->vhdl == nullptr) {
+            return;
+        }
+        bool declared_here { };
+        std::optional<ScopeId> scope = region.scope;
+        for (std::size_t steps { }; scope && steps < 256U; ++steps) {
+            if (*scope == owner->vhdl->scope) {
+                declared_here = true;
+                break;
+            }
+            const auto* const enclosing = region_of(*scope);
+            scope = enclosing == nullptr ? std::nullopt : enclosing->enclosing;
+        }
+        if (declared_here) {
+            return;
+        }
+        std::vector<DeclarationId> taken;
+        for (const auto& literal : target.enumeration_literals) {
+            taken.push_back(literal.declaration);
+        }
+        for (const auto& unit : target.physical_units) {
+            taken.push_back(unit.declaration);
+        }
+        for (const auto id : taken) {
+            const auto view = design->find_declaration(id);
+            if (!view || view->vhdl == nullptr) {
+                continue;
+            }
+            const auto symbol = declaration_symbol(*view->vhdl);
+            if (!symbol.valid()) {
+                continue;
+            }
+            auto& declared = region.declared[symbol.index()];
+            if (std::ranges::find(declared, id) == declared.end()) {
+                declared.push_back(id);
+            }
+        }
+        // 6.6.3 e): implicit alias declarations for each predefined
+        // operation of the type follow the alias, so they are directly
+        // visible here though the type's own are not (they are declared
+        // in the type's region). The alias denotes the type, so its
+        // declaration stands for the operations (Operations::implicit
+        // takes the type of the declaration).
+        const auto* const unit = unit_by_id(region.unit);
+        const auto standard = unit == nullptr
+            ? std::optional<project::VhdlStandard> { }
+            : project::parse_vhdl_standard(unit->standard);
+        if (!standard) {
+            return;
+        }
+        for (const auto designator : implicit_designators(
+                 target.form, standard_year(*standard), false)) {
+            auto& operations
+                = region.implicit[support::vhdl_symbol(designator).index()];
+            if (std::ranges::find(operations, operations_owner)
+                == operations.end()) {
+                operations.push_back(operations_owner);
+            }
+        }
+    }
+
     explicit State(const CompiledDesign& source_design)
         : design { &source_design }
         , spans { &source_design.semantics.source_spans() }
@@ -1162,7 +1272,7 @@ struct Regions::State {
         // 12.3: the declarations immediately within each region, in
         // declaration order.
         for (const auto& declaration : source_design.vhdl_hir.declarations()) {
-            if (!declares_name(declaration)) {
+            if (!declares_name(source_design, declaration)) {
                 continue;
             }
             auto* region = region_of(declaration.scope);
@@ -1345,65 +1455,27 @@ struct Regions::State {
                     && target->form != vhdl::TypeForm::physical)) {
                 continue;
             }
-            const auto owner = source_design.find_declaration(target->declaration);
-            if (!owner || owner->vhdl == nullptr) {
+            declare_type_alias(*region, declaration.id, *target);
+        }
+        // 6.6.3: a nonobject alias whose name denotes a type (`alias T is
+        // L.P.T;`, the type declared in another source, so the parser kept
+        // it as an alias, not as a subtype) and whose name analysis is
+        // stored (a unit analyzed before this compile) declares the same
+        // implicit aliases; one analyzed in this compile declares them when
+        // its name is resolved (Regions::declare_type_alias). Its predefined
+        // operations are those of the type's declaration.
+        for (const auto& declaration : source_design.vhdl_hir.declarations()) {
+            if (declaration.form != vhdl::DeclarationForm::alias || declaration.subtype
+                || declaration.initializer || declaration.alias_signature
+                || !declaration.alias_target || !declaration.alias_target->analyzed
+                || !declaration.alias_target->selected
+                || declaration.alias_target->selected_parts != 0U) {
                 continue;
             }
-            bool declared_here { };
-            std::optional<ScopeId> scope = region->scope;
-            for (std::size_t steps { }; scope && steps < 256U; ++steps) {
-                if (*scope == owner->vhdl->scope) {
-                    declared_here = true;
-                    break;
-                }
-                const auto* const enclosing = region_of(*scope);
-                scope = enclosing == nullptr ? std::nullopt : enclosing->enclosing;
-            }
-            if (declared_here) {
-                continue;
-            }
-            std::vector<DeclarationId> taken;
-            for (const auto& literal : target->enumeration_literals) {
-                taken.push_back(literal.declaration);
-            }
-            for (const auto& unit : target->physical_units) {
-                taken.push_back(unit.declaration);
-            }
-            for (const auto id : taken) {
-                const auto view = source_design.find_declaration(id);
-                if (!view || view->vhdl == nullptr) {
-                    continue;
-                }
-                const auto symbol = declaration_symbol(*view->vhdl);
-                if (!symbol.valid()) {
-                    continue;
-                }
-                auto& declared = region->declared[symbol.index()];
-                if (std::ranges::find(declared, id) == declared.end()) {
-                    declared.push_back(id);
-                }
-            }
-            // 6.6.3 e): implicit alias declarations for each predefined
-            // operation of the type follow the alias, so they are directly
-            // visible here though the type's own are not (they are declared
-            // in the type's region). The alias denotes the type, so its
-            // declaration stands for the operations (Operations::implicit
-            // takes the type of the declaration).
-            const auto* const unit = unit_by_id(region->unit);
-            const auto standard = unit == nullptr
-                ? std::optional<project::VhdlStandard> { }
-                : project::parse_vhdl_standard(unit->standard);
-            if (!standard) {
-                continue;
-            }
-            for (const auto designator : implicit_designators(
-                     target->form, standard_year(*standard), false)) {
-                auto& operations
-                    = region->implicit[support::vhdl_symbol(designator).index()];
-                if (std::ranges::find(operations, declaration.id)
-                    == operations.end()) {
-                    operations.push_back(declaration.id);
-                }
+            auto* region = region_of(declaration.scope);
+            const auto* const target = enumeration_or_physical_type(*declaration.alias_target->selected);
+            if (region != nullptr && target != nullptr) {
+                declare_type_alias(*region, *declaration.alias_target->selected, *target);
             }
         }
 
@@ -1431,12 +1503,22 @@ struct Regions::State {
         // 11.1: a statement label is implicitly declared in the enclosing
         // region (a named process, block or generate scope whose name no
         // declaration of the parent declares); a labeled loop names its
-        // region (10.10).
+        // region (10.10). A scope a declaration owns (a subprogram, package
+        // or protected type body, ...) is not a statement's: a protected
+        // type body declares no name of its own (5.6.3), and its scope's
+        // name is the protected type's, declared where the type is.
+        std::unordered_set<std::uint32_t> declaration_scopes;
+        for (const auto& declaration : source_design.vhdl_hir.declarations()) {
+            if (declaration.nested_scope) {
+                declaration_scopes.insert(declaration.nested_scope->value());
+            }
+        }
         for (const auto& scope : scopes) {
             const auto* const owner = unit_by_id(scope.unit);
             if (scope.role == ScopeRole::named && scope.parent
                 && owner != nullptr && owner->scope != scope.id
-                && !scope.name.empty()) {
+                && !scope.name.empty()
+                && !declaration_scopes.contains(scope.id.value())) {
                 undeclare(*scope.parent, scope_label_symbol(scope), false);
             }
         }
@@ -1946,6 +2028,29 @@ const Region* Regions::find(const ScopeId scope) const noexcept
         return nullptr;
     }
     return &state_->regions[scope.value()];
+}
+
+void Regions::declare_type_alias(const vhdl::Declaration& alias)
+{
+    // While names are analyzed the parser's selected target expression is
+    // still there (complete_whole_object_aliases drops it after): a whole
+    // named entity is denoted when the name selects no part (8.3).
+    const auto* const written = alias.initializer
+        ? state_->design->vhdl_hir.find_expression(*alias.initializer)
+        : nullptr;
+    if (alias.form != vhdl::DeclarationForm::alias || alias.subtype
+        || (alias.initializer
+            && (written == nullptr || written->kind != vhdl::ExpressionKind::name))
+        || alias.alias_signature || !alias.alias_target || !alias.alias_target->analyzed
+        || !alias.alias_target->selected || alias.alias_target->selected_parts != 0U) {
+        return;
+    }
+    auto* const region = state_->region_of(alias.scope);
+    const auto* const target
+        = state_->enumeration_or_physical_type(*alias.alias_target->selected);
+    if (region != nullptr && target != nullptr) {
+        state_->declare_type_alias(*region, *alias.alias_target->selected, *target);
+    }
 }
 
 const vhdl::Unit* Regions::unit_of(const ScopeId scope) const noexcept

@@ -796,6 +796,51 @@ void validate_container_value(const ContainerValue& value) {
   // Only a two-state or scalar element type rules out unknown bits.
   const bool known_elements = value.type.two_state
       || value.type.element_kind == ContainerElementKind::Scalar;
+  // A VHDL array value whose index ranges are known only at run time (IEEE
+  // 1076-2008 5.3.2.2) is one payload of its elements in its shape's order,
+  // or, before it is first given a value, no payload and no shape.
+  if (!value.type.vhdl_shaped && !value.shape.empty()) {
+    throw std::invalid_argument{"non-shaped SimIR container has a shape"};
+  }
+  if (value.type.vhdl_shaped) {
+    if (value.elements.empty() && value.shape.empty()) {
+      return;
+    }
+    if (value.elements.size() != 1 || value.shape.size() != value.type.vhdl_rank
+        || value.type.element_width == 0) {
+      throw std::invalid_argument{"SimIR shaped container profile is invalid"};
+    }
+    std::uint64_t count{1};
+    for (const auto& range : value.shape) {
+      const bool null_range =
+          range.descending ? range.left < range.right : range.left > range.right;
+      const auto length =
+          null_range ? std::uint64_t{0}
+                     : (range.descending
+                            ? static_cast<std::uint64_t>(range.left)
+                                  - static_cast<std::uint64_t>(range.right)
+                            : static_cast<std::uint64_t>(range.right)
+                                  - static_cast<std::uint64_t>(range.left))
+                           + 1U;
+      if (length != 0 && count > maximum_container_storage_bytes * 8U
+                                     / value.type.element_width / length) {
+        throw std::length_error{
+            "SimIR shaped container exceeds its storage budget"};
+      }
+      count *= length;
+    }
+    // The payload keeps the encoding of the values it was built from
+    // (VhdlShapedOperation::create takes its filler's): Logic9 or not.
+    const auto& payload = value.elements.front();
+    if (payload.width() != count * value.type.element_width
+        || (known_elements
+            && std::ranges::any_of(payload.bval_words(),
+                [](const std::uint64_t word) { return word != 0; }))) {
+      throw std::invalid_argument{
+          "SimIR shaped container payload does not match its shape"};
+    }
+    return;
+  }
   // A container of nine-valued elements keeps every element in the Logic9
   // encoding; no other container holds a Logic9 element.
   for (const auto& element : value.elements) {

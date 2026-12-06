@@ -554,11 +554,11 @@ end architecture;
             fsim::app::SimulationEngine::compiled);
     assert(
         reference_failure.find(
-            "VHDL integer subtype range check failed")
+            "value outside of the INTEGER subtype range")
         != std::string::npos);
     assert(
         compiled_failure.find(
-            "VHDL integer subtype range check failed")
+            "value outside of the INTEGER subtype range")
         != std::string::npos);
     const auto reference_store_failure =
         run_out_of_range_store(
@@ -570,11 +570,11 @@ end architecture;
             fsim::app::SimulationEngine::compiled);
     assert(
         reference_store_failure.find(
-            "VHDL integer subtype range check failed")
+            "value outside of the INTEGER subtype range")
         != std::string::npos);
     assert(
         compiled_store_failure.find(
-            "VHDL integer subtype range check failed")
+            "value outside of the INTEGER subtype range")
         != std::string::npos);
     write_package("revision one");
   }

@@ -499,6 +499,9 @@ const std::size_t& ProcessProgramView::register_count() const noexcept
 
 const std::size_t& ProcessProgramView::string_register_count() const noexcept
 {
+    if (overlay_ != nullptr && overlay_->string_register_count) {
+        return *overlay_->string_register_count;
+    }
     return facade_ != nullptr ? facade_->string_register_count
                               : common_->string_register_count;
 }
@@ -940,10 +943,15 @@ ProcessProgramView
 Interpreter::Impl::ProcessColdState::program() const noexcept
 {
     const auto& storage = program_storage();
-    return ProcessProgramView {
+    const ProcessProgramView view {
         *storage.program_template,
         storage.instance_program
     };
+    // An invoked subprogram's code and registers, under the process's own
+    // identity (IEEE 1076-2008 4.2.2.2, 14.6).
+    return invoked_program != nullptr
+        ? ProcessProgramView { view, *invoked_program }
+        : view;
 }
 
 void Interpreter::Impl::ProcessColdState::synchronize_public_program_operations()

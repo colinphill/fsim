@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace fsim::runtime::simir {
@@ -19,6 +20,21 @@ using FileHandle = std::uint32_t;
 using SignalId = std::uint32_t;
 using ProcessId = std::uint32_t;
 using InstructionIndex = std::uint32_t;
+using SubprogramId = std::uint32_t;
+
+/// The program a debug frame runs and the activation holding its registers
+/// (gate BF P1): a process runs its own program at activation depth 0; a
+/// shared subprogram program it invoked runs one depth above the invoking
+/// activation (InvokeSubprogram), under the process's identity. The debug
+/// tables of a frame are its program's (the process's, or the design's
+/// subprogram program), its registers those of that activation.
+struct DebugFrameProgram {
+    std::optional<SubprogramId> subprogram;
+    std::uint32_t activation_depth { };
+
+    friend bool operator==(
+        const DebugFrameProgram&, const DebugFrameProgram&) = default;
+};
 
 // What one actual of a call stands for. An actual that is not an argument
 // of the called subprogram is a hidden one the call adds: the string a

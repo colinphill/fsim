@@ -24,7 +24,8 @@
   [[nodiscard]] std::vector<SystemVerilogScalarSignalSnapshot>
   scalar_signal_snapshots() const;
   [[nodiscard]] SystemVerilogScalarValue read_debug_scalar_local(
-      ProcessId process, std::size_t local_index) const;
+      ProcessId process, std::size_t local_index,
+      const DebugFrameProgram& frame = { }) const;
   void write_debug_scalar_local(
       ProcessId process,
       std::size_t local_index,

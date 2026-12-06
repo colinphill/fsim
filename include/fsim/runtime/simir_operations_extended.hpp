@@ -215,6 +215,49 @@ struct CallableFramePop {
     RareVector<ContainerRegisterId> preserve_containers;
 };
 
+/// A subprogram program of the design: a lowered subprogram body every
+/// process calls, with a register frame of its own for each activation
+/// (gate BF P1). Its program is an unscheduled Process.
+using SubprogramId = std::uint32_t;
+
+/// The register file a SubprogramCopy names its registers in.
+enum class SubprogramRegisterKind : std::uint8_t {
+    packed,
+    string,
+    container,
+    last = container,
+};
+
+/// One register an InvokeSubprogram copies: into the callee before it runs,
+/// or (`out`) back to the caller after it returns.
+struct SubprogramCopy {
+    SubprogramRegisterKind kind { SubprogramRegisterKind::packed };
+    bool out { };
+    std::uint32_t caller { };
+    std::uint32_t callee { };
+    /// A packed register's width when the lowering knows it (the formal's
+    /// or result's subtype is constrained), else 0: the callee's register
+    /// and the caller's take this width in every invocation.
+    std::uint32_t width { };
+    friend bool operator==(const SubprogramCopy&, const SubprogramCopy&)
+        = default;
+};
+
+/// Run subprogram program `callee` on a new frame of its own, to its
+/// ReturnSubprogram, for the calling process: the caller remains the process
+/// whose drivers its signal assignments use and whose reports it issues.
+/// The copies give the callee its actuals and the caller the results and
+/// the actuals of its out and inout formals (IEEE 1076-2008 4.2.2.2, 14.6;
+/// IEEE 1800-2023 13.5). A program a process invokes never suspends.
+struct InvokeSubprogram {
+    SubprogramId callee { };
+    RareVector<SubprogramCopy> copies;
+};
+
+/// End the activation of the subprogram program that is running; the
+/// InvokeSubprogram that started it copies its results out.
+struct ReturnSubprogram { };
+
 enum class UnknownBranchPolicy : std::uint8_t {
     error,
     when_false,
@@ -726,6 +769,11 @@ enum class OutputFormat : std::uint8_t {
     time,
     unformatted2,
     unformatted4,
+    // VHDL CHARACTER positions held as packed bytes, leftmost first (a
+    // STRING element of a composite, IEEE 1076-2008 5.3.2.1): each byte is
+    // one character as it is, NUL included (`string` is the SystemVerilog
+    // display conversion, which shows a zero byte as a space).
+    vhdl_characters,
 };
 
 /// Format one runtime value between literal prefix/suffix text.

@@ -208,6 +208,12 @@ public:
     /// never relocated. This is an optional setup hint, not a process limit.
     void reserve_process_capacity(std::size_t capacity);
     [[nodiscard]] ProcessId add_process(Process process);
+    /// Add a subprogram program that processes run through InvokeSubprogram
+    /// (gate BF P1): `program` is never scheduled; its operations, register
+    /// counts and register types describe the callee's own frame. Ids are
+    /// dense, in the order the programs are added, before any process that
+    /// invokes them.
+    [[nodiscard]] SubprogramId add_subprogram(Process program);
     /// Register and validate one process topology without retaining its
     /// program or allocating its execution frame. The interpreter becomes a
     /// validation-only builder and cannot subsequently start.
@@ -811,6 +817,11 @@ public:
     /// Return the immutable SimIR program owned by a static design process.
     /// The reference remains valid for the lifetime of this interpreter.
     [[nodiscard]] const Process& process_program(ProcessId process) const;
+    /// The debug tables of a shared subprogram program (gate BF P1): the
+    /// names, frame roles and registers of the frames it runs; its code is
+    /// not here.
+    [[nodiscard]] const Process& subprogram_program(SubprogramId program) const;
+    [[nodiscard]] std::size_t subprogram_program_count() const noexcept;
     /// The net whose user-defined nettype's resolution function `process`
     /// runs (IEEE 1800-2023 6.6.7; a frame's vpiOrigin, 37.43 detail 6).
     [[nodiscard]] std::optional<SignalId> nettype_resolution_signal(
@@ -908,19 +919,24 @@ public:
     /// `newer_activations` selects an outer activation of a recursive
     /// callable: the number of activations of the same callable entered
     /// after the one read (VHPI stack frames, IEEE 1076-2019 19.10).
+    /// `frame` names the program whose table `local_index` indexes and the
+    /// activation holding the registers (DebugFrameProgram; the process's
+    /// own program by default).
     [[nodiscard]] PackedLogic4 read_debug_local(ProcessId process,
-        std::size_t local_index, std::size_t newer_activations = 0U) const;
+        std::size_t local_index, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { }) const;
     /// The register of slot `slot` of the process program's call-result
     /// table (`Process::call_results`): the value the callee's result
     /// register holds at its frame exit.
-    [[nodiscard]] PackedLogic4 read_call_result(
-        ProcessId process, std::size_t slot) const;
+    [[nodiscard]] PackedLogic4 read_call_result(ProcessId process,
+        std::size_t slot, const DebugFrameProgram& frame = { }) const;
     /// The register of slot `local_index` of the process program's
     /// frame-local table (`Process::frame_locals`): a formal or local of a
     /// VHDL function, or the parameter of a `for` loop; `newer_activations`
     /// as for read_debug_local.
     [[nodiscard]] PackedLogic4 read_frame_local(ProcessId process,
-        std::size_t local_index, std::size_t newer_activations = 0U) const;
+        std::size_t local_index, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { }) const;
     /// The table of a process program that read_local_register reads.
     enum class LocalTable : std::uint8_t {
         debug,
@@ -931,7 +947,7 @@ public:
     /// read_frame_local.
     [[nodiscard]] PackedLogic4 read_local_register(ProcessId process,
         std::size_t local_index, std::size_t newer_activations,
-        LocalTable table) const;
+        LocalTable table, const DebugFrameProgram& frame = { }) const;
     /// Deposit a value into a debug local (a variable of a process): the
     /// value has the local's width (VHPI vhpi_put_value, IEEE 1076-2019
     /// 22.5.2).
@@ -959,7 +975,8 @@ public:
     /// `newer_activations` selects an outer activation of a recursive
     /// callable, whose strings the newer ones saved on entry.
     [[nodiscard]] std::string read_debug_string_local(ProcessId process,
-        std::size_t local_index, std::size_t newer_activations = 0U) const;
+        std::size_t local_index, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { }) const;
     /// Deposit a value into a string debug local (a frame's automatic
     /// string, vpi_put_value on it, IEEE 1800-2023 37.43, 38.34).
     void write_debug_string_local(ProcessId process, std::size_t local_index,
@@ -979,12 +996,12 @@ public:
         std::size_t local_index, const ContainerValue& value);
     /// The string or container a call-result slot of a function returning
     /// one holds (IEEE 1800-2023 37.42, 38.15), read at the frame's end.
-    [[nodiscard]] std::string read_call_result_string(
-        ProcessId process, std::size_t slot) const;
-    [[nodiscard]] ContainerValue read_call_result_container(
-        ProcessId process, std::size_t slot) const;
-    [[nodiscard]] ContainerValue read_debug_container_local(
-        ProcessId process, std::size_t local_index) const;
+    [[nodiscard]] std::string read_call_result_string(ProcessId process,
+        std::size_t slot, const DebugFrameProgram& frame = { }) const;
+    [[nodiscard]] ContainerValue read_call_result_container(ProcessId process,
+        std::size_t slot, const DebugFrameProgram& frame = { }) const;
+    [[nodiscard]] ContainerValue read_debug_container_local(ProcessId process,
+        std::size_t local_index, const DebugFrameProgram& frame = { }) const;
     /// True once a language-level Stop operation (`$finish` or equivalent) has
     /// executed. External scheduler stop requests do not set this flag.
     [[nodiscard]] bool stopped_by_design() const noexcept;

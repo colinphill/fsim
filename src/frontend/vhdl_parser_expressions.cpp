@@ -1328,8 +1328,8 @@ Expression VhdlParser::parse_primary()
             }
             const auto span = cover(start.span, result.span);
             result = Expression {
-                ExpressionKind::Call,
-                "?:",
+                ExpressionKind::Conditional,
+                "when",
                 { std::move(condition),
                     std::move(alternative->value),
                     std::move(result) },

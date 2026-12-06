@@ -149,14 +149,21 @@ private:
         materialized_operations;
 };
 
-/// The fields changed by fixed-container normalization. All other program
-/// metadata continues to belong to the original instance and template.
+/// The fields changed by fixed-container normalization, or by an invoked
+/// subprogram program (gate BF P1), which also has string registers of its
+/// own. All other program metadata, the process's identity included,
+/// continues to belong to the original instance and template.
 struct ProcessProgramOverlay {
     std::size_t register_count { };
     std::size_t container_register_count { };
     OperationList operations;
     CopyOnWriteVector<ValueKind> register_value_kinds;
     CopyOnWriteVector<ContainerType> container_register_types;
+    std::optional<std::size_t> string_register_count;
+    /// The design subprogram program it is (gate BF P1), none for a
+    /// normalization overlay: the frames it runs are that program's
+    /// (DebugFrameProgram).
+    std::optional<SubprogramId> subprogram;
 };
 
 /// One fused combinational cone installed by the elaboration fusion planner.

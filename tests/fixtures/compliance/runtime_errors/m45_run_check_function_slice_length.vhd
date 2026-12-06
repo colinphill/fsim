@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=m45_run_check_function_slice_length std=2008
--- fsim-expect-text: m45_run_check_function_slice_length.vhd:27:5: fatal[FSIM-RUN-CHECK]: VHDL value length does not match the length of its target; process 'm45_run_check_function_slice_length.p'
+-- fsim-expect-text: m45_run_check_function_slice_length.vhd:27:5: fatal[FSIM-RUN-CHECK]: VHDL array length
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 10.6.2.1, 8.5: the function returns a slice of 5
 -- elements and the target v has 4, an error when the assignment executes;

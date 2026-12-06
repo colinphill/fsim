@@ -293,6 +293,22 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
     busy(host_active_yield_ || host_batch_resume_.has_value()
             || batch_resume_queued_,
         "hosted batch resume");
+    // An activation of a shared subprogram program whose thread suspended
+    // inside it (a VHDL procedure's wait: IEEE 1076-2008 10.2; gate BF P1)
+    // keeps its registers in the parked record, which the image does not
+    // describe yet: the save is refused rather than resuming the invoking
+    // process elsewhere (IEEE 1076-2019 20.7: the whole state).
+    // One message for the activation and the threads that name it.
+    FSIM_RS_IDLE("kernel.impl", parked_activations_);
+    FSIM_RS_IDLE("kernel.thread", parked_activation);
+    FSIM_RS_IDLE("kernel.thread", awaited_activation);
+    busy(std::ranges::any_of(parked_activations_,
+             [](const auto& parked) { return parked != nullptr; })
+            || std::ranges::any_of(threads_, [](const auto& thread) {
+                   return thread.parked_activation != static_kernel_detail::no_slot
+                       || thread.awaited_activation != static_kernel_detail::no_slot;
+               }),
+        "parked subprogram activation list");
     for (const auto& slot : slots_) {
         FSIM_RS_IDLE("kernel.slot", trigger_pending);
         FSIM_RS_IDLE("kernel.slot", output_pending);
@@ -303,6 +319,12 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
 void Kernel::run_state_io(RunStateArchive& ar)
 {
     using run_state::kernel_version;
+    // A thread's call stack may still be in its member's compiled body
+    // (Thread::stack_resident): a save writes it from the thread, and a
+    // restore leaves no member holding a stack the file replaces.
+    for (std::uint32_t member = 0U; member < members_.size(); ++member) {
+        spill_resident_stack(member);
+    }
     // The callable contexts that threads share (a fork's escaping activation,
     // IEEE 1800-2023 6.21, 9.3.2): numbered once, named by index.
     SharedTable<CallableContext> contexts;

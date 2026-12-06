@@ -132,6 +132,7 @@ void inspect_suspended(
     }
     assert(process_id && temporary);
     bool requested = false;
+    fsim::runtime::simir::DebugFrameProgram suspended_frame;
     simulation.set_execution_point_hook(
         [&](fsim::runtime::Scheduler& scheduler,
             const fsim::runtime::simir::ExecutionPoint& point) {
@@ -140,16 +141,26 @@ void inspect_suspended(
                     == fsim::runtime::simir::ExecutionPointKind::
                         process_suspend) {
                 requested = true;
+                suspended_frame = point.frame_program;
                 scheduler.request_stop();
             }
         });
     const auto stopped = simulation.run();
     assert(requested);
     assert(stopped.status == fsim::runtime::RunStatus::stopped);
-    assert(
-        simulation.read_process_string_local(
-            *process_id, *temporary)
-        == "fsim-v1!");
+    const auto suspended_value
+        = simulation.read_process_string_local(*process_id, *temporary);
+    if (suspended_value != "fsim-v1!") {
+        std::cerr << "inspect_suspended engine="
+                  << static_cast<int>(engine) << " process=" << *process_id
+                  << " local=" << *temporary << " value='"
+                  << suspended_value << "' frame_program="
+                  << (suspended_frame.subprogram
+                          ? static_cast<long>(*suspended_frame.subprogram)
+                          : -1L)
+                  << "/" << suspended_frame.activation_depth << '\n';
+    }
+    assert(suspended_value == "fsim-v1!");
     simulation.clear_stop();
     const auto resumed = simulation.run();
     assert(resumed.status == fsim::runtime::RunStatus::completed);

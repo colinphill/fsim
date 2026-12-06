@@ -204,12 +204,17 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         const auto profile = hir_vhdl_shaped_call_profile(
             source.operands.front());
         // A NUMERIC_STD or NUMERIC_BIT result of run-time length is
-        // computed, not called (`resize(a, n)'length`, 16.8.5; F-K-V179).
+        // computed, not called (`resize(a, n)'length`, 16.8.5; F-K-V179),
+        // and so is a STD_LOGIC_1164 vector conversion of such a value
+        // (`to_bitvector(v)'length`, 16.7).
         const auto numeric = profile
             ? std::nullopt
             : hir_vhdl_shaped_numeric(source.operands.front());
+        const bool computed = !profile
+            && ((numeric && !numeric->relation)
+                || hir_vhdl_shaped_logic_conversion(source.operands.front()));
         const auto selected = dimension(source);
-        if ((!profile && !(numeric && !numeric->relation)) || !selected) {
+        if ((!profile && !computed) || !selected) {
             return std::nullopt;
         }
         std::optional<ContainerRegisterId> container;

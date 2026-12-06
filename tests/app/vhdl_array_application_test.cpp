@@ -1807,11 +1807,11 @@ end architecture;
     const auto reference = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::interpreter,
-        "VHDL value length does not match the length of its target");
+        "does not match its target's length");
     const auto compiled = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::compiled,
-        "VHDL value length does not match the length of its target");
+        "does not match its target's length");
     assert(reference.starts_with(compiled));
   }
 

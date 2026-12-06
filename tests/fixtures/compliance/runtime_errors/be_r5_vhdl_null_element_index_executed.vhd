@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=be_r5_vhdl_null_element_index_executed std=2008
--- fsim-expect-text: VHDL value length does not match the length of its target
+-- fsim-expect-text: does not match its target's length
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.4, 10.6.2.1: an element of an array of null arrays has no
 -- elements; assigning it to a one-element target fails when the assignment

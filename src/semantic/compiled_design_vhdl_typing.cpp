@@ -2067,9 +2067,19 @@ private:
                 return meaning;
             }
             [[fallthrough]];
+        case Form::constant:
+            // 5.2.4.1: a unit name alone is a physical literal (its abstract
+            // literal is 1), as a unit of STD.STANDARD.TIME is (`ns`): typed
+            // as physical() types `3 tock`, by the type that lists the unit.
+            if (const auto unit = physical_units_.find(found.id.value());
+                unit != physical_units_.end()) {
+                meaning.type = Types::declared(unit->second);
+                meaning.kind = Interpretation::physical_literal;
+                return meaning;
+            }
+            [[fallthrough]];
         case Form::port:
         case Form::signal:
-        case Form::constant:
         case Form::variable:
         case Form::file:
         case Form::generic_constant:
@@ -2910,6 +2920,80 @@ private:
                         + "' is an array aggregate with an others choice, but the formal is not "
                           "of a fully constrained array subtype (IEEE 1076-2019 9.3.3.3)",
                     actual->source);
+            }
+        }
+    }
+
+    /// 9.3.3.3 e): an array aggregate with an others choice is the value
+    /// of an assignment only when the target's subtype is fully constrained
+    /// or the target is a slice name. A whole interface object (a formal
+    /// parameter or a port, 6.5.2) declared of an unconstrained array
+    /// subtype is neither: its index range comes from the actual.
+    void check_others_assignment_value(const vhdl::Statement& s)
+    {
+        if (!s.target) {
+            return;
+        }
+        const auto* const target = node(*s.target);
+        if (target == nullptr) {
+            return;
+        }
+        // The object an access value designates (`p.all`, 8.3) is no
+        // declared object: an access type designating an array subtype that
+        // is not fully constrained gives the aggregate no index range.
+        std::string object_name;
+        if (target->marker == Marker::vhdl_dereference && target->operands.size() == 1U) {
+            const auto* const prefix = node(target->operands.front());
+            const auto* const access = prefix != nullptr
+                    && prefix->type.kind == vhdl::TypeIdentity::Kind::declared
+                ? design_.vhdl_hir.find_type(prefix->type.declared)
+                : nullptr;
+            if (access == nullptr || access->form != vhdl::TypeForm::access
+                || !access->designated_subtype
+                || !unconstrained_array(*access->designated_subtype)) {
+                return;
+            }
+            object_name = prefix->text + ".all";
+        } else {
+            if (target->kind != ExpressionKind::name || !target->operands.empty()
+                || !target->referenced_name || !target->referenced_name->selected
+                || target->referenced_name->selected_parts != 0U) {
+                return;
+            }
+            const auto* const object = declaration(*target->referenced_name->selected);
+            if (object == nullptr || object->direction == vhdl::Direction::unknown
+                || object->form == vhdl::DeclarationForm::alias || !object->subtype
+                || !unconstrained_array(*object->subtype)) {
+                return;
+            }
+            object_name = object->name;
+        }
+        const auto check = [&](const auto& self, const ExpressionId value, const unsigned depth) -> void {
+            const auto* const written = node(value);
+            if (written == nullptr || depth > 64U) {
+                return;
+            }
+            if (written->kind == ExpressionKind::conditional) {
+                for (const auto operand : written->operands) {
+                    self(self, operand, depth + 1U);
+                }
+                return;
+            }
+            if (written->kind == ExpressionKind::aggregate && written->marker == Marker::none
+                && others_choice(*written)) {
+                report_once(value.value(), "FSIM-VHDL-SEM-132",
+                    "an array aggregate with an others choice is assigned to '" + object_name
+                        + "', which is not of a fully constrained array subtype (IEEE 1076-2019 "
+                          "9.3.3.3)",
+                    written->source);
+            }
+        };
+        if (s.value) {
+            check(check, *s.value, 0U);
+        }
+        for (const auto& element : s.waveform) {
+            if (!element.disconnect) {
+                check(check, element.value, 0U);
             }
         }
     }
@@ -7133,6 +7217,9 @@ private:
                     store_pseudo(element.value, Interpretation::null_value);
                 }
                 type_delay(element.delay);
+            }
+            if (target) {
+                check_others_assignment_value(s);
             }
             if (s.selected_assignment || !s.alternatives.empty()) {
                 // A selected assignment: the selector is `condition`.

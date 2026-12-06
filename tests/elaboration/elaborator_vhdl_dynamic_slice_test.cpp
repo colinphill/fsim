@@ -346,7 +346,7 @@ end architecture;
     // A slice of another length than its target is a length mismatch
     // (IEEE 1076-2008 10.6.2.1).
     assert(std::string_view{error.what()}.find(
-               "VHDL value length does not match the length of its target")
+               "does not match its target's length")
            != std::string_view::npos);
   }
 }

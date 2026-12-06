@@ -641,11 +641,6 @@ package body overload_template is
   end procedure;
 end package body;
 
-context overload_context is
-  library work;
-  use work.overload_pkg.all;
-end context;
-
 entity callable_overload_top is
   port (
     integer_input : in integer;
@@ -754,21 +749,6 @@ begin
   end process;
 end architecture;
 
-context work.overload_context;
-entity context_overload_top is
-  port (
-    integer_input : in integer;
-    boolean_input : in boolean;
-    integer_result : out integer;
-    boolean_result : out boolean);
-end entity;
-context work.overload_context;
-architecture rtl of context_overload_top is
-begin
-  integer_result <= choose(integer_input);
-  boolean_result <= choose(boolean_input);
-end architecture;
-
 entity generic_overload_top is
   port (
     integer_input : in integer;
@@ -814,8 +794,60 @@ end architecture;
   }
   assert(elaborated.ok());
 
+  // Overloads made visible by a context declaration. The context names
+  // its package's library as SUPPORT, never WORK (IEEE 1076-2008 13.3).
+  const auto context_parsed = fsim::frontend::parse_text(
+      "vhdl-context-overloads.vhd",
+      R"(
+package overload_pkg is
+  function choose(value : integer) return integer;
+  function choose(value : boolean) return boolean;
+end package;
+
+package body overload_pkg is
+  function choose(value : integer) return integer is
+  begin
+    return value + 10;
+  end function;
+  function choose(value : boolean) return boolean is
+  begin
+    return not value;
+  end function;
+end package body;
+
+context overload_context is
+  library support;
+  use support.overload_pkg.all;
+end context;
+
+library support;
+context support.overload_context;
+entity context_overload_top is
+  port (
+    integer_input : in integer;
+    boolean_input : in boolean;
+    integer_result : out integer;
+    boolean_result : out boolean);
+end entity;
+library support;
+context support.overload_context;
+architecture rtl of context_overload_top is
+begin
+  integer_result <= choose(integer_input);
+  boolean_result <= choose(boolean_input);
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(context_parsed.ok());
+  auto context_design = context_parsed.design;
+  for (auto& unit : context_design.units) {
+    if (unit.kind == fsim::frontend::UnitKind::VhdlPackage
+        || unit.kind == fsim::frontend::UnitKind::VhdlContext) {
+      unit.library = "support";
+    }
+  }
   const auto context_result = compile_and_elaborate(
-      parsed.design,
+      context_design,
       "vhdl:work.context_overload_top(rtl)");
   if (!context_result.ok()) {
     for (const auto& diagnostic : context_result.diagnostics) {

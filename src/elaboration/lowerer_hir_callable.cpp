@@ -581,17 +581,6 @@ namespace {
         return result;
     }
 
-    // Appends the decimal digits std::to_string would produce.
-    template <typename Integer>
-    void append_decimal(std::string& key, const Integer value)
-    {
-        std::array<char, 24> digits;
-        const auto end
-            = std::to_chars(digits.data(), digits.data() + digits.size(), value)
-                  .ptr;
-        key.append(digits.data(), end);
-    }
-
     // The built-in method of a class object (IEEE 1800-2023 18.6, 18.8,
     // 18.9, 18.13.4) a call marker stands for; none for any other call.
     [[nodiscard]] runtime::simir::ClassMethodHook builtin_method_hook(
@@ -13940,7 +13929,7 @@ Lowerer::lower_hir_class_callable_invocation(
     // and writes it directly and sees other processes' updates.
     std::vector<std::optional<HirRuntimeBinding>> ref_signals(
         profile.actuals.size());
-    std::string ref_key;
+    CallableKey ref_key;
     for (std::size_t index { }; index < profile.actuals.size(); ++index) {
         const auto& actual = profile.actuals[index];
         if (actual.direction != frontend::PortDirection::Ref
@@ -13965,8 +13954,7 @@ Lowerer::lower_hir_class_callable_invocation(
             || binding->width != actual.width) {
             continue;
         }
-        ref_key += ":r" + std::to_string(index) + "="
-            + std::to_string(*binding->signal);
+        ref_key.add(CallableKey::Part::ref_signal, index, *binding->signal);
         ref_signals[index] = std::move(binding);
     }
     auto frame_index = hir_callable_frames_.size();
@@ -13980,8 +13968,10 @@ Lowerer::lower_hir_class_callable_invocation(
                     + profile.interface_receiver.text + "' from '" + hierarchy_
                     + "'");
         }
-        const auto key = std::to_string(profile.declaration.value())
-            + ":" + profile.interface_receiver.key() + ref_key;
+        CallableKey key;
+        key.add(CallableKey::Part::callable, profile.declaration.value());
+        profile.interface_receiver.add_key(key);
+        key.append(ref_key);
         const auto found = hir_interface_callable_indices_.find(key);
         if (found != hir_interface_callable_indices_.end()) {
             frame_index = found->second;
@@ -13993,21 +13983,23 @@ Lowerer::lower_hir_class_callable_invocation(
     } else {
         const auto callable_key = systemverilog_task_callable_key(
             profile.declaration);
-        auto key = std::to_string(callable_key);
+        CallableKey key;
+        key.add(CallableKey::Part::callable, callable_key);
         // Each class specialization runs its own body (IEEE 1800-2017
         // 8.25).
         if (profile.specialization) {
-            key += ":s" + std::to_string(*profile.specialization);
+            key.add(CallableKey::Part::class_specialization,
+                *profile.specialization);
         }
         // A type-parameter formal bound to a class handle takes its own
         // frame (IEEE 1800-2017 8.25).
         for (std::size_t index { }; index < formals.size(); ++index) {
             if (type_parameter_handle_formal(formals[index],
                     profile.actuals[index])) {
-                key += ":h" + std::to_string(index);
+                key.add(CallableKey::Part::handle_formal, index);
             }
         }
-        key += ref_key;
+        key.append(ref_key);
         const auto found = hir_callable_indices_.find(key);
         if (found != hir_callable_indices_.end()) {
             frame_index = found->second;
@@ -14813,18 +14805,16 @@ Lowerer::HirVhdlParameterUnit* Lowerer::hir_vhdl_parameter_unit_for(
             key.values.emplace_back(entry->first, *entry->second.value);
         }
         if (entry->second.ranges || entry->second.elements) {
-            std::string shape;
+            CallableKey shape;
             if (entry->second.ranges) {
-                shape += 'r';
+                shape.add(CallableKey::Part::formal_ranges, 0U);
                 for (const auto& range : *entry->second.ranges) {
-                    append_decimal(shape, range.left);
-                    shape += ':';
-                    append_decimal(shape, range.right);
-                    shape += range.descending ? "d;" : "a;";
+                    shape.add(CallableKey::Part::range, range.left,
+                        range.right, range.descending);
                 }
             }
             if (entry->second.elements) {
-                shape += "|e";
+                shape.add(CallableKey::Part::element_constraints, 0U);
                 append_vhdl_element_constraint_key(
                     shape, *entry->second.elements);
             }
@@ -18247,6 +18237,27 @@ Lowerer::lower_hir_vhdl_string_formal_bounds(const std::size_t frame_index,
             continue;
         }
         const auto target = found->second;
+        // The actual's static index range, as a frame that proves it reads
+        // it (hir_vhdl_function_actual_shapes); else its run-time base.
+        const auto declaration
+            = specialized_hir_unit_->find_declaration(frame.formals[index]);
+        const auto formal_subtype = declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->subtype
+            ? hir_effective_vhdl_subtype(*declaration->vhdl->subtype)
+            : std::nullopt;
+        if (const auto range = formal_subtype
+                ? hir_vhdl_string_actual_range(*formal_subtype,
+                      declaration->vhdl->scope, actuals[index])
+                : std::nullopt;
+            range && range->left >= std::numeric_limits<std::int32_t>::min()
+            && range->left <= std::numeric_limits<std::int32_t>::max()) {
+            copies.push_back({ target,
+                load_integer(range->left, 32U, frontend::ValueDomain::Integer),
+                load_integer(range->descending ? 1 : 0, 1U,
+                    frontend::ValueDomain::Bit2),
+                std::nullopt });
+            continue;
+        }
         const auto base = lower_hir_vhdl_string_actual_base(actuals[index]);
         if (!base) {
             return std::nullopt;
@@ -18312,6 +18323,184 @@ void Lowerer::store_hir_vhdl_string_formal_bounds(
     }
 }
 
+bool Lowerer::lower_hir_vhdl_shaped_runtime_slice_copy_out(
+    const semantic::ExpressionId actual, const ContainerRegisterId source,
+    const HirVhdlShapedProfile& profile, const frontend::SourceSpan& span)
+{
+    // A slice of a whole variable held in a register.
+    const auto slice = specialized_hir_unit_->find_expression(actual);
+    if (!slice || slice->vhdl == nullptr
+        || slice->vhdl->kind != semantic::vhdl::ExpressionKind::slice
+        || slice->vhdl->operands.size() != 3U || !profile.members.empty()
+        || !profile.inner.empty() || profile.outer_rank != 0U
+        || profile.element_width == 0U) {
+        return false;
+    }
+    const auto prefix_id = slice->vhdl->operands.front();
+    const auto prefix = specialized_hir_unit_->find_expression(prefix_id);
+    const auto declaration = prefix && prefix->vhdl != nullptr
+            && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        ? hir_target_declaration(prefix_id)
+        : std::nullopt;
+    const auto binding = declaration
+        ? hir_runtime_binding(*declaration, hir_process_scope_, false)
+        : std::nullopt;
+    const auto prefix_width = hir_expression_width(prefix_id, hir_process_scope_);
+    if (!prefix_width || *prefix_width == 0U
+        || *prefix_width - 1U
+            > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        return false;
+    }
+    // A whole variable held in a register is updated in place.
+    if (binding && binding->local && !binding->signal
+        && *prefix_width == binding->width) {
+        const auto target = lower_hir_vhdl_runtime_slice(actual, *prefix_width);
+        if (!target || target->element_width != profile.element_width) {
+            return false;
+        }
+        return lower_hir_vhdl_shaped_elements_into_runtime_slice(
+            *binding->local, binding->width, *target, source,
+            profile.element_domain, span);
+    }
+    // Another variable name of static width (a record element, an element
+    // of an array, 8.3, 8.4): its value with the slice's elements replaced
+    // is written back to it.
+    auto updated = lower_hir_expression(prefix_id, *prefix_width);
+    if (!updated || register_width(*updated) != *prefix_width) {
+        return false;
+    }
+    const auto target = lower_hir_vhdl_runtime_slice(actual, *prefix_width);
+    if (!target || target->element_width != profile.element_width) {
+        return false;
+    }
+    const auto copy = allocate_register(*prefix_width, register_domain(*updated));
+    process_.operations.emplace_back(CopyRegister { copy, *updated });
+    return lower_hir_vhdl_shaped_elements_into_runtime_slice(copy,
+               *prefix_width, *target, source, profile.element_domain, span)
+        && lower_hir_packed_copy_out(prefix_id, copy);
+}
+
+bool Lowerer::lower_hir_vhdl_shaped_elements_into_runtime_slice(
+    const RegisterId destination, const std::size_t destination_width,
+    const HirVhdlRuntimeSlice& target, const ContainerRegisterId source,
+    const frontend::ValueDomain element_domain,
+    const frontend::SourceSpan& span)
+{
+    using runtime::simir::BinaryOperator;
+    if (target.element_width == 0U || destination_width == 0U
+        || target.element_width > std::numeric_limits<std::uint32_t>::max()
+        || destination_width - 1U
+            > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        return false;
+    }
+    const auto query = [&](const VhdlShapedAttribute attribute) {
+        const auto queried = allocate_register(
+            64U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, source, queried, { }, { },
+            { }, 0U, attribute, 64U, { } });
+        return queried;
+    };
+    // The formal took the slice's index range (4.2.2.2); its length is
+    // checked all the same, as for an assignment (10.6.2.1).
+    const auto source_length = resize_register(
+        query(VhdlShapedAttribute::length), 32U, true);
+    const auto source_right = query(VhdlShapedAttribute::right);
+    const auto source_ascending = resize_register(
+        query(VhdlShapedAttribute::ascending), 1U, false);
+    const auto same = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::case_equal, same, source_length, target.length });
+    const auto check = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        same, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto mismatch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    lower_hir_vhdl_statement_failure(
+        "VHDL array length does not match its target's length", span,
+        runtime::simir::RunTimeCheck::length);
+    const auto matched
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[check]
+        = Branch { same, matched, mismatch, UnknownBranchPolicy::when_false };
+    // Element `counter` from the slice's right element (target.base) is the
+    // source's element `counter` left of its right bound (by position).
+    const auto local_domain = register_domain(destination);
+    const auto counter = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister {
+        counter, load_integer(0, 32U, frontend::ValueDomain::Integer) });
+    const auto element_width = load_integer(
+        static_cast<std::int64_t>(target.element_width), 32U,
+        frontend::ValueDomain::Integer);
+    const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    const auto loop = static_cast<InstructionIndex>(process_.operations.size());
+    const auto active = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::less_signed, active, counter, target.length });
+    const auto loop_branch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        active, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    const auto position = resize_register(counter, 64U, true);
+    const auto up = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::add_signed, up, source_right, position });
+    const auto down = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::subtract_signed, down, source_right, position });
+    const auto element_index
+        = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(ConditionalSelect {
+        element_index, source_ascending, down, up });
+    const auto element = allocate_register(target.element_width,
+        element_domain == frontend::ValueDomain::String
+            ? frontend::ValueDomain::Bit2
+            : element_domain);
+    VhdlShaped read;
+    read.operation = VhdlShapedOperation::element_read;
+    read.target = source;
+    read.source = source;
+    read.value = element;
+    read.operands.push_back(element_index);
+    read.width = static_cast<std::uint32_t>(target.element_width);
+    process_.operations.emplace_back(std::move(read));
+    auto stored = element;
+    if (register_domain(stored) != local_domain) {
+        stored = allocate_register(target.element_width, local_domain);
+        process_.operations.emplace_back(CopyRegister { stored, element });
+    }
+    const auto step = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::multiply, step, counter, element_width });
+    const auto offset = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, offset, target.base, step });
+    process_.operations.emplace_back(DynamicPartInsert {
+        destination,
+        destination,
+        stored,
+        DynamicPartIndex {
+            offset,
+            static_cast<std::int64_t>(destination_width - 1U),
+            0,
+            0U,
+            static_cast<std::uint32_t>(target.element_width),
+            true,
+            true,
+        },
+    });
+    const auto next = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, next, counter, one });
+    process_.operations.emplace_back(CopyRegister { counter, next });
+    process_.operations.emplace_back(Jump { loop });
+    const auto done = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations[loop_branch]
+        = Branch { active, body, done, UnknownBranchPolicy::when_false };
+    return true;
+}
+
 std::optional<Lowerer::HirVhdlShapedProfile>
 Lowerer::hir_vhdl_shaped_formal_profile(
     const semantic::DeclarationId formal,
@@ -18341,19 +18530,24 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     }
     // An out or inout formal takes the index range of a slice actual whose
     // bounds are known only at run time (4.2.2.2, 8.5), and its value is
-    // copied back to that slice: its length must be static.
+    // copied back to that slice, of static length or of a length known only
+    // at run time (lower_hir_vhdl_shaped_runtime_slice_copy_out); a static
+    // null slice keeps its packed storage. A whole variable whose bounds
+    // are known only at run time gives the formal its bounds and takes the
+    // formal's value back.
     const auto direction = callable_direction(*declaration);
     if (direction != frontend::PortDirection::Input) {
         const auto actual_expression
             = specialized_hir_unit_->find_expression(actual);
-        if (direction == frontend::PortDirection::Unknown || !actual_expression
-            || actual_expression->vhdl == nullptr
-            || actual_expression->vhdl->kind
-                != semantic::vhdl::ExpressionKind::slice
-            || actual_expression->vhdl->operands.size() != 3U
-            || hir_expression_width(actual, hir_process_scope_)
-                    .value_or(0U)
-                == 0U) {
+        const bool slice_actual = actual_expression
+            && actual_expression->vhdl != nullptr
+            && actual_expression->vhdl->kind
+                == semantic::vhdl::ExpressionKind::slice
+            && actual_expression->vhdl->operands.size() == 3U
+            && hir_expression_width(actual, hir_process_scope_)
+                != std::optional<std::size_t> { 0U };
+        if (direction == frontend::PortDirection::Unknown
+            || (!slice_actual && hir_vhdl_shaped_name(actual) == nullptr)) {
             return std::nullopt;
         }
     }
@@ -23902,6 +24096,115 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_literal_actual_range(
     return HirPackedRange { index->left, right, index->descending };
 }
 
+std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_string_actual_range(
+    const semantic::vhdl::SubtypeIndication& formal_subtype,
+    const semantic::ScopeId formal_scope,
+    const semantic::ExpressionId actual) const
+{
+    std::optional<HirPackedRange> string_range;
+    const auto actual_expression_view = specialized_hir_unit_->find_expression(
+        actual);
+    if (hir_vhdl_predefined_string_type(formal_subtype)) {
+        const auto actual_length
+            = hir_vhdl_predefined_string_concat_length(
+                actual, hir_process_scope_);
+        if (actual_length && *actual_length != 0U
+            && *actual_length
+                <= static_cast<std::size_t>(
+                    std::numeric_limits<std::int64_t>::max())) {
+            // The helper proves this is a predefined STRING
+            // concatenation and the result index subtype is
+            // POSITIVE, so do not reuse an incomplete overload
+            // return subtype's placeholder range.
+            string_range = HirPackedRange { 1,
+                static_cast<std::int64_t>(*actual_length), false };
+        }
+    }
+    const bool parameterless_function_name
+        = actual_expression_view && actual_expression_view->vhdl != nullptr
+        && actual_expression_view->vhdl->kind
+            == semantic::vhdl::ExpressionKind::name
+        && actual_expression_view->vhdl->operands.empty()
+        && hir_vhdl_function_name(actual);
+    if (!string_range && actual_expression_view
+        && actual_expression_view->vhdl != nullptr
+        && (actual_expression_view->vhdl->kind
+                == semantic::vhdl::ExpressionKind::call
+            || parameterless_function_name)
+        && hir_vhdl_predefined_string_type(formal_subtype)) {
+        const auto actual_subtype = hir_vhdl_expression_subtype(
+            actual);
+        const auto actual_effective = actual_subtype
+            ? hir_effective_vhdl_subtype(*actual_subtype)
+            : std::nullopt;
+        const auto actual_shape = hir_vhdl_function_result_shape(
+            actual, hir_process_scope_);
+        if (actual_effective
+            && hir_vhdl_predefined_string_type(*actual_effective)
+            && hir_vhdl_same_nominal_array_type(
+                formal_subtype, *actual_effective,
+                formal_scope)
+            && actual_shape
+            && actual_shape->domain
+                == frontend::ValueDomain::String) {
+            const auto distance = index_distance(
+                actual_shape->range.left,
+                actual_shape->range.right);
+            const bool null_range
+                = actual_shape->range.left
+                    != actual_shape->range.right
+                && actual_shape->range.descending
+                    != (actual_shape->range.left
+                        > actual_shape->range.right);
+            if ((null_range && actual_shape->width == 0U)
+                || (!null_range
+                    && distance
+                        != std::numeric_limits<std::uint64_t>::max()
+                    && distance + 1U
+                        <= std::numeric_limits<std::size_t>::max()
+                            / 8U
+                    && actual_shape->width
+                        == static_cast<std::size_t>(distance + 1U)
+                            * 8U)) {
+                string_range = actual_shape->range;
+            }
+        }
+    }
+    if (!string_range) {
+        if (const auto actual_subtype
+            = hir_vhdl_expression_subtype(actual)) {
+            for (const auto& constraint
+                : actual_subtype->constraints) {
+                if (constraint.kind
+                    != semantic::vhdl::RangeKind::array_index) {
+                    continue;
+                }
+                const auto left = hir_range_left(constraint);
+                const auto right = hir_range_right(constraint);
+                if (left && right) {
+                    string_range = HirPackedRange {
+                        *left, *right, constraint.descending
+                    };
+                }
+                break;
+            }
+        }
+    }
+    if (!string_range && !parameterless_function_name
+        && (!actual_expression_view
+            || actual_expression_view->vhdl == nullptr
+            || actual_expression_view->vhdl->kind
+                != semantic::vhdl::ExpressionKind::call)) {
+        if (const auto text = specialized_hir_unit_->evaluate_string_expression(
+                actual);
+            text && !text->empty()) {
+            string_range = HirPackedRange { 1,
+                static_cast<std::int64_t>(text->size()), false };
+        }
+    }
+    return string_range;
+}
+
 Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
     const semantic::DeclarationId body,
     const std::vector<semantic::DeclarationId>& formals,
@@ -24105,110 +24408,10 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
         // actual's constraint, or 1 to the length of a static value.
         if (formal_subtype && formal_subtype->unconstrained
             && formal_subtype->domain == semantic::vhdl::ValueDomain::string) {
-            std::optional<HirPackedRange> string_range;
-            const auto actual_expression_view = specialized_hir_unit_->find_expression(
-                (*actuals)[index]);
-            if (hir_vhdl_predefined_string_type(*formal_subtype)) {
-                const auto actual_length
-                    = hir_vhdl_predefined_string_concat_length(
-                        (*actuals)[index], hir_process_scope_);
-                if (actual_length && *actual_length != 0U
-                    && *actual_length
-                        <= static_cast<std::size_t>(
-                            std::numeric_limits<std::int64_t>::max())) {
-                    // The helper proves this is a predefined STRING
-                    // concatenation and the result index subtype is
-                    // POSITIVE, so do not reuse an incomplete overload
-                    // return subtype's placeholder range.
-                    string_range = HirPackedRange { 1,
-                        static_cast<std::int64_t>(*actual_length), false };
-                }
-            }
-            const bool parameterless_function_name
-                = actual_expression_view && actual_expression_view->vhdl != nullptr
-                && actual_expression_view->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::name
-                && actual_expression_view->vhdl->operands.empty()
-                && hir_vhdl_function_name((*actuals)[index]);
-            if (!string_range && actual_expression_view
-                && actual_expression_view->vhdl != nullptr
-                && (actual_expression_view->vhdl->kind
-                        == semantic::vhdl::ExpressionKind::call
-                    || parameterless_function_name)
-                && hir_vhdl_predefined_string_type(*formal_subtype)) {
-                const auto actual_subtype = hir_vhdl_expression_subtype(
-                    (*actuals)[index]);
-                const auto actual_effective = actual_subtype
-                    ? hir_effective_vhdl_subtype(*actual_subtype)
-                    : std::nullopt;
-                const auto actual_shape = hir_vhdl_function_result_shape(
-                    (*actuals)[index], hir_process_scope_);
-                if (actual_effective
-                    && hir_vhdl_predefined_string_type(*actual_effective)
-                    && hir_vhdl_same_nominal_array_type(
-                        *formal_subtype, *actual_effective,
-                        formal->vhdl->scope)
-                    && actual_shape
-                    && actual_shape->domain
-                        == frontend::ValueDomain::String) {
-                    const auto distance = index_distance(
-                        actual_shape->range.left,
-                        actual_shape->range.right);
-                    const bool null_range
-                        = actual_shape->range.left
-                            != actual_shape->range.right
-                        && actual_shape->range.descending
-                            != (actual_shape->range.left
-                                > actual_shape->range.right);
-                    if ((null_range && actual_shape->width == 0U)
-                        || (!null_range
-                            && distance
-                                != std::numeric_limits<std::uint64_t>::max()
-                            && distance + 1U
-                                <= std::numeric_limits<std::size_t>::max()
-                                    / 8U
-                            && actual_shape->width
-                                == static_cast<std::size_t>(distance + 1U)
-                                    * 8U)) {
-                        string_range = actual_shape->range;
-                    }
-                }
-            }
-            if (!string_range) {
-                if (const auto actual_subtype
-                    = hir_vhdl_expression_subtype((*actuals)[index])) {
-                    for (const auto& constraint
-                        : actual_subtype->constraints) {
-                        if (constraint.kind
-                            != semantic::vhdl::RangeKind::array_index) {
-                            continue;
-                        }
-                        const auto left = hir_range_left(constraint);
-                        const auto right = hir_range_right(constraint);
-                        if (left && right) {
-                            string_range = HirPackedRange {
-                                *left, *right, constraint.descending
-                            };
-                        }
-                        break;
-                    }
-                }
-            }
-            if (!string_range && !parameterless_function_name
-                && (!actual_expression_view
-                    || actual_expression_view->vhdl == nullptr
-                    || actual_expression_view->vhdl->kind
-                        != semantic::vhdl::ExpressionKind::call)) {
-                if (const auto text = specialized_hir_unit_->evaluate_string_expression(
-                        (*actuals)[index]);
-                    text && !text->empty()) {
-                    string_range = HirPackedRange { 1,
-                        static_cast<std::int64_t>(text->size()), false };
-                }
-            }
             vhdl_actual_ranges.emplace_back(index,
                 std::vector<std::optional<HirPackedRange>> {
-                    string_range,
+                    hir_vhdl_string_actual_range(
+                        *formal_subtype, formal->vhdl->scope, (*actuals)[index]),
                 });
             continue;
         }
@@ -24801,6 +25004,11 @@ Lowerer::lower_hir_function_call_value(
                     expression_id, expected_width)) {
                 return HirFunctionCallValue { *extreme, std::nullopt };
             }
+            // It is one whose operand could not be lowered: the call fails
+            // with it (no other callee is involved).
+            if (hir_vhdl_min_max_shape(expression_id)) {
+                return std::nullopt;
+            }
             // The callee compile-time typing stored (12.5) is not called:
             // an actual does not fit its constrained formal (14.3.x,
             // 5.3.2.2). A call with no stored callee is an analysis gap
@@ -25011,7 +25219,7 @@ Lowerer::lower_hir_function_call_value(
     // the actual signal's event and history.
     std::vector<std::optional<HirRuntimeBinding>> signal_actuals(
         formals.size());
-    std::string signal_actual_key;
+    CallableKey signal_actual_key;
     for (std::size_t index { }; index < formals.size(); ++index) {
         const auto formal = specialized_hir_unit_->find_declaration(
             formals[index]);
@@ -25156,8 +25364,8 @@ Lowerer::lower_hir_function_call_value(
                 span);
             return std::nullopt;
         }
-        signal_actual_key += "|signal:" + std::to_string(index) + ":"
-            + std::to_string(*binding->signal);
+        signal_actual_key.add(
+            CallableKey::Part::signal_formal, index, *binding->signal);
         if (selected_signal_actual) {
             binding->signal_selection = *actual_selection;
             binding->signal_selection_expression = (*actuals)[index];
@@ -25165,9 +25373,8 @@ Lowerer::lower_hir_function_call_value(
             binding->signal_storage_domain = binding->domain;
             binding->width = *actual_width;
             binding->domain = *actual_domain;
-            signal_actual_key += ":selection:"
-                + std::to_string(actual_selection->offset) + ":"
-                + std::to_string(actual_selection->width);
+            signal_actual_key.add(CallableKey::Part::signal_selection,
+                actual_selection->offset, actual_selection->width);
         }
         signal_actuals[index] = *binding;
     }
@@ -25199,8 +25406,8 @@ Lowerer::lower_hir_function_call_value(
             return std::nullopt;
         }
         protected_actuals[index] = *anchor;
-        signal_actual_key += "|p" + std::to_string(index) + ":"
-            + std::to_string(*anchor);
+        signal_actual_key.add(
+            CallableKey::Part::protected_formal, index, *anchor);
     }
     // An unconstrained array formal whose actual's index range is known
     // only when the call is executed takes it then (IEEE 1076-2008
@@ -25223,7 +25430,7 @@ Lowerer::lower_hir_function_call_value(
             std::erase_if(vhdl_actual_ranges, shaped_index);
             std::erase_if(vhdl_actual_element_constraints, shaped_index);
             std::erase_if(static_integer_actuals, shaped_index);
-            signal_actual_key += "|s" + std::to_string(index);
+            signal_actual_key.add(CallableKey::Part::shaped_formal, index);
         }
     }
     // The frame's derived parameter unit, decided before its key: past the
@@ -25243,8 +25450,18 @@ Lowerer::lower_hir_function_call_value(
                     return entry.first == index;
                 };
                 if (signal_actuals[index] || protected_actuals[index]
-                    || shaped_formals[index] || generic_call.fixes(index)
-                    || (std::ranges::none_of(
+                    || shaped_formals[index] || generic_call.fixes(index)) {
+                    continue;
+                }
+                // A STRING formal's dynamic string register carries its
+                // actual's bounds at run time (the frame's bounds registers,
+                // allocate_hir_vhdl_string_formal_bounds), as in a procedure
+                // call: its range is no fact of the key.
+                if (vhdl_string_formal(formals[index])) {
+                    std::erase_if(vhdl_actual_ranges, shaped_index);
+                    continue;
+                }
+                if ((std::ranges::none_of(
                             vhdl_actual_ranges, shaped_index)
                         // A record formal's element ranges.
                         && std::ranges::none_of(
@@ -25261,7 +25478,7 @@ Lowerer::lower_hir_function_call_value(
                 std::erase_if(vhdl_actual_ranges, shaped_index);
                 std::erase_if(vhdl_actual_element_constraints, shaped_index);
                 std::erase_if(static_integer_actuals, shaped_index);
-                signal_actual_key += "|s" + std::to_string(index);
+                signal_actual_key.add(CallableKey::Part::shaped_formal, index);
             }
         }
     }
@@ -25272,67 +25489,49 @@ Lowerer::lower_hir_function_call_value(
     const auto lexical_parent = declaration->vhdl != nullptr
         ? hir_vhdl_lexical_enclosing_callable(declaration->vhdl->scope)
         : std::nullopt;
-    std::string callable_key;
-    callable_key.reserve(128U + signal_actual_key.size());
-    append_decimal(callable_key, callable_identity);
-    callable_key += signal_actual_key;
+    CallableKey callable_key;
+    callable_key.add(CallableKey::Part::callable, callable_identity);
+    callable_key.append(signal_actual_key);
     // A subprogram of one package instance is not another instance's: each
     // reads its own generics (IEEE 1076-2008 4.9).
     const auto package_instance
         = hir_vhdl_callable_package_instance(*resolution);
     for (const auto instance : package_instance) {
-        callable_key += "|instance:";
-        append_decimal(callable_key, instance.value());
+        callable_key.add(CallableKey::Part::package_instance, instance.value());
     }
     if (lexical_parent) {
-        callable_key += "|lexical-parent:";
-        append_decimal(callable_key, *lexical_parent);
+        callable_key.add(CallableKey::Part::lexical_parent, *lexical_parent);
     }
     for (const auto& [index, value] : static_integer_actuals) {
-        callable_key += '|';
-        append_decimal(callable_key, index);
-        callable_key += '=';
-        append_decimal(callable_key, value);
+        callable_key.add(CallableKey::Part::static_integer, index, value);
     }
     for (const auto& [index, range] : vhdl_actual_ranges) {
-        callable_key += "|vhdl-range:";
-        append_decimal(callable_key, index);
-        callable_key += '=';
-        for (std::size_t dimension { }; dimension < range.size();
-             ++dimension) {
-            append_decimal(callable_key, dimension);
-            callable_key += ':';
-            if (range[dimension]) {
-                append_decimal(callable_key, range[dimension]->left);
-                callable_key += ':';
-                append_decimal(callable_key, range[dimension]->right);
-                callable_key += ':';
-                callable_key += range[dimension]->descending ? "down" : "up";
+        callable_key.add(CallableKey::Part::formal_ranges, index);
+        for (const auto& dimension : range) {
+            if (dimension) {
+                callable_key.add(CallableKey::Part::range, dimension->left,
+                    dimension->right, dimension->descending);
             } else {
-                callable_key += "unknown";
+                callable_key.add(CallableKey::Part::range_unknown);
             }
-            callable_key += ";";
         }
     }
     for (const auto& [index, constraints] : vhdl_actual_element_constraints) {
-        callable_key += "|vhdl-element:";
-        append_decimal(callable_key, index);
-        callable_key += '=';
+        callable_key.add(CallableKey::Part::element_constraints, index);
         append_vhdl_element_constraint_key(callable_key, constraints);
     }
     if (result_context) {
-        callable_key += "|vhdl-result:";
+        callable_key.add(CallableKey::Part::result_constraints);
         append_vhdl_element_constraint_key(
             callable_key, result_context->element_constraints);
     }
     if (shaped_result) {
-        callable_key += "|vhdl-shaped-result";
+        callable_key.add(CallableKey::Part::shaped_result);
     }
     if (protected_members) {
-        callable_key += "|protected:";
         for (const auto& member : *protected_members) {
-            append_decimal(callable_key, member.storage);
-            callable_key += ',';
+            callable_key.add(CallableKey::Part::protected_member,
+                member.storage);
         }
     }
     auto frame_index = hir_callable_frames_.size();
@@ -25346,8 +25545,8 @@ Lowerer::lower_hir_function_call_value(
                     + interface_callable->receiver.text + "' from '"
                     + hierarchy_ + "'");
         }
-        const auto key = callable_key + "|receiver:"
-            + interface_callable->receiver.key();
+        auto key = callable_key;
+        interface_callable->receiver.add_key(key);
         const auto found = hir_interface_callable_indices_.find(key);
         if (found != hir_interface_callable_indices_.end()) {
             frame_index = found->second;
@@ -25371,7 +25570,7 @@ Lowerer::lower_hir_function_call_value(
             std::string { new_frame ? "function frame new" : "function frame reuse" }
                 + " body=" + std::to_string(resolution->body.value())
                 + " unit=" + (parameter_unit != nullptr ? "derived" : "base")
-                + " key=" + callable_key);
+                + " key=" + callable_key.debug_text());
     }
     // A recursion whose static actuals change on every call would
     // specialize without end.
@@ -25859,8 +26058,11 @@ Lowerer::lower_hir_function_call_value(
     if (deferred_action_call) {
         emit_deferred_assertion_action_handoff();
     }
+    // A body every caller with this frame key lowers alike runs as the
+    // design's subprogram program (gate BF P1).
+    const auto shared = hir_shared_subprogram(frame_index);
     auto& frame = hir_callable_frames_[frame_index];
-    if (frame.type.automatic) {
+    if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(CallableFramePush {
@@ -25966,21 +26168,25 @@ Lowerer::lower_hir_function_call_value(
     flush_hir_vhdl_protected_caches();
     const auto call_site = static_cast<InstructionIndex>(
         process_.operations.size());
-    process_.operations.emplace_back(Call {
-        frame.target.value_or(0U),
-        static_cast<InstructionIndex>(call_site + 1U),
-        { },
-    });
+    if (shared) {
+        emit_hir_shared_invocation(frame);
+    } else {
+        process_.operations.emplace_back(Call {
+            frame.target.value_or(0U),
+            static_cast<InstructionIndex>(call_site + 1U),
+            { },
+        });
+    }
     reload_hir_vhdl_protected_caches();
     if (call_expression->vhdl != nullptr) {
         emit_debug_point(
             DebugPointKind::call_return, hir_source_span(call_source));
     }
     transfer_hir_static_formals(frame, false);
-    if (!frame.target) {
+    if (!frame.target && !shared) {
         frame.call_sites.push_back(call_site);
     }
-    if (!frame.queued && !frame.lowered) {
+    if (!frame.queued && !frame.lowered && !shared) {
         frame.queued = true;
         pending_hir_callables_.push_back(frame_index);
     }
@@ -26049,7 +26255,7 @@ Lowerer::lower_hir_function_call_value(
             preserve_strings.push_back(*copy_out);
         }
     }
-    if (frame.type.automatic) {
+    if (frame.type.automatic && !shared) {
         process_.operations.emplace_back(CallableFramePop {
             frame.invocation_identity,
             std::move(preserve_packed),
@@ -26211,9 +26417,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_resolution_call(
         element_width,
         HirPackedRange { low,
             low + static_cast<std::int64_t>(driver_count) - 1, false },
-        "vhdl-resolver:" + std::to_string(function.value()) + ":"
-            + std::to_string(driver_count) + ":"
-            + std::to_string(element_width));
+        CallableKey { }.add(CallableKey::Part::vhdl_resolver,
+            function.value(), driver_count, element_width));
 }
 
 std::optional<std::vector<VhdlResolverSegment>>
@@ -26322,8 +26527,8 @@ bool Lowerer::lower_hir_vhdl_dynamic_resolver(
         BinaryOperator::subtract_signed, high, count, one });
     const auto key = [&](const semantic::DeclarationId function,
                          const std::size_t width) {
-        return "vhdl-resolver-dynamic:" + std::to_string(function.value())
-            + ":" + std::to_string(width);
+        return CallableKey { }.add(CallableKey::Part::vhdl_resolver_dynamic,
+            function.value(), width);
     };
     if (parts->empty()) {
         const auto profile = formal_profile(resolver.function, signal.width);
@@ -26498,7 +26703,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_register_call(
     const RegisterId argument,
     const std::size_t contextual_width,
     const std::optional<HirPackedRange> formal_range,
-    std::string callable_key,
+    CallableKey callable_key,
     const std::pair<ContainerRegisterId, HirVhdlShapedProfile>* const shaped)
 {
     const auto declaration = specialized_hir_unit_->find_declaration(function);
@@ -26516,8 +26721,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_register_call(
     const auto lexical_parent
         = hir_vhdl_lexical_enclosing_callable(declaration->vhdl->scope);
     if (lexical_parent) {
-        callable_key += "|lexical-parent:"
-            + std::to_string(*lexical_parent);
+        callable_key.add(CallableKey::Part::lexical_parent, *lexical_parent);
     }
     auto frame_index = hir_callable_frames_.size();
     CallableKeyReservation key_reservation;
@@ -27618,9 +27822,28 @@ std::optional<RegisterId> Lowerer::lower_hir_function_call(
             expression_id, expected_width)) {
         return element;
     }
+    const auto mark = process_.operations.size();
+    const auto frames = hir_callable_frames_.size();
     const auto result = lower_hir_function_call_value(
         expression_id, expected_width);
-    return result ? result->packed : std::nullopt;
+    if (result) {
+        return result->packed;
+    }
+    // A STRING function result whose length is known only at run time,
+    // read where packed characters of a known length are wanted (a record
+    // aggregate's element, 9.3.3.1): its characters, the length checked
+    // against the context's (10.6.2.1).
+    if (expected_width != 0U && expected_width % 8U == 0U
+        && hir_vhdl_declared_function_call(expression_id)) {
+        if (const auto subtype = hir_vhdl_expression_subtype(expression_id);
+            subtype && subtype->domain == semantic::vhdl::ValueDomain::string
+            && hir_vhdl_predefined_string_type(*subtype)) {
+            rollback_hir_lowering(mark, frames);
+            return lower_hir_string_to_packed(
+                expression_id, expected_width, &*subtype);
+        }
+    }
+    return std::nullopt;
 }
 
 bool Lowerer::lower_hir_vhdl_discarded_value(
@@ -27922,6 +28145,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             return std::nullopt;
         }
         bool left_justify { };
+        std::optional<RegisterId> runtime_side;
+        std::optional<RegisterId> runtime_field;
         // A literal of STD.TEXTIO's SIDE (RIGHT, LEFT; 16.4) by the literal
         // declaration name analysis selected and its type's native identity.
         const auto side_literal = [&](const semantic::ExpressionId id)
@@ -27995,25 +28220,111 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                     }
                 }
             }
-            if (!ordinal || *ordinal > 1U) {
+            if (ordinal && *ordinal > 1U) {
                 return std::nullopt;
             }
-            left_justify = *ordinal == 1U;
+            left_justify = ordinal && *ordinal == 1U;
+            if (!ordinal) {
+                // A SIDE value known only at run time (a formal, 16.4).
+                const auto width = hir_expression_width(
+                    *actuals[1], hir_process_scope_);
+                const auto lowered = width && *width != 0U && *width <= 64U
+                    ? lower_hir_expression(*actuals[1], *width)
+                    : std::nullopt;
+                if (!lowered) {
+                    return std::nullopt;
+                }
+                runtime_side = resize_register(*lowered, 64U, false);
+            }
         }
         std::uint32_t field { };
         if (actuals[2]) {
             const auto field_value = specialized_hir_unit_
                 ->evaluate_integral_expression(*actuals[2]);
-            if (!field_value || *field_value < 0
-                || static_cast<std::uint64_t>(*field_value)
-                    > std::numeric_limits<std::uint32_t>::max()) {
+            if (field_value
+                && (*field_value < 0
+                    || static_cast<std::uint64_t>(*field_value)
+                        > std::numeric_limits<std::uint32_t>::max())) {
                 return std::nullopt;
             }
-            field = static_cast<std::uint32_t>(*field_value);
+            if (field_value) {
+                field = static_cast<std::uint32_t>(*field_value);
+            } else {
+                // A WIDTH value known only at run time.
+                const auto width = hir_expression_width(
+                    *actuals[2], hir_process_scope_);
+                const auto lowered = width && *width != 0U && *width <= 64U
+                    ? lower_hir_expression(*actuals[2], *width)
+                    : std::nullopt;
+                if (!lowered) {
+                    return std::nullopt;
+                }
+                runtime_field = resize_register(*lowered, 64U, true);
+            }
         }
         const auto value = lower_hir_string_expression(*actuals[0]);
         if (!value) {
             return std::nullopt;
+        }
+        // JUSTIFY pads VALUE with spaces to FIELD characters, on the left
+        // for RIGHT and on the right for LEFT, and never truncates (IEEE
+        // 1076-2008 16.4). With a run-time SIDE or FIELD: pad = max(0, FIELD
+        // - VALUE'LENGTH) spaces, split by SIDE's position (0 RIGHT, 1 LEFT)
+        // into the spaces before and after VALUE.
+        if (runtime_side || runtime_field) {
+            using frontend::ValueDomain;
+            const auto field_register = runtime_field
+                ? *runtime_field
+                : load_integer(static_cast<std::int64_t>(field), 64U,
+                      ValueDomain::Integer);
+            const auto side_register = runtime_side
+                ? *runtime_side
+                : load_integer(left_justify ? 1 : 0, 64U,
+                      ValueDomain::Integer);
+            const auto binary = [&](const BinaryOperator operation,
+                                    const RegisterId lhs,
+                                    const RegisterId rhs) {
+                const auto result = allocate_register(
+                    64U, ValueDomain::Integer);
+                process_.operations.emplace_back(Binary {
+                    operation, result, lhs, rhs });
+                return result;
+            };
+            const auto length32 = allocate_register(32U, ValueDomain::Integer);
+            process_.operations.emplace_back(StringLength { length32, *value });
+            const auto length = resize_register(length32, 64U, false);
+            const auto difference = binary(
+                BinaryOperator::subtract_signed, field_register, length);
+            const auto zero = load_integer(0, 64U, ValueDomain::Integer);
+            // A relation's result is one bit.
+            const auto greater = allocate_register(1U, ValueDomain::Bit2);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::greater_signed, greater, difference, zero });
+            const auto positive = resize_register(greater, 64U, false);
+            const auto pad = binary(
+                BinaryOperator::multiply_signed, difference, positive);
+            const auto one = load_integer(1, 64U, ValueDomain::Integer);
+            const auto right_side = binary(
+                BinaryOperator::subtract_signed, one, side_register);
+            const auto space = load_integer(' ', 64U, ValueDomain::Integer);
+            const auto spaces = [&](const RegisterId count) {
+                StringMethod fill;
+                fill.operation = StringMethodOperator::vhdl_string_fill;
+                fill.string_destination = allocate_string_register();
+                fill.source = fill.string_destination;
+                fill.first = count;
+                fill.second = space;
+                process_.operations.emplace_back(fill);
+                return fill.string_destination;
+            };
+            const auto before = spaces(binary(
+                BinaryOperator::multiply_signed, pad, right_side));
+            const auto after = spaces(binary(
+                BinaryOperator::multiply_signed, pad, side_register));
+            const auto justified = allocate_string_register();
+            process_.operations.emplace_back(ConcatenateStrings {
+                justified, { before, *value, after } });
+            return justified;
         }
         const auto destination = allocate_string_register();
         StringMethod operation;
@@ -28135,6 +28446,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     }
 
     std::vector<bool> vhdl_string_formals(formals.size());
+    const bool runtime_string_ranges = shared_subprograms_enabled()
+        && hir_shared_subprograms_allowed_;
     std::vector<std::optional<HirPackedRange>> vhdl_string_actual_ranges(
         formals.size());
     std::vector<std::pair<std::size_t,
@@ -28210,7 +28523,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                         (*actuals)[index]);
             }
         }
-        if (actual_range) {
+        // With shared subprogram programs a static range is passed at run
+        // time too (the frame's bounds registers), so that one program
+        // serves every actual length (gate BF P1): it is no fact of the
+        // frame, its derived unit or its key.
+        if (actual_range && !runtime_string_ranges) {
             vhdl_string_actual_ranges[index] = actual_range;
         }
     }
@@ -28244,7 +28561,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     // call (lower_hir_function_call).
     std::vector<std::optional<HirVhdlShapedProfile>> shaped_formals(
         formals.size());
-    std::string shaped_formal_key;
+    CallableKey shaped_formal_key;
     const auto shape_formal = [&](const std::size_t index,
                                   const bool runtime_shape) {
         const auto shaped_index = [index](const auto& entry) {
@@ -28258,7 +28575,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         }
         std::erase_if(vhdl_actual_ranges, shaped_index);
         std::erase_if(vhdl_actual_element_constraints, shaped_index);
-        shaped_formal_key += "|s" + std::to_string(index);
+        shaped_formal_key.add(CallableKey::Part::shaped_formal, index);
     };
     if (declaration->vhdl != nullptr) {
         for (std::size_t index { }; index < formals.size(); ++index) {
@@ -28309,59 +28626,63 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         : std::nullopt;
     const auto callable_key = std::uint64_t { 1 } << 63U
         | (static_cast<std::uint64_t>(resolution->key.value()) << 32U);
-    auto callable_key_text = std::to_string(callable_key)
-        + (interface_callable ? "|receiver:" + interface_callable->receiver.key()
-                              : "")
-        + shaped_formal_key;
+    CallableKey frame_key;
+    frame_key.add(CallableKey::Part::callable, callable_key);
+    if (interface_callable) {
+        interface_callable->receiver.add_key(frame_key);
+    }
+    frame_key.append(shaped_formal_key);
     // Each instance of a generic package has its own objects and
     // generics (IEEE 1076-2008 4.9).
     const auto package_instance
         = hir_vhdl_callable_package_instance(*resolution);
     for (const auto instance : package_instance) {
-        callable_key_text += "|instance:"
-            + std::to_string(instance.value());
+        frame_key.add(
+            CallableKey::Part::package_instance, instance.value());
     }
     if (lexical_parent) {
-        callable_key_text += "|lexical-parent:"
-            + std::to_string(*lexical_parent);
+        frame_key.add(
+            CallableKey::Part::lexical_parent, *lexical_parent);
     }
+    // A STRING formal (of mode in, 4.2.2.1) whose actual's index range is
+    // known only at run time takes it in its frame's bounds registers
+    // (allocate_hir_vhdl_string_formal_bounds), whichever call gives it:
+    // the range is no fact of the frame.
     for (std::size_t index { }; index < vhdl_string_formals.size(); ++index) {
         if (!vhdl_string_formals[index]) {
             continue;
         }
-        callable_key_text += "|vhdl-string-range:";
         const auto& range = vhdl_string_actual_ranges[index];
         if (!range) {
-            callable_key_text += "unknown:"
-                + std::to_string((*actuals)[index].value());
+            frame_key.add(CallableKey::Part::string_range_unknown);
         } else {
-            callable_key_text += std::to_string(range->left) + ":"
-                + std::to_string(range->right) + ":"
-                + (range->descending ? "down" : "up");
+            frame_key.add(CallableKey::Part::string_range,
+                range->left, range->right, range->descending);
         }
     }
     for (const auto& [index, ranges] : vhdl_actual_ranges) {
-        callable_key_text += "|vhdl-range:" + std::to_string(index) + "=";
+        frame_key.add(CallableKey::Part::formal_ranges, index);
         for (const auto& range : ranges) {
-            callable_key_text += range
-                ? std::to_string(range->left) + ":"
-                    + std::to_string(range->right) + ":"
-                    + (range->descending ? "down;" : "up;")
-                : std::string { "unknown;" };
+            if (range) {
+                frame_key.add(CallableKey::Part::range, range->left,
+                    range->right, range->descending);
+            } else {
+                frame_key.add(CallableKey::Part::range_unknown);
+            }
         }
     }
     for (const auto& [index, constraints] : vhdl_actual_element_constraints) {
-        callable_key_text += "|e" + std::to_string(index);
-        append_vhdl_element_constraint_key(callable_key_text, constraints);
+        frame_key.add(CallableKey::Part::element_constraints, index);
+        append_vhdl_element_constraint_key(frame_key, constraints);
     }
     if (protected_members) {
-        callable_key_text += "|protected:";
         for (const auto& member : *protected_members) {
-            callable_key_text += std::to_string(member.storage) + ",";
+            frame_key.add(
+                CallableKey::Part::protected_member, member.storage);
         }
     }
     CallableKeyReservation key_reservation;
-    const auto found = hir_callable_indices_.find(callable_key_text);
+    const auto found = hir_callable_indices_.find(frame_key);
     const auto frame_index = found != hir_callable_indices_.end()
         ? found->second
         : hir_callable_frames_.size();
@@ -28371,14 +28692,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                     ? "string function frame new" : "string function frame reuse" }
                 + " body=" + std::to_string(resolution->body.value())
                 + " unit=" + (parameter_unit != nullptr ? "derived" : "base")
-                + " key=" + callable_key_text);
+                + " key=" + frame_key.debug_text());
     }
     if (found == hir_callable_indices_.end()) {
-        hir_callable_indices_.emplace(callable_key_text, frame_index);
-        key_reservation.reserve(hir_callable_indices_, callable_key_text);
+        hir_callable_indices_.emplace(frame_key, frame_index);
+        key_reservation.reserve(hir_callable_indices_, frame_key);
         HirCallableFrame frame;
         frame.declaration = resolution->body;
         frame.scope = *scope;
+        // The frame's key, which a shared subprogram program is keyed by
+        // (the body memo refuses a STRING result).
+        frame.memo_key = frame_key;
         if (protected_members) {
             frame.vhdl_protected_members = *protected_members;
             if (hir_vhdl_protected_pool_anchor(
@@ -28726,8 +29050,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         : call_expression->vhdl->source;
     emit_debug_point(
         DebugPointKind::call, hir_source_span(call_source));
+    // A body every caller with this frame key lowers alike runs as the
+    // design's subprogram program (gate BF P1), its STRING result an
+    // interface copy (hir_shared_frame_interface).
+    const auto shared = hir_shared_subprogram(frame_index);
     auto& frame = hir_callable_frames_[frame_index];
-    if (frame.type.automatic) {
+    if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations.emplace_back(CallableFramePush {
@@ -28813,21 +29141,25 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     flush_hir_vhdl_protected_caches();
     const auto call_site = static_cast<InstructionIndex>(
         process_.operations.size());
-    process_.operations.emplace_back(Call {
-        frame.target.value_or(0U),
-        static_cast<InstructionIndex>(call_site + 1U),
-        { },
-    });
+    if (shared) {
+        emit_hir_shared_invocation(frame);
+    } else {
+        process_.operations.emplace_back(Call {
+            frame.target.value_or(0U),
+            static_cast<InstructionIndex>(call_site + 1U),
+            { },
+        });
+    }
     reload_hir_vhdl_protected_caches();
     if (call_expression->vhdl != nullptr) {
         emit_debug_point(
             DebugPointKind::call_return, hir_source_span(call_source));
     }
     transfer_hir_static_formals(frame, false);
-    if (!frame.target) {
+    if (!frame.target && !shared) {
         frame.call_sites.push_back(call_site);
     }
-    if (!frame.queued && !frame.lowered) {
+    if (!frame.queued && !frame.lowered && !shared) {
         frame.queued = true;
         pending_hir_callables_.push_back(frame_index);
     }
@@ -28891,7 +29223,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         hir_vhdl_line_value_bounds_.insert_or_assign(
             expression_id.value(), kept);
     }
-    if (frame.type.automatic) {
+    if (frame.type.automatic && !shared) {
         process_.operations.emplace_back(CallableFramePop {
             frame.invocation_identity,
             std::move(preserve_values),
@@ -29360,7 +29692,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     // 4.2.2.3): reads, attributes, waits and drivers act on the actual.
     std::vector<std::optional<HirRuntimeBinding>> signal_actuals(
         formals.size());
-    std::string signal_actual_key;
+    CallableKey signal_actual_key;
     for (std::size_t index { }; index < formals.size(); ++index) {
         const auto formal = specialized_hir_unit_->find_declaration(
             formals[index]);
@@ -29432,7 +29764,24 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 actual_root_id = actual_root->vhdl->operands.front();
                 actual_root = specialized_hir_unit_->find_expression(actual_root_id);
             }
-            const auto target = actual_root && actual_root->vhdl != nullptr
+            // An element of a multidimensional signal with static indices
+            // (`s(i, j)`, 8.4) is in call form: the call names the signal.
+            const auto multidimensional = actual_root && actual_root->vhdl != nullptr
+                    && actual_root->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                ? hir_vhdl_array_selection(actual_root_id)
+                : std::nullopt;
+            const bool static_element = multidimensional
+                && multidimensional->declaration.valid()
+                && multidimensional->dynamic_indices.empty()
+                && !multidimensional->root_expression
+                && !multidimensional->access_object_root
+                && multidimensional->width != 0U;
+            if (static_element) {
+                selected_actual = true;
+            }
+            const auto target = static_element
+                ? std::optional { multidimensional->declaration }
+                : actual_root && actual_root->vhdl != nullptr
                     && actual_root->vhdl->kind == semantic::vhdl::ExpressionKind::name
                 ? hir_target_declaration(actual_root_id)
                 : std::nullopt;
@@ -29507,23 +29856,27 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                     : hir_source_span(statement->vhdl->source));
             return true;
         }
-        signal_actual_key += "|s" + std::to_string(index) + ":"
-            + (binding->signal ? std::to_string(*binding->signal) : "parts");
+        if (binding->signal) {
+            signal_actual_key.add(
+                CallableKey::Part::signal_formal, index, *binding->signal);
+        } else {
+            signal_actual_key.add(CallableKey::Part::signal_formal_parts, index);
+        }
         for (std::size_t part { }; part < binding->signal_parts.size();
             ++part) {
             const auto& piece = binding->signal_parts[part];
-            signal_actual_key += ":" + std::to_string(*piece.signal) + "@"
-                + std::to_string(binding->signal_part_offsets[part]);
+            signal_actual_key.add(CallableKey::Part::signal_part,
+                *piece.signal, binding->signal_part_offsets[part]);
             if (piece.signal_selection) {
-                signal_actual_key += "/"
-                    + std::to_string(piece.signal_selection->offset) + ":"
-                    + std::to_string(piece.signal_selection->width);
+                signal_actual_key.add(CallableKey::Part::signal_part_selection,
+                    piece.signal_selection->offset,
+                    piece.signal_selection->width);
             }
         }
         if (binding->signal_selection) {
-            signal_actual_key += ":selection:"
-                + std::to_string(binding->signal_selection->offset) + ":"
-                + std::to_string(binding->signal_selection->width);
+            signal_actual_key.add(CallableKey::Part::signal_selection,
+                binding->signal_selection->offset,
+                binding->signal_selection->width);
         }
         signal_actuals[index] = std::move(binding);
     }
@@ -29531,7 +29884,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     // 4.2.2.1): the frame is specialized per actual object.
     std::vector<std::optional<ContainerObjectId>> protected_actuals(
         formals.size());
-    std::string protected_actual_key;
+    CallableKey protected_actual_key;
     for (std::size_t index { }; index < formals.size(); ++index) {
         const auto formal = specialized_hir_unit_->find_declaration(
             formals[index]);
@@ -29561,8 +29914,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             return true;
         }
         protected_actuals[index] = *anchor;
-        protected_actual_key += "|p" + std::to_string(index) + ":"
-            + std::to_string(*anchor);
+        protected_actual_key.add(
+            CallableKey::Part::protected_formal, index, *anchor);
     }
     for (std::size_t index { }; index < formals.size(); ++index) {
         if (signal_actuals[index] || protected_actuals[index]) {
@@ -29663,10 +30016,15 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         const auto string_target = target
             ? hir_string_binding(*target, hir_process_scope_, true)
             : std::nullopt;
+        // A variable whose bounds are known only at run time is held in a
+        // container of the frame (its class was checked above).
         const auto writable = (target_binding
             && (target_binding->kind == HirRuntimeBindingKind::local
                 || signal_binding_is_writable(*target_binding)))
-            || (string_target && string_target->local);
+            || (string_target && string_target->local)
+            || (formal->vhdl->object_class
+                    == semantic::vhdl::ObjectClass::variable
+                && hir_vhdl_shaped_name(written) != nullptr);
         if (actual && actual->vhdl != nullptr && writable) {
             continue;
         }
@@ -29765,7 +30123,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         ~LoopShapes() { restore(); }
     } loop_shapes { hir_static_loop_shapes_, hir_static_loop_shapes_ };
     hir_static_loop_shapes_ = !hir_static_loop_values_.empty();
-    std::string constant_actual_key;
+    // The static values the frame binds (procedure_values below) are its
+    // key's constant formals.
+    CallableKey constant_actual_key;
     // A recursive call runs with its formals unfixed, as a function's does
     // (hir_vhdl_function_actual_shapes): a frame per static value would
     // also lower every dead recursive branch, without end.
@@ -29773,25 +30133,6 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         && *active_hir_callable_ < hir_callable_frames_.size()
         && hir_callable_frames_[*active_hir_callable_].declaration
             == resolution->body;
-    for (std::size_t index { }; index < formals.size(); ++index) {
-        if (recursive_call) {
-            break;
-        }
-        if (signal_actuals[index] || protected_actuals[index]) {
-            continue;
-        }
-        const auto formal = specialized_hir_unit_->find_declaration(
-            formals[index]);
-        if (!formal || formal->vhdl == nullptr
-            || callable_direction(*formal)
-                != frontend::PortDirection::Input) {
-            continue;
-        }
-        if (const auto constant = hir_constant_integer((*actuals)[index])) {
-            constant_actual_key += "|c" + std::to_string(index) + ":"
-                + std::to_string(*constant);
-        }
-    }
     // An unconstrained array formal takes the index range of its actual
     // (IEEE 1076-2008 4.2.2.2): each distinct range needs its own frame.
     std::vector<std::pair<std::size_t,
@@ -29800,17 +30141,20 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     std::vector<std::pair<std::size_t,
         std::vector<semantic::vhdl::ElementConstraint>>>
         procedure_element_constraints;
-    std::string range_actual_key;
+    CallableKey range_actual_key;
+    // A mode in STRING formal's actual range by formal: a fact of the key
+    // unless the call lowers generically (below).
+    std::vector<std::pair<std::size_t, CallableKey>> string_range_keys;
     const auto key_shape = [&](const std::size_t index,
                                const HirVhdlShape& shape) {
-        range_actual_key += "|r" + std::to_string(index);
+        range_actual_key.add(CallableKey::Part::formal_ranges, index);
         for (const auto& range : shape.ranges) {
-            range_actual_key += ":" + std::to_string(range->left) + ":"
-                + std::to_string(range->right)
-                + (range->descending ? "d" : "a");
+            range_actual_key.add(CallableKey::Part::range, range->left,
+                range->right, range->descending);
         }
         if (!shape.element_constraints.empty()) {
-            range_actual_key += "|e" + std::to_string(index);
+            range_actual_key.add(
+                CallableKey::Part::element_constraints, index);
             append_vhdl_element_constraint_key(
                 range_actual_key, shape.element_constraints);
         }
@@ -29841,19 +30185,42 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 if (range) {
                     procedure_ranges.emplace_back(index,
                         std::vector<std::optional<HirPackedRange>> { *range });
-                    range_actual_key += "|r" + std::to_string(index) + ":"
-                        + std::to_string(range->left) + ":"
-                        + std::to_string(range->right)
-                        + (range->descending ? "d" : "a");
+                    range_actual_key.add(CallableKey::Part::formal_ranges, index);
+                    range_actual_key.add(CallableKey::Part::range, range->left,
+                        range->right, range->descending);
                 }
             }
             continue;
         }
-        if (signal_actuals[index] || protected_actuals[index]) {
+        if (signal_actuals[index]) {
+            // A signal formal of a record type with an unconstrained
+            // element takes the actual's constraint for that element
+            // (IEEE 1076-2008 4.2.2.2, 6.5.6.3): the formal's element
+            // layout is the actual's.
+            const auto formal = hir_vhdl_declared_formal(
+                resolution->body, formals[index]);
+            const auto subtype = formal && formal->vhdl != nullptr
+                    && formal->vhdl->subtype
+                ? hir_effective_vhdl_subtype(*formal->vhdl->subtype)
+                : std::nullopt;
+            if (subtype && hir_vhdl_partially_constrained_record(*subtype)) {
+                if (const auto shape = hir_vhdl_shape((*actuals)[index]);
+                    shape && !shape->element_constraints.empty()) {
+                    procedure_element_constraints.emplace_back(
+                        index, shape->element_constraints);
+                    range_actual_key.add(
+                        CallableKey::Part::element_constraints, index);
+                    append_vhdl_element_constraint_key(
+                        range_actual_key, shape->element_constraints);
+                }
+            }
+            continue;
+        }
+        if (protected_actuals[index]) {
             continue;
         }
         if (shaped_formals[index]) {
-            range_actual_key += "|s" + std::to_string(index);
+            range_actual_key.add(CallableKey::Part::shaped_formal, index);
             continue;
         }
         // The open formal, also in a recursive call (see
@@ -29870,7 +30237,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 shape && !shape->element_constraints.empty()) {
                 procedure_element_constraints.emplace_back(
                     index, shape->element_constraints);
-                range_actual_key += "|e" + std::to_string(index);
+                range_actual_key.add(
+                    CallableKey::Part::element_constraints, index);
                 append_vhdl_element_constraint_key(
                     range_actual_key, shape->element_constraints);
             }
@@ -29933,10 +30301,17 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 procedure_ranges.emplace_back(index,
                     std::vector<std::optional<HirPackedRange>> {
                         *string_actual_range });
-                range_actual_key += "|r" + std::to_string(index) + ":"
-                    + std::to_string(string_actual_range->left) + ":"
-                    + std::to_string(string_actual_range->right)
-                    + (string_actual_range->descending ? "d" : "a");
+                CallableKey string_range;
+                string_range.add(CallableKey::Part::formal_ranges, index);
+                string_range.add(CallableKey::Part::range, string_actual_range->left,
+                    string_actual_range->right, string_actual_range->descending);
+                if (formal->vhdl->direction == semantic::vhdl::Direction::input) {
+                    string_range_keys.emplace_back(index, std::move(string_range));
+                } else {
+                    // An out or inout STRING formal is its actual's object
+                    // (its target ranges are the frame's).
+                    range_actual_key.append(string_range);
+                }
                 continue;
             }
         }
@@ -29959,10 +30334,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             procedure_ranges.emplace_back(index,
                 std::vector<std::optional<HirPackedRange>> {
                     *literal_range });
-            range_actual_key += "|r" + std::to_string(index) + ":"
-                + std::to_string(literal_range->left) + ":"
-                + std::to_string(literal_range->right)
-                + (literal_range->descending ? "d" : "a");
+            range_actual_key.add(CallableKey::Part::formal_ranges, index);
+            range_actual_key.add(CallableKey::Part::range, literal_range->left,
+                literal_range->right, literal_range->descending);
             continue;
         }
         auto range = hir_expression_range(actual_id, hir_process_scope_);
@@ -30057,9 +30431,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         }
         procedure_ranges.emplace_back(index,
             std::vector<std::optional<HirPackedRange>> { *range });
-        range_actual_key += "|r" + std::to_string(index) + ":"
-            + std::to_string(range->left) + ":" + std::to_string(range->right)
-            + (range->descending ? "d" : "a");
+        range_actual_key.add(CallableKey::Part::formal_ranges, index);
+        range_actual_key.add(CallableKey::Part::range, range->left,
+            range->right, range->descending);
         // An unbounded element takes the actual's element constraints.
         const auto actual_subtype
             = hir_vhdl_expression_subtype((*actuals)[index]);
@@ -30153,8 +30527,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                     && actual_result_shape->element_width != 0U
                 ? actual_result_shape->element_width
                 : static_cast<std::size_t>(*width / (distance + 1U));
-            range_actual_key += "|e" + std::to_string(index) + ":"
-                + std::to_string(actual_element_width);
+            range_actual_key.add(CallableKey::Part::element_constraints_width,
+                index, actual_element_width);
             append_vhdl_element_constraint_key(
                 range_actual_key, *actual_element_constraints);
             procedure_element_constraints.emplace_back(
@@ -30184,19 +30558,33 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         }
     }
     HirVhdlParameterUnit* parameter_unit { };
+    HirVhdlGenericCall generic_call;
     if (declaration->vhdl != nullptr) {
-        HirVhdlGenericCall generic_call;
         parameter_unit = hir_vhdl_call_parameter_unit(resolution->body,
             resolution->key, formals, procedure_values, procedure_ranges,
             procedure_element_constraints, generic_call);
-        if (generic_call) {
-            // The values a native operation needs stay facts of the key.
-            constant_actual_key.clear();
-            for (const auto& [index, value] : procedure_values) {
-                constant_actual_key += "|c" + std::to_string(index) + ":"
-                    + std::to_string(value);
-            }
+    }
+    // Each value the frame binds (static_integer_bindings, or its derived
+    // parameter unit) is a fact of its key; past the budget only those a
+    // native operation needs remain. A loop parameter's value in an
+    // unrolled iteration fixes only the actuals' shapes (their range key
+    // parts), not a value of the frame (IEEE 1076-2008 9.4).
+    for (const auto& [index, value] : procedure_values) {
+        constant_actual_key.add(
+            CallableKey::Part::constant_formal, index, value);
+    }
+    // A generic call's STRING formal takes its actual's bounds at run time
+    // (its string register and frame bounds, 4.2.2.2), so the actual's range
+    // keys the frame only where a native operation needs it.
+    std::vector<bool> runtime_string_ranges(formals.size());
+    for (auto& [index, range] : string_range_keys) {
+        if (!generic_call || generic_call.fixes(index)) {
+            range_actual_key.append(range);
+        } else {
+            runtime_string_ranges[index] = true;
         }
+    }
+    if (declaration->vhdl != nullptr) {
         // Past the budget a formal whose shape can be passed at run time
         // is a shaped formal, not a fact of the frame's key (5.3.2.2 e) 3),
         // 9.4.3). Its shape is a part of the key built above, so the
@@ -30242,9 +30630,12 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         : std::nullopt;
     const auto callable_key = vhdl_procedure_callable_key(
         resolution->key);
-    auto callable_key_text = std::to_string(callable_key)
-        + signal_actual_key + protected_actual_key + constant_actual_key
-        + range_actual_key;
+    CallableKey frame_key;
+    frame_key.add(CallableKey::Part::callable, callable_key)
+        .append(signal_actual_key)
+        .append(protected_actual_key)
+        .append(constant_actual_key)
+        .append(range_actual_key);
     // A protected method runs on the object its call selects.
     const auto protected_members = hir_vhdl_protected_call_members(
         statement->vhdl->procedure.text(), statement->vhdl->scope,
@@ -30262,9 +30653,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 statement->vhdl->source)) {
             return true;
         }
-        callable_key_text += "|protected:";
         for (const auto& member : *protected_members) {
-            callable_key_text += std::to_string(member.storage) + ",";
+            frame_key.add(
+                CallableKey::Part::protected_member, member.storage);
         }
     }
     // Each instance of a generic package has its own objects and
@@ -30272,15 +30663,15 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     const auto package_instance
         = hir_vhdl_callable_package_instance(*resolution);
     for (const auto instance : package_instance) {
-        callable_key_text += "|instance:"
-            + std::to_string(instance.value());
+        frame_key.add(
+            CallableKey::Part::package_instance, instance.value());
     }
     if (lexical_parent) {
-        callable_key_text += "|lexical-parent:"
-            + std::to_string(*lexical_parent);
+        frame_key.add(
+            CallableKey::Part::lexical_parent, *lexical_parent);
     }
     CallableKeyReservation key_reservation;
-    const auto found = hir_callable_indices_.find(callable_key_text);
+    const auto found = hir_callable_indices_.find(frame_key);
     const auto frame_index = found != hir_callable_indices_.end()
         ? found->second
         : hir_callable_frames_.size();
@@ -30290,11 +30681,11 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                     ? "procedure frame new" : "procedure frame reuse" }
                 + " body=" + std::to_string(resolution->body.value())
                 + " unit=" + (parameter_unit != nullptr ? "derived" : "base")
-                + " key=" + callable_key_text);
+                + " key=" + frame_key.debug_text());
     }
     if (found == hir_callable_indices_.end()) {
-        hir_callable_indices_.emplace(callable_key_text, frame_index);
-        key_reservation.reserve(hir_callable_indices_, callable_key_text);
+        hir_callable_indices_.emplace(frame_key, frame_index);
+        key_reservation.reserve(hir_callable_indices_, frame_key);
         HirCallableFrame frame;
         frame.declaration = resolution->body;
         frame.scope = scope;
@@ -30333,6 +30724,11 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 profile_declaration->vhdl->callable->formals.end());
         }
         for (const auto& [index, dimensions] : procedure_ranges) {
+            if (runtime_string_ranges[index]) {
+                // Its bounds are the activation's
+                // (allocate_hir_vhdl_string_formal_bounds).
+                continue;
+            }
             frame.vhdl_formal_ranges.emplace(
                 frame.formals[index].value(), dimensions);
             if (frame.profile_formals.size() == frame.formals.size()) {
@@ -30351,6 +30747,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         }
         frame.debug_name = statement->vhdl->procedure.spelling;
         frame.function = false;
+        // The frame's key, which a shared subprogram program is keyed by.
+        frame.memo_key = frame_key;
         frame.invocation_identity = next_callable_invocation_identity_++;
         if (frame.invocation_identity == 0U) {
             frame.invocation_identity
@@ -30656,18 +31054,23 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     emit_debug_point(
         DebugPointKind::call,
         hir_source_span(statement->vhdl->source));
+    // A body every caller with this frame key lowers alike runs as the
+    // design's subprogram program (gate BF P1).
+    const auto shared = hir_shared_subprogram(frame_index);
     auto& frame = hir_callable_frames_[frame_index];
-    const auto push_site = static_cast<InstructionIndex>(
-        process_.operations.size());
-    process_.operations.emplace_back(CallableFramePush {
-        frame.invocation_identity,
-        frame.invocation_registers,
-        frame.invocation_strings,
-        frame.invocation_containers,
-        true,
-    });
-    if (!frame.snapshot_complete) {
-        frame.invocation_push_sites.push_back(push_site);
+    if (!shared) {
+        const auto push_site = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations.emplace_back(CallableFramePush {
+            frame.invocation_identity,
+            frame.invocation_registers,
+            frame.invocation_strings,
+            frame.invocation_containers,
+            true,
+        });
+        if (!frame.snapshot_complete) {
+            frame.invocation_push_sites.push_back(push_site);
+        }
     }
     for (std::size_t index { }; index < lowered_actuals.size(); ++index) {
         if (shaped_actuals[index]) {
@@ -30719,19 +31122,23 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     flush_hir_vhdl_protected_caches();
     const auto call_site = static_cast<InstructionIndex>(
         process_.operations.size());
-    process_.operations.emplace_back(Call {
-        frame.target.value_or(0U),
-        static_cast<InstructionIndex>(call_site + 1U),
-        { },
-    });
+    if (shared) {
+        emit_hir_shared_invocation(frame);
+    } else {
+        process_.operations.emplace_back(Call {
+            frame.target.value_or(0U),
+            static_cast<InstructionIndex>(call_site + 1U),
+            { },
+        });
+    }
     reload_hir_vhdl_protected_caches();
     emit_debug_point(
         DebugPointKind::call_return,
         hir_source_span(statement->vhdl->source));
-    if (!frame.target) {
+    if (!frame.target && !shared) {
         frame.call_sites.push_back(call_site);
     }
-    if (!frame.queued && !frame.lowered) {
+    if (!frame.queued && !frame.lowered && !shared) {
         frame.queued = true;
         pending_hir_callables_.push_back(frame_index);
     }
@@ -30816,20 +31223,55 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             frame.vhdl_shaped_formals.at(formals[index].value()).container });
         preserved_containers.push_back(*record_copy_values[index]);
     }
-    process_.operations.emplace_back(CallableFramePop {
-        frame.invocation_identity,
-        preserved_values,
-        preserved_strings,
-        preserved_containers,
-    });
+    if (!shared) {
+        process_.operations.emplace_back(CallableFramePop {
+            frame.invocation_identity,
+            preserved_values,
+            preserved_strings,
+            preserved_containers,
+        });
+    }
     for (std::size_t index { }; index < record_copy_values.size(); ++index) {
         // An out or inout array formal of its slice actual's run-time index
         // range: its elements, in order, go back to that slice (4.2.2.2).
         if (record_copy_values[index]
             && shaped_formals[index]->members.empty()) {
+            // A whole variable of run-time bounds: the formal had its
+            // bounds; the elements go back (10.6.2.1 checks the lengths).
+            if (const auto* whole = hir_vhdl_shaped_name((*actuals)[index])) {
+                const auto bound = bind_hir_vhdl_shaped(
+                    *whole, hir_source_span(statement->vhdl->source));
+                if (!bound) {
+                    return procedure_rejected(__LINE__);
+                }
+                process_.operations.emplace_back(VhdlShaped {
+                    runtime::simir::VhdlShapedOperation::assign,
+                    bound->local.container,
+                    *record_copy_values[index],
+                    { },
+                    { },
+                    { },
+                    { },
+                    0U,
+                    runtime::simir::VhdlShapedAttribute::length,
+                    0U,
+                    { },
+                });
+                store_hir_vhdl_shaped(*bound);
+                continue;
+            }
             const auto width = hir_expression_width(
                 (*actuals)[index], hir_process_scope_);
-            if (!width || *width == 0U) {
+            if (!width) {
+                if (!lower_hir_vhdl_shaped_runtime_slice_copy_out(
+                        (*actuals)[index], *record_copy_values[index],
+                        *shaped_formals[index],
+                        hir_source_span(statement->vhdl->source))) {
+                    return procedure_rejected(__LINE__);
+                }
+                continue;
+            }
+            if (*width == 0U) {
                 return procedure_rejected(__LINE__);
             }
             const auto packed = allocate_register(
@@ -30908,10 +31350,10 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             const auto converted = target_width
                 ? lower_hir_vhdl_register_call(*formal_conversions[index],
                       copied_value, *target_width, std::nullopt,
-                      "vhdl-formal-conversion:"
-                          + std::to_string(formal_conversions[index]->value())
-                          + ":" + std::to_string(register_width(copied_value))
-                          + ":" + std::to_string(*target_width))
+                      CallableKey { }.add(
+                          CallableKey::Part::vhdl_formal_conversion,
+                          formal_conversions[index]->value(),
+                          register_width(copied_value), *target_width))
                 : std::nullopt;
             if (!converted || register_width(*converted) != *target_width
                 || !lower_hir_packed_copy_out(
@@ -31485,7 +31927,8 @@ std::optional<frontend::IntegerRange> Lowerer::hir_vhdl_logic9_range(
 }
 
 void Lowerer::emit_hir_vhdl_logic9_check(
-    const RegisterId value, const frontend::IntegerRange& range)
+    const RegisterId value, const frontend::IntegerRange& range,
+    const SourceLocation& location)
 {
     const auto lower = std::max<std::int64_t>(0, std::min(range.left, range.right));
     const auto upper = std::min<std::int64_t>(
@@ -31514,8 +31957,22 @@ void Lowerer::emit_hir_vhdl_logic9_check(
     if (!member) {
         member = load_constant(unsigned_value(0U, 1U), frontend::ValueDomain::Bit2);
     }
-    // The check of the existing scalar subtype path: 1 is a member.
-    process_.operations.emplace_back(IntegerCheck { *member, 1, 1 });
+    // The subtype check (one message per check, Q-BF-10): the subtype's
+    // range of STD_ULOGIC literals, as the range form names its bounds.
+    const auto literal = [](const std::int64_t position) {
+        return std::string { '\'' }
+        + runtime::to_char(static_cast<runtime::Logic9>(std::clamp<std::int64_t>(
+            position, 0, static_cast<std::int64_t>(runtime::Logic9::dont_care))))
+        + '\'';
+    };
+    process_.operations.emplace_back(Assert {
+        *member,
+        "VHDL value outside of the STD_ULOGIC subtype range " + literal(range.left)
+            + (range.descending ? " downto " : " to ") + literal(range.right),
+        AssertionSeverity::failure,
+        location,
+        runtime::simir::RunTimeCheck::value_range,
+    });
 }
 
 bool Lowerer::emit_hir_callable_scalar_range_check(
@@ -31562,7 +32019,9 @@ bool Lowerer::emit_hir_callable_scalar_range_check(
         if (register_width(value) == 1U
             && register_domain(value) == frontend::ValueDomain::Logic9) {
             if (const auto positions = hir_vhdl_logic9_range(*subtype)) {
-                emit_hir_vhdl_logic9_check(value, *positions);
+                emit_hir_vhdl_logic9_check(value, *positions,
+                    runtime_source_location(
+                        hir_source_span(declaration->vhdl->source)));
             }
         }
         return true;
@@ -32284,6 +32743,8 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
     auto saved_container_caches = std::move(hir_class_container_caches_);
     auto saved_protected_caches = std::move(hir_vhdl_protected_caches_);
     hir_vhdl_protected_caches_.clear();
+    auto saved_protected_heaps = std::move(hir_vhdl_protected_heaps_);
+    hir_vhdl_protected_heaps_.clear();
     const auto saved_captured_scalar_range_count
         = hir_vhdl_captured_scalar_ranges_.size();
     hir_class_container_caches_.clear();
@@ -32297,6 +32758,7 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
                 ? std::nullopt
                 : std::optional { found->second });
         hir_vhdl_shaped_locals_.insert_or_assign(formal, local);
+        ++hir_vhdl_shaped_generation_;
     }
     const auto restore_context = [&] {
         hir_callable_debug_name_log_ = saved_debug_name_log;
@@ -32307,9 +32769,11 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             } else {
                 hir_vhdl_shaped_locals_.erase(formal);
             }
+            ++hir_vhdl_shaped_generation_;
         }
         hir_class_container_caches_ = std::move(saved_container_caches);
         hir_vhdl_protected_caches_ = std::move(saved_protected_caches);
+        hir_vhdl_protected_heaps_ = std::move(saved_protected_heaps);
         active_hir_callable_ = saved_active;
         loop_controls_ = std::move(saved_loops);
         string_locals_ = std::move(saved_string_locals);
@@ -32375,6 +32839,7 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
                         ? std::nullopt
                         : std::optional { found->second });
                 hir_vhdl_shaped_locals_.insert_or_assign(formal, local);
+                ++hir_vhdl_shaped_generation_;
             }
         }
         hir_vhdl_captured_scalar_ranges_.insert(
@@ -32716,12 +33181,14 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
     // A foreign subprogram's declarative part and body are neither
     // elaborated nor executed; its VHPI execution function runs for the
     // call instead (IEEE 1076-2019 14.4.1, 14.6, 20.4.2).
+    bool foreign_body { };
     if (declaration->vhdl != nullptr) {
         if (const auto foreign = hir_vhdl_foreign_model(*declaration->vhdl)) {
             if (!lower_hir_vhdl_foreign_body(callable_index, *foreign)) {
                 restore_context();
                 return false;
             }
+            foreign_body = true;
             statements = { };
             children = { };
             initial_frame = &hir_callable_frames_[callable_index];
@@ -32838,6 +33305,7 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         // declarations) is not this activation's: this body's elaboration
         // declares its own (14.4.2.5).
         hir_vhdl_shaped_locals_.erase(child.value());
+        ++hir_vhdl_shaped_generation_;
         hir_vhdl_text_bounds_.erase(child.value());
         const auto record = specialized_hir_unit_->find_declaration(child);
         if (!record) {
@@ -32934,6 +33402,10 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             .vhdl_protected_members.empty()) {
         const auto members
             = hir_callable_frames_[callable_index].vhdl_protected_members;
+        // The object's heaps first: the first call initializes the private
+        // variables, and an allocator in an initial value designates an
+        // object of the object's heap (5.6.2, 6.4.2.4).
+        load_hir_vhdl_protected_heaps(members);
         load_hir_vhdl_protected_caches(members,
             hir_callable_frames_[callable_index].vhdl_protected_receiver);
     }
@@ -32997,6 +33469,26 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             hir_callable_frames_[callable_index].declaration, statements)
         && lower_hir_statements(statements);
     if (lowered) {
+        // A VHDL function whose statements end without a return statement
+        // fails there (IEEE 1076-2008 10.13); a body ending in a return
+        // never reaches its end. A foreign function's statements never run
+        // (14.4.1): its execution function gives the value.
+        const auto& body_returns
+            = hir_callable_frames_[callable_index].return_jumps;
+        if (declaration->vhdl != nullptr && !foreign_body
+            && hir_callable_frames_[callable_index].function
+            && (body_returns.empty()
+                || body_returns.back() + 1U != process_.operations.size())) {
+            process_.operations.emplace_back(Report {
+                "VHDL function '" + declaration->vhdl->name
+                    + "' completed without executing a return statement",
+                runtime::simir::AssertionSeverity::failure,
+                runtime_source_location(
+                    hir_source_span(declaration->vhdl->source)),
+                runtime::simir::RunTimeCheck::function_return,
+            });
+            process_.operations.emplace_back(Halt { false });
+        }
         const auto epilogue = static_cast<InstructionIndex>(
             process_.operations.size());
         for (const auto jump :
@@ -33026,12 +33518,42 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         process_.operations.emplace_back(Return { });
         auto& completed = hir_callable_frames_[callable_index];
         if (completed.type.automatic) {
+            // A protected object's cached members are written back before
+            // each call and read again after it (flush/reload around Call),
+            // so a nested invocation of this callable (recursion) must not
+            // restore them: its writes to the object are the object's
+            // (IEEE 1076-2008 5.6.2). The storage key (`index`) is kept.
+            std::unordered_set<RegisterId> protected_packed;
+            std::unordered_set<StringRegisterId> protected_strings;
+            std::unordered_set<ContainerRegisterId> protected_containers;
+            for (const auto& cache : hir_vhdl_protected_caches_) {
+                protected_containers.insert(cache.container);
+                if (cache.text) {
+                    protected_strings.insert(*cache.text);
+                    if (const auto current = hir_local_string_registers_.find(
+                            cache.declaration.value());
+                        current != hir_local_string_registers_.end()) {
+                        protected_strings.insert(current->second);
+                    }
+                    continue;
+                }
+                protected_packed.insert(cache.value);
+                if (const auto current
+                    = hir_local_registers_.find(cache.declaration.value());
+                    current != hir_local_registers_.end()) {
+                    protected_packed.insert(current->second);
+                }
+            }
             for (auto id = packed_begin; id < next_register_; ++id) {
-                completed.invocation_registers.push_back(id);
+                if (!protected_packed.contains(id)) {
+                    completed.invocation_registers.push_back(id);
+                }
             }
             for (auto id = string_begin;
                 id < next_string_register_; ++id) {
-                completed.invocation_strings.push_back(id);
+                if (!protected_strings.contains(id)) {
+                    completed.invocation_strings.push_back(id);
+                }
             }
             for (auto id = container_begin;
                 id < next_container_register_; ++id) {
@@ -33044,7 +33566,7 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
                         return entry.second.objects == id
                             || entry.second.issued_handles == id;
                     }) || hir_vhdl_line_heap_container(id);
-                if (!access_heap
+                if (!access_heap && !protected_containers.contains(id)
                     && std::ranges::none_of(hir_class_container_caches_,
                         [&](const HirClassContainerCache& cache) {
                             return cache.value == id;
@@ -33083,14 +33605,16 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             if (!lowered_body || !replayed
                 || !same_hir_callable_body(*lowered_body, *replayed)) {
                 std::cerr << "[fsim-hir-lower] body-memo mismatch "
-                          << *memo_key << '\n';
+                          << memo_key->debug_text() << '\n';
                 std::abort();
             }
         } else if (!recorded_body && recording) {
             vhdl_lowering_index().callable_bodies->record(*memo_key,
                 std::make_shared<const HirCallableBodyRecording>(
                     std::move(*recording)),
-                unit_callable_body_scope_);
+                memo_key->starts_with(CallableKey::Part::module_body)
+                    ? std::optional { unit_callable_body_scope_ }
+                    : std::nullopt);
         }
     }
 
@@ -33103,7 +33627,8 @@ bool Lowerer::lower_pending_hir_callables()
     hir_enclosing_local_registers_ = hir_local_registers_;
     hir_enclosing_local_string_registers_ = hir_local_string_registers_;
     bool lowered = true;
-    while (lowered && !pending_hir_callables_.empty()) {
+    while (lowered && !pending_hir_callables_.empty()
+        && !hir_shared_child_poisoned_) {
         const auto callable = pending_hir_callables_.front();
         pending_hir_callables_.pop_front();
         hir_callable_frames_[callable].queued = false;
@@ -33157,27 +33682,30 @@ bool Lowerer::lower_pending_hir_callables()
     return lowered;
 }
 
-void Lowerer::append_vhdl_element_constraint_key(std::string& key,
+void Lowerer::append_vhdl_element_constraint_key(CallableKey& key,
     const std::vector<semantic::vhdl::ElementConstraint>& constraints) const
 {
     const auto bound = [&](const std::optional<std::int64_t> value,
                            const std::optional<semantic::ExpressionId>
                                expression) {
-        const auto folded = value ? value
+        return value ? value
             : expression ? hir_constant_integer(*expression)
                          : std::nullopt;
-        return folded ? std::to_string(*folded) : std::string { "?" };
     };
     for (const auto& constraint : constraints) {
+        // Each step's identifier as analysis recorded it (5.3.2.1,
+        // 15.4.3), kept whole: an empty one selects the array element.
         for (const auto& step : constraint.path) {
-            key += step + "/";
+            key.add_identifier(CallableKey::Part::element_step, step);
         }
         for (const auto& range : constraint.constraints) {
-            key += bound(range.left, range.left_expression) + ":"
-                + bound(range.right, range.right_expression)
-                + (range.descending ? "d" : "a") + ",";
+            const auto left = bound(range.left, range.left_expression);
+            const auto right = bound(range.right, range.right_expression);
+            key.add(CallableKey::Part::element_range, left.has_value(),
+                left.value_or(0), right.has_value(), right.value_or(0),
+                range.descending);
         }
-        key += ";";
+        key.add(CallableKey::Part::element_constraint_end);
     }
 }
 

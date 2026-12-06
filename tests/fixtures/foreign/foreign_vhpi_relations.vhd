@@ -53,6 +53,14 @@ begin
     -- A static call: the design simulates its folded value, and the static
     -- model still holds the call.
     r := twice(2);
+    -- A conditional variable assignment with an unaffected alternative
+    -- (IEEE 1076-2008 10.6.3, 1076-2019 9.1) is one variable assignment
+    -- statement.
+    r := 9 when e;
+    r := unaffected when f else 4;
+    -- In a chain, the first alternative that assigns.
+    r := unaffected when e else unaffected when f else 5;
+    r := unaffected when e else 6 when f else 7;
     wait;
   end process p;
 

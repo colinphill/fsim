@@ -660,7 +660,8 @@ void test_vhdl_context_diagnostics()
 context shared_context is
   library ieee;
   use ieee.std_logic_1164.all;
-  context work.base;
+  library shared;
+  context shared.base;
 end context shared_context;
 context work.shared_context;
 entity context_user is
@@ -673,7 +674,7 @@ end entity;
     require(
         declaration.design.units[0].kind == UnitKind::VhdlContext
             && declaration.design.units[0].name == "shared_context"
-            && declaration.design.units[0].vhdl_context.size() == 3
+            && declaration.design.units[0].vhdl_context.size() == 4
             && declaration.design.units[0]
                     .vhdl_context.back()
                     .kind
@@ -686,6 +687,34 @@ end entity;
                     .selected_names.front()
                 == "work.shared_context",
         "context reference remains attached to the following unit");
+
+    // IEEE 1076-2008 13.3: a context declaration names no library as WORK;
+    // the extended identifier \work\ is another name (15.4.3).
+    for (const std::string_view source : {
+             std::string_view { "context c is library work; end context;" },
+             std::string_view { "context c is use work.p.all; end context;" },
+             std::string_view { "context c is context Work.other; end context;" },
+         }) {
+        const auto work_context = parse_text(
+            "work_context.vhd", std::string { source }, Language::Vhdl2008);
+        require(!work_context.ok()
+                && std::any_of(work_context.diagnostics.begin(),
+                    work_context.diagnostics.end(),
+                    [](const Diagnostic& diagnostic) {
+                        return diagnostic.code == "FSIM-VHDL-PARSE-304";
+                    }),
+            "a context declaration naming WORK is rejected (13.3)");
+    }
+    const auto extended_work = parse_text("extended_work.vhd",
+        "context c is library \\work\\; use \\work\\.p.all; end context;",
+        Language::Vhdl2008);
+    require(extended_work.ok(),
+        "the extended identifier \\work\\ is not the logical name WORK");
+    // A design unit's own context clause may name WORK (13.2).
+    const auto unit_work = parse_text("unit_work.vhd",
+        "library work; use work.p.all; context work.c; entity e is end entity;",
+        Language::Vhdl2008);
+    require(unit_work.ok(), "a unit's context clause may name WORK");
 
     const auto malformed = parse_text(
         "malformed_context.vhd",

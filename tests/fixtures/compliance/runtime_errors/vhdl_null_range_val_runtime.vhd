@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_null_range_val_runtime std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: value outside of the INTEGER subtype range
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 16.2.2: T'VAL(X) is an error when its result does not
 -- belong to the range T'LOW to T'HIGH; for the null range 5 to 2 ('LOW 5,

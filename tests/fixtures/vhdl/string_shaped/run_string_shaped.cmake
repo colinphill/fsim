@@ -101,7 +101,7 @@ endforeach()
 run_fsim_step(elaborate_text_length 0 elaborate -q --top string_shaped_text_length)
 foreach(engine IN ITEMS v4 interpreter)
   run_fsim_step(simulate_text_length_${engine} 1 simulate --engine ${engine})
-  if(NOT output MATCHES "VHDL array value length does not match its target's length"
+  if(NOT output MATCHES "does not match its target's length"
       OR output MATCHES "not reached")
     message(FATAL_ERROR "${engine}: a value of another length did not fail the run\n"
       "${output}\nworkspace: ${case_dir}")

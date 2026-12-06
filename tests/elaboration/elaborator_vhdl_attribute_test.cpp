@@ -1079,7 +1079,7 @@ end architecture;
     static_cast<void>(runtime->run());
   } catch (const std::exception& error) {
     checked = std::string_view{error.what()}.find(
-        "VHDL integer subtype range check failed")
+        "value outside of the INTEGER subtype range")
         != std::string_view::npos;
   }
   assert(checked);

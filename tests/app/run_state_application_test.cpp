@@ -33,6 +33,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -725,6 +726,120 @@ end architecture;
   for (const auto engine : { fsim::app::SimulationEngine::interpreter,
            fsim::app::SimulationEngine::v4 }) {
     vhdl_psl_round_trip(directory.path, engine);
+  }
+  // A process suspended three procedure calls deep (IEEE 1076-2008 10.2: a
+  // wait in a procedure suspends the calling process): the save at 4 ns
+  // holds the call stack with each level's local_v; acc ends 10111213 at
+  // 9 ns (nvc 1.23.1 agrees). The compiled body may still hold the stack
+  // (Thread::stack_resident, F-BF-K-RSSTACK).
+  const auto nested_source = directory.path / "run_state_nested_wait.vhd";
+  {
+    std::ofstream output(nested_source, std::ios::binary);
+    output << R"(
+entity run_state_nested_wait is
+end entity;
+
+architecture rtl of run_state_nested_wait is
+  signal acc : integer := 0;
+  procedure deep(n : natural; signal s : inout integer) is
+    variable local_v : natural;
+  begin
+    local_v := 10 + n;
+    if n > 0 then
+      wait for 3 ns;
+      deep(n - 1, s);
+    end if;
+    s <= s * 100 + local_v;
+    wait for 0 ns;
+  end procedure;
+begin
+  process
+  begin
+    deep(3, acc);
+    wait;
+  end process;
+end architecture;
+)";
+  }
+  const auto nested_config = make_config(directory.path, nested_source,
+      fsim::project::Language::vhdl, "vhdl:work.run_state_nested_wait(rtl)");
+  for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+           fsim::app::SimulationEngine::v4 }) {
+    round_trip(nested_config, engine, "run_state_nested_wait.acc",
+        4'000'000, 20'000'000, 0);
+    auto finished = make_simulation(nested_config, engine);
+    static_cast<void>(finished->run(20'000'000));
+    assert(value_of(*finished, "run_state_nested_wait.acc") == 10111213U);
+  }
+  // The same calls through a package procedure with a variable formal, which
+  // FSIM_SHARED_SUBPROGRAMS=1 lowers as a shared subprogram program (gate BF
+  // P1). A process suspended inside the program is not described by the
+  // image yet (F-BF-P1-SAVE): the save at 4 ns is refused (FSIM-SAVE-0011)
+  // on both engines, and a save after the call (12 ns) round-trips. Without
+  // shared programs the 4 ns save round-trips. acc = 10111213 (nvc 1.23.1).
+  const auto shared_source = directory.path / "run_state_shared_wait.vhd";
+  {
+    std::ofstream output(shared_source, std::ios::binary);
+    output << R"(
+package run_state_shared_pkg is
+  procedure deep(n : natural; v : inout integer);
+end package;
+package body run_state_shared_pkg is
+  procedure deep(n : natural; v : inout integer) is
+    variable local_v : natural;
+  begin
+    local_v := 10 + n;
+    if n > 0 then
+      wait for 3 ns;
+      deep(n - 1, v);
+    end if;
+    v := v * 100 + local_v;
+  end procedure;
+end package body;
+
+use work.run_state_shared_pkg.all;
+entity run_state_shared_wait is
+end entity;
+
+architecture rtl of run_state_shared_wait is
+  signal acc : integer := 0;
+begin
+  process
+    variable a : integer := 0;
+  begin
+    deep(3, a);
+    acc <= a;
+    wait;
+  end process;
+end architecture;
+)";
+  }
+  const auto shared_config = make_config(directory.path, shared_source,
+      fsim::project::Language::vhdl, "vhdl:work.run_state_shared_wait(rtl)");
+  const char* const shared_programs = std::getenv("FSIM_SHARED_SUBPROGRAMS");
+  const bool shared = shared_programs != nullptr
+      && std::string_view { shared_programs } == "1";
+  for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+           fsim::app::SimulationEngine::v4 }) {
+    if (shared) {
+      auto suspended = make_simulation(shared_config, engine);
+      static_cast<void>(suspended->run(4'000'000));
+      fsim::runtime::RunStateImage image { "run-state-application-test" };
+      fsim::runtime::simir::RunStateReport report;
+      assert(!RunStateTestAccess::interpreter(*suspended)
+                  .record_run_state(image, report));
+      assert(std::ranges::any_of(report.messages, [](const std::string& message) {
+        return message.find("FSIM-SAVE-0011") != std::string::npos;
+      }));
+      round_trip(shared_config, engine, "run_state_shared_wait.acc",
+          12'000'000, 20'000'000, 10111213);
+    } else {
+      round_trip(shared_config, engine, "run_state_shared_wait.acc",
+          4'000'000, 20'000'000, 0);
+    }
+    auto finished = make_simulation(shared_config, engine);
+    static_cast<void>(finished->run(20'000'000));
+    assert(value_of(*finished, "run_state_shared_wait.acc") == 10111213U);
   }
   // unverified: add_host_driver on process 0 of this design (the process that
   // drives count) and save_state after run(7) at a save point.

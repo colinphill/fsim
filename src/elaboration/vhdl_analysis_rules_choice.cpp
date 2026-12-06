@@ -8,6 +8,7 @@
 // anything that cannot be evaluated give no report.
 #include "vhdl_analysis_rules.hpp"
 
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/symbol.hpp"
 
@@ -84,6 +85,7 @@ public:
             const auto& expression = *effective->vhdl;
             if (expression.kind == hir::ExpressionKind::aggregate) {
                 check_record_aggregate(expression);
+                check_array_aggregate_choices(expression);
             } else if (expression.predefined_operation
                     == hir::PredefinedOperation::power
                 || expression.resolved_standard
@@ -704,6 +706,109 @@ private:
                         "record aggregate type '" + type->vhdl->name
                             + "' has no element '" + name + "'",
                         association.source);
+                }
+            }
+        }
+    }
+
+    // ---- 9.3.3.3 array aggregate choices --------------------------------
+
+    // 9.3.3.3: a named association of an array aggregate may have a choice
+    // that is not locally static, or a choice that is a null range, only if
+    // the aggregate has that one element association with that one choice.
+    // An OTHERS choice is not held to it (nvc 1.23.1 and Vivado xsim
+    // 2025.2.1 agree). A subtype name or range attribute choice gives no
+    // report here.
+    void check_array_aggregate_choices(const hir::Expression& aggregate)
+    {
+        // An array type a design declares, or one of STD.STANDARD (16.3:
+        // STRING, BIT_VECTOR, ...).
+        if (aggregate.type.kind == hir::TypeIdentity::Kind::standard) {
+            if (hir::standard_array_element(aggregate.type.standard)
+                == support::StandardDeclaration::none) {
+                return;
+            }
+        } else if (aggregate.type.kind == hir::TypeIdentity::Kind::declared) {
+            const auto type = specialization_.find_type(aggregate.type.declared);
+            if (!type || type->vhdl == nullptr
+                || type->vhdl->form != hir::TypeForm::array) {
+                return;
+            }
+        } else {
+            return;
+        }
+        const auto& associations = aggregate.associations;
+        if (associations.size() == 1U
+            && associations.front().choices.size() <= 1U) {
+            return;
+        }
+        for (const auto& association : associations) {
+            // OTHERS is not held to the rule. The parser leaves a choice
+            // that is one simple name unmarked (it may name a record
+            // element); in an array aggregate it is an index choice, as
+            // every other choice is.
+            if (association.positional()
+                || association.choice_marker
+                    == support::ExpressionMarker::vhdl_others_choice) {
+                continue;
+            }
+            for (const auto choice : association.choices) {
+                const auto found = specialization_.find_expression(choice);
+                if (!found || found->vhdl == nullptr) {
+                    continue;
+                }
+                const auto& expression = *found->vhdl;
+                if (expression.interpretation == hir::Interpretation::type_mark
+                    || expression.predefined_attribute
+                    || expression.kind
+                        == hir::ExpressionKind::default_choice) {
+                    continue;
+                }
+                const bool range = expression.operands.size() == 2U
+                    && ((expression.kind == hir::ExpressionKind::binary
+                            && hir::written_range_direction(expression)
+                                != hir::WrittenRangeDirection::none)
+                        || (expression.kind == hir::ExpressionKind::call
+                            && support::vhdl_case_range(expression.marker)));
+                if (!range) {
+                    if (!vhdl_locally_static_expression(
+                            specialization_, choice)) {
+                        report("FSIM-ELAB-VHAGG-022",
+                            "a choice of an array aggregate that is not "
+                            "locally static requires the aggregate's only "
+                            "element association with its only choice "
+                            "(IEEE 1076-2008 9.3.3.3)",
+                            expression.source);
+                    }
+                    continue;
+                }
+                if (!vhdl_locally_static_expression(
+                        specialization_, expression.operands[0])
+                    || !vhdl_locally_static_expression(
+                        specialization_, expression.operands[1])) {
+                    report("FSIM-ELAB-VHAGG-022",
+                        "a range choice of an array aggregate that is not "
+                        "locally static requires the aggregate's only "
+                        "element association with its only choice "
+                        "(IEEE 1076-2008 9.3.3.3)",
+                        expression.source);
+                    continue;
+                }
+                const auto left = vhdl_value_position(
+                    specialization_, expression.operands[0]);
+                const auto right = vhdl_value_position(
+                    specialization_, expression.operands[1]);
+                const bool descending = hir::written_range_direction(expression)
+                        == hir::WrittenRangeDirection::downto
+                    || expression.marker
+                        == support::ExpressionMarker::vhdl_case_range_downto;
+                if (left && right
+                    && (descending ? *left < *right : *left > *right)) {
+                    report("FSIM-ELAB-VHAGG-022",
+                        "a null range choice of an array aggregate requires "
+                        "the aggregate's only element association with its "
+                        "only choice (IEEE 1076-2008 9.3.3.3)",
+                        expression.source);
                 }
             }
         }

@@ -42,6 +42,15 @@ using namespace static_kernel_detail;
 
 namespace {
 
+/// A member's register value kind (a register the program lists no kind
+/// for is four-valued, as register_operand reads it).
+template <typename MemberState>
+ValueKind register_kind(const MemberState& member, const RegisterId reg)
+{
+    return reg < member.register_kinds.size() ? member.register_kinds[reg]
+                                              : ValueKind::logic4;
+}
+
 /// An operation's type name without its namespaces, for verify messages.
 std::string operation_type_name(const Operation& operation)
 {
@@ -463,9 +472,11 @@ void Interpreter::Impl::StaticKernel::start_behavioral()
     for (const bool after_procedures : { false, true }) {
         for (std::uint32_t index = 0U; index < members_.size(); ++index) {
             const auto& member = members_[index];
+            // (A shared subprogram program's member runs only invoked.)
             if (member.kind != StaticKernelMemberKind::behavioral
                 || member.prearmed || member.final_block
                 || member.package_startup || member.resolver
+                || member.subprogram != no_slot
                 || (member.after_procedures && !member.vhdl)
                     != after_procedures) {
                 continue;
@@ -794,10 +805,22 @@ void Interpreter::Impl::StaticKernel::release_thread(const std::uint32_t index)
         notify_thread(index, ExecutionPointKind::thread_end);
     }
     thread.alive = false;
+    if (thread.parked_activation != no_slot) {
+        parked_activations_[thread.parked_activation].reset();
+        free_parked_activations_.push_back(thread.parked_activation);
+        thread.parked_activation = no_slot;
+    }
+    thread.awaited_activation = no_slot;
     thread.call_stack.clear();
     thread.frames.clear();
     thread.saved_arrays.clear();
     thread.saved_array_marks.clear();
+    if (thread.stack_resident) {
+        thread.stack_resident = false;
+        if (members_[thread.member].resident_thread == index) {
+            members_[thread.member].resident_thread = no_slot;
+        }
+    }
     thread.stack.clear();
     thread.contexts.clear();
     thread.isolated.reset();
@@ -1870,6 +1893,18 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::call_inside(
     };
     const auto& state = threads_[thread];
     const auto& member = members_[state.member];
+    if (member.compiled && !member.generic_mode && state.stack_resident
+        && member.compiled->call_stack_base != 0U) {
+        // Still in the body the thread ran last.
+        const auto& body = *member.compiled;
+        const auto depth = body.registers[body.call_stack_base].a;
+        for (std::uint64_t entry = 0U; entry < depth; ++entry) {
+            if (inside(body.call_entries.entries[entry])) {
+                return static_cast<std::uint32_t>(entry);
+            }
+        }
+        return std::nullopt;
+    }
     if (member.compiled && !member.generic_mode) {
         // Compiled return targets, saved at every boundary.
         const auto depth = state.stack.empty() ? 0U : state.stack.front().a;
@@ -1896,6 +1931,9 @@ void Interpreter::Impl::StaticKernel::unwind_thread_calls(
     // The calls from `depth` on end as their returns would end them: the
     // automatic frames and private arrays they saved are restored, innermost
     // first, and the return targets go.
+    if (threads_[thread].stack_resident) {
+        spill_resident_stack(threads_[thread].member);
+    }
     auto& state = threads_[thread];
     auto& member = members_[state.member];
     const bool running = thread == running_thread_;
@@ -1967,6 +2005,782 @@ void Interpreter::Impl::StaticKernel::finish_thread(const std::uint32_t index)
     if (parent == no_slot && members_[member].program_owner) {
         complete_program_member(member);
     }
+}
+
+void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_names)
+{
+    // A shared subprogram program (gate BF P1) is a member of its own: an
+    // invoking thread copies the actuals into it and runs it to its
+    // ReturnSubprogram on a thread of its own (invoke_subprogram). Nothing
+    // schedules it: its signal reads (the only signal operations the
+    // planner admits) take the values where they are.
+    const auto count = impl_.subprograms.size();
+    if (count == 0U) {
+        return;
+    }
+    subprogram_members_.assign(count, no_slot);
+    subprogram_interface_widths_.assign(count, { });
+    std::vector<std::uint8_t> queued(count, 0U);
+    // (program, the first member invoking it), in the order found.
+    std::vector<std::pair<SubprogramId, std::uint32_t>> work;
+    const auto note = [&](const std::uint32_t index) {
+        for (const auto& operation : members_[index].operations()) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+            if (invoke == nullptr) {
+                continue;
+            }
+            if (invoke->callee >= count || !impl_.subprograms[invoke->callee]) {
+                throw std::invalid_argument(
+                    "static kernel invocation names no subprogram program");
+            }
+            auto& widths = subprogram_interface_widths_[invoke->callee];
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind == SubprogramRegisterKind::packed && !copy.out) {
+                    widths.emplace_back(copy.callee, copy.width);
+                }
+            }
+            if (queued[invoke->callee] == 0U) {
+                queued[invoke->callee] = 1U;
+                work.emplace_back(invoke->callee, index);
+            }
+        }
+    };
+    const auto scheduled = static_cast<std::uint32_t>(members_.size());
+    for (std::uint32_t index = 0U; index < scheduled; ++index) {
+        note(index);
+    }
+    Operation scratch;
+    for (std::size_t position = 0U; position < work.size(); ++position) {
+        const auto [id, invoker] = work[position];
+        const auto& overlay = *impl_.subprograms[id];
+        const auto& calling = members_[invoker];
+        const ProcessProgramView program {
+            impl_.processes.program_view(calling.process), overlay
+        };
+        Member member;
+        member.process = calling.process;
+        member.subprogram = id;
+        member.kind = StaticKernelMemberKind::behavioral;
+        member.vhdl = calling.vhdl;
+        member.vhdl_2019 = calling.vhdl_2019;
+        member.partition_key = no_slot;
+        const auto& operations = program.operations();
+        const auto stripped = copy_member_operations(operations, debug_points_,
+            member.operations(), scratch, member.stripped_origin);
+        member.body_begin = 0U;
+        member.prologue_end = 0U;
+        member.body_end = static_cast<std::uint32_t>(member.operations().size());
+        static_cast<void>(stripped);
+        member.body_identity = operations.body_identity();
+        if (const auto& kinds = program.register_value_kinds();
+            member.vhdl
+            || std::ranges::any_of(kinds, [](const ValueKind kind) {
+                   return kind != ValueKind::logic4;
+               })) {
+            member.register_kinds.assign(kinds.begin(), kinds.end());
+            member.register_kinds.resize(program.register_count(),
+                ValueKind::logic4);
+        }
+        member.registers.assign(program.register_count(), PackedLogic4 { });
+        member.container_registers.assign(
+            program.container_register_count(), no_container);
+        // Every container register stays reference-format (its operations
+        // run the reference's, plan_reference_containers), fresh at each
+        // activation (invoke_subprogram).
+        if (program.container_register_count() != 0U) {
+            if (subprogram_container_defaults_.size() < impl_.subprograms.size()) {
+                subprogram_container_defaults_.resize(impl_.subprograms.size());
+            }
+            auto& defaults = subprogram_container_defaults_[id];
+            const auto types = process_layout_detail::ProcessLayoutAccess::view(
+                program.container_register_types());
+            defaults.reserve(types.size());
+            for (const auto& type : types) {
+                defaults.push_back(impl_.default_container_register(type));
+            }
+            member.dynamic_containers = defaults;
+        }
+        member.strings.assign(program.string_register_count(), KernelString { });
+        if (keep_names) {
+            profile_names_.push_back(std::string { program.name() } + " subprogram "
+                + std::to_string(id));
+        }
+        const auto index = static_cast<std::uint32_t>(members_.size());
+        subprogram_members_[id] = index;
+        members_.push_back(std::move(member));
+        note(index);
+    }
+    // The programs that may suspend the invoking thread: those with a wait
+    // or STOP/FINISH, and those invoking one.
+    subprogram_suspends_.assign(count, 0U);
+    std::vector<std::vector<SubprogramId>> invokers(count);
+    std::vector<SubprogramId> pending;
+    for (SubprogramId id = 0U; id < count; ++id) {
+        if (subprogram_members_[id] == no_slot) {
+            continue;
+        }
+        for (const auto& operation : members_[subprogram_members_[id]].operations()) {
+            const bool suspends = visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    if (op.callee < count) {
+                        invokers[op.callee].push_back(id);
+                    }
+                    return false;
+                } else {
+                    return std::is_same_v<T, WaitFor> || std::is_same_v<T, WaitForever>
+                        || std::is_same_v<T, WaitOn> || std::is_same_v<T, Pause>
+                        || std::is_same_v<T, Stop>;
+                }
+            }, operation);
+            if (suspends && subprogram_suspends_[id] == 0U) {
+                subprogram_suspends_[id] = 1U;
+                pending.push_back(id);
+            }
+        }
+    }
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        for (const auto invoker : invokers[id]) {
+            if (subprogram_suspends_[invoker] == 0U) {
+                subprogram_suspends_[invoker] = 1U;
+                pending.push_back(invoker);
+            }
+        }
+    }
+    // An interface register whose invocations copy different widths (or
+    // one the lowering left unknown) is a reference value.
+    for (auto& widths : subprogram_interface_widths_) {
+        std::ranges::sort(widths);
+        std::size_t kept = 0U;
+        for (std::size_t entry = 0U; entry < widths.size(); ++entry) {
+            if (kept != 0U && widths[kept - 1U].first == widths[entry].first) {
+                if (widths[kept - 1U].second != widths[entry].second) {
+                    widths[kept - 1U].second = 0U;
+                }
+                continue;
+            }
+            widths[kept++] = widths[entry];
+        }
+        widths.resize(kept);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
+    SubprogramActivationState& state) const
+{
+    if (member.compiled) {
+        const auto& body = *member.compiled;
+        state.registers = body.registers;
+        state.wide = body.wide_registers;
+        state.call_entries.clear();
+        state.frame_entries.clear();
+        if (body.call_stack_base != 0U) {
+            const auto depth = body.registers[body.call_stack_base].a;
+            state.call_entries.assign(body.call_entries.entries,
+                body.call_entries.entries + depth);
+            if (body.frame_stack_base != 0U) {
+                const auto pairs = body.registers[body.frame_stack_base].a;
+                state.frame_entries.assign(body.frame_entries.entries,
+                    body.frame_entries.entries + 2U * pairs);
+            }
+        }
+    }
+    state.reference = member.registers;
+    state.strings = member.strings;
+    state.containers = member.dynamic_containers;
+    state.generic_mode = member.generic_mode;
+}
+
+void Interpreter::Impl::StaticKernel::load_activation(Member& member,
+    SubprogramActivationState& state)
+{
+    // The body's call stack becomes the loaded activation's.
+    spill_resident_stack(static_cast<std::uint32_t>(&member - members_.data()));
+    if (member.compiled) {
+        auto& body = *member.compiled;
+        std::ranges::copy(state.registers, body.registers.begin());
+        body.wide_registers = std::move(state.wide);
+        std::ranges::copy(state.call_entries, body.call_entries.entries);
+        std::ranges::copy(state.frame_entries, body.frame_entries.entries);
+    }
+    member.registers = std::move(state.reference);
+    member.strings = std::move(state.strings);
+    member.dynamic_containers = std::move(state.containers);
+    member.generic_mode = state.generic_mode;
+}
+
+void Interpreter::Impl::StaticKernel::invoke_subprogram(
+    const std::uint32_t caller_index, const std::uint32_t pc,
+    const InvokeSubprogram& operation)
+{
+    SubprogramResults results;
+    // (A program that may suspend is invoked at a thread boundary,
+    // invoke_boundary; this one returns.)
+    static_cast<void>(run_activation(caller_index, no_slot, pc, operation, results));
+    store_activation_results(caller_index, operation, results);
+}
+
+Interpreter::Impl::StaticKernel::CompiledWord
+Interpreter::Impl::StaticKernel::direct_word(const CompiledBody& from,
+    const Word* const from_registers, const RegisterId from_reg,
+    const ValueKind from_kind, const CompiledBody& to, const RegisterId to_reg,
+    const ValueKind to_kind)
+{
+    if (from_kind != to_kind || from_reg >= from.register_widths.size()
+        || to_reg >= to.register_widths.size()) {
+        return { };
+    }
+    const auto width = from.register_widths[from_reg];
+    if (width == 0U || width > 64U || to.register_widths[to_reg] != width) {
+        return { };
+    }
+    // As register_operand reads it and generic_store_result stores it.
+    const bool from_tracked = from.shadow_base != 0U
+        && from_reg < from.tracked.size() && from.tracked[from_reg] != 0U;
+    const auto unknown = from_tracked
+        ? from_registers[from.shadow_base + from_reg].a : 0U;
+    const auto weak = from_tracked && from.weak != 0U
+        ? from_registers[from.shadow_base + from_reg].b : 0U;
+    const bool to_tracked = to.shadow_base != 0U
+        && to_reg < to.tracked.size() && to.tracked[to_reg] != 0U;
+    if (((unknown | weak) != 0U && !to_tracked) || (weak != 0U && to.weak == 0U)) {
+        return { };
+    }
+    return { from_registers[from_reg], { unknown, weak }, true };
+}
+
+void Interpreter::Impl::StaticKernel::store_direct_word(const CompiledBody& to,
+    Word* const to_registers, const RegisterId reg, const CompiledWord& word)
+{
+    to_registers[reg] = word.value;
+    if (to.shadow_base != 0U && reg < to.tracked.size() && to.tracked[reg] != 0U) {
+        to_registers[to.shadow_base + reg] = { word.shadow.a,
+            to.weak != 0U ? word.shadow.b : 0U };
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
+    Word* const registers, const static_kernel_detail::KInst& inst,
+    const std::uint32_t member_index, const InvokeSubprogram& operation,
+    const bool two_state_code)
+{
+    SubprogramResults results;
+    // (A program that may suspend is invoked at a thread boundary,
+    // invoke_boundary; this one returns.)
+    static_cast<void>(run_activation(member_index, no_slot, inst.x, operation,
+        results, &body, registers));
+    // Stored after the activation's state is restored (a recursive
+    // caller's registers are the restored ones).
+    auto& member = members_[member_index];
+    bool stop = false;
+    std::size_t next_packed = 0U;
+    std::size_t next_string = 0U;
+    std::size_t next_container = 0U;
+    for (const auto& copy : operation.copies) {
+        if (!copy.out) {
+            continue;
+        }
+        if (copy.kind == SubprogramRegisterKind::packed) {
+            const auto& word = results.words[next_packed];
+            if (word.direct) {
+                store_direct_word(body, registers, copy.caller, word);
+                stop = stop
+                    || (two_state_code
+                        && (word.value.b != 0U || word.shadow.a != 0U));
+            } else {
+                member.registers[copy.caller] = std::move(results.packed[next_packed]);
+                stop = generic_store_result(body, registers, inst, member_index,
+                           std::optional<RegisterId> { copy.caller }, two_state_code)
+                    || stop;
+            }
+            ++next_packed;
+        } else if (copy.kind == SubprogramRegisterKind::string) {
+            member.strings[copy.caller] = std::move(results.strings[next_string++]);
+        } else {
+            member.dynamic_containers[copy.caller]
+                = std::move(results.containers[next_container++]);
+        }
+    }
+    return stop;
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
+    const std::uint32_t caller_index, const std::uint32_t caller_thread,
+    const std::uint32_t pc, const InvokeSubprogram& operation,
+    SubprogramResults& results, const CompiledBody* const caller_body,
+    const Word* const caller_registers)
+{
+    if (operation.callee >= subprogram_members_.size()
+        || subprogram_members_[operation.callee] == no_slot) {
+        fail(caller_index, pc, "invoked subprogram program is not in the kernel");
+    }
+    // Each activation runs inside this function's frame on the host stack,
+    // as the reference's invoke_subprogram.
+    constexpr std::uint32_t maximum_depth { 2000U };
+    if (subprogram_depth_ >= maximum_depth) {
+        fail(caller_index, pc, "subprogram calls nest deeper than "
+            + std::to_string(maximum_depth) + " activations");
+    }
+    const auto callee_index = subprogram_members_[operation.callee];
+    auto& callee = members_[callee_index];
+    auto& caller = members_[caller_index];
+    const auto copy_failure = [&](const SubprogramCopy& copy) {
+        fail(caller_index, pc, copy.kind == SubprogramRegisterKind::string
+                ? "subprogram copy names an invalid string register"
+            : copy.kind == SubprogramRegisterKind::packed
+                ? "subprogram copy names an invalid register"
+                : "static kernel subprogram copy of a container register");
+    };
+    // The actuals, read before anything changes (a recursive invocation's
+    // caller is the program's own member).
+    std::vector<PackedLogic4> packed;
+    // By packed in copy: the compiled word stored directly (caller_body).
+    std::vector<CompiledWord> words;
+    std::vector<KernelString> strings;
+    // Container values are shared, copy-on-write (as the reference's frame
+    // copy): both members keep them reference-format.
+    std::vector<Impl::SharedContainerValue> containers;
+    const auto container_copy = [&](const SubprogramCopy& copy) {
+        return copy.kind == SubprogramRegisterKind::container
+            && copy.caller < caller.dynamic_containers.size()
+            && copy.callee < callee.container_registers.size();
+    };
+    const auto& copies = operation.copies;
+    for (std::size_t index { }; index < copies.size(); ++index) {
+        const auto& copy = copies[index];
+        if (copy.out) {
+            continue;
+        }
+        if (copy.kind == SubprogramRegisterKind::packed
+            && copy.caller < caller.registers.size()
+            && copy.callee < callee.registers.size()) {
+            if (caller_body == nullptr) {
+                words.emplace_back();
+                packed.push_back(caller.registers[copy.caller]);
+            } else {
+                words.push_back(callee.compiled
+                        ? direct_word(*caller_body, caller_registers, copy.caller,
+                              register_kind(caller, copy.caller), *callee.compiled,
+                              copy.callee, register_kind(callee, copy.callee))
+                        : CompiledWord { });
+                if (words.back().direct) {
+                    packed.emplace_back();
+                } else {
+                    packed.push_back(register_operand(*caller_body, caller_registers,
+                        caller_index, 0U, copy.caller));
+                }
+            }
+        } else if (copy.kind == SubprogramRegisterKind::string
+            && copy.caller < caller.strings.size()
+            && copy.callee < callee.strings.size()) {
+            strings.push_back(caller.strings[copy.caller]);
+        } else if (container_copy(copy) && caller.dynamic_container(copy.caller)) {
+            // A container copied in and back moves (subprogram_copy_moves).
+            containers.push_back(subprogram_copy_moves(copies, index)
+                    ? std::move(caller.dynamic_containers[copy.caller])
+                    : caller.dynamic_containers[copy.caller]);
+        } else {
+            copy_failure(copy);
+        }
+    }
+    // A recursive invocation keeps the running activation's state aside.
+    std::optional<SubprogramActivationState> saved;
+    if (callee.subprogram_active) {
+        saved.emplace();
+        capture_activation(callee, *saved);
+    }
+    // The program's member names the invoking process while it runs;
+    // whatever ends the activation restores the state before it (restore,
+    // or the destructor when it ends by an exception).
+    struct Activation {
+        StaticKernel& kernel;
+        Member& callee;
+        std::optional<SubprogramActivationState>& saved;
+        ProcessId process;
+        bool active;
+        bool returned;
+        bool restored { };
+        void restore()
+        {
+            if (std::exchange(restored, true)) {
+                return;
+            }
+            --kernel.subprogram_depth_;
+            kernel.subprogram_returned_ = returned;
+            callee.process = process;
+            callee.subprogram_active = active;
+            if (saved) {
+                kernel.load_activation(callee, *saved);
+            }
+        }
+        ~Activation() { restore(); }
+    } activation { *this, callee, saved, callee.process, callee.subprogram_active,
+        subprogram_returned_ };
+    ++subprogram_depth_;
+    callee.process = caller.process;
+    callee.subprogram_active = true;
+    // Each activation starts on the compiled body: its registers are the
+    // copies (a deoptimization in an earlier one moved nothing it keeps),
+    // its container registers their types' defaults.
+    callee.generic_mode = false;
+    if (operation.callee < subprogram_container_defaults_.size()
+        && !subprogram_container_defaults_[operation.callee].empty()) {
+        callee.dynamic_containers = subprogram_container_defaults_[operation.callee];
+    }
+    // Its string registers start empty (the reference's fresh frame): a
+    // string an earlier activation built is not this one's.
+    for (auto& value : callee.strings) {
+        value = KernelString { };
+    }
+    {
+        std::size_t next_packed = 0U;
+        std::size_t next_string = 0U;
+        std::size_t next_container = 0U;
+        for (const auto& copy : operation.copies) {
+            if (copy.out) {
+                continue;
+            }
+            if (copy.kind == SubprogramRegisterKind::packed) {
+                // A direct word goes to the compiled register file below.
+                if (!words[next_packed].direct) {
+                    callee.registers[copy.callee] = std::move(packed[next_packed]);
+                }
+                ++next_packed;
+            } else if (copy.kind == SubprogramRegisterKind::string) {
+                callee.strings[copy.callee] = std::move(strings[next_string++]);
+            } else {
+                callee.dynamic_containers[copy.callee]
+                    = std::move(containers[next_container++]);
+            }
+        }
+    }
+    if (callee.compiled) {
+        // The actuals in the compiled register file; one it cannot hold
+        // exactly (an untracked 'U') runs the activation on the reference
+        // registers.
+        auto& body = *callee.compiled;
+        std::size_t next_packed = 0U;
+        for (const auto& copy : operation.copies) {
+            if (copy.out || copy.kind != SubprogramRegisterKind::packed) {
+                continue;
+            }
+            const auto reg = copy.callee;
+            if (const auto& word = words[next_packed++]; word.direct) {
+                store_direct_word(body, body.registers.data(), reg, word);
+                continue;
+            }
+            const auto& value = callee.registers[reg];
+            const auto width = body.register_widths[reg];
+            if (width > 64U) {
+                if (reg < body.wide_base.size() && body.wide_base[reg] != 0U) {
+                    set_wide_value(body, body.registers.data(), reg, value);
+                } else {
+                    body.wide_registers[reg] = value;
+                }
+                continue;
+            }
+            const auto word = width != 0U && value.width() == width
+                ? exact_uword(value) : std::nullopt;
+            const bool tracked = body.shadow_base != 0U
+                && reg < body.tracked.size() && body.tracked[reg] != 0U;
+            if (!word || ((word->unknown | word->weak) != 0U && !tracked)) {
+                callee.generic_mode = true;
+                break;
+            }
+            body.registers[reg] = word->value;
+            if (tracked) {
+                body.registers[body.shadow_base + reg] = { word->unknown,
+                    body.weak != 0U ? word->weak : 0U };
+            }
+        }
+    }
+    if (callee.generic_mode) {
+        // The activation runs on the reference registers: the direct words
+        // as values too.
+        std::size_t next_packed = 0U;
+        for (const auto& copy : operation.copies) {
+            if (copy.out || copy.kind != SubprogramRegisterKind::packed) {
+                continue;
+            }
+            if (const auto& word = words[next_packed++]; word.direct) {
+                const auto& body = *callee.compiled;
+                callee.registers[copy.callee] = uword_value(word.value,
+                    word.shadow.a, body.register_widths[copy.callee],
+                    register_kind(callee, copy.callee), word.shadow.b);
+            }
+        }
+    }
+    subprogram_returned_ = false;
+    const auto thread = spawn_thread(callee_index, 0U, no_slot, no_slot);
+    // The activation is part of the invoking thread's step: no thread
+    // events of its own for the debugger.
+    threads_[thread].entered = true;
+    run_thread(thread);
+    if (threads_[thread].alive && threads_[thread].member == callee_index) {
+        // The program suspended the invoking process (a wait, STOP: IEEE
+        // 1076-2008 10.2, 16.5): its activation is parked on its thread
+        // until the thread resumes (resume_parked_activation), and the
+        // invoking thread waits at the invocation (invoke_boundary).
+        if (caller_thread == no_slot) {
+            fail(caller_index, pc, "an invoked subprogram program suspended");
+        }
+        std::uint32_t id = 0U;
+        if (!free_parked_activations_.empty()) {
+            id = free_parked_activations_.back();
+            free_parked_activations_.pop_back();
+            parked_activations_[id] = std::make_unique<ParkedActivation>();
+        } else {
+            id = static_cast<std::uint32_t>(parked_activations_.size());
+            parked_activations_.push_back(std::make_unique<ParkedActivation>());
+        }
+        auto& record = *parked_activations_[id];
+        capture_activation(callee, record.state);
+        record.process = callee.process;
+        record.callee_member = callee_index;
+        record.caller_member = caller_index;
+        record.caller_pc = pc;
+        record.caller_thread = caller_thread;
+        threads_[thread].parked_activation = id;
+        threads_[caller_thread].awaited_activation = id;
+        activation.restore();
+        return id;
+    }
+    if (!subprogram_returned_) {
+        // A halt ended it (after a failed run-time check, IEEE 1076-2008
+        // 14.7.5.1): nothing comes back, and the invoking thread ends.
+        throw SubprogramHalted { };
+    }
+    collect_activation_results(callee_index, caller_index, pc, operation, results,
+        caller_body);
+    activation.restore();
+    return no_slot;
+}
+
+void Interpreter::Impl::StaticKernel::collect_activation_results(
+    const std::uint32_t callee_index, const std::uint32_t caller_index,
+    const std::uint32_t pc, const InvokeSubprogram& operation,
+    SubprogramResults& results, const CompiledBody* const caller_body)
+{
+    auto& callee = members_[callee_index];
+    auto& caller = members_[caller_index];
+    auto& packed = results.packed;
+    auto& strings = results.strings;
+    auto& containers = results.containers;
+    packed.clear();
+    results.words.clear();
+    strings.clear();
+    containers.clear();
+    const auto copy_failure = [&](const SubprogramCopy& copy) {
+        fail(caller_index, pc, copy.kind == SubprogramRegisterKind::string
+                ? "subprogram copy names an invalid string register"
+            : copy.kind == SubprogramRegisterKind::packed
+                ? "subprogram copy names an invalid register"
+                : "static kernel subprogram copy of a container register");
+    };
+    const auto container_copy = [&](const SubprogramCopy& copy) {
+        return copy.kind == SubprogramRegisterKind::container
+            && copy.caller < caller.dynamic_containers.size()
+            && copy.callee < callee.container_registers.size();
+    };
+    const bool compiled = callee.compiled && !callee.generic_mode;
+    for (const auto& copy : operation.copies) {
+        if (!copy.out) {
+            continue;
+        }
+        if (copy.kind == SubprogramRegisterKind::packed
+            && copy.caller < caller.registers.size()
+            && copy.callee < callee.registers.size()) {
+            results.words.push_back(compiled && caller_body != nullptr
+                    ? direct_word(*callee.compiled, callee.compiled->registers.data(),
+                          copy.callee, register_kind(callee, copy.callee),
+                          *caller_body, copy.caller, register_kind(caller, copy.caller))
+                    : CompiledWord { });
+            if (results.words.back().direct) {
+                packed.emplace_back();
+                continue;
+            }
+            packed.push_back(compiled
+                    ? register_operand(*callee.compiled,
+                          callee.compiled->registers.data(), callee_index, 0U,
+                          copy.callee)
+                    : callee.registers[copy.callee]);
+        } else if (copy.kind == SubprogramRegisterKind::string
+            && copy.caller < caller.strings.size()
+            && copy.callee < callee.strings.size()) {
+            strings.push_back(callee.strings[copy.callee]);
+        } else if (container_copy(copy) && callee.dynamic_container(copy.callee)) {
+            containers.push_back(callee.dynamic_containers[copy.callee]);
+        } else {
+            copy_failure(copy);
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::store_activation_results(
+    const std::uint32_t caller_index, const InvokeSubprogram& operation,
+    SubprogramResults& results)
+{
+    // Stored after the activation's state is restored (a recursive
+    // caller's registers are the restored ones).
+    auto& caller = members_[caller_index];
+    std::size_t next_packed = 0U;
+    std::size_t next_string = 0U;
+    std::size_t next_container = 0U;
+    for (const auto& copy : operation.copies) {
+        if (!copy.out) {
+            continue;
+        }
+        if (copy.kind == SubprogramRegisterKind::packed) {
+            caller.registers[copy.caller] = std::move(results.packed[next_packed++]);
+        } else if (copy.kind == SubprogramRegisterKind::string) {
+            caller.strings[copy.caller] = std::move(results.strings[next_string++]);
+        } else {
+            caller.dynamic_containers[copy.caller]
+                = std::move(results.containers[next_container++]);
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::resume_parked_activation(
+    const std::uint32_t thread)
+{
+    const auto id = threads_[thread].parked_activation;
+    auto& record = *parked_activations_[id];
+    auto& callee = members_[record.callee_member];
+    // The member's present state (an activation running on the host stack
+    // that this thread's run interrupts) is set aside meanwhile.
+    std::optional<SubprogramActivationState> outer;
+    if (callee.subprogram_active) {
+        outer.emplace();
+        capture_activation(callee, *outer);
+    }
+    const auto outer_process = callee.process;
+    const bool outer_active = callee.subprogram_active;
+    const bool outer_returned = subprogram_returned_;
+    load_activation(callee, record.state);
+    callee.process = record.process;
+    callee.subprogram_active = true;
+    ++subprogram_depth_;
+    subprogram_returned_ = false;
+    threads_[thread].parked_activation = no_slot;
+    const auto restore = [&] {
+        if (outer) {
+            load_activation(callee, *outer);
+        }
+        callee.process = outer_process;
+        callee.subprogram_active = outer_active;
+        --subprogram_depth_;
+        subprogram_returned_ = outer_returned;
+    };
+    try {
+        run_thread_body(thread);
+    } catch (...) {
+        restore();
+        throw;
+    }
+    const bool returned = subprogram_returned_;
+    if (threads_[thread].alive && threads_[thread].member == record.callee_member) {
+        // Suspended again.
+        capture_activation(callee, record.state);
+        threads_[thread].parked_activation = id;
+        restore();
+        return;
+    }
+    if (returned) {
+        const auto& invoke = operation_get<InvokeSubprogram>(
+            members_[record.caller_member].operations()[record.caller_pc]);
+        collect_activation_results(record.callee_member, record.caller_member,
+            record.caller_pc, invoke, record.results);
+    }
+    record.returned = returned;
+    record.ended = !returned;
+    restore();
+    // The invoking process goes on at once (as after a return on the host
+    // stack): its thread takes the results at the invocation, or ends
+    // there when a halt ended the activation.
+    run_thread(record.caller_thread);
+}
+
+Interpreter::Impl::StaticKernel::Boundary
+Interpreter::Impl::StaticKernel::invoke_boundary(const std::uint32_t index,
+    const std::uint32_t pc, const InvokeSubprogram& operation)
+{
+    const auto member_index = threads_[index].member;
+    // The containers the kernel holds for a member on the reference tier are
+    // lent in the reference's format meanwhile, as for its steps.
+    const HeldContainerLoan held_containers { *this, member_index };
+    SubprogramResults results;
+    if (const auto id = threads_[index].awaited_activation; id != no_slot) {
+        auto& record = *parked_activations_[id];
+        if (!record.returned && !record.ended) {
+            return Boundary::wait_invocation;
+        }
+        threads_[index].awaited_activation = no_slot;
+        const bool ended = record.ended;
+        results = std::move(record.results);
+        parked_activations_[id].reset();
+        free_parked_activations_.push_back(id);
+        if (ended) {
+            throw SubprogramHalted { };
+        }
+    } else {
+        auto& member = members_[member_index];
+        // The actuals, exactly, from the compiled register file.
+        if (member.compiled && !member.generic_mode) {
+            for (const auto& copy : operation.copies) {
+                if (copy.out || copy.kind != SubprogramRegisterKind::packed) {
+                    continue;
+                }
+                auto value = exact_register(*member.compiled, member_index, copy.caller);
+                if (!value) {
+                    fail(member_index, pc, "static kernel invocation actual is not exact");
+                }
+                member.registers[copy.caller] = std::move(*value);
+            }
+        }
+        if (run_activation(member_index, index, pc, operation, results) != no_slot) {
+            return Boundary::wait_invocation;
+        }
+    }
+    store_activation_results(member_index, operation, results);
+    auto& member = members_[member_index];
+    if (member.compiled && !member.generic_mode) {
+        // The results into the compiled register file, with their 'U' and
+        // weak masks (the out registers are tracking sources).
+        auto& body = *member.compiled;
+        for (const auto& copy : operation.copies) {
+            if (!copy.out || copy.kind != SubprogramRegisterKind::packed) {
+                continue;
+            }
+            const auto reg = copy.caller;
+            const auto& value = member.registers[reg];
+            const auto width = body.register_widths[reg];
+            if (width > 64U) {
+                if (reg < body.wide_base.size() && body.wide_base[reg] != 0U) {
+                    set_wide_value(body, body.registers.data(), reg, value);
+                } else {
+                    body.wide_registers[reg] = value;
+                }
+                continue;
+            }
+            const auto word = value.width() == width ? exact_uword(value) : std::nullopt;
+            const bool tracked = body.shadow_base != 0U && reg < body.tracked.size()
+                && body.tracked[reg] != 0U;
+            if (!word || ((word->unknown | word->weak) != 0U && !tracked)
+                || (word->weak != 0U && body.weak == 0U)) {
+                fail(member_index, pc, "static kernel invocation result does not fit its register");
+            }
+            body.registers[reg] = word->value;
+            if (tracked) {
+                body.registers[body.shadow_base + reg] = { word->unknown,
+                    body.weak != 0U ? word->weak : 0U };
+            }
+        }
+        member.registers_known = false;
+    }
+    return Boundary::advance;
 }
 
 Interpreter::Impl::NonblockingSink
@@ -2208,6 +3022,12 @@ bool Interpreter::Impl::StaticKernel::behavioral_step(
     const std::uint32_t member_index, const std::uint32_t pc)
 {
     ++interpreted_operations_;
+    if (member_index < member_interpreted_steps_.size()) {
+        ++member_interpreted_steps_[member_index];
+    }
+    if (profile_) {
+        profile_pc_step(member_index, pc);
+    }
     ++interpreted_by_cause_[static_cast<std::size_t>(interpreting_)];
     const bool handled = visit_operation([&](const auto& op) {
         return behavioral_operation(member_index, pc, op);
@@ -3500,6 +4320,11 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
     bool handled = true;
     [&] {
         using T = Op;
+        if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            // A shared subprogram program's activation (gate BF P1).
+            invoke_subprogram(member_index, pc, op);
+            return;
+        }
         // Reference-format registers (Member::dynamic_containers) run the
         // reference's container operations.
         if constexpr (static_kernel_reference_container_operation<T>
@@ -4450,7 +5275,9 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             // register takes the copy's value when the routine changed it.
             try {
                 auto& source_register = string_register(op.source);
-                auto source = source_register.str();
+                // The copy a routine that changes its source works on (the
+                // formats and putc/itoa); read-only methods use the view.
+                std::string source;
                 const auto give_back = [&] {
                     if (source_register != source) {
                         source_register = source;
@@ -4470,6 +5297,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     || op.operation == StringMethodOperator::format_time
                     || op.operation == StringMethodOperator::format_vhdl_time;
                 if (format) {
+                    source = source_register.str();
                     auto normalized = op;
                     if (dynamic_string_field || dynamic_packed_field) {
                         const auto width_register = dynamic_string_field
@@ -4529,23 +5357,35 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     const auto first_word = has_first
                         ? std::optional { packed_register(op.first).low_word() }
                         : std::nullopt;
-                    const auto result = execute_string_method(op.operation,
-                        source,
-                        compare ? string_register(op.argument).view() : std::string_view { },
-                        has_first ? signed32(op.first) : std::nullopt,
-                        has_second ? signed32(op.second) : std::nullopt,
-                        op.operation == StringMethodOperator::realtoa
-                                && first_word && first_word->bval == 0
-                            ? std::optional<std::uint64_t> { first_word->aval }
-                            : std::nullopt,
-                        op.operation
-                                    == StringMethodOperator::vhdl_physical_value
-                                && op.time_unit_femtoseconds != 0U
-                            ? (time_resolution_ != 0U
-                                    ? time_resolution_
-                                    : impl_.time_format.resolution_femtoseconds)
-                            : 0U);
-                    give_back();
+                    const auto argument = compare
+                        ? string_register(op.argument).view() : std::string_view { };
+                    const auto first = has_first ? signed32(op.first) : std::nullopt;
+                    const auto second = has_second ? signed32(op.second) : std::nullopt;
+                    const auto first_bits = op.operation == StringMethodOperator::realtoa
+                            && first_word && first_word->bval == 0
+                        ? std::optional<std::uint64_t> { first_word->aval }
+                        : std::nullopt;
+                    const auto ticks = op.operation
+                                == StringMethodOperator::vhdl_physical_value
+                            && op.time_unit_femtoseconds != 0U
+                        ? (time_resolution_ != 0U
+                                ? time_resolution_
+                                : impl_.time_format.resolution_femtoseconds)
+                        : 0U;
+                    // A method that only reads its source works on the
+                    // register's view (as execute_str_method does): no copy
+                    // of the text and no compare-back per call.
+                    StringMethodResult result;
+                    if (string_method_changes_source(op.operation)) {
+                        source = source_register.str();
+                        result = execute_string_method(op.operation, source,
+                            argument, first, second, first_bits, ticks);
+                        give_back();
+                    } else {
+                        result = execute_string_method(op.operation,
+                            source_register.view(), argument, first, second,
+                            first_bits, ticks);
+                    }
                     if (result.integer) {
                         packed_register(op.destination)
                             = PackedLogic4::from_aval_bval(
@@ -5226,6 +6066,19 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
                 outcome = threads_[index].alive ? Boundary::advance
                                                 : Boundary::killed;
             }
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            // An invocation of a program that may suspend the thread (gate
+            // BF P1); another runs as the thread's step.
+            if (subprogram_suspends(op.callee)) {
+                outcome = invoke_boundary(index, pc, op);
+                suspend_point = outcome == Boundary::wait_invocation;
+            }
+        } else if constexpr (std::is_same_v<T, ReturnSubprogram>) {
+            // The end of a shared subprogram program's activation: its
+            // thread ends, and invoke_subprogram copies the results back.
+            suspend_point = true;
+            subprogram_returned_ = true;
+            outcome = Boundary::finish;
         } else if constexpr (std::is_same_v<T, Halt>) {
             suspend_point = true;
             outcome = Boundary::finish;
@@ -5693,6 +6546,11 @@ void Interpreter::Impl::StaticKernel::debug_write_saved_register(
     const auto found = std::ranges::find_if(members_, [&](const Member& member) {
         return member.process == process;
     });
+    if (found != members_.end()) {
+        // The frames below are read and written in the body and the
+        // threads' stacks alike.
+        spill_resident_stack(static_cast<std::uint32_t>(found - members_.begin()));
+    }
     if (found == members_.end()) {
         throw std::logic_error { "debug process is not a kernel member" };
     }
@@ -5994,14 +6852,27 @@ void Interpreter::Impl::StaticKernel::debug_write_string_register(
 
 void Interpreter::Impl::StaticKernel::run_thread(const std::uint32_t index)
 {
+    // A program thread with a parked activation runs on that activation's
+    // state (gate BF P1).
+    if (threads_[index].parked_activation != no_slot && !threads_[index].suspended) {
+        resume_parked_activation(index);
+        return;
+    }
+    run_thread_body(index);
+}
+
+void Interpreter::Impl::StaticKernel::run_thread_body(const std::uint32_t index)
+{
     if (threads_[index].suspended) {
         // A suspended process holds the wake until it is resumed (IEEE
         // 1800-2023 9.7), as the reference's execute does.
         threads_[index].suspended_wake = true;
         return;
     }
+    // (A program thread resuming is part of the invoking process.)
     if (debug_points_ && impl_.execution_point_hook
-        && std::exchange(threads_[index].entered, true)) {
+        && std::exchange(threads_[index].entered, true)
+        && members_[threads_[index].member].subprogram == no_slot) {
         notify_thread(index, ExecutionPointKind::thread_enter);
     }
     if (observe_pending_) [[unlikely]] {
@@ -6171,13 +7042,19 @@ void Interpreter::Impl::StaticKernel::run_thread(const std::uint32_t index)
         std::swap(member.saved_array_marks, thread.saved_array_marks);
         thread.pc = resume;
     };
+    // An invoked program halted (invoke_subprogram): the thread ends at
+    // the invocation.
+    try {
     for (;;) {
         if (pc >= size) {
             park(pc);
             fail(member_index, pc, "behavioral thread left its operation stream");
         }
         auto outcome = Boundary::none;
-        if (member.compiled && !member.generic_mode) {
+        if (threads_[index].awaited_activation != no_slot) {
+            // Back at the invocation whose activation it waited for.
+            outcome = behavioral_boundary(index, pc);
+        } else if (member.compiled && !member.generic_mode) {
             const auto stopped_at = run_behavioral_compiled(index, pc);
             if (!stopped_at) {
                 // Deoptimized: the member continues on the reference
@@ -6256,7 +7133,17 @@ void Interpreter::Impl::StaticKernel::run_thread(const std::uint32_t index)
             park(pc);
             release_thread(index);
             return;
+        case Boundary::wait_invocation:
+            // It resumes at the invocation (invoke_boundary).
+            flush_debug_writes();
+            park(pc);
+            return;
         }
+    }
+    } catch (const SubprogramHalted&) {
+        flush_debug_writes();
+        park(pc);
+        finish_thread(index);
     }
 }
 
@@ -6269,8 +7156,14 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
     auto& thread = threads_[index];
     // The body's call stack (its depth word in the register file, the
     // return targets in its growable store) holds the running thread's
-    // return targets.
-    if (body.call_stack_base != 0U) {
+    // return targets. A thread that ran the body last finds them there
+    // (Thread::stack_resident); another thread's go back to it first.
+    if (body.call_stack_base != 0U && thread.stack_resident
+        && member.resident_thread == index) {
+        thread.stack_resident = false;
+        member.resident_thread = no_slot;
+    } else if (body.call_stack_base != 0U) {
+        spill_resident_stack(member_index);
         const auto base = body.call_stack_base;
         body.registers[base] = { thread.stack.empty() ? 0U : thread.stack.front().a, 0U };
         if (thread.stack.size() > 1U) {
@@ -6362,6 +7255,14 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
             run_native(member.native, body, member_index);
         } else {
             executed_steps_ = 0U;
+            // The operation tier reads the time step and the arena through
+            // sva_table_ as generated code does (bind_write_marks refreshes
+            // it for a native frame): a thread resuming outside a batch
+            // step (a later region's hosted list) would read the step it
+            // was last refreshed at. Worker lanes only read it.
+            if (sva_table_used_ && worker_lane_ == nullptr) {
+                refresh_sva_table();
+            }
             try {
                 execute_body(body, member_index);
             } catch (const KernelDeopt&) {
@@ -6440,22 +7341,48 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
             *verify_before);
     }
     if (body.call_stack_base != 0U) {
-        const auto base = body.call_stack_base;
-        const auto depth = body.registers[base].a;
-        const auto pairs = body.frame_stack_base != 0U
-            ? body.registers[body.frame_stack_base].a : 0U;
-        thread.stack.assign(1U + depth + pairs, { });
-        thread.stack[0] = { depth, pairs };
-        for (std::size_t entry = 0U; entry < depth; ++entry) {
-            thread.stack[1U + entry] = { body.call_entries.entries[entry], 0U };
-        }
-        for (std::uint64_t pair = 0U; pair < pairs; ++pair) {
-            thread.stack[1U + depth + pair]
-                = { body.frame_entries.entries[2U * pair],
-                      body.frame_entries.entries[2U * pair + 1U] };
-        }
+        // The thread table may have grown while the body ran (a thread an
+        // invoked subprogram program ran on, invoke_subprogram).
+        auto& stack = threads_[index].stack;
+        // They stay in the body until another thread runs it or something
+        // reads the thread's stack (spill_resident_stack).
+        stack.clear();
+        threads_[index].stack_resident = true;
+        members_[member_index].resident_thread = index;
     }
     return behavioral_suspended_;
+}
+
+void Interpreter::Impl::StaticKernel::spill_resident_stack(
+    const std::uint32_t member_index)
+{
+    auto& member = members_[member_index];
+    const auto index = std::exchange(member.resident_thread, no_slot);
+    if (index == no_slot || index >= threads_.size()
+        || !threads_[index].stack_resident) {
+        return;
+    }
+    auto& thread = threads_[index];
+    thread.stack_resident = false;
+    if (!member.compiled || member.compiled->call_stack_base == 0U) {
+        thread.stack.clear();
+        return;
+    }
+    const auto& body = *member.compiled;
+    auto& stack = thread.stack;
+    const auto depth = body.registers[body.call_stack_base].a;
+    const auto pairs = body.frame_stack_base != 0U
+        ? body.registers[body.frame_stack_base].a : 0U;
+    stack.assign(1U + depth + pairs, { });
+    stack[0] = { depth, pairs };
+    for (std::size_t entry = 0U; entry < depth; ++entry) {
+        stack[1U + entry] = { body.call_entries.entries[entry], 0U };
+    }
+    for (std::uint64_t pair = 0U; pair < pairs; ++pair) {
+        stack[1U + depth + pair]
+            = { body.frame_entries.entries[2U * pair],
+                  body.frame_entries.entries[2U * pair + 1U] };
+    }
 }
 
 const char* Interpreter::Impl::StaticKernel::verify_thread_skip_reason(
@@ -6766,7 +7693,7 @@ Interpreter::Impl::StaticKernel::verify_live_registers(const std::uint32_t membe
     std::vector<std::uint32_t> return_targets;
     for (std::size_t pc = 0U; pc < operations; ++pc) {
         std::optional<RegisterId> ignored;
-        static_kernel_compiled_detail::operation_registers(
+        static_kernel_compiled_detail::complete_operation_registers(
             member.operations()[pc], reads[pc], ignored);
         static_kernel_compiled_detail::operation_written_registers(
             member.operations()[pc], writes[pc]);
@@ -7394,6 +8321,20 @@ void Interpreter::Impl::StaticKernel::export_compiled_frames(
         }
         if (stored < storage.size() && storage[stored].identity == identity) {
             auto& part = storage[stored++];
+            // Registers the body holds as reference values (frame_wide):
+            // the part saved them, in the order of the push's register list.
+            std::size_t next = 0U;
+            for (std::size_t item = 0U; item < part.ids.size(); ++item) {
+                while (next < frame.ids.size() && frame.ids[next] != part.ids[item]) {
+                    ++next;
+                }
+                if (next == frame.ids.size()) {
+                    throw std::logic_error {
+                        "automatic callable frame storage does not match the compiled frames"
+                    };
+                }
+                frame.values[next] = std::move(part.values[item]);
+            }
             frame.depth = part.depth;
             frame.string_ids = std::move(part.string_ids);
             frame.strings = std::move(part.strings);
@@ -7554,7 +8495,9 @@ void Interpreter::Impl::StaticKernel::keep_frame_results(
 }
 
 void Interpreter::Impl::StaticKernel::frame_storage(
-    const std::uint32_t member_index, const std::uint32_t pc, const bool push)
+    const std::uint32_t member_index, const std::uint32_t pc, const bool push,
+    CompiledBody* const instance, const CompiledBody* const program,
+    const std::uint32_t save)
 {
     // The runtime's part of a compiled recursive callable's frame
     // (KOp::frame_push and frame_pop sub 1): the frame's registers are on
@@ -7582,6 +8525,26 @@ void Interpreter::Impl::StaticKernel::frame_storage(
         frame.identity = op->identity;
         frame.depth = running_call_depth(member);
         save_frame_storage(member_index, pc, *op, frame);
+        // Registers wider than the frame stack's words that the compiled
+        // body holds as reference values (a run-time-width value).
+        if (instance != nullptr && program != nullptr && save < program->frame_saves.size()) {
+            const auto& entry = program->frame_saves[save];
+            for (auto at = entry.wide_begin; at < entry.wide_end; ++at) {
+                // A register the call's result keeps is not restored, as
+                // the frame items leave it out (compile_member).
+                if ((program->frame_wide[at] & 0x80000000U) != 0U) {
+                    continue;
+                }
+                const auto index = program->frame_wide[at];
+                if (index < instance->wide_registers.size()) {
+                    frame.ids.push_back(index);
+                    frame.values.push_back(instance->wide_registers[index]);
+                    frame.bytes += sizeof(PackedLogic4)
+                        + frame.values.back().aval_words().size_bytes()
+                        + frame.values.back().bval_words().size_bytes();
+                }
+            }
+        }
         push_frame(member_index, pc, std::move(frame));
         return;
     }
@@ -7593,8 +8556,15 @@ void Interpreter::Impl::StaticKernel::frame_storage(
         restore_private_arrays(member_index, pc, *op);
     }
     FrameResults kept;
-    (void)pop_frame(member_index, pc, *op, kept);
+    auto frame = pop_frame(member_index, pc, *op, kept);
     keep_frame_results(member_index, pc, *op, kept);
+    if (instance != nullptr) {
+        for (std::size_t item = 0U; item < frame.ids.size(); ++item) {
+            if (frame.ids[item] < instance->wide_registers.size()) {
+                instance->wide_registers[frame.ids[item]] = std::move(frame.values[item]);
+            }
+        }
+    }
 }
 
 bool Interpreter::Impl::StaticKernel::saves_compiled_registers(

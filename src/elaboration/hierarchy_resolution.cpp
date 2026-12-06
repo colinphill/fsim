@@ -1881,6 +1881,38 @@ void HierarchyBuilder::finish()
                   << " lowered_cpu_ns="
                   << concurrent_template_lower_cpu_ns_
                   << '\n';
+        static constexpr std::array<std::string_view,
+            static_cast<std::size_t>(TemplateCensusReason::count)>
+            reason_names {
+                "lookup_no_entry", "lookup_none",
+                "lookup_invocation_identity", "lookup_exact_overlay",
+                "lookup_scalar_actuals", "lookup_key_other", "lookup_formals",
+                "lookup_replay", "lookup_advance_invocation",
+                "store_not_lowered", "store_diagnostics",
+                "store_generated_processes", "store_instance_path",
+                "store_string_registers", "store_startup_container_objects",
+                "store_trigger_regions", "store_invocation_identity",
+                "store_process_shape", "store_formals",
+                "store_formals_operation",
+                "store_instance_subprogram_invocation",
+            };
+        for (std::size_t kind = 0U; kind < 2U; ++kind) {
+            for (std::size_t reason = 0U; reason < reason_names.size();
+                 ++reason) {
+                const auto count = template_reason_counts_[kind][reason];
+                if (count != 0U) {
+                    std::cerr << "fsim-profile: vhdl-template-reason "
+                              << (kind != 0U ? "process:" : "concurrent:")
+                              << reason_names[reason] << ' ' << count
+                              << '\n';
+                }
+            }
+        }
+        for (const auto& [key, entry] : template_refused_operations_) {
+            std::cerr << "fsim-profile: vhdl-template-refused-operation "
+                      << (std::get<0>(key) ? "process:" : "concurrent:")
+                      << entry.first << ' ' << entry.second << '\n';
+        }
         std::cerr << "fsim-profile: vhdl-process-template"
                   << " occurrences=" << vhdl_process_template_occurrences_
                   << " lowerer_calls=" << vhdl_process_lower_requests_

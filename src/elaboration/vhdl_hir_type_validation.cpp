@@ -2609,6 +2609,33 @@ private:
         }
     }
 
+    // IEEE 1076-2008 5.6.2: whether a subtype is of an access type or has
+    // a subelement of an access type.
+    bool access_or_access_subelement(const SubtypeIndication& subtype) const
+    {
+        const auto* definition = root_definition(subtype);
+        if (definition == nullptr) {
+            return false;
+        }
+        switch (definition->form) {
+        case TypeForm::access:
+            return true;
+        case TypeForm::array:
+            return definition->element_subtype
+                && support::with_stack([&] {
+                       return access_or_access_subelement(*definition->element_subtype);
+                   });
+        case TypeForm::record:
+            return std::ranges::any_of(definition->record_elements,
+                [&](const semantic::vhdl::RecordElement& element) {
+                    return support::with_stack(
+                        [&] { return access_or_access_subelement(element.subtype); });
+                });
+        default:
+            return false;
+        }
+    }
+
     // Whether a subtype indication names the return identifier of a
     // function (IEEE 1076-2019 4.2.1): the identifier denotes the subtype
     // the call's context constrains, so it is not unconstrained here.
@@ -2832,6 +2859,46 @@ private:
                 "the element of a VHDL file type cannot be a file, access or "
                 "protected type, or contain one",
                 type.source);
+        }
+        // IEEE 1076-2008 5.6.2 (1076-2000/2002 3.5.1): a formal parameter of
+        // a method, a subprogram declared in a protected type declaration, is
+        // neither of an access or file type nor has an access subelement, and
+        // a function method does not return one. A subprogram declared only
+        // in the protected type body is not a method; a parameter of a
+        // protected type is allowed. VHDL-2019 lifts the rule (5.6.2).
+        if (type.form == TypeForm::protected_type
+            && architecture_.standard < std::string_view { "2019" }) {
+            for (const auto member_id : type.protected_members) {
+                const auto member = specialization_.find_declaration(member_id);
+                if (!member || member->vhdl == nullptr || !member->vhdl->callable) {
+                    continue;
+                }
+                const auto& method = *member->vhdl->callable;
+                for (const auto formal_id : method.formals) {
+                    const auto formal = specialization_.find_declaration(formal_id);
+                    if (!formal || formal->vhdl == nullptr || !formal->vhdl->subtype) {
+                        continue;
+                    }
+                    const auto* const root = root_definition(*formal->vhdl->subtype);
+                    if ((root != nullptr && root->form == TypeForm::file)
+                        || access_or_access_subelement(*formal->vhdl->subtype)) {
+                        report("FSIM-ELAB-VHPROTECTED-026",
+                            "formal parameter '" + formal->vhdl->name
+                                + "' of protected method '" + member->vhdl->name
+                                + "' is of an access or file type or has an "
+                                  "access subelement; VHDL-2019 allows it",
+                            formal->vhdl->source);
+                    }
+                }
+                if (method.return_type
+                    && access_or_access_subelement(*method.return_type)) {
+                    report("FSIM-ELAB-VHPROTECTED-026",
+                        "protected function method '" + member->vhdl->name
+                            + "' returns an access type or a type with an access "
+                              "subelement; VHDL-2019 allows it",
+                        member->vhdl->source);
+                }
+            }
         }
         // The bound types of a range (5.2.1, 5.2.3.1, 5.2.5.1, 5.3.2.2) are
         // typing's decision (FSIM-VHDL-RANGE-001, FSIM-VHDL-TYPE-001/002;
@@ -5756,6 +5823,63 @@ private:
         return !composite(id) && std::ranges::none_of(expression.operands, composite);
     }
 
+    // Whether the object a name denotes is a locally static primary (IEEE
+    // 1076-2008 9.4.2 b, d; 1993 7.4.1 b, c): a constant initialized with a
+    // locally static expression, or an alias whose aliased name is a
+    // locally static primary. An element or slice alias keeps its aliased
+    // name as its expression; a simple alias names its object. `scope` is
+    // that of the name referencing the object.
+    bool locally_static_object(const semantic::vhdl::Declaration& stored,
+        const semantic::ScopeId scope,
+        std::unordered_set<std::uint32_t>& active_expressions,
+        std::unordered_set<std::uint32_t>& active_declarations,
+        const std::size_t depth) const
+    {
+        using Form = semantic::vhdl::DeclarationForm;
+        if (stored.form == Form::alias && stored.alias_target
+            && stored.alias_target->selected && !stored.alias_signature) {
+            if (stored.initializer) {
+                return support::with_stack([&] {
+                    return locally_static_expression(*stored.initializer,
+                        active_expressions, active_declarations, depth + 1U);
+                });
+            }
+            const auto target_id = *stored.alias_target->selected;
+            if (!active_declarations.insert(target_id.value()).second) {
+                return false;
+            }
+            const auto target = specialization_.find_declaration(target_id);
+            const bool result = target && target->vhdl != nullptr
+                && support::with_stack([&] {
+                       return locally_static_object(*target->vhdl, scope,
+                           active_expressions, active_declarations,
+                           depth + 1U);
+                   });
+            active_declarations.erase(target_id.value());
+            return result;
+        }
+        if (stored.form != Form::constant || stored.deferred
+            || !stored.initializer || !stored.subtype) {
+            return false;
+        }
+        const auto& scopes = specialization_.design().semantics.scopes();
+        if (stored.scope.valid() && stored.scope.value() < scopes.size()
+            && scopes[stored.scope.value()].role
+                == semantic::ScopeRole::loop_parameters) {
+            return false;
+        }
+        // IEEE 1076-1993 7.4.1 b) (2002 7.4.1 b): a constant initialized
+        // with a locally static expression, whatever its subtype (2008
+        // 9.4.2 b adds the subtype).
+        return (!ieee_operations_locally_static(scope)
+                   || support::with_stack([&] { return locally_static_subtype(
+                       *stored.subtype, stored.scope, active_expressions,
+                       active_declarations, depth + 1U); }))
+            && support::with_stack([&] { return locally_static_expression(
+                *stored.initializer, active_expressions, active_declarations,
+                depth + 1U); });
+    }
+
     bool locally_static_expression(
         const semantic::ExpressionId id,
         std::unordered_set<std::uint32_t>& active_expressions,
@@ -5881,20 +6005,9 @@ private:
                             || stored.form == Form::type
                             || stored.form == Form::subtype;
                     }
-                } else if (stored.form == Form::constant
-                    && !stored.deferred && stored.initializer
-                    && stored.subtype) {
-                    // IEEE 1076-1993 7.4.1 b) (2002 7.4.1 b): a constant
-                    // initialized with a locally static expression,
-                    // whatever its subtype (2008 9.4.2 b adds the subtype).
-                    result = (!ieee_operations_locally_static(expression.scope)
-                                 || support::with_stack([&] { return locally_static_subtype(
-                                     *stored.subtype, stored.scope,
-                                     active_expressions, active_declarations,
-                                     depth + 1U); }))
-                        && support::with_stack([&] { return locally_static_expression(
-                            *stored.initializer, active_expressions,
-                            active_declarations, depth + 1U); });
+                } else {
+                    result = locally_static_object(stored, expression.scope,
+                        active_expressions, active_declarations, depth);
                 }
             }
             active_declarations.erase(declaration_id->value());
@@ -12464,6 +12577,13 @@ private:
                 base->selectors.clear();
             }
         }
+        // STRING has no retained array definition (its profile has no
+        // dimensions): an index into or a slice of a STRING element is
+        // outside this selection model, as for an indexed STRING element
+        // below; its bounds are checked when the selection executes (8.5).
+        if (profile(base->subtype).kind == ProfileKind::string) {
+            return std::nullopt;
+        }
         if (value.kind == semantic::vhdl::ExpressionKind::slice) {
             base->selectors.push_back(id);
             base->slice_result = true;
@@ -13191,13 +13311,10 @@ private:
                 }
                 const auto& value = *expression->vhdl;
                 // A conditional expression (2019 9.3.x) or conditional
-                // variable assignment value (10.6.3; the parser's `?:`
-                // node: condition, then the alternatives): only the first
-                // condition is certainly evaluated.
+                // variable assignment value (10.6.3: condition, then the
+                // alternatives): only the first condition is certainly
+                // evaluated.
                 if (value.kind == Kind::conditional) {
-                    continue;
-                }
-                if (value.kind == Kind::call && value.text == "?:") {
                     if (!value.operands.empty()) {
                         add(value.operands.front());
                     }
@@ -13938,7 +14055,15 @@ private:
                     && target->vhdl->referenced_name->selected) {
                     const auto declaration = specialization_.find_declaration(
                         *target->vhdl->referenced_name->selected);
-                    if (declaration && declaration->vhdl != nullptr
+                    // A name that selects elements of the object (`r.f`,
+                    // 8.3: Name::selected_parts) has the selected element's
+                    // subtype, the aggregate's context (9.3.3.1), not the
+                    // object's.
+                    if (target->vhdl->referenced_name->selected_parts != 0U) {
+                        if (const auto element = expression_subtype(*statement.target)) {
+                            validate_aggregate(*statement.value, *element);
+                        }
+                    } else if (declaration && declaration->vhdl != nullptr
                         && declaration->vhdl->subtype) {
                         validate_aggregate(*statement.value, *declaration->vhdl->subtype);
                     }
@@ -14284,6 +14409,15 @@ private:
                         }
                     }
                 }
+            }
+            // The selector of a name typing decided is a slice
+            // (`a(r'RANGE)`) is its discrete range (8.5).
+            if (expression.kind == semantic::vhdl::ExpressionKind::index
+                && expression.interpretation
+                    == semantic::vhdl::Interpretation::slice
+                && expression.operands.size() == 2U) {
+                discrete_range_attributes.insert(
+                    expression.operands[1].value());
             }
             const auto selection = array_selection(expression.id);
             if (!selection || selection->invalid_index_group

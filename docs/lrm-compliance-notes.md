@@ -2136,7 +2136,7 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
 - An index of a null array (`v : bit_vector(5 to 2)`, `v(i)`) fails its
   index check when the name is evaluated: no value belongs to a null range
   (5.2.1, 5.3.2.2, 8.4). A dynamic index is a run-time failure ("VHDL
-  integer subtype range check failed"); it used to be FSIM-ELAB-HIR-001.
+  index is outside the index range of its prefix", Q-BF-10 wording); it used to be FSIM-ELAB-HIR-001.
   The dynamic index check of an array dimension now tests LOW to HIGH by
   the range's direction instead of the bounds' minimum and maximum, which
   accepted 3 for the null range 5 to 2. Vivado xsim 2025.2.1 rejects every
@@ -2281,7 +2281,7 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
   0 to 3) and for a slice of a STRING held as text (`s(j to j + 1)` with
   j = 0 of string(1 to 5)). The first used to read the element, the second
   to give the characters inside the range. Run-time errors now ("VHDL
-  integer subtype range check failed", "VHDL slice bounds lie outside the
+  value outside of the INTEGER subtype range L to H (value V)", "VHDL slice bounds lie outside the
   index range of its prefix"); xsim 2025.2.1 reports the same errors at
   run time (fixtures runtime_errors/m40_slice_element_prefix_bounds,
   m40_access_slice_element_bounds, m40_string_slice_bounds).
@@ -3426,7 +3426,7 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
   vhdl_positional_aggregate_long_initializer_20261128).
 - A slice with bounds known only at run time and another length than its
   target (`w := v(n downto 0)`, n = 5, w 4 elements; 8.5, 10.6.2.1) fails
-  with "VHDL value length does not match the length of its target" when the
+  with "VHDL array length does not match its target's length" when the
   statement runs; it used to fail with "VHDL integer subtype range check
   failed". n is no static expression (9.4), so the error stays a run-time
   one (owner rule V69 option B); xsim 2025.2.1 reports it at elaboration
@@ -4473,3 +4473,386 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
 - An untyped assignment pattern takes its type only from an assignment-like context (10.9). As an operand of `==`, `!=`, `===`, `!==`, `==?` or `!=?` it is FSIM-SV-SEM-486, reported by the parser.
   - Before, elaboration typed it from the other operand in some forms and rejected it in others (SVTYPE-005, HIR-001).
   - xsim runs all three comparisons in the fixture. Recorded as X-BE-R5-APEQ.
+
+## UVVM as VHDL-2008: conditional variable assignments, type aliases, legacy shared variables (gate BF round R1)
+
+- **Conditional variable assignment without a final `else`** (IEEE 1076-2008 10.6.3;
+  1076-2019 9.1 `conditional_or_unaffected_expression`). `v := x when c;` is legal: its
+  equivalent `if` statement has no `else` part. A conditional variable assignment with an
+  `unaffected` alternative, written or implied, is held as that equivalent `if` chain.
+  The target is evaluated and assigned only in an arm that assigns: an index or impure
+  function of the target is not evaluated when no condition holds. The chain is one
+  statement: VHPI reports a single `vhpiVarAssignStmtK` (lhs and rhs from the first
+  assigning arm), and coverage treats it as one conditional-assignment chain (owner 12-04).
+  Fixture `bf_uvvm_cond_var_no_else`; Vivado xsim 2025.2.1 instead rejects an out-of-range
+  index of the never-executed assignment at static elaboration.
+- **Protected-type methods** (1076-2008 5.6.2): before VHDL-2019, a method's formal of an
+  access or file type, or with an access subelement, and a function method returning such a
+  type, are `FSIM-ELAB-VHPROTECTED-026`. This is checked on the resolved types at analysis,
+  not by spelling. A formal of the protected type itself is legal. A protected type body
+  declares no name (5.6.3): inside the body the type's name denotes the protected type.
+- **Type aliases** (6.6.3 c), d), e)): whether `alias T is name;` names a type is decided
+  by name analysis, for a type declared in any library unit. A nonobject alias of an
+  enumeration or physical type (or subtype) implicitly declares an alias of each literal or
+  unit and of each predefined operation of the type. This applies whether the alias's
+  package is analyzed earlier or in the same compile. nvc 1.23.1 omits the unit aliases;
+  xsim omits the unit and operation aliases.
+- **Same named entity through two use clauses** (12.3, 12.4 c)): potentially visible
+  non-overloadable declarations with one designator that all denote the same named entity
+  (a declaration and whole-entity aliases of it) are made directly visible as that entity.
+  Different entities stay `FSIM-VHDL-NAME-002` (owner 12-04; xsim agrees, nvc agrees for
+  types but not for object aliases).
+- **Element targets**: `r.f := (others => x)` takes the element's subtype as the
+  aggregate's context (9.3.3.1), and a slice of an indexed STRING element
+  (`a(i)(1 to n) := s`) is checked when it executes (8.5).
+- **Legacy unprotected shared variables**: under
+  `--vhdl-compatibility legacy-unprotected-shared-variable` (still a strict error by
+  default, owner 12-04), such a variable keeps the VHDL-1993 rules for reads during
+  elaboration. 1076-1993 12.3 has no shared-variable rule, so a declarative item may read its
+  initial value. Protected shared variables keep `FSIM-VHDL-ELAB-001` (2008 14.4.1).
+
+## UVVM as VHDL-2008: elaboration-time evaluation and run-time STRING shapes (gate BF round R1, continued)
+
+- **Package objects are elaborated before their users, whatever the library order**
+  (IEEE 1076-2008 14.2, 14.4.2.5). A package's signals and shared variables (protected
+  objects included) are materialized when first named, also while another package's
+  signal initializer is being evaluated. Before, they were materialized in library and unit
+  order, so `uvvm_util`'s objects were missing while `bitvis_vip_*` packages elaborated.
+  An initializer may call a function that names a protected method in a branch it does not
+  take; 14.4.1 forbids only evaluating such a call. Fixtures
+  `bf_uvvm_protected_package_object_order`, `bf_uvvm_shared_variable_package_order`
+  (legacy switch), `bf_uvvm_shared_default_parameter_init`.
+- **Signal initializers of STRING and record values computed by functions** (14.4.2.5),
+  including a STRING held as text and an enumeration literal actual. Fixtures
+  `bf_uvvm_signal_init_string_function`, `bf_uvvm_string_function_enum_formal`.
+- **`(others => c)` with run-time bounds** (9.3.3.3): the context's run-time index range
+  sizes the aggregate (`bf_uvvm_string_others_runtime_bounds`).
+- **STD.TEXTIO JUSTIFY with run-time SIDE or FIELD** (16.4)
+  (`bf_uvvm_textio_justify_runtime`).
+- **TO_STRING (VALUE: TIME; UNIT: TIME) and WRITE of a TIME** (5.2.6, 16.4): the unit is
+  the TIME unit whose value UNIT has, so a constant (`C_LOG_TIME_BASE := ns`) or any equal
+  value (`1000 fs` is PS) selects it. Vivado xsim 2025.2.1 ignores UNIT and writes in its
+  resolution; nvc agrees with fsim (`bf_uvvm_time_to_string_constant_unit`).
+- **MINIMUM/MAXIMUM of a STD.STANDARD scalar type as a loop bound** (5.2.6, 10.10)
+  (`bf_uvvm_loop_bound_minimum_length`).
+- **`'LENGTH` of an unconstrained STRING formal as an actual** (4.2.2.3, 16.2.3): the
+  attribute reads the run-time length of the formal's actual, also as an actual of a call
+  whose STRING result is assigned (`v := pad_string(x, ' ', v'length)`)
+  (`bf_uvvm_string_runtime_length_argument`).
+- **Elements of designated records with unconstrained elements are written in place**
+  (IEEE 1076-2008 8.3, 5.3.3, 10.6.2.1). In `p.element_data.alert_stop_limit(level) := 3`,
+  `element_data` is a record that has an unconstrained STRING element. The target is
+  now written into the statically laid-out element of the designated object. Before,
+  only reads of such parts were supported.
+- **An element of a designated object can be an `out` or `inout` variable actual**
+  (6.5.7.1, 8.3, 4.2.2.2). The value the formal leaves is copied back into the designated
+  object, as in `propagate_hierarchy_level(node_ptr.next_sibling)`. Before, the copy-out
+  had no path for such a part and the call could not be lowered.
+- **A protected method is completed by its body wherever the body is** (5.6.2, 5.6.3,
+  4.10, 12.3). An unprefixed call written in the protected type body before the called
+  method's own subprogram body denotes the method's declaration. It now resolves to the
+  conforming subprogram body of the protected type body, which may be in another library
+  unit (a package body) than the declaration. Before, the call had no matching overload
+  (FSIM-ELAB-VHOVER-005).
+- **A selected element of an element of a designated object has the element's subtype**
+  (8.1, 8.3). `p.parent.parent` selects from the object `p.parent` designates, so it is
+  compared with `null` by its access type's predefined equality (9.2.3). Before, when the
+  designated record had an unconstrained element, the name had no subtype and the
+  comparison was rejected (FSIM-ELAB-VHACCESS-019).
+- **TIME is written in a UNIT known only at run time** (16.4, 5.2.6). `write(l, value,
+  right, 0, u)` and `to_string(value, u)` with `u := get_time_unit(value)` select the unit
+  of TIME whose value `u` has when the text is made. A value that is no unit of TIME is a
+  failure. Before, only a static UNIT was accepted (FSIM-ELAB-VHTEXTIO-010)
+  (`bf_uvvm_textio_write_time_runtime_unit`). Vivado xsim 2025.2.1 ignores UNIT in
+  TO_STRING.
+- **STD_MATCH of slices with run-time bounds** (16.8.5, 8.5). The 2008 NUMERIC_STD STD_MATCH
+  of two STD_ULOGIC_VECTOR slices whose lengths are known only at run time is evaluated
+  as the package body does: it warns and returns FALSE for a null argument or for unequal
+  lengths, and otherwise matches elementwise by MATCH_TABLE
+  (`bf_uvvm_std_match_runtime_slices`).
+- **Protected type private variables of a STRING subtype** (5.6.3, 6.4.2.4). They hold
+  their value as a string, as a STRING variable does. They are initialized from their
+  declaration (also from an aggregate such as `(1 to 4 => "?_SB", others => NUL)`), else
+  to NULs, and are read and assigned by the methods, including in a generic package
+  instance. Before, no STRING private variable could be read or assigned; the gap
+  predates gate BF (`bf_uvvm_protected_string_private_variable`).
+- **A STRING constant with a run-time initial value is computed once** (6.4.2.2, 14.4.2.5).
+  The value of `constant C : string(1 to l'length) := l.all;` in a subprogram is the
+  value of the initializer when the declaration is elaborated. Later changes to what the
+  initializer read (here `l := new string'(...)`) do not change it. Before, each read of
+  the constant evaluated the initializer again (`bf_uvvm_constant_string_elaborated_once`).
+- **A concatenation is a null array only when both operands are** (9.2.5). The null
+  test of a long `&` chain asks the two operands, not the shape of the whole chain.
+  Before, each level of the chain computed the width of its whole subtree twice, so
+  elaborating UVVM's `check_stable` log messages took over 18 minutes. It now takes 5
+  seconds. This changes elaboration time, not results.
+- **'LENGTH of an unconstrained NUMERIC_STD formal signal** (4.2.2.3, 6.5.6.3, 16.2.3,
+  16.8.1). A signal formal of type UNSIGNED or SIGNED takes the index range of its actual
+  signal, as a STD_LOGIC_VECTOR formal does. Before, `addr'length` of `signal addr : inout
+  unsigned` was rejected (FSIM-ELAB-VHARRAYATTR-001)
+  (`bf_uvvm_unsigned_signal_formal_length`).
+- **Signal formals of a record type with unconstrained elements** (4.2.2.3, 6.5.6.3,
+  5.3.3). The formal takes the element constraints of its actual, so `sif.wdata <= x"A5"`
+  in `procedure wd(signal sif : inout t_if)` drives the actual's WDATA element. Before,
+  the formal's elements had no widths, and the writes landed in other bits of the actual
+  (`bf_uvvm_record_signal_formal_elements`).
+- **A port associated by its subelements whose type mark is a subtype** (6.5.6.3,
+  6.5.7.1, 16.7). `port map(ei_in(0) => x)` for `ei_in : in std_logic_vector` gives the port
+  the index range 0 to 0. That range is in NATURAL, the index subtype of
+  STD_ULOGIC_VECTOR, of which STD_LOGIC_VECTOR is a subtype. Before, elaboration stopped
+  with an internal error (FSIM-CLI-0003) (`bf_uvvm_port_subelement_unconstrained`).
+- **A STRING element of a record that also has logic elements** (10.6.2.1, 4.2.2.2). The
+  element takes the value of a function call whose result length is known only at run
+  time, such as UVVM's `shared_vvc_cmd.proc_call := pad_string(proc_call, NUL,
+  shared_vvc_cmd.proc_call'length)`. Before, the assignment was rejected (unsupported
+  call expression) whenever the record also had a STD_LOGIC_VECTOR element
+  (`bf_uvvm_string_element_of_logic_record`).
+- **Allocators of INTEGER_VECTOR and of user array subtypes** (9.3.7, 16.3, 9.2.5).
+  `new t_null_integer_vector`, `new integer_vector(1 to 3)` and `new T` for a constrained
+  subtype T of an array of INTEGER create an object of that subtype. `new
+  integer_vector'(old.all & v)` creates one with the bounds of the concatenation. UVVM's
+  rand_pkg uses these forms. Before, only allocators of STRING and BIT_VECTOR were lowered
+  (`bf_uvvm_allocator_constrained_integer_vector`).
+- **A run-time slice of a shared variable's element** (10.6.2.1, 8.5, 6.4.2.4).
+  `shared_vvc_cmd.msg(1 to msg'length) := msg` assigns the value element by element and
+  checks its length when the statement runs. The variable is updated at once. Before, the
+  assignment was rejected for a shared variable (it passed for a process variable)
+  (`bf_uvvm_shared_record_string_runtime_slice`).
+- **A run-time-bounded variable assigned a run-time slice of an object of static length**
+  (10.6.2.1, 8.5). UVVM's `v_normalized_value := a_value(a_target'length - 1 downto 0)`,
+  with a static-length value and a target of run-time length. Before, it was rejected
+  (`bf_uvvm_runtime_slice_of_static_value`).
+- **An `others` aggregate assigned to a whole unconstrained formal or port is an error**
+  (9.3.3.3 e), FSIM-VHDL-SEM-132). `x <= (others => '1')` for `signal x : out
+  std_logic_vector` is rejected at analysis, as nvc rejects it. The target must be fully
+  constrained or a slice name: `x(x'range) <= (others => '1')` is legal
+  (`analysis_errors/bf_others_assignment_unconstrained_formal`,
+  `bf_others_assignment_constrained_target`). Before, fsim accepted it. Vivado xsim
+  2025.2.1 accepts it too.
+
+## UVVM as VHDL-2008: designated objects, run-time slices, range-attribute slices (gate BF round R1, continued)
+
+- **Allocators of a value whose length is known only at run time** (9.3.7, 9.2.5), for any
+  element type, including `new integer_vector'(old.all & v)` and the predefined
+  REAL_VECTOR and TIME_VECTOR (`new T` gives each element its type's 'LEFT, 6.4.2.3)
+  (`bf_uvvm_allocator_real_time_vector`).
+- **An object alias without a subtype indication is the aliased object** (6.6.2), also
+  through an alias of an alias: its value and its image are the object's (16.2.2)
+  (`bf_uvvm_image_of_object_alias`).
+- **A null array concatenated with an element** (9.2.5) is the one-element array of that
+  element, also as an element of an array aggregate (9.3.3.3) and with a REAL literal
+  element (`bf_uvvm_null_concat_aggregate_element`).
+- **A run-time slice target assigned a value of run-time length** (10.6.2.1, 8.5): the
+  lengths are checked when the statement runs, then the elements are assigned by
+  position. This holds for a slice of a member of a shared variable assigned a
+  concatenation (`bf_uvvm_runtime_slice_target_runtime_value`,
+  `bf_uvvm_shared_record_slice_of_concatenation`).
+- **Elements of designated objects** (8.1, 8.3, 8.4). An index of an implicitly
+  dereferenced record element has the designated subtype. A member of a record element of
+  a designated array (`p(1).min_value`, `p(0).inner.code`) is read and written in place. An
+  access value held by a member of an array element (`entries(idx).state.activity`) is a
+  prefix of an index or an attribute. A member or element is an access value only by its
+  own subtype (`bf_uvvm_heap_record_element_member`, `bf_uvvm_protected_record_access_member`,
+  `bf_uvvm_access_shaped_record_element_write`).
+- **IMPLICIT MAXIMUM/MINIMUM with an operand that fails to evaluate** is an ordinary
+  failure of the expression, no longer an internal error.
+- **TO_HSTRING and TO_OSTRING of an operand of run-time length** (16.7), directly and
+  through an alias with its own index range: the value is padded on the left to whole
+  digits, as the STD_LOGIC_1164 body does (`bf_uvvm_to_hstring_runtime_length`).
+- **Record ports constrained by the entity's generics** (6.5.6.2, 6.5.6.3, 14.3.2): the
+  element constraints are those the instance's generic map gives
+  (`bf_uvvm_port_record_generic_constraints`).
+- **A slice or index of a member of an element selected by a run-time index**
+  (`v(i).proc_call(1 to n)`, 8.3, 8.5) as a value and as a target, with static or run-time
+  bounds (`bf_uvvm_record_element_member_slice`).
+- **IS_X of an operand of run-time length** (16.7).
+- **Slices by a range attribute** (`a(r'RANGE)`, `a(r'REVERSE_RANGE)`, 8.5, 16.2.2): the
+  slice has the index range and direction the attribute denotes, as a value and as a
+  target, including a STRING target held as text (`bf_uvvm_range_attribute_slice`).
+- **Initial values of protected private variables that read earlier private variables**
+  (5.6.3, 14.4.2.5): `variable b : integer_vector(0 to N) := (others => a)` sees the value
+  `a` was just given.
+- **STANDARD array type marks after a context reference** (13.4, 16.3): `integer_vector`,
+  `bit_vector` and the other STD.STANDARD array types keep their identity when the unit
+  reaches STD.STANDARD through a context declaration analyzed in an earlier compile. The
+  identity comes from the analyzed declaration, not from the mark's spelling. Before,
+  `type p is access integer_vector` was rejected there
+  (`bf_context_reference_standard_arrays`).
+- **A STRING function result of run-time length as an element of a record aggregate**
+  (9.3.3.1, 10.6.2.1): `(source => pad_string(source, NUL, C_SB_SOURCE_WIDTH), ...)`
+  takes the call's characters, and their number is checked against the element's length
+  when the aggregate is evaluated. Before, the element was rejected (FSIM-ELAB-VHAGG-006)
+  (`bf_uvvm_string_call_record_aggregate`).
+- **A record element of an array element as an `out` or `inout` variable actual**
+  (4.2.2.2, 6.6.2, 8.3, 8.4): `bump(v(1).n)`, `bump(v(i).a)`, and
+  `disable(id, vvc_config.msg_id_panel)` with `alias vvc_config is shared_config(IDX)`. The
+  value the formal leaves is copied back to that element only. For a run-time index, the
+  index is evaluated and checked against the prefix's range at the call. Before, such a
+  call could not be lowered; the gap predates gate BF
+  (`bf_uvvm_indexed_element_member_copy_out`).
+- **A slice with run-time bounds of a record element as a target** (8.3, 8.5, 10.6.2.1),
+  such as `cov_bin.bin_vector(n to n + k - 1) := ...` for an `out` record formal
+  (`bf_uvvm_record_member_slice_copy`).
+- **An index outside its prefix's range is an error only when the name is evaluated**
+  (8.4). A subprogram called with the actual NO_ALERT may index an array whose range
+  starts at NOTE, as long as it does so only under `if l /= NO_ALERT`. This holds for an
+  element of any width, including through an access value (UVVM's
+  `v_current_ptr.element_data.alert_level_print(alert_level)`). If the index is evaluated,
+  it fails its index check when it runs. Before, a one-bit element of an object an access
+  value designates was rejected at elaboration; the gap predates gate BF
+  (`bf_uvvm_static_index_outside_range_unevaluated`).
+- **A scalar constant has the value of its initializer when the declaration is elaborated**
+  (6.4.2.2, 14.4.2.5). `constant C_INIT_VALUE : std_logic := target;` in UVVM's `gen_pulse`
+  (`target` is a signal formal) keeps the value `target` had at the call. Later
+  assignments to `target` do not change it, so `target <= C_INIT_VALUE` after the pulse
+  restores the old value. Before, a constant of an enumeration, logic or BOOLEAN type whose
+  initializer did not fold was evaluated again at each read. In irqc_demo_tb, the reset
+  pulse therefore never ended. The gap predates gate BF
+  (`bf_uvvm_scalar_constant_from_signal_formal`).
+- **A context declaration names no library as WORK** (13.3, FSIM-VHDL-PARSE-304). A
+  library clause in a context declaration may not define the logical name WORK. A use
+  clause or context reference in it may not have a selected name whose prefix is WORK.
+  The extended identifier `\work\` is another name (15.4.3). A design unit's own context
+  clause may still name WORK (13.2). nvc 1.23.1 and Vivado xsim 2025.2.1 reject such
+  context declarations too. Before, fsim accepted them; fsim's own test sources that used
+  them now place the packages and contexts in another library.
+- **A vector constant whose index range is a formal's range** (`constant C : std_logic_vector(target'range) :=
+  target;`, 16.2.3) takes that range's direction from the formal's actual (4.2.2.2). Before, the constant had folded
+  bounds but no direction, so it had no width and was evaluated again at each read, like the scalar case above
+  (`bf_uvvm_scalar_constant_from_signal_formal`).
+- **An unprefixed call of a sibling method from a subprogram declared in a protected method** runs on the object the
+  enclosing method runs on (5.6.2, 12.1). An example is UVVM generic_sb_pkg: `check_received` declares
+  `check_received_instance`, which calls `get_pending_count(instance_num)`. Before, the call found no object, and the
+  callee's read of a private variable failed to elaborate (sb_uart_sbi_demo_tb, the cr_fc and uart scoreboards). The
+  gap predates gate BF (`bf_uvvm_sibling_method_from_nested_subprogram`).
+  A subprogram declared in a method also reads and writes the object's private variables. Before, a write from such a
+  nested subprogram was lost when the method continued. The gap predates gate BF.
+- **A scalar constant whose value is set at elaboration is a local of its declared subtype** (6.4.2.2, 14.4.2.5). Its
+  readers read that local. Before, the constant from the entry above had no run-time binding in a subprogram.
+- **An array aggregate with an `others` choice may not be assigned to `p.all`** when the access type designates an array
+  subtype that is not fully constrained (9.3.3.3 e), FSIM-VHDL-SEM-132). The aggregate then has no index range. nvc
+  1.23.1 and Vivado xsim 2025.2.1 reject it too. Before, fsim accepted it
+  (`analysis_errors/k5_others_aggregate_unconstrained_dereference`). An access type that designates a constrained array
+  subtype is still accepted, as both checkers accept it (owner question Q-BF-02).
+- **An alias of an element of a multidimensional array denotes that element** (6.6.2, 8.4). Every name through the alias
+  is rewritten into the aliased name, as for an alias of an element of a one-dimensional array. An example is UVVM's
+  `alias vvc_config : t_vvc_config is shared_uart_vvc_config(GC_CHANNEL, GC_INSTANCE_IDX)`. Before, such an alias was not
+  rewritten: it was rejected as a variable actual, its element assignments failed to elaborate, and its element reads
+  gave 'U' (`bf_uvvm_alias_of_multidimensional_element`).
+- **A variable of an array subtype whose bounds are known only at run time has those bounds** (5.3.2.2, 14.4.2.5), also
+  when it has an initial value. The value is assigned with its length checked (10.6.2.1). An example is UVVM's
+  `variable v : std_logic_vector(config.num_data_bits - 1 downto 0) := ...`. Before, such a variable took the length of
+  its initial value but had no index range, so indexing it failed to elaborate
+  (`bf_uvvm_runtime_bounds_variable_initializer`).
+- **The reduction operators accept vectors whose length is known only at run time** (9.2.2, 16.7). This covers both
+  `xnor v` and `xnor(v)`. The elements are combined in turn, starting from the operator's identity, so a null vector gives
+  that identity. Before, such a vector was packed into a single bit, and the length check failed at run time (UVVM
+  uart_bfm_pkg `odd_parity`, sb_uart_sbi_demo_tb). Vivado xsim 2025.2.1 gives '0' for `and` of a null BIT_VECTOR, while
+  9.2.2 gives '1' (`bf_uvvm_reduction_of_runtime_length_vector`).
+
+## UVVM as VHDL-2008: values of run-time shape, copy back into parts, protected-object heaps (gate BF round R1, continued)
+
+- **A null value assigned to a variable whose bounds are known only at run time** (10.6.2.1): the value is evaluated, and
+  its length (zero) is checked against the target's when the statement runs. TO_BITVECTOR, TO_STDULOGICVECTOR and
+  TO_STDLOGICVECTOR of a null array, also through a qualified expression (9.3.5), give the null result after their
+  actuals are evaluated (16.7). Before, both failed to elaborate; the gaps predate gate BF
+  (`bf_uvvm_null_vector_conversion_and_assignment`).
+- **An element of a two-dimensional signal as a signal actual** (4.2.2.3, 8.4), written as a call-form name: the
+  formal denotes that element (`bf_uvvm_signal_actual_multidimensional_element`).
+- **Writes to a part of an element of a designated array of run-time bounds** (8.1, 8.4, 8.5): `p(i)(j) := v` and
+  `p(i).m(j) := v` update that part of the designated object. Before, such writes were lost or written into the access
+  value itself. This was a silent wrong result; the gap predates gate BF
+  (`bf_uvvm_heap_array_element_nested_part_write`).
+- **An `out` or `inout` formal whose actual is a slice of run-time length** (4.2.2.2, 8.5), and one whose actual is a
+  whole variable of run-time bounds or a slice of a part of an element of such a variable: the formal's value is copied
+  back element by element into that slice when the call returns (`bf_uvvm_out_formal_runtime_length_slice_actual`,
+  `bf_uvvm_runtime_bounds_whole_actual_and_element_slice`).
+- **A slice or element of a record element as an `out` or `inout` actual** (4.2.2.2, 6.6.2, 8.3): `f(v_cmd.data(4 downto
+  0))` copies back into those bits of that element only. Before, the copy back wrote the low bits of the whole record:
+  the element kept its value and other elements were overwritten. This was a silent wrong result; the gap predates
+  gate BF (`bf_uvvm_record_element_slice_actual_copy_back`).
+- **Array aggregates of run-time index range** (9.3.3.3). `(X'RANGE => e)` and `(X'REVERSE_RANGE => e)` take the index
+  range the attribute denotes. `(a to b => e)` with bounds known only when it is evaluated takes that range, as an
+  operand of `=` and `/=` and as a value assigned to a variable of run-time bounds. An aggregate with an `others` choice
+  and positional elements or named choices takes the target's index range: positions count from the target's left bound
+  in its direction. Before, `q = (1 to nn => true)` failed with a false length error, and a named aggregate initializing
+  a variable of run-time bounds failed to elaborate; the gaps predate gate BF
+  (`bf_uvvm_range_choice_aggregate_runtime_bounds`, `bf_uvvm_range_choice_aggregate_relation`,
+  `bf_uvvm_others_aggregate_runtime_bounds`). Vivado xsim 2025.2.1 reverses `(X'REVERSE_RANGE => e)` and aborts on the
+  relation fixture; nvc 1.23.1 agrees with fsim.
+- **A choice of an array aggregate that is not locally static, or a null range choice** (9.3.3.3), is legal only in an
+  aggregate with one element association that has one choice: `FSIM-ELAB-VHAGG-022`. Before, fsim accepted it when the
+  aggregate's context has run-time bounds (a static context already gave `FSIM-ELAB-DYNINDEX-002`). An `others` choice
+  is not held to the rule: nvc 1.23.1 and Vivado xsim 2025.2.1 accept `(n => '1', others => '0')`'s `others`. nvc 1.23.1
+  rejects variable and generic choices too; xsim accepts them
+  (`analysis_errors/aggregate_choice_not_locally_static`).
+- **The logical operators on arrays of run-time bounds** (9.2.2): AND, OR, NAND, NOR, XOR, XNOR and NOT combine the
+  elements by position, with the operands' lengths checked when they are evaluated
+  (`bf_uvvm_logical_operators_runtime_bounds`). STD_MATCH of STD_ULOGIC_VECTOR operands of run-time length uses the
+  NUMERIC_STD relation (16.8) (`bf_uvvm_std_match_runtime_slices`).
+- **The image of a slice with run-time bounds** (TO_STRING, 16.2.2, 16.7) of an object of static length, and of an element
+  of a designated array: the slice's elements. Before, it failed to elaborate (`bf_uvvm_runtime_slice_image`). Vivado
+  xsim 2025.2.1 reverses the slice's direction there; nvc 1.23.1 agrees with fsim.
+- **A conditional variable assignment** (10.6.3) **and a selected expression** (2019 9.3.x) are typed as their equivalent
+  forms: each value has the target's type (9.3.2), so `s := "abcd" when c else "ab" & "CD"` resolves its `&` to the
+  STRING concatenation. A value of STRING held as text is evaluated only in the arm the conditions choose. Before, the
+  front end represented both as an untyped call, and a value whose meaning needs the context type (a concatenation)
+  failed to elaborate; the gap predates gate BF (`bf_uvvm_conditional_value_string_slice`).
+- **Designated objects created inside a shared protected object's methods** (5.4, 5.6.2). An access value that a private
+  variable holds designates the same object for every process that calls the object's methods. The heap of each access
+  type that the private variables reach (directly, as elements, or through designated objects) belongs to the object.
+  It is read where a method starts and written back where the method ends or calls another subprogram, as the private
+  variables are. Before, each process had its own heap, so a process dereferencing a value another process allocated
+  failed with "null, stale, or foreign handle" (UVVM `ti_protected_types_pkg`, cr_fc and uart demos). A process that
+  also allocates values of the same access type outside the object's methods is not covered yet (owner question Q-BF-03)
+  (`bf_uvvm_protected_heap_shared_by_processes`; Vivado xsim 2025.2.1 fails it, nvc 1.23.1 agrees with fsim).
+- **A choice that is one simple name** (9.3.3.3). The rule above applies to it like any other choice of an array
+  aggregate. The front end leaves such a choice unmarked because it could name a record element, and the check had
+  skipped it, so `(n => '1', others => '0')` with `n` a variable was accepted. In an aggregate with run-time bounds, a
+  constant's name as a choice failed to elaborate (`bf_uvvm_others_aggregate_constant_choices`).
+- **An alias whose aliased name is a locally static primary is locally static** (9.4.2 d; 1993 7.4.1 c). A simple alias
+  follows the object it names, and an element or slice alias is checked through the name it aliases. Before, only the
+  globally static rule (9.4.3 f) knew aliases, so UVVM rand_pkg's `(C_MAX_LENGTH => '1', others => '0')` (an alias of
+  an adaptations_pkg constant) was rejected (`bf_uvvm_aggregate_alias_choice`). The same rule now also keeps a loop
+  parameter out, since it is no constant declared by a constant declaration.
+- **"*" of a physical value and a REAL, and "/" of a physical value by a REAL** (9.2.7): the value is
+  `Tp'Val(INTEGER(REAL(Tp'Pos(P)) * F))`, rounded to the nearest integer (9.3.6). fsim rounds a value exactly half way
+  away from zero, as nvc 1.23.1 does. Before, when the REAL was computed at run time, the physical operand's integer was
+  read as a REAL, and a negative product came out with only its sign bit set. UVVM clock_generator_vvc's jitter sum
+  made uart_vvc_demo_tb wait for a negative time. The gap predates gate BF (`bf_uvvm_real_times_physical`). Vivado xsim
+  2025.2.1 truncates toward zero (0.6 um gives 0 um); nvc 1.23.1 agrees with fsim.
+- **An allocator in a protected object's private variable's initial value** (5.6.2, 6.4.2.4) designates an object of
+  the object's heap. The private variables are initialized at the first method call, after the object's heaps are read.
+  Before, the initializer allocated into the method's own heap, which the heap read then replaced, so the first
+  dereference failed (UVVM rand_pkg `ran_incl => new t_null_range_int_vec`, cr_fc demo)
+  (`bf_uvvm_protected_private_allocator_init`).
+- **The INTEGER operand of a NUMERIC_STD operator with a vector** (16.8.5.3) is an INTEGER expression, computed at
+  INTEGER's width. The package body then converts its value to the operation's length (TO_SIGNED, TO_UNSIGNED).
+  Before, when the operation was wider than 64 bits, an operand that is an expression (`v * (i + 1)` with a 33-bit `v`,
+  `s + (-2)` with a 66-bit `s`) was computed at the operation's width and came out unknown. UVVM func_cov_pkg's
+  create_bin_range (cr_fc demo) hit it. The gap predates gate BF (`bf_uvvm_numeric_integer_expression_wide`).
+- **A function that completes other than by a return statement** (10.13) fails where its statements end:
+  `FSIM-RUN-CHECK` "VHDL function 'f' completed without executing a return statement", and the run ends. Before, the
+  call returned the result subtype's default value and the run went on. This was a silent wrong result; the gap
+  predates gate BF (`runtime_errors/bf_function_end_without_return`, F-BF-25). nvc 1.23.1 and Vivado xsim 2025.2.1
+  stop with an error.
+
+## Run-time check wording (Q-BF-10, owner 2026-12-05)
+
+Each run-time check reports one message whichever lowering emits it (static
+packed body, shaped/generic body, captured value): a length check is "VHDL
+array length N does not match its target's length" (N where the path knows
+it, IEEE 1076-2008 10.6.2.1, 14.7.3.4), an index check "VHDL index is outside
+the index range of its prefix" (8.4), an integer subtype check "VHDL value
+outside of the INTEGER subtype range L to H (value V)" (5.2.1, 14.7.3.4).
+LRM-neutral wording change; tests keyed on the old texts were updated.
+
+## Protected object writes in a recursive private procedure (gate BF)
+
+A private procedure of a protected body that calls itself (UVVM
+func_cov_pkg add_bins_recursive) updates the object's variables in every
+activation (IEEE 1076-2008 5.6.2): fsim lost the writes of the inner
+activations (the caller's automatic frame restore put back its cached copy of
+the member after the call). Fixed for every budget; fixture
+bf_vhdl_protected_recursive_member_write, values checked on nvc 1.23.1 and
+Vivado xsim 2025.2.1.

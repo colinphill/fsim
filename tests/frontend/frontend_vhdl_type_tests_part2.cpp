@@ -956,14 +956,14 @@ end architecture;
               expression.operands[0].text == "select_a" &&
               expression.operands[1].text == "a" &&
               expression.operands[2].text == "declaration_value" &&
-              case_declaration.kind == ExpressionKind::Call &&
-              case_declaration.text == "?:" &&
+              case_declaration.kind == ExpressionKind::Conditional &&
+              case_declaration.text == "when" &&
               case_declaration.operands[0].kind == ExpressionKind::Binary &&
               case_declaration.operands[0].text == "=" &&
               case_declaration.operands[1].text == "\"0011\"" &&
               case_declaration.operands[2].text == "\"1100\"" &&
-              case_expression.kind == ExpressionKind::Call &&
-              case_expression.text == "?:" &&
+              case_expression.kind == ExpressionKind::Conditional &&
+              case_expression.text == "when" &&
               case_expression.operands[0].kind == ExpressionKind::Binary &&
               case_expression.operands[0].text == "=" &&
               case_expression.operands[1].text == "a" &&

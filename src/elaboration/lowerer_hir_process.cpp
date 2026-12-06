@@ -2790,38 +2790,20 @@ bool Lowerer::initialize_hir_declarations(
                                             runtime::simir::
                                                 maximum_string_bytes),
                                     });
+                                // CHARACTER'LEFT (NUL) in each of the
+                                // extent's elements (6.4.2.3), built at its
+                                // length: no constant of the largest string.
                                 const auto extent32 = resize_register(
                                     raw_extent, 32U, false);
-                                const auto one32 = load_integer(
-                                    1, 32U, frontend::ValueDomain::Integer);
-                                const auto last = allocate_register(
-                                    32U, frontend::ValueDomain::Integer);
-                                process_.operations.emplace_back(
-                                    IntegerBinary {
-                                        IntegerBinaryOperator::subtract,
-                                        last,
-                                        extent32,
-                                        one32,
-                                    });
-                                const auto seed = allocate_string_register();
-                                process_.operations.emplace_back(
-                                    LoadStringConstant {
-                                        seed,
-                                        std::string(
-                                            runtime::simir::
-                                                maximum_string_bytes,
-                                            '\0'),
-                                    });
-                                const auto first32 = load_integer(
-                                    0, 32U, frontend::ValueDomain::Integer);
                                 StringMethod default_string;
                                 default_string.operation
-                                    = StringMethodOperator::substr;
-                                default_string.source = seed;
+                                    = StringMethodOperator::vhdl_string_fill;
+                                default_string.source = destination;
                                 default_string.string_destination
                                     = destination;
-                                default_string.first = first32;
-                                default_string.second = last;
+                                default_string.first = extent32;
+                                default_string.second = load_integer(
+                                    0, 32U, frontend::ValueDomain::Bit2);
                                 process_.operations.emplace_back(
                                     default_string);
                                 const auto end
@@ -3049,6 +3031,19 @@ bool Lowerer::initialize_hir_declarations(
                    // the initializer's width only sizes dynamic ranges.
                    const auto declared = hir_effective_vhdl_subtype(
                        *declaration->vhdl->subtype);
+                   // A fully constrained array subtype whose bounds are
+                   // evaluated when the declaration is elaborated (5.3.2.2,
+                   // 14.4.2.5) has those bounds, not the initial value's: the
+                   // object is shaped (lower_hir_vhdl_shaped_declaration),
+                   // the value assigned to it with its length checked
+                   // (6.4.2.4, 10.6.2.1), and its elements indexed by them.
+                   if (declared && !declared->unconstrained
+                       && !declared->executable_width
+                       && declaration->vhdl->form
+                           == semantic::vhdl::DeclarationForm::variable
+                       && hir_vhdl_shaped_profile(*declaration->vhdl->subtype)) {
+                       return false;
+                   }
                    return !binding || !declared || declared->unconstrained
                        || !declared->executable_width
                        || *declared->executable_width != binding->width;
@@ -3140,6 +3135,45 @@ bool Lowerer::initialize_hir_declarations(
                         : completed->signed_value;
                     binding = std::move(local);
                 }
+            }
+        }
+        // A scalar constant whose value does not fold keeps the value it had
+        // when its declaration was elaborated (IEEE 1076-2008 6.4.2.2,
+        // 14.4.2.5; hir_vhdl_elaborated_constant): a local of its declared
+        // subtype, which its readers then read.
+        if ((!binding || binding->kind != HirRuntimeBindingKind::local)
+            && declaration->vhdl != nullptr
+            && declaration->vhdl->form
+                == semantic::vhdl::DeclarationForm::constant
+            && declaration->vhdl->subtype
+            && hir_vhdl_elaborated_constant(*declaration->vhdl)) {
+            const auto declared = hir_effective_vhdl_subtype(
+                *declaration->vhdl->subtype);
+            // A scalar subtype: an unconstrained array type (`bit_vector`)
+            // has no index constraint either, and takes its bounds from the
+            // value (5.3.2.2).
+            const auto width = declared && !declared->unconstrained
+                    && !declared->has_unspecified_parts()
+                    && std::ranges::none_of(declared->constraints,
+                        [](const semantic::vhdl::RangeConstraint& range) {
+                            return range.kind
+                                == semantic::vhdl::RangeKind::array_index;
+                        })
+                ? vhdl_subtype_width(*declared)
+                : std::nullopt;
+            const auto domain = declared
+                ? vhdl_value_domain(declared->domain)
+                : frontend::ValueDomain::Unknown;
+            if (width && *width != 0U && *width <= 64U
+                && domain != frontend::ValueDomain::Unknown) {
+                HirRuntimeBinding local;
+                local.declaration = declaration_id;
+                local.kind = HirRuntimeBindingKind::local;
+                local.name = declaration->vhdl->name;
+                local.width = *width;
+                local.domain = domain;
+                local.signed_value = declared->signed_value;
+                binding = std::move(local);
             }
         }
         // A global constant computed at run time is elaborated as a local
@@ -3720,8 +3754,7 @@ bool Lowerer::initialize_hir_declarations(
                 }
                 if (!call_length_checked) {
                     process_.operations.emplace_back(Report {
-                        "VHDL value length does not match the length of its "
-                        "target",
+                        "VHDL array length does not match its target's length",
                         runtime::simir::AssertionSeverity::failure,
                         runtime_source_location(
                             hir_source_span(declaration->vhdl->source)),
@@ -3752,7 +3785,9 @@ bool Lowerer::initialize_hir_declarations(
             }
             if (binding->logic9_range && register_width(*initial) == 1U
                 && register_domain(*initial) == frontend::ValueDomain::Logic9) {
-                emit_hir_vhdl_logic9_check(*initial, *binding->logic9_range);
+                emit_hir_vhdl_logic9_check(*initial, *binding->logic9_range,
+                    runtime_source_location(
+                        hir_source_span(declaration->vhdl->source)));
             }
             // The initial value of an object of an access subtype belongs
             // to the subtype (IEEE 1076-2008 5.4.1, 6.4.2.3).
@@ -6271,7 +6306,10 @@ bool Lowerer::lower_hir_output_actual_write(
     if (!selected && !member_selection && binding->logic9_range
         && register_width(source) == 1U
         && register_domain(source) == frontend::ValueDomain::Logic9) {
-        emit_hir_vhdl_logic9_check(source, *binding->logic9_range);
+        emit_hir_vhdl_logic9_check(source, *binding->logic9_range,
+            expression && expression->vhdl != nullptr
+                ? runtime_source_location(hir_source_span(expression->vhdl->source))
+                : SourceLocation { });
     }
     if (constant_selection) {
         process_.operations.emplace_back(WriteUpdateSlice {
@@ -6494,7 +6532,11 @@ void Lowerer::reset_hir_process_state()
 {
     hir_lowering_rejection_.reset();
     hir_virtual_interface_writes_.clear();
+    hir_invoked_driver_regions_.clear();
+    hir_invoked_programs_.clear();
+    hir_vhdl_package_support_objects_.clear();
     hir_vhdl_shaped_locals_.clear();
+    ++hir_vhdl_shaped_generation_;
     hir_vhdl_text_bounds_.clear();
     hir_vhdl_line_bounds_.clear();
     hir_vhdl_line_value_bounds_.clear();
@@ -6505,6 +6547,7 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_shaped_member_views_.clear();
     hir_vhdl_shaped_heap_profiles_.clear();
     hir_vhdl_access_heaps_.clear();
+    hir_vhdl_protected_heaps_.clear();
     hir_vhdl_shaped_active_unit_ = nullptr;
     next_register_ = 0U;
     next_string_register_ = 0U;
@@ -7389,6 +7432,26 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                   signal.width,
                   &*description.input_actual_vhdl_context)
             : std::optional<RegisterId> { };
+        // A STRING value held as text (a function result, a STRING
+        // variable or constant) fills packed STRING storage as a signal
+        // assignment's does (IEEE 1076-2008 10.5.2.2, 14.4.2.5); literals
+        // and aggregates keep their contextual lowering.
+        if (!value && !description.actual_slice
+            && description.input_actual_vhdl_context
+            && description.input_actual_vhdl_context->domain
+                == semantic::vhdl::ValueDomain::string
+            && hir_vhdl_predefined_string_type(
+                *description.input_actual_vhdl_context)
+            && signal.width != 0U && signal.width % 8U == 0U
+            && actual_expression && actual_expression->vhdl != nullptr
+            && actual_expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::string_literal
+            && actual_expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::aggregate
+            && hir_expression_is_string(actual, hir_process_scope_)) {
+            value = lower_hir_string_to_packed(actual, signal.width,
+                &*description.input_actual_vhdl_context);
+        }
         // One instance of an instance array reads its slice of the actual.
         if (!value && description.actual_slice) {
             const auto natural = hir_expression_width(
@@ -7543,7 +7606,8 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
             emit_hir_vhdl_logic9_check(*value,
                 frontend::IntegerRange { signal.enumeration_range->left,
                     signal.enumeration_range->right,
-                    signal.enumeration_range->descending });
+                    signal.enumeration_range->descending },
+                runtime_source_location(hir_source_span(description.source)));
         }
         if (description.input_actual_program) {
             const auto output = allocate_register(
@@ -8784,6 +8848,9 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
     }
     process_.driver_regions = collect_driver_regions(
         process_, register_widths_, design_.signals_);
+    // What the programs it invokes write, it writes (gate BF P1).
+    process_.driver_regions.insert(process_.driver_regions.end(),
+        hir_invoked_driver_regions_.begin(), hir_invoked_driver_regions_.end());
     if (!hir_virtual_interface_writes_.empty()) {
         guard_design_write();
         design_.virtual_interface_write_counts_.insert_or_assign(

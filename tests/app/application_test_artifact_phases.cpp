@@ -39,7 +39,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 148);
+    static_assert(app::kRuntimeStateSchema == 149);
     static_assert(app::kSemanticStateSchema == 9);
     static_assert(app::kDesignIrStateSchema == 26);
     static_assert(app::kCompiledHirBundleSchema == 15);
@@ -274,11 +274,12 @@ context phase_context is
   use ieee.std_logic_unsigned.all;
   use ieee.vital_timing.all;
   use ieee.vital_primitives.all;
-  library work;
-  use work.phase_values.all;
 end context;
 
+-- A context declaration names no library as WORK (IEEE 1076-2008 13.3);
+-- a design unit's own context clause may.
 context work.phase_context;
+use work.phase_values.all;
 entity phase_counter is
   generic (step : natural := 1);
   port (
@@ -288,6 +289,7 @@ entity phase_counter is
 end entity;
 
 context work.phase_context;
+use work.phase_values.all;
 library ieee;
 use ieee.std_logic_unsigned.all;
 architecture rtl of phase_counter is

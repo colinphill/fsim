@@ -66,6 +66,7 @@ std::vector<VpiFrameModel::Occurrence> VpiFrameModel::apply(
         started.callee_receiver_instance = point.callee_receiver_instance;
         started.host_serial = point.host_frame_serial;
         started.lowering = point.callee_lowering;
+        started.program = point.frame_program;
         // The caller's active statement holds the call (37.43 detail 5).
         if (started.parent != 0U) {
             const auto& caller = frames_.at(started.parent);

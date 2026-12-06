@@ -17,7 +17,10 @@ public:
         std::span<const RegionSignalDescriptor> signals,
         std::span<const RegionContainerDescriptor> containers,
         std::span<const std::uint8_t> process_access_complete,
-        std::span<const RegionSignalAliasFamilyDescriptor> signal_alias_families);
+        std::span<const RegionSignalAliasFamilyDescriptor> signal_alias_families,
+        // The shared subprogram programs the processes invoke, by
+        // SubprogramId (gate BF P1).
+        std::span<const Process> subprograms = { });
 };
 
 } // namespace fsim::runtime::simir::region_graph_detail

@@ -1289,6 +1289,9 @@ enum class RunTimeCheck : std::uint8_t {
     length,
     null_access,
     arithmetic,
+    // A function that completes other than by a return statement (IEEE
+    // 1076-2008 10.13).
+    function_return,
 };
 
 struct IntegerCheck {
@@ -2388,6 +2391,9 @@ enum class ExecutionPointKind : std::uint8_t {
 
 struct ExecutionPoint {
     ProcessId process { }, design_process { };
+    // The program the instruction belongs to and its activation (a point
+    // fired inside an invoked shared subprogram program names it).
+    DebugFrameProgram frame_program;
     InstructionIndex instruction { };
     ExecutionPointKind kind { ExecutionPointKind::statement };
     SourceLocation source;

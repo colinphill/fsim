@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The physical type of bf_uvvm_unit_name_other_compile.vhd, compiled in its
+-- own compile first.
+package bf_uvvm_unit_name_types is
+  type t_span is range 0 to 1000000
+    units
+      tick;
+      tock = 10 tick;
+      tack = 100 tick;
+    end units;
+end package;

@@ -816,6 +816,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-PARSE-301` | error | A VHDL expression mixes logical operators or repeats NAND or NOR without parentheses, or chains relational or shift operators (IEEE 1076-2008 9.1). |
 | `FSIM-VHDL-PARSE-302` | error | A VHDL port clause or process sensitivity list is empty, or an entity header or component declaration repeats its generic or port clause (IEEE 1076-2008 6.5.6, 6.8, 11.3). |
 | `FSIM-VHDL-PARSE-303` | error | Empty parentheses follow a VHDL name; a call without actuals has no parentheses (IEEE 1076-2008 9.3.4). |
+| `FSIM-VHDL-PARSE-304` | error | A library clause in a VHDL context declaration defines the library logical name WORK, or a use clause or context reference in it names a selected name whose prefix is WORK (IEEE 1076-2008 13.3). |
 
 ### Embedded VHDL PSL parsing and ownership
 
@@ -843,7 +844,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `FSIM-VHDL-ELAB-001` | error | A VHDL signal, a port of signal class or an alias of one is read by an expression of a declarative item of an entity, architecture, package, block, generate or process statement (an initial value, a constraint bound, an attribute specification's value or a file's open information): that expression is evaluated during elaboration, when no signal has a value; the prefix of a predefined attribute of its subtype or name ('LENGTH, 'RANGE, 'SUBTYPE, ...) is no read (IEEE 1076-2019 14.4.1 and NOTE 1; 1076-1993 12.3). From VHDL-2000 on, likewise a primary that denotes a shared variable (or an alias of one), or a method call of a shared variable's protected type, in such an expression (IEEE 1076-2019 14.4.1; 1076-2000 12.3; VHDL-1993 has no such rule). |
+| `FSIM-VHDL-ELAB-001` | error | A VHDL signal, a port of signal class or an alias of one is read by an expression of a declarative item of an entity, architecture, package, block, generate or process statement (an initial value, a constraint bound, an attribute specification's value or a file's open information): that expression is evaluated during elaboration, when no signal has a value; the prefix of a predefined attribute of its subtype or name ('LENGTH, 'RANGE, 'SUBTYPE, ...) is no read (IEEE 1076-2019 14.4.1 and NOTE 1; 1076-1993 12.3). From VHDL-2000 on, likewise a primary that denotes a shared variable (or an alias of one), or a method call of a shared variable's protected type, in such an expression (IEEE 1076-2019 14.4.1; 1076-2000 12.3; VHDL-1993 has no such rule), except a legacy unprotected shared variable of a unit compiled with `--vhdl-compatibility legacy-unprotected-shared-variable`, which keeps the VHDL-1993 rule. |
 | `FSIM-VHDL-INST-001` | error | The uninstantiated package of a VHDL package instantiation is not analyzed before the instantiation (IEEE 1076-2019 13.5: design units are analyzed in order; a package declared earlier in a block or generate declarative part of the same unit counts as preceding). |
 | `FSIM-VHDL-INST-002` | error | A VHDL package instantiation's generic map leaves a formal generic without an actual or default, or gives an actual that does not fit the formal (IEEE 1076-2019 4.9, 6.5.6, 6.5.7.2). |
 | `FSIM-VHDL-INST-003` | error | The generic map of a VHDL package instantiation names no formal generic of the uninstantiated package or associates one formal twice (IEEE 1076-2019 6.5.7.2). |
@@ -988,6 +989,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-SEM-129` | error | A guarded signal is the target of an unguarded concurrent signal assignment, an aggregate target names both guarded and unguarded signals (IEEE 1076-2008 11.6), or a null waveform element targets an unguarded signal (10.5.2.2). |
 | `FSIM-VHDL-SEM-130` | error | A package body names a deferred constant in a constant declaration before the constant's full declaration (IEEE 1076-2008 4.8). |
 | `FSIM-VHDL-SEM-131` | error | A package declared in a subprogram body, process statement or protected type body (at any depth) declares a shared variable, a signal, a disconnection specification or a PSL declaration (IEEE 1076-2008 4.7). |
+| `FSIM-VHDL-SEM-132` | error | An array aggregate with an `others` choice is the value of a signal or variable assignment whose target is a whole formal parameter or port of an array subtype that is not fully constrained, or the object an access value designates (`p.all`) when the access type designates such a subtype (IEEE 1076-2019 9.3.3.3 e), 8.3). |
 | `FSIM-VHDL-UNSUPPORTED-001` | error | Unsupported design unit or context item. |
 | `FSIM-VHDL-UNSUPPORTED-003` | error | Unsupported entity declaration. |
 | `FSIM-VHDL-UNSUPPORTED-004` | error | Unsupported architecture declaration. |
@@ -2143,7 +2145,7 @@ scheduler.
 | `FSIM-ELAB-VHREPORT-001` | error | A VHDL report expression does not have string type. |
 | `FSIM-ELAB-VHREPORT-002` | error | A VHDL severity expression does not have severity_level type. |
 | `FSIM-ELAB-VHREPORT-003` | error | The elaborator cannot establish that a VHDL report expression (for example a concatenation with an unmodeled attribute) has type STRING. |
-| `FSIM-ELAB-VHFILE-004` | error | A VHDL file open kind is not the supported static `read_mode`, `write_mode`, `append_mode`, or `read_write_mode` value. |
+| `FSIM-ELAB-VHFILE-004` | error | A VHDL file open kind cannot be evaluated: a static value outside `read_mode`, `write_mode`, `append_mode`, and `read_write_mode`, or an expression the lowering cannot compute (a non-static kind selects its mode when the call executes). |
 | `FSIM-ELAB-VHFILE-005` | error | A VHDL file operation does not name a visible whole file object, or `file_rewind`, `file_seek` or `file_truncate` has invalid actuals. |
 | `FSIM-ELAB-VHFILE-006` | error | `file_close` does not have exactly one file-object actual. |
 | `FSIM-ELAB-VHFILE-007` | error | `file_open` has an invalid actual count or non-string logical name. |
@@ -2164,7 +2166,7 @@ scheduler.
 | `FSIM-ELAB-VHTEXTIO-007` | error | A TextIO `write` justification is not the static `left` or `right` value. |
 | `FSIM-ELAB-VHTEXTIO-008` | error | A TextIO `write` field is not a static value in the bounded range 0 through 4096. |
 | `FSIM-ELAB-VHTEXTIO-009` | error | A TextIO `write` value is of a user-declared enumeration type or of SEVERITY_LEVEL, FILE_OPEN_KIND or FILE_OPEN_STATUS, for which STD.TEXTIO declares no WRITE, or has no runtime image. |
-| `FSIM-ELAB-VHTEXTIO-010` | error | The UNIT actual of a TextIO `write` of TIME is not a static time unit name. |
+| `FSIM-ELAB-VHTEXTIO-010` | error | The UNIT actual of a TextIO `write` of TIME cannot be lowered (a UNIT known only at run time selects its unit then; a value that is no unit of TIME fails at run time). |
 | `FSIM-ELAB-VHTEXTIO-011` | error | The DIGITS actual of a TextIO `write` of REAL is not a static value from 0 through 64. |
 | `FSIM-ELAB-VHTIME-001` | error | A VHDL delay or physical-time literal does not have a locally static integral magnitude. |
 | `FSIM-ELAB-VHTIME-002` | error | A VHDL physical-time value overflows the bounded signed 64-bit tick representation. |
@@ -2272,6 +2274,7 @@ scheduler.
 | `FSIM-ELAB-VHPROTECTED-022` | error | A pure VHDL function calls an impure protected function. |
 | `FSIM-ELAB-VHPROTECTED-024` | error | A method of a protected object allocated by an allocator is called without an access-variable prefix that designates the object. |
 | `FSIM-ELAB-VHPROTECTED-025` | error | A private variable of protected type inside an allocated protected object has no executable storage. |
+| `FSIM-ELAB-VHPROTECTED-026` | error | Before VHDL-2019, a formal parameter of a protected type method is of an access or file type or has an access subelement, or a function method returns such a type (IEEE 1076-2008 5.6.2). |
 | `FSIM-ELAB-VHAGG-001` | error | A VHDL aggregate appears without a supported contextual record or array target type. |
 | `FSIM-ELAB-VHAGG-002` | error | A contextual record layout or aggregate-association HIR payload is internally inconsistent. |
 | `FSIM-ELAB-VHAGG-003` | error | A named aggregate association does not name an element of the contextual record type. |
@@ -2290,6 +2293,7 @@ scheduler.
 | `FSIM-ELAB-VHAGG-018` | error | OTHERS or a multiple choice in a VHDL record aggregate stands for no element, or for elements of different types (IEEE 1076-2008 9.3.3.2). |
 | `FSIM-ELAB-VHAGG-019` | error | A character of a VHDL string literal is not a literal of the BIT or STD_ULOGIC element type of its array (IEEE 1076-2008 9.3.2). |
 | `FSIM-ELAB-VHAGG-021` | error | An element of a VHDL aggregate assignment target does not have the length of the matching element of the value (IEEE 1076-2008 10.6.2.1). |
+| `FSIM-ELAB-VHAGG-022` | error | A choice of a VHDL array aggregate is not locally static, or is a null range, and the aggregate has more than one element association or choice (IEEE 1076-2008 9.3.3.3). |
 | `FSIM-ELAB-VHRANGE-001` | error | The bounds of a VHDL range in a type definition differ in type or from the index type, or a scalar type definition has non-numeric bounds (IEEE 1076-2008 5.2.1, 5.3.2.1). |
 | `FSIM-ELAB-VHRANGE-002` | error | Before VHDL-2019, an INTEGER range bound exceeds the 32-bit INTEGER range (IEEE 1076-2008 5.2.3.1). |
 | `FSIM-ELAB-VHRANGE-003` | error | The static initial value of a VHDL object lies outside its integer subtype (IEEE 1076-2008 14.4.2). |

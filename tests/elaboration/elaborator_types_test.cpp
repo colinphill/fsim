@@ -385,11 +385,14 @@ end architecture;
             return close != nullptr && close->clear_handle;
         }));
 
-    const auto invalid_vhdl_files = fsim::frontend::parse_text(
-        "invalid_vhdl_files.vhd",
+    // FILE_OPEN's Open_Kind is an ordinary in formal: a variable's value
+    // selects the mode when the call executes (IEEE 1076-2008 4.2.2.2,
+    // 5.5.2), so the open elaborates.
+    const auto runtime_kind_vhdl_files = fsim::frontend::parse_text(
+        "runtime_kind_vhdl_files.vhd",
         R"(
-entity invalid_vhdl_files is end entity;
-architecture rtl of invalid_vhdl_files is
+entity runtime_kind_vhdl_files is end entity;
+architecture rtl of runtime_kind_vhdl_files is
   type integer_file is file of integer;
   type string_file is file of string;
 begin
@@ -406,13 +409,13 @@ begin
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
-    assert(invalid_vhdl_files.ok());
-    const auto invalid_vhdl_file_result = compile_and_elaborate(
-        invalid_vhdl_files.design,
-        "vhdl:work.invalid_vhdl_files(rtl)");
-    assert(!invalid_vhdl_file_result.ok());
-    assert(has_diagnostic(
-        invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-004"));
+    assert(runtime_kind_vhdl_files.ok());
+    const auto runtime_kind_vhdl_file_result = compile_and_elaborate(
+        runtime_kind_vhdl_files.design,
+        "vhdl:work.runtime_kind_vhdl_files(rtl)");
+    assert(runtime_kind_vhdl_file_result.ok());
+    assert(!has_diagnostic(
+        runtime_kind_vhdl_file_result, "FSIM-ELAB-VHFILE-004"));
 
     // The other forms (file_close of a non-file, status-form file_open with
     // a non-FILE_OPEN_STATUS status, read into a mismatched element type,

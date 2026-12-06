@@ -621,8 +621,8 @@ end package constants;
   std::ofstream output(package_base_context_source);
   output << R"(
 context package_base_context is
-library work;
-use work.constants.all;
+library support;
+use support.constants.all;
 end context package_base_context;
 )";
 }
@@ -631,7 +631,8 @@ const auto write_package_context =
       std::ofstream output(package_context_source);
       output << "-- " << revision << '\n'
              << "context package_context is\n"
-             << "  context work.package_base_context;\n"
+             << "  library support;\n"
+             << "  context support.package_base_context;\n"
              << "end context package_context;\n";
     };
 write_package_context("context revision 1");

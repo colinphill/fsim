@@ -349,6 +349,12 @@ void Interpreter::Impl::StaticKernel::note_lazy_run(
     // A template reaching the threshold is compiled before this run (by
     // default its first: compiled code never waits on the interpreter).
     auto& lazy = lazy_templates_[lazy_template];
+    // A behavioral template (one with resume entries) is compiled by the
+    // work interpreted in it instead (note_lazy_work): a thread may run once
+    // and stay resident, so its runs say nothing about its weight.
+    if (!lazy.code.body->resume_entries.empty()) {
+        return;
+    }
     if (++lazy.runs == lazy_threshold_) {
         lazy_pending_.push_back(lazy_template);
         compile_lazy_templates();
@@ -478,6 +484,12 @@ void build_step_code(CompiledBody& body, const Operations& operations,
             inst.z = 1U;
         } else if (operation_holds<Return>(operation)) {
             inst.offset = 1U;
+        } else if (aux == 2U
+            && (operation_holds<InvokeSubprogram>(operation)
+                || operation_holds<ReturnSubprogram>(operation))) {
+            // A hosted process enters or leaves a subprogram program
+            // (Impl::invoke_subprogram): it continues in another operation
+            // list, whose tier the runner takes (no static successor).
         } else {
             inst.d = pc + 1U;
             inst.z = 1U;
@@ -637,6 +649,9 @@ Interpreter::Impl::StaticKernel::operation_tier(const std::uint32_t member_index
     }
     const bool built = operation_tiers_.size() == members_.size()
         && operation_tiers_[member_index][thread ? 1U : 0U] != nullptr;
+    if (!built && !operation_tier_due(member_index, thread)) {
+        return nullptr;
+    }
     auto& tier = operation_tier_slot(member_index, thread);
     if (!built && tier.entry == nullptr) {
         const std::array batch { operation_template(tier) };
@@ -644,8 +659,42 @@ Interpreter::Impl::StaticKernel::operation_tier(const std::uint32_t member_index
         if (!entries.empty()) {
             tier.entry = entries.front();
         }
+        // The members sharing this body take the code at their next entry
+        // (operation_tier_due is not asked again).
+        const auto& member = members_[member_index];
+        if (tier.entry != nullptr && member.body_identity != nullptr) {
+            for (std::uint32_t other = 0U; other < members_.size(); ++other) {
+                const auto& candidate = members_[other];
+                auto& slot = operation_tiers_[other][thread ? 1U : 0U];
+                if (slot == nullptr && candidate.body_identity == member.body_identity
+                    && candidate.body_begin == member.body_begin
+                    && candidate.body_end == member.body_end
+                    && candidate.prologue_end == member.prologue_end) {
+                    slot = &tier;
+                }
+            }
+        }
     }
     return tier.entry != nullptr ? &tier : nullptr;
+}
+
+bool Interpreter::Impl::StaticKernel::operation_tier_due(
+    const std::uint32_t member_index, [[maybe_unused]] const bool thread)
+{
+    if (operation_tier_threshold_ == 0U) {
+        return true;
+    }
+    if (member_interpreted_steps_.size() != members_.size()) {
+        member_interpreted_steps_.resize(members_.size(), 0U);
+    }
+    // The code generator's time and memory grow faster than the program
+    // (one block and one resume case per operation, measured on UVVM
+    // cr_fc: a 27k-operation tier cost ~20 s and ~3.5 GB), so a program
+    // larger than 1024 operations waits proportionally longer.
+    const std::uint64_t size = members_[member_index].operations().size();
+    const auto scale = std::max<std::uint64_t>(1U, size / 1024U);
+    return member_interpreted_steps_[member_index]
+        >= std::uint64_t { operation_tier_threshold_ } * size * scale;
 }
 
 Interpreter::Impl::StaticKernel::OperationTier&
@@ -814,18 +863,9 @@ void Interpreter::Impl::StaticKernel::build_hosted_tiers()
 
 bool Interpreter::Impl::StaticKernel::run_hosted_tier(ProcessState& process)
 {
-    const auto& operations = process.program().operations();
-    if (process.pc >= operations.size()) {
-        return false;
-    }
-    auto* tier = hosted_tier(process, operations);
-    if (tier == nullptr) {
-        return false;
-    }
     StaticKernelNativeFrame frame;
     frame.arena = arena_.data();
     frame.kernel = this;
-    frame.program = &tier->body;
     frame.instance = &process;
     frame.writes = &write_queue();
     frame.containers = container_info_.data();
@@ -833,8 +873,20 @@ bool Interpreter::Impl::StaticKernel::run_hosted_tier(ProcessState& process)
     bind_write_marks(frame);
     // The process runs to its next suspension. A step that leaves the
     // operation's static successors (a disable, a fork redirect) re-enters
-    // at the process's new position.
+    // at the process's new position, in the tier of the operation list it
+    // is in (a subprogram program it entered or left: gate BF P1).
     while (!process.halted) {
+        const auto& operations = process.program().operations();
+        if (process.pc >= operations.size()) {
+            // The evaluator reports the position (Impl::execute).
+            return false;
+        }
+        auto* tier = hosted_tier(process, operations);
+        if (tier == nullptr) {
+            // The evaluator continues from here.
+            return false;
+        }
+        frame.program = &tier->body;
         frame.status = 0U;
         frame.reserved = process.pc;
         const auto status = tier->entry(&frame, nullptr);
@@ -847,10 +899,6 @@ bool Interpreter::Impl::StaticKernel::run_hosted_tier(ProcessState& process)
         }
         if (frame.reserved == operation_tier_stop) {
             return true;
-        }
-        if (frame.reserved >= operations.size()) {
-            // The evaluator reports the position (Impl::execute).
-            return false;
         }
         process.pc = frame.reserved;
     }
@@ -1815,15 +1863,17 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             continue;
         }
         // Behavioral templates (with resume entries) count interpreted
-        // work instead of runs (note_lazy_work);
+        // work instead of runs (note_lazy_work), whatever their tier: their
+        // size says nothing about how much of them runs (a large VVC thread
+        // spends most of its run in a few loops);
         // FSIM_STATIC_KERNEL_LAZY_BEHAVIORAL=0 compiles them now.
         static const bool lazy_behavioral = [] {
             const char* text = std::getenv("FSIM_STATIC_KERNEL_LAZY_BEHAVIORAL");
             return text == nullptr || std::string_view { text } != "0";
         }();
-        if (lazy_threshold_ != 0U && templates[index].tier == 0U
-            && template_partition[index] == 0U
-            && (lazy_behavioral || templates_[index]->resume_entries.empty())) {
+        const bool behavioral = !templates_[index]->resume_entries.empty();
+        if (lazy_threshold_ != 0U && template_partition[index] == 0U
+            && (behavioral ? lazy_behavioral : templates[index].tier == 0U)) {
             lazy_of[index] = static_cast<std::uint32_t>(lazy_templates_.size());
             lazy_templates_.push_back({ templates[index], { }, 0U });
             continue;
@@ -3430,6 +3480,7 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
         }
         if (take) {
             // Member state now lives in the partition program.
+            spill_resident_stack(static_cast<std::uint32_t>(index));
             members_[index].compiled.reset();
             if (index < not_compiled_reason_.size()) {
                 not_compiled_reason_[index] = "partitioned";

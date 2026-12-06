@@ -119,6 +119,94 @@ const char* dynamic_containers_operation_reason()
     return reason.c_str();
 }
 
+// The not-compiled reason of an operation naming a reference-format
+// container register (reference_format_container) that the generic bridge
+// does not run.
+template <typename Op>
+const char* dynamic_containers_reference_operation_reason()
+{
+    static const std::string reason = [] {
+        int status = 0;
+        char* name = abi::__cxa_demangle(typeid(Op).name(), nullptr, nullptr,
+            &status);
+        std::string key = name != nullptr ? name : "?";
+        std::free(name);
+        return "dynamic_containers:reference_operation:" + key.substr(key.rfind(':') + 1U);
+    }();
+    return reason.c_str();
+}
+
+// Calls `note` with each container register `operation` names:
+// static_kernel_container_operands, and the object, memory and file
+// operations outside it.
+template <typename Note>
+void for_each_container_register(const Operation& operation, Note&& note)
+{
+    static_kernel_container_operands(operation, note);
+    visit_operation([&](const auto& op) {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<T, ReadContainerObject>) {
+            note(op.destination);
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            for (const auto& copy : op.copies) {
+                if (copy.kind == SubprogramRegisterKind::container) {
+                    note(copy.caller);
+                }
+            }
+        } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
+            note(op.source);
+        } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
+            if (op.source_kind == ContainerElementSourceKind::container) {
+                note(op.container_source);
+            }
+        } else if constexpr (std::is_same_v<T, LoadMemory>) {
+            note(op.target);
+        } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
+            if (op.target_kind == FileBinaryTargetKind::container_register) {
+                note(op.target);
+            }
+        }
+    }, operation);
+}
+
+// The container operations the generic bridge runs on reference-format
+// registers (KOp::generic): their reference operations on
+// Member::dynamic_containers, with the numeric registers operation_registers_of
+// and operation_written_registers_of list. A delayed or transaction write of
+// an object stays the host's.
+[[nodiscard]] bool reference_container_operation(const Operation& operation)
+{
+    return visit_operation([](const auto& op) {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<T, WriteContainerObject>) {
+            return !op.nonblocking && !op.transaction_signal;
+        } else {
+            return std::is_same_v<T, VhdlShaped>
+                // Its container copies share the values (invoke_subprogram).
+                || std::is_same_v<T, InvokeSubprogram>
+                || std::is_same_v<T, CopyContainerRegister>
+                || std::is_same_v<T, ReadContainerObject>
+                || std::is_same_v<T, ContainerRead>
+                || std::is_same_v<T, ContainerWrite>
+                || std::is_same_v<T, ContainerStringRead>
+                || std::is_same_v<T, ContainerStringWrite>
+                || std::is_same_v<T, ContainerExists>
+                || std::is_same_v<T, DeleteContainer>
+                || std::is_same_v<T, TraverseContainer>
+                || std::is_same_v<T, ContainerSize>
+                || std::is_same_v<T, PushContainer>
+                || std::is_same_v<T, PopContainer>
+                || std::is_same_v<T, ResizeContainer>
+                || std::is_same_v<T, AppendContainer>
+                || std::is_same_v<T, ContainerElementRead>
+                || std::is_same_v<T, ContainerElementWrite>
+                || std::is_same_v<T, ContainerAggregateRead>
+                || std::is_same_v<T, ContainerAggregateWrite>
+                || std::is_same_v<T, FormatContainerPattern>;
+        }
+    }, operation);
+}
+
 } // namespace
 
 std::string static_kernel_compiler_identity()
@@ -130,52 +218,95 @@ std::string static_kernel_compiler_identity()
 const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
     const Member& member) const
 {
-    if (member.dynamic_containers.empty()) {
+    // An invocation's container copies share reference-format values only
+    // (plan_reference_containers marks them; a kernel array is not one).
+    for (const auto& operation : member.operations()) {
+        const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+        if (invoke == nullptr) {
+            continue;
+        }
+        for (const auto& copy : invoke->copies) {
+            if (copy.kind == SubprogramRegisterKind::container
+                && (!member.reference_container(copy.caller)
+                    || !member.dynamic_container(copy.caller))) {
+                return "invoked_subprogram:container_copy";
+            }
+        }
+    }
+    if (member.dynamic_containers.empty()
+        && std::ranges::none_of(member.reference_containers,
+            [](const std::uint8_t mark) { return mark != 0U; })) {
         return nullptr;
     }
     // A VHDL member's containers (the STD.TEXTIO.LINE heap: texts, left
     // bounds and directions keyed by handle, IEEE 1076-2008 5.4, 16.4) take
-    // the same type and operation checks as any other member's; a run-time
-    // shaped value names its own reason (type:vhdl_shaped).
-    for (const auto& value : member.dynamic_containers) {
-        if (value) {
-            if (const auto* const reason
-                = static_kernel_detail::native_dynamic_type_reason(value->type)) {
-                return reason;
+    // the same type and operation checks as any other member's. A register
+    // of a type the kernel holds no native container for (a VHDL array with
+    // run-time index ranges, 5.3.2.2, an array of records or of arrays)
+    // stays a reference-format register (reference_format_container): only
+    // the container operations below may name it, none naming a native
+    // register too, and they run through the reference's operation
+    // (KOp::generic) on Member::dynamic_containers.
+    bool any_reference = false;
+    for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
+        const auto& value = member.dynamic_containers[id];
+        if (!value) {
+            continue;
+        }
+        const auto* const reason
+            = static_kernel_detail::native_dynamic_type_reason(value->type);
+        // A verify replay re-runs the reference operations from the values
+        // before the compiled run; a reference-format register both runs
+        // change has no such copy.
+        if (reason != nullptr && verify_) {
+            return reason;
+        }
+        if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
+            if (verify_) {
+                return "dynamic_containers:host_object";
             }
+            any_reference = true;
         }
     }
+    for (std::size_t id = 0U; id < member.reference_containers.size(); ++id) {
+        if (member.reference_containers[id] == 2U) {
+            if (verify_) {
+                return "container_rebinding";
+            }
+            any_reference = true;
+        }
+    }
+    // The generic bridge runs the behavioral member's operation step.
+    if (any_reference && member.kind != StaticKernelMemberKind::behavioral) {
+        return "dynamic_containers:reference_member_kind";
+    }
+    const auto is_reference = [&](const ContainerRegisterId id) {
+        return member.generic_container(id);
+    };
     const auto dynamic = [&](const ContainerRegisterId id) {
-        return member.dynamic_container(id);
+        return member.dynamic_container(id) && !is_reference(id);
     };
     for (const auto& operation : member.operations()) {
         bool names = false;
-        static_kernel_container_operands(operation,
-            [&](const ContainerRegisterId id) { names = names || dynamic(id); });
-        // The operations that name container registers outside
-        // static_kernel_container_operands. An automatic callable's frame
-        // push and pop only save and restore its registers for a recursive
-        // call, which compile_member rejects in SystemVerilog; an acyclic
-        // call chain keeps each callable's own containers (native_isolated),
-        // so the frames name nothing the kernel must move.
-        visit_operation([&](const auto& op) {
-            using T = std::decay_t<decltype(op)>;
-            if constexpr (std::is_same_v<T, ReadContainerObject>) {
-                names = names || dynamic(op.destination);
-            } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
-                names = names || dynamic(op.source);
-            } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
-                names = names
-                    || (op.source_kind == ContainerElementSourceKind::container
-                        && dynamic(op.container_source));
-            } else if constexpr (std::is_same_v<T, LoadMemory>) {
-                names = names || dynamic(op.target);
-            } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
-                names = names
-                    || (op.target_kind == FileBinaryTargetKind::container_register
-                        && dynamic(op.target));
+        bool names_reference = false;
+        // An automatic callable's frame push and pop only save and restore
+        // its registers for a recursive call, which compile_member rejects
+        // in SystemVerilog; an acyclic call chain keeps each callable's own
+        // containers (native_isolated), so the frames name nothing the
+        // kernel must move.
+        for_each_container_register(operation, [&](const ContainerRegisterId id) {
+            names = names || dynamic(id);
+            names_reference = names_reference || is_reference(id);
+        });
+        if (names_reference) {
+            if (!names && reference_container_operation(operation)) {
+                continue;
             }
-        }, operation);
+            return visit_operation([](const auto& op) {
+                return dynamic_containers_reference_operation_reason<
+                    std::decay_t<decltype(op)>>();
+            }, operation);
+        }
         if (!names) {
             continue;
         }
@@ -243,6 +374,122 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
         }
     }
     return nullptr;
+}
+
+void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) const
+{
+    // Seeds: a register of a type the kernel holds no native container for
+    // (reference_format_container), and a binding of an object the kernel
+    // does not hold (a host object). Then every register an operation
+    // moves values between with a reference-format one (an element of an
+    // array of arrays, a copy, an append): one operation never mixes the
+    // two formats.
+    auto& reference = member.reference_containers;
+    reference.assign(member.container_registers.size(), 0U);
+    if (reference.empty()) {
+        return;
+    }
+    // A shared subprogram program's registers are its activation's:
+    // reference-format all (add_subprogram_members).
+    if (member.subprogram != no_slot) {
+        reference.assign(reference.size(), 1U);
+        return;
+    }
+    for (std::size_t id = 0U; id < reference.size(); ++id) {
+        if (member.dynamic_container(static_cast<ContainerRegisterId>(id))
+            && static_kernel_detail::reference_format_container(
+                member.dynamic_containers[id]->type)) {
+            reference[id] = 1U;
+        }
+    }
+    const auto kernel_object = [&](const ContainerObjectId object) {
+        if (object >= container_of_object_.size()
+            || container_of_object_[object] == no_container) {
+            return false;
+        }
+        const auto container = container_of_object_[object];
+        return containers_[container].storage == StaticKernelContainerStorage::dynamic
+            || bridged_object(container);
+    };
+    const auto mark = [&](const ContainerRegisterId id) {
+        if (id < reference.size() && member.dynamic_container(id) && reference[id] == 0U) {
+            reference[id] = 1U;
+            return true;
+        }
+        return false;
+    };
+    const auto& operations = member.operations();
+    // A kernel array register's static container (its own, or the copy a
+    // binding fills, copy_storage) or first bound one: one bound to another
+    // as well is rebound at run time (2), as the reference's binding does
+    // (StaticKernel::step_operation<ReadContainerObject>).
+    std::vector<std::uint32_t> first_bound(
+        member.container_registers.begin(), member.container_registers.end());
+    for (std::size_t id = 0U; id < reference.size() && id < member.copy_storage.size(); ++id) {
+        if (member.copy_storage[id] != no_container) {
+            first_bound[id] = no_container;
+        }
+    }
+    for (const auto& operation : operations) {
+        if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            // A container copy shares the value with the program's
+            // reference-format register (invoke_subprogram).
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind == SubprogramRegisterKind::container) {
+                    mark(copy.caller);
+                }
+            }
+        } else if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
+            const auto id = bind->destination;
+            if (member.dynamic_container(id)) {
+                if (!kernel_object(bind->object)) {
+                    mark(id);
+                }
+            } else if (id < reference.size()
+                && bind->object < container_of_object_.size()
+                && container_of_object_[bind->object] != no_container
+                && containers_[container_of_object_[bind->object]].storage
+                    != StaticKernelContainerStorage::dynamic
+                && !bridged_object(container_of_object_[bind->object])) {
+                // (A kernel dynamic object or a bridged slot binds natively,
+                // KOp::dyn.)
+                const auto container = container_of_object_[bind->object];
+                if (id < member.copy_storage.size()
+                    && member.copy_storage[id] != no_container) {
+                    // Each binding copies the object into the register's
+                    // own storage.
+                    reference[id] = 2U;
+                } else if (first_bound[id] == no_container) {
+                    first_bound[id] = container;
+                } else if (first_bound[id] != container) {
+                    reference[id] = 2U;
+                }
+            }
+        } else if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
+            if (member.dynamic_container(write->source) && !kernel_object(write->object)) {
+                mark(write->source);
+            }
+        }
+    }
+    std::vector<ContainerRegisterId> named;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto& operation : operations) {
+            named.clear();
+            for_each_container_register(operation, [&](const ContainerRegisterId id) {
+                named.push_back(id);
+            });
+            if (named.size() < 2U
+                || std::ranges::none_of(named, [&](const ContainerRegisterId id) {
+                       return id < reference.size() && reference[id] == 1U;
+                   })) {
+                continue;
+            }
+            for (const auto id : named) {
+                grew = mark(id) || grew;
+            }
+        }
+    }
 }
 
 std::uint32_t Interpreter::Impl::StaticKernel::dynamic_object_binding(
@@ -559,6 +806,10 @@ void Interpreter::Impl::StaticKernel::hold_dynamic_containers(const std::uint32_
             continue;
         }
         const auto& type = member.dynamic_containers[id]->type;
+        if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
+            // Stays reference-format (plan_reference_containers).
+            continue;
+        }
         Container container;
         container.object = no_container_object;
         container.type = type;
@@ -574,16 +825,27 @@ void Interpreter::Impl::StaticKernel::hold_dynamic_containers(const std::uint32_
 void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint32_t index)
 {
     auto& member = members_[index];
+    bool kept = false;
     for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
-        if (!member.dynamic_containers[id]) {
+        auto& value = member.dynamic_containers[id];
+        if (!value) {
+            continue;
+        }
+        if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
+            // A reference-format register of the compiled member.
+            kept = true;
             continue;
         }
         const auto& container = containers_[member.container_registers[id]];
         static_kernel_detail::assign_dynamic_value(
-            dynamic_headers_[container.dynamic_header], *member.dynamic_containers[id]);
+            dynamic_headers_[container.dynamic_header], *value);
         member.holds_kernel_dynamic = true;
+        value.reset();
     }
-    member.dynamic_containers.clear();
+    if (!kept) {
+        member.dynamic_containers.clear();
+    }
+    member.kernel_dynamic_lent = false;
 }
 
 Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
@@ -593,11 +855,14 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
     , exceptions { std::uncaught_exceptions() }
 {
     auto& state = kernel.members_[member];
-    if (!state.holds_kernel_dynamic || !state.dynamic_containers.empty()) {
+    if (!state.holds_kernel_dynamic || state.kernel_dynamic_lent) {
         return;
     }
     active = true;
-    state.dynamic_containers.assign(state.container_registers.size(), nullptr);
+    state.kernel_dynamic_lent = true;
+    if (state.dynamic_containers.size() < state.container_registers.size()) {
+        state.dynamic_containers.resize(state.container_registers.size());
+    }
     for (auto& [id, value] : kernel.native_container_values(state)) {
         state.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
     }
@@ -610,7 +875,13 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::~HeldContainerLoan()
     }
     if (std::uncaught_exceptions() > exceptions) {
         // The run failed (the simulation stops): the values stay unwritten.
-        kernel.members_[member].dynamic_containers.clear();
+        auto& state = kernel.members_[member];
+        for (std::size_t id = 0U; id < state.dynamic_containers.size(); ++id) {
+            if (!state.reference_container(static_cast<ContainerRegisterId>(id))) {
+                state.dynamic_containers[id].reset();
+            }
+        }
+        state.kernel_dynamic_lent = false;
         return;
     }
     kernel.commit_dynamic_containers(member);
@@ -662,6 +933,61 @@ void Interpreter::Impl::StaticKernel::compile_members()
     (void)design_may_hold_weak();
     const char* dump = std::getenv("FSIM_KERNEL_DUMP");
     std::size_t dumped = 0U;
+    // Whether shared subprogram program `id`, or one it invokes, writes a
+    // signal's storage, a design object or a file (verify only). 1: being
+    // visited, 2: no, 3: yes.
+    std::vector<std::uint8_t> program_writes(impl_.subprograms.size(), 0U);
+    const auto subprogram_writes_of = [&](const auto& self,
+                                          const SubprogramId id) -> bool {
+        if (id >= program_writes.size() || !impl_.subprograms[id]) {
+            return false;
+        }
+        if (program_writes[id] != 0U) {
+            return program_writes[id] == 3U;
+        }
+        program_writes[id] = 1U;
+        const auto& operations = impl_.subprograms[id]->operations;
+        bool writes = false;
+        Operation scratch;
+        for (std::size_t at = 0U; at < operations.size() && !writes; ++at) {
+            const auto& operation = operations.expanded_ref(at, scratch);
+            // (A file operation: its effect is the host's.)
+            writes = static_kernel_file_operation(operation)
+                || visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    return self(self, op.callee);
+                } else if constexpr (std::is_same_v<T, WriteContainerObject>
+                    || std::is_same_v<T, WriteContainerObjectElement>
+                    || std::is_same_v<T, WriteContainerObjectString>
+                    || std::is_same_v<T, WriteStringObject>
+                    || std::is_same_v<T, WaitFor>
+                    || std::is_same_v<T, WaitForever>
+                    || std::is_same_v<T, WaitOn>
+                    || std::is_same_v<T, Pause>
+                    || std::is_same_v<T, Stop>) {
+                    // A design object the replay would not redo, or a
+                    // suspension inside the activation.
+                    return true;
+                } else if constexpr (operation_group_contains_v<T, SignalOperationGroup>) {
+                    return !std::is_same_v<T, ReadSignal>
+                        && !std::is_same_v<T, SignalEvent>
+                        && !std::is_same_v<T, SignalLastValue>
+                        && !std::is_same_v<T, SignalLastEvent>
+                        && !std::is_same_v<T, SignalActive>
+                        && !std::is_same_v<T, SignalLastActive>
+                        && !std::is_same_v<T, ReadSimulationTime>;
+                } else {
+                    return false;
+                }
+            }, operation);
+        }
+        program_writes[id] = writes ? 3U : 2U;
+        return writes;
+    };
+    const auto subprogram_writes = [&](const SubprogramId id) {
+        return subprogram_writes_of(subprogram_writes_of, id);
+    };
     // Diagnostics: compile only members whose name contains
     // FSIM_KERNEL_COMPILE_ONLY, or skip those containing
     // FSIM_KERNEL_COMPILE_SKIP.
@@ -746,9 +1072,24 @@ void Interpreter::Impl::StaticKernel::compile_members()
             not_compiled_reason_[index] = "isolated_forks";
             continue;
         }
-        // Reference-format container registers run the reference's
-        // container operations on the operation tier, unless they are all
-        // queues and dynamic arrays the kernel holds (KOp::dyn).
+        // A verify replay applies an invocation's recorded register results
+        // (replay_generic_record), not the slot writes its program makes (a
+        // VHDL shared variable's): such a member stays on the operation
+        // tier under verify.
+        if (verify_
+            && std::ranges::any_of(members_[index].operations(),
+                [&](const Operation& operation) {
+                    const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                    return invoke != nullptr && subprogram_writes(invoke->callee);
+                })) {
+            not_compiled_reason_[index] = "verify:invoked_subprogram_writes";
+            continue;
+        }
+        // Container registers the kernel holds run KOp::dyn; the others
+        // stay reference-format and their operations run the reference's
+        // (KOp::generic). A member whose container operations neither can
+        // run stays on the operation tier.
+        plan_reference_containers(members_[index]);
         if (const auto* const reason
             = dynamic_containers_reason(members_[index])) {
             not_compiled_reason_[index] = reason;
@@ -847,6 +1188,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 && restored_bodies[index].process == members_[index].process
                 && restored_bodies[index].operations
                     == members_[index].operations().size()) {
+                spill_resident_stack(static_cast<std::uint32_t>(index));
                 members_[index].compiled = std::move(restored_bodies[index].body);
                 note_sva_code(index);
                 static const bool verify_bodies
@@ -932,6 +1274,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                     }
                 }
             } else {
+                spill_resident_stack(static_cast<std::uint32_t>(index));
                 members_[index].compiled = compile(index);
             }
             if (recorded_bodies_) {
@@ -1772,6 +2115,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         } else if constexpr (std::is_same_v<T, Return>
                             || std::is_same_v<T, WaitSensitivity>
                             || std::is_same_v<T, Halt>
+                            || std::is_same_v<T, ReturnSubprogram>
                             || std::is_same_v<T, ForkEnd>
                             || std::is_same_v<T, Stop>) {
                         } else {
@@ -1860,6 +2204,16 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // 1. Flow-insensitive register widths.
     constexpr auto polymorphic = std::numeric_limits<std::uint32_t>::max();
     std::vector<std::uint32_t> width(register_count, 0U);
+    if (member.subprogram != no_slot) {
+        // A shared subprogram program's interface registers take the
+        // widths its invocations copy (SubprogramCopy::width); one the
+        // lowering left unknown is a reference value (gate BF P1).
+        for (const auto& [reg, value] : subprogram_interface_widths_[member.subprogram]) {
+            if (reg < register_count) {
+                width[reg] = value != 0U ? value : polymorphic;
+            }
+        }
+    }
     const auto signal_width = [&](const SignalId signal) -> std::uint32_t {
         if (const auto slot = slot_of_signal_[signal]; slot != no_slot) {
             return slots_[slot].width;
@@ -2026,6 +2380,42 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             width[found->second.first] = found->second.second;
         }
     }
+    // A reference-format container register (dynamic_containers_reason):
+    // the generic bridge's results from it have their registers' own widths.
+    const auto reference_register = [&](const ContainerRegisterId id) {
+        return member.generic_container(id);
+    };
+    // Its type: the reference value's, the kernel array's, else the
+    // program's declaration of the register.
+    const auto& program_container_types
+        = member.subprogram != no_slot
+        ? ProcessProgramView { impl_.processes.program_view(member.process),
+              *impl_.subprograms[member.subprogram] }
+              .container_register_types()
+        : impl_.processes.program_view(member.process).container_register_types();
+    const auto register_type = [&](const ContainerRegisterId id) -> const ContainerType* {
+        if (member.dynamic_container(id)) {
+            return &member.dynamic_containers[id]->type;
+        }
+        if (id < member.container_registers.size()
+            && member.container_registers[id] != no_container) {
+            return &containers_[member.container_registers[id]].type;
+        }
+        return id < program_container_types.size() ? &program_container_types[id] : nullptr;
+    };
+    // An element's width (ContainerRead, PopContainer), or with `members`
+    // the leaf's an aggregate member path selects (ContainerAggregateRead).
+    const auto element_width = [&](const ContainerRegisterId id,
+                                   const std::vector<std::uint32_t>& members) -> std::uint32_t {
+        const auto* type = register_type(id);
+        for (const auto index : members) {
+            if (type == nullptr || index >= type->element_types.size()) {
+                return 0U;
+            }
+            type = &type->element_types[index];
+        }
+        return type != nullptr ? type->element_width : 0U;
+    };
     bool changed = true;
     std::uint32_t defining = 0U;
     // A register's width only moves from unknown to a width to polymorphic,
@@ -2095,6 +2485,55 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, SignalLastValue>) {
                     define(op.destination, op.selection
                         ? op.selection->width : signal_width(op.signal));
+                } else if constexpr (std::is_same_v<T, VhdlShaped>) {
+                    // The packed value a VHDL array operation writes (the
+                    // generic bridge runs it, execute_container_operation):
+                    // its context's width, a BOOLEAN for "=", or the
+                    // register's own width for an attribute without one
+                    // (64 when that is none) and a NUMERIC_STD relation.
+                    using Shaped = VhdlShapedOperation;
+                    const auto allocated = static_cast<std::uint32_t>(
+                        op.value < member.registers.size()
+                            ? member.registers[op.value].width() : 0U);
+                    switch (op.operation) {
+                    case Shaped::equal:
+                    case Shaped::equal_packed:
+                        define(op.value, 1U);
+                        break;
+                    case Shaped::query:
+                        define(op.value, op.width != 0U ? op.width
+                                : allocated != 0U       ? allocated
+                                                        : 64U);
+                        break;
+                    case Shaped::numeric:
+                    case Shaped::numeric_relation:
+                        // The NUMERIC_STD status the bridge writes: the
+                        // register's own width, 64 when it has none
+                        // (execute_container_operation).
+                        define(op.value, allocated != 0U ? allocated : 64U);
+                        break;
+                    case Shaped::element_read:
+                    case Shaped::to_packed:
+                    case Shaped::to_result:
+                    case Shaped::slice_read:
+                    case Shaped::slice_result:
+                        // Without a context width the value's width is the
+                        // array's at run time: a reference value every
+                        // instruction touching it runs generically.
+                        define(op.value, op.width != 0U ? op.width : polymorphic);
+                        break;
+                    default:
+                        break;
+                    }
+                } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    // The results a shared subprogram program's invocation
+                    // copies back, at their interface widths (gate BF P1).
+                    for (const auto& copy : op.copies) {
+                        if (copy.kind == SubprogramRegisterKind::packed && copy.out) {
+                            define(copy.caller,
+                                copy.width != 0U ? copy.width : polymorphic);
+                        }
+                    }
                 } else if constexpr (std::is_same_v<T, VitalTimingCheck>) {
                     // E2 K1: the violation flag (KOp::vital_check).
                     define(op.destination, 1U);
@@ -2255,6 +2694,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         }
                     }
                 } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
+                    if (reference_register(op.destination)) {
+                        return;
+                    }
                     if (op.destination >= container_of_register.size()
                         || op.object >= container_of_object_.size()
                         || container_of_object_[op.object] == no_container) {
@@ -2291,6 +2733,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     bound = container;
                 } else if constexpr (std::is_same_v<T, ContainerRead>) {
+                    if (reference_register(op.source)) {
+                        define(op.destination, element_width(op.source, { }));
+                        return;
+                    }
                     if (op.source >= container_of_register.size()
                         || container_of_register[op.source] == no_container) {
                         return;
@@ -2371,6 +2817,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, ClassPropertyWrite>) {
                     define(op.receiver, 64U);
                 } else if constexpr (std::is_same_v<T, ContainerAggregateRead>) {
+                    if (reference_register(op.source)) {
+                        define(op.destination, element_width(op.source, op.members));
+                        return;
+                    }
                     // A flat aggregate's member: its leaf's width.
                     if (op.source < container_of_register.size()
                         && container_of_register[op.source] != no_container) {
@@ -2383,6 +2833,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         }
                     }
                 } else if constexpr (std::is_same_v<T, PopContainer>) {
+                    if (reference_register(op.target)) {
+                        define(op.destination, element_width(op.target, { }));
+                        return;
+                    }
                     // A kernel queue's element (KOp::dyn).
                     if (op.target < container_of_register.size()
                         && container_of_register[op.target] != no_container) {
@@ -2396,6 +2850,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // size(), num(), exists() and the traversals return an
                     // int (IEEE 1800-2023 7.5.2, 7.9.1 - 7.9.7, 7.10.2.1).
                     define(op.destination, 32U);
+                    if constexpr (std::is_same_v<T, TraverseContainer>) {
+                        // The key a traversal of a reference-format
+                        // register writes (the generic bridge).
+                        if (!op.string_index && reference_register(op.source)) {
+                            if (const auto* type = register_type(op.source)) {
+                                define(op.index, type->index_width);
+                            }
+                        }
+                    }
                 } else if constexpr (std::is_same_v<T, CompareContainers>) {
                     // Array equality is one bit (7.12.2, 11.4.5).
                     define(op.destination, 1U);
@@ -2452,7 +2915,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 if (skip[pc] != 0U) {
                     continue;
                 }
-                operation_registers(member.operations()[pc], reads, written);
+                complete_operation_registers(member.operations()[pc], reads, written);
                 if (!written || *written >= register_count) {
                     continue;
                 }
@@ -2522,6 +2985,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         width.resize(width.size() + 1U, 32U);
     }
     if (recursive_frames) {
+        // A recursive callable's frame listing container registers saves
+        // their bindings and reference-format values through the runtime
+        // (storage_frames, frame_storage), reference-format and rebound
+        // registers (Member::reference_containers) among them.
         body.frame_stack_base = static_cast<std::uint32_t>(width.size());
         width.resize(width.size() + 1U, 32U);
     }
@@ -3414,7 +3881,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // A flat aggregate's leaves are no elements: only its member reads and
     // writes and whole copies run as KOp::dyn.
     const auto emit_dyn = [&](KInst& inst, const auto& op) -> bool {
+        // A declined operation leaves the instruction as it found it (as
+        // emit_str).
+        const auto before = inst;
         if (!emit_dyn_operation(inst, op)) {
+            inst = before;
             return false;
         }
         const auto aggregate = [&](const std::uint32_t container) {
@@ -3437,7 +3908,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // conversions and the math functions (IEEE 1800-2023 6.12, 20.5, 20.8)
     // whose operand and result registers the reference accepts; a kind or
     // width the reference rejects keeps the bridge (its message).
-    const auto emit_scalar = [&](KInst& inst, const Operation& operation) -> bool {
+    const auto emit_scalar_fields = [&](KInst& inst, const Operation& operation) -> bool {
         using Kind = SystemVerilogScalarKind;
         const auto real = [](const Kind kind) { return frontend::is_real_scalar_kind(kind); };
         const auto payload_width = [](const Kind kind) -> std::uint32_t {
@@ -3604,11 +4075,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         inst.imm_a = scalar_pack(fields);
         return true;
     };
+    // An emitter that declines leaves the instruction as it found it: the
+    // fallback (the generic bridge) must not inherit the attempt's fields
+    // (a string file in aux 2 reads as an inert attempt-start report).
+    const auto emit_scalar = [&](KInst& inst, const Operation& operation) -> bool {
+        const auto before = inst;
+        if (emit_scalar_fields(inst, operation)) {
+            return true;
+        }
+        inst = before;
+        return false;
+    };
     // KOp::str for a string operation on the member's string registers
     // (its string file, hold_string_file); false when the operation keeps
     // the generic bridge (a register of another width than the reference's
     // result, which that path converts).
-    const auto emit_str = [&](KInst& inst, const auto& op) -> bool {
+    const auto emit_str_fields = [&](KInst& inst, const auto& op) -> bool {
         using T = std::decay_t<decltype(op)>;
         if constexpr (std::is_same_v<T, PlusArgSelect>) {
             if (op.host_value != 0U) {
@@ -3978,6 +4460,17 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             return false;
         }
     };
+    // An emitter that declines leaves the instruction as it found it: the
+    // fallback (the generic bridge) must not inherit the attempt's fields
+    // (a string file in aux 2 reads as an inert attempt-start report).
+    const auto emit_str = [&](KInst& inst, const auto& op) -> bool {
+        const auto before = inst;
+        if (emit_str_fields(inst, op)) {
+            return true;
+        }
+        inst = before;
+        return false;
+    };
     // A frame operation of a recursive callable (body.frame_stack_base):
     // the registers its identity's pushes list, those a pop keeps marked.
     // The items (register-file indices) follow the wide storage's
@@ -4005,6 +4498,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             body.frame_registers.push_back(id | (keep ? 0x80000000U : 0U));
         }
         save.register_end = static_cast<std::uint32_t>(body.frame_registers.size());
+        save.pc = pc;
         inst.op = push ? KOp::frame_push : KOp::frame_pop;
         inst.x = body.frame_stack_base;
         inst.aux = static_cast<std::uint32_t>(body.frame_saves.size());
@@ -4140,7 +4634,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // its record in the body's string_formats, a narrow or chunked value
     // register (with 'U' and weak masks when it has unknowns) and a narrow
     // field width register.
-    const auto emit_str_format = [&](KInst& inst, const StringMethod& op) -> bool {
+    const auto emit_str_format_fields = [&](KInst& inst, const StringMethod& op) -> bool {
         using M = StringMethodOperator;
         if (member.string_file == no_slot || op.source >= string_count
             || !string_format_operation(op.operation)) {
@@ -4196,6 +4690,17 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         const auto record = string_format_record(op, value_kind, width_kind);
         body.string_formats.insert(body.string_formats.end(), record.begin(), record.end());
         return true;
+    };
+    // An emitter that declines leaves the instruction as it found it: the
+    // fallback (the generic bridge) must not inherit the attempt's fields
+    // (a string file in aux 2 reads as an inert attempt-start report).
+    const auto emit_str_format = [&](KInst& inst, const StringMethod& op) -> bool {
+        const auto before = inst;
+        if (emit_str_format_fields(inst, op)) {
+            return true;
+        }
+        inst = before;
+        return false;
     };
     // A sampled-value read the kernel loads inline (KOp::sva_sampled_load;
     // KOp::wide_load sub 4 and 5 for a wide result): $sampled of the Preponed
@@ -4375,7 +4880,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 continue;
             }
             const auto& operation = member.operations()[pc];
-            operation_registers(operation, operand_reads, operand_write);
+            complete_operation_registers(operation, operand_reads, operand_write);
             std::optional<RegisterId> stored;
             visit_operation([&](const auto& op) {
                 using T = std::decay_t<decltype(op)>;
@@ -4507,7 +5012,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 continue;
             }
             const auto& operation = member.operations()[pc];
-            operation_registers(operation, operand_reads, operand_write);
+            complete_operation_registers(operation, operand_reads, operand_write);
             if (operand_write && *operand_write < register_count) {
                 ++definitions[*operand_write];
                 definition_pc[*operand_write] = pc;
@@ -4524,6 +5029,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                 } else if constexpr (std::is_same_v<T, Call>
                     || std::is_same_v<T, Return> || std::is_same_v<T, Halt>
+                    || std::is_same_v<T, ReturnSubprogram>
                     || std::is_same_v<T, WaitSensitivity>
                     || behavioral_suspension<T>) {
                     barriers.push_back(pc);
@@ -4773,6 +5279,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if constexpr (std::is_same_v<T, Branch> || std::is_same_v<T, Jump>
                         || std::is_same_v<T, Call> || std::is_same_v<T, Return>
                         || std::is_same_v<T, Halt>
+                        || std::is_same_v<T, ReturnSubprogram>
+                        || std::is_same_v<T, InvokeSubprogram>
                         || std::is_same_v<T, WaitSensitivity>
                         || behavioral_suspension<T>) {
                         ok = false;
@@ -5254,7 +5762,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 }
                 if constexpr (behavioral_suspension<T>
                     || std::is_same_v<T, WaitSensitivity>
-                    || std::is_same_v<T, Halt>) {
+                    || std::is_same_v<T, Halt>
+                    // The end of a shared subprogram program's activation
+                    // returns to the invoking thread (invoke_subprogram).
+                    || std::is_same_v<T, ReturnSubprogram>) {
                     inst.op = KOp::suspend;
                     inst.x = pc;
                     inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
@@ -5279,7 +5790,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // to its display, a host call: the operation helper
                     // formats the elements of the kernel container the
                     // register names (execute_generic_kind).
-                    if (dyn_container(op.source) == no_container
+                    // A reference-format register takes the reference's
+                    // formatter (execute_generic_kind).
+                    if ((dyn_container(op.source) == no_container
+                            && !member.reference_container(op.source))
                         || op.destination >= member.strings.size()) {
                         throw reject("format_container_source");
                     }
@@ -5581,6 +6095,38 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.x = narrow(op.stack.pointer);
                         inst.y = op.stack.entries;
                         inst.z = op.stack.capacity;
+                    }
+                } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    // A shared subprogram program's activation (gate BF
+                    // P1): the kernel's invoke_subprogram on the thread's
+                    // reference registers, which the bridge moves.
+                    std::vector<RegisterId> operands;
+                    std::optional<RegisterId> result;
+                    operation_registers_of(op, operands, result);
+                    std::vector<WrittenRegister> written;
+                    operation_written_registers_of(op, written);
+                    for (const auto& output : written) {
+                        operands.push_back(output.reg);
+                    }
+                    for (const auto operand : operands) {
+                        if (operand >= register_count || width[operand] == 0U) {
+                            throw reject("generic_operand");
+                        }
+                        has_wide = has_wide || width[operand] > 64U;
+                    }
+                    if (subprogram_suspends(op.callee)) {
+                        // A program that may suspend the thread: a thread
+                        // boundary (invoke_boundary), which takes the
+                        // actuals from and stores the results into the
+                        // register file.
+                        inst.op = KOp::suspend;
+                        inst.x = pc;
+                        inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
+                        inst.aux = 1U;
+                    } else {
+                        inst.op = KOp::generic;
+                        inst.x = pc;
+                        inst.y = 0U;
                     }
                 } else {
                     translated = false;
@@ -6418,8 +6964,21 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 if (reg >= register_count || width[reg] == 0U) {
                     if (profile_) {
                         compile_failure_detail_ = "undefined reg="
-                            + std::to_string(reg) + " op_index="
-                            + std::to_string(operation.storage.index())
+                            + std::to_string(reg) + " op="
+                            + visit_operation([](const auto& op) {
+                                  int status = 0;
+                                  char* name = abi::__cxa_demangle(
+                                      typeid(op).name(), nullptr, nullptr, &status);
+                                  std::string text = name != nullptr ? name : "?";
+                                  std::free(name);
+                                  text = text.substr(text.rfind(':') + 1U);
+                                  if constexpr (std::is_same_v<std::decay_t<decltype(op)>,
+                                                    VhdlShaped>) {
+                                      text += "/" + std::to_string(
+                                          static_cast<unsigned>(op.operation));
+                                  }
+                                  return text;
+                              }, operation)
                             + " pc=" + std::to_string(pc);
                     }
                     throw reject("register_width");
@@ -6592,8 +7151,35 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         throw reject("display_source");
                     }
                     generic = true;
+                } else if constexpr (std::is_same_v<T, VhdlShaped>) {
+                    // A VHDL array with run-time index ranges (IEEE
+                    // 1076-2008 5.3.2.2): the reference's operation on its
+                    // reference-format register (dynamic_containers_reason).
+                    generic = true;
                 }
             }, operation);
+            // A container operation on a reference-format register runs the
+            // reference's operation (dynamic_containers_reason admitted it)
+            // with the registers the bridge moves, which need widths.
+            bool reference_operand = false;
+            for_each_container_register(operation, [&](const ContainerRegisterId id) {
+                reference_operand = reference_operand || member.generic_container(id);
+            });
+            if (reference_operand) {
+                std::vector<RegisterId> reads;
+                std::vector<WrittenRegister> writes;
+                if (visit_operation([&](const auto& op) {
+                        return reference_container_registers_of(op, reads, writes);
+                    }, operation)) {
+                    for (const auto reg : reads) {
+                        check(reg);
+                    }
+                    for (const auto& written : writes) {
+                        check(written.reg);
+                    }
+                }
+                generic = true;
+            }
             if (generic) {
                 inst.op = KOp::generic;
                 inst.x = pc;
@@ -7924,6 +8510,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, WaitSensitivity>) {
                     body.resume_entries.push_back(pc + 1U);
                 }
+                if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    // The thread goes on after a program that may suspend
+                    // it (a boundary, invoke_boundary).
+                    if (subprogram_suspends(op.callee)) {
+                        body.resume_entries.push_back(pc + 1U);
+                    }
+                }
                 if constexpr (std::is_same_v<T, DebugPoint>) {
                     if (debug_points_ && debug_point_executable(op.kind)) {
                         body.resume_entries.push_back(pc + 1U);
@@ -7976,11 +8569,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                                       body.return_targets.end()),
             body.return_targets.end());
     }
-    if (vhdl) {
+    if (vhdl && member.subprogram == no_slot) {
         // The instructions that store a variable (a debug local of the
         // program the debug interface names it by, debug_local_target):
         // they report the store while a hook names one of the member's
-        // variables (IEEE 1076-2019 22.5.2, 21.3.2.2).
+        // variables (IEEE 1076-2019 22.5.2, 21.3.2.2). A shared subprogram
+        // program's member has no debug locals of its own.
         const auto* const original = debug_program(member.process);
         const auto program = original != nullptr
             ? ProcessProgramView { *original }
@@ -8214,8 +8808,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // its shadow word, or a wide register's chunks and masks. A frame holds
     // a header pair (the identity) and the pairs of every listed register;
     // a pop lists the ones its call does not keep.
+    // Identities whose frames hold a register as a reference value: their
+    // runtime's part saves it (frame_storage).
+    std::set<std::uint32_t> wide_frames;
     for (auto& save : body.frame_saves) {
         save.item_begin = static_cast<std::uint32_t>(body.frame_items.size());
+        save.wide_begin = static_cast<std::uint32_t>(body.frame_wide.size());
         std::uint32_t offset = 0U;
         for (auto at = save.register_begin; at < save.register_end; ++at) {
             const auto id = body.frame_registers[at] & 0x7fffffffU;
@@ -8235,7 +8833,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     (body.wide_base[id] & wide_unknown_flag) != 0U ? 2U * chunks
                                                                     : chunks);
             } else if (width[id] > 64U) {
-                throw reject("register_width");
+                body.frame_wide.push_back(id | (keep ? 0x80000000U : 0U));
+                wide_frames.insert(save.identity);
             } else {
                 add(id, 1U);
                 if (body.shadow_base != 0U && id < body.tracked.size()
@@ -8245,7 +8844,24 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             }
         }
         save.item_end = static_cast<std::uint32_t>(body.frame_items.size());
+        save.wide_end = static_cast<std::uint32_t>(body.frame_wide.size());
         save.pairs = 1U + offset;
+    }
+    // Their pushes and pops (every one of an identity lists the same
+    // registers) run the runtime's part (sub 1, y the operation).
+    if (!wide_frames.empty()) {
+        // The runtime's part is a behavioral thread's (storage_frames).
+        if (!behavioral) {
+            throw reject("recursive_frame_storage");
+        }
+        for (auto& inst : body.code) {
+            if ((inst.op == KOp::frame_push || inst.op == KOp::frame_pop)
+                && inst.aux < body.frame_saves.size()
+                && wide_frames.contains(body.frame_saves[inst.aux].identity)) {
+                inst.sub = 1U;
+                inst.y = body.frame_saves[inst.aux].pc;
+            }
+        }
     }
     if (has_wide) {
         body.wide_registers.assign(register_count, PackedLogic4 { });

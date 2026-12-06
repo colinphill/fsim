@@ -220,7 +220,7 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             }
             if (result_length != actual_length) {
                 process_.operations.emplace_back(Report {
-                    "VHDL value length does not match the length of its target",
+                    "VHDL array length does not match its target's length",
                     runtime::simir::AssertionSeverity::failure,
                     runtime_source_location(statement_span),
                     runtime::simir::RunTimeCheck::length,

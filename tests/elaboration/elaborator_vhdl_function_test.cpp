@@ -1241,7 +1241,10 @@ end architecture;
         parsed.design,
         "vhdl:work.packed_generic_binding_bad_parent(rtl)");
     assert(!rejected.ok());
-    assert(has_diagnostic(rejected, "FSIM-ELAB-HIR-001"));
+    // init(7 downto 4) of a 7-element generic: the index check of the
+    // initial value's evaluation (IEEE 1076-2008 8.5; nvc agrees), reported
+    // as the run-time check it is (F-K-V174), not as malformed HIR.
+    assert(has_diagnostic(rejected, "FSIM-RUN-CHECK"));
 }
 
 void test_vhdl_packed_bitwise_evaluator_preserves_operator_range()

@@ -581,73 +581,79 @@ void Interpreter::Impl::execute(ProcessId id)
         }
         const auto& operation
             = std::as_const(process.program().operations())[instruction];
-        const bool boundary = fsim::runtime::simir::visit_operation(
-            [&](const auto& op) {
-                if (operation_budget) {
-                    if (*operation_budget == 0U) {
-                        fail(process,
-                            "the evaluation exceeded its operation budget");
-                    }
-                    --*operation_budget;
-                }
-                const bool boundary
-                    = execute_operation(process, instruction, op);
-                if (!debug_local_hooked.empty()) [[unlikely]] {
-                    note_debug_local_stores(*this, process);
-                }
-                if constexpr (requires { RegisterId { op.destination }; }) {
-                    if (operation_budget && !boundary && process.frame
-                        && op.destination
-                            < process.frame->registers.size()) {
-                        // A bounded evaluation (elaboration-time folding)
-                        // also pays for the words an operation produces, so
-                        // a loop over huge values exhausts it as surely as
-                        // a long one. An insert into its own target updates
-                        // the inserted part in place.
-                        auto produced = op.destination;
-                        if constexpr (requires {
-                                          RegisterId { op.target };
-                                          RegisterId { op.source };
-                                      }) {
-                            if (op.target == op.destination
-                                && op.source
-                                    < process.frame->registers.size()) {
-                                produced = op.source;
-                            }
-                        }
-                        auto work = static_cast<std::uint64_t>(
-                            process.frame->registers[produced].width())
-                            / 64U;
-                        if constexpr (std::is_same_v<
-                                          std::decay_t<decltype(op)>,
-                                          Binary>) {
-                            // An operator over values wider than a word
-                            // visits each bit, at about the cost of eight
-                            // copied words.
-                            const auto& registers = process.frame->registers;
-                            const auto width = std::max(
-                                op.lhs < registers.size()
-                                    ? registers[op.lhs].width()
-                                    : std::size_t { },
-                                op.rhs < registers.size()
-                                    ? registers[op.rhs].width()
-                                    : std::size_t { });
-                            if (width > 64U) {
-                                work = std::max(work,
-                                    static_cast<std::uint64_t>(width) * 8U);
-                            }
-                        }
-                        *operation_budget
-                            -= std::min(*operation_budget, work);
-                    }
-                }
-                return boundary;
-            },
-            operation);
+        const bool boundary = interpret_operation(process, instruction, operation);
         if (boundary && !continue_after_boundary(process, operation, instruction)) {
             return;
         }
     }
+}
+
+bool Interpreter::Impl::interpret_operation(ProcessState& process,
+    const InstructionIndex instruction, const Operation& operation)
+{
+    return fsim::runtime::simir::visit_operation(
+        [&](const auto& op) {
+            if (operation_budget) {
+                if (*operation_budget == 0U) {
+                    fail(process,
+                        "the evaluation exceeded its operation budget");
+                }
+                --*operation_budget;
+            }
+            const bool boundary
+                = execute_operation(process, instruction, op);
+            if (!debug_local_hooked.empty()) [[unlikely]] {
+                note_debug_local_stores(*this, process);
+            }
+            if constexpr (requires { RegisterId { op.destination }; }) {
+                if (operation_budget && !boundary && process.frame
+                    && op.destination
+                        < process.frame->registers.size()) {
+                    // A bounded evaluation (elaboration-time folding)
+                    // also pays for the words an operation produces, so
+                    // a loop over huge values exhausts it as surely as
+                    // a long one. An insert into its own target updates
+                    // the inserted part in place.
+                    auto produced = op.destination;
+                    if constexpr (requires {
+                                      RegisterId { op.target };
+                                      RegisterId { op.source };
+                                  }) {
+                        if (op.target == op.destination
+                            && op.source
+                                < process.frame->registers.size()) {
+                            produced = op.source;
+                        }
+                    }
+                    auto work = static_cast<std::uint64_t>(
+                        process.frame->registers[produced].width())
+                        / 64U;
+                    if constexpr (std::is_same_v<
+                                      std::decay_t<decltype(op)>,
+                                      Binary>) {
+                        // An operator over values wider than a word
+                        // visits each bit, at about the cost of eight
+                        // copied words.
+                        const auto& registers = process.frame->registers;
+                        const auto width = std::max(
+                            op.lhs < registers.size()
+                                ? registers[op.lhs].width()
+                                : std::size_t { },
+                            op.rhs < registers.size()
+                                ? registers[op.rhs].width()
+                                : std::size_t { });
+                        if (width > 64U) {
+                            work = std::max(work,
+                                static_cast<std::uint64_t>(width) * 8U);
+                        }
+                    }
+                    *operation_budget
+                        -= std::min(*operation_budget, work);
+                }
+            }
+            return boundary;
+        },
+        operation);
 }
 
 bool Interpreter::Impl::continue_after_boundary(ProcessState& process,
@@ -2404,6 +2410,12 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                     true);
             }
             ++process.pc;
+        } else if constexpr (
+            std::is_same_v<OperationType, InvokeSubprogram>) {
+            invoke_subprogram(process, op);
+        } else if constexpr (
+            std::is_same_v<OperationType, ReturnSubprogram>) {
+            return_subprogram(process);
         } else if constexpr (std::is_same_v<OperationType, Pause>) {
             boundary = true;
         } else if constexpr (std::is_same_v<OperationType, Stop>) {
