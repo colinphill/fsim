@@ -1472,6 +1472,29 @@ private:
     [[nodiscard]] std::vector<SignalId> hir_signal_dependencies(
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope) const;
+    // A member of the sensitivity set an expression implies (IEEE 1076-2008
+    // 10.2): the signal denoted by the longest static prefix of a signal
+    // name, as its root (a design signal or a contextual program's slot)
+    // and, for a part (a record element, an element or a slice), the bits
+    // of the root it covers.
+    struct HirSignalDependency {
+        runtime::simir::SignalRef signal;
+        std::optional<runtime::simir::SignalSelection> part;
+    };
+    // hir_signal_dependencies with parts and slots kept (no identity use
+    // for a slot): what a wait's sensitivity filter tests.
+    [[nodiscard]] std::vector<HirSignalDependency>
+    hir_signal_dependency_detail(
+        semantic::ExpressionId expression,
+        semantic::ScopeId process_scope) const;
+    // The part of a signal a static name denotes, or nullopt (a whole
+    // signal or a name that is not static).
+    [[nodiscard]] std::optional<HirSignalDependency> hir_dependency_part(
+        semantic::ExpressionId expression,
+        semantic::ScopeId process_scope) const;
+    // Where hir_signal_dependencies adds the detail (set only for the call
+    // that hir_signal_dependency_detail makes).
+    mutable std::vector<HirSignalDependency>* hir_dependency_detail_ { };
     [[nodiscard]] std::vector<SignalId> hir_statement_signal_dependencies(
         std::span<const semantic::StatementId> statements,
         semantic::ScopeId process_scope) const;

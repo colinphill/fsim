@@ -22254,6 +22254,16 @@ Lowerer::hir_vhdl_signal_attribute_profile(
             "hir_vhdl_signal_attribute_profile", hierarchy_);
         return std::nullopt;
     }
+    // Only the attributes of a signal (IEEE 1076-2008 16.2.4) have a
+    // profile; any other (S'RANGE, S'LENGTH, ...) is not a read of the
+    // signal and names no signal (a contextual program's slot stays usable).
+    if (!hir_attribute_is(source, Attribute::event, Attribute::active,
+            Attribute::last_event, Attribute::last_active,
+            Attribute::last_value, Attribute::driving,
+            Attribute::driving_value, Attribute::stable, Attribute::quiet,
+            Attribute::transaction, Attribute::delayed)) {
+        return rejected(__LINE__);
+    }
     // The implicit boolean signals S'STABLE(T) and S'QUIET(T) are signals
     // themselves; they are updated only when their value changes, so their
     // 'ACTIVE and 'EVENT coincide (IEEE 1076-2008 16.2.3, 14.7.3.4).

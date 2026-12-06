@@ -25265,7 +25265,16 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     ? SignalReadKind::sampled
                     : SignalReadKind::current,
             });
-            record_implicit_signal_dependency(*binding->signal);
+            // A static element or slice reads only its bits: the implicit
+            // sensitivity is that part (IEEE 1076-2008 10.2, 11.3).
+            if (selection->dynamic_indices.empty()
+                && !binding->signal_selection) {
+                record_implicit_signal_dependency(*binding->signal,
+                    static_cast<std::uint32_t>(selection->offset),
+                    static_cast<std::uint32_t>(selection->width));
+            } else {
+                record_implicit_signal_dependency(*binding->signal);
+            }
             return value;
         };
         // A constant array folds to an exactly typed, bounded packed-array
@@ -26440,7 +26449,18 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     ? SignalReadKind::sampled
                     : SignalReadKind::current,
             });
-            record_implicit_signal_dependency(*binding->signal);
+            // A record element reads only its bits: the implicit sensitivity
+            // is that element (IEEE 1076-2008 10.2, 11.3).
+            if (!member->index && !binding->signal_selection
+                && member->width != 0U && member->width <= binding->width
+                && member->offset <= binding->width - member->width
+                && binding->width <= std::numeric_limits<std::uint32_t>::max()) {
+                record_implicit_signal_dependency(*binding->signal,
+                    static_cast<std::uint32_t>(member->offset),
+                    static_cast<std::uint32_t>(member->width));
+            } else {
+                record_implicit_signal_dependency(*binding->signal);
+            }
         }
         if (!root) {
             return std::nullopt;

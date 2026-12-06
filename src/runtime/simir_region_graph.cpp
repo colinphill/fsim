@@ -463,8 +463,10 @@ bool visit_known_region_accesses(
             observe(resolve(value.signal), RegionObservation::mutation);
             return true;
         } else if constexpr (std::is_same_v<T, WaitOn>) {
-            for (const auto signal : signal_ids(value.signals)) {
-                observe(signal, RegionObservation::events);
+            // (A contextual program waits on the signals its invocation
+            // binds, REPLAN R3.)
+            for (const auto signal : value.signals) {
+                observe(resolve(signal), RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, WaitPla>) {

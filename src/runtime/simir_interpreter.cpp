@@ -2004,7 +2004,86 @@ ProcessId Interpreter::Impl::add_process_program_impl(
         || has_registered_kind.template operator()<MailboxCreate, MailboxPut, MailboxGet,
             MailboxNum, DynamicEvent, SignalActive, SignalLastActive,
             SignalEvent, SignalLastValue, SignalLastEvent, SignalDriving,
-            SignalDrivingValue, VitalTimingCheck>();
+            SignalDrivingValue, VitalTimingCheck, InvokeSubprogram>();
+    // The selected signal queries of the programs the process invokes run
+    // under its identity: registered here for the signals each invocation
+    // binds (a contextual program's slot, REPLAN R3), once per program and
+    // binding (which also ends a recursive call chain).
+    std::set<std::pair<SubprogramId, std::vector<SignalId>>> invoked_registrations;
+    const auto register_invoked = [&](const auto& self,
+                                      const InvokeSubprogram& invoke,
+                                      const std::span<const SignalId> caller,
+                                      const bool from_process) -> void {
+        if (invoke.callee >= subprograms.size()) {
+            throw std::invalid_argument(
+                "SimIR invoked subprogram program is not in the design");
+        }
+        const auto resolve_in = [](const std::span<const SignalId> binding,
+                                   const SignalRef ref) -> SignalId {
+            if (!ref.is_slot()) {
+                return ref.id();
+            }
+            if (ref.slot_index().index >= binding.size()) {
+                throw std::invalid_argument(
+                    "SimIR signal slot without a binding in a subprogram program");
+            }
+            return binding[ref.slot_index().index];
+        };
+        std::vector<SignalId> binding;
+        binding.reserve(invoke.signals.size());
+        for (const auto ref : invoke.signals) {
+            binding.push_back(from_process
+                    ? registered.operations().signal(ref.id())
+                    : resolve_in(caller, ref));
+        }
+        if (!invoked_registrations.emplace(invoke.callee, binding).second) {
+            return;
+        }
+        const auto resolve = [&](const SignalRef ref) {
+            return resolve_in(binding, ref);
+        };
+        for (const auto& operation : subprograms[invoke.callee]->operations) {
+            if (const auto* event = operation_get_if<SignalEvent>(&operation)) {
+                register_signal_selection(resolve(event->signal), event->selection);
+            } else if (const auto* active
+                = operation_get_if<SignalActive>(&operation)) {
+                observe_signal_transaction(resolve(active->signal));
+                register_signal_selection(resolve(active->signal),
+                    active->selection);
+            } else if (const auto* last_active
+                = operation_get_if<SignalLastActive>(&operation)) {
+                observe_signal_transaction(resolve(last_active->signal));
+                register_signal_selection(resolve(last_active->signal),
+                    last_active->selection);
+            } else if (const auto* last_value
+                = operation_get_if<SignalLastValue>(&operation)) {
+                register_signal_selection(resolve(last_value->signal),
+                    last_value->selection);
+            } else if (const auto* last_event
+                = operation_get_if<SignalLastEvent>(&operation)) {
+                register_signal_selection(resolve(last_event->signal),
+                    last_event->selection);
+            } else if (const auto* driving
+                = operation_get_if<SignalDriving>(&operation)) {
+                register_signal_selection(resolve(driving->signal),
+                    driving->selection);
+            } else if (const auto* driving_value
+                = operation_get_if<SignalDrivingValue>(&operation)) {
+                register_signal_selection(resolve(driving_value->signal),
+                    driving_value->selection);
+            } else if (const auto* nested
+                = operation_get_if<InvokeSubprogram>(&operation)) {
+                self(self, *nested, binding, false);
+            } else if (const auto* wait = operation_get_if<WaitOn>(&operation)) {
+                for (std::size_t index = 0; index < wait->edges.size(); ++index) {
+                    if (wait->edges[index] == EdgeKind::transaction) {
+                        observe_signal_transaction(
+                            resolve(wait->signals.at(index)));
+                    }
+                }
+            }
+        }
+    };
     // Resolve only the signal operands here. Expanding a WaitOn copies its
     // edge vectors during registration, while OperationList::signal is
     // allocation-free and preserves per-instance signal identities.
@@ -2129,6 +2208,10 @@ ProcessId Interpreter::Impl::add_process_program_impl(
                 register_signal_selection(
                     vital->trigger_signal->id(), vital->trigger_selection);
             }
+        }
+        if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            register_invoked(register_invoked, *invoke, { }, true);
+            continue;
         }
         const auto* wait = operation_get_if<WaitOn>(&operation);
         if (wait == nullptr) {

@@ -29754,14 +29754,50 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 waited_signals.push_back(*signal);
                 whole_signals.push_back(*signal);
             }
-            if (waited_signals.empty() && input.condition) {
-                waited_signals = hir_signal_dependencies(
+            // The condition's sensitivity set (IEEE 1076-2008 10.2): a
+            // part of a signal resumes the wait only on an event on that
+            // part (the event filter below); a contextual program's slot is
+            // waited on through its invocation's binding (REPLAN R3).
+            std::vector<HirSignalDependency> condition_detail;
+            std::vector<SignalRef> waited_slots;
+            bool condition_parts { };
+            const bool condition_sensitivity
+                = waited_signals.empty() && input.condition.has_value();
+            const auto apply_condition_detail = [&] {
+                waited_signals.clear();
+                waited_slots.clear();
+                condition_parts = false;
+                for (const auto& entry : condition_detail) {
+                    condition_parts = condition_parts || entry.part.has_value();
+                    if (!entry.signal.is_slot()) {
+                        waited_signals.push_back(entry.signal.id());
+                    } else if (std::ranges::find(waited_slots, entry.signal)
+                        == waited_slots.end()) {
+                        waited_slots.push_back(entry.signal);
+                    }
+                }
+            };
+            if (condition_sensitivity) {
+                condition_detail = hir_signal_dependency_detail(
                     *input.condition, hir_process_scope_);
+                apply_condition_detail();
             }
-            std::ranges::sort(waited_signals);
-            auto duplicate = std::ranges::unique(waited_signals);
-            waited_signals.erase(duplicate.begin(), duplicate.end());
-            if (waited_signals.empty()) {
+            const auto unique_waited = [&] {
+                std::ranges::sort(waited_signals);
+                auto duplicate = std::ranges::unique(waited_signals);
+                waited_signals.erase(duplicate.begin(), duplicate.end());
+            };
+            unique_waited();
+            const auto waited_refs = [&] {
+                std::vector<SignalRef> refs;
+                refs.reserve(waited_signals.size() + waited_slots.size());
+                for (const auto signal : waited_signals) {
+                    refs.push_back(SignalRef::direct(signal));
+                }
+                refs.insert(refs.end(), waited_slots.begin(), waited_slots.end());
+                return refs;
+            };
+            if (waited_signals.empty() && waited_slots.empty()) {
                 if (timeout_source) {
                     process_.operations.emplace_back(runtime_timeout_wait());
                 } else if (input.delay) {
@@ -29778,7 +29814,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             const auto wait_start = static_cast<InstructionIndex>(
                 process_.operations.size());
-            WaitOn wait { waited_signals };
+            WaitOn wait { waited_refs() };
             if (!transaction_signals.empty()) {
                 // A transaction wakes the wait whether or not it changes the
                 // signal (an event is a transaction too).
@@ -29868,6 +29904,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             const auto condition_start = static_cast<InstructionIndex>(
                 process_.operations.size());
+            // The event filter runs before the condition is evaluated (10.2:
+            // only an event on the set leads to its evaluation); it is
+            // built last, from the final set (a jump to it here).
+            const bool filtered_condition
+                = condition_sensitivity && condition_parts;
+            if (filtered_condition) {
+                process_.operations.emplace_back(Jump { 0U });
+            }
+            const auto condition_begin = static_cast<InstructionIndex>(
+                process_.operations.size());
             const auto dependency_begin = implicit_signal_dependencies_.size();
             const auto checked = lower_condition(*input.condition);
             if (!checked) {
@@ -29880,11 +29926,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // The implicit signals S'DELAYED(T) the condition names
                 // exist now: the sensitivity set holds them, not S (IEEE
                 // 1076-2008 10.2, 11.3).
-                if (auto recomputed = hir_signal_dependencies(
+                if (auto recomputed = hir_signal_dependency_detail(
                         *input.condition, hir_process_scope_);
-                    !recomputed.empty() && recomputed != waited_signals) {
-                    waited_signals = std::move(recomputed);
-                    added = true;
+                    !recomputed.empty()) {
+                    const auto previous_signals = waited_signals;
+                    const auto previous_slots = waited_slots;
+                    condition_detail = std::move(recomputed);
+                    apply_condition_detail();
+                    unique_waited();
+                    added = waited_signals != previous_signals
+                        || waited_slots != previous_slots;
                 }
                 for (auto index = dependency_begin;
                     index < implicit_signal_dependencies_.size(); ++index) {
@@ -29900,7 +29951,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                 }
                 if (added) {
-                    WaitOn first_wait { waited_signals };
+                    WaitOn first_wait { waited_refs() };
                     if (input.delay) {
                         apply_timeout(first_wait);
                         first_wait.timeout_result = timed_out;
@@ -29918,7 +29969,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             });
             const auto rewait = static_cast<InstructionIndex>(
                 process_.operations.size());
-            WaitOn repeated_wait { std::move(waited_signals) };
+            WaitOn repeated_wait { waited_refs() };
             if (input.delay) {
                 apply_timeout(repeated_wait);
                 repeated_wait.timeout_result = timed_out;
@@ -29927,6 +29978,59 @@ bool Lowerer::lower_hir_statement_unsuspended(
             process_.operations.emplace_back(std::move(repeated_wait));
             process_.operations.emplace_back(Jump {
                 timeout_branch.value_or(condition_start) });
+            if (filtered_condition) {
+                // Resume only after an event on a member of the set: a
+                // part's own event, a whole signal's event.
+                const auto filter_start = static_cast<InstructionIndex>(
+                    process_.operations.size());
+                std::vector<SignalId> part_only;
+                for (const auto& entry : condition_detail) {
+                    if (entry.part && !entry.signal.is_slot()) {
+                        part_only.push_back(entry.signal.id());
+                    }
+                }
+                for (const auto& entry : condition_detail) {
+                    if (!entry.part && !entry.signal.is_slot()) {
+                        std::erase(part_only, entry.signal.id());
+                    }
+                }
+                std::optional<RegisterId> any_event;
+                const auto test = [&](const SignalRef signal,
+                                      const std::optional<SignalSelection> part) {
+                    const auto event = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        SignalEvent { event, signal, part });
+                    record_implicit_signal_dependency(signal,
+                        part ? part->offset : 0U, part ? part->width : 0U);
+                    if (!any_event) {
+                        any_event = event;
+                        return;
+                    }
+                    const auto combined = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::bit_or, combined, *any_event, event });
+                    any_event = combined;
+                };
+                for (const auto signal : waited_signals) {
+                    if (std::ranges::find(part_only, signal) == part_only.end()) {
+                        test(SignalRef::direct(signal), std::nullopt);
+                    }
+                }
+                for (const auto& entry : condition_detail) {
+                    if (entry.part || entry.signal.is_slot()) {
+                        test(entry.signal, entry.part);
+                    }
+                }
+                process_.operations.emplace_back(Branch {
+                    *any_event,
+                    condition_begin,
+                    rewait,
+                    UnknownBranchPolicy::when_false,
+                });
+                process_.operations[condition_start] = Jump { filter_start };
+            }
             const auto satisfied = static_cast<InstructionIndex>(
                 process_.operations.size());
             process_.operations[condition_branch] = Branch {

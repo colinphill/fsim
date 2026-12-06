@@ -833,6 +833,8 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
     const semantic::ExpressionId expression,
     const semantic::ScopeId process_scope) const
 {
+    // The detail of this call only (a nested call adds none).
+    auto* const detail = std::exchange(hir_dependency_detail_, nullptr);
     std::vector<SignalId> dependencies;
     // Visit marks are stamped per call in a reused table; a nested call
     // (the table is busy) falls back to a set of its own.
@@ -882,6 +884,14 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
         if (!first_visit(current.value())) {
             return true;
         }
+        // A static name of a part of a signal: the part is in the set (IEEE
+        // 1076-2008 10.2, longest static prefix), not the whole signal.
+        if (detail != nullptr) {
+            if (auto part = hir_dependency_part(current, process_scope)) {
+                detail->push_back(std::move(*part));
+                return true;
+            }
+        }
         // S'DELAYED(T) is a signal attribute: the implicit signal it denotes
         // is in the set, and its prefix S is not (IEEE 1076-2008 10.2,
         // 11.3), once the lowering made that signal.
@@ -918,7 +928,23 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
         if (const auto declaration = hir_referenced_declaration(current)) {
             const auto binding = hir_runtime_binding(
                 *declaration, process_scope, false);
-            if (binding && binding->signal) {
+            // A signal formal denotes its actual (IEEE 1076-2008 6.5.7.1):
+            // the part of the root a selected actual is, and a contextual
+            // program's slot the signal each call binds (REPLAN R3).
+            if (binding && binding->signal && detail != nullptr
+                && (binding->signal->is_slot() || binding->signal_selection)) {
+                std::optional<runtime::simir::SignalSelection> part;
+                if (const auto& selected = binding->signal_selection;
+                    selected && selected->width != 0U
+                    && selected->offset
+                        <= std::numeric_limits<std::uint32_t>::max()
+                            - selected->width) {
+                    part = runtime::simir::SignalSelection {
+                        static_cast<std::uint32_t>(selected->offset),
+                        static_cast<std::uint32_t>(selected->width) };
+                }
+                detail->push_back({ *binding->signal, part });
+            } else if (binding && binding->signal) {
                 dependencies.push_back(*hir_identity_signal(binding->signal, "dependency"));
             }
         }
@@ -1058,7 +1084,114 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
     std::ranges::sort(dependencies);
     auto duplicate = std::ranges::unique(dependencies);
     dependencies.erase(duplicate.begin(), duplicate.end());
+    if (detail != nullptr) {
+        for (const auto signal : dependencies) {
+            detail->push_back({ runtime::simir::SignalRef::direct(signal),
+                std::nullopt });
+        }
+    }
     return dependencies;
+}
+
+std::vector<Lowerer::HirSignalDependency>
+Lowerer::hir_signal_dependency_detail(
+    const semantic::ExpressionId expression,
+    const semantic::ScopeId process_scope) const
+{
+    std::vector<HirSignalDependency> detail;
+    hir_dependency_detail_ = &detail;
+    (void)hir_signal_dependencies(expression, process_scope);
+    const auto order = [](const HirSignalDependency& entry) {
+        return std::tuple { entry.signal.word(), entry.part.has_value(),
+            entry.part ? entry.part->offset : 0U,
+            entry.part ? entry.part->width : 0U };
+    };
+    std::ranges::sort(detail, std::less<> { }, order);
+    const auto duplicate = std::ranges::unique(detail,
+        [&](const HirSignalDependency& left, const HirSignalDependency& right) {
+            return order(left) == order(right);
+        });
+    detail.erase(duplicate.begin(), duplicate.end());
+    return detail;
+}
+
+std::optional<Lowerer::HirSignalDependency> Lowerer::hir_dependency_part(
+    const semantic::ExpressionId expression,
+    const semantic::ScopeId process_scope) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto record = specialized_hir_unit_->find_expression(expression);
+    if (!record || record->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    // Bits [offset, offset + width) of the binding's view: of its root
+    // signal, past the part a selected formal's actual is.
+    const auto part_of = [](const HirRuntimeBinding& binding,
+                             std::size_t offset, const std::size_t width)
+        -> std::optional<HirSignalDependency> {
+        if (binding.kind != HirRuntimeBindingKind::signal || !binding.signal
+            || width == 0U || width > binding.width
+            || offset > binding.width - width) {
+            return std::nullopt;
+        }
+        if (binding.signal_selection) {
+            offset += binding.signal_selection->offset;
+        }
+        if (offset > std::numeric_limits<std::uint32_t>::max()
+            || width > std::numeric_limits<std::uint32_t>::max() - offset) {
+            return std::nullopt;
+        }
+        return HirSignalDependency { *binding.signal,
+            runtime::simir::SignalSelection {
+                static_cast<std::uint32_t>(offset),
+                static_cast<std::uint32_t>(width) } };
+    };
+    const auto kind = record->vhdl->kind;
+    if (kind != semantic::vhdl::ExpressionKind::index
+        && kind != semantic::vhdl::ExpressionKind::slice) {
+        // A record element of a signal (`r.f`, 8.3).
+        const auto member = hir_vhdl_member_selection(expression);
+        if (!member || member->root.valid() || member->index
+            || member->access_object_root) {
+            return std::nullopt;
+        }
+        const auto binding = hir_runtime_binding(
+            member->declaration, process_scope, false);
+        return binding ? part_of(*binding, member->offset, member->width)
+                       : std::nullopt;
+    }
+    // An element or a slice with static indices of a signal name (8.4,
+    // 8.5): the root name is reached through indices and slices only.
+    const auto selection = hir_root_constant_selection(expression,
+        process_scope);
+    const auto width = hir_expression_width(expression, process_scope);
+    if (!selection || !width || *width != selection->width) {
+        return std::nullopt;
+    }
+    auto root = expression;
+    auto root_record = record;
+    while (root_record && root_record->vhdl != nullptr
+        && (root_record->vhdl->kind == semantic::vhdl::ExpressionKind::index
+            || root_record->vhdl->kind
+                == semantic::vhdl::ExpressionKind::slice)) {
+        if (root_record->vhdl->operands.empty()) {
+            return std::nullopt;
+        }
+        root = root_record->vhdl->operands.front();
+        root_record = specialized_hir_unit_->find_expression(root);
+    }
+    if (!root_record || root_record->vhdl == nullptr
+        || root_record->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
+        return std::nullopt;
+    }
+    const auto declaration = hir_referenced_declaration(root);
+    const auto binding = declaration
+        ? hir_runtime_binding(*declaration, process_scope, false)
+        : std::nullopt;
+    return binding ? part_of(*binding, selection->offset, selection->width)
+                   : std::nullopt;
 }
 
 std::vector<SignalId> Lowerer::hir_statement_signal_dependencies(

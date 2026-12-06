@@ -3,13 +3,18 @@
 # Contextual subprogram programs (REPLAN R3): a subprogram whose signal
 # formals (VHDL signal formals of any mode, IEEE 1076-2008 4.2.2.3, driven by
 # the calling process, 10.5.2.1; SystemVerilog `const ref`, IEEE 1800-2023
-# 13.5.2) are bound to whole signals is lowered once per declared shape and
-# invoked with the signals each call binds. The reports of every engine, with and without
+# 13.5.2) are bound to whole signals or constant parts of them is lowered
+# once per declared shape (and part) and invoked with the signals each call
+# binds. The reports of every engine, with and without
 # FSIM_SHARED_SUBPROGRAMS=1, must equal the values nvc 1.23.1 (VHDL) and
 # Vivado xsim 2025.2.1 (SystemVerilog) print; with sharing, the hir-frames
 # trace must show the shared programs: two for the VHDL procedure (x and y
 # share one shape, z has its own), four for the procedures driving their
-# signal formals, one for the SystemVerilog `const ref` function and one for
+# signal formals, six for the procedures given record and array elements,
+# one for a procedure waiting on its formal (the wait cases also check that
+# a part of a signal is sensitive to its own events only, IEEE 1076-2008 10.2,
+# 11.3),
+# one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
 
@@ -62,6 +67,10 @@ set(cases
   "native_vector|native_vector.vhd|work.tb|--standard,2008|ctx u=3,ctx x=3,ctx y=7|2|10"
   "out_formal|out_formal.vhd|work.tb|--standard,2008|ctx x=10,ctx y=6|2|10"
   "procedure_drivers|procedure_drivers.vhd|work.tb|--standard,2008|ctx a=3232,ctx b=3322,ctx bus=2443|4|10"
+  "signal_parts|signal_parts.vhd|work.tb|--standard,2008|ctx a1=232323,ctx a2=323222,ctx c=2323,ctx s1=3,ctx s2=2|6|10"
+  "wait_until_parts|wait_until_parts.vhd|work.tb|--standard,2008|ctx r=11,ctx v=11|0|10"
+  "procedure_waits|procedure_waits.vhd|work.tb|--standard,2008|ctx e1=5,ctx e2=15,ctx h1=15,ctx o2=15|1|10"
+  "process_all_parts|process_all_parts.vhd|work.tb|--standard,2008|ctx a0=11,ctx a7=00,ctx l0=1,ctx l7=1,ctx w7=1|0|10"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

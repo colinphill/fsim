@@ -109,9 +109,9 @@ inline constexpr bool slot_signal_write_v
     || std::is_same_v<T, runtime::simir::WriteProjectedWaveformDynamicSlice>;
 
 // The first operation of a contextual program that holds a slot where the
-// engines do not resolve one: only a signal read and an invocation's
-// operands are bound per activation (signal_of, the region graph's
-// resolve). Nullopt when there is none.
+// engines do not resolve one: a signal read, an event test, a wait, a
+// signal assignment and an invocation's operands are bound per activation
+// (signal_of, the region graph's resolve). Nullopt when there is none.
 std::optional<std::string> contextual_operation_slot(
     const runtime::simir::OperationList& operations)
 {
@@ -121,12 +121,10 @@ std::optional<std::string> contextual_operation_slot(
             using Type = std::remove_cvref_t<decltype(value)>;
             if constexpr (std::is_same_v<Type, runtime::simir::ReadSignal>
                 || std::is_same_v<Type, runtime::simir::InvokeSubprogram>
+                || std::is_same_v<Type, runtime::simir::WaitOn>
+                || std::is_same_v<Type, runtime::simir::SignalEvent>
                 || slot_signal_write_v<Type>) {
                 return;
-            } else if constexpr (std::is_same_v<Type, runtime::simir::WaitOn>) {
-                if (holds_signal_slot(value.signals)) {
-                    found = typeid(Type).name();
-                }
             } else if constexpr (
                 // The kinds with constructors that name no signal.
                 std::is_same_v<Type, runtime::simir::DebugPoint>
@@ -420,10 +418,11 @@ Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
             hir_signal_operand_refusal_ = "no signal";
             return std::nullopt;
         }
-        if (binding.signal_selection) {
-            hir_signal_operand_refusal_ = "selection";
-            return std::nullopt;
-        }
+        // A selected actual (a record element or array element or slice,
+        // IEEE 1076-2008 6.5.7.1) binds its root signal: the selection is
+        // part of the frame key (CallableKey::Part::signal_selection, with
+        // the root's shape), so the program reads and drives that part of
+        // whichever root each call binds, at a constant offset.
         if (!binding.signal_parts.empty()) {
             hir_signal_operand_refusal_ = "parts";
             return std::nullopt;
@@ -529,8 +528,8 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         || !frame.vhdl_formal_element_constraints.empty()) {
         return refuse("formals");
     }
-    // A signal formal is a slot of the program (REPLAN R3): whole-signal
-    // actuals only for now.
+    // A signal formal is a slot of the program (REPLAN R3), bound to a whole
+    // signal or a constant selection of one.
     if (!frame.signal_formals.empty() && !hir_frame_signal_operands(frame)) {
         return refuse(std::string { "formals signal actual " }
             + std::string { hir_signal_operand_refusal_ });
