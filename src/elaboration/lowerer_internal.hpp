@@ -9388,6 +9388,8 @@ private:
     // part association), which a contextual program does not take yet.
     [[nodiscard]] std::optional<std::vector<runtime::simir::SignalRef>>
     hir_frame_signal_operands(const HirCallableFrame& frame) const;
+    // Why hir_frame_signal_operands last gave nullopt (hir-frames trace).
+    mutable std::string_view hir_signal_operand_refusal_;
     // A frame's interface registers in frame order: its result, then each
     // formal's register; `callee` holds the register, `out` whether the
     // body's value comes back. Nullopt when a formal has no such register.
@@ -9400,6 +9402,7 @@ private:
         std::uint32_t signal_slots { };
         std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
             slot_reads;
+        std::vector<SlotDriverRegion> slot_drivers;
     };
     // Lower frame `frame`'s body as a subprogram program of its own, in a
     // lowerer with this one's context; nullopt when its program does more
@@ -9807,6 +9810,8 @@ private:
     std::vector<SignalId> hir_signal_slot_representatives_;
     std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
         hir_slot_reads_;
+    // What the contextual programs it invokes drive through its slots.
+    std::vector<SlotDriverRegion> hir_slot_driver_regions_;
     void record_container_object_dependency(ContainerObjectId object);
     [[nodiscard]] std::optional<runtime::simir::Sensitivity>
     hir_static_signal_sensitivity(semantic::ExpressionId expression,

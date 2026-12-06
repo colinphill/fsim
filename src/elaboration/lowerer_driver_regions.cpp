@@ -4,22 +4,92 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <type_traits>
 
 namespace fsim::elaboration::elaboration_detail {
+
+namespace {
+// The longest static prefix of a target selected by a run-time index (IEEE
+// 1076-2008 14.7.2, 8.1): `s(3 downto 0)(i)` drives s(3 downto 0), not all of
+// s. The strict selection bounds the start of the written bits: offsets
+// base_offset + [0, |left - right|], each writing `width` bits (an out-of-
+// range index is a run-time error, never a write). The span is clamped to
+// the signal; a span covering the signal is its whole driver.
+runtime::simir::Process::DriverRegion projected_dynamic_region(
+    const runtime::simir::SignalId signal,
+    const std::span<const runtime::simir::Signal> signals,
+    const runtime::simir::DynamicIndex& selection,
+    const std::size_t width)
+{
+  using runtime::simir::Process;
+  const Process::DriverRegion whole { signal, 0, 0, true };
+  if (!selection.strict || signal >= signals.size() || width == 0U) {
+    return whole;
+  }
+  const auto signal_width = static_cast<std::uint64_t>(
+      signals[signal].initial_value.width());
+  const auto span = static_cast<std::uint64_t>(
+      selection.left >= selection.right
+          ? selection.left - selection.right
+          : selection.right - selection.left);
+  const auto begin = static_cast<std::uint64_t>(selection.base_offset);
+  const auto end = std::min(signal_width, begin + span + width);
+  if ((begin == 0U && end == signal_width) || begin >= end) {
+    return whole;
+  }
+  return Process::DriverRegion{
+      signal,
+      static_cast<std::uint32_t>(begin),
+      static_cast<std::uint32_t>(end - begin),
+      false};
+}
+} // namespace
+
+runtime::simir::Process::DriverRegion bind_slot_driver_region(
+    const SlotDriverRegion& region, const runtime::simir::SignalId signal,
+    const std::span<const runtime::simir::Signal> signals)
+{
+  if (region.dynamic) {
+    return projected_dynamic_region(
+        signal, signals, *region.dynamic, region.dynamic_width);
+  }
+  return runtime::simir::Process::DriverRegion{
+      signal, region.offset, region.width, region.whole};
+}
 
 std::vector<runtime::simir::Process::DriverRegion>
 collect_driver_regions(
     const runtime::simir::Process& process,
     const std::span<const std::size_t> register_widths,
-    const std::span<const runtime::simir::Signal> signals) {
+    const std::span<const runtime::simir::Signal> signals,
+    std::vector<SlotDriverRegion>* const slots) {
   using namespace runtime::simir;
   std::vector<Process::DriverRegion> result;
-  const auto whole = [&](const SignalId signal) {
-    result.push_back(Process::DriverRegion{
-        signal, 0, 0, true});
+  // A slot names the signal of each call (bind_slot_driver_region).
+  const auto slot_of = [&](const SignalRef signal) -> std::optional<std::uint32_t> {
+    if (!signal.is_slot()) {
+      return std::nullopt;
+    }
+    if (slots == nullptr) {
+      throw std::logic_error(
+          "a signal slot write outside a contextual program");
+    }
+    return signal.slot_index().index;
   };
-  const auto slice = [&](const SignalId signal,
+  const auto region = [&](const SignalRef signal, const std::uint32_t offset,
+                          const std::uint32_t width, const bool whole) {
+    if (const auto slot = slot_of(signal)) {
+      slots->push_back(SlotDriverRegion{ *slot, offset, width, whole });
+      return;
+    }
+    result.push_back(Process::DriverRegion{ signal.id(), offset, width, whole });
+  };
+  const auto whole = [&](const SignalRef signal) {
+    region(signal, 0, 0, true);
+  };
+  const auto slice = [&](const SignalRef signal,
                          const RegisterId source,
                          const std::uint32_t offset) {
     if (source >= register_widths.size()
@@ -28,50 +98,29 @@ collect_driver_regions(
       whole(signal);
       return;
     }
-    result.push_back(Process::DriverRegion{
-        signal,
-        offset,
-        static_cast<std::uint32_t>(register_widths[source]),
-        false});
+    region(signal, offset,
+        static_cast<std::uint32_t>(register_widths[source]), false);
   };
-  // A VHDL signal assignment whose target is selected by a run-time index
-  // drives the longest static prefix of its target name (IEEE 1076-2008
-  // 14.7.2, 8.1): `s(3 downto 0)(i)` drives s(3 downto 0), not all of s.
-  // The strict selection bounds the start of the written bits: offsets
-  // base_offset + [0, |left - right|], each writing `width` bits (an out-of-
-  // range index is a run-time error, never a write). The span is clamped to
-  // the signal; a span covering the signal is its whole driver.
-  const auto projected_dynamic = [&](const SignalId signal,
+  const auto projected_dynamic = [&](const SignalRef signal,
                                      const DynamicIndex& selection,
                                      const RegisterId source) {
-    if (!selection.strict || signal >= signals.size()
-        || source >= register_widths.size()
-        || register_widths[source] == 0U) {
-      whole(signal);
+    const auto width = source < register_widths.size()
+        ? register_widths[source] : std::size_t { };
+    if (const auto slot = slot_of(signal)) {
+      slots->push_back(SlotDriverRegion{ *slot, 0, 0, true, selection,
+          static_cast<std::uint32_t>(
+              std::min<std::size_t>(width, std::numeric_limits<std::uint32_t>::max())) });
       return;
     }
-    const auto signal_width = static_cast<std::uint64_t>(
-        signals[signal].initial_value.width());
-    const auto span = static_cast<std::uint64_t>(
-        selection.left >= selection.right
-            ? selection.left - selection.right
-            : selection.right - selection.left);
-    const auto begin = static_cast<std::uint64_t>(selection.base_offset);
-    const auto end = std::min(
-        signal_width, begin + span + register_widths[source]);
-    if (begin == 0U && end == signal_width) {
-      whole(signal);
-      return;
+    result.push_back(projected_dynamic_region(signal.id(), signals, selection, width));
+  };
+  // A write kind whose region names no slot (its target is a design signal).
+  const auto direct = [&](const SignalRef signal) {
+    if (slot_of(signal)) {
+      throw std::logic_error(
+          "a signal slot target of a write a contextual program cannot hold");
     }
-    if (begin >= end) {
-      whole(signal);
-      return;
-    }
-    result.push_back(Process::DriverRegion{
-        signal,
-        static_cast<std::uint32_t>(begin),
-        static_cast<std::uint32_t>(end - begin),
-        false});
+    return signal.id();
   };
   for (const auto& operation : process.operations) {
     visit_operation(
@@ -101,16 +150,16 @@ collect_driver_regions(
                   OperationType, WriteInertialDynamicSlice>
               || std::is_same_v<
                   OperationType, WriteInertialDynamicPartSlice>) {
-              whole(value.signal.id());
+              whole(value.signal);
           } else if constexpr (std::is_same_v<
                                    OperationType, WriteProjectedDynamicSlice>) {
-              projected_dynamic(value.signal.id(), value.selection, value.source);
+              projected_dynamic(value.signal, value.selection, value.source);
           } else if constexpr (std::is_same_v<OperationType,
                                    WriteProjectedWaveformDynamicSlice>) {
               if (value.elements.empty()) {
-                  whole(value.signal.id());
+                  whole(value.signal);
               } else {
-                  projected_dynamic(value.signal.id(), value.selection,
+                  projected_dynamic(value.signal, value.selection,
                       value.elements.front().source);
               }
           } else if constexpr (
@@ -120,8 +169,8 @@ collect_driver_regions(
               if (value.operation == EventArrayOperation::trigger
                   || value.operation
                       == EventArrayOperation::trigger_nonblocking) {
-                  for (const auto signal : signal_ids(value.elements)) {
-                      whole(signal);
+                  for (const auto signal : value.elements) {
+                      whole(SignalRef::direct(direct(signal)));
                   }
               }
           } else if constexpr (
@@ -130,13 +179,14 @@ collect_driver_regions(
               // longest static prefix of the actual, IEEE 1076-2008
               // 14.7.2).
               if (value.trigger_signal) {
+                  const auto trigger = direct(*value.trigger_signal);
                   if (value.trigger_selection) {
                       result.push_back(Process::DriverRegion{
-                          value.trigger_signal->id(),
+                          trigger,
                           value.trigger_selection->offset,
                           value.trigger_selection->width, false});
                   } else {
-                      whole(value.trigger_signal->id());
+                      whole(SignalRef::direct(trigger));
                   }
               }
           } else if constexpr (std::is_same_v<OperationType, VitalDelay>) {
@@ -146,18 +196,19 @@ collect_driver_regions(
                       result.push_back(Process::DriverRegion{
                           signal, *value.wire->output_offset, 1, false});
                   } else {
-                      whole(signal);
+                      whole(SignalRef::direct(signal));
                   }
               };
-              drive(value.output.id());
-              for (const auto mirror : signal_ids(value.wire->mirrors)) {
-                  drive(mirror);
+              drive(direct(value.output));
+              for (const auto mirror : value.wire->mirrors) {
+                  drive(direct(mirror));
               }
           } else if constexpr (std::is_same_v<OperationType, WriteNetDelay>) {
+              const auto target = SignalRef::direct(direct(value.signal));
               if (value.offset) {
-                  slice(value.signal.id(), value.source, *value.offset);
+                  slice(target, value.source, *value.offset);
               } else {
-                  whole(value.signal.id());
+                  whole(target);
               }
           } else if constexpr (
               std::is_same_v<OperationType, WriteBlockingSlice>
@@ -165,15 +216,15 @@ collect_driver_regions(
               || std::is_same_v<OperationType, WriteAfterSlice>
               || std::is_same_v<OperationType, WriteInertialSlice>
               || std::is_same_v<OperationType, WriteProjectedSlice>) {
-              slice(value.signal.id(), value.source, value.offset);
+              slice(value.signal, value.source, value.offset);
           } else if constexpr (std::is_same_v<
                                    OperationType,
                                    WriteProjectedWaveformSlice>) {
               if (value.elements.empty()) {
-                  whole(value.signal.id());
+                  whole(value.signal);
               } else {
                   slice(
-                      value.signal.id(),
+                      value.signal,
                       value.elements.front().source,
                       value.offset);
               }

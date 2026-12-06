@@ -84,6 +84,30 @@ bool holds_signal_slot(const T& value)
     }
 }
 
+// A signal assignment whose target may be a signal slot (REPLAN R3 slice B):
+// the interpreter writes the signal each activation binds (signal_of), and
+// collect_driver_regions describes its region for every binding.
+template <typename T>
+inline constexpr bool slot_signal_write_v
+    = std::is_same_v<T, runtime::simir::WriteUpdate>
+    || std::is_same_v<T, runtime::simir::WriteAfter>
+    || std::is_same_v<T, runtime::simir::WriteInertial>
+    || std::is_same_v<T, runtime::simir::WriteProjected>
+    || std::is_same_v<T, runtime::simir::WriteProjectedWaveform>
+    || std::is_same_v<T, runtime::simir::WriteUpdateSlice>
+    || std::is_same_v<T, runtime::simir::WriteAfterSlice>
+    || std::is_same_v<T, runtime::simir::WriteInertialSlice>
+    || std::is_same_v<T, runtime::simir::WriteProjectedSlice>
+    || std::is_same_v<T, runtime::simir::WriteProjectedWaveformSlice>
+    || std::is_same_v<T, runtime::simir::WriteUpdateDynamicSlice>
+    || std::is_same_v<T, runtime::simir::WriteAfterDynamicSlice>
+    || std::is_same_v<T, runtime::simir::WriteUpdateDynamicPartSlice>
+    || std::is_same_v<T, runtime::simir::WriteAfterDynamicPartSlice>
+    || std::is_same_v<T, runtime::simir::WriteInertialDynamicSlice>
+    || std::is_same_v<T, runtime::simir::WriteInertialDynamicPartSlice>
+    || std::is_same_v<T, runtime::simir::WriteProjectedDynamicSlice>
+    || std::is_same_v<T, runtime::simir::WriteProjectedWaveformDynamicSlice>;
+
 // The first operation of a contextual program that holds a slot where the
 // engines do not resolve one: only a signal read and an invocation's
 // operands are bound per activation (signal_of, the region graph's
@@ -96,7 +120,8 @@ std::optional<std::string> contextual_operation_slot(
         runtime::simir::visit_operation([&](const auto& value) {
             using Type = std::remove_cvref_t<decltype(value)>;
             if constexpr (std::is_same_v<Type, runtime::simir::ReadSignal>
-                || std::is_same_v<Type, runtime::simir::InvokeSubprogram>) {
+                || std::is_same_v<Type, runtime::simir::InvokeSubprogram>
+                || slot_signal_write_v<Type>) {
                 return;
             } else if constexpr (std::is_same_v<Type, runtime::simir::WaitOn>) {
                 if (holds_signal_slot(value.signals)) {
@@ -391,27 +416,40 @@ Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
             continue;
         }
         const auto& binding = found->second;
-        if (!binding.signal || binding.signal_selection
-            || !binding.signal_parts.empty()) {
+        if (!binding.signal) {
+            hir_signal_operand_refusal_ = "no signal";
             return std::nullopt;
         }
-        // A formal the body may write through (VHDL out, inout or buffer,
-        // IEEE 1076-2008 4.2.2.3; SystemVerilog ref without const, IEEE
-        // 1800-2023 13.5.2) drives its actual: a per-binding driver, not
-        // taken yet (REPLAN R3 slice B).
-        if (index >= frame.directions.size()) {
+        if (binding.signal_selection) {
+            hir_signal_operand_refusal_ = "selection";
             return std::nullopt;
         }
-        const auto direction = frame.directions[index];
-        if (direction != frontend::PortDirection::Input) {
-            const auto record = specialized_hir_unit_ != nullptr
-                ? specialized_hir_unit_->find_declaration(frame.formals[index])
-                : std::nullopt;
-            if (direction != frontend::PortDirection::Ref || !record
-                || record->systemverilog == nullptr
-                || !record->systemverilog->const_reference) {
-                return std::nullopt;
-            }
+        if (!binding.signal_parts.empty()) {
+            hir_signal_operand_refusal_ = "parts";
+            return std::nullopt;
+        }
+        // A VHDL signal formal of any mode (IEEE 1076-2008 4.2.2.3): one of
+        // mode out, inout or buffer is driven by the invoking process on
+        // the actual each call binds (REPLAN R3 slice B, slot_drivers). A
+        // SystemVerilog `ref` formal the body may write (no const, IEEE
+        // 1800-2023 13.5.2) is not taken: a blocking variable write is the
+        // program's design write. The formal's declared mode decides
+        // (frame.directions holds a signal formal's placeholder register
+        // copy, always in).
+        const auto record = specialized_hir_unit_ != nullptr
+            ? specialized_hir_unit_->find_declaration(frame.formals[index])
+            : std::nullopt;
+        const bool eligible = record
+            && ((record->vhdl != nullptr
+                    && record->vhdl->object_class
+                        == semantic::vhdl::ObjectClass::signal
+                    && record->vhdl->direction
+                        != semantic::vhdl::Direction::unknown)
+                || (record->systemverilog != nullptr
+                    && record->systemverilog->const_reference));
+        if (!eligible) {
+            hir_signal_operand_refusal_ = !record ? "no declaration" : "mode";
+            return std::nullopt;
         }
         operands.push_back(*binding.signal);
         ++named;
@@ -424,6 +462,7 @@ Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
     // Every signal formal is a formal of the frame (a nested frame's
     // enclosing formals are refused before this).
     if (named != frame.signal_formals.size()) {
+        hir_signal_operand_refusal_ = "enclosing formal";
         return std::nullopt;
     }
     return operands;
@@ -493,7 +532,8 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     // A signal formal is a slot of the program (REPLAN R3): whole-signal
     // actuals only for now.
     if (!frame.signal_formals.empty() && !hir_frame_signal_operands(frame)) {
-        return refuse("formals signal actual");
+        return refuse(std::string { "formals signal actual " }
+            + std::string { hir_signal_operand_refusal_ });
     }
     if (frame.enclosing_callable_invocation_identity) {
         return refuse("environment enclosing callable");
@@ -766,7 +806,8 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         design_.subprogram_records_.push_back(
             { std::move(lowered->interface), std::move(lowered->reads),
                 key->starts_with(CallableKey::Part::package_body),
-                lowered->signal_slots, std::move(lowered->slot_reads) });
+                lowered->signal_slots, std::move(lowered->slot_reads),
+                std::move(lowered->slot_drivers) });
         design_.subprogram_keys_.at(*key).program = program;
     }
     if (!program) {
@@ -791,6 +832,22 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         for (const auto& [slot, read] : record.slot_reads) {
             record_implicit_signal_dependency(
                 (*operands)[slot], read.offset, read.width);
+        }
+        // What it drives through a slot, this call drives of the signal it
+        // binds the slot to (as the invoking process, IEEE 1076-2008
+        // 10.5.2.1); through a slot of the body being lowered, that body
+        // does.
+        for (const auto& driven : record.slot_drivers) {
+            const auto operand = (*operands)[driven.slot];
+            if (operand.is_slot()) {
+                auto passed = driven;
+                passed.slot = operand.slot_index().index;
+                hir_slot_driver_regions_.push_back(std::move(passed));
+            } else {
+                hir_invoked_driver_regions_.push_back(
+                    elaboration_detail::bind_slot_driver_region(
+                        driven, operand.id(), design_.signals_));
+            }
         }
     }
     return program;
@@ -1207,6 +1264,13 @@ Lowerer::lower_hir_shared_subprogram(
                     || std::is_same_v<T, WriteBlockingDynamicPartSlice>) {
                     return vhdl;
                 }
+                // A VHDL procedure drives only its signal parameters (IEEE
+                // 1076-2008 10.5.2.1 c, 4.2.2.3): through a slot, the
+                // invoking process's driver of the signal each call binds
+                // (slot_drivers).
+                if constexpr (slot_signal_write_v<T>) {
+                    return vhdl && op.signal.is_slot();
+                }
                 // A VHDL procedure's wait statement, and STD.ENV's STOP and
                 // FINISH, suspend or end the process calling it (IEEE
                 // 1076-2008 10.2, 16.5): the invoking process suspends inside
@@ -1271,12 +1335,19 @@ Lowerer::lower_hir_shared_subprogram(
     // Its writes (a VHDL program's shared variables) are each invoking
     // process's (emit_hir_shared_invocation), with those of the programs it
     // invokes.
+    std::vector<SlotDriverRegion> slot_drivers;
     auto driver_regions = elaboration_detail::collect_driver_regions(
-        child.process_, child.register_widths_, design_.signals_);
+        child.process_, child.register_widths_, design_.signals_,
+        &slot_drivers);
     driver_regions.insert(driver_regions.end(),
         child.hir_invoked_driver_regions_.begin(),
         child.hir_invoked_driver_regions_.end());
-    if (!driver_regions.empty() && language_ != frontend::Language::Vhdl2008) {
+    // (What the programs it invokes drive through its own slots.)
+    slot_drivers.insert(slot_drivers.end(),
+        child.hir_slot_driver_regions_.begin(),
+        child.hir_slot_driver_regions_.end());
+    if ((!driver_regions.empty() || !slot_drivers.empty())
+        && language_ != frontend::Language::Vhdl2008) {
         return refuse_content("drivers");
     }
     auto& program = child.process_;
@@ -1294,6 +1365,7 @@ Lowerer::lower_hir_shared_subprogram(
         std::move(child.implicit_signal_dependencies_),
         static_cast<std::uint32_t>(operands->size()),
         std::move(child.hir_slot_reads_),
+        std::move(slot_drivers),
     };
 }
 

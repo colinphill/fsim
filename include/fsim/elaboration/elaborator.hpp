@@ -613,6 +613,21 @@ struct VhdlModeViewElementBinding {
     std::uint64_t width { };
 };
 
+// A region a contextual program drives through signal slot `slot` (REPLAN R3
+// slice B; IEEE 1076-2008 10.5.2.1, 14.7.2): the whole signal, `width` bits at
+// `offset`, or, for a target selected by a run-time index, the longest static
+// prefix `dynamic` spans with `dynamic_width`-bit writes, computed with the
+// width of the signal each call binds (collect_driver_regions,
+// bind_slot_driver_region).
+struct SlotDriverRegion {
+    std::uint32_t slot { };
+    std::uint32_t offset { };
+    std::uint32_t width { };
+    bool whole { };
+    std::optional<runtime::simir::DynamicIndex> dynamic { };
+    std::uint32_t dynamic_width { };
+};
+
 struct VhdlModeViewBinding {
     std::string formal;
     std::string view;
@@ -2906,6 +2921,10 @@ private:
         std::uint32_t signal_slots { };
         std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
             slot_reads;
+        // What it drives through its slots (REPLAN R3 slice B): each call
+        // drives those regions of the signals it binds, as the invoking
+        // process's drivers.
+        std::vector<SlotDriverRegion> slot_drivers;
     };
     std::unordered_map<CallableKey, SubprogramKey, CallableKeyHash>
         subprogram_keys_;

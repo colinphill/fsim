@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Contextual subprogram programs (REPLAN R3): a subprogram whose signal
-# formals are read-only (VHDL `signal ... in`, IEEE 1076-2008 4.2.2.3;
-# SystemVerilog `const ref`, IEEE 1800-2023 13.5.2) and bound to whole
-# signals is lowered once per declared shape and invoked with the signals each
-# call binds. The reports of every engine, with and without
+# formals (VHDL signal formals of any mode, IEEE 1076-2008 4.2.2.3, driven by
+# the calling process, 10.5.2.1; SystemVerilog `const ref`, IEEE 1800-2023
+# 13.5.2) are bound to whole signals is lowered once per declared shape and
+# invoked with the signals each call binds. The reports of every engine, with and without
 # FSIM_SHARED_SUBPROGRAMS=1, must equal the values nvc 1.23.1 (VHDL) and
 # Vivado xsim 2025.2.1 (SystemVerilog) print; with sharing, the hir-frames
 # trace must show the shared programs: two for the VHDL procedure (x and y
-# share one shape, z has its own), one for the SystemVerilog `const ref`
-# function and one for the `const ref` task (a and b share each), and none
-# for functions writing through a plain `ref` (not read-only).
+# share one shape, z has its own), four for the procedures driving their
+# signal formals, one for the SystemVerilog `const ref` function and one for
+# the `const ref` task (a and b share each), and none for functions writing
+# through a plain `ref` (not read-only).
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
@@ -59,6 +60,8 @@ endfunction()
 set(cases
   "count_ones|count_ones.vhd|work.tb|--standard,2008|ctx w0=7,ctx w1=1,ctx x2=4,ctx x=3,ctx y=7,ctx z=2|2|10"
   "native_vector|native_vector.vhd|work.tb|--standard,2008|ctx u=3,ctx x=3,ctx y=7|2|10"
+  "out_formal|out_formal.vhd|work.tb|--standard,2008|ctx x=10,ctx y=6|2|10"
+  "procedure_drivers|procedure_drivers.vhd|work.tb|--standard,2008|ctx a=3232,ctx b=3322,ctx bus=2443|4|10"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

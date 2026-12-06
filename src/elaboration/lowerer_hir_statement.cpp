@@ -14209,9 +14209,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
             ? direct_binding
             : hir_runtime_binding(
                   *declaration, hir_process_scope_, true);
+        // A VHDL signal formal (a contextual program's slot, REPLAN R3) is
+        // never a clockvar: VHDL has no clocking blocks.
+        const bool vhdl_slot = binding && binding->signal
+            && binding->signal->is_slot()
+            && language_ == frontend::Language::Vhdl2008;
         // A synchronous drive of an inout clockvar writes the signal, not
         // its sampled copy (IEEE 1800-2017 14.16).
-        if (binding && binding->signal && nonblocking
+        if (binding && binding->signal && nonblocking && !vhdl_slot
             && hir_signal_info_id(*binding->signal) < design_.signal_info_.size()) {
             if (const auto drive = signal_companion(*hir_identity_signal(binding->signal, "clocking drive"),
                     CompanionRole::clocking_drive, 0U, 0U, "$drive")) {
@@ -14220,7 +14225,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         // Any write of an output clockvar's request is a synchronous drive
         // (14.16).
-        if (binding && binding->signal) {
+        if (binding && binding->signal && !vhdl_slot) {
             emit_clocking_drive_pending(*hir_identity_signal(binding->signal, "clocking drive"));
         }
         // A whole unpacked structure from its packed image, as a class

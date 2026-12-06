@@ -3495,6 +3495,8 @@ tests/fixtures/compliance/vhdl_wait_on_stored_names_20261128.vhd
 tests/fixtures/contextual_subprograms/const_ref.sv
 tests/fixtures/contextual_subprograms/count_ones.vhd
 tests/fixtures/contextual_subprograms/native_vector.vhd
+tests/fixtures/contextual_subprograms/out_formal.vhd
+tests/fixtures/contextual_subprograms/procedure_drivers.vhd
 tests/fixtures/contextual_subprograms/ref_write.sv
 tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake
 tests/fixtures/contextual_subprograms/task_const_ref.sv
