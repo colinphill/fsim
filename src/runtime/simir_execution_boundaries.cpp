@@ -2589,7 +2589,7 @@ void Interpreter::Impl::handle_boundary(
         dynamic_wait.dynamic_sensitivity.clear();
         dynamic_wait.dynamic_sensitivity.reserve(wait->signals.size());
         for (std::size_t index = 0; index < wait->signals.size(); ++index) {
-            const auto source_signal = wait->signals[index];
+            const auto source_signal = wait->signals[index].id();
             const auto& source = get_signal(source_signal);
             const auto identity = source.event_variable
                 ? event_identities.at(source_signal)
@@ -2688,7 +2688,7 @@ void Interpreter::Impl::handle_boundary(
         dynamic_wait.waiting_on_container = wait->memory;
         dynamic_wait.dynamic_sensitivity.clear();
         dynamic_wait.dynamic_sensitivity.reserve(wait->signals.size());
-        for (const auto signal : wait->signals) {
+        for (const auto signal : signal_ids(wait->signals)) {
             (void)get_signal(signal);
             dynamic_wait.dynamic_sensitivity.push_back(
                 { signal, EdgeKind::any });
@@ -2728,7 +2728,7 @@ void Interpreter::Impl::handle_boundary(
         dynamic_wait.wait_order_result = wait->result;
         dynamic_wait.dynamic_sensitivity.clear();
         dynamic_wait.dynamic_sensitivity.reserve(wait->events.size());
-        for (const auto event : wait->events) {
+        for (const auto event : signal_ids(wait->events)) {
             const auto& signal = get_signal(event);
             if (!signal.event_variable) {
                 process.pc = instruction;
@@ -2825,7 +2825,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalEvent>(&operation);
         event && event->selection) {
         const auto* selected = find_signal_selection_history(
-            event->signal, *event->selection);
+            event->signal.id(), *event->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2844,7 +2844,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalLastEvent>(&operation);
         last_event && last_event->selection) {
         const auto* selected = find_signal_selection_history(
-            last_event->signal, *last_event->selection);
+            last_event->signal.id(), *last_event->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2861,7 +2861,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalActive>(&operation);
         active && active->selection) {
         const auto* selected = find_signal_selection_history(
-            active->signal, *active->selection);
+            active->signal.id(), *active->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2881,7 +2881,7 @@ void Interpreter::Impl::handle_boundary(
         = operation_get_if<SignalLastActive>(&operation);
         last_active && last_active->selection) {
         const auto* selected = find_signal_selection_history(
-            last_active->signal, *last_active->selection);
+            last_active->signal.id(), *last_active->selection);
         if (selected == nullptr) {
             process.pc = instruction;
             fail(process,
@@ -2903,10 +2903,10 @@ void Interpreter::Impl::handle_boundary(
     }
     if (const auto* last_value
         = operation_get_if<SignalLastValue>(&operation)) {
-        (void)get_signal(last_value->signal);
+        (void)get_signal(last_value->signal.id());
         const auto* selected = last_value->selection
             ? find_signal_selection_history(
-                  last_value->signal, *last_value->selection)
+                  last_value->signal.id(), *last_value->selection)
             : nullptr;
         if (last_value->selection && selected == nullptr) {
             process.pc = instruction;
@@ -2917,7 +2917,7 @@ void Interpreter::Impl::handle_boundary(
             process, last_value->destination,
             selected != nullptr
                 ? selected->last_value
-                : signal_last_values[last_value->signal]);
+                : signal_last_values[last_value->signal.id()]);
         return;
     }
     if (const auto* driving_value
@@ -2956,9 +2956,9 @@ void Interpreter::Impl::handle_boundary(
     if (const auto* strength
         = fsim::runtime::simir::operation_get_if<
             SignalStrengthText>(&operation)) {
-        (void)get_signal(strength->signal);
+        (void)get_signal(strength->signal.id());
         auto text = signal_strength_text(
-            strength->signal, strength->offset, strength->width);
+            strength->signal.id(), strength->offset, strength->width);
         if (process.executor) {
             process.executor->write_string_register(
                 strength->destination, text);
@@ -3452,7 +3452,7 @@ PackedLogic4 Interpreter::Impl::signal_driving(
     const ProcessId process, const SignalDriving& operation)
 {
     return PackedLogic4(1U, signal_attribute_detail::driving(
-        *this, process, operation.signal, operation.selection)
+        *this, process, operation.signal.id(), operation.selection)
             ? Logic4::one : Logic4::zero);
 }
 
@@ -3460,11 +3460,11 @@ std::optional<PackedLogic4> Interpreter::Impl::signal_driving_value(
     const ProcessId process, const SignalDrivingValue& operation)
 {
     if (!signal_attribute_detail::driving(
-            *this, process, operation.signal, operation.selection)) {
+            *this, process, operation.signal.id(), operation.selection)) {
         return std::nullopt;
     }
     return signal_attribute_detail::driving_value(
-        *this, process, operation.signal, operation.selection);
+        *this, process, operation.signal.id(), operation.selection);
 }
 
 } // namespace fsim::runtime::simir

@@ -26317,7 +26317,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     return true;
                 }
                 process_.operations.emplace_back(WaitPla {
-                    memory->object, std::move(input_signals) });
+                    memory->object, runtime::simir::direct_signal_refs(input_signals) });
                 process_.operations.emplace_back(Jump { loop });
                 const auto continuation = static_cast<InstructionIndex>(
                     process_.operations.size());
@@ -27741,7 +27741,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             const auto result = allocate_register(
                 1U, frontend::ValueDomain::Bit2);
             process_.operations.emplace_back(WaitOrder {
-                std::move(events), result });
+                runtime::simir::direct_signal_refs(events), result });
             emit_deferred_flush_point();
             const auto branch = static_cast<InstructionIndex>(
                 process_.operations.size());

@@ -5,7 +5,10 @@
 #include "application_workspace_store.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <source_location>
 #include <span>
+#include <string>
+#include <unordered_set>
 
 namespace fsim::app::application_detail {
 
@@ -41,7 +44,8 @@ using WorkspaceCatalogs = std::vector<workspace::LibraryCatalog>;
             expected_form == library::VhdlIdentifierForm::extended);
 }
 
-bool workspace_error(diagnostic::Engine&, std::string);
+bool workspace_error(diagnostic::Engine&, std::string,
+    std::source_location where = std::source_location::current());
 // The library name of every release's precompiled UVM library.
 inline constexpr std::string_view uvm_library_name = "uvm";
 
@@ -61,6 +65,28 @@ void append_dependent_uvm_library_catalog(WorkspaceCatalogs& catalogs);
     const workspace::Store&, const WorkspaceCatalogs&,
     std::string_view replacement_library, std::span<const std::string> replaced_sources,
     diagnostic::Engine&);
+// The library units a compile's sources can name (REPLAN R2): every
+// identifier of their token streams (VHDL lexed; Verilog/SystemVerilog
+// preprocessed), lowercased, and every library a VHDL `L.all` names. A
+// library unit is identified by its library and name (IEEE 1076-2019 13.1;
+// IEEE 1800-2023 3.12, 33), so a unit no identifier names is not one the
+// sources can denote.
+struct CompileReferences {
+    std::unordered_set<std::string> names;
+    std::unordered_set<std::string> whole_libraries;
+    // VHDL: a unit of a library other than the working library is visible
+    // only through that library's logical name (IEEE 1076-2019 13.2), so
+    // only libraries `names` holds (and the working library and STD) are
+    // searched. SystemVerilog searches every library.
+    bool libraries_by_name { };
+};
+
+// Leaves in `catalogs` the Hdl objects that own a unit `references` names
+// in its library, or a unit of a library it names whole, and every object
+// they depend on (artifact dependency records, transitively).
+void narrow_to_referenced_objects(WorkspaceCatalogs& catalogs,
+    const CompileReferences& references, std::string_view work_library);
+
 // A catalog object written by an incompatible fsim build. Compile leaves
 // it out of its environment; its own sources rebuild it.
 struct OutdatedObject {

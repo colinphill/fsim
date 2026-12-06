@@ -28,6 +28,7 @@
 #include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <source_location>
 #include <map>
 #include <set>
 #include <tuple>
@@ -735,7 +736,8 @@ private:
     }
 
     void error(const char* code, const std::string& message, const SourceSpanId source,
-        std::vector<std::string> notes = { })
+        std::vector<std::string> notes = { },
+        const std::source_location where = std::source_location::current())
     {
         if (quiet_ != 0U) {
             ++quiet_errors_;
@@ -743,6 +745,7 @@ private:
         }
         failed_ = true;
         diagnostic::Diagnostic report;
+        report.origin = where;
         report.severity = diagnostic::Severity::error;
         report.code = code;
         report.message = message;

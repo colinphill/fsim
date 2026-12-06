@@ -615,7 +615,7 @@ end architecture;
                 const auto* const read
                     = operation_get_if<ReadSignal>(&operation);
                 return read != nullptr
-                    && read->signal == expected_source;
+                    && read->signal.id() == expected_source;
             });
         assert(source_reads == 1U);
         std::size_t matching_extracts { };
@@ -645,7 +645,7 @@ end architecture;
             process->operations, [&](const Operation& operation) {
                 const auto* const write
                     = operation_get_if<WriteProjected>(&operation);
-                return write != nullptr && write->signal == driver.signal;
+                return write != nullptr && write->signal.id() == driver.signal;
             });
         assert(projected != process->operations.end());
         const auto* const write
@@ -857,7 +857,7 @@ end architecture;
                 continue;
             }
             const auto& read_name
-                = selected_elaborated.design->signals().at(read->signal).name;
+                = selected_elaborated.design->signals().at(read->signal.id()).name;
             assert(read_name.ends_with(".parent_value"));
             const auto lane_marker = process.name.find(".lane_gen[");
             assert(lane_marker != std::string::npos);
@@ -866,7 +866,7 @@ end architecture;
             const auto lane_path = std::string_view { process.name }
                                        .substr(0U, lane_end + 1U);
             assert(read_name.starts_with(lane_path));
-            assert(process.static_sensitivity.front().signal == read->signal);
+            assert(process.static_sensitivity.front().signal == read->signal.id());
             ++parent_reads;
         }
         assert(parent_reads == 1U);
@@ -883,7 +883,7 @@ end architecture;
             process.operations, [&](const Operation& operation) {
                 const auto* const write
                     = operation_get_if<WriteProjected>(&operation);
-                return write != nullptr && write->signal == owner;
+                return write != nullptr && write->signal.id() == owner;
             });
         assert(projected != process.operations.end());
         const auto* const write
@@ -1174,7 +1174,7 @@ end architecture;
         assert(load != nullptr && load->destination == 0U
             && load->value.width() > 0U
             && load->value.to_msb_string() == std::string { expected_value });
-        assert(write != nullptr && write->signal == expected_signal
+        assert(write != nullptr && write->signal.id() == expected_signal
             && write->source == 0U
             && (!expected_delay || write->delay == *expected_delay)
             && (!expected_rejection

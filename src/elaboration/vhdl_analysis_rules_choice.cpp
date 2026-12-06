@@ -12,6 +12,7 @@
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/symbol.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -108,9 +109,10 @@ private:
     std::vector<VhdlHirTypeValidationIssue> issues_;
 
     void report(std::string code, std::string message,
-        const semantic::SourceSpanId source)
+        const semantic::SourceSpanId source,
+        const std::source_location where = std::source_location::current())
     {
-        issues_.push_back({ std::move(code), std::move(message), source });
+        issues_.push_back({ std::move(code), std::move(message), source, where });
     }
 
     // The positions of the entity's and the architecture's items in the

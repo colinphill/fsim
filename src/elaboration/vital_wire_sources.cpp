@@ -77,11 +77,11 @@ VitalWireSourcesResult apply_vital_wire_sources(ElaboratedDesignState& state,
                 const auto* const delay = operation_get_if<VitalDelay>(&operation);
                 if (delay == nullptr || delay->kind != VitalDelayKind::wire
                     || delay->wire->wire_generic != location.generic
-                    || delay->output >= state.signal_info.size()
+                    || delay->output.id() >= state.signal_info.size()
                     || delay->wire->wire_index.has_value() != location.vector_form) {
                     continue;
                 }
-                const auto name = lower(state.signal_info[delay->output].name);
+                const auto name = lower(state.signal_info[delay->output.id()].name);
                 if (name.starts_with(instance + '.')
                     && name.find('.', instance.size() + 1U)
                         == std::string::npos) {
@@ -153,7 +153,7 @@ VitalWireSourcesResult apply_vital_wire_sources(ElaboratedDesignState& state,
                 auto operation = process.operations.expanded(position);
                 if (const auto* const read = operation_get_if<ReadSignal>(&operation);
                     read != nullptr && read->destination == wanted) {
-                    read_signal = read->signal;
+                    read_signal = read->signal.id();
                 }
             }
             if (!read_signal || *read_signal >= state.signals.size()
@@ -366,7 +366,7 @@ VitalWireSourcesResult apply_vital_wire_sources(ElaboratedDesignState& state,
                         process.operations.replace(position, std::move(operation));
                         continue;
                     }
-                    *dual_write::write_target(operation) = shadow;
+                    runtime::simir::rewrite_signal(*dual_write::write_target(operation), [&](runtime::simir::SignalId& signal) { signal = shadow; });
                     inserted.emplace_back(position, std::move(operation));
                 }
                 const auto regions = process.driver_regions;

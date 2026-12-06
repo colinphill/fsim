@@ -62,6 +62,14 @@ std::string compiled_systemverilog_integral_identity(
     const semantic::sv::Declaration& declaration,
     const std::string_view display)
 {
+    auto form = semantic::SpecializedHirActualForm::other;
+    return compiled_systemverilog_integral_identity(declaration, display, form);
+}
+
+std::string compiled_systemverilog_integral_identity(
+    const semantic::sv::Declaration& declaration,
+    const std::string_view display, semantic::SpecializedHirActualForm& form)
+{
     if (display.starts_with("svconst-v3:") || !declaration.type
         || !declaration.type->executable_width
         || *declaration.type->executable_width == 0U
@@ -101,6 +109,7 @@ std::string compiled_systemverilog_integral_identity(
         ? frontend::ValueDomain::Logic4
         : frontend::ValueDomain::Bit2;
     const auto& nominal_type = declaration.type->target.spelling;
+    form = semantic::SpecializedHirActualForm::value;
     return "svconst-v3:b=0:w=" + std::to_string(width)
         + ":s=" + (declaration.type->signed_value ? "1" : "0")
         + ":u=0:d="
@@ -601,6 +610,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
             return result;
         }
         auto identity_value = binding.identity;
+        auto identity_form = binding.form;
         const auto formal = compiled_->find_declaration(binding.formal);
         const auto formal_is_type_parameter = formal
             && formal->systemverilog != nullptr
@@ -611,6 +621,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                 = hierarchy_sv_parameters_detail::
                     compiled_systemverilog_type_identity(
                         *binding.systemverilog_type);
+            identity_form = semantic::SpecializedHirActualForm::type;
         } else if (formal_is_type_parameter
             && binding.actual_declaration) {
             const auto actual
@@ -627,6 +638,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                     identity_value
                         = hierarchy_sv_parameters_detail::
                             compiled_systemverilog_type_identity(*type);
+                    identity_form = semantic::SpecializedHirActualForm::type;
                 }
             }
         }
@@ -666,6 +678,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                     continue;
                 }
                 identity_value = scalar->canonical();
+                identity_form = semantic::SpecializedHirActualForm::value;
             } else if (!formal->systemverilog->type
                 || formal->systemverilog->type->builtin
                     != support::SystemVerilogBuiltinType::string) {
@@ -715,14 +728,16 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                 }
                 if (constant) {
                     identity_value = constant->canonical();
+                    identity_form = semantic::SpecializedHirActualForm::value;
                 } else if (const auto value
                     = value_scope.evaluate_integral_expression(
                         *binding.expression)) {
+                    identity_form = semantic::SpecializedHirActualForm::other;
                     identity_value
                         = hierarchy_sv_parameters_detail::
                             compiled_systemverilog_integral_identity(
                                 *formal->systemverilog,
-                                std::to_string(*value));
+                                std::to_string(*value), identity_form);
                 }
             }
         }
@@ -743,6 +758,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
             binding.systemverilog_type,
             binding.vhdl_type,
         });
+        result.actuals.back().form = identity_form;
     }
     append_systemverilog_type_actual_context(
         child, working_specialization, result.actuals);

@@ -2,6 +2,8 @@
 #include "simir_internal.hpp"
 #include "simir_operation_list_sharing.hpp"
 
+#include <cstdlib>
+#include <cstdio>
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -107,6 +109,15 @@ std::array<InternedStringBucket, 64>& interned_string_buckets()
 }
 
 } // namespace
+
+void signal_slot_unresolved(const SignalSlot slot)
+{
+    std::fprintf(stderr,
+        "fsim internal error: signal slot %u of a contextual body reached a "
+        "consumer without a binding (REPLAN R3)\n",
+        static_cast<unsigned>(slot.index));
+    std::abort();
+}
 
 ExecutionPoint::ExecutionPoint(const ProcessId execution_process,
     const ProcessId source_process,
@@ -272,12 +283,12 @@ void remap_program_signals(Operation& operation, Mapper&& mapper)
         [&](auto& value) {
             using Type = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<Type, ReadSignal>) {
-                value.signal = mapper(value.signal);
+                value.signal = mapper(value.signal.id());
                 if (value.clock) {
-                    value.clock = mapper(*value.clock);
+                    value.clock = mapper(value.clock->id());
                 }
                 if (value.gate) {
-                    value.gate = mapper(*value.gate);
+                    value.gate = mapper(value.gate->id());
                 }
             } else if constexpr (
                 std::is_same_v<Type, WriteBlocking>
@@ -287,7 +298,7 @@ void remap_program_signals(Operation& operation, Mapper&& mapper)
                 || std::is_same_v<Type, WriteUpdateSlice>
                 || std::is_same_v<Type, WriteProjectedSlice>
                 || std::is_same_v<Type, WriteUpdateDynamicPartSlice>) {
-                value.signal = mapper(value.signal);
+                value.signal = mapper(value.signal.id());
             }
         },
         operation);
@@ -470,11 +481,11 @@ OperationList::instance_operation_overrides() const
                         return signal(signal_id) != signal_id;
                     };
                     if constexpr (std::is_same_v<Type, ReadSignal>) {
-                        affected = is_remapped(operation.signal)
+                        affected = is_remapped(operation.signal.id())
                             || (operation.clock
-                                && is_remapped(*operation.clock))
+                                && is_remapped(operation.clock->id()))
                             || (operation.gate
-                                && is_remapped(*operation.gate));
+                                && is_remapped(operation.gate->id()));
                     } else if constexpr (
                         std::is_same_v<Type, WriteBlocking>
                         || std::is_same_v<Type, WriteUpdate>
@@ -484,7 +495,7 @@ OperationList::instance_operation_overrides() const
                         || std::is_same_v<Type, WriteProjectedSlice>
                         || std::is_same_v<
                             Type, WriteUpdateDynamicPartSlice>) {
-                        affected = is_remapped(operation.signal);
+                        affected = is_remapped(operation.signal.id());
                     } else if constexpr (std::is_same_v<Type, DebugPoint>) {
                         affected = debug_scope(operation.scope)
                             != operation.scope;
@@ -805,11 +816,11 @@ operation_list_detail::ShareAccess::instance_override_indices(
                         return operations.signal(signal_id) != signal_id;
                     };
                     if constexpr (std::is_same_v<Type, ReadSignal>) {
-                        affected = is_remapped(operation.signal)
+                        affected = is_remapped(operation.signal.id())
                             || (operation.clock
-                                && is_remapped(*operation.clock))
+                                && is_remapped(operation.clock->id()))
                             || (operation.gate
-                                && is_remapped(*operation.gate));
+                                && is_remapped(operation.gate->id()));
                     } else if constexpr (
                         std::is_same_v<Type, WriteBlocking>
                         || std::is_same_v<Type, WriteUpdate>
@@ -819,7 +830,7 @@ operation_list_detail::ShareAccess::instance_override_indices(
                         || std::is_same_v<Type, WriteProjectedSlice>
                         || std::is_same_v<
                             Type, WriteUpdateDynamicPartSlice>) {
-                        affected = is_remapped(operation.signal);
+                        affected = is_remapped(operation.signal.id());
                     }
                 },
                 operations.storage()[index]);
@@ -997,12 +1008,12 @@ bool operation_list_detail::ShareAccess::share_impl(
                             == right->clock.has_value()
                         && left.clock_edge == right->clock_edge
                         && left.gate.has_value() == right->gate.has_value()
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.clock) {
-                        compatible = map_signal(*left.clock, *right->clock);
+                        compatible = map_signal(left.clock->id(), right->clock->id());
                     }
                     if (compatible && left.gate) {
-                        compatible = map_signal(*left.gate, *right->gate);
+                        compatible = map_signal(left.gate->id(), right->gate->id());
                     }
                     if (compatible
                         && (left.signal != right->signal
@@ -1018,7 +1029,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                         && left.delay == right->delay
                         && left.rejection == right->rejection
                         && left.mode == right->mode
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.signal != right->signal) {
                         operation_overrides.push_back(
                             { static_cast<InstructionIndex>(index),
@@ -1031,7 +1042,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                         && left.delay == right->delay
                         && left.rejection == right->rejection
                         && left.mode == right->mode
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.signal != right->signal) {
                         operation_overrides.push_back(
                             { static_cast<InstructionIndex>(index),
@@ -1041,7 +1052,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                     std::is_same_v<Type, WriteBlocking>
                     || std::is_same_v<Type, WriteUpdate>) {
                     compatible = left.source == right->source
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.signal != right->signal) {
                         operation_overrides.push_back(
                             { static_cast<InstructionIndex>(index),
@@ -1052,7 +1063,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                     || std::is_same_v<Type, WriteUpdateSlice>) {
                     compatible = left.source == right->source
                         && left.offset == right->offset
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.signal != right->signal) {
                         operation_overrides.push_back(
                             { static_cast<InstructionIndex>(index),
@@ -1062,7 +1073,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                     std::is_same_v<Type, WriteUpdateDynamicPartSlice>) {
                     compatible = left.source == right->source
                         && left.selection == right->selection
-                        && map_signal(left.signal, right->signal);
+                        && map_signal(left.signal.id(), right->signal.id());
                     if (compatible && left.signal != right->signal) {
                         operation_overrides.push_back(
                             { static_cast<InstructionIndex>(index),

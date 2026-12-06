@@ -105,7 +105,7 @@ struct OwnedDriverDemotionTestAccess {
             && load != nullptr && load->destination == 0U
             && load->value.width() == width
             && load->value.is_logic9() == (value_kind == ValueKind::logic9)
-            && write != nullptr && write->signal == signal
+            && write != nullptr && write->signal.id() == signal
             && write->source == 0U && write->offset == offset
             && write->delay == delay && write->rejection == rejection
             && write->mode == mode
@@ -486,7 +486,7 @@ void require_two_register_constant_copy_program(
             && statement->scope == "copy.statement"
             && load && load->destination == 0U && load->value == value
             && copy && copy->destination == 1U && copy->source == 0U
-            && write && write->signal == target && write->source == 1U
+            && write && write->signal.id() == target && write->source == 1U
             && write->domain == SignalUpdateDomain::systemverilog_active
             && regions.size() == 1U
             && regions.front().signal == target
@@ -1451,7 +1451,7 @@ void test_constant_driver_startup_bank_slice()
     auto write_operation = public_process.operations.expanded(2U);
     const auto* const write = operation_get_if<WriteUpdateSlice>(
         &write_operation);
-    require(write != nullptr && write->signal == target
+    require(write != nullptr && write->signal.id() == target
             && write->source == 0U && write->offset == 2U
             && write->domain == SignalUpdateDomain::systemverilog_active
             && OwnedDriverDemotionTestAccess::startup_write_body_materialized(
@@ -1585,8 +1585,8 @@ void test_shared_constant_slice_startup_uses_instance_signal()
     const auto* const sibling_write
         = operation_get_if<WriteUpdateSlice>(&sibling_write_operation);
     require(first_write != nullptr && sibling_write != nullptr
-            && first_write->signal == first_signal
-            && sibling_write->signal == sibling_signal
+            && first_write->signal.id() == first_signal
+            && sibling_write->signal.id() == sibling_signal
             && first_write->offset == 2U && sibling_write->offset == 2U
             && first_public.operations.shares_body_with(
                 sibling_public.operations),

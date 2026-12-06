@@ -401,16 +401,16 @@ inline void assert_view_rows(const ElaboratedDesign& design)
 
     auto first_read_operation = first.operations().expanded(0U);
     const auto* first_read = operation_get_if<ReadSignal>(&first_read_operation);
-    assert(first_read != nullptr && first_read->signal == 0U);
+    assert(first_read != nullptr && first_read->signal.id() == 0U);
     auto second_read_operation = second.operations().expanded(0U);
     const auto* second_read = operation_get_if<ReadSignal>(&second_read_operation);
-    assert(second_read != nullptr && second_read->signal == 1U);
+    assert(second_read != nullptr && second_read->signal.id() == 1U);
     auto first_write_operation = first.operations().expanded(1U);
     const auto* first_write = operation_get_if<WriteUpdate>(&first_write_operation);
-    assert(first_write != nullptr && first_write->signal == 2U);
+    assert(first_write != nullptr && first_write->signal.id() == 2U);
     auto second_write_operation = second.operations().expanded(1U);
     const auto* second_write = operation_get_if<WriteUpdate>(&second_write_operation);
-    assert(second_write != nullptr && second_write->signal == 3U);
+    assert(second_write != nullptr && second_write->signal.id() == 3U);
     auto first_debug_operation = first.operations().expanded(2U);
     const auto* first_debug = operation_get_if<DebugPoint>(&first_debug_operation);
     assert(first_debug != nullptr && first_debug->scope == "top.first_scope");
@@ -438,10 +438,10 @@ inline void assert_facade_rows(const std::vector<Process>& processes)
     assert(processes[2U].debug_locals.front().name == "independent_sample");
     auto second_read_operation = processes[1U].operations.expanded(0U);
     const auto* second_read = operation_get_if<ReadSignal>(&second_read_operation);
-    assert(second_read != nullptr && second_read->signal == 1U);
+    assert(second_read != nullptr && second_read->signal.id() == 1U);
     auto second_write_operation = processes[1U].operations.expanded(1U);
     const auto* second_write = operation_get_if<WriteUpdate>(&second_write_operation);
-    assert(second_write != nullptr && second_write->signal == 3U);
+    assert(second_write != nullptr && second_write->signal.id() == 3U);
     auto second_debug_operation = processes[1U].operations.expanded(2U);
     const auto* second_debug = operation_get_if<DebugPoint>(&second_debug_operation);
     assert(second_debug != nullptr && second_debug->scope == "top.second_scope");

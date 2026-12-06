@@ -993,7 +993,7 @@ end architecture;
           if (delayed == nullptr || delayed->delay != 10U
               || delayed->mode
                   != fsim::runtime::simir::ProjectedDelayMode::inertial
-              || project->design.signals().at(delayed->signal).width
+              || project->design.signals().at(delayed->signal.id()).width
                   != width) {
             continue;
           }

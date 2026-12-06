@@ -3249,7 +3249,7 @@ void Interpreter::Impl::execute_container(
     if (!operation.nonblocking && operation.transaction_signal) {
         stage_update(
             process.id,
-            *operation.transaction_signal,
+            operation.transaction_signal->id(),
             PackedLogic4 { 1, Logic4::zero },
             process_domain == ProcessSchedulingDomain::systemverilog
                 ? SignalUpdateDomain::systemverilog_active
@@ -3375,7 +3375,7 @@ void Interpreter::Impl::execute_container(
     if (operation.transaction_signal) {
         stage_update(
             process.id,
-            *operation.transaction_signal,
+            operation.transaction_signal->id(),
             PackedLogic4 { 1, Logic4::zero },
             process_domain == ProcessSchedulingDomain::systemverilog
                 ? operation.nonblocking

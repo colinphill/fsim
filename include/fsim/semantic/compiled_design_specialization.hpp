@@ -78,6 +78,22 @@ struct SpecializedHirVhdlBooleanArrayValue {
         const SpecializedHirVhdlBooleanArrayValue&) = default;
 };
 
+// What an actual's canonical identity encodes, recorded where the identity
+// is produced so that no consumer reads it back from the identity's text
+// (owner 12-06, REPLAN R1): a resolved constant value (VHDL scalar, real,
+// composite or Boolean-array constant; SystemVerilog constant, scalar or
+// string), a complete SystemVerilog type, or anything else (an expression,
+// declaration, callable, package or partial identity). `unclassified`
+// marks a producer that records no form for an identity that may encode a
+// value or type (it then shares no template entry); verify mode accepts it
+// and rejects an `other` the identity's encoding contradicts.
+enum class SpecializedHirActualForm : std::uint8_t {
+    other,
+    value,
+    type,
+    unclassified,
+};
+
 struct SpecializedHirActualIdentity {
     DeclarationId declaration;
     std::string identity;
@@ -136,6 +152,8 @@ struct SpecializedHirActualIdentity {
     // identity gives a STD_ULOGIC '0' or '1'). No actual expression, never
     // an elaboration actual, never a specialization-cache key component.
     bool parameter_value { };
+    // What `identity` encodes (SpecializedHirActualForm).
+    SpecializedHirActualForm form { };
 
     friend bool operator==(const SpecializedHirActualIdentity&,
         const SpecializedHirActualIdentity&) = default;
@@ -219,6 +237,8 @@ struct SpecializedHirAssociationBinding {
     // interface port without one, the interface instance of that name
     // elaboration finds by occurrence (23.9).
     bool wildcard { };
+    // What `identity` encodes (SpecializedHirActualForm).
+    SpecializedHirActualForm form { };
 
     friend bool operator==(const SpecializedHirAssociationBinding&,
         const SpecializedHirAssociationBinding&) = default;

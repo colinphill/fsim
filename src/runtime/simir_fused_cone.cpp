@@ -159,12 +159,12 @@ void Interpreter::Impl::materialize_fused_cone(const std::size_t cone_index)
                     reg(op.destination)
                         = coerce_value_kind(reg(op.source), ValueKind::logic4);
                 } else if constexpr (std::is_same_v<T, ReadSignal>) {
-                    if (is_internal(op.signal)) {
-                        const auto found = internal_values.find(op.signal);
+                    if (is_internal(op.signal.id())) {
+                        const auto found = internal_values.find(op.signal.id());
                         reg(op.destination) = found != internal_values.end()
-                            ? found->second : read_committed(op.signal);
+                            ? found->second : read_committed(op.signal.id());
                     } else {
-                        reg(op.destination) = read_committed(op.signal);
+                        reg(op.destination) = read_committed(op.signal.id());
                     }
                 } else if constexpr (std::is_same_v<T, Binary>) {
                     reg(op.destination)
@@ -209,10 +209,10 @@ void Interpreter::Impl::materialize_fused_cone(const std::size_t cone_index)
                     reg(op.destination) = std::move(converted);
                 } else if constexpr (std::is_same_v<T, WriteUpdate>
                     || std::is_same_v<T, WriteBlocking>) {
-                    record_write(op.signal, reg(op.source), std::nullopt);
+                    record_write(op.signal.id(), reg(op.source), std::nullopt);
                 } else if constexpr (std::is_same_v<T, WriteUpdateSlice>
                     || std::is_same_v<T, WriteBlockingSlice>) {
-                    record_write(op.signal, reg(op.source), op.offset);
+                    record_write(op.signal.id(), reg(op.source), op.offset);
                 } else if constexpr (std::is_same_v<T, Jump>) {
                     next = op.target;
                 } else if constexpr (std::is_same_v<T, Branch>) {

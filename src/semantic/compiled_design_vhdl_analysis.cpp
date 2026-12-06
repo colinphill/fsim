@@ -15,6 +15,7 @@
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -4810,13 +4811,15 @@ private:
 
     void error(const char* code, std::string message, const SourceSpanId source,
         const std::vector<SourceSpanId>& notes = {},
-        const char* note_label = "conflicting use clause")
+        const char* note_label = "conflicting use clause",
+        const std::source_location where = std::source_location::current())
     {
         if (quiet_) {
             return;
         }
         failed_ = true;
         diagnostic::Diagnostic report;
+        report.origin = where;
         report.severity = diagnostic::Severity::error;
         report.code = code;
         report.message = std::move(message);

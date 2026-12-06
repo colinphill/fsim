@@ -584,7 +584,7 @@ void Interpreter::Impl::schedule_net_delay(
     const WriteNetDelay& operation,
     PackedLogic4 value)
 {
-    const auto signal = operation.signal;
+    const auto signal = operation.signal.id();
     const auto origin = capture_signal_change_origin(process, operation.domain);
     (void)get_signal(signal);
     const auto target_width = driven_values[signal].width();

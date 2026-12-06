@@ -267,6 +267,7 @@ void import_diagnostic(
   converted.code = input.code;
   converted.message = input.message;
   converted.span = span(input.span);
+  converted.origin = input.origin;
   converted.notes.reserve(input.expansion_stack.size());
   for (const auto& expansion : input.expansion_stack) {
     converted.notes.push_back({display_expansion_description(expansion), {}});

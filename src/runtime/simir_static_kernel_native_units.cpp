@@ -2339,9 +2339,9 @@ bool Interpreter::Impl::StaticKernel::member_writes_watched(
         visit_operation([&](const auto& op) {
             using T = std::decay_t<decltype(op)>;
             if constexpr (requires { op.signal; }) {
-                if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>, SignalId>
+                if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(op.signal)>>
                     && !std::is_same_v<T, ReadSignal>) {
-                    stores = watched(op.signal);
+                    stores = watched(::fsim::runtime::simir::signal_field_id(op.signal));
                 }
             }
         }, operation);

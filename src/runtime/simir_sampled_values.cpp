@@ -258,16 +258,16 @@ Interpreter::Impl::sampled_ring_plan() const
             if (read == nullptr
                 || !sampled_history_kind(read->kind)
                 || (read->kind == SignalReadKind::sampled && !read->clock)
-                || read->signal >= signals.size()
-                || (read->clock && *read->clock >= signals.size())
-                || (read->gate && *read->gate >= signals.size())) {
+                || read->signal.id() >= signals.size()
+                || (read->clock && read->clock->id() >= signals.size())
+                || (read->gate && read->gate->id() >= signals.size())) {
                 continue;
             }
             const SampledHistoryKey key {
-                read->signal,
-                read->clock,
+                read->signal.id(),
+                runtime::simir::optional_signal_id(read->clock),
                 read->clock_edge,
-                read->gate,
+                runtime::simir::optional_signal_id(read->gate),
                 program.scheduling_domain()
             };
             const auto [entry, inserted] = capacities.try_emplace(key, 0U);
@@ -608,11 +608,11 @@ void Interpreter::Impl::run_sampled_read(
     AssertionStorage& storage,
     const ReadSignal& operation)
 {
-    (void)get_signal(operation.signal);
+    (void)get_signal(operation.signal.id());
     if (operation.kind == SignalReadKind::current) {
         storage.fail("current signal read reached the sampled-read service");
     }
-    if (sampled_value_in_kernel(operation.signal)) {
+    if (sampled_value_in_kernel(operation.signal.id())) {
         run_kernel_sampled_read(storage, operation);
         return;
     }
@@ -623,10 +623,10 @@ void Interpreter::Impl::run_sampled_read(
                 || (signal < sampled_value_dependency_mask.size()
                     && sampled_value_dependency_mask[signal] != 0U));
     };
-    if (!has_sampled_value(operation.signal)) {
+    if (!has_sampled_value(operation.signal.id())) {
         storage.fail("sampled signal state is unavailable");
     }
-    const auto& slot_value = sampled_values[operation.signal];
+    const auto& slot_value = sampled_values[operation.signal.id()];
     // A SystemVerilog reader sees a std_logic value through the Logic4
     // mapping (IEEE 1800-2023 21.2.1.3): 'H' is 1, 'L' is 0, 'U', 'W' and '-'
     // are x. The history keeps the nine codes, which the other domains'
@@ -643,7 +643,7 @@ void Interpreter::Impl::run_sampled_read(
         || operation.kind == SignalReadKind::falling
         || operation.kind == SignalReadKind::steady
         || operation.kind == SignalReadKind::changing) {
-        const auto& future = logical_signal_value(operation.signal);
+        const auto& future = logical_signal_value(operation.signal.id());
         if (operation.kind == SignalReadKind::future) {
             storage.write(operation.destination, reader_value(future));
             return;
@@ -675,42 +675,42 @@ void Interpreter::Impl::run_sampled_read(
         storage.fail("sampled history depth is zero");
     }
     if (operation.clock) {
-        if (!has_sampled_value(*operation.clock)
-            || *operation.clock >= signal_events.size()
-            || *operation.clock >= signal_event_scheduling_stamps.size()) {
+        if (!has_sampled_value(operation.clock->id())
+            || operation.clock->id() >= signal_events.size()
+            || operation.clock->id() >= signal_event_scheduling_stamps.size()) {
             storage.fail("sampled clock state is unavailable");
         }
-        if (logical_signal_value(*operation.clock).width() == 0U
-            || logical_signal_last_value(*operation.clock).width() == 0U) {
+        if (logical_signal_value(operation.clock->id()).width() == 0U
+            || logical_signal_last_value(operation.clock->id()).width() == 0U) {
             storage.fail("sampled clock must have a nonzero width");
         }
     }
     if (operation.gate) {
-        if (!has_sampled_value(*operation.gate)) {
+        if (!has_sampled_value(operation.gate->id())) {
             storage.fail("sampled gating state is unavailable");
         }
-        if (sampled_values[*operation.gate].width() == 0U) {
+        if (sampled_values[operation.gate->id()].width() == 0U) {
             storage.fail("sampled gate must have a nonzero width");
         }
     }
     const SampledHistoryKey key {
-        operation.signal,
-        operation.clock,
+        operation.signal.id(),
+        runtime::simir::optional_signal_id(operation.clock),
         operation.clock_edge,
-        operation.gate,
+        runtime::simir::optional_signal_id(operation.gate),
         storage.domain()
     };
     const auto ring_offset = ensure_sampled_ring(key,
         sampled_history_capacity(operation),
-        sampled_defaults[operation.signal]);
+        sampled_defaults[operation.signal.id()]);
     const auto process_domain = storage.domain();
     auto slot = make_sampled_history_slot(
         scheduler.now(), process_domain, SignalChangeOrigin { }, 0U);
     bool sample = !operation.clock;
     if (operation.clock) {
-        const auto& event = signal_events[*operation.clock];
+        const auto& event = signal_events[operation.clock->id()];
         const auto& stamp
-            = signal_event_scheduling_stamps[*operation.clock];
+            = signal_event_scheduling_stamps[operation.clock->id()];
         const bool systemverilog_history
             = process_domain == ProcessSchedulingDomain::systemverilog;
         const bool same_systemverilog_domain
@@ -731,12 +731,12 @@ void Interpreter::Impl::run_sampled_read(
                 : EdgeKind::negedge;
             sample = edge_matches(
                 edge,
-                logical_signal_last_value(*operation.clock).get(0U),
-                logical_signal_value(*operation.clock).get(0U));
+                logical_signal_last_value(operation.clock->id()).get(0U),
+                logical_signal_value(operation.clock->id()).get(0U));
         }
     }
     if (sample && operation.gate) {
-        sample = sampled_values[*operation.gate].get(0U) == Logic4::one;
+        sample = sampled_values[operation.gate->id()].get(0U) == Logic4::one;
     }
     auto* const ring = sampled_ring_words.data() + ring_offset;
     const bool same_sampled_time_step = same_sampled_history_slot(ring, slot);
@@ -746,7 +746,7 @@ void Interpreter::Impl::run_sampled_read(
     const bool current_time_step_has_sample
         = sample || same_sampled_time_step;
     storage.write(operation.destination, sampled_history_result(operation, ring,
-        slot_value, sampled_defaults[operation.signal],
+        slot_value, sampled_defaults[operation.signal.id()],
         current_time_step_has_sample,
         process_domain == ProcessSchedulingDomain::systemverilog));
 }
@@ -759,7 +759,7 @@ void Interpreter::Impl::run_kernel_sampled_read(
     // plan_sampled_state): the kernel samples them at each time slot's
     // start and appends a ring at its clock's edge, so a read only reads.
     // The kernel's values are Logic4 (a SystemVerilog member's reads).
-    const auto slot_value = kernel_sampled_value(operation.signal);
+    const auto slot_value = kernel_sampled_value(operation.signal.id());
     switch (operation.kind) {
     case SignalReadKind::future:
     case SignalReadKind::rising:
@@ -767,7 +767,7 @@ void Interpreter::Impl::run_kernel_sampled_read(
     case SignalReadKind::steady:
     case SignalReadKind::changing: {
         // The global clocking forms read the current value (16.9.4).
-        const auto future = kernel_current_value(operation.signal);
+        const auto future = kernel_current_value(operation.signal.id());
         if (operation.kind == SignalReadKind::future) {
             storage.write(operation.destination, future);
             return;
@@ -812,10 +812,10 @@ void Interpreter::Impl::run_kernel_sampled_read(
         storage.fail("unclocked sampled history of a kernel signal");
     }
     const SampledHistoryKey key {
-        operation.signal,
-        operation.clock,
+        operation.signal.id(),
+        runtime::simir::optional_signal_id(operation.clock),
         operation.clock_edge,
-        operation.gate,
+        runtime::simir::optional_signal_id(operation.gate),
         ProcessSchedulingDomain::systemverilog
     };
     const auto* const ring = kernel_sampled_ring(key);
@@ -825,7 +825,7 @@ void Interpreter::Impl::run_kernel_sampled_read(
     const auto slot = make_sampled_history_slot(kernel_sampled_now(),
         ProcessSchedulingDomain::systemverilog, SignalChangeOrigin { }, 0U);
     const auto initial = coerce_value_kind(
-        get_signal(operation.signal).initial_value, ValueKind::logic4);
+        get_signal(operation.signal.id()).initial_value, ValueKind::logic4);
     storage.write(operation.destination, sampled_history_result(operation, ring,
         slot_value, initial, same_sampled_history_slot(ring, slot), true));
 }

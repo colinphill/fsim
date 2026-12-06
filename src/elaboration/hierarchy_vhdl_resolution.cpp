@@ -556,15 +556,15 @@ void HierarchyBuilder::compose_vhdl_output_routes()
         for (const auto& operation : process.operations()) {
             if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
                 if (read->kind != SignalReadKind::current || read->clock
-                    || read->gate || read->signal >= design_.signal_info_.size()
-                    || signal_width(read->signal)
+                    || read->gate || read->signal.id() >= design_.signal_info_.size()
+                    || signal_width(read->signal.id())
                         > std::numeric_limits<std::uint32_t>::max()) {
                     eligible = false;
                     break;
                 }
-                pieces.insert_or_assign(read->destination, Piece { read->signal,
+                pieces.insert_or_assign(read->destination, Piece { read->signal.id(),
                     0U, static_cast<std::uint32_t>(
-                        signal_width(read->signal)) });
+                        signal_width(read->signal.id())) });
             } else if (const auto* extract
                 = operation_get_if<Extract>(&operation)) {
                 const auto piece = pieces.find(extract->source);
@@ -592,15 +592,15 @@ void HierarchyBuilder::compose_vhdl_output_routes()
                 = operation_get_if<WriteUpdate>(&operation)) {
                 const auto piece = pieces.find(write->source);
                 if (piece == pieces.end()
-                    || write->signal >= design_.signal_info_.size()
-                    || piece->second.width != signal_width(write->signal)
-                    || !place(write->signal, write->source, 0U)) {
+                    || write->signal.id() >= design_.signal_info_.size()
+                    || piece->second.width != signal_width(write->signal.id())
+                    || !place(write->signal.id(), write->source, 0U)) {
                     eligible = false;
                     break;
                 }
             } else if (const auto* slice
                 = operation_get_if<WriteUpdateSlice>(&operation)) {
-                if (!place(slice->signal, slice->source, slice->offset)) {
+                if (!place(slice->signal.id(), slice->source, slice->offset)) {
                     eligible = false;
                     break;
                 }
@@ -1040,14 +1040,14 @@ void HierarchyBuilder::read_vhdl_formal_driving_values(
     if (vhdl_formal_driving_mirrors_.empty()) {
         return;
     }
-    const auto retarget = [&](SignalId& signal) {
+    const auto retarget = runtime::simir::signal_field_rewrite([&](SignalId& signal) {
         const auto mirror = vhdl_formal_driving_mirrors_.find(signal);
         if (mirror == vhdl_formal_driving_mirrors_.end()) {
             return false;
         }
         signal = mirror->second;
         return true;
-    };
+    });
     for (std::size_t index { }; index < process.operations.size(); ++index) {
         auto operation = process.operations.expanded(index);
         bool changed { };

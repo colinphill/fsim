@@ -8923,6 +8923,7 @@ provided_type_of_stored_identity(
         std::string identity;
         std::optional<std::string> elaborated_bits;
         std::optional<semantic::vhdl::SubtypeIndication> elaborated_subtype;
+        semantic::SpecializedHirActualForm form { };
     };
 
     std::optional<CompiledVhdlRootGenericValue>
@@ -8947,7 +8948,8 @@ provided_type_of_stored_identity(
             // physical value keeps its domain and width.
             return CompiledVhdlRootGenericValue {
                 compiled_vhdl_integral_identity(generic, number),
-                std::nullopt, std::nullopt };
+                std::nullopt, std::nullopt,
+                semantic::SpecializedHirActualForm::value };
         };
         const auto elaborated = [&](const PackedLogic4& bits,
                                     semantic::vhdl::SubtypeIndication shape)
@@ -9648,6 +9650,7 @@ provided_type_of_stored_identity(
         const semantic::SpecializedHirAssociationBinding& binding)
     {
         auto identity = binding.identity;
+        auto identity_form = binding.form;
         auto actual_declaration = binding.actual_declaration;
         if (actual_declaration) {
             const auto forwarded
@@ -9827,15 +9830,19 @@ provided_type_of_stored_identity(
                 for (const auto element : array.elements) {
                     identity.push_back(element == 0U ? '0' : '1');
                 }
+                identity_form = semantic::SpecializedHirActualForm::value;
             } else if (string_value) {
                 identity = semantic::systemverilog_string_identity(
                     *string_value);
+                identity_form = semantic::SpecializedHirActualForm::value;
             } else if (value) {
                 identity = compiled_vhdl_integral_identity(
                     *formal->vhdl, *value);
+                identity_form = semantic::SpecializedHirActualForm::value;
             } else if (composite) {
                 identity = compiled_vhdl_composite_identity(
                     parent, *formal->vhdl, *composite);
+                identity_form = semantic::SpecializedHirActualForm::value;
                 const auto evaluated
                     = parent.evaluate_vhdl_constant_expression(
                         *binding.expression);
@@ -9931,6 +9938,7 @@ provided_type_of_stored_identity(
             binding.vhdl_type,
             binding.source,
         };
+        actual.form = identity_form;
         actual.vhdl_packed_value = std::move(vhdl_packed_value);
         actual.vhdl_boolean_array_value
             = std::move(vhdl_boolean_array_value);
@@ -10160,6 +10168,7 @@ provided_type_of_stored_identity(
                     actual.identity = std::move(identity);
                     normalized_actual = true;
                 }
+                actual.form = semantic::SpecializedHirActualForm::value;
                 continue;
             }
             if (!hir_systemverilog_explicit_integral_type(
@@ -10183,6 +10192,7 @@ provided_type_of_stored_identity(
                 actual.identity = std::move(identity);
                 normalized_actual = true;
             }
+            actual.form = semantic::SpecializedHirActualForm::value;
         }
         if (normalized_actual) {
             result = semantic::make_specialized_hir_unit(
@@ -10226,6 +10236,7 @@ provided_type_of_stored_identity(
                           std::nullopt,
                           declaration->systemverilog->default_type,
                           std::nullopt });
+                      actuals.back().form = semantic::SpecializedHirActualForm::type;
                       appended = true;
                       return;
                   }
@@ -10242,6 +10253,7 @@ provided_type_of_stored_identity(
                               semantic::systemverilog_string_identity(*string_value),
                               std::nullopt,
                               declaration->systemverilog->initializer });
+                          actuals.back().form = semantic::SpecializedHirActualForm::value;
                           appended = true;
                       } else if (failures != nullptr) {
                           failures->push_back({ "FSIM-ELAB-SVSTRING-001",
@@ -10274,6 +10286,7 @@ provided_type_of_stored_identity(
                           actuals.push_back({ declaration_id, scalar->canonical(),
                               std::nullopt,
                               declaration->systemverilog->initializer });
+                          actuals.back().form = semantic::SpecializedHirActualForm::value;
                           appended = true;
                       } else if (failures != nullptr) {
                           failures->push_back({ "FSIM-ELAB-PARAM-005",
@@ -10332,16 +10345,19 @@ provided_type_of_stored_identity(
                       actuals.push_back({ declaration_id, constant->canonical(),
                           std::nullopt,
                           declaration->systemverilog->initializer });
+                      actuals.back().form = semantic::SpecializedHirActualForm::value;
                       appended = true;
                   } else if (const auto value
                       = result->evaluate_integral_expression(
                           *declaration->systemverilog->initializer)) {
-                      actuals.push_back({ declaration_id,
-                          compiled_systemverilog_integral_identity(
-                              *declaration->systemverilog,
-                              std::to_string(*value)),
+                      auto identity_form = semantic::SpecializedHirActualForm::other;
+                      auto identity = compiled_systemverilog_integral_identity(
+                          *declaration->systemverilog,
+                          std::to_string(*value), identity_form);
+                      actuals.push_back({ declaration_id, std::move(identity),
                           std::nullopt,
                           declaration->systemverilog->initializer });
+                      actuals.back().form = identity_form;
                       appended = true;
                   } else if (!constant_error.empty()) {
                       if (failures != nullptr) {
@@ -10359,6 +10375,7 @@ provided_type_of_stored_identity(
                           semantic::systemverilog_string_identity(*string_value),
                           std::nullopt,
                           declaration->systemverilog->initializer });
+                      actuals.back().form = semantic::SpecializedHirActualForm::value;
                       appended = true;
                   } else if (const auto initializer = result->find_expression(
                                  *declaration->systemverilog->initializer);
@@ -10466,6 +10483,7 @@ provided_type_of_stored_identity(
                           compiled_vhdl_integral_identity(
                               *declaration->vhdl, *value),
                           std::nullopt });
+                      actuals.back().form = semantic::SpecializedHirActualForm::value;
                       appended = true;
                       static_cast<void>(refresh_specialization());
                   } else if (composite) {
@@ -10474,6 +10492,7 @@ provided_type_of_stored_identity(
                               *result, *declaration->vhdl, *composite),
                           std::nullopt,
                           declaration->vhdl->initializer });
+                      actuals.back().form = semantic::SpecializedHirActualForm::value;
                       appended = true;
                       static_cast<void>(refresh_specialization());
                   } else if (failures != nullptr
@@ -21358,6 +21377,7 @@ void HierarchyBuilder::resolve_compiled_systemverilog_virtual_interface_initiali
                 binding.vhdl_type,
                 binding.source,
             });
+            interface_actuals.back().form = binding.form;
         }
         auto specialized_interface = compiled_specialization(
             validated_compiled_, interface->id, interface_actuals,
@@ -21953,6 +21973,11 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                         std::nullopt,
                         std::nullopt,
                     });
+                    // The interface's published identities carry no form
+                    // record (F-BF-IFACE-FORM): the actual shares no
+                    // template entry.
+                    child_actuals.back().form
+                        = semantic::SpecializedHirActualForm::unclassified;
                 }
                 break;
             }
@@ -22809,6 +22834,7 @@ HierarchyBuilder::compiled_vhdl_root_generic_actuals(
             return false;
         }();
         std::optional<std::string> identity;
+        auto identity_form = semantic::SpecializedHirActualForm::value;
         std::optional<std::string> elaborated_bits;
         std::optional<semantic::vhdl::SubtypeIndication> elaborated_subtype;
         if (string_subtype) {
@@ -22841,6 +22867,7 @@ HierarchyBuilder::compiled_vhdl_root_generic_actuals(
                 : std::nullopt;
             if (parsed) {
                 identity = parsed->identity;
+                identity_form = parsed->form;
                 elaborated_bits = parsed->elaborated_bits;
                 elaborated_subtype = parsed->elaborated_subtype;
             }
@@ -22856,6 +22883,7 @@ HierarchyBuilder::compiled_vhdl_root_generic_actuals(
         semantic::SpecializedHirActualIdentity actual;
         actual.declaration = declaration_id;
         actual.identity = std::move(*identity);
+        actual.form = identity_form;
         actual.vhdl_elaborated_bits = std::move(elaborated_bits);
         actual.vhdl_elaborated_subtype = std::move(elaborated_subtype);
         actuals.push_back(std::move(actual));
@@ -23491,6 +23519,7 @@ void HierarchyBuilder::apply_compiled_vhdl_timing_annotations(
         if (!vector_form && count == 1U) {
             actual.identity = compiled_vhdl_integral_identity(
                 *declaration->vhdl, current[0][0]);
+            actual.form = semantic::SpecializedHirActualForm::value;
         } else {
             PackedLogic4 bits(elements * count * 64U, Logic4::zero);
             for (std::size_t element = 0; element < elements; ++element) {
@@ -23589,6 +23618,9 @@ HierarchyBuilder::compiled_systemverilog_root_parameter_actuals(
             return scalar.canonical();
         };
         std::optional<std::string> identity;
+        // A string, real or encoded integral override is a value; a
+        // decimal compiled_systemverilog_integral_identity leaves is not.
+        auto identity_form = semantic::SpecializedHirActualForm::value;
         if (value.size() >= 2U && value.front() == '"'
             && value.back() == '"') {
             identity = semantic::systemverilog_string_identity(
@@ -23600,9 +23632,10 @@ HierarchyBuilder::compiled_systemverilog_root_parameter_actuals(
         } else if (real) {
             if (std::isfinite(*real)
                 && std::abs(*real) < 9.2e18) {
+                identity_form = semantic::SpecializedHirActualForm::other;
                 identity = compiled_systemverilog_integral_identity(
                     *declaration->systemverilog,
-                    std::to_string(std::llround(*real)));
+                    std::to_string(std::llround(*real)), identity_form);
             }
         } else if (real_kind != frontend::SystemVerilogScalarKind::None) {
             std::int64_t number { };
@@ -23618,8 +23651,9 @@ HierarchyBuilder::compiled_systemverilog_root_parameter_actuals(
                 value.data(), value.data() + value.size(), number);
             if (!value.empty() && parsed.ec == std::errc { }
                 && parsed.ptr == value.data() + value.size()) {
+                identity_form = semantic::SpecializedHirActualForm::other;
                 identity = compiled_systemverilog_integral_identity(
-                    *declaration->systemverilog, value);
+                    *declaration->systemverilog, value, identity_form);
             }
         }
         if (!identity) {
@@ -23635,6 +23669,7 @@ HierarchyBuilder::compiled_systemverilog_root_parameter_actuals(
         semantic::SpecializedHirActualIdentity actual;
         actual.declaration = declaration_id;
         actual.identity = std::move(*identity);
+        actual.form = identity_form;
         actuals.push_back(std::move(actual));
     }
     return actuals;
@@ -33190,6 +33225,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             if (scalar) {
                 actual.actual.identity = compiled_vhdl_integral_identity(
                     *formal->vhdl, *scalar);
+                actual.actual.form = semantic::SpecializedHirActualForm::value;
                 actual.actual.actual_expression.reset();
                 actual.actual.actual_declaration.reset();
                 actual.requires_static_value = false;
@@ -33213,6 +33249,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             && (elaborated = elaborated_scalar(binding, formal))) {
             actual.actual.identity = compiled_vhdl_integral_identity(
                 *formal->vhdl, *elaborated);
+            actual.actual.form = semantic::SpecializedHirActualForm::value;
             actual.requires_static_value = false;
         }
         if (actual.requires_static_value) {
@@ -33266,6 +33303,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 if ((elaborated = elaborated_scalar(binding, formal))) {
                     actual.actual.identity = compiled_vhdl_integral_identity(
                         *formal->vhdl, *elaborated);
+                    actual.actual.form = semantic::SpecializedHirActualForm::value;
                 }
             }
             if (!value) {
@@ -34837,6 +34875,7 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
             return result;
         }
         auto identity_value = association.identity;
+        auto identity_form = association.form;
         const auto formal = compiled_->find_declaration(
             association.formal);
         if (formal && formal->systemverilog != nullptr
@@ -34850,6 +34889,7 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
                 identity_value
                     = semantic::systemverilog_string_identity(
                         *string_value);
+                identity_form = semantic::SpecializedHirActualForm::value;
             } else {
                 std::string constant_error;
                 auto constant = evaluate_hir_systemverilog_constant(
@@ -34858,14 +34898,16 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
                     constant_error);
                 if (constant) {
                     identity_value = constant->canonical();
+                    identity_form = semantic::SpecializedHirActualForm::value;
                 } else if (const auto value
                     = working_specialization
                         .evaluate_integral_expression(
                             *association.expression)) {
+                    identity_form = semantic::SpecializedHirActualForm::other;
                     identity_value
                         = compiled_systemverilog_integral_identity(
                             *formal->systemverilog,
-                            std::to_string(*value));
+                            std::to_string(*value), identity_form);
                 }
             }
         }
@@ -34875,6 +34917,7 @@ HierarchyBuilder::prepare_compiled_vhdl_systemverilog_parameters(
             association.expression,
             association.systemverilog_type,
             association.vhdl_type });
+        child_actuals.back().form = identity_form;
     }
 
     std::vector<CompiledSpecializationFailure>
@@ -36664,7 +36707,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 report(
                     issue.code,
                     issue.message,
-                    compiled_source_span(*compiled_, issue.source));
+                    compiled_source_span(*compiled_, issue.source),
+                    issue.origin);
             }
             types_clean = issues.empty();
         }
@@ -37702,7 +37746,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 report(
                     issue.code,
                     issue.message,
-                    compiled_source_span(*compiled_, issue.source));
+                    compiled_source_span(*compiled_, issue.source),
+                    issue.origin);
             }
             if (issues.empty()) {
                 record_clean_vhdl_validation(child->identity->id,
@@ -38058,6 +38103,7 @@ bool HierarchyBuilder::validate_compiled_vhdl_generated_constants(
                     compiled_vhdl_integral_identity(
                         *declaration->vhdl, *value),
                 });
+                elaborated.back().form = semantic::SpecializedHirActualForm::value;
             }
         }
         if (!value) {

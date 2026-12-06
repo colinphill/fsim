@@ -298,7 +298,7 @@ struct ReadContainerObject {
 struct WriteContainerObject {
     ContainerObjectId object { };
     ContainerRegisterId source { };
-    std::optional<SignalId> transaction_signal;
+    std::optional<SignalRef> transaction_signal;
     /// Capture the value now and publish it in the current time slot's
     /// nonblocking-update phase.
     bool nonblocking { };
@@ -532,7 +532,7 @@ struct WriteContainerObjectElement {
     /// Capture the index and value now, then publish the element write in the
     /// current time slot's nonblocking-update phase.
     bool nonblocking { };
-    std::optional<SignalId> transaction_signal;
+    std::optional<SignalRef> transaction_signal;
     /// Apply a packed part-write to the current element at update time. The
     /// base register is captured with the address and value for NBA writes.
     std::optional<DynamicPartIndex> dynamic_part;
@@ -1315,7 +1315,7 @@ struct ConditionalSelect {
 
 /// Commit a new value immediately in the active phase.
 struct WriteBlocking {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
 };
 
@@ -1330,14 +1330,14 @@ enum class SignalUpdateDomain : std::uint8_t {
 
 /// Queue a new value for the current timestamp's update phase.
 struct WriteUpdate {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
 };
 
 /// Queue a new value for a future timestamp's update phase.
 struct WriteAfter {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     SimulationTick delay { };
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
@@ -1356,7 +1356,7 @@ struct TransitionDelays {
 /// Queue a continuous-assignment value with transition-specific inertial
 /// delay. A later evaluation of the same driver supersedes its pending value.
 struct WriteInertial {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     TransitionDelays delays;
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
@@ -1371,7 +1371,7 @@ enum class ProjectedDelayMode : std::uint8_t {
 /// scalar transactions. For inertial mode, rejection is the explicit or
 /// default rejection limit already normalized to simulation ticks.
 struct WriteProjected {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     SimulationTick delay { };
     SimulationTick rejection { };
@@ -1402,7 +1402,7 @@ struct ProjectedWaveformElement {
 /// Atomically replace a VHDL driver's projected output waveform with an
 /// ordered group of new transactions.
 struct WriteProjectedWaveform {
-    SignalId signal { };
+    SignalRef signal { };
     std::vector<ProjectedWaveformElement> elements;
     SimulationTick rejection { };
     ProjectedDelayMode mode { ProjectedDelayMode::inertial };
@@ -1410,14 +1410,14 @@ struct WriteProjectedWaveform {
 
 /// Replace a contiguous packed range immediately in the active phase.
 struct WriteBlockingSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
 };
 
 /// Stage a contiguous packed range for the common update phase.
 struct WriteUpdateSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
@@ -1425,7 +1425,7 @@ struct WriteUpdateSlice {
 
 /// Stage a contiguous packed range after a simulation-time delay.
 struct WriteAfterSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
     SimulationTick delay { };
@@ -1433,7 +1433,7 @@ struct WriteAfterSlice {
 };
 
 struct WriteInertialSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
     TransitionDelays delays;
@@ -1509,7 +1509,7 @@ struct NetDelayTable {
 /// acc_replace_delays gave the driver (Interpreter::set_net_delay_table)
 /// replaces it from the next write on.
 struct WriteNetDelay {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::optional<std::uint32_t> offset;
     std::vector<SimulationTick> table;
@@ -1538,7 +1538,7 @@ enum class ForeignNetDelayKind : std::uint8_t {
 };
 
 struct WriteProjectedSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
     SimulationTick delay { };
@@ -1547,7 +1547,7 @@ struct WriteProjectedSlice {
 };
 
 struct WriteProjectedWaveformSlice {
-    SignalId signal { };
+    SignalRef signal { };
     std::vector<ProjectedWaveformElement> elements;
     std::uint32_t offset { };
     SimulationTick rejection { };
@@ -1555,20 +1555,20 @@ struct WriteProjectedWaveformSlice {
 };
 
 struct WriteBlockingDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicIndex selection;
 };
 
 struct WriteUpdateDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicIndex selection;
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
 };
 
 struct WriteAfterDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicIndex selection;
     SimulationTick delay { };
@@ -1576,20 +1576,20 @@ struct WriteAfterDynamicSlice {
 };
 
 struct WriteBlockingDynamicPartSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicPartIndex selection;
 };
 
 struct WriteUpdateDynamicPartSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicPartIndex selection;
     SignalUpdateDomain domain { SignalUpdateDomain::generic };
 };
 
 struct WriteAfterDynamicPartSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicPartIndex selection;
     SimulationTick delay { };
@@ -1598,7 +1598,7 @@ struct WriteAfterDynamicPartSlice {
 
 /// Force a static packed region while drivers continue beneath its mask.
 struct ForceSignalSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     std::uint32_t offset { };
     std::optional<DynamicIndex> selection;
@@ -1611,7 +1611,7 @@ struct ForceSignalSlice {
 
 /// Release a static packed force region and reveal current driven bits.
 struct ReleaseSignalSlice {
-    SignalId signal { };
+    SignalRef signal { };
     std::uint32_t offset { };
     std::uint32_t width { };
     std::optional<DynamicIndex> selection;
@@ -1620,7 +1620,7 @@ struct ReleaseSignalSlice {
     bool port_segment { };
 };
 struct WriteInertialDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicIndex selection;
     TransitionDelays delays;
@@ -1628,7 +1628,7 @@ struct WriteInertialDynamicSlice {
 };
 
 struct WriteInertialDynamicPartSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicPartIndex selection;
     TransitionDelays delays;
@@ -1636,7 +1636,7 @@ struct WriteInertialDynamicPartSlice {
 };
 
 struct WriteProjectedDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     DynamicIndex selection;
     SimulationTick delay { };
@@ -1645,7 +1645,7 @@ struct WriteProjectedDynamicSlice {
 };
 
 struct WriteProjectedWaveformDynamicSlice {
-    SignalId signal { };
+    SignalRef signal { };
     std::vector<ProjectedWaveformElement> elements;
     DynamicIndex selection;
     SimulationTick rejection { };
@@ -1700,7 +1700,7 @@ struct WaitFor {
 /// of a WaitFor; an unknown integral delay counts as zero (IEEE 1800-2017
 /// 9.4.1).
 struct WriteDelayed {
-    SignalId signal { };
+    SignalRef signal { };
     RegisterId source { };
     WaitFor delay;
     // The bit offset of a constant select target; whole signal when empty.
@@ -1741,19 +1741,31 @@ enum class EdgeKind : std::uint8_t {
 /// list means any change for every signal.
 struct WaitOn {
     WaitOn() = default;
-    explicit WaitOn(std::vector<SignalId> waited_signals)
+    explicit WaitOn(std::vector<SignalRef> waited_signals)
         : signals(std::move(waited_signals))
     {
     }
     WaitOn(
-        std::vector<SignalId> waited_signals,
+        std::vector<SignalRef> waited_signals,
         std::vector<EdgeKind> waited_edges)
         : signals(std::move(waited_signals))
         , edges(std::move(waited_edges))
     {
     }
+    // A direct body's wait on design signals.
+    explicit WaitOn(const std::span<const SignalId> waited_signals)
+        : signals(direct_signal_refs(waited_signals))
+    {
+    }
+    WaitOn(
+        const std::span<const SignalId> waited_signals,
+        std::vector<EdgeKind> waited_edges)
+        : signals(direct_signal_refs(waited_signals))
+        , edges(std::move(waited_edges))
+    {
+    }
 
-    RareVector<SignalId> signals;
+    RareVector<SignalRef> signals;
     RareVector<EdgeKind> edges;
     // An optional timeout races the listed signal events. A condition-wait
     // lowering uses timeout_result to distinguish timeout resumption from an
@@ -1773,14 +1785,14 @@ struct WaitOn {
 /// personality memory is written. This is the asynchronous PLA rearm point.
 struct WaitPla {
     ContainerObjectId memory { };
-    std::vector<SignalId> signals;
+    std::vector<SignalRef> signals;
 };
 
 /// Suspend until named events occur in the specified order. The result is one
 /// when the complete sequence is observed and zero when another listed event
 /// occurs before the next expected event.
 struct WaitOrder {
-    std::vector<SignalId> events;
+    std::vector<SignalRef> events;
     RegisterId result { };
 };
 
@@ -1789,14 +1801,14 @@ struct WaitOrder {
 /// same simulation time.
 struct EventTriggered {
     RegisterId destination { };
-    SignalId event { };
+    SignalRef event { };
 };
 
 /// Assign one named-event variable handle to another. The target subsequently
 /// observes the same synchronization object without itself triggering it.
 struct EventAlias {
-    SignalId target { };
-    SignalId source { };
+    SignalRef target { };
+    SignalRef source { };
     bool has_source { };
 };
 
@@ -1829,7 +1841,7 @@ struct EventArrayElement {
     bool index_signed { };
     bool descending { };
     std::int64_t left { };
-    std::vector<SignalId> elements;
+    std::vector<SignalRef> elements;
     std::optional<RegisterId> destination;
     std::optional<SimulationTick> delay;
 };

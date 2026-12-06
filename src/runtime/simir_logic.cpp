@@ -615,7 +615,7 @@ std::optional<SignalId> event_array_element_signal(
       || position >= static_cast<std::int64_t>(operation.elements.size())) {
     return std::nullopt;
   }
-  return operation.elements[static_cast<std::size_t>(position)];
+  return operation.elements[static_cast<std::size_t>(position)].id();
 }
 
 } // namespace fsim::runtime::simir

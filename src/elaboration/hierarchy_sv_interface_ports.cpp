@@ -569,6 +569,11 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
                     std::nullopt,
                     std::nullopt,
                 });
+                // The interface's published identities carry no form
+                // record (F-BF-IFACE-FORM): the actual shares no template
+                // entry.
+                source_interface_actuals.back().form
+                    = semantic::SpecializedHirActualForm::unclassified;
             }
         }
     }

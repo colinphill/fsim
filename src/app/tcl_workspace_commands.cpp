@@ -8,6 +8,7 @@
 
 #include "fsim/support/path.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -180,10 +181,11 @@ namespace {
         TclContext& context,
         Tcl_Interp* interpreter,
         std::string_view code,
-        std::string message)
+        std::string message,
+        const std::source_location where = std::source_location::current())
     {
         diagnostic::Engine diagnostics;
-        diagnostics.error(std::string { code }, std::move(message));
+        diagnostics.error(std::string { code }, std::move(message), {}, where);
         return fail_with_diagnostics(
             context, interpreter, diagnostics, "workspace command failed");
     }

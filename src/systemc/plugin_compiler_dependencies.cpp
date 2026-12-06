@@ -221,7 +221,7 @@ void report_dependency_cache_disabled(
     const std::filesystem::path& source,
     const CompilerCommand* command,
     const ProcessResult* process) {
-    diagnostic::Diagnostic diagnostic;
+    diagnostic::Diagnostic diagnostic {};
     diagnostic.severity = diagnostic::Severity::warning;
     diagnostic.code = "FSIM-SC-C012";
     diagnostic.message =

@@ -140,7 +140,7 @@ Capture run_once(
                             fsim::runtime::simir::WriteInertial>(
                             &operation);
                     return write != nullptr
-                        && write->signal == *zero_output;
+                        && write->signal.id() == *zero_output;
                 })) {
             zero_delay_driver_position = position;
         }

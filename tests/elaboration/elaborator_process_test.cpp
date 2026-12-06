@@ -140,19 +140,19 @@ endmodule
         if (const auto* read
             = Simir::operation_get_if<Simir::ReadSignal>(&operation)) {
             verilog_reads_source
-                = verilog_reads_source || read->signal == *verilog_source;
+                = verilog_reads_source || read->signal.id() == *verilog_source;
         } else if (const auto* write
             = Simir::operation_get_if<Simir::WriteUpdate>(&operation)) {
             assert(write->domain
                 == Simir::SignalUpdateDomain::systemverilog_active);
-            verilog_active_writes += write->signal == *verilog_destination;
+            verilog_active_writes += write->signal.id() == *verilog_destination;
         } else if (const auto* write_slice
             = Simir::operation_get_if<Simir::WriteUpdateSlice>(
                 &operation)) {
             assert(write_slice->domain
                 == Simir::SignalUpdateDomain::systemverilog_active);
             verilog_active_writes
-                += write_slice->signal == *verilog_destination;
+                += write_slice->signal.id() == *verilog_destination;
         }
     }
     assert(verilog_reads_source && verilog_active_writes == 1U);
@@ -351,9 +351,9 @@ endmodule
         elaborated_assignment_timing.design->find_signal("source");
     assert(
         source_signal
-        && wildcard_wait.signals
-               == std::vector<fsim::runtime::simir::SignalId>{
-                   *source_signal});
+        && std::ranges::equal(
+            fsim::runtime::simir::signal_ids(wildcard_wait.signals),
+            std::vector<fsim::runtime::simir::SignalId>{ *source_signal }));
 
     const auto& local_operations =
         elaborated_assignment_timing.design
@@ -1107,13 +1107,13 @@ endmodule
                     &operation)) {
                 assert(update->domain
                     == Simir::SignalUpdateDomain::systemverilog_active);
-                actual.emplace_back(update->signal, true);
+                actual.emplace_back(update->signal.id(), true);
             } else if (const auto* update_slice
                 = Simir::operation_get_if<Simir::WriteUpdateSlice>(
                     &operation)) {
                 assert(update_slice->domain
                     == Simir::SignalUpdateDomain::systemverilog_active);
-                actual.emplace_back(update_slice->signal, false);
+                actual.emplace_back(update_slice->signal.id(), false);
             }
             if (Simir::operation_holds<Simir::ReadSignal>(operation)) {
                 ++source_reads;
@@ -1445,7 +1445,7 @@ endmodule
         });
     assert(state_write != local_process->operations.end());
     const auto state_signal = fsim::runtime::simir::operation_get_if<
-        fsim::runtime::simir::WriteBlocking>(&*state_write)->signal;
+        fsim::runtime::simir::WriteBlocking>(&*state_write)->signal.id();
     auto local_interpreter =
         elaborated_locals.design->create_interpreter();
     const auto local_run = local_interpreter->run();
@@ -2271,7 +2271,7 @@ endmodule
         Simir::operation_get<Simir::WaitOn>(
             *vector_edge_wait_operation);
     assert(vector_edge_wait_binding.signals.size() == 1U);
-    assert(vector_edge_wait_binding.signals.front() == *vector_edge_trigger);
+    assert(vector_edge_wait_binding.signals.front().id() == *vector_edge_trigger);
     assert(vector_edge_wait_binding.edges.size() == 1U);
     assert(
         vector_edge_wait_binding.edges.front()

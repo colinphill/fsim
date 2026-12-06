@@ -6,6 +6,7 @@
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/support/stack_growth.hpp"
 
+#include <source_location>
 #include <set>
 #include <algorithm>
 #include <array>
@@ -455,16 +456,18 @@ void Lowerer::initialize_delayed_net_driver(const SignalId signal,
 void Lowerer::report(
     std::string code,
     std::string message,
-    frontend::SourceSpan span)
+    frontend::SourceSpan span,
+    const std::source_location where)
 {
-    diagnostics_.push_back({
-        std::move(code), std::move(message), std::move(span) });
+    diagnostics_.push_back({ std::move(code), std::move(message),
+        std::move(span), {}, DiagnosticSeverity::error, where });
 }
 
 void Lowerer::report_once(
     std::string code,
     std::string message,
-    frontend::SourceSpan span)
+    frontend::SourceSpan span,
+    const std::source_location where)
 {
     const auto reported = std::ranges::any_of(diagnostics_,
         [&](const Diagnostic& diagnostic) {
@@ -474,7 +477,7 @@ void Lowerer::report_once(
                 && diagnostic.span.source_name.str() == span.source_name.str();
         });
     if (!reported) {
-        report(std::move(code), std::move(message), std::move(span));
+        report(std::move(code), std::move(message), std::move(span), where);
     }
 }
 
@@ -571,7 +574,7 @@ namespace {
                         Operation, WriteInertialDynamicPartSlice>
                     || std::is_same_v<Operation, ReleaseSignalSlice>
                     || std::is_same_v<Operation, ForceSignalSlice>) {
-                    result = candidate.signal;
+                    result = candidate.signal.id();
                 }
             },
             operation);
@@ -8075,13 +8078,13 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 if (const auto* write = operation_get_if<WriteUpdateSlice>(
                         &process_.operations.back());
                     write != nullptr && write->source == part) {
-                    place = std::pair { write->signal,
+                    place = std::pair { write->signal.id(),
                         static_cast<std::uint64_t>(write->offset) };
                     domain = write->domain;
                 } else if (const auto* whole = operation_get_if<WriteUpdate>(
                                &process_.operations.back());
                     whole != nullptr && whole->source == part) {
-                    place = std::pair { whole->signal, std::uint64_t { } };
+                    place = std::pair { whole->signal.id(), std::uint64_t { } };
                     domain = whole->domain;
                 }
                 if (!place) {
@@ -8619,11 +8622,11 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                     using T = std::decay_t<decltype(op)>;
                     if constexpr (std::is_same_v<T, runtime::simir::WriteBlocking>
                         || std::is_same_v<T, runtime::simir::WriteUpdate>) {
-                        written[op.signal].emplace_back(0U, 0U);
+                        written[op.signal.id()].emplace_back(0U, 0U);
                     } else if constexpr (std::is_same_v<T,
                                              runtime::simir::WriteBlockingSlice>
                         || std::is_same_v<T, runtime::simir::WriteUpdateSlice>) {
-                        written[op.signal].emplace_back(op.offset,
+                        written[op.signal.id()].emplace_back(op.offset,
                             static_cast<std::uint32_t>(register_width(op.source)));
                     }
                 }, operation);

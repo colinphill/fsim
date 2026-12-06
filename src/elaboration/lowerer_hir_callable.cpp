@@ -34100,9 +34100,13 @@ Lowerer::hir_class_actual_identities(const std::uint32_t specialization) const
     // another. An actual that does not fold (or an unpacked array
     // parameter, 6.20.2) keeps its canonical identity beside its actual
     // expression.
-    const auto encode = [](const semantic::SpecializedHirUnit& unit,
+    // What the last encoded identity is (SpecializedHirActualForm): a
+    // value unless an integral value kept its decimal display.
+    auto encoded_form = semantic::SpecializedHirActualForm::value;
+    const auto encode = [&encoded_form](const semantic::SpecializedHirUnit& unit,
                             const semantic::SpecializedHirActualIdentity&
                                 actual) -> std::optional<std::string> {
+        encoded_form = semantic::SpecializedHirActualForm::value;
         const auto formal = unit.find_declaration(actual.declaration);
         if (!formal || formal->systemverilog == nullptr
             || formal->systemverilog->array_parameter
@@ -34152,9 +34156,10 @@ Lowerer::hir_class_actual_identities(const std::uint32_t specialization) const
                          : std::nullopt;
         }
         if (const auto value = unit.evaluate_integral_expression(expression)) {
+            encoded_form = semantic::SpecializedHirActualForm::other;
             return hierarchy_sv_parameters_detail::
                 compiled_systemverilog_integral_identity(
-                    record, std::to_string(*value));
+                    record, std::to_string(*value), encoded_form);
         }
         return std::nullopt;
     };
@@ -34175,6 +34180,7 @@ Lowerer::hir_class_actual_identities(const std::uint32_t specialization) const
             }
             if (auto identity = encode(unit, actuals[index])) {
                 actuals[index].identity = std::move(*identity);
+                actuals[index].form = encoded_form;
                 open[index] = false;
                 ++encoded;
             }

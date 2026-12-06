@@ -194,7 +194,7 @@ void test_simir_fork_process_lifecycle()
         {
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 0, 0) },
             Fork { { 4, 7 }, ForkJoinKind::all },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             Halt { },
             WaitFor { 2 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 1, 0) },
@@ -209,7 +209,7 @@ void test_simir_fork_process_lifecycle()
         {
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 0, 0) },
             Fork { { 5, 8 }, ForkJoinKind::any },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             WaitFork { },
             Halt { },
             WaitFor { 1 },
@@ -227,7 +227,7 @@ void test_simir_fork_process_lifecycle()
             Fork { { 6, 9 }, ForkJoinKind::none },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
             WaitFork { },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             Halt { },
             WaitFor { 2 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 1, 0) },
@@ -247,7 +247,7 @@ void test_simir_fork_process_lifecycle()
             Halt { },
             WaitFor { 1 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             ForkEnd { },
         },
         "00", 2, 0);
@@ -259,7 +259,7 @@ void test_simir_fork_process_lifecycle()
             Fork { { 12 }, ForkJoinKind::none },
             DisableFork { 1 },
             WaitFork { },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             Halt { },
             Halt { },
             WaitFor { 1 },
@@ -283,7 +283,7 @@ void test_simir_fork_process_lifecycle()
             Halt { },
             WaitFor { 1 },
             LoadConstant { 0, PackedLogic4::from_aval_bval(2, 3, 0) },
-            WriteBlocking { 0, 0 },
+            WriteBlocking { 0U, 0 },
             ForkEnd { },
         },
         "00", 0, 0);

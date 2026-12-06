@@ -293,8 +293,8 @@ void apply_renames(Operation& operation, const Renames& renames)
     std::optional<SignalId> signal;
     visit_operation([&](const auto& op) {
         if constexpr (requires { op.signal; }) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>, SignalId>) {
-                signal = op.signal;
+            if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(op.signal)>>) {
+                signal = ::fsim::runtime::simir::signal_field_id(op.signal);
             }
         }
     }, operation);
@@ -1141,11 +1141,11 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
                 && !read->clock && !read->gate
                 && !(read->destination < family_in_place_.size()
                     && family_in_place_[read->destination] != 0U)) {
-                if (const auto leaves = tiling(read->signal)) {
+                if (const auto leaves = tiling(read->signal.id())) {
                     ReadSignal leaf_read;
                     Concatenate join;
                     join.destination = read->destination;
-                    join.width = families_[family_of_signal_[read->signal]].width;
+                    join.width = families_[family_of_signal_[read->signal.id()]].width;
                     for (const auto& leaf : *leaves) {
                         leaf_read.destination = fresh();
                         leaf_read.signal = slots_[leaf.slot].signal;
@@ -1158,8 +1158,8 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             }
         } else if (const auto* w1 = operation_get_if<WriteBlocking>(&ops[pc])) {
             const auto count = read_wide(w1->source);
-            expanded = family_of_signal_[w1->signal] != no_slot
-                && write_pieces(w1->signal, w1->source, 0U, count,
+            expanded = family_of_signal_[w1->signal.id()] != no_slot
+                && write_pieces(w1->signal.id(), w1->source, 0U, count,
                     [](const SignalId signal, const RegisterId piece) {
                         return Operation { WriteBlocking { signal, piece } };
                     },
@@ -1169,8 +1169,8 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
                     });
         } else if (const auto* w2 = operation_get_if<WriteBlockingSlice>(&ops[pc])) {
             const auto count = read_wide(w2->source);
-            expanded = family_of_signal_[w2->signal] != no_slot
-                && write_pieces(w2->signal, w2->source, w2->offset, count,
+            expanded = family_of_signal_[w2->signal.id()] != no_slot
+                && write_pieces(w2->signal.id(), w2->source, w2->offset, count,
                     [](const SignalId signal, const RegisterId piece) {
                         return Operation { WriteBlocking { signal, piece } };
                     },
@@ -1181,8 +1181,8 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
         } else if (const auto* w3 = operation_get_if<WriteUpdate>(&ops[pc])) {
             const auto domain = w3->domain;
             const auto count = read_wide(w3->source);
-            expanded = family_of_signal_[w3->signal] != no_slot
-                && write_pieces(w3->signal, w3->source, 0U, count,
+            expanded = family_of_signal_[w3->signal.id()] != no_slot
+                && write_pieces(w3->signal.id(), w3->source, 0U, count,
                     [domain](const SignalId signal, const RegisterId piece) {
                         return Operation { WriteUpdate { signal, piece, domain } };
                     },
@@ -1193,8 +1193,8 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
         } else if (const auto* w4 = operation_get_if<WriteUpdateSlice>(&ops[pc])) {
             const auto domain = w4->domain;
             const auto count = read_wide(w4->source);
-            expanded = family_of_signal_[w4->signal] != no_slot
-                && write_pieces(w4->signal, w4->source, w4->offset, count,
+            expanded = family_of_signal_[w4->signal.id()] != no_slot
+                && write_pieces(w4->signal.id(), w4->source, w4->offset, count,
                     [domain](const SignalId signal, const RegisterId piece) {
                         return Operation { WriteUpdate { signal, piece, domain } };
                     },
@@ -1203,20 +1203,20 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
                         return Operation { WriteUpdateSlice { signal, piece, at, domain } };
                     });
         } else if (const auto* d1 = operation_get_if<WriteBlockingDynamicSlice>(&ops[pc])) {
-            expanded = index_write(d1->signal, d1->source, d1->selection,
+            expanded = index_write(d1->signal.id(), d1->source, d1->selection,
                 [](const SignalId signal, const RegisterId piece, const DynamicIndex& selection) {
                     return Operation { WriteBlockingDynamicSlice { signal, piece, selection } };
                 });
         } else if (const auto* d2 = operation_get_if<WriteUpdateDynamicSlice>(&ops[pc])) {
             const auto domain = d2->domain;
-            expanded = index_write(d2->signal, d2->source, d2->selection,
+            expanded = index_write(d2->signal.id(), d2->source, d2->selection,
                 [domain](const SignalId signal, const RegisterId piece,
                     const DynamicIndex& selection) {
                     return Operation { WriteUpdateDynamicSlice { signal, piece, selection,
                         domain } };
                 });
         } else if (const auto* d3 = operation_get_if<WriteBlockingDynamicPartSlice>(&ops[pc])) {
-            expanded = part_write(d3->signal, d3->source, d3->selection,
+            expanded = part_write(d3->signal.id(), d3->source, d3->selection,
                 [](const SignalId signal, const RegisterId piece,
                     const DynamicPartIndex& selection) {
                     return Operation { WriteBlockingDynamicPartSlice { signal, piece,
@@ -1224,7 +1224,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
                 });
         } else if (const auto* d4 = operation_get_if<WriteUpdateDynamicPartSlice>(&ops[pc])) {
             const auto domain = d4->domain;
-            expanded = part_write(d4->signal, d4->source, d4->selection,
+            expanded = part_write(d4->signal.id(), d4->source, d4->selection,
                 [domain](const SignalId signal, const RegisterId piece,
                     const DynamicPartIndex& selection) {
                     return Operation { WriteUpdateDynamicPartSlice { signal, piece,
@@ -1234,7 +1234,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             const auto delay = d5->delay;
             const auto rejection = d5->rejection;
             const auto mode = d5->mode;
-            expanded = index_write(d5->signal, d5->source, d5->selection,
+            expanded = index_write(d5->signal.id(), d5->source, d5->selection,
                 [=](const SignalId signal, const RegisterId piece,
                     const DynamicIndex& selection) {
                     return Operation { WriteProjectedDynamicSlice { signal, piece, selection,
@@ -1429,8 +1429,8 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
     // selected field. Nor may the body grow much (codegen time).
     const auto wide_read = [&](const Operation& operation) {
         const auto* read = operation_get_if<ReadSignal>(&operation);
-        return read != nullptr && read->signal < impl_.signals.size()
-            && impl_.get_signal(read->signal).initial_value.width() > 64U;
+        return read != nullptr && read->signal.id() < impl_.signals.size()
+            && impl_.get_signal(read->signal.id()).initial_value.width() > 64U;
     };
     std::vector<std::uint8_t> leader(size, 0U);
     std::size_t reachable = 0U;
@@ -1940,7 +1940,7 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
                     const auto held = std::ranges::lower_bound(state.holds,
                         op.destination, { }, &std::pair<RegisterId, SignalId>::first);
                     if (plain && held != state.holds.end()
-                        && held->first == op.destination && held->second == op.signal) {
+                        && held->first == op.destination && held->second == op.signal.id()) {
                         ++pc;
                         return;
                     }
@@ -1948,7 +1948,7 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
                     if (plain) {
                         const auto at = std::ranges::lower_bound(state.holds,
                             op.destination, { }, &std::pair<RegisterId, SignalId>::first);
-                        state.holds.insert(at, { op.destination, op.signal });
+                        state.holds.insert(at, { op.destination, op.signal.id() });
                     }
                     ++pc;
                 } else if constexpr (specialize_effect<T>) {

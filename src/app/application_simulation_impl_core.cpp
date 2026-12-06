@@ -4013,45 +4013,45 @@ void Simulation::Impl::register_foreign_net_delays(
         std::uint32_t slice_width { };
         for (const auto& operation : program.operations) {
             if (const auto* const input = operation_get_if<ReadSignal>(&operation)) {
-                read = input->signal;
+                read = input->signal.id();
             } else if (const auto* const extract
                 = operation_get_if<Extract>(&operation)) {
                 slice_width = extract->width;
             } else if (const auto* const delayed
                 = operation_get_if<WriteNetDelay>(&operation)) {
-                const auto copy = nets.find(delayed->signal);
+                const auto copy = nets.find(delayed->signal.id());
                 if (copy == nets.end() || !read) {
                     break;
                 }
-                auto& load = loads[delayed->signal];
+                auto& load = loads[delayed->signal.id()];
                 load.grouped = load.grouped || *read != copy->second;
                 load.groups.push_back({ driver, delayed->offset.value_or(0U),
                     delayed->offset
                         ? slice_width
                         : static_cast<std::uint32_t>(
-                            target.signal_value(delayed->signal).width()),
+                            target.signal_value(delayed->signal.id()).width()),
                     NetDelayTable::from_values(delayed->table) });
                 break;
             } else if (const auto* const plain
                 = operation_get_if<WriteUpdate>(&operation)) {
-                const auto copy = nets.find(plain->signal);
+                const auto copy = nets.find(plain->signal.id());
                 if (copy == nets.end() || !read) {
                     break;
                 }
-                auto& load = loads[plain->signal];
+                auto& load = loads[plain->signal.id()];
                 load.grouped = load.grouped || *read != copy->second;
                 load.groups.push_back({ driver, 0U,
                     static_cast<std::uint32_t>(
-                        target.signal_value(plain->signal).width()),
+                        target.signal_value(plain->signal.id()).width()),
                     NetDelayTable { } });
                 break;
             } else if (const auto* const slice
                 = operation_get_if<WriteUpdateSlice>(&operation)) {
-                const auto copy = nets.find(slice->signal);
+                const auto copy = nets.find(slice->signal.id());
                 if (copy == nets.end() || !read) {
                     break;
                 }
-                auto& load = loads[slice->signal];
+                auto& load = loads[slice->signal.id()];
                 load.grouped = load.grouped || *read != copy->second;
                 load.groups.push_back(
                     { driver, slice->offset, slice_width, NetDelayTable { } });

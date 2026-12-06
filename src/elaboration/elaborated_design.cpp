@@ -1334,13 +1334,13 @@ std::size_t ElaboratedDesign::bind_primitive_delay_slots()
             TransitionDelays delays;
             SignalUpdateDomain domain { };
             if (const auto* write = operation_get_if<WriteInertial>(&operation)) {
-                signal = write->signal;
+                signal = write->signal.id();
                 source = write->source;
                 delays = write->delays;
                 domain = write->domain;
             } else if (const auto* slice
                 = operation_get_if<WriteInertialSlice>(&operation)) {
-                signal = slice->signal;
+                signal = slice->signal.id();
                 source = slice->source;
                 offset = slice->offset;
                 delays = slice->delays;

@@ -588,6 +588,7 @@ include/fsim/support/system_tf.hpp
 include/fsim/support/systemverilog_builtin_type.hpp
 include/fsim/support/teardown.hpp
 include/fsim/support/trace.hpp
+include/fsim/support/trace_capture.hpp
 include/fsim/support/uvm_api_methods.hpp
 include/fsim/support/uvm_role.hpp
 include/fsim/support/vhdl_entity_class.hpp
@@ -2287,6 +2288,7 @@ tests/fixtures/compliance/bf_elaborate_optimization_o1.vhd
 tests/fixtures/compliance/bf_elaborate_optimization_o3.vhd
 tests/fixtures/compliance/bf_file_open_kind_runtime.vhd
 tests/fixtures/compliance/bf_others_assignment_constrained_target.vhd
+tests/fixtures/compliance/bf_partial_record_constant_aggregate_element.vhd
 tests/fixtures/compliance/bf_textio_read_object_part.vhd
 tests/fixtures/compliance/bf_uvvm_access_double_dereference_shaped.vhd
 tests/fixtures/compliance/bf_uvvm_access_element_inout_actual.vhd

@@ -240,11 +240,11 @@ void assert_processes(const ElaboratedDesignState& state)
                            const std::string_view debug_scope) {
         auto read_operation = process.operations.expanded(0U);
         const auto* read = operation_get_if<ReadSignal>(&read_operation);
-        assert(read != nullptr && read->signal == signal);
+        assert(read != nullptr && read->signal.id() == signal);
         auto write_operation = process.operations.expanded(1U);
         const auto* write
             = operation_get_if<WriteUpdateSlice>(&write_operation);
-        assert(write != nullptr && write->signal == signal);
+        assert(write != nullptr && write->signal.id() == signal);
         assert(write->domain == SignalUpdateDomain::systemverilog_active);
         auto control_operation = process.operations.expanded(3U);
         const auto* control
@@ -880,7 +880,7 @@ void test_operation_override_copy_isolation_and_artifact_bytes()
         const SignalUpdateDomain domain) {
         const auto* const operation
             = operation_get_if<WriteUpdate>(&operations[1U]);
-        return operation != nullptr && operation->signal == signal
+        return operation != nullptr && operation->signal.id() == signal
             && operation->source == source && operation->domain == domain;
     };
     const std::vector<RegisterId> original_operands {

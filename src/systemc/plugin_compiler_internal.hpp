@@ -4,6 +4,7 @@
 
 #include "fsim/compiler/object_cache.hpp"
 
+#include <source_location>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -51,7 +52,8 @@ void report_error(
     diagnostic::Engine& diagnostics,
     std::string code,
     std::string message,
-    const std::filesystem::path& path = {});
+    const std::filesystem::path& path = {},
+    std::source_location where = std::source_location::current());
 
 [[nodiscard]] std::string lowercase(std::string value);
 

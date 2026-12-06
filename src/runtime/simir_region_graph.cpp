@@ -308,7 +308,7 @@ infer_static_read_ranges(
             continue;
         }
 
-        const auto signal = operations.signal(read.signal);
+        const auto signal = operations.signal(read.signal.id());
         if (signal >= descriptors.size()) {
             continue;
         }
@@ -406,26 +406,26 @@ bool visit_known_region_accesses(
                     ? RegionObservation::none
                     : RegionObservation::previous | RegionObservation::events);
             if (value.clock) {
-                observe(*value.clock, RegionObservation::events);
+                observe(value.clock->id(), RegionObservation::events);
             }
             if (value.gate) {
-                observe(*value.gate, RegionObservation::current);
+                observe(value.gate->id(), RegionObservation::current);
             }
             return true;
         } else if constexpr (std::is_same_v<T, SignalEvent>) {
-            observe(value.signal, RegionObservation::events);
+            observe(value.signal.id(), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, SignalLastValue>) {
-            observe(value.signal, RegionObservation::previous);
+            observe(value.signal.id(), RegionObservation::previous);
             return true;
         } else if constexpr (std::is_same_v<T, SignalLastEvent>
             || std::is_same_v<T, SignalActive>
             || std::is_same_v<T, SignalLastActive>) {
-            observe(value.signal, RegionObservation::events);
+            observe(value.signal.id(), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, SignalDriving>
             || std::is_same_v<T, SignalDrivingValue>) {
-            observe(value.signal, RegionObservation::drivers);
+            observe(value.signal.id(), RegionObservation::drivers);
             return true;
         } else if constexpr (std::is_same_v<T, WriteBlocking>
             || std::is_same_v<T, WriteUpdate>
@@ -451,44 +451,44 @@ bool visit_known_region_accesses(
             || std::is_same_v<T, WriteBlockingDynamicPartSlice>
             || std::is_same_v<T, WriteUpdateDynamicPartSlice>
             || std::is_same_v<T, WriteAfterDynamicPartSlice>) {
-            record_write(value.signal);
+            record_write(value.signal.id());
             return true;
         } else if constexpr (std::is_same_v<T, ForceSignalSlice>
             || std::is_same_v<T, ReleaseSignalSlice>) {
-            observe(value.signal, RegionObservation::mutation);
+            observe(value.signal.id(), RegionObservation::mutation);
             return true;
         } else if constexpr (std::is_same_v<T, WaitOn>) {
-            for (const auto signal : value.signals) {
+            for (const auto signal : signal_ids(value.signals)) {
                 observe(signal, RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, WaitPla>) {
-            for (const auto signal : value.signals) {
+            for (const auto signal : signal_ids(value.signals)) {
                 observe(signal, RegionObservation::events);
             }
             // The selected personality memory is outside the signal graph.
             return false;
         } else if constexpr (std::is_same_v<T, WaitOrder>) {
-            for (const auto signal : value.events) {
+            for (const auto signal : signal_ids(value.events)) {
                 observe(signal, RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, EventAlias>) {
-            observe(value.target,
+            observe(value.target.id(),
                 RegionObservation::events | RegionObservation::mutation);
             if (value.has_source) {
-                observe(value.source, RegionObservation::events);
+                observe(value.source.id(), RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, EventTriggered>) {
-            observe(value.event, RegionObservation::events);
+            observe(value.event.id(), RegionObservation::events);
             return true;
         } else if constexpr (std::is_same_v<T, EventArrayElement>) {
             // Any element the index may select: a trigger reads and writes
             // it, a wait and the triggered state follow its events.
             const bool trigger = value.operation == EventArrayOperation::trigger
                 || value.operation == EventArrayOperation::trigger_nonblocking;
-            for (const auto signal : value.elements) {
+            for (const auto signal : signal_ids(value.elements)) {
                 if (trigger) {
                     observe(signal, RegionObservation::current);
                     record_write(signal);
@@ -500,26 +500,26 @@ bool visit_known_region_accesses(
         } else if constexpr (std::is_same_v<T, MonitorInstall>) {
             for (const auto& item : value.values) {
                 if (item.kind == MonitorValueKind::signal) {
-                    observe(item.signal, RegionObservation::current);
+                    observe(item.signal.id(), RegionObservation::current);
                 }
             }
             return true;
         } else if constexpr (std::is_same_v<T, VitalTimingCheck>) {
-            observe(value.test_signal, RegionObservation::events);
-            observe(value.reference_signal.value_or(value.test_signal),
+            observe(value.test_signal.id(), RegionObservation::events);
+            observe(runtime::simir::optional_signal_id(value.reference_signal).value_or(value.test_signal.id()),
                 RegionObservation::events);
             if (value.trigger_signal) {
-                observe(*value.trigger_signal, RegionObservation::events);
-                record_write(*value.trigger_signal);
+                observe(value.trigger_signal->id(), RegionObservation::events);
+                record_write(value.trigger_signal->id());
             }
             return true;
         } else if constexpr (std::is_same_v<T, VitalDelay>) {
-            record_write(value.output);
-            for (const auto mirror : value.wire->mirrors) {
+            record_write(value.output.id());
+            for (const auto mirror : signal_ids(value.wire->mirrors)) {
                 record_write(mirror);
             }
             for (const auto& wire_source : value.wire->wire_sources) {
-                observe(wire_source.shadow, RegionObservation::events);
+                observe(wire_source.shadow.id(), RegionObservation::events);
             }
             return true;
         } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
@@ -543,7 +543,7 @@ bool visit_known_region_accesses(
                 }
             }
             if (value.transaction_signal) {
-                record_write(*value.transaction_signal);
+                record_write(value.transaction_signal->id());
             }
             return descriptor != nullptr && descriptor->complete;
         } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>
@@ -558,7 +558,7 @@ bool visit_known_region_accesses(
             }
             if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                 if (value.transaction_signal) {
-                    record_write(*value.transaction_signal);
+                    record_write(value.transaction_signal->id());
                 }
             }
             return descriptor != nullptr && descriptor->complete;
@@ -838,7 +838,7 @@ bool visit_known_region_accesses(
         } else if constexpr (std::is_same_v<T, SignalStrengthText>) {
             // Reads the signal's current value and the strength of every
             // driver (Interpreter::Impl::signal_strength_text).
-            observe(value.signal,
+            observe(value.signal.id(),
                 RegionObservation::current | RegionObservation::drivers);
             return true;
         } else if constexpr (std::is_same_v<T, ClassStaticMethodCall>) {
@@ -1088,8 +1088,8 @@ bool ownership_matches_operations(const ProcessProgramView& process,
             if constexpr (std::is_same_v<T, LoadConstant>) {
                 return assign_width(value.destination, value.value.width());
             } else if constexpr (std::is_same_v<T, ReadSignal>) {
-                return value.signal < signals.size()
-                    && assign_width(value.destination, signals[value.signal].width);
+                return value.signal.id() < signals.size()
+                    && assign_width(value.destination, signals[value.signal.id()].width);
             } else if constexpr (std::is_same_v<T, CopyRegister>
                 || std::is_same_v<T, UnaryNot>) {
                 return assign_width(value.destination, width_of(value.source));
@@ -1174,8 +1174,8 @@ bool ownership_matches_operations(const ProcessProgramView& process,
             } else if constexpr (std::is_same_v<T, WriteBlocking>) {
                 const auto valid_write = process.scheduling_domain()
                         == ProcessSchedulingDomain::systemverilog
-                    && covered(value.signal, 0U, width_of(value.source), true);
-                if (valid_write && !exact_driver_range(value.signal, 0U,
+                    && covered(value.signal.id(), 0U, width_of(value.source), true);
+                if (valid_write && !exact_driver_range(value.signal.id(), 0U,
                         width_of(value.source))) {
                     exact_ranges = false;
                 }
@@ -1184,18 +1184,18 @@ bool ownership_matches_operations(const ProcessProgramView& process,
                 || std::is_same_v<T, WriteProjected>) {
                 const auto width = width_of(value.source);
                 const auto valid_write
-                    = covered(value.signal, 0U, width, true);
+                    = covered(value.signal.id(), 0U, width, true);
                 if (valid_write
-                    && !exact_driver_range(value.signal, 0U, width)) {
+                    && !exact_driver_range(value.signal.id(), 0U, width)) {
                     exact_ranges = false;
                 }
                 return valid_write;
             } else if constexpr (std::is_same_v<T, WriteUpdateSlice>
                 || std::is_same_v<T, WriteProjectedSlice>) {
                 const auto width = width_of(value.source);
-                const auto valid_write = covered(value.signal, value.offset,
+                const auto valid_write = covered(value.signal.id(), value.offset,
                     width, false);
-                if (valid_write && !exact_driver_range(value.signal,
+                if (valid_write && !exact_driver_range(value.signal.id(),
                         value.offset, width)) {
                     exact_ranges = false;
                 }
@@ -1224,7 +1224,7 @@ bool ownership_matches_operations(const ProcessProgramView& process,
                         && !std::ranges::any_of(driver_regions,
                             [&](const auto& writer) {
                                 return writer.signal
-                                    == *value.transaction_signal;
+                                    == value.transaction_signal->id();
                             })) {
                         return false;
                     }
@@ -1800,26 +1800,26 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
         std::size_t current_instruction { };
         const auto observe_read = [&](const ReadSignal& read,
                                       const RegionObservation capability) {
-            require_signal(read.signal, descriptors.size());
+            require_signal(read.signal.id(), descriptors.size());
             const auto found = read_ranges.find(current_instruction);
             if (found != read_ranges.end()) {
-                const auto width = descriptors[read.signal].width;
+                const auto width = descriptors[read.signal.id()].width;
                 if (std::ranges::any_of(found->second,
                         [width](const StaticReadRange& range) {
                             return range.width == 0U || range.offset >= width
                                 || range.width > width - range.offset;
                         })) {
-                    observe_access(read.signal, capability, 0U, 0U);
+                    observe_access(read.signal.id(), capability, 0U, 0U);
                     return;
                 }
                 for (const auto& range : found->second) {
-                    observe_access(read.signal, capability,
+                    observe_access(read.signal.id(), capability,
                         range.offset,
                         range.offset == 0U && range.width == width
                             ? 0U : range.width);
                 }
             } else {
-                observe_access(read.signal, capability, 0U, 0U);
+                observe_access(read.signal.id(), capability, 0U, 0U);
             }
         };
         const auto record_write_access = [&](SignalId signal) {
@@ -1901,15 +1901,15 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                     supported = value.kind == SignalReadKind::current
                         && value.ticks == 1U && !value.clock && !value.gate;
                 } else if constexpr (std::is_same_v<T, WriteBlocking>) {
-                    require_signal(value.signal, descriptors.size());
-                    record_update_kind(value.signal,
+                    require_signal(value.signal.id(), descriptors.size());
+                    record_update_kind(value.signal.id(),
                         RegionUpdateKind::systemverilog_active);
                     supported = node.scheduling_domain
                         == ProcessSchedulingDomain::systemverilog;
                 } else if constexpr (std::is_same_v<T, WriteUpdate>
                     || std::is_same_v<T, WriteUpdateSlice>) {
-                    require_signal(value.signal, descriptors.size());
-                    record_update_kind(value.signal, update_kind(value.domain));
+                    require_signal(value.signal.id(), descriptors.size());
+                    record_update_kind(value.signal.id(), update_kind(value.domain));
                     supported = value.domain == SignalUpdateDomain::systemverilog_active
                         || value.domain == SignalUpdateDomain::generic;
                 } else if constexpr (std::is_same_v<T, WriteProjected>
@@ -1918,13 +1918,13 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                     || std::is_same_v<T, WriteProjectedWaveformSlice>
                     || std::is_same_v<T, WriteProjectedDynamicSlice>
                     || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-                    require_signal(value.signal, descriptors.size());
-                    record_update_kind(value.signal, RegionUpdateKind::vhdl_projected);
+                    require_signal(value.signal.id(), descriptors.size());
+                    record_update_kind(value.signal.id(), RegionUpdateKind::vhdl_projected);
                     if constexpr (std::is_same_v<T, WriteProjectedSlice>
                         || std::is_same_v<T, WriteProjectedWaveformSlice>
                         || std::is_same_v<T, WriteProjectedDynamicSlice>
                         || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-                        effect(value.signal, SignalEffectKind::partial_projected);
+                        effect(value.signal.id(), SignalEffectKind::partial_projected);
                     }
                     if constexpr (std::is_same_v<T, WriteProjected>
                         || std::is_same_v<T, WriteProjectedSlice>) {
@@ -1988,7 +1988,7 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                 // inventory fail-closed for arbitrary hidden accesses.
                 visit_operation([&](const auto& value) {
                     if constexpr (requires { value.signal; }) {
-                        observe(value.signal, RegionObservation::unknown);
+                        observe(value.signal.id(), RegionObservation::unknown);
                     }
                 }, operation);
             }

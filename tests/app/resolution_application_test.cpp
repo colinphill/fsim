@@ -126,7 +126,7 @@ bool writes_signal(
                             T,
                             fsim::runtime::simir::
                                 WriteProjectedWaveformSlice>) {
-                        return op.signal == signal;
+                        return op.signal.id() == signal;
                     } else {
                         return false;
                     }

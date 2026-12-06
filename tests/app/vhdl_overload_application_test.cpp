@@ -267,7 +267,7 @@ Capture run_once(
               process.operations,
               [&](const auto& operation) {
                 const auto writes = [&](const auto* value) {
-                  return value != nullptr && value->signal == signal;
+                  return value != nullptr && value->signal.id() == signal;
                 };
                 return writes(fsim::runtime::simir::operation_get_if<
                               fsim::runtime::simir::WriteAfter>(

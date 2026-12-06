@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_analysis_rules.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -136,9 +137,10 @@ private:
     }
 
     void report(std::string code, std::string message,
-        const semantic::SourceSpanId source)
+        const semantic::SourceSpanId source,
+        const std::source_location where = std::source_location::current())
     {
-        issues_.push_back(Issue { std::move(code), std::move(message), source });
+        issues_.push_back(Issue { std::move(code), std::move(message), source, where });
     }
 
     [[nodiscard]] static std::optional<vh::ObjectClass> object_class(

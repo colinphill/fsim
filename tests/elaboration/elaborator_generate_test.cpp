@@ -219,7 +219,7 @@ endmodule
         assert(load != nullptr && write != nullptr && halt != nullptr);
         assert(load->destination == 0U && load->value.width() == 4U);
         assert(write->source == 0U);
-        assert(write->signal == region.signal);
+        assert(write->signal.id() == region.signal);
         assert(write->offset == region.offset);
         assert(write->domain
             == Simir::SignalUpdateDomain::systemverilog_active);

@@ -2301,12 +2301,13 @@ private:
     void report(
         std::string code,
         std::string message,
-        const semantic::SourceSpanId source)
+        const semantic::SourceSpanId source,
+        const std::source_location where = std::source_location::current())
     {
         const auto key = code + ":" + std::to_string(source.value());
         if (reported_.insert(key).second) {
             issues_.push_back({
-                std::move(code), std::move(message), source });
+                std::move(code), std::move(message), source, where });
         }
     }
 
@@ -10246,6 +10247,15 @@ private:
                     && value.marker == support::ExpressionMarker::none)) {
                 return std::nullopt;
             }
+            // Only a scalar is one bit wide by its domain: a composite
+            // without a static width (a constant of a partially constrained
+            // record subtype takes its value's subtype, IEEE 1076-2008
+            // 6.4.2.2) has no width here, whatever its elements' domain.
+            if (const auto kind = profile(*subtype, scope).kind;
+                kind == ProfileKind::array || kind == ProfileKind::record
+                || kind == ProfileKind::string) {
+                return std::nullopt;
+            }
             if (subtype->domain == semantic::vhdl::ValueDomain::bit2
                 || subtype->domain
                     == semantic::vhdl::ValueDomain::logic4
@@ -15134,6 +15144,7 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
             Diagnostic diagnostic;
             diagnostic.code = std::move(issue.code);
             diagnostic.message = std::move(issue.message);
+            diagnostic.origin = issue.origin;
             diagnostic.span = elaboration_detail::compiled_source_span(
                 compiled, issue.source);
             result.push_back(std::move(diagnostic));
@@ -15302,6 +15313,7 @@ std::vector<Diagnostic> validate_vhdl_package_instances(
             Diagnostic diagnostic;
             diagnostic.code = std::move(issue.code);
             diagnostic.message = std::move(issue.message);
+            diagnostic.origin = issue.origin;
             diagnostic.span = elaboration_detail::compiled_source_span(
                 compiled, issue.source);
             result.push_back(std::move(diagnostic));

@@ -177,13 +177,13 @@ bool rename_operation(Operation& operation,
     const std::map<SignalId, SignalId>& renames, bool& changed)
 {
     using namespace runtime::simir;
-    const auto rename = [&](SignalId& signal) {
+    const auto rename = runtime::simir::signal_field_rewrite([&](SignalId& signal) {
         if (const auto found = renames.find(signal); found != renames.end()) {
             signal = found->second;
             changed = true;
         }
         return true;
-    };
+    });
     const auto named = [&](const SignalId signal) {
         return renames.contains(signal);
     };
@@ -235,23 +235,23 @@ bool rename_operation(Operation& operation,
     }
     // Named events are no ports: the operations on them stay as they are.
     if (const auto* const value = operation_get_if<WaitOrder>(&operation)) {
-        return std::ranges::none_of(value->events, named);
+        return std::ranges::none_of(runtime::simir::signal_ids(value->events), named);
     }
     if (const auto* const value = operation_get_if<EventTriggered>(&operation)) {
-        return !named(value->event);
+        return !named(value->event.id());
     }
     if (const auto* const value = operation_get_if<EventArrayElement>(&operation)) {
-        return std::ranges::none_of(value->elements, named);
+        return std::ranges::none_of(runtime::simir::signal_ids(value->elements), named);
     }
     if (const auto* const value = operation_get_if<EventAlias>(&operation)) {
-        return !named(value->target) && !(value->has_source && named(value->source));
+        return !named(value->target.id()) && !(value->has_source && named(value->source.id()));
     }
     if (const auto* const value = operation_get_if<WriteContainerObject>(&operation)) {
-        return !value->transaction_signal || !named(*value->transaction_signal);
+        return !value->transaction_signal || !named(value->transaction_signal->id());
     }
     if (const auto* const value
         = operation_get_if<WriteContainerObjectElement>(&operation)) {
-        return !value->transaction_signal || !named(*value->transaction_signal);
+        return !value->transaction_signal || !named(value->transaction_signal->id());
     }
     bool operation_changed { };
     const bool accepted = remap_operation_signals(
@@ -301,11 +301,11 @@ std::string rename_reads(Process& process,
             changed = true;
         }
     }
-    const auto rename = [&](SignalId& signal) {
+    const auto rename = runtime::simir::signal_field_rewrite([&](SignalId& signal) {
         if (const auto found = renames.find(signal); found != renames.end()) {
             signal = found->second;
         }
-    };
+    });
     bool sensitivity_changed { };
     for (auto& sensitivity : process.static_sensitivity) {
         const auto before = sensitivity.signal;
@@ -342,7 +342,8 @@ bool reads_net(const Process& process, const SignalId net)
             continue;
         }
         if (const auto* const wait = operation_get_if<WaitOn>(&operation)) {
-            if (std::ranges::find(wait->signals, net) != wait->signals.end()) {
+            if (const auto ids = runtime::simir::signal_ids(wait->signals);
+            std::ranges::find(ids, net) != ids.end()) {
                 return true;
             }
             continue;
@@ -370,7 +371,7 @@ bool rename_marked_read(Process& process, const runtime::simir::RegisterId reg,
     for (std::size_t index = 0U; index < process.operations.size(); ++index) {
         auto operation = process.operations.expanded(index);
         auto* const read = operation_get_if<ReadSignal>(&operation);
-        if (read == nullptr || read->destination != reg || read->signal != net) {
+        if (read == nullptr || read->destination != reg || read->signal.id() != net) {
             continue;
         }
         read->signal = copy;
@@ -1564,7 +1565,7 @@ SdfNetDelaySplitResult split_sdf_net_delays(ElaboratedDesignState& state)
                         write_positions.at({ writer, signal })) {
                         auto operation
                             = state.processes[writer].operations.expanded(position);
-                        *write_target(operation) = shadow;
+                        runtime::simir::rewrite_signal(*write_target(operation), [&](SignalId& signal) { signal = shadow; });
                         inserted.emplace_back(position, std::move(operation));
                     }
                     const auto regions = state.processes[writer].driver_regions;
@@ -2025,7 +2026,7 @@ std::size_t apply_sdf_device_gate_delays(ElaboratedDesignState& state,
                 for (std::size_t index = 0U; index < process.operations.size(); ++index) {
                     auto operation = process.operations.expanded(index);
                     if (const auto* const update = operation_get_if<WriteUpdate>(&operation);
-                        update != nullptr && update->signal == device.signal) {
+                        update != nullptr && update->signal.id() == device.signal) {
                         // A gate with a delay writes inertially, like one
                         // declared with `#(rise, fall, turn-off)` (IEEE
                         // 1364-2005 7.14), so a later put retimes it.
@@ -2033,16 +2034,16 @@ std::size_t apply_sdf_device_gate_delays(ElaboratedDesignState& state,
                             device.delays, update->domain };
                     } else if (const auto* const slice
                         = operation_get_if<WriteUpdateSlice>(&operation);
-                        slice != nullptr && slice->signal == device.signal) {
+                        slice != nullptr && slice->signal.id() == device.signal) {
                         operation = WriteNetDelay { slice->signal, slice->source,
                             slice->offset, table, slice->domain };
                     } else if (auto* const inertial
                         = operation_get_if<WriteInertial>(&operation);
-                        inertial != nullptr && inertial->signal == device.signal) {
+                        inertial != nullptr && inertial->signal.id() == device.signal) {
                         inertial->delays = device.delays;
                     } else if (auto* const delayed
                         = operation_get_if<WriteNetDelay>(&operation);
-                        delayed != nullptr && delayed->signal == device.signal) {
+                        delayed != nullptr && delayed->signal.id() == device.signal) {
                         delayed->table = table;
                     } else {
                         continue;

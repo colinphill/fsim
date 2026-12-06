@@ -472,6 +472,11 @@ template <typename T> void RunStateArchive::io(T& value)
             emplace_alternative(value, index);
         }
         std::visit([&](auto& alternative) { io(alternative); }, value);
+    } else if constexpr (requires { archive_fields(value); }) {
+        // A type that lists its own fields (the artifact codec's list), e.g.
+        // a SimIR signal operand.
+        std::apply([&](auto&... fields) { (io(fields), ...); },
+            archive_fields(value));
     } else {
         static_assert(std::is_aggregate_v<T>,
             "run-state field type needs a RunStateCodec");

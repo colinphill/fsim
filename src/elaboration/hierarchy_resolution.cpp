@@ -485,8 +485,8 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                             Type, WriteProjectedDynamicSlice>
                         || std::is_same_v<
                             Type, WriteProjectedWaveformDynamicSlice>) {
-                        if (candidate_proxies.contains(value.signal)) {
-                            projected_write_signals.insert(value.signal);
+                        if (candidate_proxies.contains(value.signal.id())) {
+                            projected_write_signals.insert(value.signal.id());
                             record_lowering_census(
                                 census.projected_write_operations);
                         }
@@ -1018,12 +1018,12 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                         }
                     } else if constexpr (
                         std::is_same_v<Type, ReadSignal>) {
-                        if (value.signal < design_.signal_info_.size()
-                            && design_.signal_info_[value.signal].width
+                        if (value.signal.id() < design_.signal_info_.size()
+                            && design_.signal_info_[value.signal.id()].width
                                 <= std::numeric_limits<std::uint32_t>::max()) {
                             offer(value.destination,
                                 static_cast<std::uint32_t>(
-                                    design_.signal_info_[value.signal].width));
+                                    design_.signal_info_[value.signal.id()].width));
                         } else {
                             invalidate(value.destination);
                         }
@@ -1061,12 +1061,12 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                     } else if constexpr (
                         std::is_same_v<Type, SignalLastValue>
                         || std::is_same_v<Type, SignalDrivingValue>) {
-                        if (value.signal < design_.signal_info_.size()
-                            && design_.signal_info_[value.signal].width
+                        if (value.signal.id() < design_.signal_info_.size()
+                            && design_.signal_info_[value.signal.id()].width
                                 <= std::numeric_limits<std::uint32_t>::max()) {
                             offer(value.destination,
                                 static_cast<std::uint32_t>(
-                                    design_.signal_info_[value.signal].width));
+                                    design_.signal_info_[value.signal.id()].width));
                         } else {
                             invalidate(value.destination);
                         }
@@ -1385,9 +1385,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
         return visit_operation([](const auto& value) {
             using Type = std::decay_t<decltype(value)>;
             if constexpr (requires { value.signal; }) {
-                if constexpr (std::is_same_v<
-                                  std::remove_cvref_t<decltype(value.signal)>,
-                                  SignalId>) {
+                if constexpr (::fsim::runtime::simir::is_signal_field_v<std::remove_cvref_t<decltype(value.signal)>>) {
                     return true;
                 }
             }
@@ -1416,9 +1414,9 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                     if constexpr (requires { value.signal; }) {
                         using Signal = std::remove_cvref_t<
                             decltype(value.signal)>;
-                        if constexpr (std::is_same_v<Signal, SignalId>) {
-                            const auto signal
-                                = process_operations.signal(value.signal);
+                        if constexpr (::fsim::runtime::simir::is_signal_field_v<Signal>) {
+                            const auto signal = process_operations.signal(
+                                ::fsim::runtime::simir::signal_field_id(value.signal));
                             has_candidate_operation
                                 = has_candidate_operation
                                 || family_by_proxy.contains(signal);
@@ -1533,7 +1531,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
             ++index) {
             auto* read = operation_get_if<ReadSignal>(&operations[index]);
             if (read == nullptr
-                || !family_by_proxy.contains(read->signal)) {
+                || !family_by_proxy.contains(read->signal.id())) {
                 continue;
             }
             record_lowering_census(census.proxy_read_operations);
@@ -1557,12 +1555,12 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                     census.read_context_or_use_fallbacks);
                 continue;
             }
-            if (read->signal >= design_.signal_info_.size()
+            if (read->signal.id() >= design_.signal_info_.size()
                 || read->destination >= register_widths.size()
                 || !register_is_logic4(read->destination)
                 || !register_widths[read->destination]
                 || *register_widths[read->destination]
-                    != design_.signal_info_[read->signal].width) {
+                    != design_.signal_info_[read->signal.id()].width) {
                 record_lowering_census(census.read_width_fallbacks);
                 continue;
             }
@@ -1597,7 +1595,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
             }
 
             if (const auto mapped = map_leaf_interval(
-                    read->signal, extract->offset, extract->width)) {
+                    read->signal.id(), extract->offset, extract->width)) {
                 read->signal = mapped->first;
                 extract->offset = mapped->second;
                 operation_changed[index] = true;
@@ -1774,9 +1772,9 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
             auto remap_static_slice = [&](auto& value,
                                           const bool eligible) {
                 const auto family_position
-                    = family_by_proxy.find(value.signal);
+                    = family_by_proxy.find(value.signal.id());
                 const auto region_index
-                    = consume_region(value.signal, value.offset);
+                    = consume_region(value.signal.id(), value.offset);
                 if (!eligible
                     || family_position == family_by_proxy.end()) {
                     return;
@@ -1798,7 +1796,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                     return;
                 }
                 const auto mapped = map_leaf_interval(
-                    value.signal, value.offset, region.width);
+                    value.signal.id(), value.offset, region.width);
                 if (!mapped) {
                     record_lowering_census(
                         census.slice_write_range_fallbacks);
@@ -1834,7 +1832,7 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
                         // Projected VHDL writes keep their aggregate route,
                         // but consume the corresponding region so later
                         // ordinary slices still match the right owner.
-                        (void)consume_region(value.signal, value.offset);
+                        (void)consume_region(value.signal.id(), value.offset);
                     }
                 },
                 operations[index]);
@@ -1904,6 +1902,27 @@ void HierarchyBuilder::finish()
                     std::cerr << "fsim-profile: vhdl-template-reason "
                               << (kind != 0U ? "process:" : "concurrent:")
                               << reason_names[reason] << ' ' << count
+                              << '\n';
+                }
+            }
+        }
+        static constexpr std::array<std::string_view,
+            static_cast<std::size_t>(OverlayDifference::count)>
+            difference_names {
+                "unit", "scope", "language", "hierarchy_identities",
+                "residual_expressions", "dependent_generates", "actual_count",
+                "actual_declaration", "actual_identity", "actual_binding",
+                "actual_expression", "actual_source", "actual_value",
+                "actual_type", "actual_other", "none",
+            };
+        for (std::size_t kind = 0U; kind < 2U; ++kind) {
+            for (std::size_t field = 0U; field < difference_names.size();
+                 ++field) {
+                const auto count = template_overlay_differences_[kind][field];
+                if (count != 0U) {
+                    std::cerr << "fsim-profile: vhdl-template-overlay-diff "
+                              << (kind != 0U ? "process:" : "concurrent:")
+                              << difference_names[field] << ' ' << count
                               << '\n';
                 }
             }
@@ -2578,10 +2597,10 @@ void HierarchyBuilder::schedule_program_assertion_nets()
                 continue;
             }
             if (sva->disable_signal) {
-                nets.insert(*sva->disable_signal);
+                nets.insert(sva->disable_signal->id());
             }
             if (sva->abort_signal) {
-                nets.insert(*sva->abort_signal);
+                nets.insert(sva->abort_signal->id());
             }
         }
     }

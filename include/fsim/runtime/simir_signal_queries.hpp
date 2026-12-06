@@ -26,12 +26,12 @@ enum class SampledClockEdge : std::uint8_t {
 
 struct ReadSignal {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     SignalReadKind kind { SignalReadKind::current };
     std::uint32_t ticks { 1 };
-    std::optional<SignalId> clock { };
+    std::optional<SignalRef> clock { };
     SampledClockEdge clock_edge { SampledClockEdge::any };
-    std::optional<SignalId> gate { };
+    std::optional<SignalRef> gate { };
 };
 
 /// A statically selected packed subelement of a composite signal.
@@ -51,7 +51,7 @@ struct SignalSelection {
 /// True only during the delta in which the signal (or selected range) changed.
 struct SignalEvent {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -59,7 +59,7 @@ struct SignalEvent {
 /// most recent event.
 struct SignalLastValue {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -67,7 +67,7 @@ struct SignalLastValue {
 /// or TIME'HIGH if none.
 struct SignalLastEvent {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -84,7 +84,7 @@ struct ReadSimulationTime {
 /// range.
 struct SignalActive {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -92,7 +92,7 @@ struct SignalActive {
 /// range, or TIME'HIGH if none.
 struct SignalLastActive {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -100,7 +100,7 @@ struct SignalLastActive {
 /// range.
 struct SignalDriving {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };
 
@@ -108,6 +108,6 @@ struct SignalDriving {
 /// selected range.
 struct SignalDrivingValue {
     RegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     std::optional<SignalSelection> selection { };
 };

@@ -1368,18 +1368,18 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
     // IEEE 1076-2019 14.7.4): read from the source's history in the update
     // phase that changes or assigns it (StaticKernel::build_histories).
     if (const auto* event = operation_get_if<SignalEvent>(&operation)) {
-        return std::ranges::find(sources, event->signal) != sources.end();
+        return std::ranges::find(sources, event->signal.id()) != sources.end();
     }
     if (const auto* active = operation_get_if<SignalActive>(&operation)) {
         // A selection is the element of S(i)'TRANSACTION (16.2.4): its
         // history is a ranged one of the source.
-        return std::ranges::find(sources, active->signal) != sources.end();
+        return std::ranges::find(sources, active->signal.id()) != sources.end();
     }
     if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
         // S'TRANSACTION reads its own value to toggle it (IEEE 1076-2019
         // 14.7.4).
-        if (std::ranges::find(sources, read->signal) == sources.end()
-            && !(target && read->signal == *target)) {
+        if (std::ranges::find(sources, read->signal.id()) == sources.end()
+            && !(target && read->signal.id() == *target)) {
             return false;
         }
     }
@@ -1596,21 +1596,22 @@ inline void static_kernel_vital_host_signals(const Operation& operation,
     std::vector<SignalId>& out)
 {
     if (const auto* delay = operation_get_if<VitalDelay>(&operation)) {
-        out.push_back(delay->output);
+        out.push_back(delay->output.id());
         if (delay->kind != VitalDelayKind::primitive) {
-            out.insert(out.end(), delay->wire->mirrors.begin(),
-                delay->wire->mirrors.end());
+            for (const auto mirror : signal_ids(delay->wire->mirrors)) {
+                out.push_back(mirror);
+            }
             for (const auto& source : delay->wire->wire_sources) {
-                out.push_back(source.shadow);
+                out.push_back(source.shadow.id());
             }
         }
     } else if (const auto* check = operation_get_if<VitalTimingCheck>(&operation)) {
-        out.push_back(check->test_signal);
+        out.push_back(check->test_signal.id());
         if (check->reference_signal) {
-            out.push_back(*check->reference_signal);
+            out.push_back(check->reference_signal->id());
         }
         if (check->trigger_signal) {
-            out.push_back(*check->trigger_signal);
+            out.push_back(check->trigger_signal->id());
         }
     }
 }
@@ -1688,7 +1689,7 @@ inline void static_kernel_vital_host_signals(const Operation& operation,
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, ForceSignalSlice>
             || std::is_same_v<T, ReleaseSignalSlice>) {
-            return value.signal;
+            return value.signal.id();
         } else if constexpr (
             // %v reads the host's drivers and their strengths (IEEE
             // 1800-2023 21.2.1.5).
@@ -1697,17 +1698,17 @@ inline void static_kernel_vital_host_signals(const Operation& operation,
             // (1076-2019 16.2.4).
             || std::is_same_v<T, SignalDriving>
             || std::is_same_v<T, SignalDrivingValue>) {
-            return value.signal;
+            return value.signal.id();
         } else if constexpr (std::is_same_v<T, EventTriggered>) {
             // The triggered state of an event (IEEE 1800-2023 15.5.3) is
             // the host's history of its synchronization object.
-            return value.event;
+            return value.event.id();
         } else if constexpr (std::is_same_v<T, SvaOperation>) {
             // A concurrent assertion's disable net: the host watches it
             // through its commit path and disables the monitor's running
             // attempts each time it becomes 1 (IEEE 1800-2023 16.12).
             return value.disable_signal
-                ? std::optional<SignalId> { *value.disable_signal }
+                ? std::optional<SignalId> { value.disable_signal->id() }
                 : std::nullopt;
         } else if constexpr (std::is_same_v<T, ClassStaticMethodCall>) {
             // A static call touches no signal named by its identity.
@@ -1728,7 +1729,7 @@ inline void static_kernel_vital_host_signals(const Operation& operation,
             || std::is_same_v<T, WriteInertialSlice>) {
             // (An interconnect delay, WriteNetDelay, is the kernel's own:
             // its target stays a kernel slot, StaticKernel::net_delay_write.)
-            return value.signal;
+            return value.signal.id();
         } else {
             return std::nullopt;
         }
@@ -1753,7 +1754,7 @@ static_kernel_history_query(const Operation& operation)
                 || std::is_same_v<T, SignalLastValue>
                 || std::is_same_v<T, SignalLastEvent>
                 || std::is_same_v<T, SignalLastActive>) {
-                return std::pair { value.signal, value.selection };
+                return std::pair { value.signal.id(), value.selection };
             } else {
                 return std::nullopt;
             }
@@ -1795,8 +1796,8 @@ template <typename Operations, typename SignalWidth>
                 return std::nullopt;
             }
             pieces.insert_or_assign(read->destination,
-                Piece { read->signal, 0U,
-                    static_cast<std::uint64_t>(signal_width(read->signal)) });
+                Piece { read->signal.id(), 0U,
+                    static_cast<std::uint64_t>(signal_width(read->signal.id())) });
         } else if (const auto* extract = operation_get_if<Extract>(&operation)) {
             const auto piece = pieces.find(extract->source);
             if (piece == pieces.end()
@@ -1927,8 +1928,8 @@ template <typename ViewOf, typename Ignored, typename Excluded, typename Resolve
                 || operation_holds<WaitSensitivity>(operation)) {
                 waits = true;
             } else if (const auto* read = operation_get_if<ReadSignal>(&operation);
-                       read != nullptr && read->signal < settling.size()
-                && settling[read->signal]) {
+                       read != nullptr && read->signal.id() < settling.size()
+                && settling[read->signal.id()]) {
                 reads_settling = true;
             }
         }

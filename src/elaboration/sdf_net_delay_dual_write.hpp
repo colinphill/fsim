@@ -15,7 +15,7 @@ namespace fsim::elaboration::dual_write {
 
 /// The signal a write operation drives, or null when `operation` is not a
 /// write.
-[[nodiscard]] runtime::simir::SignalId* write_target(
+[[nodiscard]] runtime::simir::SignalRef* write_target(
     runtime::simir::Operation& operation);
 
 /// The positions of the operations of `process` that write `net`. False when

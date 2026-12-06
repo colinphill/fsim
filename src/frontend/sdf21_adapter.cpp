@@ -2,6 +2,7 @@
 #include "fsim/frontend/sdf.hpp"
 #include "string_case.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <string>
 #include <string_view>
@@ -173,10 +174,11 @@ namespace {
         };
 
         void diagnose(std::string code, std::string message,
-            const SourceSpan& span)
+            const SourceSpan& span,
+            const std::source_location where = std::source_location::current())
         {
             diagnostics_.push_back(Diagnostic { DiagnosticSeverity::Error,
-                std::move(code), std::move(message), span, { } });
+                std::move(code), std::move(message), span, { }, where });
         }
 
         void inspect_value(const SdfSyntaxNode& node)

@@ -659,7 +659,7 @@ PluginCompileResult compile_plugin(
         if (process.exit_code == 0) {
             continue;
         }
-        diagnostic::Diagnostic diagnostic;
+        diagnostic::Diagnostic diagnostic {};
         diagnostic.severity = diagnostic::Severity::error;
         diagnostic.code = "FSIM-SC-C007";
         diagnostic.message = "SystemC compiler exited with status " + std::to_string(process.exit_code);
@@ -686,7 +686,7 @@ PluginCompileResult compile_plugin(
         const bool inputs_unchanged = verified_plan && verified_plan->cacheable
             && verified_plan->cache_key == plan->cache_key;
         if (!inputs_unchanged) {
-            diagnostic::Diagnostic diagnostic;
+            diagnostic::Diagnostic diagnostic {};
             diagnostic.severity = diagnostic::Severity::error;
             diagnostic.code = "FSIM-SC-C013";
             diagnostic.message = "SystemC plug-in inputs or compiler identity changed during "

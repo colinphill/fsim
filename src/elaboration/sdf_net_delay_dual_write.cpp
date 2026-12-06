@@ -15,16 +15,16 @@ using runtime::simir::SignalId;
 namespace {
 
 template <class Type>
-SignalId* target_if(Operation& operation)
+runtime::simir::SignalRef* target_if(Operation& operation)
 {
     auto* const value = runtime::simir::operation_get_if<Type>(&operation);
     return value != nullptr ? &value->signal : nullptr;
 }
 
 template <class... Types>
-SignalId* target_of(Operation& operation)
+runtime::simir::SignalRef* target_of(Operation& operation)
 {
-    SignalId* target { };
+    runtime::simir::SignalRef* target { };
     (void)(((target = target_if<Types>(operation)) != nullptr) || ...);
     return target;
 }
@@ -33,7 +33,7 @@ SignalId* target_of(Operation& operation)
 
 // The signal a write operation drives, or null when `operation` is not a
 // write.
-SignalId* write_target(Operation& operation)
+runtime::simir::SignalRef* write_target(Operation& operation)
 {
     using namespace runtime::simir;
     return target_of<WriteBlocking, WriteUpdate, WriteAfter, WriteInertial,
@@ -72,7 +72,7 @@ bool net_writes(const Process& process, const SignalId net,
     for (std::size_t index = 0U; index < process.operations.size(); ++index) {
         auto operation = process.operations.expanded(index);
         if (const auto* const target = write_target(operation)) {
-            if (*target == net) {
+            if (target->id() == net) {
                 positions.push_back(index);
             }
             continue;
@@ -82,7 +82,7 @@ bool net_writes(const Process& process, const SignalId net,
             // gives it the mirror (VitalWireCall::mirrors).
             if (const auto* const delay
                 = operation_get_if<VitalDelay>(&operation);
-                delay != nullptr && delay->output == net) {
+                delay != nullptr && delay->output.id() == net) {
                 positions.push_back(index);
                 continue;
             }
@@ -91,7 +91,8 @@ bool net_writes(const Process& process, const SignalId net,
             continue;
         }
         if (const auto* const wait = operation_get_if<WaitOn>(&operation)) {
-            if (std::ranges::find(wait->signals, net) != wait->signals.end()) {
+            if (const auto ids = runtime::simir::signal_ids(wait->signals);
+            std::ranges::find(ids, net) != ids.end()) {
                 return false;
             }
             continue;

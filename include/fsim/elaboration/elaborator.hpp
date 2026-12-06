@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <source_location>
 #include <string>
 #include <map>
 #include <tuple>
@@ -559,6 +560,9 @@ struct Diagnostic {
     // cbUnresolvedSystf (IEEE 1800-2023 38.36.2).
     std::string system_call {};
     DiagnosticSeverity severity { DiagnosticSeverity::error };
+    /// The fsim source line that made it (FSIM_DIAGNOSTIC_ORIGIN; see
+    /// diagnostic::Diagnostic::origin).
+    std::source_location origin { std::source_location::current() };
 };
 
 /// The analysis rules of one VHDL architecture (IEEE 1076-2019 9-11),

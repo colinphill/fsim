@@ -2866,7 +2866,7 @@ Interpreter::Impl::StaticKernel::decide_delta_collapse()
         for (const auto member : slot_conversions_[source]) {
             const auto& write = operation_get<WriteUpdate>(
                 members_[member].operations()[members_[member].body_end - 1U]);
-            slot_sources.emplace_back(slot_of_signal_[write.signal], source);
+            slot_sources.emplace_back(slot_of_signal_[write.signal.id()], source);
         }
     }
     std::ranges::sort(slot_writers);

@@ -558,25 +558,25 @@ bool Interpreter::Impl::alias_event(const EventAlias& alias)
 {
     // Assignment of a named event (IEEE 1800-2023 15.5.5.1): the target
     // becomes the source's synchronization object, or none for null.
-    const auto& target = get_signal(alias.target);
-    const auto* source = alias.has_source ? &get_signal(alias.source) : nullptr;
+    const auto& target = get_signal(alias.target.id());
+    const auto* source = alias.has_source ? &get_signal(alias.source.id()) : nullptr;
     if (!target.event_variable
         || (source != nullptr && !source->event_variable)) {
         return false;
     }
-    set_event_identity(alias.target,
-        source != nullptr ? event_identities.at(alias.source) : std::nullopt);
+    set_event_identity(alias.target.id(),
+        source != nullptr ? event_identities.at(alias.source.id()) : std::nullopt);
     if (source != nullptr) {
-        driven_values.at(alias.target) = driven_values.at(alias.source);
-        signals.at(alias.target).initial_value = source->initial_value;
-        signal_last_values.at(alias.target) = signal_last_values.at(alias.source);
-        signal_events.at(alias.target) = signal_events.at(alias.source);
-        signal_event_scheduling_stamps.at(alias.target)
-            = signal_event_scheduling_stamps.at(alias.source);
-        signal_transactions.at(alias.target)
-            = signal_transactions.at(alias.source);
-        signal_transaction_systemverilog.at(alias.target)
-            = signal_transaction_systemverilog.at(alias.source);
+        driven_values.at(alias.target.id()) = driven_values.at(alias.source.id());
+        signals.at(alias.target.id()).initial_value = source->initial_value;
+        signal_last_values.at(alias.target.id()) = signal_last_values.at(alias.source.id());
+        signal_events.at(alias.target.id()) = signal_events.at(alias.source.id());
+        signal_event_scheduling_stamps.at(alias.target.id())
+            = signal_event_scheduling_stamps.at(alias.source.id());
+        signal_transactions.at(alias.target.id())
+            = signal_transactions.at(alias.source.id());
+        signal_transaction_systemverilog.at(alias.target.id())
+            = signal_transaction_systemverilog.at(alias.source.id());
     }
     return true;
 }
@@ -678,7 +678,7 @@ void Interpreter::Impl::complete_process(
     }
     if (const auto* query = fsim::runtime::simir::operation_get_if<EventTriggered>(
             &operation)) {
-        const bool triggered = event_triggered_now(query->event);
+        const bool triggered = event_triggered_now(query->event.id());
         write_process_register(
             process,
             query->destination,

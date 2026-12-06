@@ -120,9 +120,9 @@ std::shared_ptr<const fsim::app::SdfVitalModelPlan> make_model_plan(
             path.call.source = check->source;
             path.call.canonical_identity
                 = "vital-check-call-" + std::to_string(process.id);
-            path.endpoint_signals = { check->test_signal };
+            path.endpoint_signals = { check->test_signal.id() };
             if (check->reference_signal)
-                path.endpoint_signals.push_back(*check->reference_signal);
+                path.endpoint_signals.push_back(check->reference_signal->id());
             path.edge_identities = { "test-edge", "reference-edge" };
             path.condition_identity = "check-enable";
             path.source = span(static_cast<std::size_t>(node_id) * 10U);

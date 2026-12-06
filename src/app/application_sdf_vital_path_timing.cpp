@@ -170,9 +170,11 @@ namespace {
         const auto data = endpoint_signal(target, SdfEndpointRole::TimingData);
         const auto reference
             = endpoint_signal(target, SdfEndpointRole::TimingReference);
-        if (!data || operation.test_signal != *data)
+        if (!data || operation.test_signal.id() != *data)
             return false;
-        return reference ? operation.reference_signal == reference : true;
+        return reference
+            ? runtime::simir::optional_signal_id(operation.reference_signal) == reference
+            : true;
     }
 
     [[nodiscard]] bool timing_kind_matches(
@@ -247,7 +249,7 @@ namespace {
                 // takes its SDF value through its vector path generic
                 // (IEEE 1076.4-2000 5.2.7.3.1), as an element timing check
                 // does.
-                if (delay != nullptr && output && delay->output == *output
+                if (delay != nullptr && output && delay->output.id() == *output
                     && delay->kind == runtime::simir::VitalDelayKind::path
                     && !delay->wire->output_offset) {
                     result.push_back({ process,

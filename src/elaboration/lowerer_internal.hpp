@@ -8393,14 +8393,16 @@ private:
     void report(
         std::string code,
         std::string message,
-        frontend::SourceSpan span);
+        frontend::SourceSpan span,
+        std::source_location where = std::source_location::current());
     // report() unless a diagnostic with this code already names this span:
     // a lowering step that skips a construct its checker refused reports
     // the refusal itself, never a silently skipped statement.
     void report_once(
         std::string code,
         std::string message,
-        frontend::SourceSpan span);
+        frontend::SourceSpan span,
+        std::source_location where = std::source_location::current());
 
     ElaboratedDesign& design_;
     // Writes of the current process through virtual interface handles.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tcl_command_catalog.hpp"
 
+#include <source_location>
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -61,9 +62,11 @@ namespace {
         TclContext& context,
         Tcl_Interp* interpreter,
         const std::string_view code,
-        const std::string_view message)
+        const std::string_view message,
+        const std::source_location where = std::source_location::current())
     {
-        context.diagnostics.error(std::string { code }, std::string { message });
+        context.diagnostics.error(std::string { code }, std::string { message }, {},
+            where);
         return command_diagnostic_error(context, interpreter, message);
     }
 

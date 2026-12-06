@@ -188,7 +188,7 @@ endmodule
                             fsim::runtime::simir::WriteBlocking>(
                             &operation);
                     return write != nullptr
-                        && write->signal == *copied_signal;
+                        && write->signal.id() == *copied_signal;
                 });
         }));
     auto closure_interpreter = closure_elaborated.design->create_interpreter();

@@ -53,59 +53,59 @@ namespace fsim::runtime::simir {
         [&](const auto& value) -> std::optional<SignalId> {
             using OperationType = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<OperationType, WriteBlocking>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteUpdate>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteAfter>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteInertial>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteDelayed>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjected>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjectedWaveform>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteBlockingSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteUpdateSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteAfterSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteInertialSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteNetDelay>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjectedSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjectedWaveformSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteBlockingDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteUpdateDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteAfterDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteBlockingDynamicPartSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteUpdateDynamicPartSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteAfterDynamicPartSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, ForceSignalSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, ReleaseSignalSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteInertialDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<
                                      OperationType,
                                      WriteInertialDynamicPartSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjectedDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else if constexpr (std::is_same_v<OperationType, WriteProjectedWaveformDynamicSlice>) {
-                return std::optional { value.signal };
+                return std::optional { value.signal.id() };
             } else {
                 return { };
             }

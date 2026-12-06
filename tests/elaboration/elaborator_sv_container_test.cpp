@@ -1092,7 +1092,7 @@ endmodule
                     const auto* read
                         = operation_get_if<ReadSignal>(&operation);
                     return read != nullptr
-                        && read->signal == *memory_word_one
+                        && read->signal.id() == *memory_word_one
                         && read->kind == SignalReadKind::current;
                 });
         }));
@@ -1104,7 +1104,7 @@ endmodule
                     const auto* read
                         = operation_get_if<ReadSignal>(&operation);
                     return read != nullptr
-                        && read->signal == *memory_word_one;
+                        && read->signal.id() == *memory_word_one;
                 });
             const bool waits_on_leaf = std::ranges::any_of(
                 process.static_sensitivity,
@@ -1123,11 +1123,11 @@ endmodule
                 [&](const Operation& operation) {
                     if (const auto* write
                         = operation_get_if<WriteBlocking>(&operation)) {
-                        return write->signal == *memory_word_one;
+                        return write->signal.id() == *memory_word_one;
                     }
                     if (const auto* write
                         = operation_get_if<WriteUpdate>(&operation)) {
-                        return write->signal == *memory_word_one;
+                        return write->signal.id() == *memory_word_one;
                     }
                     return false;
                 });
@@ -1382,7 +1382,7 @@ endmodule
         assert(std::ranges::any_of(writer.operations,
             [&](const Operation& operation) {
                 const auto* read = operation_get_if<ReadSignal>(&operation);
-                return read != nullptr && read->signal == *leaf;
+                return read != nullptr && read->signal.id() == *leaf;
             }));
         assert(std::ranges::any_of(writer.static_sensitivity,
             [&](const Sensitivity& sensitivity) {
@@ -1605,11 +1605,11 @@ endmodule
             for (const auto& operation : computed_process.operations) {
                 if (const auto* slice
                     = operation_get_if<WriteUpdateSlice>(&operation)) {
-                    assert(slice->signal != *proxy);
+                    assert(slice->signal.id() != *proxy);
                 }
                 if (const auto* whole
                     = operation_get_if<WriteUpdate>(&operation)) {
-                    assert(whole->signal != *proxy);
+                    assert(whole->signal.id() != *proxy);
                 }
             }
         }
@@ -2899,7 +2899,7 @@ endmodule
                     ++position) {
                     const auto* read = operation_get_if<ReadSignal>(
                         &process.operations[position]);
-                    if (read == nullptr || read->signal != signal) {
+                    if (read == nullptr || read->signal.id() != signal) {
                         continue;
                     }
                     assert(read->kind == SignalReadKind::current);
@@ -2982,7 +2982,7 @@ endmodule
             }
             const auto* signal_read = operation_get_if<ReadSignal>(&operation);
             assert(signal_read == nullptr
-                || signal_read->signal != *values_signal);
+                || signal_read->signal.id() != *values_signal);
         }
     }
     assert(legacy_values_reads >= 3U);
@@ -3025,7 +3025,7 @@ endmodule
             }
             const auto* signal_read = operation_get_if<ReadSignal>(&operation);
             assert(signal_read == nullptr
-                || signal_read->signal != *bit_source);
+                || signal_read->signal.id() != *bit_source);
         }
         for (const auto& operation : process.operations) {
             if (const auto* container_read
@@ -3104,7 +3104,7 @@ endmodule
                     [&](const Operation& operation) {
                         const auto* write = operation_get_if<WriteUpdate>(&operation);
                         return write != nullptr
-                            && write->signal == signal("literal_result");
+                            && write->signal.id() == signal("literal_result");
                     });
             });
         assert(literal_writer != elaborated.design->processes().end());
@@ -3122,7 +3122,7 @@ endmodule
             literal_writer->operations,
             [&](const Operation& operation) {
                 const auto* read = operation_get_if<ReadSignal>(&operation);
-                return read != nullptr && read->signal == literal_source;
+                return read != nullptr && read->signal.id() == literal_source;
             });
         assert(literal_read != literal_writer->operations.end());
         const auto* literal_signal_read
@@ -3167,7 +3167,7 @@ endmodule
                     process.operations, [&](const Operation& operation) {
                         const auto* write
                             = operation_get_if<WriteUpdate>(&operation);
-                        return write != nullptr && write->signal == output;
+                        return write != nullptr && write->signal.id() == output;
                     });
                 if (!writes_output) {
                     continue;
@@ -3181,7 +3181,7 @@ endmodule
                     container_reads += operation_holds<ContainerRead>(
                         operation) ? 1U : 0U;
                     const auto* read = operation_get_if<ReadSignal>(&operation);
-                    if (read == nullptr || read->signal != input) {
+                    if (read == nullptr || read->signal.id() != input) {
                         continue;
                     }
                     ++signal_reads;

@@ -3,6 +3,7 @@
 
 #include "fsim/frontend/token.hpp"
 
+#include <source_location>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -44,13 +45,17 @@ class ParserBase {
                      bool case_insensitive = false);
 
   Token expect(TokenKind kind, std::string_view description,
-               std::string code = "FSIM-FE-PARSE-001");
+               std::string code = "FSIM-FE-PARSE-001",
+               std::source_location where = std::source_location::current());
 
   Token expect_keyword(std::string_view word, bool case_insensitive,
-                       std::string code = "FSIM-FE-PARSE-001");
+                       std::string code = "FSIM-FE-PARSE-001",
+                       std::source_location where = std::source_location::current());
 
-  void error(const Token& token, std::string code, std::string message);
-  void warning(const Token& token, std::string code, std::string message);
+  void error(const Token& token, std::string code, std::string message,
+             std::source_location where = std::source_location::current());
+  void warning(const Token& token, std::string code, std::string message,
+               std::source_location where = std::source_location::current());
   void skip_to_semicolon();
   void skip_balanced(TokenKind open, TokenKind close);
 

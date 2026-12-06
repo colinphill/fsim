@@ -1520,7 +1520,7 @@ const Interpreter::Impl::OperationBodyKinds* Interpreter::Impl::body_kinds(
         if (read == nullptr || read->kind == SignalReadKind::current) {
             return std::nullopt;
         }
-        return SampledRead { instruction, read->signal, read->clock, read->gate };
+        return SampledRead { instruction, read->signal.id(), runtime::simir::optional_signal_id(read->clock), runtime::simir::optional_signal_id(read->gate) };
     };
     const auto transaction_wait = [](const Operation& operation) {
         const auto* wait = operation_get_if<WaitOn>(&operation);
@@ -2083,51 +2083,51 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             }
         }
         if (const auto* active = operation_get_if<SignalActive>(&operation)) {
-            const auto signal = registered.operations().signal(active->signal);
+            const auto signal = registered.operations().signal(active->signal.id());
             observe_signal_transaction(signal);
             register_signal_selection(signal, active->selection);
         } else if (const auto* last_active
                    = operation_get_if<SignalLastActive>(&operation)) {
             const auto signal
-                = registered.operations().signal(last_active->signal);
+                = registered.operations().signal(last_active->signal.id());
             observe_signal_transaction(signal);
             register_signal_selection(signal, last_active->selection);
         } else if (const auto* event
                    = operation_get_if<SignalEvent>(&operation)) {
             register_signal_selection(
-                registered.operations().signal(event->signal),
+                registered.operations().signal(event->signal.id()),
                 event->selection);
         } else if (const auto* last_value
                    = operation_get_if<SignalLastValue>(&operation)) {
             register_signal_selection(
-                registered.operations().signal(last_value->signal),
+                registered.operations().signal(last_value->signal.id()),
                 last_value->selection);
         } else if (const auto* last_event
                    = operation_get_if<SignalLastEvent>(&operation)) {
             register_signal_selection(
-                registered.operations().signal(last_event->signal),
+                registered.operations().signal(last_event->signal.id()),
                 last_event->selection);
         } else if (const auto* driving
                    = operation_get_if<SignalDriving>(&operation)) {
             register_signal_selection(
-                registered.operations().signal(driving->signal),
+                registered.operations().signal(driving->signal.id()),
                 driving->selection);
         } else if (const auto* driving_value
                    = operation_get_if<SignalDrivingValue>(&operation)) {
             register_signal_selection(
-                registered.operations().signal(driving_value->signal),
+                registered.operations().signal(driving_value->signal.id()),
                 driving_value->selection);
         } else if (const auto* vital
                    = operation_get_if<VitalTimingCheck>(&operation)) {
             // The elements whose events a VITAL timing check reads.
-            register_signal_selection(vital->test_signal, vital->test_selection);
+            register_signal_selection(vital->test_signal.id(), vital->test_selection);
             if (vital->reference_signal) {
                 register_signal_selection(
-                    *vital->reference_signal, vital->reference_selection);
+                    vital->reference_signal->id(), vital->reference_selection);
             }
             if (vital->trigger_signal) {
                 register_signal_selection(
-                    *vital->trigger_signal, vital->trigger_selection);
+                    vital->trigger_signal->id(), vital->trigger_selection);
             }
         }
         const auto* wait = operation_get_if<WaitOn>(&operation);
@@ -2137,7 +2137,7 @@ ProcessId Interpreter::Impl::add_process_program_impl(
         for (std::size_t index = 0; index < wait->edges.size(); ++index) {
             if (wait->edges[index] == EdgeKind::transaction) {
                 observe_signal_transaction(registered.operations().signal(
-                    wait->signals.at(index)));
+                    wait->signals.at(index).id()));
             }
         }
     }
@@ -3105,17 +3105,17 @@ std::optional<std::size_t> Interpreter::Impl::net_delay_driver_width(
     const bool split_gate = split_gate_drivers.contains(process);
     for (const auto& operation : std::as_const(program.operations())) {
         if (const auto* const write = operation_get_if<WriteNetDelay>(&operation)) {
-            return driven_values[write->signal].width();
+            return driven_values[write->signal.id()].width();
         }
         if (!split_gate) {
             continue;
         }
         if (const auto* const update = operation_get_if<WriteUpdate>(&operation)) {
-            return driven_values[update->signal].width();
+            return driven_values[update->signal.id()].width();
         }
         if (const auto* const slice
             = operation_get_if<WriteUpdateSlice>(&operation)) {
-            return driven_values[slice->signal].width();
+            return driven_values[slice->signal.id()].width();
         }
     }
     return std::nullopt;
@@ -3283,7 +3283,7 @@ bool Interpreter::graft_net_delay_planned(
             Operation scratch;
             if (const auto* const read = operation_get_if<ReadSignal>(
                     &added.operations.expanded_ref(index, scratch))) {
-                seeds.push_back({ added.id, read->signal, added.driver_regions });
+                seeds.push_back({ added.id, read->signal.id(), added.driver_regions });
                 break;
             }
         }
@@ -3363,11 +3363,11 @@ bool Interpreter::graft_net_delay_planned(
             const auto& operation
                 = added.operations.expanded_ref(index, scratch);
             if (const auto* const read = operation_get_if<ReadSignal>(&operation)) {
-                if (read->signal >= first_signal || (net && *net != read->signal)) {
+                if (read->signal.id() >= first_signal || (net && *net != read->signal.id())) {
                     reason = "an added process reads more than its net";
                     return false;
                 }
-                net = read->signal;
+                net = read->signal.id();
             }
         }
         if (!net) {
@@ -3502,7 +3502,7 @@ bool Interpreter::graft_net_delay_planned(
                 return false;
             }
             if (read_before != nullptr
-                && !note(read_before->signal, read_after->signal)) {
+                && !note(read_before->signal.id(), read_after->signal.id())) {
                 reason = "a load process's reads are not renamed to one copy";
                 return false;
             }
@@ -3597,7 +3597,7 @@ bool Interpreter::split_gate_delay(
         Operation scratch;
         if (const auto* const delayed = operation_get_if<WriteNetDelay>(
                 &rewritten.operations.expanded_ref(index, scratch))) {
-            written = delayed->signal;
+            written = delayed->signal.id();
         }
     }
     if (!written || *written >= impl.signals.size()) {
@@ -4055,10 +4055,10 @@ Interpreter::Impl::recognize_constant_driver_startup(
     }
     const bool projected_write
         = projected != nullptr || projected_slice != nullptr;
-    const auto signal_id = systemverilog_process
+    const auto signal_id = (systemverilog_process
         ? (whole != nullptr ? whole->signal : slice->signal)
         : (projected != nullptr
-                ? projected->signal : projected_slice->signal);
+                ? projected->signal : projected_slice->signal)).id();
     const auto source = systemverilog_process
         ? (whole != nullptr ? whole->source : slice->source)
         : (projected != nullptr

@@ -640,11 +640,11 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     if (alias == nullptr) {
                         continue;
                     }
-                    if (alias->target < signal_count) {
-                        (*aliased_events)[alias->target] = 1U;
+                    if (alias->target.id() < signal_count) {
+                        (*aliased_events)[alias->target.id()] = 1U;
                     }
-                    if (alias->has_source && alias->source < signal_count) {
-                        (*aliased_events)[alias->source] = 1U;
+                    if (alias->has_source && alias->source.id() < signal_count) {
+                        (*aliased_events)[alias->source.id()] = 1U;
                     }
                 }
             }
@@ -780,12 +780,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             const auto* waveform = operation_get_if<WriteProjectedWaveform>(
                 &operations.expanded_ref(2U, scratch));
             if (second == nullptr || waveform == nullptr
-                || waveform->signal != trigger
+                || waveform->signal.id() != trigger
                 || waveform->mode != ProjectedDelayMode::transport) {
                 return std::nullopt;
             }
         } else if (const auto* read = operation_get_if<ReadSignal>(&first)) {
-            if (read->signal != trigger) {
+            if (read->signal.id() != trigger) {
                 return std::nullopt;
             }
             const auto value = read->destination;
@@ -798,7 +798,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             const auto* write = operation_get_if<WriteProjected>(
                 &operations.expanded_ref(2U, scratch));
             if (write == nullptr || write->source != inverted
-                || write->signal != trigger || write->delay != 0U
+                || write->signal.id() != trigger || write->delay != 0U
                 || write->mode != ProjectedDelayMode::transport) {
                 return std::nullopt;
             }
@@ -1055,10 +1055,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                           // writes it where it is, with no sensitivity of
                           // its own.
                           if constexpr (requires { value.signal; }) {
-                              if constexpr (std::is_same_v<
-                                                std::decay_t<decltype(value.signal)>,
-                                                SignalId>) {
-                                  return value.signal < signal_count ? nullptr
+                              if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                                  return ::fsim::runtime::simir::signal_field_id(value.signal) < signal_count ? nullptr
                                                                      : "signal";
                               }
                           }
@@ -1397,10 +1395,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 if (supported) {
                     visit_operation([&](const auto& value) {
                         if constexpr (requires { value.signal; }) {
-                            if constexpr (std::is_same_v<
-                                              std::decay_t<decltype(value.signal)>,
-                                              SignalId>) {
-                                supported = value.signal < signal_count;
+                            if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                                supported = ::fsim::runtime::simir::signal_field_id(value.signal) < signal_count;
                             }
                         }
                     }, operation);
@@ -1430,11 +1426,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 visit_operation([&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (requires { value.signal; }) {
-                        if constexpr (std::is_same_v<
-                                          std::decay_t<decltype(value.signal)>,
-                                          SignalId>) {
-                            supported = (overridden ? value.signal
-                                                    : operations.signal(value.signal))
+                        if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                            supported = (overridden ? ::fsim::runtime::simir::signal_field_id(value.signal)
+                                                    : operations.signal(::fsim::runtime::simir::signal_field_id(value.signal)))
                                 < signal_count;
                         }
                     }
@@ -2047,10 +2041,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 visit_operation([&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (requires { value.signal; }) {
-                        if constexpr (std::is_same_v<
-                                          std::decay_t<decltype(value.signal)>,
-                                          SignalId>) {
-                            supported = supported && value.signal < signal_count;
+                        if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                            supported = supported && ::fsim::runtime::simir::signal_field_id(value.signal) < signal_count;
                         }
                     }
                     if constexpr (std::is_same_v<T, Call>) {
@@ -2065,7 +2057,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     } else if constexpr (std::is_same_v<T, WaitOn>) {
                         for (std::size_t entry = 0U;
                              entry < value.signals.size() && supported; ++entry) {
-                            const auto signal = value.signals[entry];
+                            const auto signal = value.signals[entry].id();
                             const auto edge = value.edges.empty()
                                 ? EdgeKind::any : value.edges[entry];
                             // A vector's edge is its least significant
@@ -2096,7 +2088,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         // 9.4.2): the host activates the kernel when one
                         // is triggered.
                         if (value.operation == EventArrayOperation::wait) {
-                            for (const auto signal : value.elements) {
+                            for (const auto signal : signal_ids(value.elements)) {
                                 supported = supported && signal < signal_count;
                                 if (supported) {
                                     member.waited.push_back(signal);
@@ -2343,10 +2335,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 visit_operation([&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (requires { value.signal; }) {
-                        if constexpr (std::is_same_v<
-                                          std::decay_t<decltype(value.signal)>,
-                                          SignalId>) {
-                            supported = supported && value.signal < signal_count;
+                        if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                            supported = supported && ::fsim::runtime::simir::signal_field_id(value.signal) < signal_count;
                         }
                     }
                     if constexpr (std::is_same_v<T, Call>) {
@@ -2357,7 +2347,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     } else if constexpr (std::is_same_v<T, WaitOn>) {
                         for (std::size_t entry = 0U;
                              entry < value.signals.size() && supported; ++entry) {
-                            const auto signal = value.signals[entry];
+                            const auto signal = value.signals[entry].id();
                             supported = signal < signal_count
                                 && alias_signal[signal] == 0U
                                 && !signals_[signal].event_variable;
@@ -3007,7 +2997,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             // keeps their identities and trigger history (IEEE 1800-2023
             // 15.5), as for EventTriggered.
             if (const auto* array = operation_get_if<EventArrayElement>(&operation)) {
-                for (const auto signal : array->elements) {
+                for (const auto signal : signal_ids(array->elements)) {
                     if (signal < signal_count) {
                         touched.push_back(signal);
                     }
@@ -3039,12 +3029,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             // follows, and its wake bit, which the host toggles (IEEE
             // 1800-2023 16.12.14; SvaOperation::wake_signal).
             if (const auto* sva = operation_get_if<SvaOperation>(&operation)) {
-                if (sva->abort_signal && *sva->abort_signal < signal_count) {
-                    touched.push_back(*sva->abort_signal);
+                if (sva->abort_signal && sva->abort_signal->id() < signal_count) {
+                    touched.push_back(sva->abort_signal->id());
                 }
-                if (sva->wake_signal && *sva->wake_signal < signal_count) {
-                    touched.push_back(*sva->wake_signal);
-                    deposited_by_process[index].push_back(*sva->wake_signal);
+                if (sva->wake_signal && sva->wake_signal->id() < signal_count) {
+                    touched.push_back(sva->wake_signal->id());
+                    deposited_by_process[index].push_back(sva->wake_signal->id());
                 }
             }
         });
@@ -3163,8 +3153,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 if constexpr (std::is_same_v<T, ReadSignal>) {
                     if (value.kind != SignalReadKind::current
                         || value.ticks != 1U || value.clock || value.gate) {
-                        if (value.signal < signal_count) {
-                            host_touched[value.signal] = 1U;
+                        if (value.signal.id() < signal_count) {
+                            host_touched[value.signal.id()] = 1U;
                         }
                     }
                 } else if constexpr (std::is_same_v<T, WaitOn>) {
@@ -3175,34 +3165,32 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     for (std::size_t entry = 0U; entry < value.edges.size()
                          && entry < value.signals.size(); ++entry) {
                         if (value.edges[entry] == EdgeKind::transaction
-                            && value.signals[entry] < signal_count) {
-                            host_touched[value.signals[entry]] = 1U;
+                            && value.signals[entry].id() < signal_count) {
+                            host_touched[value.signals[entry].id()] = 1U;
                         }
                     }
                 } else if constexpr (std::is_same_v<T, SvaOperation>) {
                     // A monitor's disable net: its commit disables the
                     // monitor's attempts (static_kernel_host_signal).
                     if (value.disable_signal
-                        && *value.disable_signal < signal_count) {
-                        host_touched[*value.disable_signal] = 1U;
+                        && value.disable_signal->id() < signal_count) {
+                        host_touched[value.disable_signal->id()] = 1U;
                     }
                     // Its abort net and wake bit (SvaOperation::
                     // wake_signal).
                     if (value.abort_signal
-                        && *value.abort_signal < signal_count) {
-                        host_touched[*value.abort_signal] = 1U;
+                        && value.abort_signal->id() < signal_count) {
+                        host_touched[value.abort_signal->id()] = 1U;
                     }
                     if (value.wake_signal
-                        && *value.wake_signal < signal_count) {
-                        host_touched[*value.wake_signal] = 1U;
-                        host_deposited[*value.wake_signal] = 1U;
+                        && value.wake_signal->id() < signal_count) {
+                        host_touched[value.wake_signal->id()] = 1U;
+                        host_deposited[value.wake_signal->id()] = 1U;
                     }
                 } else if constexpr (requires { value.signal; }) {
-                    if constexpr (std::is_same_v<
-                                      std::decay_t<decltype(value.signal)>,
-                                      SignalId>) {
-                        if (value.signal < signal_count) {
-                            host_touched[value.signal] = 1U;
+                    if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                        if (::fsim::runtime::simir::signal_field_id(value.signal) < signal_count) {
+                            host_touched[::fsim::runtime::simir::signal_field_id(value.signal)] = 1U;
                         }
                     }
                 }
@@ -3296,12 +3284,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     if ((value.kind != SignalReadKind::current
                             || value.ticks != 1U || value.clock || value.gate)
                         && (kernel_reads || !kernel_sampled_read(value))) {
-                        touch(value.signal);
+                        touch(value.signal.id());
                         if (value.clock) {
-                            touch(*value.clock);
+                            touch(value.clock->id());
                         }
                         if (value.gate) {
-                            touch(*value.gate);
+                            touch(value.gate->id());
                         }
                     }
                 }
@@ -3344,7 +3332,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     || std::is_same_v<T, WriteUpdateDynamicSlice>
                     || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
                     if (region) {
-                        touch(value.signal);
+                        touch(value.signal.id());
                     }
                 }
             }, operations.expanded_ref(op, expanded_scratch));
@@ -3752,9 +3740,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             net_delay_operations.visit(views[index].operations(),
                 [&](const std::size_t, const Operation& operation) {
                 if (const auto* write = operation_get_if<WriteNetDelay>(&operation);
-                    write != nullptr && write->signal < signal_count) {
-                    net_delayed[write->signal] = 1U;
-                    net_delay_targets[index].push_back(write->signal);
+                    write != nullptr && write->signal.id() < signal_count) {
+                    net_delayed[write->signal.id()] = 1U;
+                    net_delay_targets[index].push_back(write->signal.id());
                 }
             });
         }
@@ -4699,10 +4687,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                             }
                         }
                         if constexpr (requires { value.signal; }) {
-                            if constexpr (std::is_same_v<std::decay_t<
-                                              decltype(value.signal)>, SignalId>) {
-                                std::cerr << " sig=" << value.signal << '('
-                                          << signals_[value.signal].name << ')';
+                            if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                                std::cerr << " sig=" << ::fsim::runtime::simir::signal_field_id(value.signal) << '('
+                                          << signals_[::fsim::runtime::simir::signal_field_id(value.signal)].name << ')';
                             }
                         }
                         if constexpr (requires { value.source; }) {
@@ -6320,8 +6307,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         history_queries.visit(views[index].operations(),
             [&](std::size_t, const Operation& operation) {
             const auto mark = [&](const auto* query) {
-                if (query != nullptr && query->signal < signal_count) {
-                    history_read[query->signal] = 1U;
+                if (query != nullptr && query->signal.id() < signal_count) {
+                    history_read[query->signal.id()] = 1U;
                 }
             };
             mark(operation_get_if<SignalEvent>(&operation));
@@ -6362,8 +6349,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             [&](std::size_t, const Operation& operation) {
             const auto mark = [&](const auto* write,
                                   std::vector<std::uint8_t>& marks) {
-                if (write != nullptr && write->signal < signal_count) {
-                    marks[write->signal] = 1U;
+                if (write != nullptr && write->signal.id() < signal_count) {
+                    marks[write->signal.id()] = 1U;
                 }
             };
             mark(operation_get_if<WriteUpdate>(&operation), update_written);

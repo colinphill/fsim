@@ -1680,20 +1680,20 @@ end architecture;
                             = runtime::simir::operation_get_if<
                                 runtime::simir::ReadSignal>(&operation)) {
                             reads_input
-                                = reads_input || read->signal == input;
+                                = reads_input || read->signal.id() == input;
                         }
                         if (const auto* write
                             = runtime::simir::operation_get_if<
                                 runtime::simir::WriteUpdate>(&operation)) {
                             writes_output
-                                = writes_output || write->signal == output;
+                                = writes_output || write->signal.id() == output;
                         }
                         if (const auto* write
                             = runtime::simir::operation_get_if<
                                 runtime::simir::WriteUpdateSlice>(
                                 &operation)) {
                             writes_output
-                                = writes_output || write->signal == output;
+                                = writes_output || write->signal.id() == output;
                         }
                     }
                     for (const auto& sensitivity
@@ -2232,7 +2232,7 @@ end architecture;
             assert(load->value.width() == 8U);
             assert(load->value.to_msb_string() == "01011010");
             assert(copy && copy->destination == 1U && copy->source == 0U);
-            assert(write && write->signal == *bit2_copy_signal
+            assert(write && write->signal.id() == *bit2_copy_signal
                 && write->source == 1U
                 && write->domain
                     == SignalUpdateDomain::systemverilog_active);

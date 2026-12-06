@@ -1103,9 +1103,10 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
     void HierarchyBuilder::report(
         std::string code,
         std::string message,
-        frontend::SourceSpan source) {
-        diagnostics_.push_back(
-            {std::move(code), std::move(message), std::move(source)});
+        frontend::SourceSpan source,
+        const std::source_location where) {
+        diagnostics_.push_back({std::move(code), std::move(message),
+            std::move(source), {}, DiagnosticSeverity::error, where});
     }
 
     void HierarchyBuilder::report_hir_lowering_failure(

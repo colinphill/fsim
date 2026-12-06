@@ -2321,10 +2321,10 @@ void Interpreter::Impl::StaticKernel::run_vital_delay(
         // The kernel's projected-waveform write: the host's driver of the
         // member's process for a host signal, as the interpreter schedules
         // it (schedule_projected_waveform), else the kernel's waveform.
-        projected_write(member_index, pc, operation.output, elements, offset,
+        projected_write(member_index, pc, operation.output.id(), elements, offset,
             scheduled.rejection, scheduled.mode);
         if (step.to_mirrors) {
-            for (const auto mirror : operation.wire->mirrors) {
+            for (const auto mirror : signal_ids(operation.wire->mirrors)) {
                 projected_write(member_index, pc, mirror, elements, offset,
                     scheduled.rejection, scheduled.mode);
             }
@@ -2388,7 +2388,7 @@ void Interpreter::Impl::StaticKernel::run_vital_check(
         trigger.fill(*step.trigger_value);
         std::vector<ProjectedWaveformValue> elements;
         elements.push_back({ std::move(trigger), step.trigger_delay });
-        projected_write(member_index, pc, *operation.trigger_signal, elements,
+        projected_write(member_index, pc, operation.trigger_signal->id(), elements,
             operation.trigger_selection
                 ? std::optional<std::uint32_t> {
                       operation.trigger_selection->offset }
@@ -2452,23 +2452,23 @@ void Interpreter::Impl::StaticKernel::run_host_attribute(
     try {
         if (const auto* event = operation_get_if<SignalEvent>(&operation)) {
             destination(event->destination) = PackedLogic4(1,
-                impl_.signal_event_attribute(event->signal, event->selection)
+                impl_.signal_event_attribute(event->signal.id(), event->selection)
                     ? Logic4::one : Logic4::zero);
         } else if (const auto* active = operation_get_if<SignalActive>(&operation)) {
             destination(active->destination) = PackedLogic4(1,
-                impl_.signal_active_attribute(active->signal, active->selection)
+                impl_.signal_active_attribute(active->signal.id(), active->selection)
                     ? Logic4::one : Logic4::zero);
         } else if (const auto* last = operation_get_if<SignalLastValue>(&operation)) {
             destination(last->destination) = Impl::coerce_value_kind(
-                impl_.signal_last_value_attribute(last->signal, last->selection),
+                impl_.signal_last_value_attribute(last->signal.id(), last->selection),
                 kind_of(last->destination));
         } else if (const auto* elapsed = operation_get_if<SignalLastEvent>(&operation)) {
             destination(elapsed->destination) = PackedLogic4::from_aval_bval(64,
-                impl_.signal_last_event_attribute(elapsed->signal,
+                impl_.signal_last_event_attribute(elapsed->signal.id(),
                     elapsed->selection), 0);
         } else if (const auto* quiet = operation_get_if<SignalLastActive>(&operation)) {
             destination(quiet->destination) = PackedLogic4::from_aval_bval(64,
-                impl_.signal_last_active_attribute(quiet->signal,
+                impl_.signal_last_active_attribute(quiet->signal.id(),
                     quiet->selection), 0);
         } else {
             fail(member_index, pc,

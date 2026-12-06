@@ -331,9 +331,9 @@ namespace {
             signal_info));
         const auto read = replay.operations.expanded(0U);
         const auto write = replay.operations.expanded(1U);
-        assert(operation_get_if<ReadSignal>(&read)->signal
+        assert(operation_get_if<ReadSignal>(&read)->signal.id()
             == target_b->at(0U).signal);
-        assert(operation_get_if<WriteUpdate>(&write)->signal
+        assert(operation_get_if<WriteUpdate>(&write)->signal.id()
             == target_b->at(1U).signal);
         assert(replay.static_sensitivity.size() == 1U);
         assert(replay.static_sensitivity.front().signal
@@ -446,11 +446,11 @@ endmodule
                     = process.operations().expanded(operation_index);
                 if (const auto* read = operation_get_if<ReadSignal>(
                         &operation)) {
-                    reads = reads || read->signal == read_signal;
+                    reads = reads || read->signal.id() == read_signal;
                 }
                 if (const auto* write = operation_get_if<WriteUpdate>(
                         &operation)) {
-                    writes = writes || write->signal == write_signal;
+                    writes = writes || write->signal.id() == write_signal;
                 }
             }
             if (reads && writes) {
@@ -504,7 +504,7 @@ endmodule
             const auto operation = process.operations().expanded(index);
             if (const auto* read = operation_get_if<ReadSignal>(
                     &operation)) {
-                return read->signal;
+                return read->signal.id();
             }
         }
         assert(false);
@@ -517,7 +517,7 @@ endmodule
             const auto operation = process.operations().expanded(index);
             if (const auto* write = operation_get_if<WriteUpdate>(
                     &operation)) {
-                return write->signal;
+                return write->signal.id();
             }
         }
         assert(false);
@@ -743,18 +743,18 @@ endmodule
                 if (const auto* read
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::ReadSignal>(&operation)) {
-                    reads = reads || read->signal == read_signal;
+                    reads = reads || read->signal.id() == read_signal;
                 }
                 if (const auto* write
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::WriteUpdate>(&operation)) {
-                    writes = writes || write->signal == write_signal;
+                    writes = writes || write->signal.id() == write_signal;
                 }
                 if (const auto* write
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::WriteUpdateSlice>(
                             &operation)) {
-                    writes = writes || write->signal == write_signal;
+                    writes = writes || write->signal.id() == write_signal;
                 }
             }
             if (reads && writes) {
@@ -868,18 +868,18 @@ endmodule
                 if (const auto* read
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::ReadSignal>(&operation)) {
-                    reads = reads || read->signal == read_signal;
+                    reads = reads || read->signal.id() == read_signal;
                 }
                 if (const auto* write
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::WriteUpdate>(&operation)) {
-                    writes = writes || write->signal == write_signal;
+                    writes = writes || write->signal.id() == write_signal;
                 }
                 if (const auto* write
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::WriteUpdateSlice>(
                         &operation)) {
-                    writes = writes || write->signal == write_signal;
+                    writes = writes || write->signal.id() == write_signal;
                 }
             }
             if (reads && writes) {

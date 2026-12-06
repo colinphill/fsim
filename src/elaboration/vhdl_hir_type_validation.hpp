@@ -6,6 +6,7 @@
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "vhdl_lowering_index.hpp"
 
+#include <source_location>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,6 +20,8 @@ struct VhdlHirTypeValidationIssue {
     std::string code;
     std::string message;
     semantic::SourceSpanId source;
+    /// The fsim source line that found it (FSIM_DIAGNOSTIC_ORIGIN).
+    std::source_location origin { std::source_location::current() };
 };
 
 /// Whether a VHDL expression is locally static (IEEE 1076-2019 9.4.2). The

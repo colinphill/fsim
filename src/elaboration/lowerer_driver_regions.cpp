@@ -101,16 +101,16 @@ collect_driver_regions(
                   OperationType, WriteInertialDynamicSlice>
               || std::is_same_v<
                   OperationType, WriteInertialDynamicPartSlice>) {
-              whole(value.signal);
+              whole(value.signal.id());
           } else if constexpr (std::is_same_v<
                                    OperationType, WriteProjectedDynamicSlice>) {
-              projected_dynamic(value.signal, value.selection, value.source);
+              projected_dynamic(value.signal.id(), value.selection, value.source);
           } else if constexpr (std::is_same_v<OperationType,
                                    WriteProjectedWaveformDynamicSlice>) {
               if (value.elements.empty()) {
-                  whole(value.signal);
+                  whole(value.signal.id());
               } else {
-                  projected_dynamic(value.signal, value.selection,
+                  projected_dynamic(value.signal.id(), value.selection,
                       value.elements.front().source);
               }
           } else if constexpr (
@@ -120,7 +120,7 @@ collect_driver_regions(
               if (value.operation == EventArrayOperation::trigger
                   || value.operation
                       == EventArrayOperation::trigger_nonblocking) {
-                  for (const auto signal : value.elements) {
+                  for (const auto signal : signal_ids(value.elements)) {
                       whole(signal);
                   }
               }
@@ -132,11 +132,11 @@ collect_driver_regions(
               if (value.trigger_signal) {
                   if (value.trigger_selection) {
                       result.push_back(Process::DriverRegion{
-                          *value.trigger_signal,
+                          value.trigger_signal->id(),
                           value.trigger_selection->offset,
                           value.trigger_selection->width, false});
                   } else {
-                      whole(*value.trigger_signal);
+                      whole(value.trigger_signal->id());
                   }
               }
           } else if constexpr (std::is_same_v<OperationType, VitalDelay>) {
@@ -149,15 +149,15 @@ collect_driver_regions(
                       whole(signal);
                   }
               };
-              drive(value.output);
-              for (const auto mirror : value.wire->mirrors) {
+              drive(value.output.id());
+              for (const auto mirror : signal_ids(value.wire->mirrors)) {
                   drive(mirror);
               }
           } else if constexpr (std::is_same_v<OperationType, WriteNetDelay>) {
               if (value.offset) {
-                  slice(value.signal, value.source, *value.offset);
+                  slice(value.signal.id(), value.source, *value.offset);
               } else {
-                  whole(value.signal);
+                  whole(value.signal.id());
               }
           } else if constexpr (
               std::is_same_v<OperationType, WriteBlockingSlice>
@@ -165,15 +165,15 @@ collect_driver_regions(
               || std::is_same_v<OperationType, WriteAfterSlice>
               || std::is_same_v<OperationType, WriteInertialSlice>
               || std::is_same_v<OperationType, WriteProjectedSlice>) {
-              slice(value.signal, value.source, value.offset);
+              slice(value.signal.id(), value.source, value.offset);
           } else if constexpr (std::is_same_v<
                                    OperationType,
                                    WriteProjectedWaveformSlice>) {
               if (value.elements.empty()) {
-                  whole(value.signal);
+                  whole(value.signal.id());
               } else {
                   slice(
-                      value.signal,
+                      value.signal.id(),
                       value.elements.front().source,
                       value.offset);
               }

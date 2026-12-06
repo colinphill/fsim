@@ -5,6 +5,7 @@
 #include "fsim/support/stack_growth.hpp"
 #include "verilog_preprocessor_internal.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -293,13 +294,15 @@ namespace {
             std::string code,
             std::string message,
             SourceSpan span,
-            std::vector<std::string> expansion_stack = { })
+            std::vector<std::string> expansion_stack = { },
+            const std::source_location where = std::source_location::current())
         {
             diagnostics_.push_back({ DiagnosticSeverity::Error,
                 std::move(code),
                 std::move(message),
                 std::move(span),
-                std::move(expansion_stack) });
+                std::move(expansion_stack),
+                where });
         }
 
         [[nodiscard]] bool require_standard(

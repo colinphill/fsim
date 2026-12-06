@@ -86,7 +86,7 @@ std::optional<SignalId> written_signal(const Operation& operation)
             || std::is_same_v<T, WriteProjectedWaveformSlice>
             || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>
             || std::is_same_v<T, WriteDelayed>) {
-            return op.signal;
+            return op.signal.id();
         } else {
             return std::nullopt;
         }
@@ -162,13 +162,13 @@ std::optional<std::vector<Sensitivity>> body_edge(
     std::unordered_map<RegisterId, std::size_t> definition;
     for (auto index = begin; index < end; ++index) {
         if (const auto* event = operation_get_if<SignalEvent>(&operations[index])) {
-            if ((clock && *clock != event->signal)
+            if ((clock && *clock != event->signal.id())
                 || std::ranges::none_of(sensitivity, [&](const Sensitivity& entry) {
-                       return entry.signal == event->signal;
+                       return entry.signal == event->signal.id();
                    })) {
                 return std::nullopt;
             }
-            clock = event->signal;
+            clock = event->signal.id();
         }
         if (const auto destination = defined_register(operations[index])) {
             definition[*destination] = index;
@@ -203,7 +203,7 @@ std::optional<std::vector<Sensitivity>> body_edge(
     };
     const auto clock_value = [&](const Operation* operation) {
         const auto* read = operation != nullptr ? operation_get_if<ReadSignal>(operation) : nullptr;
-        return read != nullptr && read->signal == *clock && read->kind == SignalReadKind::current;
+        return read != nullptr && read->signal.id() == *clock && read->kind == SignalReadKind::current;
     };
     std::optional<bool> high;
     for (auto index = begin; index < end; ++index) {
@@ -299,10 +299,10 @@ std::optional<std::pair<SignalId, bool>> latch_level(const Member& member)
         }
         const auto& operation = operations[found->second];
         if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
-            if ((signal && *signal != read->signal) || read->kind != SignalReadKind::current) {
+            if ((signal && *signal != read->signal.id()) || read->kind != SignalReadKind::current) {
                 return std::nullopt;
             }
-            signal = read->signal;
+            signal = read->signal.id();
         } else if (const auto* constant = operation_get_if<LoadConstant>(&operation)) {
             const auto level = constant_level(constant->value);
             if (!level || (high && *high != *level)) {
@@ -382,7 +382,7 @@ void Interpreter::Impl::StaticKernel::report_domains()
     for (std::uint32_t index = 0U; index < member_count; ++index) {
         for (const auto& operation : members_[index].operations()) {
             if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
-                nodes_of(read->signal,
+                nodes_of(read->signal.id(),
                     [&](const std::uint32_t node) { reads[index].push_back(node); });
                 continue;
             }

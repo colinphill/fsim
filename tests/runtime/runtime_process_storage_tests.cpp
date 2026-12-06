@@ -476,10 +476,10 @@ void check_direct_template_instance_registration()
     const auto* const mapped_write
         = operation_get_if<WriteUpdate>(&sibling_view.operations()[2U]);
     assert(mapped_read != nullptr
-        && mapped_read->signal == data1
-        && mapped_read->clock == clock1
-        && mapped_read->gate == gate1);
-    assert(mapped_write != nullptr && mapped_write->signal == output1);
+        && mapped_read->signal.id() == data1
+        && optional_signal_id(mapped_read->clock) == clock1
+        && optional_signal_id(mapped_read->gate) == gate1);
+    assert(mapped_write != nullptr && mapped_write->signal.id() == output1);
     assert(first_view.id() == 0U && sibling_view.id() == 1U
         && independent_view.id() == 2U);
     assert(first_view.name() == "direct.first");

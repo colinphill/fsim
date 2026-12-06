@@ -393,25 +393,25 @@ ConeFusionPlan ElaboratedDesign::plan_cone_fusion() const
             if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
                 if (!combinational || read->kind != SignalReadKind::current
                     || read->ticks != 1U || read->clock || read->gate
-                    || read->signal >= signal_count) {
+                    || read->signal.id() >= signal_count) {
                     accepted = false;
                 } else {
-                    candidate.reads.push_back(read->signal);
+                    candidate.reads.push_back(read->signal.id());
                 }
             } else if (const auto* update
                 = operation_get_if<WriteUpdate>(&operation)) {
-                record_write(update->signal, 0U, update->domain, false);
+                record_write(update->signal.id(), 0U, update->domain, false);
             } else if (const auto* update_slice
                 = operation_get_if<WriteUpdateSlice>(&operation)) {
-                record_write(update_slice->signal, update_slice->offset,
+                record_write(update_slice->signal.id(), update_slice->offset,
                     update_slice->domain, true);
             } else if (const auto* blocking
                 = operation_get_if<WriteBlocking>(&operation)) {
-                record_write(blocking->signal, 0U,
+                record_write(blocking->signal.id(), 0U,
                     SignalUpdateDomain::systemverilog_active, false);
             } else if (const auto* blocking_slice
                 = operation_get_if<WriteBlockingSlice>(&operation)) {
-                record_write(blocking_slice->signal, blocking_slice->offset,
+                record_write(blocking_slice->signal.id(), blocking_slice->offset,
                     SignalUpdateDomain::systemverilog_active, true);
             } else if (const auto* jump = operation_get_if<Jump>(&operation)) {
                 // Forward jumps stay inside the member body; body_end is the
@@ -785,9 +785,9 @@ ConeFusionPlan ElaboratedDesign::plan_cone_fusion() const
                     continue;
                 }
                 if (const auto* read = operation_get_if<ReadSignal>(&operation);
-                    read != nullptr && internal[read->signal] != 0U) {
+                    read != nullptr && internal[read->signal.id()] != 0U) {
                     body.push_back(CopyRegister { read->destination + base,
-                        net_register.at(read->signal) });
+                        net_register.at(read->signal.id()) });
                     continue;
                 }
                 const auto whole_internal_write = [&](const SignalId signal,
@@ -813,27 +813,27 @@ ConeFusionPlan ElaboratedDesign::plan_cone_fusion() const
                     }
                 };
                 if (const auto* write = operation_get_if<WriteUpdate>(&operation);
-                    write != nullptr && internal[write->signal] != 0U) {
-                    whole_internal_write(write->signal, write->source);
+                    write != nullptr && internal[write->signal.id()] != 0U) {
+                    whole_internal_write(write->signal.id(), write->source);
                     continue;
                 }
                 if (const auto* write
                     = operation_get_if<WriteBlocking>(&operation);
-                    write != nullptr && internal[write->signal] != 0U) {
-                    whole_internal_write(write->signal, write->source);
+                    write != nullptr && internal[write->signal.id()] != 0U) {
+                    whole_internal_write(write->signal.id(), write->source);
                     continue;
                 }
                 if (const auto* write
                     = operation_get_if<WriteUpdateSlice>(&operation);
-                    write != nullptr && internal[write->signal] != 0U) {
-                    slice_internal_write(write->signal, write->source,
+                    write != nullptr && internal[write->signal.id()] != 0U) {
+                    slice_internal_write(write->signal.id(), write->source,
                         write->offset);
                     continue;
                 }
                 if (const auto* write
                     = operation_get_if<WriteBlockingSlice>(&operation);
-                    write != nullptr && internal[write->signal] != 0U) {
-                    slice_internal_write(write->signal, write->source,
+                    write != nullptr && internal[write->signal.id()] != 0U) {
+                    slice_internal_write(write->signal.id(), write->source,
                         write->offset);
                     continue;
                 }

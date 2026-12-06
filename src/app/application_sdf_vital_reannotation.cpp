@@ -26,7 +26,7 @@ namespace {
     void diagnose(std::vector<frontend::Diagnostic>& diagnostics,
         std::string code, std::string message)
     {
-        frontend::Diagnostic diagnostic;
+        frontend::Diagnostic diagnostic {};
         diagnostic.severity = frontend::DiagnosticSeverity::Error;
         diagnostic.code = std::move(code);
         diagnostic.message = std::move(message);

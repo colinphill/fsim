@@ -8,7 +8,10 @@
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/frontend/preprocessor.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
+#include "fsim/support/environment.hpp"
+#include "fsim/support/trace_capture.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 #include "application_workspace.hpp"
@@ -27,6 +30,7 @@
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -40,8 +44,10 @@
 #include <optional>
 #include <ostream>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -51,6 +57,202 @@ namespace fsim::app::application_detail {
 namespace {
 
     using CompiledObject = WorkspaceCompiledObject;
+
+    // Adds a token stream's identifiers to `references`: lowercased (a
+    // superset of VHDL's case-insensitive and SystemVerilog's case-sensitive
+    // unit names), an extended or escaped identifier also without its
+    // delimiters, and the library of each VHDL `L.all` (12.4).
+    void add_reference_tokens(const std::vector<frontend::Token>& tokens,
+        const bool vhdl, CompileReferences& references)
+    {
+        for (std::size_t index = 0; index < tokens.size(); ++index) {
+            const auto& token = tokens[index];
+            if (token.kind != frontend::TokenKind::Identifier || token.text.empty()) {
+                continue;
+            }
+            auto name = support::ascii_lower(token.text);
+            if (name.front() == '\\') {
+                auto bare = name.substr(1U);
+                if (vhdl && !bare.empty() && bare.back() == '\\') {
+                    bare.pop_back();
+                }
+                references.names.insert(std::move(bare));
+            }
+            if (vhdl && index + 2U < tokens.size()
+                && tokens[index + 1U].kind == frontend::TokenKind::Dot
+                && tokens[index + 2U].kind == frontend::TokenKind::Identifier
+                && support::ascii_lower(tokens[index + 2U].text) == "all") {
+                references.whole_libraries.insert(name);
+            }
+            references.names.insert(std::move(name));
+        }
+    }
+
+    // The library units a compile's sources can name (REPLAN R2), or none
+    // when a source does not scan (the compile then loads every object).
+    // FSIM_COMPILE_FULL_ENVIRONMENT=1 keeps the whole workspace.
+    std::optional<CompileReferences> compile_references(
+        const project::Config& config)
+    {
+        if (const auto full = support::environment_variable(
+                "FSIM_COMPILE_FULL_ENVIRONMENT");
+            full && *full == "1") {
+            return std::nullopt;
+        }
+        if (config.source_sets.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto& sources = config.source_sets.front();
+        const auto resolve = [&](const std::filesystem::path& file) {
+            return file.is_absolute() ? file
+                                      : (config.base_directory / file).lexically_normal();
+        };
+        CompileReferences references;
+        if (sources.language == project::Language::vhdl) {
+            auto standard = frontend::VhdlStandard::Vhdl2008;
+            if (const auto selected = project::parse_vhdl_standard(sources.standard)) {
+                standard = frontend_vhdl_standard(*selected);
+            }
+            for (const auto& file : sources.files) {
+                const auto path = resolve(file);
+                auto stream = support::native_fs::open_ifstream(path, std::ios::binary);
+                if (!stream) {
+                    return std::nullopt;
+                }
+                std::string text { std::istreambuf_iterator<char> { stream },
+                    std::istreambuf_iterator<char> { } };
+                const auto lexed = frontend::lex(
+                    frontend::SourceText { support::path_to_utf8(path), std::move(text) },
+                    frontend::Language::Vhdl2008, standard);
+                if (!lexed.ok()) {
+                    return std::nullopt;
+                }
+                add_reference_tokens(lexed.tokens, true, references);
+            }
+            // STD.STANDARD is visible in every unit (13.2), the rest of STD
+            // is small.
+            references.whole_libraries.insert("std");
+            references.libraries_by_name = true;
+            return references;
+        }
+        if (sources.language != project::Language::verilog
+            && sources.language != project::Language::system_verilog) {
+            return std::nullopt;
+        }
+        frontend::PreprocessorOptions options;
+        options.include_directories = sources.include_directories;
+        if (sources.language == project::Language::system_verilog
+            && sources.uvm_release != project::SystemVerilogUvmRelease::none) {
+            if (const auto uvm_library = uvm_library_request(config);
+                uvm_library && !uvm_library->root.empty()) {
+                options.include_directories.push_back(
+                    uvm_library_include_directory(uvm_library->root));
+            }
+        }
+        options.defines = sources.defines;
+        options.default_timescale = sources.default_timescale;
+        const auto language = sources.language == project::Language::verilog
+            ? frontend::Language::Verilog2005
+            : frontend::Language::SystemVerilog2017;
+        std::vector<std::filesystem::path> files;
+        files.reserve(sources.files.size());
+        for (const auto& file : sources.files) {
+            files.push_back(resolve(file));
+        }
+        // One root per compilation unit as the compile parses them (IEEE
+        // 1800-2023 3.12.1): a file alone, or all files as one unit.
+        if (sources.compilation_unit == "file") {
+            for (const auto& file : files) {
+                const auto result = frontend::preprocess_verilog_file(file, language, options);
+                if (!result.ok()) {
+                    return std::nullopt;
+                }
+                add_reference_tokens(result.lexed.tokens, false, references);
+            }
+        } else {
+            const auto result = frontend::preprocess_verilog_compilation_unit(
+                files, language, options);
+            if (!result.ok()) {
+                return std::nullopt;
+            }
+            add_reference_tokens(result.lexed.tokens, false, references);
+        }
+        return references;
+    }
+
+    // Verify mode (REPLAN R2): what a compile on the narrowed environment
+    // publishes, objects and diagnostics, equals what the whole workspace
+    // gives. Object ids and paths are allocated per transaction. An object's
+    // own bytes (its fingerprint, and a dependency's fingerprint on an
+    // object this compile writes) are not compared: they number records
+    // over every unit the environment holds, so the whole workspace's bytes
+    // also change with units the source never names (the narrowed bytes are
+    // the whole compile's of a workspace holding only the named units).
+    bool same_compile_outcome(const std::vector<workspace::ArtifactRecord>& narrowed,
+        const std::vector<workspace::ArtifactRecord>& full,
+        const diagnostic::Engine& narrowed_diagnostics,
+        const diagnostic::Engine& full_diagnostics)
+    {
+        const auto unit_key = [](const workspace::OwnedUnit& owned) {
+            return std::tuple { workspace::unit_identity(owned.unit),
+                owned.source_key, owned.content_digest };
+        };
+        std::set<std::string> written;
+        for (const auto& record : full) {
+            for (const auto& owned : record.units) {
+                written.insert(workspace::unit_identity(owned.unit));
+            }
+        }
+        const auto dependency_key = [&](const workspace::UnitDependency& dependency) {
+            auto identity = workspace::unit_identity(dependency.unit);
+            const bool own = written.contains(identity);
+            return std::tuple { dependency.library, std::move(identity),
+                own ? std::string { } : dependency.fingerprint };
+        };
+        const auto same_record = [&](const workspace::ArtifactRecord& left,
+                                     const workspace::ArtifactRecord& right) {
+            if (left.kind != right.kind || left.sources != right.sources
+                || left.bindings_digest != right.bindings_digest
+                || left.units.size() != right.units.size()) {
+                return false;
+            }
+            for (std::size_t index = 0; index < left.units.size(); ++index) {
+                if (unit_key(left.units[index]) != unit_key(right.units[index])) {
+                    return false;
+                }
+            }
+            std::set<std::tuple<std::string, std::string, std::string>> left_dependencies;
+            std::set<std::tuple<std::string, std::string, std::string>> right_dependencies;
+            for (const auto& dependency : left.dependencies) {
+                left_dependencies.insert(dependency_key(dependency));
+            }
+            for (const auto& dependency : right.dependencies) {
+                right_dependencies.insert(dependency_key(dependency));
+            }
+            return left_dependencies == right_dependencies;
+        };
+        if (narrowed.size() != full.size()) {
+            return false;
+        }
+        for (std::size_t index = 0; index < narrowed.size(); ++index) {
+            if (!same_record(narrowed[index], full[index])) {
+                return false;
+            }
+        }
+        const auto& left = narrowed_diagnostics.diagnostics();
+        const auto& right = full_diagnostics.diagnostics();
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            if (left[index].severity != right[index].severity
+                || left[index].code != right[index].code
+                || left[index].message != right[index].message) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     bool compatible_compile_unit(const library::UnitIndexEntry& unit,
         const project::SourceSet& sources)
@@ -686,7 +888,7 @@ namespace {
                 if (!files.contains(file)) {
                     continue;
                 }
-                diagnostics.error(input.code, input.message, span(input.span));
+                diagnostics.error(input.code, input.message, span(input.span), input.origin);
                 clean = false;
             }
         }
@@ -723,7 +925,10 @@ std::optional<std::vector<WorkspaceCompiledObject>> partition_workspace_objects(
 static int workspace_compile(const cli::Invocation& invocation, const project::Config& config,
     diagnostic::Engine& diagnostics, std::ostream& output,
     const std::optional<frontend::VhdlStandard> bootstrap_standard,
-    const bool uvm_library_build = false)
+    const bool uvm_library_build = false,
+    const CompileReferences* references = nullptr,
+    std::vector<workspace::ArtifactRecord>* published_records = nullptr,
+    const bool commit = true)
 {
     // Workspace objects and libraries are checksummed compiled HIR; the new
     // object's state is still checked when it is serialized.
@@ -759,7 +964,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             options);
         for (const auto& diagnostic : result.lexed.diagnostics) {
             if (diagnostic.severity == frontend::DiagnosticSeverity::Error) {
-                diagnostics.error(diagnostic.code, diagnostic.message);
+                diagnostics.error(diagnostic.code, diagnostic.message, {},
+                    diagnostic.origin);
             }
         }
         return result.ok() ? 0 : 1;
@@ -870,6 +1076,9 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             std::erase_if(imported_catalogs, [](const workspace::LibraryCatalog& catalog) {
                 return catalog.location.name == uvm_library_name;
             });
+        }
+        if (references != nullptr) {
+            narrow_to_referenced_objects(imported_catalogs, *references, sources.library);
         }
         objects = workspace_object_selections(store, imported_catalogs, sources.library,
             replaced_sources, attempt);
@@ -1091,6 +1300,12 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             return own;
         });
     }
+    if (published_records != nullptr) {
+        *published_records = records;
+    }
+    if (!commit) {
+        return 0;
+    }
     const auto count = records.size();
     std::vector<library::UnitIndexEntry> published_units;
     for (const auto& record : records) {
@@ -1125,6 +1340,60 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
 int handle_workspace_compile(const cli::Invocation& invocation, const project::Config& config,
     diagnostic::Engine& diagnostics, std::ostream& output, std::ostream&)
 {
+    // REPLAN R2: the environment is the objects the sources can name and
+    // their dependencies, not the whole workspace. A compile that fails so
+    // narrowed (its transaction leaves nothing) runs again on the whole
+    // workspace, whose diagnostics are the compile's.
+    if (!invocation.preprocess_only && !invocation.dpi_header) {
+        if (const auto references = compile_references(config);
+            references && semantic::lookup_verify_enabled()) {
+            // Verify mode: the narrowed compile publishes nothing; the
+            // whole workspace's compile is the result, and a narrowed one
+            // that succeeds must have published the same.
+            diagnostic::Engine narrowed;
+            std::ostringstream narrowed_output;
+            std::vector<workspace::ArtifactRecord> narrowed_records;
+            const auto narrowed_status = [&] {
+                // Its trace records are dropped: the whole compile's are
+                // the result's.
+                const support::TraceCapture dropped;
+                return workspace_compile(invocation, config, narrowed,
+                    narrowed_output, std::nullopt, false, &*references,
+                    &narrowed_records, false);
+            }();
+            diagnostic::Engine full;
+            std::ostringstream full_output;
+            std::vector<workspace::ArtifactRecord> full_records;
+            const auto status = workspace_compile(invocation, config, full,
+                full_output, std::nullopt, false, nullptr, &full_records, true);
+            if (narrowed_status == 0 && !narrowed.has_error()
+                && !same_compile_outcome(narrowed_records, full_records,
+                    narrowed, full)) {
+                semantic::lookup_mismatch("compile narrowed environment");
+            }
+            for (const auto& diagnostic : full.diagnostics()) {
+                diagnostics.report(diagnostic);
+            }
+            output << full_output.str();
+            return status;
+        } else if (references) {
+            diagnostic::Engine narrowed;
+            std::ostringstream narrowed_output;
+            // Its trace records go out only with its result (a failed
+            // narrowed compile is rerun on the whole workspace).
+            support::TraceCapture traces;
+            if (workspace_compile(invocation, config, narrowed, narrowed_output,
+                    std::nullopt, false, &*references) == 0
+                && !narrowed.has_error()) {
+                traces.commit();
+                for (const auto& diagnostic : narrowed.diagnostics()) {
+                    diagnostics.report(diagnostic);
+                }
+                output << narrowed_output.str();
+                return 0;
+            }
+        }
+    }
     return workspace_compile(invocation, config, diagnostics, output, std::nullopt);
 }
 

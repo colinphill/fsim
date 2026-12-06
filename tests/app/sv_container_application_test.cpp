@@ -715,8 +715,8 @@ void verify_fixed_physical_net_read_lowering(
         process.operations, [&](const auto& operation) {
           const auto* read = operation_get_if<ReadSignal>(&operation);
           return read != nullptr
-              && (read->signal == first_alias->signal
-                  || read->signal == second_alias->signal);
+              && (read->signal.id() == first_alias->signal
+                  || read->signal.id() == second_alias->signal);
         });
     assert(aggregate_proxy_dependency && !direct_leaf_read);
     ++aggregate_read_processes;

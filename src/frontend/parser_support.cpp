@@ -5,6 +5,7 @@
 #include "fsim/frontend/token.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -172,42 +173,46 @@ bool ParserBase::match_keyword(
 }
 
 Token ParserBase::expect(const TokenKind kind,
-    const std::string_view description, std::string code)
+    const std::string_view description, std::string code,
+    const std::source_location where)
 {
     if (at(kind)) {
         return advance();
     }
     error(current(), std::move(code),
         "expected " + std::string(description) + ", found "
-            + to_string(current().kind));
+            + to_string(current().kind), where);
     return current();
 }
 
 Token ParserBase::expect_keyword(const std::string_view word,
-    const bool case_insensitive, std::string code)
+    const bool case_insensitive, std::string code,
+    const std::source_location where)
 {
     if (keyword(word, 0, case_insensitive)) {
         return advance();
     }
     error(current(), std::move(code),
-        "expected '" + std::string(word) + "'");
+        "expected '" + std::string(word) + "'", where);
     return current();
 }
 
 void ParserBase::error(
-    const Token& token, std::string code, std::string message)
+    const Token& token, std::string code, std::string message,
+    const std::source_location where)
 {
     diagnostics_.push_back(Diagnostic { DiagnosticSeverity::Error,
         std::move(code), std::move(message), token.span,
-        token.expansion_stack });
+        token.expansion_stack, where });
 }
 
 void ParserBase::warning(
-    const Token& token, std::string code, std::string message)
+    const Token& token, std::string code, std::string message,
+    const std::source_location where)
 {
     diagnostics_.push_back(Diagnostic { DiagnosticSeverity::Warning,
         std::move(code), std::move(message), token.span,
-        token.expansion_stack });
+        token.expansion_stack, where });
 }
 
 void ParserBase::skip_to_semicolon()

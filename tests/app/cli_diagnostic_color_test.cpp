@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <optional>
+#include <source_location>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -356,10 +357,32 @@ void test_stdio_handlers_are_exclusive_to_no_stream_simulate()
         "simulate-injected", "simulate-injected\n");
 }
 
+// FSIM_DIAGNOSTIC_ORIGIN: a diagnostic records the fsim line that made it
+// (the Engine call or the aggregate initialization), and origin_text names
+// the file below its source root, the line and the function.
+void test_diagnostic_origin()
+{
+    fsim::diagnostic::Engine diagnostics;
+    const auto line = std::source_location::current().line() + 1U;
+    diagnostics.error("FSIM-TEST-001", "origin");
+    require(diagnostics.diagnostics().front().origin.line() == line,
+        "Engine::error records its caller's line");
+    const Diagnostic aggregate { Severity::warning, "FSIM-TEST-002", "origin", {}, {} };
+    require(aggregate.origin.line() == line + 3U,
+        "an aggregate diagnostic records its initialization line");
+    const auto text = fsim::diagnostic::origin_text(aggregate.origin);
+    require(text.starts_with("tests/app/cli_diagnostic_color_test.cpp:"
+                + std::to_string(line + 3U)),
+        "origin text names the file below its source root and the line: " + text);
+    require(text.ends_with("(test_diagnostic_origin)"),
+        "origin text names the function: " + text);
+}
+
 } // namespace
 
 int main()
 {
+    test_diagnostic_origin();
     test_color_mode_resolution();
     test_severity_color_mapping_and_plain_text();
     test_cli_color_option_and_json_bypass();

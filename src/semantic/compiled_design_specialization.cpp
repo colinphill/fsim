@@ -17824,20 +17824,28 @@ void append_identity_component(
     output += ';';
 }
 
-std::optional<std::string_view> parent_actual_identity(
+const SpecializedHirActualIdentity* parent_actual(
     const SpecializedHirUnit* const parent,
     const DeclarationId declaration)
 {
     if (parent == nullptr) {
-        return std::nullopt;
+        return nullptr;
     }
     const auto& actuals = parent->specialization().actual_identities;
     const auto found = std::ranges::find(
         actuals, declaration,
         &SpecializedHirActualIdentity::declaration);
-    return found == actuals.end()
+    return found == actuals.end() ? nullptr : &*found;
+}
+
+std::optional<std::string_view> parent_actual_identity(
+    const SpecializedHirUnit* const parent,
+    const DeclarationId declaration)
+{
+    const auto* const actual = parent_actual(parent, declaration);
+    return actual == nullptr
         ? std::optional<std::string_view> { }
-        : std::optional<std::string_view> { found->identity };
+        : std::optional<std::string_view> { actual->identity };
 }
 
 constexpr std::string_view systemverilog_array_identity_prefix {
@@ -18327,7 +18335,7 @@ std::optional<DeclarationId> expression_declaration(
 
 std::string expression_identity(const CompiledDesign& design,
     ExpressionId expression, const SpecializedHirUnit* parent,
-    std::set<ExpressionId>& active);
+    std::set<ExpressionId>& active, SpecializedHirActualForm* form = nullptr);
 
 std::string source_identity(
     const CompiledDesign& design, const SourceSpanId source)
@@ -18530,11 +18538,18 @@ std::string vhdl_declaration_identity(
     return finish(std::move(result));
 }
 
+// `form`, when given, receives what the returned identity encodes: a REAL
+// value or a parent actual carried whole keep theirs; an integral value's
+// decimal (which elaboration encodes again) and an expression identity are
+// `other`.
 std::string expression_identity(const CompiledDesign& design,
     const ExpressionId expression,
     const SpecializedHirUnit* const parent,
-    std::set<ExpressionId>& active)
+    std::set<ExpressionId>& active, SpecializedHirActualForm* const form)
 {
+    if (form != nullptr) {
+        *form = SpecializedHirActualForm::other;
+    }
     if (parent != nullptr && &parent->design() == &design) {
         if (const auto value = parent->evaluate_integral_expression(
                 expression)) {
@@ -18547,6 +18562,9 @@ std::string expression_identity(const CompiledDesign& design,
             && vhdl_real_typed(design, view->vhdl->type)) {
             if (const auto value
                 = parent->evaluate_vhdl_real_expression(expression)) {
+                if (form != nullptr) {
+                    *form = SpecializedHirActualForm::value;
+                }
                 return vhdl_real_identity(*value);
             }
         }
@@ -18569,9 +18587,12 @@ std::string expression_identity(const CompiledDesign& design,
         ? view->vhdl->referenced_name->selected
         : std::nullopt;
     if (selected) {
-        if (const auto actual = parent_actual_identity(parent, *selected)) {
+        if (const auto* const actual = parent_actual(parent, *selected)) {
             active.erase(expression);
-            return std::string { *actual };
+            if (form != nullptr) {
+                *form = actual->form;
+            }
+            return actual->identity;
         }
     }
     std::string result = view->systemverilog != nullptr
@@ -20744,6 +20765,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                         sibling_actuals.push_back({ prior.formal,
                             prior.identity, prior.actual_declaration,
                             prior.expression, prior.systemverilog_type });
+                        sibling_actuals.back().form = prior.form;
                     }
                 }
             }
@@ -20763,12 +20785,16 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     formal.declaration);
                 continue;
             }
-            binding.identity = array_identity
-                ? *array_identity
-                : string_value
-                ? systemverilog_string_identity(*string_value)
-                : expression_identity(
-                    design, *actual.expression, parent);
+            if (array_identity) {
+                binding.identity = *array_identity;
+            } else if (string_value) {
+                binding.identity = systemverilog_string_identity(*string_value);
+                binding.form = SpecializedHirActualForm::value;
+            } else {
+                std::set<ExpressionId> active;
+                binding.identity = expression_identity(design,
+                    *actual.expression, parent, active, &binding.form);
+            }
             if (formal_declaration
                 && formal_declaration->vhdl != nullptr) {
                 using Form = vhdl::DeclarationForm;
@@ -20782,6 +20808,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     : std::string_view { };
                 if (!prefix.empty()) {
                     binding.identity.insert(0U, prefix);
+                    binding.form = SpecializedHirActualForm::other;
                 }
             }
         } else if (effective_kind
@@ -21031,6 +21058,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     binding.vhdl_type,
                     binding.source,
                 });
+                local_actuals.back().form = binding.form;
             }
             const auto working
                 = parent->with_local_actual_identities(local_actuals);
@@ -21068,6 +21096,9 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     }();
                 if (identity && *identity != binding.identity) {
                     binding.identity = *identity;
+                    binding.form = string_parameter
+                        ? SpecializedHirActualForm::value
+                        : SpecializedHirActualForm::other;
                     changed = true;
                 }
             }
@@ -23194,10 +23225,40 @@ SpecializedHirUnit::vhdl_instances() const noexcept
     return vhdl_instances_.get();
 }
 
+// Verify mode: the form an actual records is what its identity encodes
+// (owner 12-06: producers record it; the encoding prefix is only this
+// oracle), or `unclassified`. A mismatch names the producer in the caller's
+// stack.
+static void verify_actual_forms(const std::span<const SpecializedHirActualIdentity> actuals)
+{
+    if (!lookup_verify_enabled()) {
+        return;
+    }
+    for (const auto& actual : actuals) {
+        const std::string_view identity { actual.identity };
+        const auto encoded = identity.starts_with("sv-type-v3;")
+            ? SpecializedHirActualForm::type
+            : identity.starts_with("vhdlconst-v1;")
+                || identity.starts_with("vhdlcomposite-v1;")
+                || identity.starts_with("vhdl-real-v1;")
+                || identity.starts_with("vhdl-boolean-array-v2;")
+                || identity.starts_with("svconst-v3:")
+                || identity.starts_with("svscalar-v1:")
+                || identity.starts_with("svstring-v1;bytes=")
+            ? SpecializedHirActualForm::value
+            : SpecializedHirActualForm::other;
+        if (actual.form != SpecializedHirActualForm::unclassified
+            && encoded != actual.form) {
+            lookup_mismatch("specialized actual form");
+        }
+    }
+}
+
 std::optional<SpecializedHirUnit> make_specialized_hir_unit(
     const CompiledDesign& design, const UnitId selected_unit,
     const std::span<const SpecializedHirActualIdentity> actuals)
 {
+    verify_actual_forms(actuals);
     return working_specialization(design,
         make_specialized_hir_overlay(
             design, selected_unit, actuals), false, { });
@@ -23218,6 +23279,7 @@ std::optional<SpecializedHirUnit> make_specialized_hir_unit(
     const UnitId selected_unit,
     const std::span<const SpecializedHirActualIdentity> actuals)
 {
+    verify_actual_forms(actuals);
     const auto& design = validated.design();
     return working_specialization(design,
         make_specialized_hir_overlay_from_validated_design(

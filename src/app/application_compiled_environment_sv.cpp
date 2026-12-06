@@ -12,6 +12,7 @@
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/trace.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -328,10 +329,11 @@ public:
 
 private:
     void error(std::string code, std::string message,
-        const frontend::SourceSpan& source)
+        const frontend::SourceSpan& source,
+        const std::source_location where = std::source_location::current())
     {
         diagnostics_.error(std::move(code), std::move(message),
-            source_span(source));
+            source_span(source), where);
     }
 
     const sv::Unit* package(std::string_view library,

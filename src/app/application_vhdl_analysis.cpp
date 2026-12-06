@@ -14,6 +14,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -310,9 +311,11 @@ class AnalysisOrderValidator {
      void report(
          const std::string_view code,
          std::string message,
-         const frontend::SourceSpan& source)
+         const frontend::SourceSpan& source,
+         const std::source_location where = std::source_location::current())
      {
-         diagnostics_.error(std::string { code }, std::move(message), span(source));
+         diagnostics_.error(std::string { code }, std::move(message), span(source),
+             where);
      }
 
      [[nodiscard]] bool validate_dependency(

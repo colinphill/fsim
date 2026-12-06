@@ -18029,11 +18029,11 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 continue;
             }
             if (read->kind != SignalReadKind::current
-                || (source && *source != read->signal)) {
+                || (source && *source != read->signal.id())) {
                 one_signal = false;
                 break;
             }
-            source = read->signal;
+            source = read->signal.id();
         }
         if (!source || !one_signal) {
             return value;
@@ -33231,7 +33231,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_element_event(
         const auto* read = operation_get_if<ReadSignal>(
             &process_.operations[index]);
         from_signal = from_signal
-            || (read != nullptr && read->signal == signal
+            || (read != nullptr && read->signal.id() == signal
                 && read->kind == SignalReadKind::current
                 && read->destination == extract->source);
     }

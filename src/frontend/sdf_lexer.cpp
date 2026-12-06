@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/sdf.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -205,11 +206,12 @@ namespace {
         }
 
         void diagnose(std::string code, std::string message,
-            const SourceLocation begin, const SourceLocation end)
+            const SourceLocation begin, const SourceLocation end,
+            const std::source_location where = std::source_location::current())
         {
             result_.diagnostics.push_back(
                 Diagnostic { DiagnosticSeverity::Error, std::move(code),
-                    std::move(message), span(begin, end), { } });
+                    std::move(message), span(begin, end), { }, where });
         }
 
         [[nodiscard]] bool token_limit_exceeded(const SourceLocation begin,

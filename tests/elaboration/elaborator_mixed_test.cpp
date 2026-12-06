@@ -572,12 +572,12 @@ endmodule
           }
           if (const auto* write = fsim::runtime::simir::operation_get_if<
                   fsim::runtime::simir::WriteUpdate>(&operation)) {
-            std::cerr << "  write-update s" << write->signal
+            std::cerr << "  write-update s" << write->signal.id()
                       << " from r" << write->source << '\n';
           }
           if (const auto* write = fsim::runtime::simir::operation_get_if<
                   fsim::runtime::simir::WriteProjected>(&operation)) {
-            std::cerr << "  write-projected s" << write->signal
+            std::cerr << "  write-projected s" << write->signal.id()
                       << " from r" << write->source << '\n';
           }
         }

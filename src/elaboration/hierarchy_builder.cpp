@@ -7,6 +7,7 @@
 #include "lowerer_internal.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <cxxabi.h>
 #include <typeinfo>
@@ -235,16 +236,100 @@ bool same_concurrent_scalar_actuals(
     return true;
 }
 
-// Two occurrences' overlays, equal but for the generate parameters' values.
-bool same_overlay_except_hierarchy(
-    const semantic::SpecializedHirOverlay& first,
-    const semantic::SpecializedHirOverlay& second)
+// What an actual's identity encodes, as its producer recorded it (owner
+// 12-06: never read back from the identity's text). Verify mode checks the
+// record against the identity's encoding (the text oracle stays there): the
+// recorded form must be what the identity encodes, or `unclassified` (a
+// producer that records none: the actual shares no template entry).
+semantic::SpecializedHirActualForm template_actual_form(
+    const semantic::SpecializedHirActualIdentity& actual)
 {
-    return first.unit == second.unit && first.scope == second.scope
-        && first.language == second.language
-        && first.actual_identities == second.actual_identities
-        && first.residual_expressions == second.residual_expressions
-        && first.dependent_generates == second.dependent_generates;
+    using Form = semantic::SpecializedHirActualForm;
+    return semantic::checked_find("template actual form",
+        [&] { return actual.form; },
+        [&] {
+            const std::string_view identity { actual.identity };
+            if (identity.starts_with("sv-type-v3;")) {
+                return Form::type;
+            }
+            return identity.starts_with("vhdlconst-v1;")
+                    || identity.starts_with("vhdlcomposite-v1;")
+                    || identity.starts_with("vhdl-real-v1;")
+                    || identity.starts_with("vhdl-boolean-array-v2;")
+                    || identity.starts_with("svconst-v3:")
+                    || identity.starts_with("svscalar-v1:")
+                    || identity.starts_with("svstring-v1;bytes=")
+                ? Form::value
+                : Form::other;
+        },
+        [](const Form recorded, const Form encoded) {
+            return recorded == Form::unclassified || recorded == encoded;
+        });
+}
+
+// A VHDL actual whose canonical identity is its resolved value
+// (SpecializedHirActualForm::value: a scalar, real, composite, Boolean-array
+// or string constant), evaluated once where the parent was elaborated
+// (IEEE 1076-2008 14.4.2.1). Its source span and expression id
+// say only where the association was written. A type, subtype, callable or
+// expression actual, and a composite held in an elaborated read-only signal
+// (vhdl_elaborated_bits), keep that provenance in the comparison.
+bool vhdl_value_template_actual(
+    const semantic::SpecializedHirActualIdentity& actual)
+{
+    return !actual.vhdl_type && !actual.systemverilog_type
+        && !actual.vhdl_elaborated_subtype && !actual.vhdl_elaborated_bits
+        && !actual.type_context && !actual.parameter_value
+        && template_actual_form(actual) == semantic::SpecializedHirActualForm::value;
+}
+
+// Two actuals the same exact template entry serves: equal, or equal value
+// actuals written at different associations (same_systemverilog_template_
+// overlay does the same for SystemVerilog actuals).
+bool same_vhdl_template_actual(
+    const semantic::SpecializedHirActualIdentity& first,
+    const semantic::SpecializedHirActualIdentity& second)
+{
+    if (first == second) {
+        return true;
+    }
+    if (!vhdl_value_template_actual(first)
+        || !vhdl_value_template_actual(second)) {
+        return false;
+    }
+    auto provenance_free = first;
+    provenance_free.actual_expression = second.actual_expression;
+    provenance_free.source = second.source;
+    return provenance_free == second;
+}
+
+// Two occurrences' overlays an exact template entry serves alike: equal but
+// for value actuals' association provenance and, for an iteration-invariant
+// statement, the generate parameters' values (REPLAN R1: identical instances
+// written at different associations shared no entry).
+bool same_vhdl_template_overlay(
+    const semantic::SpecializedHirOverlay& first,
+    const semantic::SpecializedHirOverlay& second,
+    const bool ignore_hierarchy)
+{
+    if (first.unit != second.unit || first.scope != second.scope
+        || first.language != second.language
+        || (!ignore_hierarchy
+            && first.hierarchy_identities != second.hierarchy_identities)
+        || first.residual_expressions != second.residual_expressions
+        || first.dependent_generates != second.dependent_generates
+        || first.actual_identities.size()
+            != second.actual_identities.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < first.actual_identities.size();
+         ++index) {
+        if (!same_vhdl_template_actual(first.actual_identities[index],
+                second.actual_identities[index])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // A generate-relative path with every generate index written as `(*)`.
@@ -287,12 +372,10 @@ bool complete_systemverilog_template_actual(
     if (actual.vhdl_type || actual.vhdl_packed_value) {
         return false;
     }
-    if (actual.systemverilog_type) {
-        return actual.identity.starts_with("sv-type-v3;");
-    }
-    return actual.identity.starts_with("svconst-v3:")
-        || actual.identity.starts_with("svscalar-v1:")
-        || actual.identity.starts_with("svstring-v1;bytes=");
+    const auto form = template_actual_form(actual);
+    return actual.systemverilog_type
+        ? form == semantic::SpecializedHirActualForm::type
+        : form == semantic::SpecializedHirActualForm::value;
 }
 
 bool same_systemverilog_template_type_actual(
@@ -407,14 +490,14 @@ bool remap_operation_signals(
     bool* const operation_changed)
 {
     bool changed { };
-    const auto map_signal = [&](SignalId& signal) {
+    const auto map_signal = runtime::simir::signal_field_rewrite([&](SignalId& signal) {
         const auto previous = signal;
         if (!rename(signal)) {
             return false;
         }
         changed = changed || signal != previous;
         return true;
-    };
+    });
     bool accepted { };
     visit_operation([&](auto& value) {
         using Type = std::decay_t<decltype(value)>;
@@ -1383,7 +1466,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                     != semantic::vhdl::ValueDomain::integer
                 && formal->vhdl->subtype->domain
                     != semantic::vhdl::ValueDomain::boolean)
-            || !actual.identity.starts_with("vhdlconst-v1;")
+            || template_actual_form(actual)
+                != semantic::SpecializedHirActualForm::value
             || actual.vhdl_type || actual.systemverilog_type
             || actual.vhdl_packed_value);
     }
@@ -1433,11 +1517,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                     != invocation_before
                 ? Reason::lookup_invocation_identity
                 : (cached.exact
-                        ? (iteration_invariant
-                                ? !same_overlay_except_hierarchy(cached.overlay,
-                                    specialized.specialization())
-                                : cached.overlay
-                                    != specialized.specialization())
+                        ? !same_vhdl_template_overlay(cached.overlay,
+                            specialized.specialization(), iteration_invariant)
                         : !scalar
                             || !same_concurrent_scalar_actuals(
                                 cached.overlay, specialized.specialization(),
@@ -1445,6 +1526,12 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 ? (cached.exact ? Reason::lookup_exact_overlay
                                 : Reason::lookup_scalar_actuals)
                 : Reason::lookup_key_other;
+            if (lookup_reason == Reason::lookup_exact_overlay
+                && !iteration_invariant) {
+                ++template_overlay_differences_[process_source ? 1U : 0U]
+                    [static_cast<std::size_t>(first_overlay_difference(
+                        cached.overlay, specialized.specialization()))];
+            }
         }
         if (cached.unit != owner.id || cached.statement != statement
             || cached.process_source != process_source
@@ -1453,10 +1540,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             || !std::ranges::equal(
                 cached.selected_generates, selected_generates)
             || (cached.exact
-                    ? (iteration_invariant
-                            ? !same_overlay_except_hierarchy(cached.overlay,
-                                specialized.specialization())
-                            : cached.overlay != specialized.specialization())
+                    ? !same_vhdl_template_overlay(cached.overlay,
+                        specialized.specialization(), iteration_invariant)
                     : !scalar
                         || !same_concurrent_scalar_actuals(
                             cached.overlay, specialized.specialization(),
@@ -2115,7 +2200,7 @@ HierarchyBuilder::lower_cached_systemverilog_concurrent_statement(
         visit_operation([&](const auto& value) {
             using Type = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<Type, ReadSignal>) {
-                used_signals.insert(value.signal);
+                used_signals.insert(value.signal.id());
             } else if constexpr (std::is_same_v<Type, WriteBlocking>
                 || std::is_same_v<Type, WriteUpdate>
                 || std::is_same_v<Type, WriteBlockingSlice>
@@ -2123,8 +2208,8 @@ HierarchyBuilder::lower_cached_systemverilog_concurrent_statement(
                 || std::is_same_v<Type, WriteUpdateDynamicPartSlice>
                 || std::is_same_v<Type, WriteProjected>
                 || std::is_same_v<Type, WriteProjectedSlice>) {
-                used_signals.insert(value.signal);
-                written_signals.insert(value.signal);
+                used_signals.insert(value.signal.id());
+                written_signals.insert(value.signal.id());
             }
         }, operation);
     };
@@ -2280,7 +2365,7 @@ HierarchyBuilder::systemverilog_process_signal_roles(
                         WriteUpdateDynamicPartSlice>
                     || std::is_same_v<Type, WriteProjected>
                     || std::is_same_v<Type, WriteProjectedSlice>) {
-                    used_signals.insert(value.signal);
+                    used_signals.insert(value.signal.id());
                 }
             }, operation);
         };
@@ -2860,6 +2945,55 @@ HierarchyBuilder::HierarchyBuilder(
         }
     }
     validate_systemverilog_extern_declarations();
+}
+
+// The first part of two overlays that differs (census, REPLAN R1).
+HierarchyBuilder::OverlayDifference HierarchyBuilder::first_overlay_difference(
+    const semantic::SpecializedHirOverlay& first,
+    const semantic::SpecializedHirOverlay& second)
+{
+    using D = HierarchyBuilder::OverlayDifference;
+    if (first.unit != second.unit) { return D::unit; }
+    if (first.scope != second.scope) { return D::scope; }
+    if (first.language != second.language) { return D::language; }
+    if (first.hierarchy_identities != second.hierarchy_identities) {
+        return D::hierarchy_identities;
+    }
+    if (first.residual_expressions != second.residual_expressions) {
+        return D::residual_expressions;
+    }
+    if (first.dependent_generates != second.dependent_generates) {
+        return D::dependent_generates;
+    }
+    const auto& left = first.actual_identities;
+    const auto& right = second.actual_identities;
+    if (left.size() != right.size()) { return D::actual_count; }
+    for (std::size_t index = 0U; index < left.size(); ++index) {
+        const auto& a = left[index];
+        const auto& b = right[index];
+        if (a == b) { continue; }
+        if (a.declaration != b.declaration) { return D::actual_declaration; }
+        if (a.identity != b.identity) { return D::actual_identity; }
+        if (a.actual_declaration != b.actual_declaration) {
+            return D::actual_binding;
+        }
+        if (a.actual_expression != b.actual_expression) {
+            return D::actual_expression;
+        }
+        if (a.source != b.source) { return D::actual_source; }
+        if (a.vhdl_packed_value != b.vhdl_packed_value
+            || a.vhdl_boolean_array_value != b.vhdl_boolean_array_value
+            || a.vhdl_record_value != b.vhdl_record_value
+            || a.vhdl_elaborated_bits != b.vhdl_elaborated_bits) {
+            return D::actual_value;
+        }
+        if (a.vhdl_type != b.vhdl_type || a.systemverilog_type != b.systemverilog_type
+            || a.vhdl_elaborated_subtype != b.vhdl_elaborated_subtype) {
+            return D::actual_type;
+        }
+        return D::actual_other;
+    }
+    return D::none;
 }
 
 } // namespace fsim::elaboration

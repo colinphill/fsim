@@ -202,7 +202,7 @@ bool reads_signal(
     for (std::size_t index = 0U; index < process.operations.size(); ++index) {
         const auto operation = process.operations.expanded(index);
         if (const auto* read = operation_get_if<ReadSignal>(&operation);
-            read != nullptr && read->signal == signal) {
+            read != nullptr && read->signal.id() == signal) {
             return true;
         }
     }

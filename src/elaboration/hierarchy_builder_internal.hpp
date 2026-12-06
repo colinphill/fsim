@@ -2056,6 +2056,30 @@ private:
         store_instance_subprogram_invocation,
         count,
     };
+    /// The first part of two overlays that differs when an exact entry's
+    /// overlay does not equal the occurrence's (census, REPLAN R1).
+    enum class OverlayDifference : std::uint8_t {
+        unit,
+        scope,
+        language,
+        hierarchy_identities,
+        residual_expressions,
+        dependent_generates,
+        actual_count,
+        actual_declaration,
+        actual_identity,
+        actual_binding,
+        actual_expression,
+        actual_source,
+        actual_value,
+        actual_type,
+        actual_other,
+        none,
+        count,
+    };
+    [[nodiscard]] static OverlayDifference first_overlay_difference(
+        const semantic::SpecializedHirOverlay& first,
+        const semantic::SpecializedHirOverlay& second);
     void record_template_reason(const bool process_source,
         const TemplateCensusReason reason) noexcept
     {
@@ -3014,7 +3038,8 @@ private:
     void report(
         std::string code,
         std::string message,
-        frontend::SourceSpan source);
+        frontend::SourceSpan source,
+        std::source_location where = std::source_location::current());
     // FSIM-ELAB-HIR-001 for a statement or process the lowering failed
     // (`message` + the lowerer's rejection `detail`), except when it has no
     // rejection detail and the lowering already reported its error (every
@@ -3714,6 +3739,9 @@ private:
     std::array<std::array<std::size_t,
                    static_cast<std::size_t>(TemplateCensusReason::count)>, 2>
         template_reason_counts_ { };
+    std::array<std::array<std::size_t,
+                   static_cast<std::size_t>(OverlayDifference::count)>, 2>
+        template_overlay_differences_ { };
     std::map<std::tuple<bool, std::size_t, std::size_t>,
         std::pair<std::string, std::size_t>>
         template_refused_operations_;

@@ -3,6 +3,7 @@
 #include "fsim/support/symbol.hpp"
 #include "string_case.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -162,10 +163,11 @@ class Lexer {
     }
   }
 
-  void diagnose(std::string code, std::string message, SourceLocation begin) {
+  void diagnose(std::string code, std::string message, SourceLocation begin,
+      const std::source_location where = std::source_location::current()) {
     result_.diagnostics.push_back(
         Diagnostic{DiagnosticSeverity::Error, std::move(code),
-                   std::move(message), span(begin, current_location()), {}});
+                   std::move(message), span(begin, current_location()), {}, where});
   }
 
   void diagnose_revision_feature(

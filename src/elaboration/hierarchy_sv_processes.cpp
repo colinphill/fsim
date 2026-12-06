@@ -1387,7 +1387,7 @@ void HierarchyBuilder::initialize_constant_driven_nets()
             if (const auto* wait = operation_get_if<WaitOn>(&expanded)) {
                 for (std::size_t position = 0U;
                     position < wait->signals.size(); ++position) {
-                    const auto signal = wait->signals[position];
+                    const auto signal = wait->signals[position].id();
                     const bool any_change = position >= wait->edges.size()
                         || wait->edges[position] == EdgeKind::any;
                     if (signal < waited.size() && any_change) {
@@ -1398,12 +1398,12 @@ void HierarchyBuilder::initialize_constant_driven_nets()
             }
             if (const auto* force
                 = operation_get_if<ForceSignalSlice>(&expanded);
-                force != nullptr && force->signal < forced.size()) {
-                mark.forced.push_back(force->signal);
+                force != nullptr && force->signal.id() < forced.size()) {
+                mark.forced.push_back(force->signal.id());
             } else if (const auto* release
                 = operation_get_if<ReleaseSignalSlice>(&expanded);
-                release != nullptr && release->signal < forced.size()) {
-                mark.forced.push_back(release->signal);
+                release != nullptr && release->signal.id() < forced.size()) {
+                mark.forced.push_back(release->signal.id());
             }
         });
     });
@@ -1454,11 +1454,11 @@ void HierarchyBuilder::initialize_constant_driven_nets()
                 = operation_get_if<WriteBlocking>(&expanded)) {
                 const auto constant = constants.find(write->source);
                 if (constant == constants.end()
-                    || write->signal >= design_.signals_.size()
-                    || forced[write->signal]) {
+                    || write->signal.id() >= design_.signals_.size()
+                    || forced[write->signal.id()]) {
                     break;
                 }
-                auto& signal = design_.signals_[write->signal];
+                auto& signal = design_.signals_[write->signal.id()];
                 if (constant->second.width()
                         == signal.initial_value.width()
                     && signal.resolution == ResolutionKind::none
@@ -1569,12 +1569,12 @@ void HierarchyBuilder::initialize_constant_driven_nets()
             }
             const auto constant = constants.find(write->source);
             if (constant == constants.end()
-                || write->signal >= design_.signals_.size()
-                || drivers[write->signal] != 1U || forced[write->signal]
-                || waited[write->signal]) {
+                || write->signal.id() >= design_.signals_.size()
+                || drivers[write->signal.id()] != 1U || forced[write->signal.id()]
+                || waited[write->signal.id()]) {
                 continue;
             }
-            auto& signal = design_.signals_[write->signal];
+            auto& signal = design_.signals_[write->signal.id()];
             const auto& value = constant->second;
             if (value.width() != signal.initial_value.width()
                 || signal.event_variable || signal.charge_strength
@@ -1595,8 +1595,8 @@ void HierarchyBuilder::initialize_constant_driven_nets()
             if (known) {
                 signal.initial_value = value;
                 signal.resolution = ResolutionKind::none;
-                if (write->signal < design_.signal_info_.size()) {
-                    design_.signal_info_[write->signal].resolution
+                if (write->signal.id() < design_.signal_info_.size()) {
+                    design_.signal_info_[write->signal.id()].resolution
                         = ResolutionKind::none;
                 }
             }

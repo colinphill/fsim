@@ -263,7 +263,7 @@ end architecture;
                     Type,
                     fsim::runtime::simir::WriteProjectedWaveformDynamicSlice>) {
               projected_proxy_write
-                  = projected_proxy_write || value.signal == *proxy;
+                  = projected_proxy_write || value.signal.id() == *proxy;
             }
           },
           operation);
@@ -299,8 +299,9 @@ end architecture;
       fsim::runtime::simir::visit_operation(
           [&](const auto& value) {
             using Type = std::decay_t<decltype(value)>;
-            const auto is_ordinary_leaf = [&](const auto signal) {
-              return std::ranges::find(ordinary_leaves, signal)
+            const auto is_ordinary_leaf
+                = [&](const fsim::runtime::simir::SignalRef signal) {
+              return std::ranges::find(ordinary_leaves, signal.id())
                   != ordinary_leaves.end();
             };
             if constexpr (std::is_same_v<

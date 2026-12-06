@@ -119,7 +119,7 @@ std::shared_ptr<const fsim::app::SdfVitalModelPlan> make_model_plan(
             path.call.canonical_identity = "vital-call-"
                 + std::to_string(process.id) + '-'
                 + std::to_string(instruction);
-            path.endpoint_signals = { delay->output };
+            path.endpoint_signals = { delay->output.id() };
             path.source = span(static_cast<std::size_t>(node_id) * 10U);
             path.source_identity = identity + "-source-"
                 + std::to_string(node_id);

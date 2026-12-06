@@ -2,6 +2,7 @@
 #include "fsim/diagnostic/diagnostic.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 #include <ostream>
 #include <utility>
@@ -109,6 +110,79 @@ std::string_view to_string(const Severity severity) noexcept {
   return "error";
 }
 
+bool origin_notes_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* const value = std::getenv("FSIM_DIAGNOSTIC_ORIGIN");
+    return value != nullptr && *value != '\0' && std::string_view{value} != "0";
+  }();
+  return enabled;
+}
+
+std::string origin_text(const std::source_location& origin) {
+  std::string_view file{origin.file_name()};
+  for (const std::string_view root : {"/src/", "/include/", "/tests/"}) {
+    if (const auto at = file.rfind(root); at != std::string_view::npos) {
+      file.remove_prefix(at + 1U);
+      break;
+    }
+  }
+  // The function's qualified name without return type and parameters
+  // ("void (anonymous namespace)::f(int) const" -> "f"), keeping the last
+  // two named scopes ("Class::member").
+  std::string_view function{origin.function_name()};
+  if (const auto close = function.rfind(')'); close != std::string_view::npos) {
+    std::size_t depth = 0U;
+    for (auto at = close + 1U; at-- > 0U;) {
+      if (function[at] == ')') {
+        ++depth;
+      } else if (function[at] == '(' && --depth == 0U) {
+        function = function.substr(0U, at);
+        break;
+      }
+    }
+  }
+  {
+    std::size_t depth = 0U;
+    auto begin = function.size();
+    while (begin > 0U) {
+      const char character = function[begin - 1U];
+      if (character == ')' || character == '>') {
+        ++depth;
+      } else if ((character == '(' || character == '<') && depth > 0U) {
+        --depth;
+      } else if (character == ' ' && depth == 0U) {
+        break;
+      }
+      --begin;
+    }
+    function.remove_prefix(begin);
+  }
+  // Anonymous-namespace scopes anywhere in the name carry no information.
+  std::string name{function};
+  for (const std::string_view anonymous :
+       {std::string_view{"(anonymous namespace)::"}, std::string_view{"{anonymous}::"}}) {
+    for (auto at = name.find(anonymous); at != std::string::npos; at = name.find(anonymous)) {
+      name.erase(at, anonymous.size());
+    }
+  }
+  function = name;
+  if (const auto last = function.rfind("::"); last != std::string_view::npos && last > 0U) {
+    if (const auto previous = function.rfind("::", last - 1U);
+        previous != std::string_view::npos) {
+      function.remove_prefix(previous + 2U);
+    }
+  }
+  std::string text{file};
+  text += ':';
+  text += std::to_string(origin.line());
+  if (!function.empty()) {
+    text += " (";
+    text += function;
+    text += ')';
+  }
+  return text;
+}
+
 void Engine::report(Diagnostic diagnostic) {
   diagnostics_.push_back(std::move(diagnostic));
   if (report_observer_) {
@@ -120,21 +194,28 @@ void Engine::set_report_observer(ReportObserver observer) {
   report_observer_ = std::move(observer);
 }
 
-void Engine::note(std::string code, std::string message, SourceSpan span) {
-  report({Severity::note, std::move(code), std::move(message), std::move(span), {}});
+void Engine::note(std::string code, std::string message, SourceSpan span,
+    const std::source_location where) {
+  report({Severity::note, std::move(code), std::move(message), std::move(span), {},
+      where});
 }
 
-void Engine::warning(std::string code, std::string message, SourceSpan span) {
-  report(
-      {Severity::warning, std::move(code), std::move(message), std::move(span), {}});
+void Engine::warning(std::string code, std::string message, SourceSpan span,
+    const std::source_location where) {
+  report({Severity::warning, std::move(code), std::move(message), std::move(span), {},
+      where});
 }
 
-void Engine::error(std::string code, std::string message, SourceSpan span) {
-  report({Severity::error, std::move(code), std::move(message), std::move(span), {}});
+void Engine::error(std::string code, std::string message, SourceSpan span,
+    const std::source_location where) {
+  report({Severity::error, std::move(code), std::move(message), std::move(span), {},
+      where});
 }
 
-void Engine::fatal(std::string code, std::string message, SourceSpan span) {
-  report({Severity::fatal, std::move(code), std::move(message), std::move(span), {}});
+void Engine::fatal(std::string code, std::string message, SourceSpan span,
+    const std::source_location where) {
+  report({Severity::fatal, std::move(code), std::move(message), std::move(span), {},
+      where});
 }
 
 bool Engine::has_error() const noexcept {
@@ -173,6 +254,12 @@ void print_text(
     print_severity(output, Severity::note, color_enabled);
     output << ": " << note.message << '\n';
   }
+  // Rendered, not stored: a diagnostic copied from one engine into another
+  // carries one origin, and stored notes stay what tests compare.
+  if (origin_notes_enabled()) {
+    print_severity(output, Severity::note, color_enabled);
+    output << ": emitted at " << origin_text(diagnostic.origin) << '\n';
+  }
 }
 
 void print_text(std::ostream& output, const Engine& diagnostics) {
@@ -208,7 +295,12 @@ void print_json(std::ostream& output, const Diagnostic& diagnostic) {
     print_json_span(output, diagnostic.notes[index].span);
     output.put('}');
   }
-  output << "]}";
+  output.put(']');
+  if (origin_notes_enabled()) {
+    output << ",\"origin\":";
+    print_json_string(output, origin_text(diagnostic.origin));
+  }
+  output.put('}');
 }
 
 void print_json(std::ostream& output, const Engine& diagnostics) {

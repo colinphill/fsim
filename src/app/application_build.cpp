@@ -893,7 +893,7 @@ std::optional<BuiltProject> build_checked_project(
         for (const auto& input : issues) {
             const auto source = intern_semantic_span(checked->semantics, input.span);
             diagnostics.error(input.code, input.message,
-                diagnostic_span(checked->semantics, source));
+                diagnostic_span(checked->semantics, source), input.origin);
         }
         if (!issues.empty()) {
             return std::nullopt;
@@ -995,10 +995,10 @@ std::optional<BuiltProject> build_checked_project(
         // error.
         if (input.severity == elaboration::DiagnosticSeverity::fatal) {
             diagnostics.fatal(input.code, input.message,
-                diagnostic_span(checked->semantics, source));
+                diagnostic_span(checked->semantics, source), input.origin);
         } else {
             diagnostics.error(input.code, input.message,
-                diagnostic_span(checked->semantics, source));
+                diagnostic_span(checked->semantics, source), input.origin);
         }
     }
     if (!elaborated.design || diagnostics.has_error()) {

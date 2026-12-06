@@ -10,6 +10,7 @@
 #include "fsim/systemc/incremental.hpp"
 #include "fsim/systemc/plugin_compiler.hpp"
 
+#include <source_location>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -54,9 +55,10 @@ void report_error(
     diagnostic::Engine& diagnostics,
     std::string code,
     std::string message,
-    const std::filesystem::path& path)
+    const std::filesystem::path& path,
+    const std::source_location where)
 {
-    diagnostics.error(std::move(code), std::move(message), path_span(path));
+    diagnostics.error(std::move(code), std::move(message), path_span(path), where);
 }
 
 [[nodiscard]] std::string lowercase(std::string value)

@@ -2474,7 +2474,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, ConvertToTwoState>) {
                     define(op.destination, of(op.source));
                 } else if constexpr (std::is_same_v<T, ReadSignal>) {
-                    define(op.destination, sampled_read_width(op, signal_width(op.signal)));
+                    define(op.destination, sampled_read_width(op, signal_width(op.signal.id())));
                 } else if constexpr (std::is_same_v<T, SignalEvent>
                     || std::is_same_v<T, SignalActive>) {
                     define(op.destination, 1U);
@@ -2484,7 +2484,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     define(op.destination, 64U);
                 } else if constexpr (std::is_same_v<T, SignalLastValue>) {
                     define(op.destination, op.selection
-                        ? op.selection->width : signal_width(op.signal));
+                        ? op.selection->width : signal_width(op.signal.id()));
                 } else if constexpr (std::is_same_v<T, VhdlShaped>) {
                     // The packed value a VHDL array operation writes (the
                     // generic bridge runs it, execute_container_operation):
@@ -2927,7 +2927,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         zero = op.value.width() == 0U;
                     } else if constexpr (std::is_same_v<T, ReadSignal>) {
                         zero = op.kind == SignalReadKind::current && !op.clock
-                            && !op.gate && signal_width(op.signal) == 0U;
+                            && !op.gate && signal_width(op.signal.id()) == 0U;
                     } else if constexpr (std::is_same_v<T, Extract>
                         || std::is_same_v<T, Concatenate>) {
                         zero = op.width == 0U;
@@ -4714,24 +4714,24 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // plain read, 16.9.4); $rising_gclk, $falling_gclk, $steady_gclk and
     // $changing_gclk compare it with the sampled value and read the host.
     const auto inline_sampled_read = [&](const ReadSignal& op) {
-        if (!sampled_read(op) || op.signal >= impl_.signals.size()
-            || signal_width(op.signal) == 0U) {
+        if (!sampled_read(op) || op.signal.id() >= impl_.signals.size()
+            || signal_width(op.signal.id()) == 0U) {
             return false;
         }
-        const bool wide_result = signal_width(op.signal) > 64U
+        const bool wide_result = signal_width(op.signal.id()) > 64U
             && (op.kind == SignalReadKind::sampled
                 || op.kind == SignalReadKind::past);
         // A Logic9 signal reads through the Logic4 mapping (21.2.1.3; 'H' is
         // 1, 'L' is 0, 'U', 'W' and '-' are x) into any register.
         if (wide_result
             && (!chunked(op.destination) || (wide_mask & 1U) == 0U
-                || width[op.destination] != signal_width(op.signal))) {
+                || width[op.destination] != signal_width(op.signal.id()))) {
             return false;
         }
         switch (op.kind) {
         case SignalReadKind::sampled:
             if (!op.clock) {
-                return sampled_words_offset(op.signal).has_value();
+                return sampled_words_offset(op.signal.id()).has_value();
             }
             [[fallthrough]];
         case SignalReadKind::rose:
@@ -4741,7 +4741,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         case SignalReadKind::past:
             if (!op.clock || op.ticks == 0U
                 || !sampled_ring_offset(Impl::SampledHistoryKey {
-                           op.signal, op.clock, op.clock_edge, op.gate,
+                           op.signal.id(), runtime::simir::optional_signal_id(op.clock), op.clock_edge, runtime::simir::optional_signal_id(op.gate),
                            ProcessSchedulingDomain::systemverilog })
                         .has_value()) {
                 return false;
@@ -4753,7 +4753,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             // time step that is not a tick of its clock compares (16.9.3);
             // the kernel holds the Preponed words of every signal its
             // members sample (plan_sampled_state).
-            return sampled_words_offset(op.signal).has_value();
+            return sampled_words_offset(op.signal.id()).has_value();
         default:
             return false;
         }
@@ -4860,7 +4860,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 || std::is_same_v<T, WriteBlockingDynamicSlice>
                 || std::is_same_v<T, WriteUpdateDynamicSlice>
                 || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-                const auto slot = owned_slot(op.signal);
+                const auto slot = owned_slot(op.signal.id());
                 if (!slot || !slots_[*slot].resolved || pc == begin
                     || skip[pc - 1U] != 0U) {
                     return;
@@ -4890,7 +4890,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, WriteUpdateSlice>
                     || std::is_same_v<T, WriteProjected>
                     || std::is_same_v<T, WriteProjectedSlice>) {
-                    if (const auto slot = owned_slot(op.signal);
+                    if (const auto slot = owned_slot(op.signal.id());
                         slot && slots_[*slot].planes == 2U
                         && !slots_[*slot].resolved) {
                         stored = op.source;
@@ -5058,16 +5058,16 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         }
                         return;
                     }
-                    if (op.signal < family_of_signal_.size()
-                        && family_of_signal_[op.signal] != no_slot
+                    if (op.signal.id() < family_of_signal_.size()
+                        && family_of_signal_[op.signal.id()] != no_slot
                         && op.destination < register_count) {
                         field_family[op.destination]
-                            = family_of_signal_[op.signal];
+                            = family_of_signal_[op.signal.id()];
                     }
-                    auto slot = op.signal < slot_of_signal_.size()
-                        ? slot_of_signal_[op.signal] : no_slot;
-                    if (slot == no_slot && op.signal < mirror_of_signal_.size()) {
-                        slot = mirror_of_signal_[op.signal];
+                    auto slot = op.signal.id() < slot_of_signal_.size()
+                        ? slot_of_signal_[op.signal.id()] : no_slot;
+                    if (slot == no_slot && op.signal.id() < mirror_of_signal_.size()) {
+                        slot = mirror_of_signal_[op.signal.id()];
                     }
                     if (slot != no_slot && slots_[slot].words != 1U
                         && op.destination < register_count) {
@@ -5129,17 +5129,16 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         || std::is_same_v<T, WriteBlockingSlice>
                         || std::is_same_v<T, WriteBlockingDynamicSlice>
                         || std::is_same_v<T, WriteBlockingDynamicPartSlice>;
-                    if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>,
-                                      SignalId>
+                    if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(op.signal)>>
                         && !std::is_same_v<T, ReadSignal>) {
-                        if (op.signal < family_of_signal_.size()
-                            && family_of_signal_[op.signal] != no_slot) {
-                            written_families.push_back(family_of_signal_[op.signal]);
+                        if (::fsim::runtime::simir::signal_field_id(op.signal) < family_of_signal_.size()
+                            && family_of_signal_[::fsim::runtime::simir::signal_field_id(op.signal)] != no_slot) {
+                            written_families.push_back(family_of_signal_[::fsim::runtime::simir::signal_field_id(op.signal)]);
                         }
-                        if (op.signal < slot_of_signal_.size()
-                            && slot_of_signal_[op.signal] != no_slot
+                        if (::fsim::runtime::simir::signal_field_id(op.signal) < slot_of_signal_.size()
+                            && slot_of_signal_[::fsim::runtime::simir::signal_field_id(op.signal)] != no_slot
                             && (!vhdl || immediate)) {
-                            slot_writes.emplace_back(slot_of_signal_[op.signal], pc);
+                            slot_writes.emplace_back(slot_of_signal_[::fsim::runtime::simir::signal_field_id(op.signal)], pc);
                         }
                     }
                 }
@@ -5285,10 +5284,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         || behavioral_suspension<T>) {
                         ok = false;
                     } else if constexpr (requires { op.signal; }) {
-                        if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>,
-                                          SignalId>
+                        if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(op.signal)>>
                             && !std::is_same_v<T, ReadSignal>) {
-                            ok = op.signal != signal;
+                            ok = ::fsim::runtime::simir::signal_field_id(op.signal) != signal;
                         }
                     }
                 }, member.operations()[pc]);
@@ -5309,7 +5307,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 || !single_use(read->destination)) {
                 continue;
             }
-            const auto source = wide_slot(read->signal);
+            const auto source = wide_slot(read->signal.id());
             if (source == no_slot
                 || slots_[source].width != width[read->destination]) {
                 continue;
@@ -5360,7 +5358,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if (op.source != value) {
                         return;
                     }
-                    const auto target = wide_slot(op.signal);
+                    const auto target = wide_slot(op.signal.id());
                     // A resolved target is written through wide_store, which
                     // resolves each chunk (emit_wide_net_store); the read,
                     // the selection and the write then stay separate
@@ -5400,7 +5398,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     matched = true;
                 }
             }, member.operations()[write_pc]);
-            if (!matched || !straight(read_pc, write_pc, read->signal)) {
+            if (!matched || !straight(read_pc, write_pc, read->signal.id())) {
                 continue;
             }
             if (selection) {
@@ -5471,7 +5469,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, ReadSignal>) {
                     nothing = null(op.destination)
                         && op.kind == SignalReadKind::current && !op.clock
-                        && !op.gate && signal_width(op.signal) == 0U;
+                        && !op.gate && signal_width(op.signal.id()) == 0U;
                 } else if constexpr (std::is_same_v<T, CopyRegister>) {
                     nothing = null(op.destination) && null(op.source);
                 } else if constexpr (std::is_same_v<T, Extract>) {
@@ -5482,12 +5480,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, WriteBlocking>
                     || std::is_same_v<T, WriteUpdate>
                     || std::is_same_v<T, WriteProjected>) {
-                    nothing = null(op.source) && op.signal < slot_of_signal_.size()
-                        && signal_width(op.signal) == 0U;
+                    nothing = null(op.source) && op.signal.id() < slot_of_signal_.size()
+                        && signal_width(op.signal.id()) == 0U;
                 } else if constexpr (std::is_same_v<T, WriteBlockingSlice>
                     || std::is_same_v<T, WriteUpdateSlice>
                     || std::is_same_v<T, WriteProjectedSlice>) {
-                    nothing = null(op.source) && op.signal < slot_of_signal_.size();
+                    nothing = null(op.source) && op.signal.id() < slot_of_signal_.size();
                 }
             }, member.operations()[pc]);
             if (nothing) {
@@ -5508,7 +5506,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, WriteProjectedDynamicSlice>) {
                     if (op.delay != 0U || op.rejection != 0U
                         || op.mode != ProjectedDelayMode::inertial
-                        || member_projects(member_index, op.signal)) {
+                        || member_projects(member_index, op.signal.id())) {
                         projected = true;
                         sources.push_back(op.source);
                         if constexpr (std::is_same_v<T, WriteProjectedDynamicSlice>) {
@@ -5613,9 +5611,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // history record (the inline load below keeps the
                         // others): the host's history (IEEE 1076-2019
                         // 16.2.4).
-                        if (op.signal < slot_of_signal_.size() && !owned(op.signal)
+                        if (op.signal.id() < slot_of_signal_.size() && !owned(op.signal.id())
                             && (std::is_same_v<T, SignalLastValue>
-                                || history_index(op.signal, op.selection) == no_slot)) {
+                                || history_index(op.signal.id(), op.selection) == no_slot)) {
                             dedicated = KOp::host_attribute;
                         }
                     }
@@ -6215,13 +6213,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.imm_a = wide_chunks(inst.width);
                         if (op.kind == SignalReadKind::sampled && !op.clock) {
                             inst.sub = 4U;
-                            inst.x = *sampled_words_offset(op.signal);
+                            inst.x = *sampled_words_offset(op.signal.id());
                             lowered = true;
                             return;
                         }
                         const auto ring = sampled_ring_offset(
-                            Impl::SampledHistoryKey { op.signal, op.clock,
-                                op.clock_edge, op.gate,
+                            Impl::SampledHistoryKey { op.signal.id(), runtime::simir::optional_signal_id(op.clock),
+                                op.clock_edge, runtime::simir::optional_signal_id(op.gate),
                                 ProcessSchedulingDomain::systemverilog });
                         if (!ring) {
                             throw reject("sampled_ring");
@@ -6230,10 +6228,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.x = static_cast<std::uint32_t>(*ring);
                         inst.offset = op.kind == SignalReadKind::past ? 1U : 0U;
                         inst.z = op.ticks;
-                        if (impl_.get_signal(op.signal).initial_value.is_logic9()) {
+                        if (impl_.get_signal(op.signal.id()).initial_value.is_logic9()) {
                             inst.imm_a |= std::uint64_t { 1 } << 32U;
                         }
-                        inst.imm_b = sampled_default_constants(op.signal);
+                        inst.imm_b = sampled_default_constants(op.signal.id());
                         lowered = true;
                         return;
                     }
@@ -6241,7 +6239,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         || sampled_read(op)) {
                         return;
                     }
-                    const auto slot = plain_slot(op.signal, 0U,
+                    const auto slot = plain_slot(op.signal.id(), 0U,
                         width[op.destination], true, true);
                     // A host signal without a mirror (one a member writes
                     // blockingly, so the host's value is current at every
@@ -6249,10 +6247,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // (execute_wide), exact codes into a register with masks
                     // (as load_host sub 1).
                     if (slot == no_slot
-                        && (op.signal >= slot_of_signal_.size()
-                            || family_of_signal_[op.signal] != no_slot
-                            || slot_of_signal_[op.signal] != no_slot
-                            || signal_width(op.signal) != width[op.destination])) {
+                        && (op.signal.id() >= slot_of_signal_.size()
+                            || family_of_signal_[op.signal.id()] != no_slot
+                            || slot_of_signal_[op.signal.id()] != no_slot
+                            || signal_width(op.signal.id()) != width[op.destination])) {
                         return;
                     }
                     inst.op = KOp::wide_load;
@@ -6261,7 +6259,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // The value read is coerced to the register's kind.
                     inst.aux = has_unknowns(op.destination) ? 1U : 0U;
                     if (slot == no_slot) {
-                        inst.x = op.signal;
+                        inst.x = op.signal.id();
                         inst.sub = 3U;
                         lowered = true;
                         return;
@@ -6428,7 +6426,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if constexpr (slice) {
                         offset = op.offset;
                     }
-                    const auto slot = plain_slot(op.signal, offset, width[op.source],
+                    const auto slot = plain_slot(op.signal.id(), offset, width[op.source],
                         !slice);
                     if (slot == no_slot) {
                         // A host signal's write: the register file's chunks
@@ -6436,9 +6434,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // execute_wide), a blocking one at once, the others
                         // staged in the member's domain, as store_host does
                         // for a narrow value.
-                        if (op.signal >= slot_of_signal_.size()
-                            || slot_of_signal_[op.signal] != no_slot
-                            || family_of_signal_[op.signal] != no_slot) {
+                        if (op.signal.id() >= slot_of_signal_.size()
+                            || slot_of_signal_[op.signal.id()] != no_slot
+                            || family_of_signal_[op.signal.id()] != no_slot) {
                             return;
                         }
                         SignalUpdateDomain domain = blocking
@@ -6451,7 +6449,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.op = KOp::wide_store;
                         inst.sub = 3U;
                         inst.x = op.source;
-                        inst.d = op.signal;
+                        inst.d = op.signal.id();
                         inst.offset = offset;
                         inst.width = width[op.source];
                         inst.aux = has_unknowns(op.source) ? 1U : 0U;
@@ -6930,9 +6928,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
                     // A host signal takes a chunked wide value whole through
                     // the host (wide_store sub 3, host_dynamic_write).
-                    if (op.signal < family_of_signal_.size()
-                        && family_of_signal_[op.signal] == no_slot
-                        && !owned(op.signal) && chunked(op.source)) {
+                    if (op.signal.id() < family_of_signal_.size()
+                        && family_of_signal_[op.signal.id()] == no_slot
+                        && !owned(op.signal.id()) && chunked(op.source)) {
                         wide_source = op.source;
                     }
                 } else if constexpr (std::is_same_v<T, SvaOperation>) {
@@ -7022,14 +7020,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                             || field_family[op.destination] != no_slot)) {
                         return;
                     }
-                    family_generic_ = family_generic_ || proxy(op.signal);
+                    family_generic_ = family_generic_ || proxy(op.signal.id());
                     // A sampled-value read of a narrow signal is an inline
                     // load of the kernel's sampled words (KOp::sva_sampled_load,
                     // task #186); the global-clocking future forms read the
                     // signal's current value through the host.
                     generic = generic
                         || (sampled_read(op) && !inline_sampled_read(op))
-                        || (!sampled_read(op) && wide_signal(op.signal));
+                        || (!sampled_read(op) && wide_signal(op.signal.id()));
                 } else if constexpr (std::is_same_v<T, SvaOperation>) {
                     // The monitor's tick and outcome pop (IEEE 1800-2023
                     // 16.14) are kernel operations (KOp::sva_tick,
@@ -7038,53 +7036,53 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, WriteBlocking>
                     || std::is_same_v<T, WriteUpdate>
                     || std::is_same_v<T, WriteProjected>) {
-                    if (op.signal >= slot_of_signal_.size()) {
+                    if (op.signal.id() >= slot_of_signal_.size()) {
                         throw reject("signal_range");
                     }
                     family_generic_ = family_generic_
-                        || (owned(op.signal) && proxy(op.signal));
-                    generic = generic || (owned(op.signal) && wide_signal(op.signal));
+                        || (owned(op.signal.id()) && proxy(op.signal.id()));
+                    generic = generic || (owned(op.signal.id()) && wide_signal(op.signal.id()));
                 } else if constexpr (std::is_same_v<T, WriteBlockingSlice>
                     || std::is_same_v<T, WriteUpdateSlice>
                     || std::is_same_v<T, WriteProjectedSlice>) {
                     // Narrow slices of wide owned slots are field stores; a
                     // SystemVerilog slice that is exactly one family leaf
                     // stores the leaf.
-                    if (op.signal >= slot_of_signal_.size()) {
+                    if (op.signal.id() >= slot_of_signal_.size()) {
                         throw reject("signal_range");
                     }
                     bool leaf = false;
                     if constexpr (!std::is_same_v<T, WriteProjectedSlice>) {
                         leaf = !vhdl && op.source < register_count
-                            && proxy_leaf(op.signal, op.offset, width[op.source])
+                            && proxy_leaf(op.signal.id(), op.offset, width[op.source])
                                 != nullptr;
                     }
                     family_generic_ = family_generic_
-                        || (owned(op.signal) && proxy(op.signal) && !leaf);
+                        || (owned(op.signal.id()) && proxy(op.signal.id()) && !leaf);
                     generic = generic
-                        || (owned(op.signal) && proxy(op.signal) && !leaf);
+                        || (owned(op.signal.id()) && proxy(op.signal.id()) && !leaf);
                 } else if constexpr (std::is_same_v<T, WriteBlockingDynamicSlice>
                     || std::is_same_v<T, WriteUpdateDynamicSlice>
                     || std::is_same_v<T, WriteProjectedDynamicSlice>
                     || std::is_same_v<T, WriteBlockingDynamicPartSlice>
                     || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
-                    if (op.signal >= slot_of_signal_.size()) {
+                    if (op.signal.id() >= slot_of_signal_.size()) {
                         throw reject("signal_range");
                     }
                     // A host target takes store_host (host_dynamic_write); a
                     // family proxy's access is expanded into its leaves'
                     // (expand_family_accesses) before it gets here.
-                    generic = generic || proxy(op.signal);
+                    generic = generic || proxy(op.signal.id());
                     // A proxy's write, and a wide value's to an owned slot,
                     // are rewritten as narrow writes of the leaves and of
                     // 64-bit pieces (expand_family_accesses) and the member
                     // compiled again. A chunked wide value's to a host signal
                     // is one wide_store (sub 3): the host applies it as the
                     // one update event it is (IEEE 1800-2023 4.4).
-                    family_generic_ = family_generic_ || proxy(op.signal)
+                    family_generic_ = family_generic_ || proxy(op.signal.id())
                         || (op.source < register_count && width[op.source] > 64U
                             && width[op.source] != polymorphic
-                            && (owned(op.signal) || !chunked(op.source)));
+                            && (owned(op.signal.id()) || !chunked(op.source)));
                     // A VHDL part-select assignment (IEEE 1076-2019 10.5.2.1)
                     // of an unresolved owned slot, deferred to the update
                     // phase, queues its field like a SystemVerilog
@@ -7095,7 +7093,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // (emit_store_slot_part).
                     if constexpr (std::is_same_v<T, WriteBlockingDynamicPartSlice>
                         || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
-                        generic = generic || (vhdl && proxy(op.signal));
+                        generic = generic || (vhdl && proxy(op.signal.id()));
                     }
                 } else if constexpr (std::is_same_v<T, ContainerRead>) {
                     // A string key of a kernel associative array is KOp::dyn.
@@ -7144,7 +7142,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // kernel's operation step.
                     generic = generic
                         || std::is_same_v<T, SignalLastValue>
-                        || history_index(op.signal, op.selection) == no_slot;
+                        || history_index(op.signal.id(), op.selection) == no_slot;
                 } else if constexpr (std::is_same_v<T, FormatDisplay>) {
                     if (op.source >= register_count || width[op.source] == 0U
                         || width[op.source] == polymorphic) {
@@ -7240,9 +7238,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.op = KOp::nop;
                         return;
                     }
-                    auto slot = owned_slot(op.signal);
-                    if (!slot && mirror_of_signal_[op.signal] != no_slot) {
-                        slot = mirror_of_signal_[op.signal];
+                    auto slot = owned_slot(op.signal.id());
+                    if (!slot && mirror_of_signal_[op.signal.id()] != no_slot) {
+                        slot = mirror_of_signal_[op.signal.id()];
                     }
                     if (slot && slots_[*slot].planes == 4U) {
                         if (slots_[*slot].words != 1U) {
@@ -7256,12 +7254,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.sub = kind_of(op.destination) == ValueKind::logic9
                             ? 0U : 1U;
                     } else if (!slot) {
-                        if (signal_width(op.signal) > 64U) {
+                        if (signal_width(op.signal.id()) > 64U) {
                             throw reject("wide_host_read");
                         }
                         inst.op = KOp::load_host;
                         inst.d = narrow(op.destination);
-                        inst.x = op.signal;
+                        inst.x = op.signal.id();
                         // sub 1: a Logic9 destination keeps exact codes.
                         inst.sub = kind_of(op.destination) == ValueKind::logic9
                             ? 1U : 0U;
@@ -7287,7 +7285,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.x = op.source;
                     inst.offset = offset;
                     inst.width = value_width;
-                    if (const auto slot = owned_slot(op.signal)) {
+                    if (const auto slot = owned_slot(op.signal.id())) {
                         if (offset > slots_[*slot].width
                             || value_width > slots_[*slot].width - offset
                             || (!slice && value_width != slots_[*slot].width)) {
@@ -7321,7 +7319,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                             domain = op.domain;
                         }
                         inst.op = KOp::store_host;
-                        inst.d = op.signal;
+                        inst.d = op.signal.id();
                         inst.sub = static_cast<std::uint8_t>(domain);
                         inst.flags = static_cast<std::uint8_t>(
                             (blocking ? flag_blocking : 0U)
@@ -7330,12 +7328,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, WriteBlockingDynamicSlice>
                     || std::is_same_v<T, WriteUpdateDynamicSlice>
                     || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-                    const auto slot = owned_slot(op.signal);
+                    const auto slot = owned_slot(op.signal.id());
                     if (w(op.selection.index) != 32U) {
                         throw reject("dynamic_write");
                     }
                     if (!slot) {
-                        host_dynamic_write(inst, op.signal, op.source, op.selection.index,
+                        host_dynamic_write(inst, op.signal.id(), op.source, op.selection.index,
                             SignalUpdateDomain::generic,
                             std::is_same_v<T, WriteBlockingDynamicSlice>,
                             op.selection.strict, false, &op.selection, nullptr);
@@ -7522,16 +7520,16 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.d = narrow(op.destination);
                     inst.width = w(op.destination);
                     inst.sub = static_cast<std::uint8_t>(op.kind);
-                    inst.offset = signal_width(op.signal);
+                    inst.offset = signal_width(op.signal.id());
                     inst.z = op.ticks;
                     if (op.kind == SignalReadKind::sampled && !op.clock) {
                         inst.aux = 1U;
-                        inst.x = *sampled_words_offset(op.signal);
+                        inst.x = *sampled_words_offset(op.signal.id());
                         return;
                     }
                     const auto ring = sampled_ring_offset(
-                        Impl::SampledHistoryKey { op.signal, op.clock,
-                            op.clock_edge, op.gate,
+                        Impl::SampledHistoryKey { op.signal.id(), runtime::simir::optional_signal_id(op.clock),
+                            op.clock_edge, runtime::simir::optional_signal_id(op.gate),
                             ProcessSchedulingDomain::systemverilog });
                     if (!ring) {
                         throw reject("sampled_ring");
@@ -7542,29 +7540,29 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // $rose, $fell, $stable, $changed: between two
                         // ticks the Preponed value is the current one
                         // (16.9.3), at y - 1 in the kernel's Preponed words.
-                        const auto words = sampled_words_offset(op.signal);
+                        const auto words = sampled_words_offset(op.signal.id());
                         if (!words) {
                             throw reject("sampled_words");
                         }
                         inst.y = *words + 1U;
                     }
-                    if (const auto& initial = impl_.get_signal(op.signal).initial_value;
-                        signal_width(op.signal) > 64U || initial.is_logic9()) {
+                    if (const auto& initial = impl_.get_signal(op.signal.id()).initial_value;
+                        signal_width(op.signal.id()) > 64U || initial.is_logic9()) {
                         // A wide or Logic9 signal's ring entries are several
                         // planes of several words (aux 2): imm_a the chunks
                         // and, from bit 32, 1 for a Logic9 ring, imm_b the
                         // default's constants.
                         inst.aux = 2U;
-                        inst.imm_a = wide_chunks(signal_width(op.signal))
+                        inst.imm_a = wide_chunks(signal_width(op.signal.id()))
                             | (initial.is_logic9() ? std::uint64_t { 1 } << 32U : 0U);
-                        inst.imm_b = sampled_default_constants(op.signal);
+                        inst.imm_b = sampled_default_constants(op.signal.id());
                         return;
                     }
                     // An empty history reads the signal's default: its
                     // value at the start of simulation (sampled_defaults),
                     // which is the initial value after the startup writes.
                     const auto shape = Impl::coerce_value_kind(
-                        impl_.get_signal(op.signal).initial_value, ValueKind::logic4);
+                        impl_.get_signal(op.signal.id()).initial_value, ValueKind::logic4);
                     const auto aval = shape.aval_words();
                     const auto bval = shape.bval_words();
                     inst.imm_a = aval.empty() ? 0U : aval[0];
@@ -7578,7 +7576,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     return;
                 }
                 inst.d = narrow(op.destination);
-                if (const auto slot = owned_narrow_slot(op.signal);
+                if (const auto slot = owned_narrow_slot(op.signal.id());
                     slot && slots_[*slot].planes == 4U) {
                     // A VHDL std_logic slot read by SystemVerilog (a port of
                     // a VHDL parent): its Logic9 codes coerce to Logic4, U
@@ -7593,11 +7591,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.op = KOp::load_slot;
                     inst.x = slots_[*slot].offset;
                 } else {
-                    if (signal_width(op.signal) > 64U) {
+                    if (signal_width(op.signal.id()) > 64U) {
                         throw reject("wide_host_read");
                     }
                     inst.op = KOp::load_host;
-                    inst.x = op.signal;
+                    inst.x = op.signal.id();
                 }
             } else if constexpr (std::is_same_v<T, SignalEvent>
                 || std::is_same_v<T, SignalActive>
@@ -7615,7 +7613,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     : std::is_same_v<T, SignalLastEvent>  ? 2U
                                                           : 3U;
                 inst.width = inst.sub < 2U ? 1U : 64U;
-                inst.x = 2U + 8U * history_index(op.signal, op.selection);
+                inst.x = 2U + 8U * history_index(op.signal.id(), op.selection);
             } else if constexpr (std::is_same_v<T, Binary>) {
                 if (w(op.lhs) != w(op.rhs)) {
                     throw reject("binary_widths");
@@ -7938,7 +7936,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.x = op.source;
                 inst.offset = offset;
                 inst.width = value_width;
-                if (const auto* leaf = proxy_leaf(op.signal, offset, value_width)) {
+                if (const auto* leaf = proxy_leaf(op.signal.id(), offset, value_width)) {
                     // The whole leaf (see the generic decision).
                     inst.d = leaf->slot;
                     inst.offset = 0U;
@@ -7953,7 +7951,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                             && domain == SignalUpdateDomain::systemverilog_nba
                         ? KOp::store_slot_nba : KOp::store_slot;
                     inst.flags = 0U;
-                } else if (const auto slot = owned_slot(op.signal)) {
+                } else if (const auto slot = owned_slot(op.signal.id())) {
                     // Sub 1: a narrow slice of a wide slot; imm_a is the
                     // slot's word count.
                     inst.sub = static_cast<std::uint8_t>(
@@ -7973,7 +7971,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.flags = slice ? flag_linear : 0U;
                 } else {
                     inst.op = KOp::store_host;
-                    inst.d = op.signal;
+                    inst.d = op.signal.id();
                     inst.sub = static_cast<std::uint8_t>(domain);
                     inst.flags = static_cast<std::uint8_t>(
                         (blocking ? flag_blocking : 0U)
@@ -7983,7 +7981,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 || std::is_same_v<T, WriteUpdateDynamicSlice>) {
                 constexpr bool blocking
                     = std::is_same_v<T, WriteBlockingDynamicSlice>;
-                const auto slot = owned_slot(op.signal);
+                const auto slot = owned_slot(op.signal.id());
                 if (w(op.selection.index) != 32U) {
                     throw reject("dynamic_write");
                 }
@@ -7992,7 +7990,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if constexpr (!blocking) {
                         domain = op.domain;
                     }
-                    host_dynamic_write(inst, op.signal, op.source, op.selection.index,
+                    host_dynamic_write(inst, op.signal.id(), op.source, op.selection.index,
                         domain, blocking, op.selection.strict, false, &op.selection,
                         nullptr);
                     return;
@@ -8045,7 +8043,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
                 constexpr bool blocking
                     = std::is_same_v<T, WriteBlockingDynamicPartSlice>;
-                const auto slot = owned_slot(op.signal);
+                const auto slot = owned_slot(op.signal.id());
                 if (w(op.selection.base) != 32U
                     || w(op.source) != op.selection.width) {
                     throw reject("dynamic_part_write");
@@ -8059,7 +8057,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                             domain = op.domain;
                         }
                     }
-                    host_dynamic_write(inst, op.signal, op.source, op.selection.base,
+                    host_dynamic_write(inst, op.signal.id(), op.source, op.selection.base,
                         domain, blocking, false, true, nullptr, &op.selection);
                     return;
                 }
@@ -8671,8 +8669,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         enter(branch);
                     }
                 } else if constexpr (requires { op.signal; }) {
-                    if constexpr (std::is_same_v<
-                                      std::decay_t<decltype(op.signal)>, SignalId>
+                    if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(op.signal)>>
                         && !std::is_same_v<T, ReadSignal>) {
                         stores[at] = 1U;
                     }

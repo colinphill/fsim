@@ -2,6 +2,7 @@
 #include "fsim/frontend/sdf.hpp"
 #include "string_case.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -157,11 +158,12 @@ namespace {
         }
 
         void diagnose(std::string code, std::string message,
-            const SourceSpan& span)
+            const SourceSpan& span,
+            const std::source_location where = std::source_location::current())
         {
             result_.diagnostics.push_back(
                 Diagnostic { DiagnosticSeverity::Error, std::move(code),
-                    std::move(message), span, { } });
+                    std::move(message), span, { }, where });
         }
 
         [[nodiscard]] const SdfToken* require_token(const SdfTokenKind kind,

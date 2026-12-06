@@ -4,6 +4,7 @@
 #include "fsim/support/vhdl_tool_identity.hpp"
 #include "string_case.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -371,10 +372,11 @@ namespace {
                 source_.name, { } };
         }
 
-        void diagnose(std::string code, std::string message, SourceSpan span)
+        void diagnose(std::string code, std::string message, SourceSpan span,
+            const std::source_location where = std::source_location::current())
         {
             diagnostics_.push_back(Diagnostic { DiagnosticSeverity::Error,
-                std::move(code), std::move(message), std::move(span), { } });
+                std::move(code), std::move(message), std::move(span), { }, where });
         }
 
         void mask(const std::size_t begin, const std::size_t end)

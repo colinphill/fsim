@@ -2817,7 +2817,7 @@ void Interpreter::Impl::prepare_monitor_observation(
     // included (prepare_signal_observation materializes them).
     for (const auto& value : registration.values) {
         if (value.kind == MonitorValueKind::signal) {
-            prepare_signal_observation(value.signal);
+            prepare_signal_observation(value.signal.id());
         }
     }
 }
@@ -2886,12 +2886,12 @@ void Interpreter::Impl::prepare_monitor_observation(
                 value.zero_pad,
                 value.scalar_kind);
         } else if (value.strength) {
-            text += value.prefix + signal_strength_text(value.signal);
+            text += value.prefix + signal_strength_text(value.signal.id());
         } else if (value.format == OutputFormat::time
             && value.time_unit_femtoseconds != 0U) {
             // A value shown with %t counts in its module's time unit (IEEE
             // 1800-2017 21.2.1.3).
-            const auto& current = get_signal(value.signal).initial_value;
+            const auto& current = get_signal(value.signal.id()).initial_value;
             const auto tick = integral_time_ticks(current,
                 value.signed_decimal, value.time_unit_femtoseconds,
                 time_format, value.scalar_kind);
@@ -2912,7 +2912,7 @@ void Interpreter::Impl::prepare_monitor_observation(
                 value.prefix,
                 { },
                 value.format,
-                get_signal(value.signal).initial_value,
+                get_signal(value.signal.id()).initial_value,
                 value.signed_decimal,
                 value.suppress_leading_zero,
                 value.minimum_width,
@@ -3010,8 +3010,8 @@ void Interpreter::Impl::install_monitor(const ProcessId process,
     if (monitor) {
         for (const auto& value : monitor->values) {
             if (value.kind == MonitorValueKind::signal
-                && value.signal < monitor_signal_watch_mask.size()) {
-                monitor_signal_watch_mask[value.signal] = 0U;
+                && value.signal.id() < monitor_signal_watch_mask.size()) {
+                monitor_signal_watch_mask[value.signal.id()] = 0U;
             }
         }
     }
@@ -3022,11 +3022,11 @@ void Interpreter::Impl::install_monitor(const ProcessId process,
         if (value.kind != MonitorValueKind::signal) {
             continue;
         }
-        if (value.signal >= monitor_signal_watch_mask.size()) {
+        if (value.signal.id() >= monitor_signal_watch_mask.size()) {
             monitor_signal_watches_unknown = true;
             continue;
         }
-        monitor_signal_watch_mask[value.signal] = 1U;
+        monitor_signal_watch_mask[value.signal.id()] = 1U;
     }
     // A $monitor prints when one of its signals changes (IEEE 1800-2023
     // 21.2.3): kernel-owned signals report their changes to the host from
@@ -3034,7 +3034,7 @@ void Interpreter::Impl::install_monitor(const ProcessId process,
     std::vector<SignalId> watched;
     for (const auto& value : registration.values) {
         if (value.kind == MonitorValueKind::signal) {
-            watched.push_back(value.signal);
+            watched.push_back(value.signal.id());
         }
     }
     watch_static_kernel_signals(watched);

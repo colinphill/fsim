@@ -15,6 +15,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1765,12 +1766,13 @@ private:
     void vhdl_error(
         const std::string_view code,
         std::string message,
-        const semantic::SourceSpanId source)
+        const semantic::SourceSpanId source,
+        const std::source_location where = std::source_location::current())
     {
         diagnostics_.error(
             std::string { code },
             std::move(message),
-            compiled_source_span(compiled_.semantics, source));
+            compiled_source_span(compiled_.semantics, source), where);
         valid_ = false;
     }
 

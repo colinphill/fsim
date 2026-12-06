@@ -538,15 +538,13 @@ PackedLogic4 Interpreter::Impl::StaticKernel::run_resolver(
         for (const auto& operation : members_[member].operations()) {
             visit_operation([&](const auto& value) {
                 if constexpr (requires { value.signal; }) {
-                    if constexpr (std::is_same_v<
-                                      std::decay_t<decltype(value.signal)>,
-                                      SignalId>) {
-                        if (value.signal < input_of_signal_.size()
-                            && input_of_signal_[value.signal]
+                    if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                        if (::fsim::runtime::simir::signal_field_id(value.signal) < input_of_signal_.size()
+                            && input_of_signal_[::fsim::runtime::simir::signal_field_id(value.signal)]
                                 != static_kernel_detail::no_slot
-                            && inputs_[input_of_signal_[value.signal]].mirror
+                            && inputs_[input_of_signal_[::fsim::runtime::simir::signal_field_id(value.signal)]].mirror
                                 != static_kernel_detail::no_slot) {
-                            inputs->push_back(input_of_signal_[value.signal]);
+                            inputs->push_back(input_of_signal_[::fsim::runtime::simir::signal_field_id(value.signal)]);
                         }
                     }
                 }

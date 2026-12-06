@@ -4,9 +4,11 @@
 // Internal implementation fragment included by simir.hpp after the core
 // value, signal, and process-control operation declarations.
 
-/// Optional integral ID encoded in its otherwise-invalid maximum value. The
+/// Optional integral ID (or signal operand) encoded in its otherwise-invalid
+/// all-ones value (for a SignalRef: slot 2^31-1, never allocated). The
 /// archive codec preserves the ordinary optional wire representation.
-template <std::unsigned_integral T>
+template <typename T>
+    requires std::unsigned_integral<T> || std::same_as<T, SignalRef>
 class RareOptionalId {
 public:
     using rare_optional_value_type = T;
@@ -33,6 +35,10 @@ public:
         return has_value();
     }
     [[nodiscard]] constexpr T operator*() const noexcept { return value_; }
+    [[nodiscard]] constexpr const T* operator->() const noexcept
+    {
+        return &value_;
+    }
     [[nodiscard]] constexpr T value_or(const T fallback) const noexcept
     {
         return has_value() ? value_ : fallback;
@@ -48,7 +54,15 @@ public:
         const RareOptionalId&, const RareOptionalId&) noexcept = default;
 
 private:
-    static constexpr T absent = std::numeric_limits<T>::max();
+    static constexpr T absent_value() noexcept
+    {
+        if constexpr (std::same_as<T, SignalRef>) {
+            return SignalRef::slot(SignalSlot { 0x7fff'ffffU });
+        } else {
+            return std::numeric_limits<T>::max();
+        }
+    }
+    static constexpr T absent = absent_value();
     T value_ { absent };
 };
 
@@ -828,7 +842,7 @@ enum class MonitorValueKind : std::uint8_t {
 
 struct MonitorValue {
     MonitorValueKind kind { MonitorValueKind::signal };
-    SignalId signal { };
+    SignalRef signal { };
     OutputFormat format { OutputFormat::decimal };
     std::string prefix;
     bool signed_decimal { };
@@ -1053,9 +1067,9 @@ struct SvaOperation {
     RegisterId disabled { };
     std::vector<RegisterId> bounds;
     RegisterId result { };
-    RareOptionalId<SignalId> disable_signal;
-    RareOptionalId<SignalId> wake_signal;
-    RareOptionalId<SignalId> abort_signal;
+    RareOptionalId<SignalRef> disable_signal;
+    RareOptionalId<SignalRef> wake_signal;
+    RareOptionalId<SignalRef> abort_signal;
     std::uint8_t monitor_flags { };
 };
 
@@ -1772,7 +1786,7 @@ inline auto archive_fields(RuntimeStringFormat& operation)
 /// (IEEE 1800-2017 21.2.1.5).
 struct SignalStrengthText {
     StringRegisterId destination { };
-    SignalId signal { };
+    SignalRef signal { };
     // A constant bit or part select (`%v` of `w[2]`): its least
     // significant bit and bit count; zero width is the whole signal.
     std::uint32_t offset { };

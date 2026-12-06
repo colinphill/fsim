@@ -244,7 +244,7 @@ endmodule
                 const auto operation = process.operations.expanded(index);
                 const auto* update = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::WriteUpdate>(&operation);
-                if (update != nullptr && update->signal == destination) {
+                if (update != nullptr && update->signal.id() == destination) {
                     return &process;
                 }
             }
@@ -288,12 +288,12 @@ endmodule
                     fsim::runtime::simir::WaitSensitivity>(operation);
             if (const auto* read = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::ReadSignal>(&operation)) {
-                value_read = value_read || read->signal == value_input;
+                value_read = value_read || read->signal.id() == value_input;
             }
             if (const auto* update = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::WriteUpdate>(&operation)) {
                 nonblocking_write = nonblocking_write
-                    || (update->signal == destination
+                    || (update->signal.id() == destination
                         && update->domain
                             == SignalUpdateDomain::systemverilog_nba);
             }
@@ -387,14 +387,14 @@ endmodule
                             fsim::runtime::simir::ReadSignal>(
                                 &operation)) {
                         source_read = source_read
-                            || read->signal == source;
+                            || read->signal.id() == source;
                     }
                     if (const auto* update
                         = fsim::runtime::simir::operation_get_if<
                             fsim::runtime::simir::WriteUpdate>(
                                 &operation)) {
                         destination_write = destination_write
-                            || (update->signal == destination
+                            || (update->signal.id() == destination
                                 && update->domain
                                     == SignalUpdateDomain::systemverilog_active);
                     }
@@ -1341,7 +1341,7 @@ endmodule
     const auto* original_read = fsim::runtime::simir::operation_get_if<
         fsim::runtime::simir::ReadSignal>(&original_operation);
     assert(isolated_read && original_read);
-    assert(isolated_read->signal == right_zero->driver_regions.front().signal);
+    assert(isolated_read->signal.id() == right_zero->driver_regions.front().signal);
     assert(original_read->signal != isolated_read->signal);
 
     auto artifact_diagnostics = fsim::diagnostic::Engine { };
@@ -1398,12 +1398,12 @@ endmodule
             const auto operation = process.operations.expanded(index);
             if (const auto* read = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::ReadSignal>(&operation)) {
-                reads_input = reads_input || read->signal == input;
+                reads_input = reads_input || read->signal.id() == input;
             }
             const auto check_write = [&](const auto* write) {
                 if (write != nullptr) {
                     writes_output = writes_output
-                        || write->signal == output;
+                        || write->signal.id() == output;
                 }
             };
             check_write(fsim::runtime::simir::operation_get_if<
@@ -1564,12 +1564,12 @@ endmodule
                 if (const auto* read =
                         fsim::runtime::simir::operation_get_if<
                             fsim::runtime::simir::ReadSignal>(&operation)) {
-                    reads_input = reads_input || read->signal == input;
+                    reads_input = reads_input || read->signal.id() == input;
                 }
                 const auto check_write = [&](const auto* write) {
                     if (write != nullptr) {
                         writes_output = writes_output
-                            || write->signal == output;
+                            || write->signal.id() == output;
                     }
                 };
                 check_write(fsim::runtime::simir::operation_get_if<
@@ -1785,7 +1785,7 @@ endmodule
                 const auto* update
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::WriteUpdate>(&operation);
-                if (update != nullptr && update->signal == destination) {
+                if (update != nullptr && update->signal.id() == destination) {
                     return &process;
                 }
             }
@@ -1812,12 +1812,12 @@ endmodule
                     fsim::runtime::simir::WaitSensitivity>(operation);
             if (const auto* read = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::ReadSignal>(&operation)) {
-                input_read = input_read || read->signal == input;
+                input_read = input_read || read->signal.id() == input;
             }
             if (const auto* update = fsim::runtime::simir::operation_get_if<
                     fsim::runtime::simir::WriteUpdate>(&operation)) {
                 nonblocking_write = nonblocking_write
-                    || (update->signal == destination
+                    || (update->signal.id() == destination
                         && update->domain
                             == SignalUpdateDomain::systemverilog_nba);
             }
@@ -2067,7 +2067,7 @@ endmodule
         for (std::size_t index = 0; index < process.operations.size(); ++index) {
             const auto operation = process.operations.expanded(index);
             if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
-                found = found || read->signal == element;
+                found = found || read->signal.id() == element;
             }
         }
         assert(found);

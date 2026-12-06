@@ -199,7 +199,7 @@ sva::Monitor& Interpreter::Impl::sva_monitor_bind(AssertionStorage& storage,
     // The disable net disables the monitor's attempts between the ticks
     // too (16.12).
     if (operation.disable_signal) {
-        const auto net = *operation.disable_signal;
+        const auto net = operation.disable_signal->id();
         if (sva_disable_watched.size() <= net) {
             sva_disable_watched.resize(std::size_t { net } + 1U, 0U);
         }
@@ -223,10 +223,10 @@ sva::Monitor& Interpreter::Impl::sva_monitor_bind(AssertionStorage& storage,
         const bool every_step
             = (operation.monitor_flags & semantic::sva::monitor_every_step) != 0U;
         sva_wakes.push_back(SvaWake { storage.process(), operation.site,
-            *operation.wake_signal, every_step, false });
+            operation.wake_signal->id(), every_step, false });
         sva_wakes_due = sva_wakes_due || every_step;
         if (operation.abort_signal) {
-            const auto net = *operation.abort_signal;
+            const auto net = operation.abort_signal->id();
             if (sva_abort_watched.size() <= net) {
                 sva_abort_watched.resize(std::size_t { net } + 1U, 0U);
             }

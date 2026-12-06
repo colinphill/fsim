@@ -11,6 +11,7 @@
 #include "fsim/runtime/systemverilog_scalar.hpp"
 #include "fsim/support/path.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -115,9 +116,11 @@ namespace {
         TclContext& context,
         Tcl_Interp* interpreter,
         const std::string_view code,
-        const std::string_view message)
+        const std::string_view message,
+        const std::source_location where = std::source_location::current())
     {
-        context.diagnostics.error(std::string { code }, std::string { message });
+        context.diagnostics.error(std::string { code }, std::string { message }, {},
+            where);
         Tcl_SetObjResult(interpreter, string_object(message));
         Tcl_Obj* error_code = Tcl_NewListObj(0, nullptr);
         list_append(interpreter, error_code, string_object("FSIM"));

@@ -3089,7 +3089,7 @@ void Interpreter::Impl::StaticKernel::delayed_host_write(
             if constexpr (std::is_same_v<T, WriteAfterSlice>) {
                 offset = op.offset;
             }
-            schedule_host_after(member_index, op.signal,
+            schedule_host_after(member_index, op.signal.id(),
                 packed_register(op.source), offset, op.domain, op.delay);
         } else if constexpr (std::is_same_v<T, WriteAfterDynamicSlice>) {
             // A write outside the declared range has no effect (IEEE
@@ -3104,7 +3104,7 @@ void Interpreter::Impl::StaticKernel::delayed_host_write(
                 }
             }
             if (offset) {
-                schedule_host_after(member_index, op.signal,
+                schedule_host_after(member_index, op.signal.id(),
                     packed_register(op.source), *offset, op.domain, op.delay);
             }
         } else if constexpr (std::is_same_v<T, WriteAfterDynamicPartSlice>) {
@@ -3116,7 +3116,7 @@ void Interpreter::Impl::StaticKernel::delayed_host_write(
                 fail(member_index, pc, error.what());
             }
             if (write) {
-                schedule_host_after(member_index, op.signal,
+                schedule_host_after(member_index, op.signal.id(),
                     std::move(write->value),
                     static_cast<std::uint32_t>(write->offset), op.domain,
                     op.delay);
@@ -3136,7 +3136,7 @@ void Interpreter::Impl::StaticKernel::delayed_host_write(
             if constexpr (std::is_same_v<T, WriteInertialSlice>) {
                 offset = op.offset;
             }
-            impl_.schedule_inertial(member.process, op.signal,
+            impl_.schedule_inertial(member.process, op.signal.id(),
                 packed_register(op.source), offset, op.delays, op.domain);
         } else {
             fail(member_index, pc, "operation is not a delayed write");
@@ -4960,25 +4960,25 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             // Event assignment (IEEE 1800-2023 15.5.5.1) of host events
             // (static_kernel_host_signal): the host keeps their identities
             // and trigger history.
-            if (owned(op.target) || (op.has_source && owned(op.source))) {
+            if (owned(op.target.id()) || (op.has_source && owned(op.source.id()))) {
                 fail(member_index, pc, "static kernel event alias of a kernel signal");
             }
             if (!impl_.alias_event(op)) {
                 fail(member_index, pc, "EventAlias requires named-event variables");
             }
-            if (const auto input = input_of_signal_[op.target]; input != no_slot) {
+            if (const auto input = input_of_signal_[op.target.id()]; input != no_slot) {
                 (void)refresh_input(inputs_[input]);
             }
         } else if constexpr (std::is_same_v<T, EventTriggered>) {
             // .triggered (IEEE 1800-2023 15.5.3) of an event, a host signal:
             // the host stamps each trigger, the kernel's own included.
             packed_register(op.destination) = PackedLogic4(1,
-                impl_.event_triggered_now(op.event) ? Logic4::one : Logic4::zero);
+                impl_.event_triggered_now(op.event.id()) ? Logic4::one : Logic4::zero);
         } else if constexpr (std::is_same_v<T, SignalStrengthText>) {
             // %v (IEEE 1800-2023 21.2.1.5) of a host signal: the host holds
             // its drivers and their strengths.
             string_register(op.destination) = impl_.signal_strength_text(
-                op.signal, op.offset, op.width);
+                op.signal.id(), op.offset, op.width);
         } else if constexpr (std::is_same_v<T, ReadStringObject>) {
             // A string variable (IEEE 1800-2023 6.16) is host storage with
             // no events: the member reads and writes it in its serial place.
@@ -5789,7 +5789,7 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
             auto& entries = wait_entries_;
             entries.clear();
             for (std::size_t entry = 0U; entry < op.signals.size(); ++entry) {
-                entries.push_back({ op.signals[entry],
+                entries.push_back({ op.signals[entry].id(),
                     op.edges.empty() ? EdgeKind::any : op.edges[entry] });
             }
             wait_on(index, entries);
@@ -7566,7 +7566,7 @@ namespace {
         using T = std::decay_t<decltype(op)>;
         if constexpr (std::is_same_v<T, ForceSignalSlice>
             || std::is_same_v<T, ReleaseSignalSlice>) {
-            return op.signal;
+            return op.signal.id();
         } else {
             return std::nullopt;
         }
@@ -8908,14 +8908,14 @@ void Interpreter::Impl::StaticKernel::net_delay_write(
     if (shadow_ != nullptr) {
         VerifyHostWrite record;
         record.kind = 3U;
-        record.signal = operation.signal;
+        record.signal = operation.signal.id();
         record.offset = operation.offset ? static_cast<std::int64_t>(*operation.offset) : -1;
         record.value = source.to_msb_string();
         if (shadow_host_write(std::move(record), false, nullptr)) {
             return;
         }
     }
-    const auto signal = operation.signal;
+    const auto signal = operation.signal.id();
     if (signal >= slot_of_signal_.size()) {
         fail(member_index, pc,
             "static kernel interconnect delay target is not a signal");
@@ -9045,13 +9045,13 @@ bool Interpreter::Impl::StaticKernel::member_projects(
             if constexpr (std::is_same_v<T, WriteProjected>
                 || std::is_same_v<T, WriteProjectedSlice>
                 || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-                return op.signal == signal
+                return op.signal.id() == signal
                     && (op.delay != 0U || op.rejection != 0U
                         || op.mode != ProjectedDelayMode::inertial);
             } else if constexpr (std::is_same_v<T, WriteProjectedWaveform>
                 || std::is_same_v<T, WriteProjectedWaveformSlice>
                 || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-                return op.signal == signal;
+                return op.signal.id() == signal;
             } else {
                 return false;
             }
@@ -9084,7 +9084,7 @@ void Interpreter::Impl::StaticKernel::projected_operation(
         if constexpr (std::is_same_v<T, WriteProjected>
             || std::is_same_v<T, WriteProjectedSlice>
             || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-            signal = op.signal;
+            signal = op.signal.id();
             rejection = op.rejection;
             mode = op.mode;
             elements.push_back({ read(op.source), op.delay });
@@ -9096,7 +9096,7 @@ void Interpreter::Impl::StaticKernel::projected_operation(
         } else if constexpr (std::is_same_v<T, WriteProjectedWaveform>
             || std::is_same_v<T, WriteProjectedWaveformSlice>
             || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-            signal = op.signal;
+            signal = op.signal.id();
             mode = op.mode;
             for (const auto& element : op.elements) {
                 elements.push_back({ read(element.source),

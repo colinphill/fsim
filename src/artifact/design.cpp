@@ -1313,7 +1313,7 @@ bool publish_design(
   diagnostic::Engine validation;
   if (!validate(
           metadata, validation, std::string { kDesignMetadataFilename })) {
-      diagnostic::Diagnostic failure;
+      diagnostic::Diagnostic failure {};
       failure.severity = diagnostic::Severity::error;
       failure.code = std::string { kIoCode };
       failure.message = "invalid design metadata supplied for publication";
@@ -1326,7 +1326,7 @@ bool publish_design(
   const auto canonical = serialize_design_metadata(metadata);
   if (!deserialize_design_metadata(
           canonical, std::string{kDesignMetadataFilename}, validation)) {
-    diagnostic::Diagnostic failure;
+    diagnostic::Diagnostic failure {};
     failure.severity = diagnostic::Severity::error;
     failure.code = std::string{kIoCode};
     failure.message = "invalid design metadata supplied for publication";

@@ -5,6 +5,7 @@
 #include "fsim/support/path.hpp"
 #include "fsim/support/payload_checksum.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -518,9 +519,10 @@ namespace {
 
 } // namespace
 
-bool workspace_error(diagnostic::Engine& diagnostics, std::string message)
+bool workspace_error(diagnostic::Engine& diagnostics, std::string message,
+    const std::source_location where)
 {
-    diagnostics.error("FSIM-WS-001", std::move(message));
+    diagnostics.error("FSIM-WS-001", std::move(message), {}, where);
     return false;
 }
 
@@ -679,6 +681,59 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
         }
     }
     return true;
+}
+
+void narrow_to_referenced_objects(WorkspaceCatalogs& catalogs,
+    const CompileReferences& references, const std::string_view work_library)
+{
+    const ProviderIndex providers { catalogs };
+    const std::vector<std::string> names { references.names.begin(),
+        references.names.end() };
+    std::unordered_set<const workspace::ArtifactRecord*> selected;
+    std::vector<const workspace::ArtifactRecord*> pending;
+    const auto select = [&](const workspace::ArtifactRecord* artifact) {
+        if (artifact != nullptr && selected.insert(artifact).second) {
+            pending.push_back(artifact);
+        }
+    };
+    std::unordered_set<std::string_view> queried;
+    for (const auto& catalog : catalogs) {
+        const auto& library = catalog.location.name;
+        const bool whole = references.whole_libraries.contains(
+                               support::ascii_lower(library))
+            || (library == work_library
+                && references.whole_libraries.contains("work"));
+        if (whole) {
+            for (const auto& artifact : catalog.artifacts) {
+                select(&artifact);
+            }
+            continue;
+        }
+        if (references.libraries_by_name && library != work_library
+            && !references.names.contains(support::ascii_lower(library))) {
+            continue;
+        }
+        // units_named covers every catalog of the library at once.
+        if (!queried.insert(library).second) {
+            continue;
+        }
+        for (const auto& candidate : providers.units_named(library, names)) {
+            select(candidate.artifact);
+        }
+    }
+    while (!pending.empty()) {
+        const auto* artifact = pending.back();
+        pending.pop_back();
+        for (const auto& dependency : artifact->dependencies) {
+            select(providers.provider(dependency));
+        }
+    }
+    for (auto& catalog : catalogs) {
+        std::erase_if(catalog.artifacts, [&](const workspace::ArtifactRecord& artifact) {
+            return artifact.kind == workspace::ArtifactKind::Hdl
+                && !selected.contains(&artifact);
+        });
+    }
 }
 
 std::string workspace_bindings_digest(const std::span<const project::Binding> bindings)

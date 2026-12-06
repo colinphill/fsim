@@ -467,20 +467,20 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
                     touch_container(container, !op.nonblocking);
                     return true;
                 } else if constexpr (std::is_same_v<T, ReadSignal>) {
-                    touch_signal(op.signal, false);
+                    touch_signal(op.signal.id(), false);
                     return true;
                 } else if constexpr (std::is_same_v<T, WriteBlocking>
                     || std::is_same_v<T, WriteBlockingSlice>
                     || std::is_same_v<T, WriteBlockingDynamicSlice>
                     || std::is_same_v<T, WriteBlockingDynamicPartSlice>) {
-                    touch_signal(op.signal, true);
+                    touch_signal(op.signal.id(), true);
                     return true;
                 } else if constexpr (std::is_same_v<T, WriteUpdate>
                     || std::is_same_v<T, WriteUpdateSlice>
                     || std::is_same_v<T, WriteUpdateDynamicSlice>
                     || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
                     if (op.domain != SignalUpdateDomain::systemverilog_nba) {
-                        touch_signal(op.signal, true);
+                        touch_signal(op.signal.id(), true);
                     }
                     return true;
                 } else {

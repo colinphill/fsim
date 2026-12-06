@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,7 +88,18 @@ struct Diagnostic {
   std::string message;
   SourceSpan span{};
   std::vector<Note> notes;
+  /// The fsim source line that made the diagnostic: the default member
+  /// initializer names the aggregate initialization (the emit site); the
+  /// Engine API and forwarding helpers pass their caller's line instead.
+  /// Rendered by print_text/print_json only with FSIM_DIAGNOSTIC_ORIGIN=1.
+  std::source_location origin{std::source_location::current()};
 };
+
+/// Whether FSIM_DIAGNOSTIC_ORIGIN asks for each diagnostic's fsim source line.
+[[nodiscard]] bool origin_notes_enabled() noexcept;
+
+/// "src/<file>:<line> (<function>)" for a diagnostic origin.
+[[nodiscard]] std::string origin_text(const std::source_location& origin);
 
 [[nodiscard]] std::string_view to_string(Severity severity) noexcept;
 
@@ -100,10 +112,14 @@ class Engine {
   /// Observe newly reported diagnostics without changing their stored form.
   void set_report_observer(ReportObserver observer);
 
-  void note(std::string code, std::string message, SourceSpan span = {});
-  void warning(std::string code, std::string message, SourceSpan span = {});
-  void error(std::string code, std::string message, SourceSpan span = {});
-  void fatal(std::string code, std::string message, SourceSpan span = {});
+  void note(std::string code, std::string message, SourceSpan span = {},
+      std::source_location where = std::source_location::current());
+  void warning(std::string code, std::string message, SourceSpan span = {},
+      std::source_location where = std::source_location::current());
+  void error(std::string code, std::string message, SourceSpan span = {},
+      std::source_location where = std::source_location::current());
+  void fatal(std::string code, std::string message, SourceSpan span = {},
+      std::source_location where = std::source_location::current());
 
   [[nodiscard]] bool has_error() const noexcept;
   [[nodiscard]] bool empty() const noexcept { return diagnostics_.empty(); }

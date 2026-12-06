@@ -2572,8 +2572,8 @@ VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
     const VitalTimingCheck& operation) {
   VitalTimingCheckInputs inputs;
   const auto reference_signal =
-      operation.reference_signal.value_or(operation.test_signal);
-  const auto& test_value = get_signal(operation.test_signal).initial_value;
+      operation.reference_signal.value_or(operation.test_signal).id();
+  const auto& test_value = get_signal(operation.test_signal.id()).initial_value;
   inputs.test = test_value.get_logic9(operation.test_offset);
   if (operation.test_width > 1U) {
     // Leftmost first; the leftmost element is the most significant.
@@ -2600,7 +2600,7 @@ VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
     }
     return history->last_event;
   };
-  inputs.test_stamp = stamp(operation.test_signal, operation.test_selection);
+  inputs.test_stamp = stamp(operation.test_signal.id(), operation.test_selection);
   inputs.reference_stamp = stamp(reference_signal,
       operation.reference_signal ? operation.reference_selection
                                  : operation.test_selection);
@@ -2609,7 +2609,7 @@ VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
     // Signal1'LAST_VALUE and Signal2'LAST_VALUE: of the element an element
     // actual selects, else of the scalar signal.
     inputs.test_last_value = signal_last_value_attribute(
-        operation.test_signal, operation.test_selection)
+        operation.test_signal.id(), operation.test_selection)
             .get_logic9(operation.test_selection ? 0U : operation.test_offset);
     inputs.reference_last_value = signal_last_value_attribute(
         reference_signal, operation.reference_selection)
@@ -2618,12 +2618,12 @@ VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
                     : operation.reference_offset);
   }
   if (operation.trigger_signal) {
-    inputs.trigger = get_signal(*operation.trigger_signal)
+    inputs.trigger = get_signal(operation.trigger_signal->id())
         .initial_value.get_logic9(operation.trigger_selection
                 ? operation.trigger_selection->offset
                 : 0U);
     inputs.trigger_stamp
-        = stamp(*operation.trigger_signal, operation.trigger_selection);
+        = stamp(operation.trigger_signal->id(), operation.trigger_selection);
   }
   return inputs;
 }
@@ -2656,7 +2656,7 @@ Logic9 Interpreter::Impl::execute_vital_timing_check(
   if (step.trigger_value) {
     // A transport transaction of the process's driver of Trigger (or of
     // its element): it deletes the driver's later transactions.
-    schedule_projected_waveform(process, *operation.trigger_signal,
+    schedule_projected_waveform(process, operation.trigger_signal->id(),
         std::vector<ProjectedWaveformValue> {
             { vital_scalar(*step.trigger_value), step.trigger_delay } },
         operation.trigger_selection
@@ -3892,7 +3892,7 @@ Interpreter::Impl::vital_wire_source_delays(const VitalDelay& operation) {
   };
   std::vector<const VitalWireSource*> changed;
   for (const auto& wire_source : operation.wire->wire_sources) {
-    if (event(wire_source.shadow)) changed.push_back(&wire_source);
+    if (event(wire_source.shadow.id())) changed.push_back(&wire_source);
   }
   if (changed.empty()) {
     for (const auto& wire_source : operation.wire->wire_sources) {
@@ -3947,10 +3947,10 @@ void Interpreter::Impl::apply_vital_delay_step(
       waveform.push_back({vital_scalar(value), delay});
     }
     schedule_projected_waveform(
-        process, operation.output, waveform, scheduled.element,
+        process, operation.output.id(), waveform, scheduled.element,
         scheduled.rejection, scheduled.mode);
     if (step.to_mirrors) {
-      for (const auto mirror : operation.wire->mirrors) {
+      for (const auto mirror : signal_ids(operation.wire->mirrors)) {
         schedule_projected_waveform(
             process, mirror, waveform, scheduled.element,
             scheduled.rejection, scheduled.mode);

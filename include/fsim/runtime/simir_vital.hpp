@@ -58,11 +58,11 @@ enum class VitalTimingCheckKind : std::uint8_t {
 struct VitalTimingCheck {
   RegisterId destination{};
   VitalTimingCheckKind kind{VitalTimingCheckKind::setup_hold};
-  SignalId test_signal{};
+  SignalRef test_signal{};
   std::uint32_t test_offset{};
-  std::optional<SignalId> reference_signal;
+  std::optional<SignalRef> reference_signal;
   std::uint32_t reference_offset{};
-  std::optional<SignalId> trigger_signal;
+  std::optional<SignalRef> trigger_signal;
   /// An element actual of a signal formal (`TestSignal => s(1)`, IEEE
   /// 1076.4-2000 6.4; a static name, IEEE 1076-2008 6.5.7.1): the element
   /// of the signal the check sees. Its events are that element's (the
@@ -226,7 +226,7 @@ struct VitalPrimitiveCall {
 /// (VitalDelayType, 01 or 01Z; the slots past the delay type's are zero), in
 /// simulation ticks.
 struct VitalWireSource {
-  SignalId shadow{};
+  SignalRef shadow{};
   std::array<SimulationTick, 6> delays{};
 };
 
@@ -244,7 +244,7 @@ struct VitalWireCall {
   std::vector<VitalWireSource> wire_sources;
   /// Signals that every assignment of `output` also assigns, so that a
   /// source's shadow follows what the source drives (the dual write).
-  std::vector<SignalId> mirrors;
+  std::vector<SignalRef> mirrors;
   /// A VitalWireDelay call that is one expansion of a generate over a bus
   /// (`VitalWireDelay(A_ipd(i), A(i), tipd_A(i))`, IEEE 1076.4-2000 6.4.1):
   /// the element of `output` (and of every mirror) that the call assigns, the
@@ -305,7 +305,7 @@ private:
 struct VitalDelay {
   VitalDelayKind kind{VitalDelayKind::signal};
   VitalDelayShape shape{VitalDelayShape::single};
-  SignalId output{};
+  SignalRef output{};
   RegisterId source{};
   std::optional<RegisterId> glitch_data;
   std::vector<VitalPathCandidate> paths;

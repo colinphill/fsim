@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/support/trace.hpp"
+#include "fsim/support/trace_capture.hpp"
 
 #include "fsim/support/environment.hpp"
 #include "fsim/support/native_filesystem.hpp"
@@ -40,6 +41,33 @@ public:
     void write(const std::string& line)
     {
         const std::scoped_lock lock { mutex_ };
+        if (capturing_) {
+            captured_ += line;
+            return;
+        }
+        emit(line);
+    }
+
+    void begin_capture()
+    {
+        const std::scoped_lock lock { mutex_ };
+        capturing_ = true;
+        captured_.clear();
+    }
+
+    void end_capture(const bool write)
+    {
+        const std::scoped_lock lock { mutex_ };
+        capturing_ = false;
+        if (write && !captured_.empty()) {
+            emit(captured_);
+        }
+        captured_.clear();
+    }
+
+private:
+    void emit(const std::string& line)
+    {
         if (!opened_) {
             open();
         }
@@ -52,7 +80,6 @@ public:
         std::fflush(stderr);
     }
 
-private:
     void open()
     {
         opened_ = true;
@@ -73,6 +100,8 @@ private:
     std::mutex mutex_;
     std::ofstream file_;
     bool opened_ { };
+    bool capturing_ { };
+    std::string captured_;
 };
 
 [[nodiscard]] TraceSink& sink()
@@ -182,6 +211,26 @@ void trace(const TraceChannel channel, const TraceLocation& location,
     }
     line += '\n';
     sink().write(line);
+}
+
+TraceCapture::TraceCapture()
+{
+    sink().begin_capture();
+}
+
+TraceCapture::~TraceCapture()
+{
+    if (active_) {
+        sink().end_capture(false);
+    }
+}
+
+void TraceCapture::commit()
+{
+    if (active_) {
+        active_ = false;
+        sink().end_capture(true);
+    }
 }
 
 void trace(const TraceChannel channel, const std::string_view message)

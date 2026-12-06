@@ -136,7 +136,7 @@ Capture run_once(
                 const auto writes =
                     [&](const auto* value) {
                         return value != nullptr
-                            && value->signal == *resolved_signal;
+                            && value->signal.id() == *resolved_signal;
                     };
                 return writes(fsim::runtime::simir::operation_get_if<
                            fsim::runtime::simir::WriteBlocking>(
@@ -742,7 +742,7 @@ DynamicProjectedCapture run_dynamic_projected_sharing(
             ++capture.dynamic_projected_slices;
             capture.target_width = std::max(
                 capture.target_width,
-                project->design.signals().at(projected->signal).width);
+                project->design.signals().at(projected->signal.id()).width);
             std::size_t mode_index { };
             if (projected->mode
                 == fsim::runtime::simir::ProjectedDelayMode::transport) {
@@ -755,7 +755,7 @@ DynamicProjectedCapture run_dynamic_projected_sharing(
                 assert(false);
             }
             ++capture.operation_modes[mode_index];
-            capture.result_signals[mode_index].push_back(projected->signal);
+            capture.result_signals[mode_index].push_back(projected->signal.id());
         }
     }
     assert(capture.dynamic_projected_slices == 140U);
@@ -1391,16 +1391,16 @@ end architecture;
                 if (const auto* last
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::SignalLastValue>(&operation)) {
-                    assert(last->signal < project->design.signals().size());
-                    assert(project->design.signals()[last->signal].width > 64U);
+                    assert(last->signal.id() < project->design.signals().size());
+                    assert(project->design.signals()[last->signal.id()].width > 64U);
                     ++last_value_count;
                 }
                 if (const auto* driving
                     = fsim::runtime::simir::operation_get_if<
                         fsim::runtime::simir::SignalDrivingValue>(&operation)) {
-                    assert(driving->signal < project->design.signals().size());
+                    assert(driving->signal.id() < project->design.signals().size());
                     assert(
-                        project->design.signals()[driving->signal].width > 64U);
+                        project->design.signals()[driving->signal.id()].width > 64U);
                     ++driving_value_count;
                 }
             }

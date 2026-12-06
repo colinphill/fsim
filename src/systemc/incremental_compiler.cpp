@@ -17,6 +17,7 @@
 #include "fsim/systemc/plugin_compiler.hpp"
 #include "fsim/systemc/scv.hpp"
 
+#include <source_location>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -53,13 +54,15 @@ namespace {
         diagnostic::Engine& diagnostics,
         const std::string_view code,
         std::string message,
-        const std::filesystem::path& path = { })
+        const std::filesystem::path& path = { },
+        const std::source_location where = std::source_location::current())
     {
         diagnostic::SourceSpan span;
         span.path = support::path_to_utf8(path);
         span.begin = { 1, 1, 0 };
         span.end = span.begin;
-        diagnostics.error(std::string { code }, std::move(message), std::move(span));
+        diagnostics.error(std::string { code }, std::move(message), std::move(span),
+            where);
     }
 
     std::string target_identity()
@@ -327,7 +330,7 @@ namespace {
             && process.exit_code == 0) {
             return true;
         }
-        diagnostic::Diagnostic diagnostic;
+        diagnostic::Diagnostic diagnostic {};
         diagnostic.severity = diagnostic::Severity::error;
         diagnostic.code = std::string { code };
         diagnostic.message = !process.started

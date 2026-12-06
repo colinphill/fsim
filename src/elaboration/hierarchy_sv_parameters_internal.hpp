@@ -16,6 +16,11 @@ namespace fsim::elaboration::hierarchy_sv_parameters_detail {
 [[nodiscard]] std::string compiled_systemverilog_integral_identity(
     const semantic::sv::Declaration& declaration,
     std::string_view display);
+// `form` is what `display` encodes on entry and what the result encodes on
+// return (a constant identity: SpecializedHirActualForm::value).
+[[nodiscard]] std::string compiled_systemverilog_integral_identity(
+    const semantic::sv::Declaration& declaration,
+    std::string_view display, semantic::SpecializedHirActualForm& form);
 
 // Whether a parameter actual cannot be assigned to its formal (IEEE
 // 1800-2017 6.16): a `string` formal needs a string value, and a value of
