@@ -4887,6 +4887,9 @@ provided_type_of_stored_identity(
                     // NUMERIC_BIT): its vectors are the builtin vector
                     // metadata, its UNSIGNED/SIGNED packed vectors, its
                     // STD_ULOGIC a Logic9 scalar (IEEE 1076-2019 16.7).
+                    // The mark's declaration is its typed identity (as a
+                    // source type's, below).
+                    result.hir_type = subtype.type_mark.target.value();
                     builtin_identity
                         = semantic::vhdl_native_builtin_type(*native_entry);
                     result.domain = native_domain == semantic::VhdlNativeDomain::bit2
