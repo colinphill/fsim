@@ -651,8 +651,10 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         || (frame.function && !frame.type.automatic)) {
         return refuse("callable kind");
     }
-    if (frame.callee_unit != nullptr || frame.class_receiver
-        || frame.class_specialization || !frame.interface_receiver.empty()) {
+    // (A class method's object is its receiver register, an argument of
+    // the program: hir_shared_frame_interface.)
+    if (frame.callee_unit != nullptr || frame.class_specialization
+        || !frame.interface_receiver.empty()) {
         return refuse("receiver");
     }
     // A method frame's key names every private variable storage of its
@@ -720,7 +722,7 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     }
     const auto unit = scopes[frame.scope.value()].unit;
     if (!unit.valid() || unit.value() >= semantics.units().size()) {
-        return refuse("unit");
+        return refuse("unit id");
     }
     const auto& declaring_unit = semantics.units()[unit.value()];
     // The frame's key with each signal actual named by its shape: calls
@@ -789,11 +791,15 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     CallableKey key;
     if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
             || declaring_unit.kind
-                == semantic::UnitKind::systemverilog_package)
+                == semantic::UnitKind::systemverilog_package
+            || declaring_unit.kind
+                == semantic::UnitKind::systemverilog_compilation_unit)
         && specialized_hir_unit_->unit() != unit) {
-        // Declared in a package, where its body names only the package's
+        // Declared in a package or in a compilation unit's scope (a class
+        // method too), where its body names only that scope's
         // declarations and those it uses, not a process's or an
-        // instance's (IEEE 1076-2008 4.7, 12.1; IEEE 1800-2023 26.3).
+        // instance's (IEEE 1076-2008 4.7, 12.1; IEEE 1800-2023 3.12.1,
+        // 26.3).
         key.add(CallableKey::Part::package_body);
         key.append(memo);
     } else if ((declaring_unit.language == semantic::Language::verilog
@@ -809,7 +815,9 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         key.append(memo);
         key.add(CallableKey::Part::occurrence, occurrence_->value());
     } else {
-        return refuse("unit");
+        return refuse("unit kind "
+            + std::to_string(static_cast<int>(declaring_unit.kind))
+            + (specialized_hir_unit_->unit() == unit ? " own" : " other"));
     }
     key.add(CallableKey::Part::language, static_cast<int>(language_));
     if (windows) {
@@ -968,6 +976,12 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
     if (frame.vhdl_protected_receiver) {
         interface.push_back({ SubprogramRegisterKind::packed, false, 0U,
             *frame.vhdl_protected_receiver });
+    }
+    // The handle of the class object a method runs on (`this`, IEEE
+    // 1800-2023 8.11).
+    if (frame.class_receiver) {
+        interface.push_back({ SubprogramRegisterKind::packed, false, 0U,
+            *frame.class_receiver });
     }
     // The run-time index range of each STRING formal (4.2.2.2), in formal
     // order; a LINE formal's handle names the process's own LINE heap.
@@ -1378,6 +1392,10 @@ Lowerer::lower_hir_shared_subprogram(
         adopted.vhdl_protected_receiver = adopt(
             SubprogramRegisterKind::packed, *frame.vhdl_protected_receiver);
     }
+    if (frame.class_receiver) {
+        adopted.class_receiver
+            = adopt(SubprogramRegisterKind::packed, *frame.class_receiver);
+    }
     // The body's copy of the access value is the program's own.
     adopted.vhdl_protected_index.reset();
     // A LINE formal's view and bounds are the program's interface
@@ -1764,11 +1782,30 @@ Lowerer::lower_hir_shared_subprogram(
                         || std::is_same_v<T, SignalActive>
                         || std::is_same_v<T, SignalLastActive>
                         || std::is_same_v<T, ReadSimulationTime>;
+                } else if constexpr (operation_group_contains_v<T,
+                                         ClassOperationGroup>) {
+                    // A class object's properties (and a class's static
+                    // ones) are the design's, reached through a handle
+                    // (IEEE 1800-2023 8.4, 8.9): the same update whichever
+                    // process runs the program. An allocation draws the
+                    // object's seed from the calling thread (18.14.1) and a
+                    // method call may block or name the calling process.
+                    return std::is_same_v<T, ClassPropertyRead>
+                        || std::is_same_v<T, ClassPropertyWrite>
+                        || std::is_same_v<T, ClassPropertyContainerRead>
+                        || std::is_same_v<T, ClassPropertyContainerWrite>
+                        || std::is_same_v<T, ClassStaticPropertyRead>
+                        || std::is_same_v<T, ClassStaticPropertyWrite>;
+                } else if constexpr (std::is_same_v<T, SvaOperation>) {
+                    // Its site (an assertion control site, a monitor) is a
+                    // number in the lowering process's tables
+                    // (lower_assertion_control_read): the program's own
+                    // numbering names nothing of the invoking process
+                    // (IEEE 1800-2023 20.11 controls, 16.14 monitors).
+                    return false;
                 } else {
                     return !operation_group_contains_v<T,
                                SchedulingOperationGroup>
-                        && !operation_group_contains_v<T,
-                            ClassOperationGroup>
                         && !std::is_same_v<T, Pause>
                         && !std::is_same_v<T, Stop>
                         && !std::is_same_v<T, WriteStringObject>

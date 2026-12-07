@@ -3192,12 +3192,15 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         ProcessId process;
         bool active;
         bool returned;
+        std::uint32_t member;
+        std::uint64_t* random { };
         bool restored { };
         void restore()
         {
             if (std::exchange(restored, true)) {
                 return;
             }
+            kernel.random_states_[member] = random;
             kernel.live_activations_.pop_back();
             --kernel.subprogram_depth_;
             kernel.subprogram_returned_ = returned;
@@ -3209,11 +3212,17 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         }
         ~Activation() { restore(); }
     } activation { *this, callee, saved, callee.process, callee.subprogram_active,
-        subprogram_returned_ };
+        subprogram_returned_, callee_index,
+        random_state_table()[callee_index] };
     live_activations_.push_back(
         { callee_index, nullptr, saved ? &*saved : nullptr });
     ++subprogram_depth_;
     callee.process = caller.process;
+    // Its random draws ($urandom, an object's seed) advance the invoking
+    // thread's stream (IEEE 1800-2023 18.13, 18.14): the caller's live one
+    // (a process's, or a running fork child's), as the program runs in the
+    // invoking thread.
+    random_states_[callee_index] = random_states_[caller_index];
     callee.subprogram_active = true;
     // Each activation starts on the compiled body: its registers are the
     // copies (a deoptimization in an earlier one moved nothing it keeps),
@@ -3561,6 +3570,21 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     const auto outer_process = callee.process;
     const bool outer_active = callee.subprogram_active;
     const bool outer_returned = subprogram_returned_;
+    // Its random draws advance the stream of the thread waiting at the
+    // outermost invocation (IEEE 1800-2023 18.14): its process's, or a fork
+    // child's, kept here while the activation runs (threads_ may grow).
+    auto* const outer_random = random_state_table()[record.callee_member];
+    auto waiting = record.caller_thread;
+    while (waiting != no_slot && threads_[waiting].parked_activation != no_slot) {
+        waiting = parked_activations_[threads_[waiting].parked_activation]->caller_thread;
+    }
+    const bool waiting_child = waiting != no_slot && threads_[waiting].parent != no_slot;
+    const auto waiting_generation = waiting != no_slot ? threads_[waiting].generation : 0U;
+    std::uint64_t child_stream = waiting_child ? threads_[waiting].random_state : 0U;
+    random_states_[record.callee_member] = waiting_child ? &child_stream
+        : waiting != no_slot
+        ? &impl_.get_process(members_[threads_[waiting].member].process).cold().random_state
+        : outer_random;
     load_activation(callee, record.state);
     callee.process = record.process;
     callee.subprogram_active = true;
@@ -3582,6 +3606,10 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     live_activations_.push_back(
         { record.callee_member, nullptr, outer ? &*outer : nullptr });
     const auto restore = [&] {
+        random_states_[record.callee_member] = outer_random;
+        if (waiting_child && threads_[waiting].generation == waiting_generation) {
+            threads_[waiting].random_state = child_stream;
+        }
         live_activations_ = std::move(interrupted);
         if (outer) {
             load_activation(callee, *outer);

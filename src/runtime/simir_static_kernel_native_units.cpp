@@ -787,6 +787,21 @@ void Interpreter::Impl::StaticKernel::build_hosted_tiers()
     std::vector<StaticKernelTemplate> code;
     std::vector<OperationTier*> tier_of;
     std::unordered_set<OperationTier*> queued;
+    std::vector<std::uint8_t> reached(impl_.subprograms.size(), 0U);
+    std::vector<SubprogramId> pending;
+    const auto reach = [&](const OperationList& operations) {
+        Operation expanded;
+        for (std::size_t at = 0U; at < operations.size(); ++at) {
+            if (const auto* invoke = operation_get_if<InvokeSubprogram>(
+                    &operations.expanded_ref(at, expanded));
+                invoke != nullptr && invoke->callee < reached.size()
+                && impl_.subprograms[invoke->callee]
+                && reached[invoke->callee] == 0U) {
+                reached[invoke->callee] = 1U;
+                pending.push_back(invoke->callee);
+            }
+        }
+    };
     for (ProcessId id = 0U; id < impl_.static_kernel_hosted_process.size(); ++id) {
         if (impl_.static_kernel_hosted_process[id] == 0U) {
             continue;
@@ -804,6 +819,24 @@ void Interpreter::Impl::StaticKernel::build_hosted_tiers()
             code.push_back(operation_template(tier));
             tier_of.push_back(&tier);
         }
+        reach(operations);
+    }
+    // A hosted process runs a subprogram program it invokes in that
+    // program's tier (run_hosted_tier: gate BF P1): every program a hosted
+    // process may reach, through the programs it invokes.
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        const auto& operations = impl_.subprograms[id]->operations;
+        if (operations.size() == 0U) {
+            continue;
+        }
+        auto& tier = hosted_tier_slot(operations);
+        if (tier.entry == nullptr && queued.insert(&tier).second) {
+            code.push_back(operation_template(tier));
+            tier_of.push_back(&tier);
+        }
+        reach(operations);
     }
     if (!code.empty()) {
         const auto compiled = codegen_->compile(code, native_helpers_);

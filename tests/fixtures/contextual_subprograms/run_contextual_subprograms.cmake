@@ -48,6 +48,11 @@
 # window registers (REPLAN R4 static link; key part 40 names each enclosing
 # frame's key, budget 0; values: nvc 1.23.1 and Vivado xsim 2025.2.1;
 # the kernel binds a window per invocation of a nested program, 38 in all),
+# three for the methods of a compilation-unit class called from three
+# instances (the object handle an argument; key part 34; values: Vivado
+# xsim 2025.2.1),
+# one for a module function drawing $urandom from two processes (each
+# call advances the invoking process's stream, IEEE 1800-2023 18.14),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -135,6 +140,8 @@ set(cases
   "nested_static_link|nested_static_link.vhd|work.nested_static_link|--standard,2008|ctx p1depth=60,ctx p1inner=34,ctx p1outer=15,ctx p1reca=6,ctx p1recb=15,ctx p1sum=15,ctx p1text=994,ctx p1total=15,ctx p2depth=10,ctx p2inner=52,ctx p2outer=23,ctx p2reca=10,ctx p2recb=35,ctx p2sum=35,ctx p2text=1014,ctx p2total=35|6|40|window_activations=38&deopts=0|b0"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
+  "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"
+  "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
 
 foreach(entry IN LISTS cases)
@@ -189,7 +196,9 @@ foreach(entry IN LISTS cases)
     if(share)
       set(shared 0)
       foreach(program IN LISTS elaborate_programs)
-        if(program MATCHES "\\|${key_part}:")
+        # (A part with no value, such as the package body's, ends at the
+        # next '|'.)
+        if(program MATCHES "\\|${key_part}[|:]")
           math(EXPR shared "${shared} + 1")
         endif()
       endforeach()

@@ -14300,10 +14300,9 @@ Lowerer::lower_hir_class_callable_invocation(
     }
     // A task or function body every caller with this frame key lowers
     // alike runs as the design's subprogram program (gate BF P1, REPLAN
-    // R3); a method call keeps its receiver's body.
-    const auto shared = receiver
-        ? std::nullopt
-        : hir_shared_subprogram(frame_index);
+    // R3); a class method's too, the object it runs on an argument (a
+    // class handle, IEEE 1800-2023 8.4, 8.11: REPLAN R4).
+    const auto shared = hir_shared_subprogram(frame_index);
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
