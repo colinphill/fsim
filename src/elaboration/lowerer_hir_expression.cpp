@@ -4137,10 +4137,10 @@ Lowerer::hir_vhdl_implicit_state_attribute(
         || (attribute->kind != HirVhdlSignalAttributeKind::stable
             && attribute->kind != HirVhdlSignalAttributeKind::quiet)
         || attribute->implicit_prefix || attribute->delayed_prefix
-        || attribute->signal >= design_.signal_info_.size()
+        || hir_signal_info_id(attribute->signal) >= design_.signal_info_.size()
         || (attribute->selection
             && attribute->selection->width
-                < design_.signal_info_[attribute->signal].width)) {
+                < design_.signal_info_[hir_signal_info_id(attribute->signal)].width)) {
         return std::nullopt;
     }
     return attribute;
@@ -4280,7 +4280,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_state_signal(
     const HirVhdlSignalAttributeProfile& attribute,
     const frontend::SourceSpan span)
 {
-    return vhdl_implicit_signal_attribute(attribute.signal,
+    return vhdl_implicit_signal_attribute(*hir_identity_signal(attribute.signal, "implicit signal"),
         attribute.kind == HirVhdlSignalAttributeKind::stable ? "stable"
                                                               : "quiet",
         attribute.duration, span);
@@ -4634,11 +4634,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     // An attribute of S'DELAYED(T) reads the implicit signal.
     if (attribute->delayed_prefix) {
         const auto delayed = vhdl_implicit_signal_attribute(
-            attribute->signal, "delayed", *attribute->delayed_prefix, span);
+            *hir_identity_signal(attribute->signal, "implicit signal"), "delayed", *attribute->delayed_prefix, span);
         if (!delayed) {
             return std::nullopt;
         }
-        attribute->signal = *delayed;
+        attribute->signal = SignalRef::direct(*delayed);
     }
     if (attribute->kind == HirVhdlSignalAttributeKind::driving
         || attribute->kind
@@ -4763,7 +4763,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             if (binding.kind != HirRuntimeBindingKind::signal
                 || !binding.signal
                 || hir_identity_signal(binding.signal, "signal attribute")
-                    != std::optional { attribute->signal }
+                    != hir_identity_signal(attribute->signal, "signal attribute")
                 || binding.declaration != declaration) {
                 return std::nullopt;
             }
@@ -4978,8 +4978,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     const bool signed_value = (attribute->kind
                 == HirVhdlSignalAttributeKind::delayed
             || attribute->kind == HirVhdlSignalAttributeKind::last_value)
-        && attribute->signal < design_.signal_info_.size()
-        && design_.signal_info_[attribute->signal].is_signed;
+        && hir_signal_info_id(attribute->signal) < design_.signal_info_.size()
+        && design_.signal_info_[hir_signal_info_id(attribute->signal)].is_signed;
     const auto resize = [&](const RegisterId value) {
         return register_width(value) == result_width
             ? value
@@ -4997,7 +4997,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     const auto read_derived = [&](const std::string_view name)
         -> std::optional<RegisterId> {
         const auto derived = vhdl_implicit_signal_attribute(
-            attribute->signal, name, attribute->duration, span,
+            *hir_identity_signal(attribute->signal, "implicit signal"), name, attribute->duration, span,
             name == "transaction" ? attribute->selection : std::nullopt);
         if (!derived) {
             return std::nullopt;
@@ -5022,7 +5022,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             == HirVhdlSignalAttributeKind::stable;
         if (attribute->duration != 0U) {
             const auto derived = vhdl_implicit_signal_attribute(
-                attribute->signal, stable ? "stable" : "quiet",
+                *hir_identity_signal(attribute->signal, "implicit signal"), stable ? "stable" : "quiet",
                 attribute->duration, span);
             if (!derived) {
                 return std::nullopt;
@@ -5038,12 +5038,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         // differs from the previous cycle, which the settle signal (toggled
         // one delta after each event or transaction) reports.
         // The implicit signal itself is created with its settle signal.
-        if (!vhdl_implicit_signal_attribute(attribute->signal,
+        if (!vhdl_implicit_signal_attribute(*hir_identity_signal(attribute->signal, "implicit signal"),
                 stable ? "stable" : "quiet", 0U, span)) {
             return std::nullopt;
         }
         const auto settle = vhdl_implicit_signal_attribute(
-            attribute->signal, stable ? "stable_settle" : "quiet_settle",
+            *hir_identity_signal(attribute->signal, "implicit signal"), stable ? "stable_settle" : "quiet_settle",
             0U, span);
         if (!settle) {
             return std::nullopt;
@@ -5051,11 +5051,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto current = allocate_register(
             1U, frontend::ValueDomain::Boolean);
         if (stable) {
-            SignalEvent operation { current, SignalRef::direct(attribute->signal) };
+            SignalEvent operation { current, attribute->signal };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         } else {
-            SignalActive operation { current, SignalRef::direct(attribute->signal) };
+            SignalActive operation { current, attribute->signal };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         }
@@ -5072,24 +5072,24 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::event: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalEvent operation { destination, SignalRef::direct(attribute->signal) };
+        SignalEvent operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         if (attribute->element && !runtime_selection) {
             const auto changed = lower_hir_vhdl_element_event(
-                *attribute->element, attribute->signal, destination, span);
+                *attribute->element, *hir_identity_signal(attribute->signal, "element event"), destination, span);
             return changed ? std::optional { resize(*changed) }
                            : std::nullopt;
         }
         return resize(destination);
     }
     case HirVhdlSignalAttributeKind::last_value: {
-        record_implicit_signal_dependency(attribute->signal);
+        record_implicit_signal_dependency(attribute->signal, 0U, 0U);
         if (runtime_selection) {
             const auto destination = allocate_register(
                 attribute->width, attribute->domain);
             SignalLastValue operation {
-                destination, SignalRef::direct(attribute->signal)
+                destination, attribute->signal
             };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
@@ -5114,7 +5114,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
                 offset != 0U; offset -= *element_width) {
                 const auto element = allocate_register(
                     *element_width, attribute->storage_domain);
-                SignalLastValue operation { element, SignalRef::direct(attribute->signal) };
+                SignalLastValue operation { element, attribute->signal };
                 operation.selection = runtime::simir::SignalSelection {
                     static_cast<std::uint32_t>(offset - *element_width),
                     static_cast<std::uint32_t>(*element_width),
@@ -5135,13 +5135,13 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto destination = allocate_register(
             attribute->storage_width, attribute->storage_domain);
         process_.operations.emplace_back(SignalLastValue {
-            destination, SignalRef::direct(attribute->signal) });
+            destination, attribute->signal });
         return select_signal_value(destination);
     }
     case HirVhdlSignalAttributeKind::last_event: {
         const auto destination = allocate_register(
             64U, frontend::ValueDomain::Bit2);
-        SignalLastEvent operation { destination, SignalRef::direct(attribute->signal) };
+        SignalLastEvent operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5149,7 +5149,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::last_active: {
         const auto destination = allocate_register(
             64U, frontend::ValueDomain::Bit2);
-        SignalLastActive operation { destination, SignalRef::direct(attribute->signal) };
+        SignalLastActive operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5157,7 +5157,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::driving: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalDriving operation { destination, SignalRef::direct(attribute->signal) };
+        SignalDriving operation { destination, SignalRef::direct(*hir_identity_signal(attribute->signal, "driving")) };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);
@@ -5167,7 +5167,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             const auto destination = allocate_register(
                 attribute->width, attribute->domain);
             SignalDrivingValue operation {
-                destination, SignalRef::direct(attribute->signal)
+                destination, SignalRef::direct(*hir_identity_signal(attribute->signal, "driving"))
             };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
@@ -5176,7 +5176,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         const auto destination = allocate_register(
             attribute->storage_width, attribute->storage_domain);
         process_.operations.emplace_back(SignalDrivingValue {
-            destination, SignalRef::direct(attribute->signal) });
+            destination, SignalRef::direct(*hir_identity_signal(attribute->signal, "driving")) });
         return select_signal_value(destination);
     }
     case HirVhdlSignalAttributeKind::stable:
@@ -5192,15 +5192,15 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             // The implicit signal is FALSE from the very cycle of the event
             // (or transaction) on S (IEEE 1076-2008 16.2.3, 14.7.3.4); its
             // driver only updates it one delta later.
-            record_implicit_signal_dependency(attribute->signal);
+            record_implicit_signal_dependency(attribute->signal, 0U, 0U);
             const auto changed = allocate_register(
                 1U, frontend::ValueDomain::Boolean);
             if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
-                SignalEvent operation { changed, SignalRef::direct(attribute->signal) };
+                SignalEvent operation { changed, attribute->signal };
                 operation.selection = runtime_selection;
                 process_.operations.emplace_back(std::move(operation));
             } else {
-                SignalActive operation { changed, SignalRef::direct(attribute->signal) };
+                SignalActive operation { changed, attribute->signal };
                 operation.selection = runtime_selection;
                 process_.operations.emplace_back(std::move(operation));
             }
@@ -5227,22 +5227,22 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         // S(i)'STABLE(0) and S(i)'QUIET(0) are FALSE only in the cycle of
         // an event or transaction on S(i) (IEEE 1076-2008 16.2.3); a settle
         // signal makes a waiter sensitive to their return to TRUE.
-        if (!vhdl_implicit_signal_attribute(attribute->signal,
+        if (!vhdl_implicit_signal_attribute(*hir_identity_signal(attribute->signal, "implicit signal"),
                 attribute->kind == HirVhdlSignalAttributeKind::stable
                     ? "stable"
                     : "quiet",
                 0U, span)) {
             return std::nullopt;
         }
-        record_implicit_signal_dependency(attribute->signal);
+        record_implicit_signal_dependency(attribute->signal, 0U, 0U);
         const auto changed = allocate_register(
             1U, frontend::ValueDomain::Boolean);
         if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
-            SignalEvent operation { changed, SignalRef::direct(attribute->signal) };
+            SignalEvent operation { changed, attribute->signal };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         } else {
-            SignalActive operation { changed, SignalRef::direct(attribute->signal) };
+            SignalActive operation { changed, attribute->signal };
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
         }
@@ -5255,7 +5255,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     case HirVhdlSignalAttributeKind::active: {
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Boolean);
-        SignalActive operation { destination, SignalRef::direct(attribute->signal) };
+        SignalActive operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
         return resize(destination);

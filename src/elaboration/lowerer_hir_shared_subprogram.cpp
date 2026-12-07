@@ -109,9 +109,12 @@ inline constexpr bool slot_signal_write_v
     || std::is_same_v<T, runtime::simir::WriteProjectedWaveformDynamicSlice>;
 
 // The first operation of a contextual program that holds a slot where the
-// engines do not resolve one: a signal read, an event test, a wait, a
-// signal assignment and an invocation's operands are bound per activation
-// (signal_of, the region graph's resolve). Nullopt when there is none.
+// engines do not resolve one: a signal read, the 'EVENT / 'ACTIVE /
+// 'LAST_VALUE / 'LAST_EVENT / 'LAST_ACTIVE queries (selected ranges
+// registered per binding at load), a wait, a signal assignment and an
+// invocation's operands are bound per activation (signal_of, the region
+// graph's resolve). 'DRIVING and 'DRIVING_VALUE name the process's driver
+// of a design signal: not resolved. Nullopt when there is none.
 std::optional<std::string> contextual_operation_slot(
     const runtime::simir::OperationList& operations)
 {
@@ -123,6 +126,10 @@ std::optional<std::string> contextual_operation_slot(
                 || std::is_same_v<Type, runtime::simir::InvokeSubprogram>
                 || std::is_same_v<Type, runtime::simir::WaitOn>
                 || std::is_same_v<Type, runtime::simir::SignalEvent>
+                || std::is_same_v<Type, runtime::simir::SignalActive>
+                || std::is_same_v<Type, runtime::simir::SignalLastValue>
+                || std::is_same_v<Type, runtime::simir::SignalLastEvent>
+                || std::is_same_v<Type, runtime::simir::SignalLastActive>
                 || slot_signal_write_v<Type>) {
                 return;
             } else if constexpr (

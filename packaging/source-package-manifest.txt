@@ -3497,12 +3497,14 @@ tests/fixtures/contextual_subprograms/count_ones.vhd
 tests/fixtures/contextual_subprograms/native_vector.vhd
 tests/fixtures/contextual_subprograms/out_formal.vhd
 tests/fixtures/contextual_subprograms/procedure_drivers.vhd
+tests/fixtures/contextual_subprograms/procedure_wait_on.vhd
 tests/fixtures/contextual_subprograms/procedure_waits.vhd
 tests/fixtures/contextual_subprograms/process_all_parts.vhd
 tests/fixtures/contextual_subprograms/ref_write.sv
 tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake
 tests/fixtures/contextual_subprograms/signal_parts.vhd
 tests/fixtures/contextual_subprograms/task_const_ref.sv
+tests/fixtures/contextual_subprograms/wait_on_parts_timed.vhd
 tests/fixtures/contextual_subprograms/wait_until_parts.vhd
 tests/fixtures/engine_config/run_engine_config.cmake
 tests/fixtures/engine_config/top.sv

@@ -7400,8 +7400,8 @@ bool Lowerer::hir_expression_signed(
         attribute
         && (attribute->kind == HirVhdlSignalAttributeKind::delayed
             || attribute->kind == HirVhdlSignalAttributeKind::last_value)) {
-        return attribute->signal < design_.signal_info_.size()
-            && design_.signal_info_[attribute->signal].is_signed;
+        return hir_signal_info_id(attribute->signal) < design_.signal_info_.size()
+            && design_.signal_info_[hir_signal_info_id(attribute->signal)].is_signed;
     }
     if (const auto selection
         = hir_vhdl_environment_call_path_member_selection(expression_id)) {
@@ -22431,7 +22431,9 @@ Lowerer::hir_vhdl_signal_attribute_profile(
     }
 
     HirVhdlSignalAttributeProfile result;
-    result.signal = *hir_identity_signal(binding->signal, "signal attribute");
+    // (A slot stays a slot: the uses that need a design signal take its
+    // identity, REPLAN R3.)
+    result.signal = *binding->signal;
     if (hir_attribute_is(source, Attribute::driving_value)) {
         result.signal_declaration = binding->declaration;
         result.driving_process_scope = hir_vhdl_current_process_scope();

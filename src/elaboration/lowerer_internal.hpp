@@ -4626,7 +4626,10 @@ private:
         HirVhdlSignalAttributeKind kind {
             HirVhdlSignalAttributeKind::event
         };
-        SignalId signal { };
+        // The signal S: a design signal, or a contextual program's slot
+        // (REPLAN R3); a use that needs a design signal takes its identity
+        // (hir_identity_signal), the attribute operations take it as is.
+        runtime::simir::SignalRef signal { };
         runtime::SimulationTick duration { };
         std::size_t width { };
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };

@@ -11,7 +11,7 @@
 # trace must show the shared programs: two for the VHDL procedure (x and y
 # share one shape, z has its own), four for the procedures driving their
 # signal formals, six for the procedures given record and array elements,
-# one for a procedure waiting on its formal (the wait cases also check that
+# three each for the procedures waiting on their formals (the wait cases also check that
 # a part of a signal is sensitive to its own events only, IEEE 1076-2008 10.2,
 # 11.3),
 # one for the SystemVerilog `const ref` function and one for
@@ -69,7 +69,9 @@ set(cases
   "procedure_drivers|procedure_drivers.vhd|work.tb|--standard,2008|ctx a=3232,ctx b=3322,ctx bus=2443|4|10"
   "signal_parts|signal_parts.vhd|work.tb|--standard,2008|ctx a1=232323,ctx a2=323222,ctx c=2323,ctx s1=3,ctx s2=2|6|10"
   "wait_until_parts|wait_until_parts.vhd|work.tb|--standard,2008|ctx r=11,ctx v=11|0|10"
-  "procedure_waits|procedure_waits.vhd|work.tb|--standard,2008|ctx e1=5,ctx e2=15,ctx h1=15,ctx o2=15|1|10"
+  "procedure_waits|procedure_waits.vhd|work.tb|--standard,2008|ctx e1=5,ctx e2=15,ctx h1=15,ctx o2=15|3|10"
+  "procedure_wait_on|procedure_wait_on.vhd|work.tb|--standard,2008|ctx o1=7,ctx o2=7,ctx r1=11,ctx s1=0|3|10"
+  "wait_on_parts_timed|wait_on_parts_timed.vhd|work.tb|--standard,2008|ctx d2=11,ctx f1=31,ctx f2=5,ctx g2=41,ctx u1=11|3|10"
   "process_all_parts|process_all_parts.vhd|work.tb|--standard,2008|ctx a0=11,ctx a7=00,ctx l0=1,ctx l7=1,ctx w7=1|0|10"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"

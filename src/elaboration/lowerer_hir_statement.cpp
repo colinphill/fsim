@@ -29560,6 +29560,43 @@ bool Lowerer::lower_hir_statement_unsuspended(
             std::vector<SignalId> transaction_signals;
             std::vector<std::pair<semantic::ExpressionId, SignalId>> parts;
             bool unfiltered_part { };
+            // A signal formal denotes its actual (IEEE 1076-2008 6.5.7.1):
+            // a part of the root signal resumes the wait only on an event on
+            // that part (ref_parts); a contextual program's slot is the
+            // signal each invocation binds (REPLAN R3).
+            std::vector<SignalRef> waited_slots;
+            std::vector<SignalRef> whole_slots;
+            std::vector<std::pair<SignalRef, SignalSelection>> ref_parts;
+            const auto formal_actual = [&](const HirRuntimeBinding& binding) {
+                if (binding.kind != HirRuntimeBindingKind::signal
+                    || !binding.signal
+                    || (!binding.signal->is_slot() && !binding.signal_selection)) {
+                    return false;
+                }
+                const auto& selected = binding.signal_selection;
+                if (selected
+                    && (selected->width == 0U
+                        || selected->offset
+                            > std::numeric_limits<std::uint32_t>::max()
+                                - selected->width)) {
+                    return false;
+                }
+                const auto ref = *binding.signal;
+                if (!ref.is_slot()) {
+                    waited_signals.push_back(ref.id());
+                } else if (std::ranges::find(waited_slots, ref)
+                    == waited_slots.end()) {
+                    waited_slots.push_back(ref);
+                }
+                if (selected) {
+                    ref_parts.emplace_back(ref, SignalSelection {
+                        static_cast<std::uint32_t>(selected->offset),
+                        static_cast<std::uint32_t>(selected->width) });
+                } else {
+                    whole_slots.push_back(ref);
+                }
+                return true;
+            };
             for (const auto& sensitivity : input.sensitivities) {
                 std::optional<SignalId> signal;
                 // A simple name entry keeps no expression: the declaration
@@ -29624,7 +29661,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     delayed && delayed->kind == HirVhdlSignalAttributeKind::delayed
                     && !delayed->selection) {
                     const auto derived = vhdl_implicit_signal_attribute(
-                        delayed->signal, "delayed", delayed->duration,
+                        *hir_identity_signal(delayed->signal, "implicit signal"),
+                        "delayed", delayed->duration,
                         hir_source_span(sensitivity.source));
                     if (!derived) {
                         return true;
@@ -29648,15 +29686,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             == HirVhdlSignalAttributeKind::transaction) {
                         if (!attribute->selection
                             || attribute->selection->width
-                                >= design_.signal_info_[attribute->signal]
+                                >= design_.signal_info_[*hir_identity_signal(attribute->signal, "transaction")]
                                        .width) {
-                            waited_signals.push_back(attribute->signal);
-                            whole_signals.push_back(attribute->signal);
-                            transaction_signals.push_back(attribute->signal);
+                            const auto transacted = *hir_identity_signal(attribute->signal, "transaction");
+                            waited_signals.push_back(transacted);
+                            whole_signals.push_back(transacted);
+                            transaction_signals.push_back(transacted);
                             continue;
                         }
                         const auto derived = vhdl_implicit_signal_attribute(
-                            attribute->signal, "transaction", 0U,
+                            *hir_identity_signal(attribute->signal, "transaction"), "transaction", 0U,
                             hir_source_span(sensitivity.source),
                             attribute->selection);
                         if (!derived) {
@@ -29707,6 +29746,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             continue;
                         }
                     }
+                    if (binding && formal_actual(*binding)) {
+                        continue;
+                    }
                     if (binding) {
                         signal = hir_identity_signal(binding->signal, "wait");
                     }
@@ -29741,6 +29783,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     // denotes.
                     if (const auto binding = hir_runtime_binding(
                             *named, hir_process_scope_, true)) {
+                        if (formal_actual(*binding)) {
+                            continue;
+                        }
                         signal = hir_identity_signal(binding->signal, "wait");
                     }
                 }
@@ -29759,7 +29804,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // part (the event filter below); a contextual program's slot is
             // waited on through its invocation's binding (REPLAN R3).
             std::vector<HirSignalDependency> condition_detail;
-            std::vector<SignalRef> waited_slots;
             bool condition_parts { };
             const bool condition_sensitivity
                 = waited_signals.empty() && input.condition.has_value();
@@ -29832,8 +29876,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 wait.timeout_result = timed_out;
             }
             process_.operations.emplace_back(std::move(wait));
-            if (!input.condition && !input.delay && !parts.empty()
-                && !unfiltered_part) {
+            if (!input.condition && !input.delay
+                && (!parts.empty() || !ref_parts.empty()) && !unfiltered_part) {
                 const auto filter_start = process_.operations.size();
                 std::optional<RegisterId> any_event;
                 const auto accumulate = [&](const RegisterId event) {
@@ -29865,6 +29909,22 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 for (const auto signal : whole_signals) {
                     accumulate(signal_event(signal));
                 }
+                const auto ref_event = [&](const SignalRef signal,
+                                           const std::optional<SignalSelection> part) {
+                    const auto event = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        SignalEvent { event, signal, part });
+                    record_implicit_signal_dependency(signal,
+                        part ? part->offset : 0U, part ? part->width : 0U);
+                    return event;
+                };
+                for (const auto slot : whole_slots) {
+                    accumulate(ref_event(slot, std::nullopt));
+                }
+                for (const auto& [signal, part] : ref_parts) {
+                    accumulate(ref_event(signal, part));
+                }
                 for (const auto& [part, signal] : parts) {
                     const auto event = lower_hir_vhdl_element_event(
                         part, signal, signal_event(signal), span, false);
@@ -29888,7 +29948,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 });
                 return true;
             }
-            if (!input.condition) {
+            // A list naming parts, with a timeout and no condition, rewaits
+            // with the same deadline until an event on a part or the
+            // timeout (the filter below, condition true).
+            const bool explicit_parts = !condition_sensitivity && !unfiltered_part
+                && (!parts.empty() || !ref_parts.empty());
+            if (!input.condition && !(input.delay && explicit_parts)) {
                 return true;
             }
             std::optional<InstructionIndex> timeout_branch;
@@ -29908,20 +29973,23 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // only an event on the set leads to its evaluation); it is
             // built last, from the final set (a jump to it here).
             const bool filtered_condition
-                = condition_sensitivity && condition_parts;
+                = (condition_sensitivity && condition_parts) || explicit_parts;
             if (filtered_condition) {
                 process_.operations.emplace_back(Jump { 0U });
             }
             const auto condition_begin = static_cast<InstructionIndex>(
                 process_.operations.size());
             const auto dependency_begin = implicit_signal_dependencies_.size();
-            const auto checked = lower_condition(*input.condition);
-            if (!checked) {
-                return false;
+            decltype(lower_condition(*input.condition)) checked { };
+            if (input.condition) {
+                checked = lower_condition(*input.condition);
+                if (!checked) {
+                    return false;
+                }
             }
             // S'STABLE(0) and S'QUIET(0) in the condition also change one
             // delta after the event on S; wait on their settle signals.
-            if (input.sensitivities.empty()) {
+            if (input.sensitivities.empty() && input.condition) {
                 bool added { };
                 // The implicit signals S'DELAYED(T) the condition names
                 // exist now: the sensitivity set holds them, not S (IEEE
@@ -29961,12 +30029,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             const auto condition_branch = static_cast<InstructionIndex>(
                 process_.operations.size());
-            process_.operations.emplace_back(Branch {
-                *checked,
-                0U,
-                0U,
-                UnknownBranchPolicy::error,
-            });
+            if (input.condition) {
+                process_.operations.emplace_back(Branch {
+                    *checked,
+                    0U,
+                    0U,
+                    UnknownBranchPolicy::error,
+                });
+            }
             const auto rewait = static_cast<InstructionIndex>(
                 process_.operations.size());
             WaitOn repeated_wait { waited_refs() };
@@ -29978,6 +30048,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             process_.operations.emplace_back(std::move(repeated_wait));
             process_.operations.emplace_back(Jump {
                 timeout_branch.value_or(condition_start) });
+            std::optional<InstructionIndex> filter_branch;
+            std::optional<RegisterId> filter_event;
+            bool unfiltered_jump { };
             if (filtered_condition) {
                 // Resume only after an event on a member of the set: a
                 // part's own event, a whole signal's event.
@@ -29995,14 +30068,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                 }
                 std::optional<RegisterId> any_event;
-                const auto test = [&](const SignalRef signal,
-                                      const std::optional<SignalSelection> part) {
-                    const auto event = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(
-                        SignalEvent { event, signal, part });
-                    record_implicit_signal_dependency(signal,
-                        part ? part->offset : 0U, part ? part->width : 0U);
+                const auto accumulate = [&](const RegisterId event) {
                     if (!any_event) {
                         any_event = event;
                         return;
@@ -30013,32 +30079,103 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         BinaryOperator::bit_or, combined, *any_event, event });
                     any_event = combined;
                 };
-                for (const auto signal : waited_signals) {
-                    if (std::ranges::find(part_only, signal) == part_only.end()) {
-                        test(SignalRef::direct(signal), std::nullopt);
+                const auto event_of = [&](const SignalRef signal,
+                                          const std::optional<SignalSelection> part,
+                                          const bool transaction) {
+                    const auto event = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    if (transaction) {
+                        process_.operations.emplace_back(
+                            SignalActive { event, signal, part });
+                    } else {
+                        process_.operations.emplace_back(
+                            SignalEvent { event, signal, part });
+                    }
+                    record_implicit_signal_dependency(signal,
+                        part ? part->offset : 0U, part ? part->width : 0U);
+                    return event;
+                };
+                bool filtered { true };
+                if (condition_sensitivity) {
+                    for (const auto signal : waited_signals) {
+                        if (std::ranges::find(part_only, signal)
+                            == part_only.end()) {
+                            accumulate(event_of(SignalRef::direct(signal),
+                                std::nullopt, false));
+                        }
+                    }
+                    for (const auto& entry : condition_detail) {
+                        if (entry.part || entry.signal.is_slot()) {
+                            accumulate(event_of(entry.signal, entry.part, false));
+                        }
+                    }
+                } else {
+                    // The list's members (whole signals, S'TRANSACTION by
+                    // its transactions, formals' parts, named parts).
+                    for (const auto signal : whole_signals) {
+                        accumulate(event_of(SignalRef::direct(signal),
+                            std::nullopt,
+                            std::ranges::find(transaction_signals, signal)
+                                != transaction_signals.end()));
+                    }
+                    for (const auto slot : whole_slots) {
+                        accumulate(event_of(slot, std::nullopt, false));
+                    }
+                    for (const auto& [signal, part] : ref_parts) {
+                        accumulate(event_of(signal, part, false));
+                    }
+                    for (const auto& [part, signal] : parts) {
+                        const auto event = lower_hir_vhdl_element_event(part,
+                            signal,
+                            event_of(SignalRef::direct(signal), std::nullopt,
+                                false),
+                            span, false);
+                        if (!event) {
+                            filtered = false;
+                            break;
+                        }
+                        accumulate(*event);
                     }
                 }
-                for (const auto& entry : condition_detail) {
-                    if (entry.part || entry.signal.is_slot()) {
-                        test(entry.signal, entry.part);
-                    }
+                if (filtered && any_event) {
+                    filter_event = any_event;
+                    filter_branch = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        *any_event,
+                        condition_begin,
+                        rewait,
+                        UnknownBranchPolicy::when_false,
+                    });
+                    process_.operations[condition_start] = Jump { filter_start };
+                } else {
+                    // (No filter: every wake goes on, as before.)
+                    process_.operations.resize(filter_start);
+                    process_.operations[condition_start]
+                        = Jump { condition_begin };
+                    unfiltered_jump = true;
                 }
-                process_.operations.emplace_back(Branch {
-                    *any_event,
-                    condition_begin,
-                    rewait,
-                    UnknownBranchPolicy::when_false,
-                });
-                process_.operations[condition_start] = Jump { filter_start };
             }
             const auto satisfied = static_cast<InstructionIndex>(
                 process_.operations.size());
-            process_.operations[condition_branch] = Branch {
-                *checked,
-                satisfied,
-                rewait,
-                UnknownBranchPolicy::error,
-            };
+            if (input.condition) {
+                process_.operations[condition_branch] = Branch {
+                    *checked,
+                    satisfied,
+                    rewait,
+                    UnknownBranchPolicy::error,
+                };
+            } else if (filter_branch) {
+                // No condition: an event on a part is the resumption.
+                process_.operations[*filter_branch] = Branch {
+                    *filter_event,
+                    satisfied,
+                    rewait,
+                    UnknownBranchPolicy::when_false,
+                };
+            } else if (unfiltered_jump) {
+                process_.operations[condition_start] = Jump { satisfied };
+            }
             if (timeout_branch) {
                 process_.operations[*timeout_branch] = Branch {
                     *timed_out,

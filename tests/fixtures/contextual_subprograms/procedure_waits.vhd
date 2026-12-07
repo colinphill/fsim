@@ -4,7 +4,8 @@
 -- 1076-2008 10.2, 6.5.7.1): await_high's `wait until s = '1'` is sensitive to
 -- b.rdy only (the b.cs event at 3 ns does not resume it), and c.rdy, already
 -- '1', never has another event; await_high is one contextual program for both
--- calls (REPLAN R3, the wait on the slot). Reports verified on nvc 1.23.1.
+-- calls (REPLAN R3, the wait on the slot); await_edge (rising_edge: 'EVENT,
+-- 'LAST_VALUE) and await_on are programs too. Reports verified on nvc 1.23.1.
 library ieee;
 use ieee.std_logic_1164.all;
 package wp is

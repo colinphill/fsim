@@ -896,7 +896,8 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
         // is in the set, and its prefix S is not (IEEE 1076-2008 10.2,
         // 11.3), once the lowering made that signal.
         if (const auto delayed = hir_vhdl_delayed_sensitivity(current, process_scope)) {
-            if (const auto implicit = existing_vhdl_delayed_signal(delayed->signal,
+            if (const auto implicit = existing_vhdl_delayed_signal(
+                    *hir_identity_signal(delayed->signal, "implicit signal"),
                     delayed->delayed_prefix ? *delayed->delayed_prefix
                                             : delayed->duration)) {
                 dependencies.push_back(*implicit);
@@ -4609,15 +4610,15 @@ std::optional<Process> Lowerer::lower_hir_process(
                         == HirVhdlSignalAttributeKind::transaction) {
                     if (!attribute->selection
                         || attribute->selection->width
-                            >= design_.signal_info_[attribute->signal]
+                            >= design_.signal_info_[*hir_identity_signal(attribute->signal, "transaction")]
                                    .width) {
                         description.sensitivities.push_back({
-                            attribute->signal,
+                            *hir_identity_signal(attribute->signal, "transaction"),
                             runtime::simir::EdgeKind::transaction });
                         continue;
                     }
                     const auto derived = vhdl_implicit_signal_attribute(
-                        attribute->signal, "transaction", 0U,
+                        *hir_identity_signal(attribute->signal, "transaction"), "transaction", 0U,
                         hir_source_span(sensitivity.source),
                         attribute->selection);
                     if (!derived) {
