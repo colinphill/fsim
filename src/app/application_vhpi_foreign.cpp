@@ -596,8 +596,10 @@ struct Object final : Handle {
     Object* frame_call { };
     const vhdl::Declaration* frame_callee { };
     // A declaration dynamically elaborated for a call (14.6 b): the frame of
-    // that call.
+    // that call, and the declaration its lowering bound a local to (the
+    // body's formal for a formal of the specification, frame_bound_declaration).
     Object* activation { };
+    std::uint32_t activation_declaration { };
     // A transaction of a driver's projected output waveform (class
     // transaction, IEEE 1076-2019 19.12.1, Figure 48): the absolute time it
     // is projected to occur at, in simulation ticks, and whether it is a
@@ -4315,6 +4317,10 @@ private:
         object->full_name = chain + ":" + object->name;
         object->full_case_name = case_chain + ":" + object->case_name;
         object->activation = &frame;
+        if (declaration.declaration != nullptr) {
+            object->activation_declaration
+                = frame_bound_declaration(frame, *declaration.declaration);
+        }
         // A formal signal parameter denotes its actual signal for the call
         // and takes its constraint (IEEE 1076-2019 4.2.2.3, 6.5.6.3), so it
         // is a signal of the model with basic signals of its own (19.12.2.1).
@@ -4453,6 +4459,57 @@ private:
         return result;
     }
 
+    // The declaration a frame's lowering bound for `declaration`: a formal
+    // of the specification the frame's body completes stands for the body's
+    // formal at its position (the formal parts conform, IEEE 1076-2019 4.10;
+    // the body object shares the specification's parameters, 19.10), which
+    // the lowering binds whichever declaration the call named.
+    [[nodiscard]] std::uint32_t frame_bound_declaration(
+        const Object& frame, const vhdl::Declaration& declaration)
+    {
+        const auto* const body = frame.frame_callee != nullptr
+            ? body_of(*frame.frame_callee)
+            : nullptr;
+        if (body == nullptr || body->declaration == nullptr
+            || body->body_declaration == nullptr
+            || !body->declaration->callable
+            || !body->body_declaration->callable) {
+            return declaration.id.value();
+        }
+        const auto& specification = body->declaration->callable->formals;
+        const auto& completion = body->body_declaration->callable->formals;
+        const auto found = std::ranges::find(specification, declaration.id);
+        if (found == specification.end()
+            || specification.size() != completion.size()) {
+            return declaration.id.value();
+        }
+        return completion[static_cast<std::size_t>(
+                              found - specification.begin())]
+            .value();
+    }
+
+    // Whether `declaration` is a formal of the subprogram a frame runs: of
+    // the declaration the call named, of the specification or of the body
+    // declared apart (4.2.1, 4.10).
+    [[nodiscard]] bool frame_formal(
+        const Object& frame, const vhdl::Declaration& declaration)
+    {
+        const auto has = [&](const vhdl::Declaration* const callable) {
+            return callable != nullptr && callable->callable
+                && std::ranges::find(callable->callable->formals, declaration.id)
+                != callable->callable->formals.end();
+        };
+        if (frame.frame_callee == nullptr) {
+            return false;
+        }
+        if (has(frame.frame_callee)) {
+            return true;
+        }
+        const auto* const body = body_of(*frame.frame_callee);
+        return body != nullptr
+            && (has(body->declaration) || has(body->body_declaration));
+    }
+
     // The value a frame holds for a declaration it elaborated: the local
     // the lowering bound to the declaration in the frame the call runs
     // (`Process::call_frames`), of this activation when the frame runs again
@@ -4483,7 +4540,7 @@ private:
                     [&](const runtime::simir::FrameLocalBinding& binding) {
                         return binding.frame == identity->frame
                             && binding.declaration
-                            == object.declaration->id.value();
+                            == object.activation_declaration;
                     });
                 if (bound != locals.end()) {
                     object.local = std::pair { frame.frame_process,
@@ -7321,11 +7378,7 @@ private:
         }
         auto* const outer
             = frame_object(inner->frame_process, inner->frame_level - 1U);
-        if (outer == nullptr || outer->frame_callee == nullptr
-            || !outer->frame_callee->callable
-            || std::ranges::find(outer->frame_callee->callable->formals,
-                   parameter.declaration->id)
-                == outer->frame_callee->callable->formals.end()) {
+        if (outer == nullptr || !frame_formal(*outer, *parameter.declaration)) {
             return nullptr;
         }
         return bound_declaration(*outer, parameter);

@@ -25077,11 +25077,12 @@ Lowerer::lower_hir_function_call_value(
               operator_name ? &*operator_name
                             : &*expression->vhdl->referenced_name)
         : std::nullopt;
-    // A method is its body, whichever declaration names it (the method
-    // declaration the typing stored, or the body itself within the
-    // protected body, 5.6.3): one frame, key and profile for every call.
-    const auto callable_profile
-        = protected_members ? resolution->body : resolution->key;
+    // A subprogram is its body, whichever declaration names it (the
+    // specification a call outside the package or protected body resolves,
+    // or the body itself within it, 4.2.1, 4.10, 5.6.3): one frame, key and
+    // profile for every call (a package instance's copy is the instance
+    // path's part of the key).
+    const auto callable_profile = resolution->body;
     // A method of an allocated object runs on the one its access value
     // designates (IEEE 1076-2019 5.4.1).
     const auto protected_receiver = protected_members
@@ -28466,11 +28467,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
               operator_name ? &*operator_name
                             : &*expression->vhdl->referenced_name)
         : std::nullopt;
-    // A method is its body, whichever declaration names it (the method
-    // declaration the typing stored, or the body itself within the
-    // protected body, 5.6.3): one frame, key and profile for every call.
-    const auto callable_profile
-        = protected_members ? resolution->body : resolution->key;
+    // A subprogram is its body, whichever declaration names it (the
+    // specification a call outside the package or protected body resolves,
+    // or the body itself within it, 4.2.1, 4.10, 5.6.3): one frame, key and
+    // profile for every call (a package instance's copy is the instance
+    // path's part of the key).
+    const auto callable_profile = resolution->body;
     // A method of an allocated object runs on the one its access value
     // designates (IEEE 1076-2019 5.4.1).
     const auto protected_receiver = protected_members
@@ -29705,11 +29707,12 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     const auto protected_members = hir_vhdl_protected_call_members(
         statement->vhdl->procedure.text(), statement->vhdl->scope,
         resolution->body, &statement->vhdl->procedure);
-    // A method is its body, whichever declaration names it (the method
-    // declaration the typing stored, or the body itself within the
-    // protected body, 5.6.3): one frame, key and profile for every call.
-    const auto callable_profile
-        = protected_members ? resolution->body : resolution->key;
+    // A subprogram is its body, whichever declaration names it (the
+    // specification a call outside the package or protected body resolves,
+    // or the body itself within it, 4.2.1, 4.10, 5.6.3): one frame, key and
+    // profile for every call (a package instance's copy is the instance
+    // path's part of the key).
+    const auto callable_profile = resolution->body;
     std::vector<std::optional<semantic::DeclarationId>> formal_conversions;
     auto actuals = bind_hir_vhdl_procedure_actuals(
         statement_id, resolution->body, &formal_conversions);
