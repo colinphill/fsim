@@ -2297,6 +2297,7 @@ tests/fixtures/compliance/bf_uvvm_access_shaped_record_element_write.vhd
 tests/fixtures/compliance/bf_uvvm_aggregate_alias_choice.vhd
 tests/fixtures/compliance/bf_uvvm_alias_of_multidimensional_element.vhd
 tests/fixtures/compliance/bf_uvvm_alias_same_entity_visible.vhd
+tests/fixtures/compliance/bf_uvvm_alias_signal_attributes.vhd
 tests/fixtures/compliance/bf_uvvm_allocator_constrained_integer_vector.vhd
 tests/fixtures/compliance/bf_uvvm_allocator_real_time_vector.vhd
 tests/fixtures/compliance/bf_uvvm_concat_runtime_call_argument.vhd

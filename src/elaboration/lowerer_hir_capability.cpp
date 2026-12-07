@@ -22316,6 +22316,11 @@ Lowerer::hir_vhdl_signal_attribute_profile(
         delayed_prefix = inner->duration;
         signal_prefix = delayed->vhdl->operands.front();
     }
+    // An object alias of an element or slice of a signal (IEEE 1076-2008
+    // 6.6.2): the attributes are those of the aliased name.
+    if (const auto aliased = hir_vhdl_alias_target_expression(signal_prefix)) {
+        signal_prefix = *aliased;
+    }
     if (const auto prefix = specialized_hir_unit_->find_expression(
             signal_prefix);
         hir_attribute_is(source, Attribute::event)

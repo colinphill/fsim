@@ -2028,6 +2028,8 @@ private:
     {
         Meaning meaning;
         meaning.declaration = found.id;
+        // An object alias of a signal (6.6.2), found below.
+        bool alias_of_signal = false;
         using Form = vhdl::DeclarationForm;
         switch (found.form) {
         case Form::type:
@@ -2069,6 +2071,22 @@ private:
                 meaning.signal = named.list.front().signal;
                 return meaning;
             }
+            // 6.6.2: an object alias denotes the named object (with a
+            // subtype indication, viewed with that subtype): an alias of a
+            // signal is a signal (its attributes, 16.2.4). The HIR keeps a
+            // compound name as the initializer, a simple name as the alias
+            // target.
+            if (found.initializer) {
+                const auto& named = interpret(*found.initializer);
+                alias_of_signal = !named.unmodeled && named.list.size() == 1U
+                    && named.list.front().signal;
+            } else if (found.alias_target && found.alias_target->selected) {
+                if (const auto* target = declaration(*found.alias_target->selected);
+                    target != nullptr && target != &found) {
+                    const auto target_meaning = denoted(*target, scope);
+                    alias_of_signal = target_meaning && target_meaning->signal;
+                }
+            }
             [[fallthrough]];
         case Form::constant:
             // 5.2.4.1: a unit name alone is a physical literal (its abstract
@@ -2106,7 +2124,7 @@ private:
             meaning.kind = Interpretation::object;
             // A port is a signal (6.5.2); a subprogram formal (also a port
             // declaration in the HIR) of class variable or file is not.
-            meaning.signal = found.form == Form::signal
+            meaning.signal = alias_of_signal || found.form == Form::signal
                 || found.object_class == vhdl::ObjectClass::signal
                 || (found.form == Form::port
                     && found.object_class != vhdl::ObjectClass::variable
