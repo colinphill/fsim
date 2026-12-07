@@ -2624,12 +2624,22 @@ void Lowerer::load_hir_vhdl_protected_caches(
     const auto anchor = members.front().storage;
     const auto anchor_container = allocate_container_register(
         design_.container_object_info_[anchor].type);
-    const auto initialized = allocate_register(
-        1U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
         ReadContainerObject { anchor_container, anchor });
-    process_.operations.emplace_back(ContainerRead {
-        initialized, anchor_container, zero, true, false });
+    // A pool object has an entry once initialized: asking whether it
+    // exists is no read of a missing element.
+    RegisterId initialized { };
+    if (receiver) {
+        const auto exists = allocate_register(
+            32U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(
+            ContainerExists { exists, anchor_container, zero, false });
+        initialized = resize_register(exists, 1U, false);
+    } else {
+        initialized = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(ContainerRead {
+            initialized, anchor_container, zero, true, false });
+    }
     const auto branch = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations.emplace_back(Branch {

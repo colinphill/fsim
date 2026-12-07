@@ -25483,7 +25483,6 @@ Lowerer::lower_hir_function_call_value(
             std::erase_if(vhdl_actual_ranges, shaped_index);
             std::erase_if(vhdl_actual_element_constraints, shaped_index);
             std::erase_if(static_integer_actuals, shaped_index);
-            signal_actual_key.add(CallableKey::Part::shaped_formal, index);
         }
     }
     // The frame's derived parameter unit, decided before its key: past the
@@ -25531,8 +25530,14 @@ Lowerer::lower_hir_function_call_value(
                 std::erase_if(vhdl_actual_ranges, shaped_index);
                 std::erase_if(vhdl_actual_element_constraints, shaped_index);
                 std::erase_if(static_integer_actuals, shaped_index);
-                signal_actual_key.add(CallableKey::Part::shaped_formal, index);
             }
+        }
+    }
+    // The shaped formals by formal, whichever pass above shaped each: calls
+    // shaping the same formals key the same frame.
+    for (std::size_t index { }; index < formals.size(); ++index) {
+        if (shaped_formals[index]) {
+            signal_actual_key.add(CallableKey::Part::shaped_formal, index);
         }
     }
 
@@ -28616,7 +28621,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     // call (lower_hir_function_call).
     std::vector<std::optional<HirVhdlShapedProfile>> shaped_formals(
         formals.size());
-    CallableKey shaped_formal_key;
     const auto shape_formal = [&](const std::size_t index,
                                   const bool runtime_shape) {
         const auto shaped_index = [index](const auto& entry) {
@@ -28630,7 +28634,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         }
         std::erase_if(vhdl_actual_ranges, shaped_index);
         std::erase_if(vhdl_actual_element_constraints, shaped_index);
-        shaped_formal_key.add(CallableKey::Part::shaped_formal, index);
     };
     if (declaration->vhdl != nullptr) {
         for (std::size_t index { }; index < formals.size(); ++index) {
@@ -28686,7 +28689,13 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     if (interface_callable) {
         interface_callable->receiver.add_key(frame_key);
     }
-    frame_key.append(shaped_formal_key);
+    // The shaped formals by formal, whichever pass shaped each: calls
+    // shaping the same formals key the same frame.
+    for (std::size_t index { }; index < formals.size(); ++index) {
+        if (shaped_formals[index]) {
+            frame_key.add(CallableKey::Part::shaped_formal, index);
+        }
+    }
     // Each instance of a generic package has its own objects and
     // generics (IEEE 1076-2008 4.9).
     const auto package_instance
@@ -30314,8 +30323,6 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             const auto actual_effective = actual_subtype
                 ? hir_effective_vhdl_subtype(*actual_subtype)
                 : std::nullopt;
-            const bool actual_is_predefined_string = actual_effective
-                && hir_vhdl_predefined_string_type(*actual_effective);
             const bool contextual_string_literal
                 = actual_expression && actual_expression->vhdl != nullptr
                 && actual_expression->vhdl->kind
@@ -30326,8 +30333,10 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 string_actual_range = hir_vhdl_string_literal_range(
                     *actual_expression->vhdl->decoded_string);
             } else if (actual_expression
-                && actual_expression->vhdl != nullptr
-                && actual_is_predefined_string) {
+                && actual_expression->vhdl != nullptr) {
+                // The actual of a STRING formal is a STRING (6.5.7.1),
+                // whether or not its own subtype resolves to one (a
+                // concatenation takes its type from the formal, 9.2.5).
                 const auto use_scope = actual_expression->vhdl->scope;
                 string_actual_range = hir_expression_range(
                     actual_id, use_scope);

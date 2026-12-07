@@ -2368,6 +2368,7 @@ tests/fixtures/compliance/bf_uvvm_unconstrained_constant_attributes.vhd
 tests/fixtures/compliance/bf_uvvm_unit_name_other_compile.vhd
 tests/fixtures/compliance/bf_uvvm_unit_name_other_compile_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
+tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
 tests/fixtures/compliance/bf_vhdl_logic_conversion_runtime_length.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd

@@ -27,6 +27,9 @@
 # listed N times. A listed line not printed fails the fixture, and so does a
 # report printed more often than it is listed or any other error, failure or
 # fatal report (F-K-V176).
+#
+# nowarn: the simulation prints no warning either (a fixture checking that
+# an engine-internal operation issues no diagnostic of its own).
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
@@ -50,6 +53,7 @@ set(with "")
 set(generics "")
 set(bindings "")
 set(optimization "")
+set(no_warnings OFF)
 foreach(line IN LISTS header)
   if(line MATCHES "fsim:(.*)$")
     string(STRIP "${CMAKE_MATCH_1}" options)
@@ -67,6 +71,8 @@ foreach(line IN LISTS header)
       elseif(option MATCHES "^optimization=(O[0-3])$")
         # The optimization level elaborate builds at (--optimization).
         set(optimization --optimization "${CMAKE_MATCH_1}")
+      elseif(option STREQUAL "nowarn")
+        set(no_warnings ON)
       elseif(option MATCHES "^generic=(.+)$")
         # A top-level generic override passed to elaborate as --generic.
         list(APPEND generics --generic "${CMAKE_MATCH_1}")
@@ -192,6 +198,10 @@ endif()
 if(unexpected_output MATCHES "(error|failure|fatal)\\[")
   message(FATAL_ERROR
     "${fixture_name} reported an error:\n${step_output}\nworkspace: ${workspace}")
+endif()
+if(no_warnings AND step_output MATCHES "warning\\[")
+  message(FATAL_ERROR
+    "${fixture_name} printed a warning:\n${step_output}\nworkspace: ${workspace}")
 endif()
 # VHDL reports print as "<location>: note[FSIM-HDL-REPORT]: PASS".
 if(NOT step_output MATCHES "(^|\n|: )PASS(\r?\n|$)")
