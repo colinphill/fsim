@@ -543,11 +543,40 @@ void Interpreter::Impl::invoke_subprogram(
         }
         // A container copied in and back (its out copy next) moves: the
         // caller's register is overwritten when the activation returns.
-        copy_subprogram_register(entry, caller, *frame, entry.caller,
+        // (An actual in a window of the caller is the register it denotes.)
+        const auto from
+            = resolve_frame_register(caller, entry.kind, entry.caller);
+        copy_subprogram_register(entry, *from.frame, *frame, from.reg,
             entry.callee,
             entry.kind == SubprogramRegisterKind::container
                 && subprogram_copy_moves(copies, index),
             failure);
+    }
+    // Its window registers denote the registers of the enclosing activation
+    // the caller names: its own, or what its windows denote (REPLAN R4
+    // static link, IEEE 1076-2008 12.1).
+    if (!callee.windows.empty()) {
+        if (operation.windows.size() != callee.windows.size()) {
+            fail(process, "subprogram invocation binds another number of windows");
+        }
+        frame->windowed = &callee;
+        frame->windows.reserve(callee.windows.size());
+        for (std::size_t index { }; index < callee.windows.size(); ++index) {
+            const auto kind = callee.windows[index].kind;
+            const auto target = resolve_frame_register(
+                caller, kind, operation.windows[index]);
+            const auto size = kind == SubprogramRegisterKind::packed
+                ? target.frame->registers.size()
+                : kind == SubprogramRegisterKind::string
+                ? target.frame->string_registers.size()
+                : target.frame->container_registers.size();
+            if (target.reg >= size) {
+                fail(process, "subprogram window binds an invalid register");
+            }
+            frame->windows.push_back(target);
+        }
+    } else if (!operation.windows.empty()) {
+        fail(process, "subprogram invocation binds another number of windows");
     }
     // The callee's slots denote what the caller's operands denote, resolved
     // now through the caller's binding (IEEE 1076-2008 4.2.2.3).
@@ -648,8 +677,10 @@ void Interpreter::Impl::return_subprogram(ProcessState& process)
     // The activation's frame ends here: its results move.
     for (const auto& entry : invoke->copies) {
         if (entry.out) {
-            copy_subprogram_register(entry, *callee, *process.frame,
-                entry.callee, entry.caller, true, failure);
+            const auto to = resolve_frame_register(
+                *process.frame, entry.kind, entry.caller);
+            copy_subprogram_register(entry, *callee, *to.frame,
+                entry.callee, to.reg, true, failure);
         }
     }
     ++process.pc;

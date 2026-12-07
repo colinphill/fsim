@@ -521,6 +521,18 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::vector<std::string> string_registers;
         std::vector<SharedContainerValue> container_registers;
         std::vector<VitalMemoryState> vital_memories;
+        // The frame of an activation of a program with window registers
+        // (REPLAN R4 static link): `windowed` is that program, and window k
+        // denotes register `windows[k].reg` of frame `windows[k].frame` (an
+        // enclosing activation's frame, which outlives this one: it is an
+        // invoking activation's, held by the process). Null for every
+        // other frame.
+        struct WindowTarget {
+            ProcessFrame* frame { };
+            std::uint32_t reg { };
+        };
+        const ProcessProgramOverlay* windowed { };
+        std::vector<WindowTarget> windows;
     };
 
     struct ProcessDeferredExecutor {
@@ -3000,6 +3012,11 @@ struct Interpreter::Impl : SchedulerBatchTask {
 
     [[nodiscard]] PackedLogic4& get_register(ProcessState& process,
         RegisterId id);
+    // The register a frame's register `id` of `kind` denotes: its own, or
+    // what its window binding denotes (REPLAN R4 static link).
+    [[nodiscard]] static ProcessFrame::WindowTarget resolve_frame_register(
+        ProcessFrame& frame, SubprogramRegisterKind kind,
+        std::uint32_t id) noexcept;
     // A waveform element's delay, evaluated now when it is run-time
     // valued (IEEE 1076-2008 10.5.2.1).
     [[nodiscard]] SimulationTick projected_element_delay(

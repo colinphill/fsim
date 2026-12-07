@@ -2946,7 +2946,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << profile_contextual_activations_ << " contextual_generic="
               << profile_contextual_generic_
               << " container_slot_activations="
-              << profile_container_slot_activations_ << '\n';
+              << profile_container_slot_activations_
+              << " window_activations=" << profile_window_activations_ << '\n';
     std::cerr << "fsim-kernel: deopts=" << profile_deopts_
               << " generic_runs=" << profile_generic_runs_
               << " fused_group_runs=" << profile_fused_runs_ << '\n';
@@ -9810,6 +9811,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
     auto& registers = member.registers;
     const auto reg = [&](const RegisterId id,
                          const InstructionIndex at) -> PackedLogic4& {
+        // A window register denotes the enclosing activation's (REPLAN R4
+        // static link).
+        if (auto* window = window_register(member, id)) [[unlikely]] {
+            return *window;
+        }
         if (id >= registers.size()) {
             fail(member_index, at, "invalid register ID");
         }

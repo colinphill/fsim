@@ -90,6 +90,11 @@ public:
         // slots (REPLAN R4): per object, the first object of the frame with
         // its anchor and the first whose heaps it shares (one owner).
         protected_alias,
+        // A nested frame's program (REPLAN R4 static link): each enclosing
+        // frame's key, nearest first, then each window register (kind,
+        // enclosing level, declaration, role, width, domain).
+        enclosing_body,
+        window,
     };
 
     CallableKey& add(const Part part)

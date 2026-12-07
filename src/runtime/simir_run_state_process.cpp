@@ -29,10 +29,31 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+namespace fsim::runtime::simir {
+
+// A process frame's saved state: its registers. A frame with window
+// registers (REPLAN R4 static link) is an invoked program's, and a process
+// with a live activation is never saved (FSIM_RS_IDLE subprogram_activations
+// below), so no saved frame has a window binding.
+inline auto archive_fields(run_state::Impl::ProcessFrame& frame)
+{
+    if (frame.windowed != nullptr || !frame.windows.empty()) {
+        throw std::logic_error {
+            "a SimIR frame with window registers is saved"
+        };
+    }
+    return std::tie(frame.registers, frame.string_registers,
+        frame.container_registers, frame.vital_memories);
+}
+
+} // namespace fsim::runtime::simir
 
 namespace fsim::runtime::simir::run_state {
 

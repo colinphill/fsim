@@ -1333,19 +1333,34 @@ std::vector<SignalId> Lowerer::hir_statement_signal_dependencies(
     return dependencies;
 }
 
+std::size_t Lowerer::push_hir_callable_frame(HirCallableFrame frame)
+{
+    const auto index = hir_callable_frames_.size();
+    const auto identity = frame.invocation_identity;
+    hir_callable_frames_.push_back(std::move(frame));
+    // The first frame of an identity is the one a lookup finds.
+    hir_callable_frame_by_identity_.try_emplace(identity, index);
+    return index;
+}
+
 std::optional<std::size_t> Lowerer::hir_enclosing_callable_frame(
     const HirCallableFrame& frame) const
 {
     if (!frame.enclosing_callable_invocation_identity) {
         return std::nullopt;
     }
-    const auto parent = std::ranges::find(hir_callable_frames_,
-        *frame.enclosing_callable_invocation_identity,
-        &HirCallableFrame::invocation_identity);
-    return parent == hir_callable_frames_.end()
-        ? std::nullopt
-        : std::optional { static_cast<std::size_t>(
-              parent - hir_callable_frames_.begin()) };
+    const auto identity = *frame.enclosing_callable_invocation_identity;
+    const auto found = hir_callable_frame_by_identity_.find(identity);
+    if (found == hir_callable_frame_by_identity_.end()) {
+        return std::nullopt;
+    }
+    if (found->second >= hir_callable_frames_.size()
+        || hir_callable_frames_[found->second].invocation_identity != identity) {
+        throw std::logic_error {
+            "a lowered callable frame's identity changed after it was added"
+        };
+    }
+    return found->second;
 }
 
 bool Lowerer::hir_retained_static_local(
@@ -6699,6 +6714,7 @@ void Lowerer::reset_hir_process_state()
     hir_local_container_registers_.clear();
     hir_local_container_types_.clear();
     hir_callable_frames_.clear();
+    hir_callable_frame_by_identity_.clear();
     // Memoized queries are keyed by the active frame's index.
     clear_hir_vhdl_query_caches();
     hir_vhdl_captured_scalar_ranges_.clear();
@@ -8640,6 +8656,7 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
         process_ = { };
         hir_local_registers_.clear();
         hir_callable_frames_.clear();
+        hir_callable_frame_by_identity_.clear();
         clear_hir_vhdl_query_caches();
         hir_callable_indices_.clear();
         hir_interface_callable_indices_.clear();

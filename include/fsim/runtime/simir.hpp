@@ -2170,6 +2170,10 @@ struct Process {
     std::vector<DebugContainerLocal> debug_container_locals;
     std::vector<DebugStaticLocal> debug_static_locals;
     CopyOnWriteVector<ContainerType> container_register_types;
+    /// A subprogram program's window registers (SubprogramWindow), in the
+    /// order its invocations bind them (InvokeSubprogram::windows); empty for
+    /// every process and every other program.
+    std::vector<SubprogramWindow> windows;
     std::vector<Sensitivity> static_sensitivity;
     /// Callback-free statement ranges which may be skipped by a compiled
     /// executor when none of their exact static sensitivities triggered the

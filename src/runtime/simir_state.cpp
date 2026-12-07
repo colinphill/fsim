@@ -698,10 +698,34 @@ Interpreter::Impl::ensure_process_frame(ProcessState& process)
         && process.cold().subprogram_activations.empty();
 }
 
+Interpreter::Impl::ProcessFrame::WindowTarget
+Interpreter::Impl::resolve_frame_register(ProcessFrame& frame,
+    const SubprogramRegisterKind kind, const std::uint32_t id) noexcept
+{
+    if (frame.windowed != nullptr) [[unlikely]] {
+        const auto& index = kind == SubprogramRegisterKind::packed
+            ? frame.windowed->packed_windows
+            : kind == SubprogramRegisterKind::string
+            ? frame.windowed->string_windows
+            : frame.windowed->container_windows;
+        if (id < index.size() && index[id] != ProcessProgramOverlay::no_window) {
+            return frame.windows[index[id]];
+        }
+    }
+    return { &frame, id };
+}
+
 [[nodiscard]] PackedLogic4& Interpreter::Impl::get_register(ProcessState& process,
     RegisterId id)
 {
-    auto& frame = ensure_process_frame(process);
+    auto* resolved = &ensure_process_frame(process);
+    if (resolved->windowed != nullptr) [[unlikely]] {
+        const auto target = resolve_frame_register(
+            *resolved, SubprogramRegisterKind::packed, id);
+        resolved = target.frame;
+        id = target.reg;
+    }
+    auto& frame = *resolved;
     if (id >= frame.registers.size()) {
         throw InterpreterError(process.id, process.pc,
             "invalid register ID");
@@ -713,12 +737,20 @@ Interpreter::Impl::ensure_process_frame(ProcessState& process)
     ProcessState& process,
     const StringRegisterId id)
 {
-    auto& frame = ensure_process_frame(process);
-    if (id >= frame.string_registers.size()) {
+    auto* resolved = &ensure_process_frame(process);
+    auto register_id = std::uint32_t { id };
+    if (resolved->windowed != nullptr) [[unlikely]] {
+        const auto target = resolve_frame_register(
+            *resolved, SubprogramRegisterKind::string, id);
+        resolved = target.frame;
+        register_id = target.reg;
+    }
+    auto& frame = *resolved;
+    if (register_id >= frame.string_registers.size()) {
         throw InterpreterError(
             process.id, process.pc, "invalid string register ID");
     }
-    return frame.string_registers[id];
+    return frame.string_registers[register_id];
 }
 
 [[nodiscard]] StringObject& Interpreter::Impl::get_string_object(
@@ -768,12 +800,19 @@ Interpreter::Impl::get_container_register(
     ProcessState& process,
     const ContainerRegisterId id)
 {
-    if (!process.frame || id >= process.frame->container_registers.size()) {
+    if (!process.frame) {
         throw InterpreterError(
             process.id, process.pc,
             "invalid container register ID");
     }
-    auto& storage = process.frame->container_registers[id];
+    const auto target = resolve_frame_register(
+        *process.frame, SubprogramRegisterKind::container, id);
+    if (target.reg >= target.frame->container_registers.size()) {
+        throw InterpreterError(
+            process.id, process.pc,
+            "invalid container register ID");
+    }
+    auto& storage = target.frame->container_registers[target.reg];
     if (!storage) {
         throw InterpreterError(
             process.id, process.pc,
@@ -790,13 +829,20 @@ Interpreter::Impl::read_container_register(
     const ProcessState& process,
     const ContainerRegisterId id) const
 {
-    if (!process.frame || id >= process.frame->container_registers.size()
-        || !process.frame->container_registers[id]) {
+    if (!process.frame) {
         throw InterpreterError(
             process.id, process.pc,
             "invalid container register ID");
     }
-    return *process.frame->container_registers[id];
+    const auto target = resolve_frame_register(
+        *process.frame, SubprogramRegisterKind::container, id);
+    if (target.reg >= target.frame->container_registers.size()
+        || !target.frame->container_registers[target.reg]) {
+        throw InterpreterError(
+            process.id, process.pc,
+            "invalid container register ID");
+    }
+    return *target.frame->container_registers[target.reg];
 }
 
 [[nodiscard]] Interpreter::Impl::SharedContainerValue
@@ -805,7 +851,9 @@ Interpreter::Impl::container_register_storage(
     const ContainerRegisterId id) const
 {
     (void)read_container_register(process, id);
-    return process.frame->container_registers[id];
+    const auto target = resolve_frame_register(
+        *process.frame, SubprogramRegisterKind::container, id);
+    return target.frame->container_registers[target.reg];
 }
 
 void Interpreter::Impl::set_container_register_storage(
@@ -813,13 +861,19 @@ void Interpreter::Impl::set_container_register_storage(
     const ContainerRegisterId id,
     SharedContainerValue value)
 {
-    if (!value || !process.frame
-        || id >= process.frame->container_registers.size()) {
+    if (!value || !process.frame) {
         throw InterpreterError(
             process.id, process.pc,
             "invalid container register storage");
     }
-    process.frame->container_registers[id] = std::move(value);
+    const auto target = resolve_frame_register(
+        *process.frame, SubprogramRegisterKind::container, id);
+    if (target.reg >= target.frame->container_registers.size()) {
+        throw InterpreterError(
+            process.id, process.pc,
+            "invalid container register storage");
+    }
+    target.frame->container_registers[target.reg] = std::move(value);
 }
 
 [[nodiscard]] Interpreter::Impl::SharedContainerValue

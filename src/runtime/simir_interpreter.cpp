@@ -1478,6 +1478,31 @@ SubprogramId Interpreter::add_subprogram(Process program)
     overlay->container_register_types
         = std::move(program.container_register_types);
     overlay->string_register_count = program.string_register_count;
+    // Its window registers, and each register file's window index.
+    if (!program.windows.empty()) {
+        overlay->packed_windows.assign(program.register_count,
+            ProcessProgramOverlay::no_window);
+        overlay->string_windows.assign(program.string_register_count,
+            ProcessProgramOverlay::no_window);
+        overlay->container_windows.assign(program.container_register_count,
+            ProcessProgramOverlay::no_window);
+        for (std::size_t index { }; index < program.windows.size(); ++index) {
+            const auto& window = program.windows[index];
+            auto& windows = window.kind == SubprogramRegisterKind::packed
+                ? overlay->packed_windows
+                : window.kind == SubprogramRegisterKind::string
+                ? overlay->string_windows
+                : overlay->container_windows;
+            if (window.reg >= windows.size()
+                || windows[window.reg] != ProcessProgramOverlay::no_window) {
+                throw std::invalid_argument {
+                    "SimIR subprogram window names an invalid register"
+                };
+            }
+            windows[window.reg] = static_cast<std::uint32_t>(index);
+        }
+        overlay->windows = std::move(program.windows);
+    }
     const auto id = static_cast<SubprogramId>(impl_->subprograms.size());
     overlay->subprogram = id;
     // Its sampled reads need the histories a process's would (IEEE

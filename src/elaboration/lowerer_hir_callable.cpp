@@ -14155,7 +14155,7 @@ Lowerer::lower_hir_class_callable_invocation(
         }
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
-        hir_callable_frames_.push_back(std::move(frame));
+        push_hir_callable_frame(std::move(frame));
         key_reservation.commit();
         if (!allocate_hir_static_callable_declarations(frame_index)) {
             return std::nullopt;
@@ -25918,7 +25918,7 @@ Lowerer::lower_hir_function_call_value(
         allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
-        hir_callable_frames_.push_back(std::move(frame));
+        push_hir_callable_frame(std::move(frame));
         key_reservation.commit();
         if (!allocate_hir_static_callable_declarations(frame_index)) {
             return std::nullopt;
@@ -26849,7 +26849,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_register_call(
         frame.directions.push_back(frontend::PortDirection::Input);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
-        hir_callable_frames_.push_back(std::move(frame));
+        push_hir_callable_frame(std::move(frame));
         key_reservation.commit();
         if (!allocate_hir_static_callable_declarations(frame_index)) {
             return std::nullopt;
@@ -28979,7 +28979,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
-        hir_callable_frames_.push_back(std::move(frame));
+        push_hir_callable_frame(std::move(frame));
         key_reservation.commit();
         if (!allocate_hir_static_callable_declarations(frame_index)) {
             return std::nullopt;
@@ -30953,7 +30953,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         allocate_hir_vhdl_line_frame_bounds(frame, frame_index);
         frame.allocated = true;
         inherit_enclosing_hir_frame_facts(frame);
-        hir_callable_frames_.push_back(std::move(frame));
+        push_hir_callable_frame(std::move(frame));
         key_reservation.commit();
     }
 

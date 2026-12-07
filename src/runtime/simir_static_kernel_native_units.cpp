@@ -594,7 +594,9 @@ Interpreter::Impl::StaticKernel::operation_tier(const std::uint32_t member_index
     // (FSIM_KERNEL_VERIFY) is the reference evaluator's own run: the compiled
     // code is checked against it, not against more generated code.
     if (codegen_ == nullptr || replaying_ || native_helpers_.step_ops[0] == nullptr
-        || members_[member_index].operations().empty()) {
+        || members_[member_index].operations().empty()
+        // (Its register accesses resolve windows: Member::windowed.)
+        || members_[member_index].windowed || members_[member_index].binds_windows) {
         return nullptr;
     }
     const bool built = operation_tiers_.size() == members_.size()

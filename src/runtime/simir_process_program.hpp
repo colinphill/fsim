@@ -5,6 +5,7 @@
 #include "fsim/support/atomic_shared_ptr.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -164,6 +165,15 @@ struct ProcessProgramOverlay {
     /// normalization overlay: the frames it runs are that program's
     /// (DebugFrameProgram).
     std::optional<SubprogramId> subprogram;
+    /// Its window registers (Process::windows) and, per register file, each
+    /// register's window index (no_window: the frame's own register), sized
+    /// to the file when it has windows and empty otherwise.
+    std::vector<SubprogramWindow> windows;
+    static constexpr std::uint32_t no_window
+        = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> packed_windows;
+    std::vector<std::uint32_t> string_windows;
+    std::vector<std::uint32_t> container_windows;
 };
 
 /// One fused combinational cone installed by the elaboration fusion planner.

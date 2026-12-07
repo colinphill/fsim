@@ -257,6 +257,21 @@ struct SubprogramCopy {
         = default;
 };
 
+/// A window register of a subprogram program (REPLAN R4 static link): a
+/// register of the program's frame that denotes, for the whole activation,
+/// a register of the activation of the subprogram that encloses its body (a
+/// variable, formal or captured bound declared there, which a nested
+/// subprogram reads and writes by up-level reference: IEEE 1076-2008 4.2.1,
+/// 4.3, 12.1). The invocation names that register (InvokeSubprogram::
+/// windows); no copy is made, so the enclosing activation sees every write
+/// at once and a debugger reading either frame sees one object.
+struct SubprogramWindow {
+    SubprogramRegisterKind kind { SubprogramRegisterKind::packed };
+    std::uint32_t reg { };
+    friend bool operator==(const SubprogramWindow&, const SubprogramWindow&)
+        = default;
+};
+
 /// Run subprogram program `callee` on a new frame of its own, to its
 /// ReturnSubprogram, for the calling process: the caller remains the process
 /// whose drivers its signal assignments use and whose reports it issues.
@@ -272,11 +287,18 @@ struct SubprogramCopy {
 /// variables of the protected object a method program runs on, IEEE
 /// 1076-2008 5.6.2): slot k denotes the object the caller's operand
 /// `containers[k]` denotes.
+/// `windows` binds the callee's window registers (Process::windows): window
+/// k denotes what the caller's register `windows[k]` (of the window's kind)
+/// denotes: that register of the caller's frame, or, when it is a window of
+/// the caller's own program, the register its binding denotes (a sibling
+/// nested subprogram passes its windows on). Resolved when the invocation
+/// starts.
 struct InvokeSubprogram {
     SubprogramId callee { };
     RareVector<SubprogramCopy> copies;
     RareVector<SignalRef> signals;
     RareVector<ContainerRef> containers;
+    RareVector<std::uint32_t> windows;
 };
 
 /// End the activation of the subprogram program that is running; the

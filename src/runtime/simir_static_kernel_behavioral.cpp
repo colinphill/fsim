@@ -1325,6 +1325,9 @@ PackedLogic4 Interpreter::Impl::StaticKernel::thread_register(
     const RegisterId reg) const
 {
     const auto& member = members_[member_index];
+    if (const auto* window = window_register(member, reg)) [[unlikely]] {
+        return *window;
+    }
     if (member.compiled && !member.generic_mode) {
         const auto& body = *member.compiled;
         if (reg >= body.register_widths.size()) {
@@ -1350,6 +1353,10 @@ void Interpreter::Impl::StaticKernel::set_thread_register(
     const RegisterId reg, const PackedLogic4& value)
 {
     auto& member = members_[member_index];
+    if (auto* window = window_register(member, reg)) [[unlikely]] {
+        *window = value;
+        return;
+    }
     if (member.compiled && !member.generic_mode) {
         auto& body = *member.compiled;
         if (reg >= body.register_widths.size()
@@ -2193,6 +2200,9 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             if (!invoke->signals.empty() && invoke->callee < count) {
                 sites[invoke->callee].emplace_back(index, at);
             }
+            if (!invoke->windows.empty()) {
+                members_[index].binds_windows = true;
+            }
             if (invoke->callee >= count || !impl_.subprograms[invoke->callee]) {
                 throw std::invalid_argument(
                     "static kernel invocation names no subprogram program");
@@ -2286,6 +2296,26 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             member.dynamic_containers = defaults;
         }
         member.strings.assign(program.string_register_count(), KernelString { });
+        // Its window registers (REPLAN R4 static link): their own entries
+        // stay empty (a width-0 value), each access resolving the window.
+        if (!overlay.windows.empty()) {
+            member.windowed = true;
+            const auto index = [](const std::vector<std::uint32_t>& from) {
+                std::vector<std::uint32_t> to(from.size(), no_slot);
+                for (std::size_t at = 0U; at < from.size(); ++at) {
+                    if (from[at] != ProcessProgramOverlay::no_window) {
+                        to[at] = from[at];
+                    }
+                }
+                return to;
+            };
+            member.packed_windows = index(overlay.packed_windows);
+            member.string_windows = index(overlay.string_windows);
+            member.container_windows = index(overlay.container_windows);
+            for (const auto& window : overlay.windows) {
+                member.window_kinds.push_back(window.kind);
+            }
+        }
         if (keep_names) {
             profile_names_.push_back(std::string { program.name() } + " subprogram "
                 + std::to_string(id));
@@ -2447,9 +2477,12 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     subprogram_native_containers_.assign(count, 0U);
     for (SubprogramId id = 0U; id < count; ++id) {
+        // (A windowed program's container windows denote the enclosing
+        // activation's reference-format values: REPLAN R4 static link.)
         subprogram_native_containers_[id] = subprogram_suspends_[id] == 0U
                 && self_invoking[id] == 0U
                 && component_size[component[id]] == 1U
+                && (!impl_.subprograms[id] || impl_.subprograms[id]->windows.empty())
             ? 1U : 0U;
     }
     // An interface register whose invocations copy different widths (or
@@ -2497,6 +2530,7 @@ void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
     state.bound_signals = member.bound_signals;
     state.bound_slots = member.bound_slots;
     state.bound_containers = member.bound_containers;
+    state.window_targets = member.window_targets;
 }
 
 void Interpreter::Impl::StaticKernel::load_activation(Member& member,
@@ -2528,6 +2562,7 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
     load(member.dynamic_containers, state.containers);
     member.generic_mode = state.generic_mode;
     load(member.bound_containers, state.bound_containers);
+    load(member.window_targets, state.window_targets);
     if (!member.contextual_representatives.empty()) {
         load(member.bound_signals, state.bound_signals);
         load(member.bound_slots, state.bound_slots);
@@ -3012,6 +3047,35 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
     return stop;
 }
 
+Interpreter::Impl::StaticKernel::Member::WindowTarget
+Interpreter::Impl::StaticKernel::window_binding(const std::uint32_t caller,
+    const SubprogramRegisterKind kind, const std::uint32_t reg) const
+{
+    const auto& member = members_[caller];
+    if (member.windowed) {
+        const auto& windows = kind == SubprogramRegisterKind::packed
+            ? member.packed_windows
+            : kind == SubprogramRegisterKind::string ? member.string_windows
+                                                     : member.container_windows;
+        if (reg < windows.size() && windows[reg] != no_slot) {
+            return member.window_targets[windows[reg]];
+        }
+    }
+    // (A container window denotes a reference-format value:
+    // plan_reference_containers keeps every register a window binds one.)
+    const bool valid = kind == SubprogramRegisterKind::packed
+        ? reg < member.registers.size()
+        : kind == SubprogramRegisterKind::string
+        ? reg < member.strings.size()
+        : member.dynamic_container(static_cast<ContainerRegisterId>(reg));
+    if (!valid) {
+        throw std::invalid_argument {
+            "static kernel subprogram window binds an invalid register"
+        };
+    }
+    return { caller, reg };
+}
+
 std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     const std::uint32_t caller_index, const std::uint32_t caller_thread,
     const std::uint32_t pc, const InvokeSubprogram& operation,
@@ -3074,7 +3138,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
             && copy.callee < callee.registers.size()) {
             if (caller_body == nullptr) {
                 words.emplace_back();
-                packed.push_back(caller.registers[copy.caller]);
+                // (An actual in a window of a windowed caller is the
+                // register the window denotes.)
+                const auto* window = window_register(caller, copy.caller);
+                packed.push_back(window != nullptr ? *window
+                                                   : caller.registers[copy.caller]);
             } else {
                 words.push_back(callee.compiled
                         ? direct_word(*caller_body, caller_registers, copy.caller,
@@ -3091,7 +3159,14 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         } else if (copy.kind == SubprogramRegisterKind::string
             && copy.caller < caller.strings.size()
             && copy.callee < callee.strings.size()) {
-            strings.push_back(caller.strings[copy.caller]);
+            const auto* window = window_string(caller, copy.caller);
+            strings.push_back(window != nullptr ? *window : caller.strings[copy.caller]);
+        } else if (auto* window = window_container(caller,
+                       static_cast<ContainerRegisterId>(copy.caller));
+            copy.kind == SubprogramRegisterKind::container && window != nullptr
+            && copy.callee < callee.container_registers.size()) {
+            containers.push_back(subprogram_copy_moves(copies, index)
+                    ? std::move(*window) : *window);
         } else if (container_copy(copy) && caller.dynamic_container(copy.caller)) {
             // A container copied in and back moves (subprogram_copy_moves).
             containers.push_back(subprogram_copy_moves(copies, index)
@@ -3156,6 +3231,25 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     }
     if (profile_ && !operation.containers.empty()) {
         ++profile_container_slot_activations_;
+    }
+    // A windowed program's windows: the registers of the enclosing
+    // activation this invocation names (REPLAN R4 static link).
+    if (callee.windowed || !operation.windows.empty()) {
+        if (operation.windows.size() != callee.window_kinds.size()) {
+            fail(caller_index, pc,
+                "subprogram invocation binds another number of windows");
+        }
+        // (Built apart: a windowed program invoking itself passes on its
+        // own windows, read from the same member.)
+        std::vector<Member::WindowTarget> targets(operation.windows.size());
+        for (std::size_t window = 0U; window < operation.windows.size(); ++window) {
+            targets[window] = window_binding(caller_index,
+                callee.window_kinds[window], operation.windows[window]);
+        }
+        callee.window_targets = std::move(targets);
+        if (profile_) {
+            ++profile_window_activations_;
+        }
     }
     // A contextual program's slots: this invocation's actuals (an actual
     // the compiled body cannot take runs the activation generically).
@@ -3319,6 +3413,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         if (caller_thread == no_slot) {
             fail(caller_index, pc, "an invoked subprogram program suspended");
         }
+        if (callee.windowed) {
+            // Its windows denote the enclosing activation's live state,
+            // which a parked chain sets aside (the plan refuses a windowed
+            // program that may suspend).
+            fail(caller_index, pc,
+                "a subprogram program with window registers suspended");
+        }
         std::uint32_t id = 0U;
         if (!free_parked_activations_.empty()) {
             id = free_parked_activations_.back();
@@ -3425,12 +3526,20 @@ void Interpreter::Impl::StaticKernel::store_activation_results(
         if (!copy.out) {
             continue;
         }
+        // (An actual in a window of a windowed caller is the register the
+        // window denotes.)
         if (copy.kind == SubprogramRegisterKind::packed) {
-            caller.registers[copy.caller] = std::move(results.packed[next_packed++]);
+            auto* window = window_register(caller, copy.caller);
+            (window != nullptr ? *window : caller.registers[copy.caller])
+                = std::move(results.packed[next_packed++]);
         } else if (copy.kind == SubprogramRegisterKind::string) {
-            caller.strings[copy.caller] = std::move(results.strings[next_string++]);
+            auto* window = window_string(caller, copy.caller);
+            (window != nullptr ? *window : caller.strings[copy.caller])
+                = std::move(results.strings[next_string++]);
         } else {
-            caller.dynamic_containers[copy.caller]
+            auto* window = window_container(caller,
+                static_cast<ContainerRegisterId>(copy.caller));
+            (window != nullptr ? *window : caller.dynamic_containers[copy.caller])
                 = std::move(results.containers[next_container++]);
         }
     }
@@ -3887,6 +3996,9 @@ void Interpreter::Impl::StaticKernel::delayed_host_write(
     // generated code both make them here.
     auto& member = members_[member_index];
     const auto packed_register = [&](const RegisterId id) -> PackedLogic4& {
+        if (auto* window = window_register(member, id)) [[unlikely]] {
+            return *window;
+        }
         if (id >= member.registers.size()) {
             fail(member_index, pc, "invalid register ID");
         }
@@ -4015,19 +4127,11 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
     }
     [[nodiscard]] PackedLogic4& packed(const RegisterId id) override
     {
-        auto& registers = kernel.members_[member].registers;
-        if (id >= registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        return registers[id];
+        return kernel.member_packed(member, pc, id);
     }
     [[nodiscard]] std::string& text(const StringRegisterId id) override
     {
-        auto& strings = kernel.members_[member].strings;
-        if (id >= strings.size()) {
-            kernel.fail(member, pc, "invalid string register ID");
-        }
-        return loan.lend(strings[id]);
+        return loan.lend(kernel.member_text(member, pc, id));
     }
     /// The string registers the operation wrote take their values.
     void give_back() { loan.give_back(); }
@@ -4050,18 +4154,15 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
     // element, as element writes would be.
     [[nodiscard]] ContainerValue container(const ContainerRegisterId id) override
     {
-        auto& state = kernel.members_[member];
-        if (state.dynamic_container(id)) {
-            return *state.dynamic_containers[id];
+        if (const auto* dynamic = kernel.member_dynamic(member, id)) {
+            return **dynamic;
         }
         return arena_value(arena_register(id));
     }
     void write_container(const ContainerRegisterId id, ContainerValue value) override
     {
-        auto& state = kernel.members_[member];
-        if (state.dynamic_container(id)) {
-            state.dynamic_containers[id]
-                = std::make_shared<ContainerValue>(std::move(value));
+        if (auto* dynamic = kernel.member_dynamic(member, id)) {
+            *dynamic = std::make_shared<ContainerValue>(std::move(value));
             return;
         }
         write_arena(arena_register(id), value);
@@ -4191,11 +4292,7 @@ struct Interpreter::Impl::StaticKernel::MemberAssertionStorage final
     }
     [[nodiscard]] PackedLogic4& packed(const RegisterId id)
     {
-        auto& registers = kernel.members_[member].registers;
-        if (id >= registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        return registers[id];
+        return kernel.member_packed(member, pc, id);
     }
     StaticKernel& kernel;
     std::uint32_t member;
@@ -4816,19 +4913,12 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
     }
     [[nodiscard]] PackedLogic4 packed(const RegisterId id, std::size_t) override
     {
-        const auto& registers = kernel.members_[member].registers;
-        if (id >= registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        return registers[id];
+        return kernel.member_packed(member, pc, id);
     }
     void write_packed(const RegisterId id, const PackedLogic4& value) override
     {
         auto& state = kernel.members_[member];
-        if (id >= state.registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        state.registers[id] = Impl::coerce_value_kind(value,
+        kernel.member_packed(member, pc, id) = Impl::coerce_value_kind(value,
             id < state.register_kinds.size() ? state.register_kinds[id]
                                              : ValueKind::logic4);
     }
@@ -4844,20 +4934,19 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
     // (static_kernel_vhdl_api_container_operation).
     [[nodiscard]] ContainerValue container(const ContainerRegisterId id) override
     {
-        const auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        const auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        return *state.dynamic_containers[id];
+        return **dynamic;
     }
     void write_container(const ContainerRegisterId id, ContainerValue value) override
     {
-        auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        state.dynamic_containers[id]
-            = std::make_shared<ContainerValue>(std::move(value));
+        *dynamic = std::make_shared<ContainerValue>(std::move(value));
     }
     [[nodiscard]] ProcessProgramView program() override
     {
@@ -4879,11 +4968,7 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
     }
     [[nodiscard]] KernelString& string(const StringRegisterId id)
     {
-        auto& strings = kernel.members_[member].strings;
-        if (id >= strings.size()) {
-            kernel.fail(member, pc, "invalid string register ID");
-        }
-        return strings[id];
+        return kernel.member_text(member, pc, id);
     }
     StaticKernel& kernel;
     std::uint32_t member;
@@ -4918,11 +5003,7 @@ struct Interpreter::Impl::StaticKernel::MemberRandomizeStorage final
     }
     [[nodiscard]] PackedLogic4& slot(const RegisterId id)
     {
-        auto& registers = kernel.members_[member].registers;
-        if (id >= registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        return registers[id];
+        return kernel.member_packed(member, pc, id);
     }
     [[nodiscard]] PackedLogic4 packed(const RegisterId id, std::size_t) override
     {
@@ -4934,20 +5015,19 @@ struct Interpreter::Impl::StaticKernel::MemberRandomizeStorage final
     }
     [[nodiscard]] ContainerValue container(const ContainerRegisterId id) override
     {
-        const auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        const auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        return *state.dynamic_containers[id];
+        return **dynamic;
     }
     void write_container(const ContainerRegisterId id, ContainerValue value) override
     {
-        auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        state.dynamic_containers[id]
-            = std::make_shared<ContainerValue>(std::move(value));
+        *dynamic = std::make_shared<ContainerValue>(std::move(value));
     }
     [[nodiscard]] std::uint32_t next_random() override
     {
@@ -4971,11 +5051,7 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
     }
     [[nodiscard]] PackedLogic4& packed(const RegisterId id)
     {
-        auto& registers = kernel.members_[member].registers;
-        if (id >= registers.size()) {
-            kernel.fail(member, pc, "invalid register ID");
-        }
-        return registers[id];
+        return kernel.member_packed(member, pc, id);
     }
     [[nodiscard]] const PackedLogic4& read(const RegisterId id) override
     {
@@ -4987,34 +5063,27 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
     }
     [[nodiscard]] std::string& string(const StringRegisterId id) override
     {
-        auto& strings = kernel.members_[member].strings;
-        if (id >= strings.size()) {
-            kernel.fail(member, pc, "invalid string register ID");
-        }
-        return loan.lend(strings[id]);
+        return loan.lend(kernel.member_text(member, pc, id));
     }
     [[nodiscard]] std::string_view read_string(const StringRegisterId id) override
     {
         // A register the operation has not written is read in place; one
         // it has written reads the lent copy (its own write).
-        const auto& strings = kernel.members_[member].strings;
-        if (id >= strings.size()) {
-            kernel.fail(member, pc, "invalid string register ID");
-        }
-        if (const auto* copy = loan.lent(strings[id])) {
+        auto& text = kernel.member_text(member, pc, id);
+        if (const auto* copy = loan.lent(text)) {
             return *copy;
         }
-        return strings[id].view();
+        return text.view();
     }
     /// The string registers the operation wrote take their values.
     void give_back() { loan.give_back(); }
     [[nodiscard]] ContainerValue& container(const ContainerRegisterId id) override
     {
-        auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        auto& storage = state.dynamic_containers[id];
+        auto& storage = *dynamic;
         if (storage.use_count() != 1) {
             storage = std::make_shared<ContainerValue>(*storage);
         }
@@ -5023,11 +5092,11 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
     [[nodiscard]] const ContainerValue& read_container(
         const ContainerRegisterId id) override
     {
-        const auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        const auto* dynamic = kernel.member_dynamic(member, id);
+        if (dynamic == nullptr) {
             kernel.fail(member, pc, "invalid container register ID");
         }
-        return *state.dynamic_containers[id];
+        return **dynamic;
     }
     [[nodiscard]] std::uint32_t next_random() override
     {
@@ -5107,12 +5176,18 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
 {
     auto& member = members_[member_index];
     const auto string_register = [&](const StringRegisterId id) -> KernelString& {
+        if (auto* window = window_string(member, id)) [[unlikely]] {
+            return *window;
+        }
         if (id >= member.strings.size()) {
             fail(member_index, pc, "invalid string register ID");
         }
         return member.strings[id];
     };
     const auto packed_register = [&](const RegisterId id) -> PackedLogic4& {
+        if (auto* window = window_register(member, id)) [[unlikely]] {
+            return *window;
+        }
         if (id >= member.registers.size()) {
             fail(member_index, pc, "invalid register ID");
         }
@@ -5164,7 +5239,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             if (member.dynamic_container(op.destination)) {
                 // The object's value (IEEE 1800-2023 7.6): a kernel array's
                 // elements in ordinal order, else the host's.
-                auto& storage = member.dynamic_containers[op.destination];
+                auto& storage = *member_dynamic(member_index, op.destination);
                 ContainerValue value;
                 if (container_object_of(member, op.object) < container_of_object_.size()
                     && container_of_object_[container_object_of(member, op.object)] != no_container
@@ -5332,7 +5407,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         "a reference-format register");
                 }
                 capture.container
-                    = *member.dynamic_containers[op.container_source];
+                    = **member_dynamic(member_index, op.container_source);
                 break;
             }
             impl_.write_object_string_element(op, member.vhdl
@@ -5347,7 +5422,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             return;
         } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
             if (member.dynamic_container(op.source)) {
-                const auto& value = *member.dynamic_containers[op.source];
+                const auto& value = **member_dynamic(member_index, op.source);
                 if (container_object_of(member, op.object) < container_of_object_.size()
                     && container_of_object_[container_object_of(member, op.object)] != no_container
                     && containers_[container_of_object_[container_object_of(member, op.object)]].storage
@@ -6504,6 +6579,9 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
     const auto member_index = threads_[index].member;
     auto& member = members_[member_index];
     const auto read = [&](const RegisterId reg) -> PackedLogic4 {
+        if (const auto* window = window_register(member, reg)) [[unlikely]] {
+            return *window;
+        }
         if (member.compiled && !member.generic_mode) {
             const auto& body = *member.compiled;
             if (reg >= body.register_widths.size()) {

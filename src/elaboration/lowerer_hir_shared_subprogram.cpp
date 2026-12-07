@@ -481,6 +481,143 @@ bool Lowerer::hir_protected_slot_frame(const HirCallableFrame& frame) noexcept
         : !frame.vhdl_protected_receiver;
 }
 
+std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
+    const HirCallableFrame& frame) const
+{
+    const auto refuse = [&](const std::string_view reason)
+        -> std::optional<HirWindowPlan> {
+        hir_shared_window_refusal_ = std::string { reason };
+        return std::nullopt;
+    };
+    if (specialized_hir_unit_ == nullptr) {
+        return refuse("unit");
+    }
+    const auto& semantics = specialized_hir_unit_->design().semantics;
+    HirWindowPlan plan;
+    for (auto ancestor = hir_enclosing_callable_frame(frame); ancestor;
+         ancestor = hir_enclosing_callable_frame(
+             hir_callable_frames_[*ancestor])) {
+        if (plan.ancestors.size() >= hir_callable_frames_.size()) {
+            return refuse("cycle");
+        }
+        plan.ancestors.push_back(*ancestor);
+    }
+    if (plan.ancestors.empty()) {
+        return refuse("no enclosing frame");
+    }
+    if (*frame.enclosing_callable_invocation_identity
+        != hir_callable_frames_[plan.ancestors.front()].invocation_identity) {
+        return refuse("enclosing frame");
+    }
+    const auto add_window = [&](const SubprogramRegisterKind kind,
+                                const std::uint32_t reg) {
+        const auto [entry, inserted] = plan.window_of.try_emplace(
+            HirWindowPlan::slot(kind, reg),
+            static_cast<std::uint32_t>(plan.windows.size()));
+        if (inserted) {
+            plan.windows.push_back({ kind, reg });
+        }
+    };
+    for (const auto index : plan.ancestors) {
+        const auto& ancestor = hir_callable_frames_[index];
+        // What the nested body could reach of the ancestor's activation
+        // other than its registers stays in the process.
+        if (!ancestor.signal_formals.empty()) {
+            return refuse("signal formal");
+        }
+        if (!ancestor.vhdl_protected_members.empty()
+            || !ancestor.vhdl_protected_formals.empty()
+            || ancestor.vhdl_protected_receiver || ancestor.class_receiver
+            || ancestor.callee_unit != nullptr
+            || !ancestor.interface_receiver.empty()) {
+            return refuse("receiver");
+        }
+        if (!ancestor.static_variables.empty()
+            || !ancestor.static_string_variables.empty()
+            || !ancestor.static_container_variables.empty()) {
+            return refuse("static variables");
+        }
+        if (!ancestor.body_vhdl_scalar_ranges.empty()) {
+            return refuse("scalar ranges");
+        }
+        if (ancestor.vhdl_line_result_bounds || !ancestor.scope.valid()) {
+            return refuse("formals");
+        }
+        // Its body's registers: the snapshot once lowered, the live maps
+        // while its statements are being lowered (a call from its body).
+        const bool active = active_hir_callable_ == index;
+        if (!ancestor.snapshot_complete && !active) {
+            return refuse("incomplete");
+        }
+        const auto& packed = ancestor.snapshot_complete
+            ? ancestor.body_registers
+            : hir_local_registers_;
+        const auto& strings = ancestor.snapshot_complete
+            ? ancestor.body_string_registers
+            : hir_local_string_registers_;
+        // Only the declarations of the ancestor's declarative regions (not
+        // a loop parameter of its statements): visible in a nested body.
+        const auto visible = [&](const std::uint32_t key) {
+            const auto declaration = specialized_hir_unit_->find_declaration(
+                semantic::DeclarationId::from_index(key));
+            if (!declaration || declaration->vhdl == nullptr) {
+                return false;
+            }
+            return semantic::scope_within(
+                semantics, ancestor.scope, declaration->vhdl->scope);
+        };
+        HirWindowPlan::Level level;
+        for (const auto& [key, reg] : packed) {
+            if (visible(key)) {
+                level.packed.emplace_back(key, reg);
+            }
+        }
+        for (const auto& [key, reg] : strings) {
+            if (!visible(key)) {
+                continue;
+            }
+            if (hir_vhdl_line_bounds_.contains(reg)) {
+                return refuse("line");
+            }
+            level.strings.emplace_back(key, reg);
+        }
+        for (const auto& [key, local] : ancestor.vhdl_shaped_formals) {
+            if (local.heap_handle || local.heap_handle_declaration
+                || local.access_type != nullptr || !local.heap_members.empty()
+                || local.record_container || local.view_of) {
+                return refuse("shaped formal");
+            }
+            level.shaped.emplace_back(key, local.container);
+        }
+        for (const auto& [key, bounds] : ancestor.vhdl_string_formal_bounds) {
+            if (bounds.handle) {
+                return refuse("line formal");
+            }
+            level.string_bounds.emplace_back(key, bounds);
+        }
+        std::ranges::sort(level.packed);
+        std::ranges::sort(level.strings);
+        std::ranges::sort(level.shaped);
+        std::ranges::sort(level.string_bounds, { },
+            [](const auto& entry) { return entry.first; });
+        for (const auto& [key, reg] : level.packed) {
+            add_window(SubprogramRegisterKind::packed, reg);
+        }
+        for (const auto& [key, reg] : level.strings) {
+            add_window(SubprogramRegisterKind::string, reg);
+        }
+        for (const auto& [key, reg] : level.shaped) {
+            add_window(SubprogramRegisterKind::container, reg);
+        }
+        for (const auto& [key, bounds] : level.string_bounds) {
+            add_window(SubprogramRegisterKind::packed, bounds.left);
+            add_window(SubprogramRegisterKind::packed, bounds.descending);
+        }
+        plan.levels.push_back(std::move(level));
+    }
+    return plan;
+}
+
 std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     const HirCallableFrame& frame, const bool protected_slots)
 {
@@ -554,8 +691,15 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         return refuse(std::string { "formals signal actual " }
             + std::string { hir_signal_operand_refusal_ });
     }
+    // A nested frame reaches its enclosing activations through window
+    // registers (REPLAN R4 static link).
+    std::optional<HirWindowPlan> windows;
     if (frame.enclosing_callable_invocation_identity) {
-        return refuse("environment enclosing callable");
+        windows = hir_shared_window_plan(frame);
+        if (!windows) {
+            return refuse("environment enclosing "
+                + hir_shared_window_refusal_);
+        }
     }
     if (!frame.static_variables.empty()
         || !frame.static_string_variables.empty()
@@ -612,6 +756,11 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
                 }
                 return frame.vhdl_protected_members[index].declaration.value();
             }
+            // Which activation encloses it is the invocation's binding;
+            // what encloses it, the enclosing frames' keys below.
+            if (part == CallableKey::Part::lexical_parent) {
+                return 0U;
+            }
             const bool identity
                 = ((part == CallableKey::Part::signal_formal
                        || part == CallableKey::Part::ref_signal)
@@ -663,6 +812,60 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         return refuse("unit");
     }
     key.add(CallableKey::Part::language, static_cast<int>(language_));
+    if (windows) {
+        for (std::size_t level { }; level < windows->ancestors.size(); ++level) {
+            const auto& ancestor
+                = hir_callable_frames_[windows->ancestors[level]];
+            if (ancestor.memo_key.empty()) {
+                return refuse("environment enclosing key");
+            }
+            key.add(CallableKey::Part::enclosing_body, level);
+            key.append(ancestor.memo_key.with_values_mapped(
+                [](const CallableKey::Part part, std::size_t,
+                    const std::uint64_t value) -> std::uint64_t {
+                    return part == CallableKey::Part::lexical_parent
+                        ? 0U : value;
+                }));
+        }
+        // Each entry with the window it is (an ancestor's register that a
+        // nearer one inherited is one window).
+        const auto window_index = [&](const SubprogramRegisterKind kind,
+                                      const std::uint32_t reg) {
+            return windows->window_of.at(HirWindowPlan::slot(kind, reg));
+        };
+        const auto packed_window = [&](const std::size_t level,
+                                       const std::uint32_t declaration,
+                                       const std::uint32_t role,
+                                       const RegisterId reg) {
+            key.add(CallableKey::Part::window,
+                static_cast<int>(SubprogramRegisterKind::packed), level,
+                declaration, role,
+                window_index(SubprogramRegisterKind::packed, reg),
+                register_width(reg), static_cast<int>(register_domain(reg)));
+        };
+        for (std::size_t level { }; level < windows->levels.size(); ++level) {
+            const auto& entries = windows->levels[level];
+            for (const auto& [declaration, reg] : entries.packed) {
+                packed_window(level, declaration, 0U, reg);
+            }
+            for (const auto& [declaration, reg] : entries.strings) {
+                key.add(CallableKey::Part::window,
+                    static_cast<int>(SubprogramRegisterKind::string), level,
+                    declaration,
+                    window_index(SubprogramRegisterKind::string, reg));
+            }
+            for (const auto& [declaration, reg] : entries.shaped) {
+                key.add(CallableKey::Part::window,
+                    static_cast<int>(SubprogramRegisterKind::container), level,
+                    declaration,
+                    window_index(SubprogramRegisterKind::container, reg));
+            }
+            for (const auto& [declaration, bounds] : entries.string_bounds) {
+                packed_window(level, declaration, 1U, bounds.left);
+                packed_window(level, declaration, 2U, bounds.descending);
+            }
+        }
+    }
     if (protected_slots) {
         // (Its members by declaration: no storage key compares equal.)
         key.add(CallableKey::Part::protected_member);
@@ -1247,9 +1450,136 @@ Lowerer::lower_hir_shared_subprogram(
     adopted.shared_decided = true;
     adopted.shared_subprogram.reset();
 
+    // A nested frame's enclosing activations (REPLAN R4 static link): each
+    // register they make visible is a window register of the program, and
+    // each enclosing frame is there again with those registers, lowered (it
+    // is never called from the program): the body names the enclosing
+    // objects through them as a body lowered in place names the enclosing
+    // frame's registers (IEEE 1076-2008 12.1).
+    std::vector<HirCallableFrame> enclosing;
+    if (frame.enclosing_callable_invocation_identity) {
+        const auto plan = hir_shared_window_plan(frame);
+        if (!plan) {
+            return refuse("environment enclosing " + hir_shared_window_refusal_);
+        }
+        if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+            std::string text = "windows " + std::to_string(plan->windows.size());
+            const auto name = [&](const std::uint32_t key) {
+                const auto declaration = specialized_hir_unit_->find_declaration(
+                    semantic::DeclarationId::from_index(key));
+                return declaration && declaration->vhdl != nullptr
+                    ? std::string { declaration->vhdl->name }
+                    : std::to_string(key);
+            };
+            for (const auto& level : plan->levels) {
+                text += " |";
+                for (const auto& entry : level.packed) {
+                    text += " " + name(entry.first);
+                }
+                for (const auto& entry : level.strings) {
+                    text += " $" + name(entry.first);
+                }
+                for (const auto& entry : level.shaped) {
+                    text += " @" + name(entry.first);
+                }
+                for (const auto& entry : level.string_bounds) {
+                    text += " ^" + name(entry.first);
+                }
+            }
+            trace_shared(text + " key=" + key.debug_text());
+        }
+        std::vector<std::uint32_t> window_registers;
+        window_registers.reserve(plan->windows.size());
+        for (const auto& window : plan->windows) {
+            std::uint32_t own { };
+            switch (window.kind) {
+            case SubprogramRegisterKind::packed:
+                own = child.allocate_register(
+                    register_width(window.reg), register_domain(window.reg));
+                break;
+            case SubprogramRegisterKind::string:
+                own = child.allocate_string_register();
+                break;
+            case SubprogramRegisterKind::container:
+                own = child.allocate_container_register(
+                    process_.container_register_types[window.reg]);
+                break;
+            }
+            window_registers.push_back(own);
+            child.process_.windows.push_back({ window.kind, own });
+        }
+        const auto mapped = [&](const SubprogramRegisterKind kind,
+                                const std::uint32_t reg) {
+            return window_registers[plan->window_of.at(
+                HirWindowPlan::slot(kind, reg))];
+        };
+        for (std::size_t level { }; level < plan->ancestors.size(); ++level) {
+            const auto& entries = plan->levels[level];
+            HirCallableFrame copy = hir_callable_frames_[plan->ancestors[level]];
+            copy.body_registers.clear();
+            for (const auto& [declaration, reg] : entries.packed) {
+                copy.body_registers.emplace(declaration,
+                    mapped(SubprogramRegisterKind::packed, reg));
+            }
+            copy.body_string_registers.clear();
+            for (const auto& [declaration, reg] : entries.strings) {
+                copy.body_string_registers.emplace(declaration,
+                    mapped(SubprogramRegisterKind::string, reg));
+            }
+            for (const auto& [declaration, reg] : entries.shaped) {
+                copy.vhdl_shaped_formals.at(declaration).container
+                    = mapped(SubprogramRegisterKind::container, reg);
+            }
+            for (const auto& [declaration, bounds] : entries.string_bounds) {
+                auto& own = copy.vhdl_string_formal_bounds.at(declaration);
+                own.left = mapped(SubprogramRegisterKind::packed, bounds.left);
+                own.descending
+                    = mapped(SubprogramRegisterKind::packed, bounds.descending);
+            }
+            // Its interface registers are the enclosing lowering's: none of
+            // this program's.
+            copy.arguments.clear();
+            copy.string_arguments.clear();
+            copy.container_arguments.clear();
+            copy.container_output_defaults.clear();
+            copy.argument_is_string.clear();
+            copy.argument_is_container.clear();
+            copy.invocation_registers.clear();
+            copy.invocation_strings.clear();
+            copy.invocation_containers.clear();
+            copy.invocation_push_sites.clear();
+            copy.call_sites.clear();
+            copy.return_jumps.clear();
+            copy.target.reset();
+            copy.container_result.reset();
+            copy.container_result_default.reset();
+            copy.queued = false;
+            copy.lowered = true;
+            copy.snapshot_complete = true;
+            copy.shared_decided = true;
+            copy.shared_subprogram.reset();
+            enclosing.push_back(std::move(copy));
+        }
+    }
+
     // The program: call the body, then return to the invoking process.
-    child.hir_callable_frames_.push_back(std::move(adopted));
+    child.push_hir_callable_frame(std::move(adopted));
     child.hir_callable_indices_.emplace(frame.memo_key, 0U);
+    if (!enclosing.empty()) {
+        // Each enclosing frame names the next as its own enclosing one.
+        for (auto& copy : enclosing) {
+            copy.invocation_identity = child.next_callable_invocation_identity_++;
+        }
+        child.hir_callable_frames_.front().enclosing_callable_invocation_identity
+            = enclosing.front().invocation_identity;
+        for (std::size_t level { }; level < enclosing.size(); ++level) {
+            enclosing[level].enclosing_callable_invocation_identity
+                = level + 1U < enclosing.size()
+                ? std::optional { enclosing[level + 1U].invocation_identity }
+                : std::nullopt;
+            child.push_hir_callable_frame(std::move(enclosing[level]));
+        }
+    }
     child.process_.operations.emplace_back(runtime::simir::Call {
         0U, 1U, { } });
     child.process_.operations.emplace_back(ReturnSubprogram { });
@@ -1648,11 +1978,32 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
             "a protected method frame does not match its program"
         };
     }
+    // The registers of the enclosing activations its windows denote: this
+    // lowering's (its own, or windows of its own program passed on).
+    std::vector<std::uint32_t> windows;
+    if (frame.enclosing_callable_invocation_identity) {
+        const auto plan = hir_shared_window_plan(frame);
+        if (!plan) {
+            throw std::logic_error {
+                "a nested subprogram frame has no static link"
+            };
+        }
+        windows.reserve(plan->windows.size());
+        for (const auto& window : plan->windows) {
+            windows.push_back(window.reg);
+        }
+    }
+    if (windows.size() != design_.subprograms_.at(program).windows.size()) {
+        throw std::logic_error {
+            "a nested subprogram frame does not match its program's windows"
+        };
+    }
     process_.operations.emplace_back(InvokeSubprogram { program,
         std::move(copies),
         runtime::simir::RareVector<runtime::simir::SignalRef> { *operands },
         runtime::simir::RareVector<runtime::simir::ContainerRef> {
-            frame.shared_container_operands } });
+            frame.shared_container_operands },
+        runtime::simir::RareVector<std::uint32_t> { windows } });
     if (hir_invoked_programs_.insert(program).second) {
         const auto& written = design_.subprograms_.at(program).driver_regions;
         hir_invoked_driver_regions_.insert(

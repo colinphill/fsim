@@ -43,6 +43,11 @@
 # actuals sharing an object or a heap owner (key part 15 names each formal's
 # actual by its protected type; take_both has three: two package objects,
 # a package object and a process variable, one object for both),
+# six for the nested subprograms of three package subprograms reaching
+# the variables and formals of the activations enclosing them through
+# window registers (REPLAN R4 static link; key part 40 names each enclosing
+# frame's key, budget 0; values: nvc 1.23.1 and Vivado xsim 2025.2.1;
+# the kernel binds a window per invocation of a nested program, 38 in all),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -127,6 +132,7 @@ set(cases
   "protected_slots_b0|protected_slots.vhd|work.protected_slots|--standard,2008|ctx ae=3,ctx ag=19007,ctx al=19,ctx an=1,ctx be=3,ctx bg=102001,ctx bl=102,ctx bn=1,ctx ce=1,ctx cg=3003,ctx cl=3,ctx cn=1,ctx me=3,ctx mg=15002,ctx ml=15,ctx mn=1|10|32|container_slot_activations=49|b0"
   "protected_formals|protected_formals.vhd|work.protected_formals|--standard,2008|ctx 1h=1,ctx 1k=4,ctx 1m=1222,ctx 2h=0,ctx 2k=3,ctx 2m=111,ctx 3h=4,ctx 3k=9,ctx 3m=122334445,ctx b1=9,ctx b2=6,ctx g1=2,ctx g2=1,ctx mh=3,ctx mk=5,ctx mm=12334|8|15|container_slot_activations=82"
   "protected_formals_b0|protected_formals.vhd|work.protected_formals|--standard,2008|ctx 1h=1,ctx 1k=4,ctx 1m=1222,ctx 2h=0,ctx 2k=3,ctx 2m=111,ctx 3h=4,ctx 3k=9,ctx 3m=122334445,ctx b1=9,ctx b2=6,ctx g1=2,ctx g2=1,ctx mh=3,ctx mk=5,ctx mm=12334|5|15|container_slot_activations=82|b0"
+  "nested_static_link|nested_static_link.vhd|work.nested_static_link|--standard,2008|ctx p1depth=60,ctx p1inner=34,ctx p1outer=15,ctx p1reca=6,ctx p1recb=15,ctx p1sum=15,ctx p1text=994,ctx p1total=15,ctx p2depth=10,ctx p2inner=52,ctx p2outer=23,ctx p2reca=10,ctx p2recb=35,ctx p2sum=35,ctx p2text=1014,ctx p2total=35|6|40|window_activations=38&deopts=0|b0"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

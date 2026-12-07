@@ -9492,6 +9492,39 @@ private:
     // body's value comes back. Nullopt when a formal has no such register.
     [[nodiscard]] std::optional<std::vector<runtime::simir::SubprogramCopy>>
     hir_shared_frame_interface(const HirCallableFrame& frame) const;
+    // The static link of a nested frame's program (REPLAN R4): the frames
+    // lexically enclosing it, nearest first (`ancestors`, indices of this
+    // lowerer's frames), and per ancestor the registers it makes visible
+    // to the nested body (its formals and locals, the bounds and containers
+    // of its shaped and string formals: IEEE 1076-2008 4.3, 12.1) in a
+    // fixed order, keyed by declaration. `windows` lists each distinct
+    // register once (kind and this lowerer's register): the program's
+    // window registers in order, what an invocation binds them to.
+    struct HirWindowPlan {
+        struct Level {
+            std::vector<std::pair<std::uint32_t, RegisterId>> packed;
+            std::vector<std::pair<std::uint32_t, StringRegisterId>> strings;
+            std::vector<std::pair<std::uint32_t, ContainerRegisterId>> shaped;
+            std::vector<std::pair<std::uint32_t, HirVhdlStringFormalBounds>>
+                string_bounds;
+        };
+        std::vector<std::size_t> ancestors;
+        std::vector<Level> levels;
+        std::vector<runtime::simir::SubprogramWindow> windows;
+        // The window index of a register (kind in the top bits).
+        std::unordered_map<std::uint64_t, std::uint32_t> window_of;
+        [[nodiscard]] static std::uint64_t slot(
+            const runtime::simir::SubprogramRegisterKind kind,
+            const std::uint32_t reg) noexcept
+        {
+            return (static_cast<std::uint64_t>(kind) << 32U) | reg;
+        }
+    };
+    // The plan of `frame`, nullopt when what encloses it is no plain
+    // activation (hir_shared_window_refusal_ says why).
+    [[nodiscard]] std::optional<HirWindowPlan> hir_shared_window_plan(
+        const HirCallableFrame& frame) const;
+    mutable std::string hir_shared_window_refusal_;
     struct HirSharedSubprogram {
         runtime::simir::Process program;
         std::vector<runtime::simir::SubprogramCopy> interface;
@@ -9738,6 +9771,11 @@ private:
         std::optional<ContainerObjectId> container;
     };
     // The index of the frame of the callable lexically enclosing `frame`.
+    // Each frame's index by its invocation identity (frames are only ever
+    // appended, push_hir_callable_frame, or all cleared together).
+    std::unordered_map<std::uint32_t, std::size_t>
+        hir_callable_frame_by_identity_;
+    std::size_t push_hir_callable_frame(HirCallableFrame frame);
     [[nodiscard]] std::optional<std::size_t> hir_enclosing_callable_frame(
         const HirCallableFrame& frame) const;
     // A static local of a static callable keeps its value between calls;
