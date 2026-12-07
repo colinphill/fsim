@@ -2225,6 +2225,7 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
     if (!member.contextual_representatives.empty()) {
         member.bound_signals = std::move(state.bound_signals);
         member.bound_slots = std::move(state.bound_slots);
+        install_native_binding(member);
     }
 }
 
@@ -2391,7 +2392,30 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
         // (Its slots only reach generic operations and invocations.)
         body.bound_fields.clear();
     }
+    body.bound_slot_count = any
+        ? static_cast<std::uint32_t>(member.contextual_representatives.size()) : 0U;
     return true;
+}
+
+void Interpreter::Impl::StaticKernel::install_native_binding(Member& member)
+{
+    auto& bindings = member.native.bindings;
+    const auto slots = member.contextual_representatives.size();
+    // (No bindings of its own: the unit has no native code, or the body
+    // binds no slot field.)
+    if (!member.compiled || member.compiled->bound_slot_count != slots
+        || bindings.size() < 2U * slots) {
+        return;
+    }
+    for (std::size_t slot = 0U; slot < slots; ++slot) {
+        const auto kernel_slot = member.bound_slots[2U * slot + 1U];
+        if (kernel_slot == no_slot) {
+            continue;
+        }
+        bindings[2U * slot] = member.bound_slots[2U * slot];
+        bindings[2U * slot + 1U]
+            = kernel_slot | (slots_[kernel_slot].silent ? partition_tag : 0U);
+    }
 }
 
 bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
@@ -2662,6 +2686,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
             && callee.compiled.has_value();
         if (!compiled) {
             callee.generic_mode = true;
+        } else {
+            install_native_binding(callee);
         }
         if (profile_) {
             ++profile_contextual_activations_;

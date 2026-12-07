@@ -1638,6 +1638,9 @@ private:
     /// (member, position)) and names them in place of its slots.
     void contextual_member(Member& member,
         const std::vector<std::pair<std::uint32_t, std::uint32_t>>& sites);
+    /// Writes the member's activation table into its native unit's first
+    /// bindings (canonicalize_unit binds contextual slot k as binding k).
+    void install_native_binding(Member& member);
     /// A contextual member's compiled body: slot fields naming a
     /// representative's slot become bound fields (CompiledBody::bound_fields);
     /// false when some other field names one (the body is not used).

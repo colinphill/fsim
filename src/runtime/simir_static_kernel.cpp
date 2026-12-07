@@ -15271,7 +15271,7 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
     // The member's own native unit over the new body.
     detach_native_unit(member.native);
     member.native = NativeUnit { };
-    if (member.compiled && member.compiled->bound_fields.empty()) {
+    if (member.compiled) {
         std::unordered_map<std::uint32_t, std::uint32_t> slot_of_offset;
         slot_of_offset.reserve(slots_.size());
         for (std::uint32_t slot = 0U; slot < slots_.size(); ++slot) {
@@ -15284,6 +15284,8 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
             binding_of);
         bind_native_unit(member.native, std::move(canonical), std::move(bindings),
             false);
+        // (A contextual program's running activation keeps its table.)
+        install_native_binding(member);
     }
     // The output is written by the kernel's timers from now on, so the
     // members that read it have to hear its changes.

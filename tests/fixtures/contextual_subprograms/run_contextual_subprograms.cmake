@@ -15,7 +15,8 @@
 # a part of a signal is sensitive to its own events only, IEEE 1076-2008 10.2,
 # 11.3),
 # four for the programs the static kernel runs with their slots bound per
-# activation (REPLAN R3 step 4a),
+# activation (REPLAN R3 step 4a), one for the program run natively
+# (step 4a-2),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -64,9 +65,10 @@ endfunction()
 # Each case: name|source|top|compile options (',' separated, '-' for
 # none)|expected reports (sorted, ',' separated)|shared programs|key part
 # naming the signal actual (10: a VHDL signal formal, 18: a ref signal)
-# [|the static kernel's contextual activation counts with sharing
-# (FSIM_PROFILE_KERNEL; REPLAN R3 step 4: compiled bodies bound per
-# activation, generic only for actuals stored unlike the representative)].
+# [|the static kernel's profile with sharing ('&' separated texts,
+# FSIM_PROFILE_KERNEL; REPLAN R3 step 4: compiled bodies bound per
+# activation, generic only for actuals stored unlike the representative)
+# [|aot: elaborated ahead of time, so the native units run]].
 set(cases
   "count_ones|count_ones.vhd|work.tb|--standard,2008|ctx w0=7,ctx w1=1,ctx x2=4,ctx x=3,ctx y=7,ctx z=2|2|10"
   "native_vector|native_vector.vhd|work.tb|--standard,2008|ctx u=3,ctx x=3,ctx y=7|2|10"
@@ -79,6 +81,7 @@ set(cases
   "wait_on_parts_timed|wait_on_parts_timed.vhd|work.tb|--standard,2008|ctx d2=11,ctx f1=31,ctx f2=5,ctx g2=41,ctx u1=11|3|10"
   "process_all_parts|process_all_parts.vhd|work.tb|--standard,2008|ctx a0=11,ctx a7=00,ctx l0=1,ctx l7=1,ctx w7=1|0|10"
   "kernel_reads|kernel_reads.vhd|work.tb|--standard,2008|ctx a1=08,ctx a2=41,ctx a3=08,ctx b1=61,ctx b2=44,ctx b3=60,ctx o1=0,ctx o2=96,ctx p1=3,ctx p2=95|4|10|contextual_activations=22 contextual_generic=6"
+  "kernel_native|kernel_native.vhd|work.tb|--standard,2008|ctx sa=500000,ctx sb=1500000,ctx sc=200000|1|10|contextual_activations=300000 contextual_generic=0&native_units=4|aot"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
@@ -94,8 +97,16 @@ foreach(entry IN LISTS cases)
   list(GET parts 6 key_part)
   list(LENGTH parts part_count)
   set(kernel_counts "")
+  set(elaborate_mode --no-aot)
   if(part_count GREATER 7)
     list(GET parts 7 kernel_counts)
+    string(REPLACE "&" ";" kernel_counts "${kernel_counts}")
+  endif()
+  if(part_count GREATER 8)
+    list(GET parts 8 aot)
+    if(aot STREQUAL "aot")
+      set(elaborate_mode)
+    endif()
   endif()
   if(options STREQUAL "-")
     set(options "")
@@ -110,7 +121,7 @@ foreach(entry IN LISTS cases)
   foreach(share IN ITEMS 0 1)
     set(ENV{FSIM_SHARED_SUBPROGRAMS} ${share})
     set(ENV{FSIM_TRACE} hir-frames)
-    run_fsim_step("${case_dir}" elaborate elaborate -q ${top} --no-aot)
+    run_fsim_step("${case_dir}" elaborate elaborate -q ${top} ${elaborate_mode})
     unset(ENV{FSIM_TRACE})
     unset(ENV{FSIM_SHARED_SUBPROGRAMS})
     if(share)
@@ -145,12 +156,14 @@ foreach(entry IN LISTS cases)
         OUTPUT_VARIABLE stdout
         ERROR_VARIABLE stderr)
       unset(ENV{FSIM_PROFILE_KERNEL})
-      string(FIND "${stdout}\n${stderr}" "${kernel_counts}" found)
-      if(NOT result EQUAL 0 OR found EQUAL -1)
-        message(FATAL_ERROR
-          "${case}: kernel counts differ (expected '${kernel_counts}')\n"
-          "${stderr}\nworkspace: ${case_dir}")
-      endif()
+      foreach(count IN LISTS kernel_counts)
+        string(FIND "${stdout}\n${stderr}" "${count}" found)
+        if(NOT result EQUAL 0 OR found EQUAL -1)
+          message(FATAL_ERROR
+            "${case}: kernel counts differ (expected '${count}')\n"
+            "${stderr}\nworkspace: ${case_dir}")
+        endif()
+      endforeach()
     endif()
   endforeach()
 endforeach()

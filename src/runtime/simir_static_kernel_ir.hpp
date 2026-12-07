@@ -1461,6 +1461,9 @@ struct CompiledBody {
     /// slot (bound_field_d: d, bound_field_x: x); the running activation's
     /// table gives the location (Member::bound_slots). Empty otherwise.
     std::vector<std::uint8_t> bound_fields;
+    /// The program's slot count (bindings 0 .. bound_slot_count - 1 of its
+    /// native unit, canonicalize_unit).
+    std::uint32_t bound_slot_count { };
     std::vector<kernel_word::Word> registers;
     std::vector<std::uint32_t> register_widths;
     std::vector<DynamicIndex> indices;

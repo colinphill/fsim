@@ -1369,10 +1369,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         units.push_back({ &partition_state.native, &partition_state.program, false });
     }
     for (auto& member : members_) {
-        // (A contextual program's body runs on the kernel bytecode, its
-        // slots bound per activation: REPLAN R3 step 4a.)
-        if (member.compiled && member.partition == no_slot
-            && member.compiled->bound_fields.empty()) {
+        if (member.compiled && member.partition == no_slot) {
             units.push_back({ &member.native, &*member.compiled, member.vhdl });
         }
     }
@@ -1921,8 +1918,7 @@ void Interpreter::Impl::StaticKernel::respecialize_silent(
         units.push_back(&partition_state.native);
     }
     for (auto& member : members_) {
-        if (member.compiled && member.partition == no_slot
-            && member.compiled->bound_fields.empty()) {
+        if (member.compiled && member.partition == no_slot) {
             units.push_back(&member.native);
         }
     }
@@ -2042,16 +2038,35 @@ void Interpreter::Impl::StaticKernel::canonicalize_unit(const CompiledBody& inst
         return bind(1U, slot, slots_[slot].offset,
             slot | (slots_[slot].silent ? partition_tag : 0U));
     };
-    for (auto& inst : body->code) {
+    // A contextual program's slot k (a bound field, REPLAN R3 step 4a-2)
+    // is binding k: each activation writes its actual's location there
+    // (install_native_binding), so the slots take the first bindings.
+    const auto& bound = instance.bound_fields;
+    if (!bound.empty()) {
+        if (!bindings.empty()) {
+            throw std::logic_error(
+                "contextual program bindings must come first in its unit");
+        }
+        for (std::uint32_t slot = 0U; slot < instance.bound_slot_count; ++slot) {
+            bind(5U, slot, 0U, 0U);
+        }
+    }
+    for (std::size_t at = 0U; at < body->code.size(); ++at) {
+        auto& inst = body->code[at];
+        const std::uint8_t mask = bound.empty() ? 0U : bound[at];
         // A silent slot's store is plain in the template (aux 1): part
         // of its shape, so units whose slot is not silent get their
         // own template (and a watched one, respecialize_silent).
         if (inst.op == KOp::store_slot && inst.sub == 0U
-            && slots_[inst.d].silent) {
+            && (mask & bound_field_d) == 0U && slots_[inst.d].silent) {
             inst.aux = 1U;
         }
         visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
-            field = bind_slot(offset ? slot_of_offset.at(field) : field);
+            const bool is_bound = &field == &inst.d ? (mask & bound_field_d) != 0U
+                                                    : (mask & bound_field_x) != 0U;
+            if (!is_bound) {
+                field = bind_slot(offset ? slot_of_offset.at(field) : field);
+            }
         });
         switch (inst.op) {
         case KOp::load_host:
@@ -2594,7 +2609,7 @@ void Interpreter::Impl::StaticKernel::graft_rebind_native(
     for (const auto& copy : copies) {
         for (const auto driver : copy.drivers) {
             auto& member = members_[driver];
-            if (!member.compiled || !member.compiled->bound_fields.empty()) {
+            if (!member.compiled) {
                 continue;
             }
             std::unique_ptr<CompiledBody> canonical;
@@ -2604,6 +2619,7 @@ void Interpreter::Impl::StaticKernel::graft_rebind_native(
                 binding_of);
             bind_native_unit(member.native, std::move(canonical), std::move(bindings),
                 false);
+            install_native_binding(member);
         }
     }
     observe_units();
