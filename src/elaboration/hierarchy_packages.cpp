@@ -21227,6 +21227,13 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
                     const std::optional<semantic::SpecializedHirUnit>>(
                     compiled_specialization(validated_compiled_,
                         callee_unit.id, parameters.actuals, nullptr));
+                // Classified before any constant of it is evaluated, as an
+                // instance's is (overlay_class): a method called through
+                // the instance runs in this specialization, and its shared
+                // program is keyed by the class (REPLAN R4).
+                if (*callee) {
+                    static_cast<void>(overlay_class(**callee));
+                }
             }
         }
         const auto reserve = [&](const std::string& child_path,

@@ -132,6 +132,10 @@ struct SpecializationCache {
     };
     /// HierarchyBuilder::overlay_class.
     std::uint32_t overlay_class { unassigned };
+    /// Whether the overlay alone determines the specialization (no
+    /// replacement records): every specialization of its class is then the
+    /// same, set with overlay_class.
+    bool overlay_determined { };
 };
 
 [[nodiscard]] inline SpecializationCache& specialization_cache(

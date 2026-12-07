@@ -63,6 +63,13 @@
 # xsim 2025.2.1),
 # one for a module function drawing $urandom from two processes (each
 # call advances the invoking process's stream, IEEE 1800-2023 18.14),
+# four for the interface functions naming no interface object, one per
+# method and interface specialization (two instances of bus_if #(8) share;
+# key part 42, the overlay class; 25.7), the methods naming the instance's
+# objects staying in line, ten for the methods of two specializations of a
+# parameterized compilation-unit class (one per method and specialization,
+# 8.25; key part 34), two for package tasks without timing controls called
+# from three processes (13.3),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -154,6 +161,9 @@ set(cases
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"
   "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
+  "interface_methods|interface_methods.sv|work.top|-|ctx s=4989,ctx w=7|4|42"
+  "specialized_class_methods|specialized_class_methods.sv|work.top|-|ctx r1=1118,ctx r2=480|10|34"
+  "timing_free_tasks|timing_free_tasks.sv|work.top|-|ctx r1=8483,ctx r2=242,ctx r3=1121|2|34"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
 
 foreach(entry IN LISTS cases)

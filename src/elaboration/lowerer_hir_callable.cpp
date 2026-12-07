@@ -13978,6 +13978,12 @@ Lowerer::lower_hir_class_callable_invocation(
         }
         CallableKey key;
         key.add(CallableKey::Part::callable, profile.declaration.value());
+        // The frame's own key names no receiver, like a function's: a
+        // shared program keys the receiver's specialization instead
+        // (hir_shared_subprogram_key).
+        frame_memo_key.add(CallableKey::Part::callable,
+            profile.declaration.value());
+        frame_memo_key.append(ref_key);
         profile.interface_receiver.add_key(key);
         key.append(ref_key);
         const auto found = hir_interface_callable_indices_.find(key);
@@ -17113,6 +17119,13 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
     // The receiver names a module instance, searched upward from the
     // calling scope (IEEE 1800-2017 23.8).
     const SpecializationInfo* target = keyed_target;
+    // An interface instance the calling scope instantiates is reserved, with
+    // its specialization, before the scope's processes lower, and elaborated
+    // after them (reserve_interface_occurrence): the text oracle of a keyed
+    // resolution (hierarchical_verifying_) finds it by its path until then;
+    // a resolution by text alone waits for the instance (the retry below).
+    const semantic::SpecializedHirUnit* reserved = nullptr;
+    std::string reserved_path;
     std::string lexical = hierarchy_;
     for (; target == nullptr || semantic::lookup_verify_enabled();) {
         const auto candidate = lexical.empty()
@@ -17128,6 +17141,15 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
             }
             target = found;
             break;
+        }
+        if (target == nullptr && hierarchical_verifying_
+            && systemverilog_instance_units_ != nullptr) {
+            if (const auto found = systemverilog_instance_units_->find(candidate);
+                found != systemverilog_instance_units_->end() && found->second) {
+                reserved = found->second.get();
+                reserved_path = candidate;
+                break;
+            }
         }
         if (lexical.empty()) {
             break;
@@ -17170,6 +17192,9 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
     if (target != nullptr && target->source_unit) {
         target_unit = target->source_unit;
         target_path = target->instance;
+    } else if (reserved != nullptr) {
+        target_unit = reserved->unit();
+        target_path = std::move(reserved_path);
     } else if (std::ranges::find(design_.roots_, receiver) != design_.roots_.end()) {
         // Another top-level module, elaborated as its own root.
         // BD2 E1 R1: the first unit (table order) named `receiver`.

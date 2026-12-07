@@ -927,6 +927,7 @@ std::uint32_t HierarchyBuilder::overlay_class(
     for (const auto index : unit_classes) {
         if (same_systemverilog_template_overlay(overlay_classes_[index], overlay)) {
             cache.overlay_class = index;
+            cache.overlay_determined = determined;
             if (determined && overlay_class_constants_[index] != nullptr) {
                 cache.constants = overlay_class_constants_[index];
             }
@@ -934,6 +935,7 @@ std::uint32_t HierarchyBuilder::overlay_class(
         }
     }
     cache.overlay_class = static_cast<std::uint32_t>(overlay_classes_.size());
+    cache.overlay_determined = determined;
     unit_classes.push_back(cache.overlay_class);
     overlay_classes_.push_back(overlay);
     overlay_class_constants_.push_back(determined ? cache.constants : nullptr);

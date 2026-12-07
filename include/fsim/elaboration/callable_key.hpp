@@ -95,6 +95,10 @@ public:
         // enclosing level, declaration, role, width, domain).
         enclosing_body,
         window,
+        // An interface method's program run on any instance of one
+        // specialization (IEEE 1800-2023 25.7): the specialization's
+        // overlay class (HierarchyBuilder::overlay_class).
+        interface_body,
     };
 
     CallableKey& add(const Part part)

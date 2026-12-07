@@ -8,6 +8,9 @@
 // its identity (IEEE 1076-2008 4.2.2.2, 14.6; IEEE 1800-2023 13.5).
 #include "lowerer_driver_regions.hpp"
 #include "lowerer_internal.hpp"
+#include "specialization_cache.hpp"
+#include "systemverilog_template_bindings.hpp"
+#include "fsim/semantic/systemverilog_class_specialization.hpp"
 
 #include <boost/pfr.hpp>
 
@@ -732,9 +735,37 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         return refuse("callable kind");
     }
     // (A class method's object is its receiver register, an argument of
-    // the program: hir_shared_frame_interface.)
-    if (frame.callee_unit != nullptr || frame.class_specialization
-        || !frame.interface_receiver.empty()) {
+    // the program: hir_shared_frame_interface.) An interface method run on
+    // an instance (`ifc.f()`, IEEE 1800-2023 25.7) runs in that instance's
+    // specialization: its program is keyed by the specialization's overlay
+    // class, shared by every instance of the class when the overlay alone
+    // determines the specialization (the owner's interned overlays, 12-07).
+    std::optional<std::uint32_t> interface_overlay;
+    if (!frame.interface_receiver.empty()) {
+        if (!frame.interface_receiver.occurrence
+            || frame.interface_receiver.virtual_handle
+            || frame.callee_unit == nullptr || frame.class_specialization) {
+            return refuse("receiver");
+        }
+        const auto& cache = specialization_cache(*frame.callee_unit);
+        if (cache.overlay_class == SpecializationCache::unassigned
+            || !cache.overlay_determined) {
+            return refuse("receiver interface specialization");
+        }
+        interface_overlay = cache.overlay_class;
+    } else if (frame.class_specialization) {
+        // A method of a class specialization runs in its specialization's
+        // class unit, which binds the class parameters (IEEE 1800-2023
+        // 8.25); the frame's key names the specialization
+        // (CallableKey::Part::class_specialization, checked below). A class
+        // outside any design element instance or generate block has one
+        // unit per specialization, whichever process calls it.
+        if (!class_specializations()
+                 .at(*frame.class_specialization)
+                 .generate_environment.empty()) {
+            return refuse("receiver class environment");
+        }
+    } else if (frame.callee_unit != nullptr) {
         return refuse("receiver");
     }
     // A method frame's key names every private variable storage of its
@@ -811,9 +842,12 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     std::size_t protected_member { };
     std::uint64_t protected_formal { };
     bool untyped_formal { };
+    bool class_specialization_part { };
     const auto memo = frame.memo_key.with_values_mapped(
         [&](const CallableKey::Part part, const std::size_t position,
             const std::uint64_t value) -> std::uint64_t {
+            class_specialization_part = class_specialization_part
+                || part == CallableKey::Part::class_specialization;
             if (part == CallableKey::Part::protected_formal && protected_slots) {
                 if (position == 0U) {
                     protected_formal = value;
@@ -868,13 +902,29 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     if (untyped_formal) {
         return refuse("receiver protected formal type");
     }
+    if (frame.class_specialization && !class_specialization_part) {
+        return refuse("receiver class specialization key");
+    }
     CallableKey key;
-    if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
+    if (interface_overlay) {
+        // Declared at the top of the interface whose specialization runs it
+        // (not in a generate block of it, 27.3): its body names only that
+        // specialization's parameters, and objects of the instance, which
+        // the program's content refuses (lower_hir_shared_subprogram).
+        if (frame.callee_unit->unit() != unit
+            || scopes[frame.scope.value()].parent
+                != std::optional { declaring_unit.scope }) {
+            return refuse("receiver interface scope");
+        }
+        key.add(CallableKey::Part::interface_body, *interface_overlay);
+        key.append(memo);
+    } else if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
             || declaring_unit.kind
                 == semantic::UnitKind::systemverilog_package
             || declaring_unit.kind
                 == semantic::UnitKind::systemverilog_compilation_unit)
-        && specialized_hir_unit_->unit() != unit) {
+        && (frame.class_specialization
+            || specialized_hir_unit_->unit() != unit)) {
         // Declared in a package or in a compilation unit's scope (a class
         // method too), where its body names only that scope's
         // declarations and those it uses, not a process's or an
@@ -1752,6 +1802,61 @@ Lowerer::lower_hir_shared_subprogram(
         if (const auto kind = contextual_operation_slot(
                 child.process_.operations)) {
             return refuse("contextual operation " + *kind);
+        }
+    }
+    // An interface method's program runs on every instance of its
+    // specialization (hir_shared_subprogram_key): it names no object of the
+    // instance a call runs on (its variables and nets, IEEE 1800-2023 25.7),
+    // nor any other design storage, until those are slots the invocation
+    // binds (REPLAN R4 SV 2b).
+    if (!frame.interface_receiver.empty()) {
+        if (!child.hierarchical_marks_.empty()) {
+            return refuse_content("interface object read");
+        }
+        const auto names_storage = [](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            using namespace runtime::simir;
+            bool named { };
+            if constexpr (requires { op.object; }) {
+                using Field = std::decay_t<decltype(op.object)>;
+                if constexpr (std::is_same_v<Field, ContainerRef>) {
+                    named = !op.object.is_slot();
+                } else if constexpr (std::is_same_v<Field, ContainerObjectId>
+                    || std::is_same_v<Field, StringObjectId>) {
+                    named = true;
+                }
+            }
+            if constexpr (requires { op.memory; }) {
+                named = named
+                    || std::is_same_v<std::decay_t<decltype(op.memory)>,
+                        ContainerObjectId>;
+            }
+            if constexpr (std::is_same_v<T, FileBinaryRead>) {
+                named = named
+                    || op.target_kind == FileBinaryTargetKind::container_object;
+            }
+            if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                for (const auto& operand : op.containers) {
+                    named = named || !operand.is_slot();
+                }
+            }
+            return named;
+        };
+        for (auto& operation : child.process_.operations) {
+            bool signal { };
+            if (!remap_operation_signals(
+                    operation,
+                    [&signal](runtime::simir::SignalId&) {
+                        signal = true;
+                        return true;
+                    },
+                    std::nullopt)
+                || signal) {
+                return refuse_content("interface object signal");
+            }
+            if (visit_operation(names_storage, operation)) {
+                return refuse_content("interface object storage");
+            }
         }
     }
     // A program that does more than compute stays in the process.
