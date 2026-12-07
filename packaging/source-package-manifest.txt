@@ -3516,6 +3516,7 @@ tests/fixtures/contextual_subprograms/procedure_drivers.vhd
 tests/fixtures/contextual_subprograms/procedure_wait_on.vhd
 tests/fixtures/contextual_subprograms/procedure_waits.vhd
 tests/fixtures/contextual_subprograms/process_all_parts.vhd
+tests/fixtures/contextual_subprograms/protected_formals.vhd
 tests/fixtures/contextual_subprograms/protected_slots.vhd
 tests/fixtures/contextual_subprograms/ref_write.sv
 tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake

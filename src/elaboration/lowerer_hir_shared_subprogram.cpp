@@ -476,8 +476,9 @@ Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
 
 bool Lowerer::hir_protected_slot_frame(const HirCallableFrame& frame) noexcept
 {
-    return !frame.vhdl_protected_members.empty()
-        && !frame.vhdl_protected_receiver;
+    return frame.vhdl_protected_members.empty()
+        ? !frame.vhdl_protected_formals.empty()
+        : !frame.vhdl_protected_receiver;
 }
 
 std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
@@ -523,8 +524,11 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     // declarations instead: the program reaches the object a call runs on
     // through container slots each invocation binds (REPLAN R4), so every
     // object of the type shares it. A pool object's access value is an
-    // interface copy (hir_shared_frame_interface).
-    if (!frame.vhdl_protected_formals.empty()) {
+    // interface copy (hir_shared_frame_interface). A protected-type formal
+    // likewise names its actual object (CallableKey::Part::protected_formal),
+    // with `protected_slots` its protected type: the program reaches the
+    // actual through slots (IEEE 1076-2008 4.2.2.1).
+    if (!frame.vhdl_protected_formals.empty() && !protected_slots) {
         return refuse("receiver protected formal");
     }
     // A shaped formal (its actual's index ranges given at run time,
@@ -579,9 +583,25 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     // binding signals of one shape share the program.
     std::string_view untyped_shape;
     std::size_t protected_member { };
+    std::uint64_t protected_formal { };
+    bool untyped_formal { };
     const auto memo = frame.memo_key.with_values_mapped(
         [&](const CallableKey::Part part, const std::size_t position,
             const std::uint64_t value) -> std::uint64_t {
+            if (part == CallableKey::Part::protected_formal && protected_slots) {
+                if (position == 0U) {
+                    protected_formal = value;
+                    return value;
+                }
+                // The actual object by its protected type body.
+                const auto* body = hir_vhdl_protected_formal_body(
+                    frame, static_cast<std::size_t>(protected_formal));
+                if (body == nullptr) {
+                    untyped_formal = true;
+                    return value;
+                }
+                return body->id.value();
+            }
             if (part == CallableKey::Part::protected_member && protected_slots
                 && position == 0U) {
                 const auto index = protected_member++;
@@ -614,6 +634,9 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     if (!untyped_shape.empty()) {
         return refuse("formals signal shape " + std::string { untyped_shape });
     }
+    if (untyped_formal) {
+        return refuse("receiver protected formal type");
+    }
     CallableKey key;
     if ((declaring_unit.kind == semantic::UnitKind::vhdl_package
             || declaring_unit.kind
@@ -643,6 +666,31 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     if (protected_slots) {
         // (Its members by declaration: no storage key compares equal.)
         key.add(CallableKey::Part::protected_member);
+        // Objects reached through several roots may be one object, or share
+        // their heaps (one per owner): which do is a fact of the program.
+        const auto roots = hir_vhdl_protected_roots(frame);
+        if (!roots) {
+            return refuse("receiver protected storage");
+        }
+        if (roots->size() > 1U) {
+            std::vector<ContainerObjectId> anchors;
+            std::vector<decltype(ElaboratedDesign::owner_of(
+                design_.container_owners_, ContainerObjectId { }))>
+                owners;
+            for (const auto& root : *roots) {
+                const auto anchor = root.members.front().storage;
+                const auto owner = ElaboratedDesign::owner_of(
+                    design_.container_owners_, anchor);
+                const auto same_anchor = static_cast<std::uint32_t>(
+                    std::ranges::find(anchors, anchor) - anchors.begin());
+                const auto same_owner = static_cast<std::uint32_t>(
+                    std::ranges::find(owners, owner) - owners.begin());
+                anchors.push_back(anchor);
+                owners.push_back(owner);
+                key.add(CallableKey::Part::protected_alias, same_anchor,
+                    same_owner);
+            }
+        }
     }
     return key;
 }
@@ -877,7 +925,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         = design_.subprogram_records_[*program].container_slots;
         !sources.empty()) {
         const auto objects = hir_vhdl_protected_slot_objects(
-            hir_callable_frames_[callable].vhdl_protected_members, sources);
+            hir_callable_frames_[callable], sources);
         if (!objects) {
             trace_shared("protected slots differ frame="
                 + hir_callable_frames_[callable].memo_key.debug_text());
@@ -1448,7 +1496,7 @@ Lowerer::lower_hir_shared_subprogram(
     // invocation binds its own object's (emit_hir_shared_invocation).
     std::vector<ElaboratedDesign::ProtectedSlotSource> container_slots;
     if (protected_slots) {
-        auto slots = hir_vhdl_protected_slots(frame.vhdl_protected_members);
+        auto slots = hir_vhdl_protected_slots(frame);
         if (!slots) {
             return refuse_slots("protected slots");
         }
@@ -1517,6 +1565,7 @@ Lowerer::lower_hir_shared_subprogram(
         container_slots.reserve(slots->size());
         for (const auto& entry : *slots) {
             container_slots.push_back(entry.source);
+            container_slots.back().alias = slot_of.at(entry.storage);
         }
         trace_shared("protected slots " + std::to_string(slots->size())
             + " key=" + key.debug_text());

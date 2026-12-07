@@ -2627,28 +2627,70 @@ Lowerer::hir_vhdl_protected_member_body(const semantic::DeclarationId member)
     return protected_body_of(*specialized_hir_unit_, type);
 }
 
+const semantic::vhdl::TypeDefinition*
+Lowerer::hir_vhdl_protected_formal_body(
+    const HirCallableFrame& frame, const std::size_t index)
+{
+    if (index >= frame.formals.size()
+        || !frame.vhdl_protected_formals.contains(frame.formals[index].value())) {
+        return nullptr;
+    }
+    return hir_vhdl_protected_member_body(frame.formals[index]);
+}
+
+std::optional<std::vector<Lowerer::HirProtectedRoot>>
+Lowerer::hir_vhdl_protected_roots(const HirCallableFrame& frame)
+{
+    std::vector<HirProtectedRoot> roots;
+    if (!frame.vhdl_protected_members.empty()) {
+        roots.push_back({ std::nullopt, frame.vhdl_protected_members });
+    }
+    // A protected-type formal denotes its actual object (IEEE 1076-2008
+    // 4.2.2.1): the object's members, as a method's on it.
+    for (std::uint32_t index { }; index < frame.formals.size(); ++index) {
+        const auto found
+            = frame.vhdl_protected_formals.find(frame.formals[index].value());
+        if (found == frame.vhdl_protected_formals.end()) {
+            continue;
+        }
+        const auto* body = hir_vhdl_protected_formal_body(frame, index);
+        auto members = body == nullptr ? std::nullopt
+            : hir_vhdl_protected_object_storage(found->second, *body);
+        if (!members || members->empty()) {
+            return std::nullopt;
+        }
+        roots.push_back({ index, std::move(*members) });
+    }
+    return roots;
+}
+
 std::optional<std::vector<Lowerer::HirProtectedSlot>>
-Lowerer::hir_vhdl_protected_slots(
-    const std::span<const HirVhdlProtectedMember> members)
+Lowerer::hir_vhdl_protected_slots(const HirCallableFrame& frame)
 {
     std::vector<HirProtectedSlot> slots;
-    if (members.empty()) {
-        return slots;
+    auto roots = hir_vhdl_protected_roots(frame);
+    if (!roots) {
+        return std::nullopt;
     }
-    // The object the call runs on, then its private protected objects
-    // (5.6.2), each with the slots of its members (the anchor first).
+    // The roots, then their private protected objects (5.6.2), each with
+    // the slots of its members (the anchor first).
     struct Object {
         std::optional<std::uint32_t> owner;
+        std::optional<std::uint32_t> formal;
         std::vector<HirVhdlProtectedMember> members;
         std::vector<std::uint32_t> member_slots;
     };
     std::vector<Object> objects;
-    objects.push_back({ std::nullopt, { members.begin(), members.end() }, { } });
-    for (std::uint32_t index { }; index < members.size(); ++index) {
-        objects.front().member_slots.push_back(index);
-        slots.push_back({ { std::nullopt, index, std::nullopt, false,
-                              members[index].storage },
-            members[index].storage });
+    for (auto& root : *roots) {
+        Object object { std::nullopt, root.formal, std::move(root.members), { } };
+        for (std::uint32_t index { }; index < object.members.size(); ++index) {
+            object.member_slots.push_back(
+                static_cast<std::uint32_t>(slots.size()));
+            slots.push_back({ { std::nullopt, root.formal, index, std::nullopt,
+                                  false, object.members[index].storage },
+                object.members[index].storage });
+        }
+        objects.push_back(std::move(object));
     }
     for (std::size_t at { }; at < objects.size(); ++at) {
         const auto list = objects[at].members;
@@ -2665,12 +2707,14 @@ Lowerer::hir_vhdl_protected_slots(
                 return std::nullopt;
             }
             const auto anchor_slot = list_slots[member];
-            Object object { anchor_slot, std::move(*nested), { anchor_slot } };
+            Object object { anchor_slot, std::nullopt, std::move(*nested),
+                { anchor_slot } };
             for (std::uint32_t index = 1U; index < object.members.size();
                  ++index) {
                 object.member_slots.push_back(
                     static_cast<std::uint32_t>(slots.size()));
-                slots.push_back({ { anchor_slot, index, std::nullopt, false,
+                slots.push_back({ { anchor_slot, std::nullopt, index,
+                                      std::nullopt, false,
                                       object.members[index].storage },
                     object.members[index].storage });
             }
@@ -2689,8 +2733,8 @@ Lowerer::hir_vhdl_protected_slots(
                 if (!storage) {
                     continue;
                 }
-                slots.push_back({ { object.owner, 0U, type->id.value(),
-                                      handles, *storage },
+                slots.push_back({ { object.owner, object.formal, 0U,
+                                      type->id.value(), handles, *storage },
                     *storage });
             }
         }
@@ -2699,10 +2743,24 @@ Lowerer::hir_vhdl_protected_slots(
 }
 
 std::optional<std::vector<ContainerObjectId>>
-Lowerer::hir_vhdl_protected_slot_objects(
-    const std::span<const HirVhdlProtectedMember> members,
+Lowerer::hir_vhdl_protected_slot_objects(const HirCallableFrame& frame,
     const std::span<const ElaboratedDesign::ProtectedSlotSource> sources)
 {
+    const auto roots = hir_vhdl_protected_roots(frame);
+    if (!roots) {
+        return std::nullopt;
+    }
+    // The members of the root a source with no owner belongs to (no
+    // formal: the object the call runs on).
+    const auto root_members = [&](const std::optional<std::uint32_t> formal)
+        -> const std::vector<HirVhdlProtectedMember>* {
+        for (const auto& root : *roots) {
+            if (root.formal == formal) {
+                return &root.members;
+            }
+        }
+        return nullptr;
+    };
     std::vector<ContainerObjectId> objects;
     objects.reserve(sources.size());
     // The declaration of each member slot, and the member lists of the
@@ -2712,7 +2770,7 @@ Lowerer::hir_vhdl_protected_slot_objects(
     std::unordered_map<std::uint32_t, std::vector<HirVhdlProtectedMember>>
         nested;
     for (const auto& source : sources) {
-        std::span<const HirVhdlProtectedMember> list = members;
+        std::span<const HirVhdlProtectedMember> list;
         if (source.owner) {
             const auto owner = *source.owner;
             if (owner >= objects.size() || !declarations[owner]) {
@@ -2730,6 +2788,8 @@ Lowerer::hir_vhdl_protected_slot_objects(
                 found = nested.emplace(owner, std::move(*storage)).first;
             }
             list = found->second;
+        } else if (const auto* members = root_members(source.formal)) {
+            list = *members;
         }
         if (list.empty()) {
             return std::nullopt;
@@ -2754,6 +2814,15 @@ Lowerer::hir_vhdl_protected_slot_objects(
             return std::nullopt;
         }
         objects.push_back(object);
+    }
+    // The slots this binding equates are those the lowering did (an access
+    // names the first of equal slots).
+    std::unordered_map<ContainerObjectId, std::uint32_t> first;
+    for (std::uint32_t slot { }; slot < objects.size(); ++slot) {
+        const auto [found, inserted] = first.try_emplace(objects[slot], slot);
+        if (found->second != sources[slot].alias) {
+            return std::nullopt;
+        }
     }
     return objects;
 }

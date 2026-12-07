@@ -86,6 +86,10 @@ public:
         occurrence,
         language,
         coverage,
+        // A program reaching several protected objects through container
+        // slots (REPLAN R4): per object, the first object of the frame with
+        // its anchor and the first whose heaps it shares (one owner).
+        protected_alias,
     };
 
     CallableKey& add(const Part part)

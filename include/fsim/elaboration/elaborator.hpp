@@ -2910,21 +2910,30 @@ private:
         // key their program by the object instead.
         bool slots_refused { };
     };
-    // One container slot of a protected method program (REPLAN R4): the
-    // design object each invocation binds to it, derived from the declared
-    // object the call runs on (IEEE 1076-2008 5.6.2). The slot holds a
+    // One container slot of a program reaching declared protected objects
+    // (REPLAN R4): the design object each invocation binds to it, derived
+    // from the object a method call runs on or the actual object of a
+    // protected-type formal (IEEE 1076-2008 4.2.2.1, 5.6.2). The slot holds a
     // private variable's storage (`member`: its position in its object's
     // member list, 0 the anchor) or a heap of the object
     // (`heap_type`, Lowerer::load_hir_vhdl_protected_heaps); `owner` is the
-    // slot of the anchor of the nested protected object it belongs to, none
-    // for the object the call runs on. `representative` is the storage the
-    // program was lowered with: every binding has its container type.
+    // slot of the anchor of the nested protected object it belongs to; with
+    // none it belongs to the actual of the formal at position `formal`, or,
+    // with no `formal`, to the object the call runs on. `representative` is
+    // the storage the program was lowered with: every binding has its
+    // container type.
     struct ProtectedSlotSource {
         std::optional<std::uint32_t> owner;
+        std::optional<std::uint32_t> formal;
         std::uint32_t member { };
         std::optional<std::uint32_t> heap_type;
         bool heap_handles { };
         runtime::simir::ContainerObjectId representative { };
+        // The first slot that held the same storage in the program's
+        // lowering (two objects sharing a heap, or one object reached
+        // twice): its accesses name that slot, so every binding must equate
+        // exactly the slots the lowering did.
+        std::uint32_t alias { };
     };
     // `instance_independent`: the key names no occurrence (a package
     // subprogram's, CallableKey::Part::package_body), so every instance

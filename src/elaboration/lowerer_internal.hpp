@@ -9425,30 +9425,44 @@ private:
     // by their storages.
     [[nodiscard]] std::optional<CallableKey> hir_shared_subprogram_key(
         const HirCallableFrame& frame, bool protected_slots);
-    // Whether frame's program can reach its protected object through
+    // Whether frame's program can reach its protected objects through
     // container slots (REPLAN R4): a method frame on a declared object (a
     // pool object's method takes the access value, its storages are its
-    // type's).
+    // type's), or a frame with protected-type formals (their actuals are
+    // declared objects, VHPROC-022).
     [[nodiscard]] static bool hir_protected_slot_frame(
         const HirCallableFrame& frame) noexcept;
-    // The design objects a method program reaches through the declared
-    // protected object `members` names (anchor first), in slot order, with
-    // where each comes from: the object's private variables, those of its
-    // private protected objects (recursively), and the heaps of each that
-    // exist (IEEE 1076-2008 5.6.2). Nullopt when a nested object has no
-    // storage.
+    // The declared protected objects a frame's program reaches directly: the
+    // object a method runs on (no formal), then each protected-type formal's
+    // actual object in formal order, each by its members (anchor first).
+    // Nullopt when one has no storage.
+    struct HirProtectedRoot {
+        std::optional<std::uint32_t> formal;
+        std::vector<HirVhdlProtectedMember> members;
+    };
+    [[nodiscard]] std::optional<std::vector<HirProtectedRoot>>
+    hir_vhdl_protected_roots(const HirCallableFrame& frame);
+    // The protected type body of a protected-type formal (by formal
+    // position), or null.
+    [[nodiscard]] const semantic::vhdl::TypeDefinition*
+    hir_vhdl_protected_formal_body(const HirCallableFrame& frame,
+        std::size_t index);
+    // The design objects a program reaches through the frame's protected
+    // roots, in slot order, with where each comes from: each root's private
+    // variables, those of its private protected objects (recursively), and
+    // the heaps of each that exist (IEEE 1076-2008 5.6.2). Nullopt when a
+    // nested object has no storage.
     struct HirProtectedSlot {
         ElaboratedDesign::ProtectedSlotSource source;
         ContainerObjectId storage { };
     };
     [[nodiscard]] std::optional<std::vector<HirProtectedSlot>>
-    hir_vhdl_protected_slots(std::span<const HirVhdlProtectedMember> members);
-    // The objects an invocation on the object `members` names binds to the
-    // slots `sources` describe; nullopt when one has another container type
-    // than the program's (its frame is then lowered in the process).
+    hir_vhdl_protected_slots(const HirCallableFrame& frame);
+    // The objects an invocation of `frame` binds to the slots `sources`
+    // describe; nullopt when one has another container type than the
+    // program's (its frame is then lowered in the process).
     [[nodiscard]] std::optional<std::vector<ContainerObjectId>>
-    hir_vhdl_protected_slot_objects(
-        std::span<const HirVhdlProtectedMember> members,
+    hir_vhdl_protected_slot_objects(const HirCallableFrame& frame,
         std::span<const ElaboratedDesign::ProtectedSlotSource> sources);
     // The protected type body of a private variable of protected type, or
     // null for any other member.
