@@ -142,6 +142,151 @@ private:
 };
 static_assert(sizeof(SignalRef) == sizeof(SignalId));
 
+/// A body-local container-object slot of a contextual body (REPLAN R4): the
+/// design container object an activation binds to it is the slot's entry in
+/// that activation's binding (the private variables of the protected object
+/// a method program runs on, IEEE 1076-2008 5.6.2).
+struct ContainerSlot {
+    std::uint32_t index { };
+
+    friend constexpr bool operator==(ContainerSlot, ContainerSlot) = default;
+    friend constexpr auto operator<=>(ContainerSlot, ContainerSlot) = default;
+};
+
+/// An operation's container slot that reached a consumer without a binding
+/// (fatal), as signal_slot_unresolved.
+[[noreturn]] void container_slot_unresolved(ContainerSlot slot);
+
+/// The container-object operand of an operation: a design container object,
+/// or a slot of a contextual body (REPLAN R4), in one 32-bit word with the
+/// top bit tagging a slot, as SignalRef. A design object converts to a
+/// direct operand only through direct(); a consumer takes it by `id()`
+/// (fatal on a slot) or resolves a slot through the activation's binding.
+class ContainerRef {
+public:
+    constexpr ContainerRef() noexcept = default;
+
+    [[nodiscard]] static constexpr ContainerRef direct(
+        const ContainerObjectId object) noexcept
+    {
+        ContainerRef ref;
+        ref.value_ = object;
+        return ref;
+    }
+    [[nodiscard]] static constexpr ContainerRef slot(
+        const ContainerSlot slot) noexcept
+    {
+        ContainerRef ref;
+        ref.value_ = slot.index | slot_bit;
+        return ref;
+    }
+    [[nodiscard]] constexpr bool is_slot() const noexcept
+    {
+        return (value_ & slot_bit) != 0U;
+    }
+    [[nodiscard]] constexpr ContainerObjectId id() const
+    {
+        if (is_slot()) [[unlikely]] {
+            container_slot_unresolved(slot_index());
+        }
+        return value_;
+    }
+    [[nodiscard]] constexpr std::uint32_t word() const noexcept
+    {
+        return value_;
+    }
+    [[nodiscard]] static constexpr ContainerRef from_word(
+        const std::uint32_t word) noexcept
+    {
+        ContainerRef ref;
+        ref.value_ = word;
+        return ref;
+    }
+    [[nodiscard]] constexpr ContainerSlot slot_index() const noexcept
+    {
+        return ContainerSlot { value_ & ~slot_bit };
+    }
+
+    friend constexpr bool operator==(ContainerRef, ContainerRef) = default;
+    friend constexpr auto operator<=>(ContainerRef, ContainerRef) = default;
+    template <std::integral Object>
+    friend bool operator==(ContainerRef, Object) = delete;
+    template <std::integral Object>
+    friend auto operator<=>(ContainerRef, Object) = delete;
+
+    friend auto archive_fields(const ContainerRef& ref)
+    {
+        return std::tie(ref.value_);
+    }
+    friend auto archive_fields(ContainerRef& ref)
+    {
+        return std::tie(ref.value_);
+    }
+
+private:
+    static constexpr std::uint32_t slot_bit = 0x8000'0000U;
+    std::uint32_t value_ { };
+};
+static_assert(sizeof(ContainerRef) == sizeof(ContainerObjectId));
+
+/// The design object a container operand names directly; none for a slot (a
+/// contextual body's operand, bound per activation). The overload for a plain
+/// object lets a visitor over every object-writing operation use one form.
+[[nodiscard]] constexpr std::optional<ContainerObjectId> direct_object(
+    const ContainerRef ref) noexcept
+{
+    if (ref.is_slot()) {
+        return std::nullopt;
+    }
+    return ref.word();
+}
+[[nodiscard]] constexpr std::optional<ContainerObjectId> direct_object(
+    const ContainerObjectId object) noexcept
+{
+    return object;
+}
+
+/// The design object of a direct container operand (fatal on a slot: a
+/// consumer that admits no contextual body), with the plain-object overload
+/// as direct_object.
+[[nodiscard]] constexpr ContainerObjectId design_object(const ContainerRef ref)
+{
+    return ref.id();
+}
+[[nodiscard]] constexpr ContainerObjectId design_object(
+    const ContainerObjectId object) noexcept
+{
+    return object;
+}
+
+/// The design object of a container operand for a plan made before any
+/// binding: a slot (REPLAN R4) names no one object, so it is an id past every
+/// design object, which a plan treats as an object the kernel does not hold.
+[[nodiscard]] constexpr ContainerObjectId planned_object(
+    const ContainerRef ref) noexcept
+{
+    return ref.is_slot() ? std::numeric_limits<ContainerObjectId>::max()
+                         : ref.word();
+}
+[[nodiscard]] constexpr ContainerObjectId planned_object(
+    const ContainerObjectId object) noexcept
+{
+    return object;
+}
+
+/// An in-place rewrite of a direct container operand's design object, as
+/// rewrite_signal: a slot (a contextual body's operand) is left as it is.
+template <typename Rewrite>
+void rewrite_container(ContainerRef& ref, Rewrite&& rewrite)
+{
+    if (ref.is_slot()) {
+        return;
+    }
+    ContainerObjectId object = ref.id();
+    rewrite(object);
+    ref = ContainerRef::direct(object);
+}
+
 /// The program a debug frame runs and the activation holding its registers
 /// (gate BF P1): a process runs its own program at activation depth 0; a
 /// shared subprogram program it invoked runs one depth above the invoking

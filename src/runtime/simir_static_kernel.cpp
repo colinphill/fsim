@@ -576,8 +576,8 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         // A host object read into a reference-format register.
                         host_written = host_written
                             || (member.dynamic_container(op.destination)
-                                && (op.object >= container_of_object_.size()
-                                    || container_of_object_[op.object] == no_container));
+                                && (planned_object(op.object) >= container_of_object_.size()
+                                    || container_of_object_[planned_object(op.object)] == no_container));
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                         // An element write of a host object.
                         host_written = host_written
@@ -591,8 +591,8 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         // A host object written from a reference-format register.
                         host_written = host_written
                             || (member.dynamic_container(op.source)
-                                && (op.object >= container_of_object_.size()
-                                    || container_of_object_[op.object] == no_container));
+                                && (planned_object(op.object) >= container_of_object_.size()
+                                    || container_of_object_[planned_object(op.object)] == no_container));
                     } else if constexpr (std::is_same_v<T, FileReadLine>
                         || std::is_same_v<T, FileErrorStatus>) {
                         // A text read into a signal (commit_driver).
@@ -2944,7 +2944,9 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
     }
     std::cerr << "fsim-kernel: contextual_activations="
               << profile_contextual_activations_ << " contextual_generic="
-              << profile_contextual_generic_ << '\n';
+              << profile_contextual_generic_
+              << " container_slot_activations="
+              << profile_container_slot_activations_ << '\n';
     std::cerr << "fsim-kernel: deopts=" << profile_deopts_
               << " generic_runs=" << profile_generic_runs_
               << " fused_group_runs=" << profile_fused_runs_ << '\n';
@@ -9239,7 +9241,18 @@ Interpreter::Impl::StaticKernel::native_object_values(const Member& member) cons
             if constexpr (std::is_same_v<T, ReadContainerObject>
                 || std::is_same_v<T, WriteContainerObject>
                 || std::is_same_v<T, WriteContainerObjectElement>) {
-                add(op.object);
+                // (A program's slot: the running activation's object.)
+                if constexpr (std::is_same_v<std::decay_t<decltype(op.object)>,
+                                  ContainerRef>) {
+                    if (op.object.is_slot()) {
+                        const auto slot = op.object.slot_index().index;
+                        if (slot < member.bound_containers.size()) {
+                            add(member.bound_containers[slot]);
+                        }
+                        return;
+                    }
+                }
+                add(design_object(op.object));
             }
         }, operation);
     }
@@ -10527,12 +10540,12 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 }
             } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
                 if (op.destination >= member.container_registers.size()
-                    || op.object >= container_of_object_.size()
-                    || container_of_object_[op.object] == no_container) {
+                    || container_object_of(member, op.object) >= container_of_object_.size()
+                    || container_of_object_[container_object_of(member, op.object)] == no_container) {
                     fail(member_index, pc,
                         "static kernel container is not kernel-owned");
                 }
-                const auto object = container_of_object_[op.object];
+                const auto object = container_of_object_[container_object_of(member, op.object)];
                 if (op.destination < member.copy_storage.size()
                     && member.copy_storage[op.destination] != no_container) {
                     // The register is the reference's copy of the memory

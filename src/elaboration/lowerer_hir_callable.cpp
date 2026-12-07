@@ -1624,7 +1624,7 @@ Lowerer::lower_hir_static_container_value(
             }
             const auto value = allocate_container_register(*binding->type);
             process_.operations.emplace_back(ReadContainerObject {
-                value, binding->object });
+                value, ContainerRef::direct(binding->object) });
             // A wildcard-sensitive process (always_comb, a continuous
             // assignment) wakes when any element changes.
             record_container_object_dependency(binding->object);
@@ -1651,7 +1651,7 @@ Lowerer::lower_hir_static_container_value(
                     : allocate_container_register(type);
                 if (!base->local) {
                     process_.operations.emplace_back(
-                        ReadContainerObject { queue, base->object });
+                        ReadContainerObject { queue, ContainerRef::direct(base->object) });
                     record_container_object_dependency(base->object);
                 }
                 const auto size = allocate_register(
@@ -1854,7 +1854,7 @@ Lowerer::lower_hir_static_container_value(
         : allocate_container_register(*selection->base.type);
     if (!selection->base.local) {
         process_.operations.emplace_back(ReadContainerObject {
-            base, selection->base.object });
+            base, ContainerRef::direct(selection->base.object) });
         record_container_object_dependency(selection->base.object);
     }
     const auto value = allocate_container_register(
@@ -2386,7 +2386,7 @@ bool Lowerer::lower_hir_container_copy_out(
                 *destination.local, value });
         } else {
             process_.operations.emplace_back(WriteContainerObject {
-                destination.object, value, std::nullopt });
+                ContainerRef::direct(destination.object), value, std::nullopt });
         }
         return true;
     };
@@ -2565,7 +2565,7 @@ bool Lowerer::lower_hir_container_copy_out(
         : allocate_container_register(*selection->base.type);
     if (!selection->base.local) {
         process_.operations.emplace_back(ReadContainerObject {
-            base, selection->base.object });
+            base, ContainerRef::direct(selection->base.object) });
     }
     const auto replacement = allocate_container_register(
         *selection->base.type);
@@ -2581,7 +2581,7 @@ bool Lowerer::lower_hir_container_copy_out(
         base, replacement });
     if (!selection->base.local) {
         process_.operations.emplace_back(WriteContainerObject {
-            selection->base.object, base, std::nullopt });
+            ContainerRef::direct(selection->base.object), base, std::nullopt });
     }
     return true;
 }
@@ -11632,7 +11632,7 @@ void Lowerer::transfer_hir_static_formals(
                     frame.string_result, *result->string });
             } else if (frame.container_result && result->container) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    *frame.container_result, *result->container });
+                    *frame.container_result, ContainerRef::direct(*result->container) });
             } else if (result->signal) {
                 process_.operations.emplace_back(ReadSignal {
                     frame.result, runtime::simir::SignalRef::direct(*result->signal) });
@@ -11659,10 +11659,10 @@ void Lowerer::transfer_hir_static_formals(
         } else if (frame.argument_is_container[index] && storage->container) {
             if (copy_in) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    *storage->container, frame.container_arguments[index], std::nullopt });
+                    ContainerRef::direct(*storage->container), frame.container_arguments[index], std::nullopt });
             } else {
                 process_.operations.emplace_back(ReadContainerObject {
-                    frame.container_arguments[index], *storage->container });
+                    frame.container_arguments[index], ContainerRef::direct(*storage->container) });
             }
         } else if (storage->signal) {
             if (copy_in) {
@@ -31570,7 +31570,7 @@ bool Lowerer::lower_hir_callable_return(
         const auto storage = hir_static_storage(frame.declaration, &frame);
         if (storage && storage->container) {
             process_.operations.emplace_back(WriteContainerObject {
-                *storage->container, *lowered, std::nullopt });
+                ContainerRef::direct(*storage->container), *lowered, std::nullopt });
         } else {
             process_.operations.emplace_back(CopyContainerRegister {
                 *result, *lowered });

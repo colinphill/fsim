@@ -6088,7 +6088,7 @@ bool Lowerer::lower_hir_systemverilog_file_statement(
         : allocate_container_register(type);
     if (!binding->local) {
         process_.operations.emplace_back(ReadContainerObject {
-            target, binding->object });
+            target, ContainerRef::direct(binding->object) });
     }
     const auto lower_bound = [&](const std::size_t index)
         -> std::optional<RegisterId> {
@@ -6105,7 +6105,7 @@ bool Lowerer::lower_hir_systemverilog_file_statement(
     });
     if (!source.memory_write && !binding->local) {
         process_.operations.emplace_back(WriteContainerObject {
-            binding->object, target, std::nullopt });
+            ContainerRef::direct(binding->object), target, std::nullopt });
     }
     return true;
 }

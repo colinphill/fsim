@@ -223,9 +223,9 @@ inline ElaboratedDesignState make_startup_metadata_state()
             "top.first_scope" },
         runtime::simir::LoadStringConstant { 0U, "roundtrip text" },
         runtime::simir::WriteStringObject { 0U, 0U },
-        runtime::simir::ReadContainerObject { 0U, 0U },
+        runtime::simir::ReadContainerObject { 0U, ::fsim::runtime::simir::ContainerRef::direct(0U) },
         runtime::simir::WriteContainerObject {
-            0U, 0U, std::nullopt, false },
+            ::fsim::runtime::simir::ContainerRef::direct(0U), 0U, std::nullopt, false },
         Halt { },
     };
 
@@ -471,7 +471,7 @@ inline void assert_startup_metadata_view_rows(const ElaboratedDesign& design)
     const auto* container_write
         = operation_get_if<runtime::simir::WriteContainerObject>(
             &container_write_operation);
-    assert(container_write != nullptr && container_write->object == 0U
+    assert(container_write != nullptr && container_write->object == ::fsim::runtime::simir::ContainerRef::direct(0U)
         && !container_write->nonblocking
         && !container_write->transaction_signal);
     assert(second.startup_phase() == ProcessStartupPhase::ordinary);

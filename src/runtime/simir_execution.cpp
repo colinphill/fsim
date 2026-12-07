@@ -561,6 +561,16 @@ void Interpreter::Impl::invoke_subprogram(
         const auto signal = signal_of(process, operand);
         cold.signal_bindings.push_back(signal);
     }
+    const auto caller_containers = cold.container_binding_base;
+    const auto callee_containers = cold.container_bindings.size();
+    if (callee_containers > std::numeric_limits<std::uint32_t>::max()
+            - operation.containers.size()) {
+        fail(process, "subprogram container bindings overflow");
+    }
+    for (const auto operand : operation.containers) {
+        const auto object = container_object_of(process, operand);
+        cold.container_bindings.push_back(object);
+    }
     // The program runs in the process's own loop (Impl::execute) from its
     // first operation, under the process's identity; ReturnSubprogram
     // (return_subprogram) comes back here.
@@ -568,10 +578,12 @@ void Interpreter::Impl::invoke_subprogram(
     // the program captures the program's own (snapshot_callable_context).
     cold.subprogram_activations.push_back(ProcessColdState::SubprogramActivation {
         std::move(process.frame), cold.invoked_program, process.pc,
-        caller_binding, std::move(cold.callable_frames),
+        caller_binding, caller_containers, std::move(cold.callable_frames),
         std::exchange(cold.callable_frame_storage_bytes, std::size_t { }) });
     cold.callable_frames.clear();
     cold.signal_binding_base = static_cast<std::uint32_t>(callee_binding);
+    cold.container_binding_base
+        = static_cast<std::uint32_t>(callee_containers);
     process.frame = std::move(frame);
     cold.invoked_program = &callee;
     process.pc = 0U;
@@ -589,6 +601,20 @@ SignalId Interpreter::Impl::bound_signal(
     return cold.signal_bindings[index];
 }
 
+ContainerObjectId Interpreter::Impl::bound_container(
+    const ProcessState& process, const ContainerSlot slot) const
+{
+    const auto& cold = process.cold();
+    const auto index
+        = std::size_t { cold.container_binding_base } + slot.index;
+    if (cold.invoked_program == nullptr
+        || index >= cold.container_bindings.size()) {
+        fail(process, "container slot " + std::to_string(slot.index)
+            + " has no binding in the running program");
+    }
+    return cold.container_bindings[index];
+}
+
 void Interpreter::Impl::return_subprogram(ProcessState& process)
 {
     auto& cold = process.cold();
@@ -599,6 +625,8 @@ void Interpreter::Impl::return_subprogram(ProcessState& process)
     cold.subprogram_activations.pop_back();
     cold.signal_bindings.resize(cold.signal_binding_base);
     cold.signal_binding_base = activation.signal_binding_base;
+    cold.container_bindings.resize(cold.container_binding_base);
+    cold.container_binding_base = activation.container_binding_base;
     const auto callee = std::move(process.frame);
     process.frame = std::move(activation.frame);
     if (!cold.callable_frames.empty()) {

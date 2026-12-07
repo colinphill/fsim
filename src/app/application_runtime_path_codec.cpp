@@ -180,7 +180,7 @@ template <typename ProcessRows>
                         source_name);
                     return false;
                 }
-                operation_container_writes.push_back(container_write->object);
+                operation_container_writes.push_back(container_write->object.id());
             } else if (const auto* element_write
                 = operation_get_if<WriteContainerObjectElement>(
                     &operation)) {

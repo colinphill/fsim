@@ -1234,7 +1234,7 @@ RegisterId Lowerer::lower_hir_vhdl_protected_allocator(
     const auto container = allocate_container_register(type);
     const auto last = allocate_register(32U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
-        ReadContainerObject { container, counter });
+        ReadContainerObject { container, ContainerRef::direct(counter) });
     process_.operations.emplace_back(
         ContainerRead { last, container, zero, true, false });
     const auto one
@@ -1245,7 +1245,7 @@ RegisterId Lowerer::lower_hir_vhdl_protected_allocator(
     process_.operations.emplace_back(
         ContainerWrite { container, zero, handle, true, false });
     process_.operations.emplace_back(
-        WriteContainerObject { counter, container, std::nullopt });
+        WriteContainerObject { ContainerRef::direct(counter), container, std::nullopt });
     // A new object's private variables take their initial values when its
     // first method runs, as a declared object's do (IEEE 1076-2008 5.6.2).
     return handle;
@@ -1646,6 +1646,11 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             semantic::lookup_mismatch(
                 "hir_vhdl_protected_anchor retired alias text scan");
         }
+    }
+    // (An object found by its name, not through the active frame: its
+    // identity, which a program reaching objects through slots refuses.)
+    if (anchor) {
+        hir_protected_object_identities_.insert(*anchor);
     }
     return anchor;
 }
@@ -2073,7 +2078,7 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
         const auto opened = allocate_register(
             1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(
-            ReadContainerObject { flag_container, flag_storage });
+            ReadContainerObject { flag_container, ContainerRef::direct(flag_storage) });
         process_.operations.emplace_back(ContainerRead {
             opened, flag_container, zero, true, false });
         const auto branch = static_cast<InstructionIndex>(
@@ -2096,22 +2101,22 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
         const auto handle_container = allocate_container_register(
             design_.container_object_info_[handle_storage].type);
         process_.operations.emplace_back(
-            ReadContainerObject { handle_container, handle_storage });
+            ReadContainerObject { handle_container, ContainerRef::direct(handle_storage) });
         process_.operations.emplace_back(
             ContainerWrite { handle_container, zero, handle, true, false });
         process_.operations.emplace_back(WriteContainerObject {
-            handle_storage, handle_container, std::nullopt });
+            ContainerRef::direct(handle_storage), handle_container, std::nullopt });
         process_.operations.emplace_back(ContainerWrite {
             flag_container, zero,
             load_integer(1, 1U, frontend::ValueDomain::Bit2), true, false });
         process_.operations.emplace_back(WriteContainerObject {
-            flag_storage, flag_container, std::nullopt });
+            ContainerRef::direct(flag_storage), flag_container, std::nullopt });
         const auto load = static_cast<InstructionIndex>(
             process_.operations.size());
         process_.operations[branch] = Branch {
             opened, load, initialize, UnknownBranchPolicy::when_false };
         process_.operations.emplace_back(
-            ReadContainerObject { handle_container, handle_storage });
+            ReadContainerObject { handle_container, ContainerRef::direct(handle_storage) });
         process_.operations.emplace_back(ContainerRead {
             handle, handle_container, zero, true, false });
         bound.push_back({ *declaration_id, handle_storage, handle });
@@ -2133,11 +2138,11 @@ void Lowerer::release_hir_vhdl_global_files(
         const auto container = allocate_container_register(
             design_.container_object_info_[file.storage].type);
         process_.operations.emplace_back(
-            ReadContainerObject { container, file.storage });
+            ReadContainerObject { container, ContainerRef::direct(file.storage) });
         process_.operations.emplace_back(
             ContainerWrite { container, zero, handle, true, false });
         process_.operations.emplace_back(WriteContainerObject {
-            file.storage, container, std::nullopt });
+            ContainerRef::direct(file.storage), container, std::nullopt });
         hir_local_registers_.erase(file.declaration.value());
     }
 }
@@ -2242,7 +2247,7 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     const auto initialized = allocate_register(
         1U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
-        ReadContainerObject { flag_container, flag_storage });
+        ReadContainerObject { flag_container, ContainerRef::direct(flag_storage) });
     process_.operations.emplace_back(ContainerRead {
         initialized, flag_container, zero, true, false });
     const auto branch = static_cast<InstructionIndex>(
@@ -2301,23 +2306,23 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     const auto value_container = allocate_container_register(
         design_.container_object_info_[value_storage].type);
     process_.operations.emplace_back(
-        ReadContainerObject { value_container, value_storage });
+        ReadContainerObject { value_container, ContainerRef::direct(value_storage) });
     process_.operations.emplace_back(
         ContainerWrite { value_container, zero, value, true, false });
     process_.operations.emplace_back(WriteContainerObject {
-        value_storage, value_container, std::nullopt });
+        ContainerRef::direct(value_storage), value_container, std::nullopt });
     const auto set = load_integer(1, 1U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(
         ContainerWrite { flag_container, zero, set, true, false });
     process_.operations.emplace_back(
-        WriteContainerObject { flag_storage, flag_container, std::nullopt });
+        WriteContainerObject { ContainerRef::direct(flag_storage), flag_container, std::nullopt });
     // Every reader loads the stored value.
     const auto load = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations[branch] = Branch {
         initialized, load, initialize, UnknownBranchPolicy::when_false };
     process_.operations.emplace_back(
-        ReadContainerObject { value_container, value_storage });
+        ReadContainerObject { value_container, ContainerRef::direct(value_storage) });
     process_.operations.emplace_back(
         ContainerRead { value, value_container, zero, true, false });
     return true;
@@ -2522,11 +2527,11 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
         const auto container = allocate_container_register(
             design_.container_object_info_[storage].type);
         process_.operations.emplace_back(
-            ReadContainerObject { container, storage });
+            ReadContainerObject { container, ContainerRef::direct(storage) });
         process_.operations.emplace_back(
             ContainerWrite { container, zero, cleared, true, false });
         process_.operations.emplace_back(
-            WriteContainerObject { storage, container, std::nullopt });
+            WriteContainerObject { ContainerRef::direct(storage), container, std::nullopt });
         return true;
     }
     auto anchor = hir_vhdl_local_protected_anchors_.find(key);
@@ -2554,11 +2559,11 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
     const auto container = allocate_container_register(
         design_.container_object_info_[anchor->second].type);
     process_.operations.emplace_back(
-        ReadContainerObject { container, anchor->second });
+        ReadContainerObject { container, ContainerRef::direct(anchor->second) });
     process_.operations.emplace_back(
         ContainerWrite { container, zero, cleared, true, false });
     process_.operations.emplace_back(
-        WriteContainerObject { anchor->second, container, std::nullopt });
+        WriteContainerObject { ContainerRef::direct(anchor->second), container, std::nullopt });
     return true;
 }
 
@@ -2601,6 +2606,158 @@ bool Lowerer::check_hir_vhdl_protected_call(
     return true;
 }
 
+const semantic::vhdl::TypeDefinition*
+Lowerer::hir_vhdl_protected_member_body(const semantic::DeclarationId member)
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return nullptr;
+    }
+    const auto* declaration
+        = find_vhdl_declaration(*specialized_hir_unit_, member);
+    if (declaration == nullptr || !declaration->subtype) {
+        return nullptr;
+    }
+    // Its subtype names what is visible in the protected body (5.6.3).
+    const auto saved_scope = hir_process_scope_;
+    hir_process_scope_ = declaration->scope;
+    const auto subtype = hir_effective_vhdl_subtype(*declaration->subtype);
+    hir_process_scope_ = saved_scope;
+    const auto* type = subtype ? hir_vhdl_subtype_protected_type(*subtype)
+                               : nullptr;
+    return protected_body_of(*specialized_hir_unit_, type);
+}
+
+std::optional<std::vector<Lowerer::HirProtectedSlot>>
+Lowerer::hir_vhdl_protected_slots(
+    const std::span<const HirVhdlProtectedMember> members)
+{
+    std::vector<HirProtectedSlot> slots;
+    if (members.empty()) {
+        return slots;
+    }
+    // The object the call runs on, then its private protected objects
+    // (5.6.2), each with the slots of its members (the anchor first).
+    struct Object {
+        std::optional<std::uint32_t> owner;
+        std::vector<HirVhdlProtectedMember> members;
+        std::vector<std::uint32_t> member_slots;
+    };
+    std::vector<Object> objects;
+    objects.push_back({ std::nullopt, { members.begin(), members.end() }, { } });
+    for (std::uint32_t index { }; index < members.size(); ++index) {
+        objects.front().member_slots.push_back(index);
+        slots.push_back({ { std::nullopt, index, std::nullopt, false,
+                              members[index].storage },
+            members[index].storage });
+    }
+    for (std::size_t at { }; at < objects.size(); ++at) {
+        const auto list = objects[at].members;
+        const auto list_slots = objects[at].member_slots;
+        for (std::size_t member = 1U; member < list.size(); ++member) {
+            const auto* body
+                = hir_vhdl_protected_member_body(list[member].declaration);
+            if (body == nullptr) {
+                continue;
+            }
+            auto nested = hir_vhdl_protected_object_storage(
+                list[member].storage, *body);
+            if (!nested || nested->empty()) {
+                return std::nullopt;
+            }
+            const auto anchor_slot = list_slots[member];
+            Object object { anchor_slot, std::move(*nested), { anchor_slot } };
+            for (std::uint32_t index = 1U; index < object.members.size();
+                 ++index) {
+                object.member_slots.push_back(
+                    static_cast<std::uint32_t>(slots.size()));
+                slots.push_back({ { anchor_slot, index, std::nullopt, false,
+                                      object.members[index].storage },
+                    object.members[index].storage });
+            }
+            objects.push_back(std::move(object));
+        }
+    }
+    // The heaps of each that exist: one no lowering created is used by no
+    // program.
+    for (const auto& object : objects) {
+        const auto anchor = object.members.front().storage;
+        for (const auto& [type, span] :
+            hir_vhdl_protected_heap_types(object.members)) {
+            for (const bool handles : { false, true }) {
+                const auto storage = find_hir_vhdl_protected_heap_storage(
+                    anchor, type->id.value(), handles);
+                if (!storage) {
+                    continue;
+                }
+                slots.push_back({ { object.owner, 0U, type->id.value(),
+                                      handles, *storage },
+                    *storage });
+            }
+        }
+    }
+    return slots;
+}
+
+std::optional<std::vector<ContainerObjectId>>
+Lowerer::hir_vhdl_protected_slot_objects(
+    const std::span<const HirVhdlProtectedMember> members,
+    const std::span<const ElaboratedDesign::ProtectedSlotSource> sources)
+{
+    std::vector<ContainerObjectId> objects;
+    objects.reserve(sources.size());
+    // The declaration of each member slot, and the member lists of the
+    // private protected objects, by their anchor's slot.
+    std::vector<std::optional<semantic::DeclarationId>> declarations;
+    declarations.reserve(sources.size());
+    std::unordered_map<std::uint32_t, std::vector<HirVhdlProtectedMember>>
+        nested;
+    for (const auto& source : sources) {
+        std::span<const HirVhdlProtectedMember> list = members;
+        if (source.owner) {
+            const auto owner = *source.owner;
+            if (owner >= objects.size() || !declarations[owner]) {
+                return std::nullopt;
+            }
+            auto found = nested.find(owner);
+            if (found == nested.end()) {
+                const auto* body
+                    = hir_vhdl_protected_member_body(*declarations[owner]);
+                auto storage = body == nullptr ? std::nullopt
+                    : hir_vhdl_protected_object_storage(objects[owner], *body);
+                if (!storage || storage->empty()) {
+                    return std::nullopt;
+                }
+                found = nested.emplace(owner, std::move(*storage)).first;
+            }
+            list = found->second;
+        }
+        if (list.empty()) {
+            return std::nullopt;
+        }
+        const auto& representative
+            = design_.container_object_info_.at(source.representative);
+        ContainerObjectId object { };
+        if (source.heap_type) {
+            object = hir_vhdl_protected_heap_storage(list.front().storage,
+                *source.heap_type, source.heap_handles, representative.type,
+                representative.declaration_span);
+            declarations.emplace_back();
+        } else {
+            if (source.member >= list.size()) {
+                return std::nullopt;
+            }
+            object = list[source.member].storage;
+            declarations.emplace_back(list[source.member].declaration);
+        }
+        if (!(design_.container_object_info_.at(object).type
+                == representative.type)) {
+            return std::nullopt;
+        }
+        objects.push_back(object);
+    }
+    return objects;
+}
+
 void Lowerer::load_hir_vhdl_protected_caches(
     const std::span<const HirVhdlProtectedMember> members,
     const std::optional<RegisterId> receiver)
@@ -2625,7 +2782,7 @@ void Lowerer::load_hir_vhdl_protected_caches(
     const auto anchor_container = allocate_container_register(
         design_.container_object_info_[anchor].type);
     process_.operations.emplace_back(
-        ReadContainerObject { anchor_container, anchor });
+        ReadContainerObject { anchor_container, ContainerRef::direct(anchor) });
     // A pool object has an entry once initialized: asking whether it
     // exists is no read of a missing element.
     RegisterId initialized { };
@@ -2703,11 +2860,11 @@ void Lowerer::load_hir_vhdl_protected_caches(
             }
             const auto container = allocate_container_register(info.type);
             process_.operations.emplace_back(
-                ReadContainerObject { container, member.storage });
+                ReadContainerObject { container, ContainerRef::direct(member.storage) });
             process_.operations.emplace_back(ContainerStringWrite {
                 container, zero, *text, true, false, false, { }, false });
             process_.operations.emplace_back(
-                WriteContainerObject { member.storage, container, std::nullopt });
+                WriteContainerObject { ContainerRef::direct(member.storage), container, std::nullopt });
             // Elaborated in order, its value is visible to the initial
             // values of the variables declared after it (6.4.2.4, 14.4.2);
             // the frame binds the members below.
@@ -2783,11 +2940,11 @@ void Lowerer::load_hir_vhdl_protected_caches(
         value = hir_vhdl_protected_storage_value(*value);
         const auto container = allocate_container_register(info.type);
         process_.operations.emplace_back(
-            ReadContainerObject { container, member.storage });
+            ReadContainerObject { container, ContainerRef::direct(member.storage) });
         process_.operations.emplace_back(
             ContainerWrite { container, zero, *value, true, false });
         process_.operations.emplace_back(
-            WriteContainerObject { member.storage, container, std::nullopt });
+            WriteContainerObject { ContainerRef::direct(member.storage), container, std::nullopt });
         // Visible to the later initial values (6.4.2.4), as for a string.
         if (declaration == nullptr
             || declaration->form != semantic::vhdl::DeclarationForm::file) {
@@ -2799,7 +2956,7 @@ void Lowerer::load_hir_vhdl_protected_caches(
     process_.operations.emplace_back(
         ContainerWrite { anchor_container, zero, set, true, false });
     process_.operations.emplace_back(
-        WriteContainerObject { anchor, anchor_container, std::nullopt });
+        WriteContainerObject { ContainerRef::direct(anchor), anchor_container, std::nullopt });
     const auto loaded = static_cast<InstructionIndex>(
         process_.operations.size());
     process_.operations[branch] = Branch {
@@ -2824,7 +2981,7 @@ void Lowerer::load_hir_vhdl_protected_caches(
         if (info.type.element_kind == ContainerElementKind::String) {
             const auto text = allocate_string_register();
             process_.operations.emplace_back(
-                ReadContainerObject { container, member.storage });
+                ReadContainerObject { container, ContainerRef::direct(member.storage) });
             process_.operations.emplace_back(ContainerStringRead {
                 text, container, zero, true, false, false, { } });
             hir_local_string_registers_.insert_or_assign(
@@ -2841,7 +2998,7 @@ void Lowerer::load_hir_vhdl_protected_caches(
                       : (info.type.two_state ? frontend::ValueDomain::Bit2
                                              : frontend::ValueDomain::Logic4));
         process_.operations.emplace_back(
-            ReadContainerObject { container, member.storage });
+            ReadContainerObject { container, ContainerRef::direct(member.storage) });
         process_.operations.emplace_back(
             ContainerRead { value, container, zero, true, false });
         hir_local_registers_.insert_or_assign(
@@ -2868,7 +3025,7 @@ void Lowerer::flush_hir_vhdl_protected_caches()
                 cache.container, cache.index, text, true, false, false, { },
                 false });
             process_.operations.emplace_back(WriteContainerObject {
-                cache.storage, cache.container, std::nullopt });
+                ContainerRef::direct(cache.storage), cache.container, std::nullopt });
             continue;
         }
         // The method may have rebound the member's local register.
@@ -2881,7 +3038,7 @@ void Lowerer::flush_hir_vhdl_protected_caches()
             cache.container, cache.index,
             hir_vhdl_protected_storage_value(value), true, false });
         process_.operations.emplace_back(WriteContainerObject {
-            cache.storage, cache.container, std::nullopt });
+            ContainerRef::direct(cache.storage), cache.container, std::nullopt });
     }
 }
 
@@ -2912,7 +3069,7 @@ void Lowerer::reload_hir_vhdl_protected_caches()
                 ? current->second
                 : *cache.text;
             process_.operations.emplace_back(
-                ReadContainerObject { cache.container, cache.storage });
+                ReadContainerObject { cache.container, ContainerRef::direct(cache.storage) });
             process_.operations.emplace_back(ContainerStringRead {
                 text, cache.container, cache.index, true, false, false, { } });
             continue;
@@ -2923,7 +3080,7 @@ void Lowerer::reload_hir_vhdl_protected_caches()
             ? current->second
             : cache.value;
         process_.operations.emplace_back(
-            ReadContainerObject { cache.container, cache.storage });
+            ReadContainerObject { cache.container, ContainerRef::direct(cache.storage) });
         process_.operations.emplace_back(ContainerRead {
             value, cache.container, cache.index, true, false });
     }

@@ -11258,7 +11258,7 @@ void Lowerer::bind_hir_queue_last_index(
         : allocate_container_register(*element.type);
     if (!element.local) {
         process_.operations.emplace_back(
-            ReadContainerObject { source, element.object });
+            ReadContainerObject { source, ContainerRef::direct(element.object) });
     }
     const auto size = allocate_register(32U, frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(ContainerSize { size, source });
@@ -11972,7 +11972,7 @@ Lowerer::lower_hir_packed_container_aggregate(
         : allocate_container_register(*binding->type);
     if (!binding->local) {
         process_.operations.emplace_back(ReadContainerObject {
-            container, binding->object });
+            container, ContainerRef::direct(binding->object) });
     }
     const auto index = load_integer(0, 32U, frontend::ValueDomain::Integer);
     std::vector<RegisterId> values;
@@ -12016,7 +12016,7 @@ Lowerer::lower_hir_container_element_path(
         ? *element.local : allocate_container_register(*element.type);
     if (!element.local) {
         process_.operations.emplace_back(ReadContainerObject {
-            root, element.object });
+            root, ContainerRef::direct(element.object) });
     }
 
     HirLoweredContainerElement result;
@@ -12092,7 +12092,7 @@ void Lowerer::publish_hir_container_element_path(
     }
     if (!element.local) {
         process_.operations.emplace_back(WriteContainerObject {
-            element.object, path.root, std::nullopt });
+            ContainerRef::direct(element.object), path.root, std::nullopt });
     }
 }
 
@@ -16473,7 +16473,7 @@ Lowerer::lower_hir_virtual_interface_member_handle_value(
                 : allocate_container_register(*element->type);
             if (!element->local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    container, element->object });
+                    container, ContainerRef::direct(element->object) });
                 record_container_object_dependency(element->object);
             }
         }
@@ -17212,7 +17212,7 @@ Lowerer::lower_hir_randomize_array(const semantic::ExpressionId operand,
                 const auto value
                     = allocate_container_register(*binding->type);
                 process_.operations.emplace_back(ReadContainerObject {
-                    value, binding->object });
+                    value, ContainerRef::direct(binding->object) });
                 held = HirStaticContainerValue {
                     value, *binding->type };
                 object = binding->object;
@@ -21599,7 +21599,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                   *aggregate_member->element.type);
         if (!aggregate_member->element.local) {
             process_.operations.emplace_back(ReadContainerObject {
-                container, aggregate_member->element.object });
+                container, ContainerRef::direct(aggregate_member->element.object) });
         }
         const auto domain = aggregate_member->leaf.two_state
             ? frontend::ValueDomain::Bit2
@@ -21819,7 +21819,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 : allocate_container_register(*element.type);
             if (!element.local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    container, element.object });
+                    container, ContainerRef::direct(element.object) });
                 record_container_object_dependency(element.object);
             }
         }
@@ -21943,7 +21943,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 : allocate_container_register(*element->type);
             if (!element->local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    container, element->object });
+                    container, ContainerRef::direct(element->object) });
             }
             const auto destination_domain = guarded_sv_read
                     && element->runtime_read_profile
@@ -24861,7 +24861,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         for (const auto& array : array_copy_out) {
             if (array.object) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    *array.object, array.value, std::nullopt });
+                    ContainerRef::direct(*array.object), array.value, std::nullopt });
                 continue;
             }
             const auto binding = hir_container_object_binding(array.operand);
@@ -33552,6 +33552,11 @@ std::optional<std::string> Lowerer::hir_vhdl_path_attribute(
             ? hir_vhdl_protected_paths_.end()
             : hir_vhdl_protected_paths_.find(
                 frame.vhdl_protected_members.front().storage);
+        if (!frame.vhdl_protected_members.empty()) {
+            // (The path names the object: hir_protected_object_identities_.)
+            hir_protected_object_identities_.insert(
+                frame.vhdl_protected_members.front().storage);
+        }
         const auto vhdl_declaration = [&](const semantic::DeclarationId id)
             -> const semantic::vhdl::Declaration* {
             const auto found = specialized_hir_unit_->find_declaration(id);
@@ -37068,7 +37073,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 : allocate_container_register(*binding->type);
             if (!binding->local) {
                 process_.operations.emplace_back(
-                    ReadContainerObject { queue, binding->object });
+                    ReadContainerObject { queue, ContainerRef::direct(binding->object) });
             }
             const auto destination = allocate_string_register();
             process_.operations.emplace_back(
@@ -37101,7 +37106,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 DeleteContainer { queue, index, false });
             if (!binding->local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    binding->object, queue, std::nullopt });
+                    ContainerRef::direct(binding->object), queue, std::nullopt });
             }
             process_.operations[branch] = Branch {
                 nonempty, branch + 1U,
@@ -37247,7 +37252,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
             : allocate_container_register(*member->element.type);
         if (!member->element.local) {
             process_.operations.emplace_back(ReadContainerObject {
-                container, member->element.object });
+                container, ContainerRef::direct(member->element.object) });
             record_container_object_dependency(member->element.object);
         }
         const auto destination = allocate_string_register();
@@ -41959,7 +41964,7 @@ bool Lowerer::lower_hir_packed_copy_out(
             const auto container = allocate_container_register(
                 *element->type);
             process_.operations.emplace_back(ReadContainerObject {
-                container, element->object });
+                container, ContainerRef::direct(element->object) });
             process_.operations.emplace_back(ContainerWrite {
                 container,
                 *index,
@@ -41970,7 +41975,7 @@ bool Lowerer::lower_hir_packed_copy_out(
                 true,
             });
             process_.operations.emplace_back(WriteContainerObject {
-                element->object, container, std::nullopt });
+                ContainerRef::direct(element->object), container, std::nullopt });
         } else {
             process_.operations.emplace_back(WriteContainerObjectElement {
                 element->object,

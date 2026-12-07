@@ -385,8 +385,9 @@ infer_static_read_ranges(
 // proof that the whole signal inventory is complete.
 // An invocation of a shared subprogram program (gate BF P1) accesses what
 // the program does (`invoke`).
-// `resolve` gives the design signal an operand denotes (a contextual
-// program's slot through its invocation's binding, REPLAN R3).
+// `resolve` gives the design signal or container object an operand denotes
+// (a contextual program's slot through its invocation's binding, REPLAN R3
+// and R4).
 template<typename FindContainer, typename Observe, typename ObserveRead,
     typename RecordWrite, typename RecordContainerWrite, typename Invoke,
     typename Resolve>
@@ -530,7 +531,7 @@ bool visit_known_region_accesses(
             }
             return true;
         } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
-            const auto* descriptor = find_container(value.object);
+            const auto* descriptor = find_container(resolve(value.object));
             if (descriptor == nullptr) {
                 return false;
             }
@@ -541,7 +542,7 @@ bool visit_known_region_accesses(
             }
             return descriptor->complete;
         } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
-            const auto* descriptor = find_container(value.object);
+            const auto* descriptor = find_container(resolve(value.object));
             if (descriptor != nullptr) {
                 for (const auto& binding : descriptor->bindings) {
                     if (binding.writable) {
@@ -1208,13 +1209,17 @@ bool ownership_matches_operations(const ProcessProgramView& process,
                 }
                 return valid_write;
             } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
-                const auto* container = find_container(value.object);
+                // (A contextual program's slot names no one object here.)
+                const auto object = direct_object(value.object);
+                const auto* container = object ? find_container(*object) : nullptr;
                 return container != nullptr && container->complete;
             } else if constexpr (std::is_same_v<T, WriteContainerObject>
                 || std::is_same_v<T, WriteContainerObjectElement>
                 || std::is_same_v<T, WriteContainerObjectString>) {
                 exact_ranges = false;
-                const auto* container = find_container(value.object);
+                // (A contextual program's slot names no one object here.)
+                const auto object = direct_object(value.object);
+                const auto* container = object ? find_container(*object) : nullptr;
                 if (container == nullptr || !container->complete) {
                     return false;
                 }
@@ -1693,7 +1698,9 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
         };
         std::vector<SignalId> full_writes;
         // The contextual program invocations visited (program, binding).
-        std::set<std::pair<SubprogramId, std::vector<SignalId>>> contextual_seen;
+        // (Its container binding, REPLAN R4, follows its signal binding.)
+        std::set<std::tuple<SubprogramId, std::vector<SignalId>,
+            std::vector<ContainerObjectId>>> contextual_seen;
         std::string first_impurity;
         const auto note_impurity = [&](const bool pure_now, std::string reason) {
             if (purity_profile && !pure_now && first_impurity.empty()) {
@@ -1968,9 +1975,23 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                 }
                 return binding[ref.slot_index().index];
             };
+            const auto resolve_container_in
+                = [](const std::span<const ContainerObjectId> binding,
+                      const ContainerRef ref) -> ContainerObjectId {
+                if (!ref.is_slot()) {
+                    return ref.id();
+                }
+                if (ref.slot_index().index >= binding.size()) {
+                    throw std::runtime_error(
+                        "container slot without a binding in a subprogram program");
+                }
+                return binding[ref.slot_index().index];
+            };
             const auto invoked = [&](const auto& self,
                                      const InvokeSubprogram& invoke,
-                                     const std::span<const SignalId> caller)
+                                     const std::span<const SignalId> caller,
+                                     const std::span<const ContainerObjectId>
+                                         caller_containers)
                 -> bool {
                 if (invoke.callee >= subprograms.size()) {
                     return false;
@@ -1980,13 +2001,19 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                 for (const auto operand : invoke.signals) {
                     binding.push_back(resolve_in(caller, operand));
                 }
-                if (binding.empty()) {
+                std::vector<ContainerObjectId> containers;
+                containers.reserve(invoke.containers.size());
+                for (const auto operand : invoke.containers) {
+                    containers.push_back(
+                        resolve_container_in(caller_containers, operand));
+                }
+                if (binding.empty() && containers.empty()) {
                     if (subprogram_seen[invoke.callee] == stamp) {
                         return true;
                     }
                     subprogram_seen[invoke.callee] = stamp;
-                } else if (!contextual_seen.emplace(invoke.callee, binding)
-                                .second) {
+                } else if (!contextual_seen.emplace(invoke.callee, binding,
+                                containers).second) {
                     return true;
                 }
                 const auto& callee = subprograms[invoke.callee].operations;
@@ -1998,10 +2025,18 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                             record_write_access, record_container_write_access,
                             [&](const InvokeSubprogram& nested) {
                                 return self(self, nested,
-                                    std::span<const SignalId> { binding });
+                                    std::span<const SignalId> { binding },
+                                    std::span<const ContainerObjectId> {
+                                        containers });
                             },
-                            [&](const SignalRef ref) {
-                                return resolve_in(binding, ref);
+                            [&](const auto ref) {
+                                if constexpr (std::is_same_v<
+                                                  std::decay_t<decltype(ref)>,
+                                                  ContainerRef>) {
+                                    return resolve_container_in(containers, ref);
+                                } else {
+                                    return resolve_in(binding, ref);
+                                }
                             })) {
                         return false;
                     }
@@ -2014,9 +2049,10 @@ RegionGraph region_graph_detail::RegionGraphProgramBuilder::build(
                 record_write_access,
                 record_container_write_access,
                 [&](const InvokeSubprogram& invoke) {
-                    return invoked(invoked, invoke, std::span<const SignalId> { });
+                    return invoked(invoked, invoke, std::span<const SignalId> { },
+                        std::span<const ContainerObjectId> { });
                 },
-                [](const SignalRef ref) { return ref.id(); });
+                [](const auto ref) { return ref.id(); });
             if (!access_known) {
                 node.dependencies_unknown = true;
                 if (node.unknown_dependency_instruction

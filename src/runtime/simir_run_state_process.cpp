@@ -540,10 +540,14 @@ void audit_processes(const Impl& impl, const Findings& findings)
         FSIM_RS_IDLE("process.cold", invoked_program);
         FSIM_RS_IDLE("process.cold", signal_bindings);
         FSIM_RS_IDLE("process.cold", signal_binding_base);
+        FSIM_RS_IDLE("process.cold", container_bindings);
+        FSIM_RS_IDLE("process.cold", container_binding_base);
         if (!state->cold().subprogram_activations.empty()
             || state->cold().invoked_program != nullptr
             || !state->cold().signal_bindings.empty()
-            || state->cold().signal_binding_base != 0U) {
+            || state->cold().signal_binding_base != 0U
+            || !state->cold().container_bindings.empty()
+            || state->cold().container_binding_base != 0U) {
             findings.add("FSIM-SAVE-0011: process " + std::to_string(id)
                 + " is suspended inside an invoked subprogram program, which "
                   "the run-state image does not describe");

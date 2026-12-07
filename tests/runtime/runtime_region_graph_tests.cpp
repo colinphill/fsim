@@ -675,10 +675,10 @@ void check_bound_container_accesses()
         one_element, two_elements, two_elements, local_storage
     };
     reader.operations = {
-        ReadContainerObject { 0U, 0U },
-        ReadContainerObject { 1U, 1U },
-        ReadContainerObject { 2U, 2U },
-        ReadContainerObject { 3U, 3U },
+        ReadContainerObject { 0U, ContainerRef::direct(0U) },
+        ReadContainerObject { 1U, ContainerRef::direct(1U) },
+        ReadContainerObject { 2U, ContainerRef::direct(2U) },
+        ReadContainerObject { 3U, ContainerRef::direct(3U) },
         Halt { },
     };
     Process writer;
@@ -695,8 +695,8 @@ void check_bound_container_accesses()
     writer.operations = {
         LoadConstant { 0U, PackedLogic4 { 32U, Logic4::zero } },
         LoadConstant { 2U, PackedLogic4 { 8U, Logic4::zero } },
-        ReadContainerObject { 0U, 0U },
-        WriteContainerObject { 0U, 0U, std::nullopt },
+        ReadContainerObject { 0U, ContainerRef::direct(0U) },
+        WriteContainerObject { ContainerRef::direct(0U), 0U, std::nullopt },
         WriteContainerObjectElement {
             1U, 0U, 2U, true, false, false, SignalRef::direct(7U), std::nullopt, { }, { }
         },
@@ -780,7 +780,7 @@ void check_bound_container_accesses()
     incomplete_reader.container_register_count = 1U;
     incomplete_reader.container_register_types = { ContainerType { } };
     incomplete_reader.operations = {
-        ReadContainerObject { 0U, 4U },
+        ReadContainerObject { 0U, ContainerRef::direct(4U) },
         Halt { },
     };
     Process missing_writer;

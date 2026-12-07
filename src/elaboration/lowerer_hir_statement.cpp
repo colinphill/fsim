@@ -9099,7 +9099,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 process_.operations.emplace_back(CopyContainerRegister {
                     destination, *lowered });
                 process_.operations.emplace_back(WriteContainerObject {
-                    container->object, destination, std::nullopt,
+                    ContainerRef::direct(container->object), destination, std::nullopt,
                     nonblocking_copy });
             }
             return true;
@@ -9137,7 +9137,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     *container->local, *lowered });
             } else {
                 process_.operations.emplace_back(WriteContainerObject {
-                    container->object, *lowered, std::nullopt });
+                    ContainerRef::direct(container->object), *lowered, std::nullopt });
             }
             return true;
             }
@@ -9213,7 +9213,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : allocate_container_register(type);
             if (!queue_slice->local) {
                 process_.operations.emplace_back(
-                    ReadContainerObject { queue, queue_slice->object });
+                    ReadContainerObject { queue, ContainerRef::direct(queue_slice->object) });
             }
             const auto size = allocate_register(
                 32U, frontend::ValueDomain::Bit2);
@@ -9284,7 +9284,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 UnknownBranchPolicy::when_false };
             if (!queue_slice->local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    queue_slice->object, queue, std::nullopt });
+                    ContainerRef::direct(queue_slice->object), queue, std::nullopt });
             }
             return true;
         }
@@ -9657,7 +9657,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     CopyContainerRegister { *container->local, *built });
             } else {
                 process_.operations.emplace_back(WriteContainerObject {
-                    container->object, *built, std::nullopt });
+                    ContainerRef::direct(container->object), *built, std::nullopt });
             }
             return true;
         }
@@ -9720,7 +9720,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         *container->local, *handles });
                 } else {
                     process_.operations.emplace_back(WriteContainerObject {
-                        container->object, *handles, std::nullopt });
+                        ContainerRef::direct(container->object), *handles, std::nullopt });
                 }
                 return true;
             }
@@ -9763,7 +9763,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     if (!container->local) {
                         process_.operations.emplace_back(
                             WriteContainerObject {
-                                container->object,
+                                ContainerRef::direct(container->object),
                                 destination,
                                 std::nullopt,
                                 nonblocking_copy,
@@ -9855,7 +9855,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         process_.operations.emplace_back(
                             ReadContainerObject {
                                 source_register,
-                                source_container->object,
+                                ContainerRef::direct(source_container->object),
                             });
                     }
                     process_.operations.emplace_back(
@@ -9929,7 +9929,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     if (!initial->local) {
                         process_.operations.emplace_back(
                             ReadContainerObject {
-                                *initializer, initial->object });
+                                *initializer, ContainerRef::direct(initial->object) });
                     }
                 }
                 process_.operations.emplace_back(ResizeContainer {
@@ -9975,7 +9975,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : allocate_container_register(*string_member->element.type);
             if (!string_member->element.local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    member_container, string_member->element.object });
+                    member_container, ContainerRef::direct(string_member->element.object) });
             }
             process_.operations.emplace_back(ContainerStringWrite {
                 member_container,
@@ -9989,7 +9989,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             });
             if (!string_member->element.local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    string_member->element.object, member_container,
+                    ContainerRef::direct(string_member->element.object), member_container,
                     std::nullopt });
             }
             return true;
@@ -10073,7 +10073,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (!member->element.local) {
                     process_.operations.emplace_back(ReadContainerObject {
                         aggregate_container,
-                        member->element.object,
+                        ContainerRef::direct(member->element.object),
                     });
                 }
                 process_.operations.emplace_back(ContainerAggregateWrite {
@@ -10087,7 +10087,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 });
                 if (!member->element.local) {
                     process_.operations.emplace_back(WriteContainerObject {
-                        member->element.object,
+                        ContainerRef::direct(member->element.object),
                         aggregate_container,
                         std::nullopt,
                     });
@@ -10203,7 +10203,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             if (!aggregate_member->element.local) {
                 process_.operations.emplace_back(ReadContainerObject {
                     aggregate_container,
-                    aggregate_member->element.object,
+                    ContainerRef::direct(aggregate_member->element.object),
                 });
             }
             process_.operations.emplace_back(ContainerAggregateWrite {
@@ -10217,7 +10217,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             });
             if (!aggregate_member->element.local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    aggregate_member->element.object,
+                    ContainerRef::direct(aggregate_member->element.object),
                     aggregate_container,
                     std::nullopt,
                 });
@@ -10447,7 +10447,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : allocate_container_register(*element.type);
             if (!element.local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    member_container, element.object });
+                    member_container, ContainerRef::direct(element.object) });
             }
             const bool signed_index = element.indices.size() > 1U
                 || element.type->signed_indices;
@@ -10475,7 +10475,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 publish_hir_container_element_path(outer_element, *nested_path);
             } else if (!element.local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    element.object, member_container, std::nullopt });
+                    ContainerRef::direct(element.object), member_container, std::nullopt });
             }
             return true;
         }
@@ -11131,7 +11131,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         : allocate_container_register(*element->type);
                     if (!element->local) {
                         process_.operations.emplace_back(ReadContainerObject {
-                            target_container, element->object });
+                            target_container, ContainerRef::direct(element->object) });
                     }
                     HirContainerObjectBinding element_binding {
                         element->declaration, { }, element->object,
@@ -11148,7 +11148,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     if (!element->local) {
                         process_.operations.emplace_back(WriteContainerObject {
-                            element->object, target_container, std::nullopt });
+                            ContainerRef::direct(element->object), target_container, std::nullopt });
                     }
                     return true;
                 }
@@ -11180,14 +11180,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : allocate_container_register(*element->type);
                 if (!element->local) {
                     process_.operations.emplace_back(ReadContainerObject {
-                        target_container, element->object });
+                        target_container, ContainerRef::direct(element->object) });
                 }
                 const auto source_container = source_element->local
                     ? *source_element->local
                     : allocate_container_register(*source_element->type);
                 if (!source_element->local) {
                     process_.operations.emplace_back(ReadContainerObject {
-                        source_container, source_element->object });
+                        source_container, ContainerRef::direct(source_element->object) });
                 }
                 process_.operations.emplace_back(
                     CopyContainerAggregateElement {
@@ -11202,7 +11202,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     });
                 if (!element->local) {
                     process_.operations.emplace_back(WriteContainerObject {
-                        element->object,
+                        ContainerRef::direct(element->object),
                         target_container,
                         std::nullopt,
                     });
@@ -11671,7 +11671,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto materialized = allocate_container_register(
                     *element->type);
                 process_.operations.emplace_back(ReadContainerObject {
-                    materialized, element->object });
+                    materialized, ContainerRef::direct(element->object) });
                 process_.operations.emplace_back(ContainerWrite {
                     materialized,
                     *element_index,
@@ -11682,7 +11682,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     true,
                 });
                 process_.operations.emplace_back(WriteContainerObject {
-                    element->object, materialized, std::nullopt });
+                    ContainerRef::direct(element->object), materialized, std::nullopt });
             } else {
                 process_.operations.emplace_back(
                     WriteContainerObjectElement {
@@ -14251,7 +14251,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     } else {
                         process_.operations.emplace_back(
                             WriteContainerObject {
-                                struct_target->object, *unpacked,
+                                ContainerRef::direct(struct_target->object), *unpacked,
                                 std::nullopt });
                     }
                     return true;
@@ -20852,7 +20852,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     *aggregate_selector->type);
                 process_.operations.emplace_back(ReadContainerObject {
                     *root_pattern_operand.container,
-                    aggregate_selector->object });
+                    ContainerRef::direct(aggregate_selector->object) });
                 record_container_object_dependency(aggregate_selector->object);
             }
         }
@@ -28388,7 +28388,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : allocate_container_register(*container_binding->type);
                 if (!container_binding->local) {
                     process_.operations.emplace_back(ReadContainerObject {
-                        target_register, container_binding->object });
+                        target_register, ContainerRef::direct(container_binding->object) });
                 }
                 const auto publish = [&] {
                     if (element_path) {
@@ -28399,7 +28399,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     } else if (!container_binding->local) {
                         process_.operations.emplace_back(
                             WriteContainerObject {
-                                container_binding->object,
+                                ContainerRef::direct(container_binding->object),
                                 target_register,
                                 std::nullopt,
                             });
@@ -28989,7 +28989,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : allocate_container_register(*selection->base.type);
                 if (!selection->base.local) {
                     process_.operations.emplace_back(ReadContainerObject {
-                        base, selection->base.object });
+                        base, ContainerRef::direct(selection->base.object) });
                 }
                 auto operation = ContainerOrderingOperator::reverse;
                 if (call_method == Method::sort) {
@@ -29035,7 +29035,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     if (!selection->base.local) {
                         process_.operations.emplace_back(WriteContainerObject {
-                            selection->base.object, base, std::nullopt });
+                            ContainerRef::direct(selection->base.object), base, std::nullopt });
                     }
                     return true;
                 }
@@ -29062,7 +29062,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     base, replacement });
                 if (!selection->base.local) {
                     process_.operations.emplace_back(WriteContainerObject {
-                        selection->base.object, base, std::nullopt });
+                        ContainerRef::direct(selection->base.object), base, std::nullopt });
                 }
                 return true;
             }
@@ -32511,7 +32511,7 @@ bool Lowerer::lower_hir_sv_stream_target_bits(
             : allocate_container_register(type);
         if (!destination->local) {
             process_.operations.emplace_back(ReadContainerObject {
-                unpacked, destination->object });
+                unpacked, ContainerRef::direct(destination->object) });
         }
         if (!type.fixed) {
             const auto end = arithmetic(
@@ -32572,7 +32572,7 @@ bool Lowerer::lower_hir_sv_stream_target_bits(
             UnknownBranchPolicy::when_false };
         if (!destination->local) {
             process_.operations.emplace_back(WriteContainerObject {
-                destination->object, unpacked, std::nullopt });
+                ContainerRef::direct(destination->object), unpacked, std::nullopt });
         }
         return true;
     };
@@ -32606,7 +32606,7 @@ bool Lowerer::lower_hir_sv_stream_target_bits(
                 : allocate_container_register(*destination->type);
             if (!destination->local) {
                 process_.operations.emplace_back(ReadContainerObject {
-                    unpacked, destination->object });
+                    unpacked, ContainerRef::direct(destination->object) });
             }
             ContainerBitstream take;
             take.operation
@@ -32620,7 +32620,7 @@ bool Lowerer::lower_hir_sv_stream_target_bits(
             process_.operations.emplace_back(take);
             if (!destination->local) {
                 process_.operations.emplace_back(WriteContainerObject {
-                    destination->object, unpacked, std::nullopt });
+                    ContainerRef::direct(destination->object), unpacked, std::nullopt });
             }
             continue;
         }

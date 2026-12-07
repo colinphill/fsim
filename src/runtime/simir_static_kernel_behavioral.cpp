@@ -2403,6 +2403,7 @@ void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
     state.generic_mode = member.generic_mode;
     state.bound_signals = member.bound_signals;
     state.bound_slots = member.bound_slots;
+    state.bound_containers = member.bound_containers;
 }
 
 void Interpreter::Impl::StaticKernel::load_activation(Member& member,
@@ -2433,6 +2434,7 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
     load(member.strings, state.strings);
     load(member.dynamic_containers, state.containers);
     member.generic_mode = state.generic_mode;
+    load(member.bound_containers, state.bound_containers);
     if (!member.contextual_representatives.empty()) {
         load(member.bound_signals, state.bound_signals);
         load(member.bound_slots, state.bound_slots);
@@ -3046,6 +3048,19 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     // copies (a deoptimization in an earlier one moved nothing it keeps),
     // its container registers their types' defaults.
     callee.generic_mode = false;
+    // A protected method program's container slots: this invocation's
+    // objects (REPLAN R4), a slot of the invoking program passed on through
+    // its own binding. Its container operations name them through the
+    // generic value path (its registers are reference-format), whichever
+    // object each is.
+    callee.bound_containers.resize(operation.containers.size());
+    for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
+        callee.bound_containers[slot]
+            = container_object_of(caller, operation.containers[slot]);
+    }
+    if (profile_ && !operation.containers.empty()) {
+        ++profile_container_slot_activations_;
+    }
     // A contextual program's slots: this invocation's actuals (an actual
     // the compiled body cannot take runs the activation generically).
     if (!callee.contextual_representatives.empty()) {
@@ -4988,24 +5003,24 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 // elements in ordinal order, else the host's.
                 auto& storage = member.dynamic_containers[op.destination];
                 ContainerValue value;
-                if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container
-                    && containers_[container_of_object_[op.object]].storage
+                if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].storage
                         == StaticKernelContainerStorage::dynamic) {
                     // A queue, dynamic, associative or sparse array the
                     // kernel holds (storage dynamic).
-                    value = dynamic_object_value(container_of_object_[op.object]);
-                } else if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container
-                    && containers_[container_of_object_[op.object]].storage
+                    value = dynamic_object_value(container_of_object_[container_object_of(member, op.object)]);
+                } else if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].storage
                         == StaticKernelContainerStorage::packed_signal
-                    && containers_[container_of_object_[op.object]].type.element_kind
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].type.element_kind
                         == ContainerElementKind::Aggregate) {
                     // A flat aggregate the host bridges to a kernel slot.
-                    value = bridged_aggregate_value(container_of_object_[op.object]);
-                } else if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container) {
-                    const auto& container = containers_[container_of_object_[op.object]];
+                    value = bridged_aggregate_value(container_of_object_[container_object_of(member, op.object)]);
+                } else if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container) {
+                    const auto& container = containers_[container_of_object_[container_object_of(member, op.object)]];
                     value.type = container.type;
                     value.elements.reserve(container.count);
                     for (std::uint32_t ordinal = 0U; ordinal < container.count;
@@ -5013,7 +5028,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         value.elements.push_back(container_element(container, ordinal));
                     }
                 } else {
-                    value = impl_.read_container_object_value(op.object);
+                    value = impl_.read_container_object_value(container_object_of(member, op.object));
                 }
                 if (!(value.type == storage->type)) {
                     fail(member_index, pc, "container register type mismatch");
@@ -5026,14 +5041,14 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 return;
             }
         } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
-            if (op.object < container_of_object_.size()
-                && container_of_object_[op.object] != no_container
-                && containers_[container_of_object_[op.object]].storage
+            if (container_object_of(member, op.object) < container_of_object_.size()
+                && container_of_object_[container_object_of(member, op.object)] != no_container
+                && containers_[container_of_object_[container_object_of(member, op.object)]].storage
                     == StaticKernelContainerStorage::dynamic) {
                 // A blocking element write of a kernel dynamic object (the
                 // planner leaves the others on the host): the reference's
                 // element write (ContainerWrite) of the object's value.
-                const auto target = container_of_object_[op.object];
+                const auto target = container_of_object_[container_object_of(member, op.object)];
                 if (op.nonblocking || op.transaction_signal || op.dynamic_part
                     || !op.members.empty() || !op.levels.empty()) {
                     fail(member_index, pc,
@@ -5090,8 +5105,8 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 set_dynamic_object_value(target, value);
                 return;
             }
-            if (op.object >= container_of_object_.size()
-                || container_of_object_[op.object] == no_container) {
+            if (container_object_of(member, op.object) >= container_of_object_.size()
+                || container_of_object_[container_object_of(member, op.object)] == no_container) {
                 // An element write of a host object (the planner admits
                 // those without a transaction signal), as the reference
                 // makes it: blocking now, nonblocking from the NBA region.
@@ -5120,8 +5135,8 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             // makes it: blocking now, nonblocking from the NBA region (IEEE
             // 1800-2023 7.4, 10.4.2). A string container is never kernel
             // storage.
-            if (op.object < container_of_object_.size()
-                && container_of_object_[op.object] != no_container) {
+            if (container_object_of(member, op.object) < container_of_object_.size()
+                && container_of_object_[container_object_of(member, op.object)] != no_container) {
                 fail(member_index, pc,
                     "static kernel string container is kernel-owned");
             }
@@ -5170,14 +5185,14 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
         } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
             if (member.dynamic_container(op.source)) {
                 const auto& value = *member.dynamic_containers[op.source];
-                if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container
-                    && containers_[container_of_object_[op.object]].storage
+                if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].storage
                         == StaticKernelContainerStorage::dynamic) {
                     // A blocking write of a queue, dynamic, associative or
                     // sparse array the kernel holds (the planner leaves
                     // nonblocking and transaction writes on the host).
-                    const auto target = container_of_object_[op.object];
+                    const auto target = container_of_object_[container_object_of(member, op.object)];
                     if (op.nonblocking || op.transaction_signal
                         || !(containers_[target].type == value.type)) {
                         fail(member_index, pc,
@@ -5187,16 +5202,16 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     set_dynamic_object_value(target, value);
                     return;
                 }
-                if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container
-                    && containers_[container_of_object_[op.object]].storage
+                if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].storage
                         == StaticKernelContainerStorage::packed_signal
-                    && containers_[container_of_object_[op.object]].type.element_kind
+                    && containers_[container_of_object_[container_object_of(member, op.object)]].type.element_kind
                         == ContainerElementKind::Aggregate) {
                     // A flat aggregate the host bridges to a kernel slot: its
                     // leaves are the slot's fields (the planner leaves
                     // nonblocking and transaction writes on the host).
-                    const auto target = container_of_object_[op.object];
+                    const auto target = container_of_object_[container_object_of(member, op.object)];
                     if (op.nonblocking || op.transaction_signal
                         || !(containers_[target].type == value.type)) {
                         fail(member_index, pc,
@@ -5207,12 +5222,12 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         pc < member.origin.size() ? member.origin[pc] : pc);
                     return;
                 }
-                if (op.object < container_of_object_.size()
-                    && container_of_object_[op.object] != no_container) {
+                if (container_object_of(member, op.object) < container_of_object_.size()
+                    && container_of_object_[container_object_of(member, op.object)] != no_container) {
                     // A kernel array (a fixed array of the arena's shape):
                     // changed elements are written as element writes, which
                     // notify its readers (copy_container).
-                    const auto target = container_of_object_[op.object];
+                    const auto target = container_of_object_[container_object_of(member, op.object)];
                     auto& to = containers_[target];
                     if (!(to.type == value.type)
                         || to.count != value.elements.size()) {
@@ -5240,7 +5255,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 // A write of a host object (the planner keeps the object on
                 // the host), as the reference makes it: blocking now,
                 // nonblocking from the NBA region.
-                impl_.write_object(op, member.vhdl
+                impl_.write_object(op, container_object_of(member, op.object), member.vhdl
                         ? ProcessSchedulingDomain::generic
                         : ProcessSchedulingDomain::systemverilog,
                     member.process,
@@ -6229,13 +6244,13 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             // element, as element writes would be; a nonblocking write of one
             // (`a <= b`, 10.4.2) stages its elements for the NBA region.
             if (op.transaction_signal
-                || op.object >= container_of_object_.size()
-                || container_of_object_[op.object] == no_container) {
+                || container_object_of(member, op.object) >= container_of_object_.size()
+                || container_of_object_[container_object_of(member, op.object)] == no_container) {
                 fail(member_index, pc,
                     "static kernel container write is not a write-back of its binding");
             }
             const auto source = container_register(op.source);
-            auto& target = containers_[container_of_object_[op.object]];
+            auto& target = containers_[container_of_object_[container_object_of(member, op.object)]];
             if (op.nonblocking) {
                 if (source == no_container
                     || containers_[source].object != no_container_object
@@ -6245,11 +6260,11 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         "static kernel container write needs a private array of its type");
                 }
                 for (std::uint32_t ordinal = 0U; ordinal < target.count; ++ordinal) {
-                    push_container_element(container_of_object_[op.object],
+                    push_container_element(container_of_object_[container_object_of(member, op.object)],
                         ordinal, container_element(containers_[source], ordinal),
                         member_index, pc);
                 }
-            } else if (source != container_of_object_[op.object]) {
+            } else if (source != container_of_object_[container_object_of(member, op.object)]) {
                 if (source == no_container
                     || containers_[source].object != no_container_object
                     || !(containers_[source].type == target.type)

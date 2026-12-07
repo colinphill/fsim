@@ -688,7 +688,7 @@ void verify_fixed_physical_net_read_lowering(
     for (const auto& operation : process.operations) {
       const auto* read
           = operation_get_if<ReadContainerObject>(&operation);
-      if (read != nullptr && read->object == *object) {
+      if (read != nullptr && read->object == ::fsim::runtime::simir::ContainerRef::direct(*object)) {
         aggregate_registers.push_back(read->destination);
       }
     }

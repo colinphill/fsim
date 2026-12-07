@@ -424,9 +424,9 @@ void test_simir_fork_process_lifecycle()
         };
         if (wait_on_container) {
             process.operations.emplace_back(
-                ReadContainerObject { 0, replacement });
+                ReadContainerObject { 0, ContainerRef::direct(replacement) });
             process.operations.emplace_back(
-                WriteContainerObject { memory, 0, std::nullopt });
+                WriteContainerObject { ContainerRef::direct(memory), 0, std::nullopt });
         } else {
             process.operations.emplace_back(LoadConstant {
                 1, PackedLogic4::from_msb_string("1")

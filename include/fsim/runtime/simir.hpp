@@ -290,13 +290,16 @@ struct CompareContainers {
     bool case_equal { };
 };
 
+/// `object` is a design container object, or a slot of a contextual body
+/// (REPLAN R4: a protected method program's object, bound per activation,
+/// InvokeSubprogram::containers).
 struct ReadContainerObject {
     ContainerRegisterId destination { };
-    ContainerObjectId object { };
+    ContainerRef object { };
 };
 
 struct WriteContainerObject {
-    ContainerObjectId object { };
+    ContainerRef object { };
     ContainerRegisterId source { };
     std::optional<SignalRef> transaction_signal;
     /// Capture the value now and publish it in the current time slot's

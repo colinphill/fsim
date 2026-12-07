@@ -3231,7 +3231,8 @@ void Interpreter::Impl::execute_container(
     const ReadContainerObject& operation)
 {
     auto& destination = get_container_register(process, operation.destination);
-    const auto& source = read_container_object_value(operation.object);
+    const auto& source = read_container_object_value(
+        container_object_of(process, operation.object));
     require_same_type(
         process.id, process.pc,
         destination.type, source.type);
@@ -3244,7 +3245,8 @@ void Interpreter::Impl::execute_container(
     const WriteContainerObject& operation)
 {
     const auto process_domain = process.program().scheduling_domain();
-    write_object(operation, process_domain, process.id, process.pc,
+    write_object(operation, container_object_of(process, operation.object),
+        process_domain, process.id, process.pc,
         read_container_register(process, operation.source));
     if (!operation.nonblocking && operation.transaction_signal) {
         stage_update(
@@ -3259,6 +3261,7 @@ void Interpreter::Impl::execute_container(
 }
 
 void Interpreter::Impl::write_object(const WriteContainerObject& operation,
+    const ContainerObjectId object,
     const ProcessSchedulingDomain process_domain, const ProcessId driver,
     const InstructionIndex instruction, const ContainerValue& source,
     const NonblockingSink& nonblocking_sink)
@@ -3274,7 +3277,7 @@ void Interpreter::Impl::write_object(const WriteContainerObject& operation,
         if (update_domain == SignalUpdateDomain::generic) {
             origin.phase = SchedulerPhase::update;
         }
-        const auto publish = [this, object = operation.object,
+        const auto publish = [this, object,
                                  value = source, driver, instruction,
                                  origin](Scheduler&) {
             try {
@@ -3295,7 +3298,7 @@ void Interpreter::Impl::write_object(const WriteContainerObject& operation,
         return;
     }
     try {
-        write_container_object_value(operation.object, source, driver, origin);
+        write_container_object_value(object, source, driver, origin);
     } catch (const std::invalid_argument& error) {
         container_error(driver, instruction, error.what());
     }

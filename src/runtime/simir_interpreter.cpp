@@ -1883,7 +1883,7 @@ ProcessId Interpreter::Impl::add_process_program_impl(
                         "SimIR package startup cannot defer a whole-container write"
                     };
                 }
-                operation_container_writes.push_back(container_write->object);
+                operation_container_writes.push_back(container_write->object.id());
             } else if (const auto* element_write
                 = operation_get_if<WriteContainerObjectElement>(
                     &operation)) {

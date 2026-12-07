@@ -635,7 +635,7 @@ endmodule
                     [&](const fsim::runtime::simir::Operation& operation) {
                         const auto* read = fsim::runtime::simir::operation_get_if<
                             fsim::runtime::simir::ReadContainerObject>(&operation);
-                        return read != nullptr && read->object == *object;
+                        return read != nullptr && read->object == ::fsim::runtime::simir::ContainerRef::direct(*object);
                     });
             }));
         fsim::app::Simulation simulation {

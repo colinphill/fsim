@@ -720,9 +720,9 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
         heap->shared_objects = storage(heap->objects, "objects");
         heap->shared_handles = storage(heap->issued_handles, "handles");
         process_.operations.emplace_back(ReadContainerObject {
-            heap->objects, *heap->shared_objects });
+            heap->objects, ContainerRef::direct(*heap->shared_objects) });
         process_.operations.emplace_back(ReadContainerObject {
-            heap->issued_handles, *heap->shared_handles });
+            heap->issued_handles, ContainerRef::direct(*heap->shared_handles) });
     };
     for (const auto& declaration :
         specialized_hir_unit_->vhdl_declarations()) {
@@ -746,11 +746,13 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
     }
 }
 
-void Lowerer::load_hir_vhdl_protected_heaps(
+std::vector<std::pair<const semantic::vhdl::TypeDefinition*,
+    frontend::SourceSpan>>
+Lowerer::hir_vhdl_protected_heap_types(
     const std::span<const HirVhdlProtectedMember> members)
 {
     if (members.empty() || specialized_hir_unit_ == nullptr) {
-        return;
+        return { };
     }
     // The access types the private variables reach: an access type's
     // designated subtype, an array's element subtype and a record's element
@@ -808,10 +810,18 @@ void Lowerer::load_hir_vhdl_protected_heaps(
         walk(walk, *declaration->subtype, hir_source_span(declaration->source),
             0U);
     }
-    if (types.empty()) {
-        return;
+    return types;
+}
+
+ContainerObjectId Lowerer::hir_vhdl_protected_heap_storage(
+    const ContainerObjectId anchor, const std::uint32_t type,
+    const bool handles, const ContainerType& container_type,
+    const frontend::SourceSpan& span)
+{
+    if (const auto found
+        = find_hir_vhdl_protected_heap_storage(anchor, type, handles)) {
+        return *found;
     }
-    const auto anchor = members.front().storage;
     const auto owner_occurrence
         = ElaboratedDesign::owner_of(design_.container_owners_, anchor);
     const auto owner_key = owner_occurrence
@@ -820,6 +830,49 @@ void Lowerer::load_hir_vhdl_protected_heaps(
     const auto owner_name = owner_occurrence
         ? design_.occurrences_.at(*owner_occurrence).path
         : std::string { "@vhdl-protected-pool" };
+    const auto key = std::tuple { owner_key, type, handles };
+    const auto name = owner_name + ".@vhdl-heap." + std::to_string(type)
+        + (handles ? ".handles" : ".objects");
+    guard_design_write();
+    const auto object = static_cast<ContainerObjectId>(
+        design_.container_objects_.size());
+    ElaboratedDesign::record_owner(design_.container_owners_,
+        design_.container_object_info_.size(), owner_occurrence);
+    design_.container_object_info_.push_back(ContainerObjectInfo {
+        object, name, container_type, span, false,
+        frontend::PortDirection::Unknown, std::nullopt });
+    design_.container_objects_.push_back(ContainerObject {
+        name, default_container_value(container_type), std::nullopt });
+    design_.container_by_name_.emplace(name, object);
+    design_.vhdl_shared_heap_storage_.emplace(key, object);
+    return object;
+}
+
+std::optional<ContainerObjectId>
+Lowerer::find_hir_vhdl_protected_heap_storage(const ContainerObjectId anchor,
+    const std::uint32_t type, const bool handles) const
+{
+    const auto owner_occurrence
+        = ElaboratedDesign::owner_of(design_.container_owners_, anchor);
+    const auto owner_key = owner_occurrence
+        ? owner_occurrence->value()
+        : std::numeric_limits<std::uint32_t>::max();
+    const auto found = design_.vhdl_shared_heap_storage_.find(
+        std::tuple { owner_key, type, handles });
+    if (found == design_.vhdl_shared_heap_storage_.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+void Lowerer::load_hir_vhdl_protected_heaps(
+    const std::span<const HirVhdlProtectedMember> members)
+{
+    const auto types = hir_vhdl_protected_heap_types(members);
+    if (types.empty()) {
+        return;
+    }
+    const auto anchor = members.front().storage;
     // Each frame loads once (hir_vhdl_protected_heaps_ is the frame's).
     for (const auto& [type, span] : types) {
         // A heap this method never uses may have a designated subtype no
@@ -836,30 +889,11 @@ void Lowerer::load_hir_vhdl_protected_heaps(
         }
         const auto storage = [&](const ContainerRegisterId value,
                                  const bool handles) {
-            const auto key = std::tuple { owner_key, type->id.value(), handles };
-            if (const auto found = design_.vhdl_shared_heap_storage_.find(key);
-                found != design_.vhdl_shared_heap_storage_.end()) {
-                return found->second;
-            }
-            const auto name = owner_name + ".@vhdl-heap."
-                + std::to_string(type->id.value())
-                + (handles ? ".handles" : ".objects");
-            const auto& container_type = process_.container_register_types
-                [static_cast<std::size_t>(value)];
-            guard_design_write();
-            const auto object = static_cast<ContainerObjectId>(
-                design_.container_objects_.size());
-            ElaboratedDesign::record_owner(design_.container_owners_,
-                design_.container_object_info_.size(), owner_occurrence);
-            design_.container_object_info_.push_back(ContainerObjectInfo {
-                object, name, container_type, span, false,
-                frontend::PortDirection::Unknown, std::nullopt });
-            design_.container_objects_.push_back(ContainerObject {
-                name, default_container_value(container_type),
-                std::nullopt });
-            design_.container_by_name_.emplace(name, object);
-            design_.vhdl_shared_heap_storage_.emplace(key, object);
-            return object;
+            return hir_vhdl_protected_heap_storage(anchor, type->id.value(),
+                handles,
+                process_.container_register_types
+                    [static_cast<std::size_t>(value)],
+                span);
         };
         // A heap shared variables hold is already the design's.
         const auto objects = heap->shared_objects
@@ -869,9 +903,9 @@ void Lowerer::load_hir_vhdl_protected_heaps(
             ? *heap->shared_handles
             : storage(heap->issued_handles, true);
         process_.operations.emplace_back(
-            ReadContainerObject { heap->objects, objects });
+            ReadContainerObject { heap->objects, ContainerRef::direct(objects) });
         process_.operations.emplace_back(
-            ReadContainerObject { heap->issued_handles, handles });
+            ReadContainerObject { heap->issued_handles, ContainerRef::direct(handles) });
         hir_vhdl_protected_heaps_.push_back(
             { type->id.value(), objects, handles });
     }
@@ -885,9 +919,9 @@ void Lowerer::flush_hir_vhdl_protected_heaps()
             continue;
         }
         process_.operations.emplace_back(WriteContainerObject {
-            synced.objects, found->second.objects, std::nullopt, false });
+            ContainerRef::direct(synced.objects), found->second.objects, std::nullopt, false });
         process_.operations.emplace_back(WriteContainerObject {
-            synced.handles, found->second.issued_handles, std::nullopt,
+            ContainerRef::direct(synced.handles), found->second.issued_handles, std::nullopt,
             false });
     }
 }
@@ -900,9 +934,9 @@ void Lowerer::reload_hir_vhdl_protected_heaps()
             continue;
         }
         process_.operations.emplace_back(ReadContainerObject {
-            found->second.objects, synced.objects });
+            found->second.objects, ContainerRef::direct(synced.objects) });
         process_.operations.emplace_back(ReadContainerObject {
-            found->second.issued_handles, synced.handles });
+            found->second.issued_handles, ContainerRef::direct(synced.handles) });
     }
 }
 
@@ -917,9 +951,9 @@ void Lowerer::store_hir_vhdl_shared_access_heaps()
     for (const auto& [type, heap] : hir_vhdl_access_heaps_) {
         if (heap.shared_objects && heap.shared_handles) {
             process_.operations.emplace_back(WriteContainerObject {
-                *heap.shared_objects, heap.objects, std::nullopt, false });
+                ContainerRef::direct(*heap.shared_objects), heap.objects, std::nullopt, false });
             process_.operations.emplace_back(WriteContainerObject {
-                *heap.shared_handles, heap.issued_handles, std::nullopt,
+                ContainerRef::direct(*heap.shared_handles), heap.issued_handles, std::nullopt,
                 false });
         }
     }
@@ -930,9 +964,9 @@ void Lowerer::reload_hir_vhdl_shared_access_heaps()
     for (const auto& [type, heap] : hir_vhdl_access_heaps_) {
         if (heap.shared_objects && heap.shared_handles) {
             process_.operations.emplace_back(ReadContainerObject {
-                heap.objects, *heap.shared_objects });
+                heap.objects, ContainerRef::direct(*heap.shared_objects) });
             process_.operations.emplace_back(ReadContainerObject {
-                heap.issued_handles, *heap.shared_handles });
+                heap.issued_handles, ContainerRef::direct(*heap.shared_handles) });
         }
     }
 }

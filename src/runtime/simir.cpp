@@ -119,6 +119,15 @@ void signal_slot_unresolved(const SignalSlot slot)
     std::abort();
 }
 
+void container_slot_unresolved(const ContainerSlot slot)
+{
+    std::fprintf(stderr,
+        "fsim internal error: container slot %u of a contextual body reached "
+        "a consumer without a binding (REPLAN R4)\n",
+        static_cast<unsigned>(slot.index));
+    std::abort();
+}
+
 ExecutionPoint::ExecutionPoint(const ProcessId execution_process,
     const ProcessId source_process,
     const InstructionIndex execution_instruction,
@@ -680,7 +689,11 @@ void OperationList::apply_instance_fields(
     } else if (auto* assertion = operation_get_if<Assert>(&operation)) {
         *assertion = this->assertion(index, *assertion);
     } else if (auto* read = operation_get_if<ReadContainerObject>(&operation)) {
-        read->object = container_object(index, read->object);
+        // (A contextual program's slot is bound per activation.)
+        if (!read->object.is_slot()) {
+            read->object = ContainerRef::direct(
+                container_object(index, read->object.id()));
+        }
     } else if (auto* hit = operation_get_if<CodeCoverageHit>(&operation)) {
         hit->counter = code_coverage_counter(index, hit->counter);
     }

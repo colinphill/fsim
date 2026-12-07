@@ -980,11 +980,14 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             }
         }
         if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
-            bind != nullptr && host_object(bind->object)) {
+            bind != nullptr
+            && (bind->object.is_slot() || host_object(design_object(bind->object)))) {
             mark(bind->destination);
         } else if (const auto* write
                    = operation_get_if<WriteContainerObject>(&operation);
-                   write != nullptr && host_object(write->object)) {
+                   write != nullptr
+                   && (write->object.is_slot()
+                       || host_object(design_object(write->object)))) {
             mark(write->source);
         } else if (const auto* element
                    = operation_get_if<WriteContainerObjectString>(&operation);

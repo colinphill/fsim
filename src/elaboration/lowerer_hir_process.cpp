@@ -7437,7 +7437,7 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 SignalRef::direct(whole_alias->signal), packed });
         } else if (positions.empty()) {
             process_.operations.emplace_back(WriteContainerObject {
-                object, *value, std::nullopt });
+                ContainerRef::direct(object), *value, std::nullopt });
         } else {
             // A fixed array of element signals: each element is written
             // through its alias signal into the startup baseline, in

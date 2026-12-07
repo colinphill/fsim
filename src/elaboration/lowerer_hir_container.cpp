@@ -798,7 +798,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
             method == support::BuiltinMethod::pop_front });
         if (!binding->local) {
             process_.operations.emplace_back(WriteContainerObject {
-                binding->object, source->value, std::nullopt });
+                ContainerRef::direct(binding->object), source->value, std::nullopt });
         }
         return expected_width != 0U
                 && expected_width != binding->type->element_width
@@ -1073,7 +1073,7 @@ bool Lowerer::lower_hir_container_locator_assignment(
                     predicate_id)) {
                 if (!target->local) {
                     process_.operations.emplace_back(WriteContainerObject {
-                        target->object, destination, std::nullopt });
+                        ContainerRef::direct(target->object), destination, std::nullopt });
                 }
                 return true;
             }
@@ -1120,7 +1120,7 @@ bool Lowerer::lower_hir_container_locator_assignment(
                     source->type, destination, iterator_name, key_id)) {
                 if (!target->local) {
                     process_.operations.emplace_back(WriteContainerObject {
-                        target->object, destination, std::nullopt });
+                        ContainerRef::direct(target->object), destination, std::nullopt });
                 }
                 return true;
             }
@@ -1169,7 +1169,7 @@ bool Lowerer::lower_hir_container_locator_assignment(
     });
     if (!target->local) {
         process_.operations.emplace_back(WriteContainerObject {
-            target->object, destination, std::nullopt });
+            ContainerRef::direct(target->object), destination, std::nullopt });
     }
     return true;
 }

@@ -998,7 +998,7 @@ void test_simir_containers()
         CopyContainerRegister { 2, 0 },
         LoadConstant { 0, value(32, 5) },
         ResizeContainer { 0, 0, 2 },
-        WriteContainerObject { array_object, 0, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(array_object), 0, std::nullopt },
         LoadConstant { 3, value(8, 1) },
         PushContainer { 1, 3, false },
         LoadConstant { 3, value(8, 2) },
@@ -1016,7 +1016,7 @@ void test_simir_containers()
         DeleteContainer { 1, 4 },
         ContainerSize { 5, 1 },
         PopContainer { 6, 1, false },
-        WriteContainerObject { queue_object, 1, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(queue_object), 1, std::nullopt },
         Halt { }
     };
     (void)interpreter.add_process(std::move(process));
@@ -1061,7 +1061,7 @@ void test_simir_containers()
     logic_process.container_register_types = { logic_array_type };
     logic_process.operations = {
         LoadConstant { 0, value(32, 2) }, ResizeContainer { 0, 0 },
-        WriteContainerObject { logic_object, 0, std::nullopt }, Halt { }
+        WriteContainerObject { ContainerRef::direct(logic_object), 0, std::nullopt }, Halt { }
     };
     (void)logic_defaults.add_process(std::move(logic_process));
     require(
@@ -1103,18 +1103,18 @@ void test_simir_containers()
     conditional_process.container_register_types.assign(
         6, conditional_type);
     conditional_process.operations = {
-        ReadContainerObject { 0, when_true_object },
-        ReadContainerObject { 1, when_false_object },
-        ReadContainerObject { 2, short_object },
+        ReadContainerObject { 0, ContainerRef::direct(when_true_object) },
+        ReadContainerObject { 1, ContainerRef::direct(when_false_object) },
+        ReadContainerObject { 2, ContainerRef::direct(short_object) },
         LoadConstant { 0, value(1, 1) },
         ConditionalContainerSelect { 3, 0, 0, 1 },
-        WriteContainerObject { selected_object, 3, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(selected_object), 3, std::nullopt },
         LoadConstant {
             0, PackedLogic4::from_aval_bval(1, 1, 1) },
         ConditionalContainerSelect { 4, 0, 0, 1 },
-        WriteContainerObject { merged_object, 4, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(merged_object), 4, std::nullopt },
         ConditionalContainerSelect { 5, 0, 0, 2 },
-        WriteContainerObject { shape_object, 5, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(shape_object), 5, std::nullopt },
         Halt { }
     };
     (void)conditional_interpreter.add_process(
@@ -1237,7 +1237,7 @@ void test_simir_containers()
         CopyRegister { 13, 5 },
         LoadConstant { 0, value(8, 2) },
         DeleteContainer { 0, 0 },
-        WriteContainerObject { associative_object, 0, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(associative_object), 0, std::nullopt },
         Halt { }
     };
     (void)associative.add_process(
@@ -1316,7 +1316,7 @@ void test_simir_containers()
         ContainerRead { 3, 0, 1, true, false, true },
         DeleteContainer { 0, 0, true },
         WriteContainerObject {
-            string_associative_object, 0, std::nullopt },
+            ContainerRef::direct(string_associative_object), 0, std::nullopt },
         Halt { }
     };
     (void)string_associative.add_process(
@@ -1420,7 +1420,7 @@ void test_simir_containers()
         ContainerWrite { 0, 0, 1, true },
         ContainerRead { 2, 0, 0, true },
         CopyContainerRegister { 1, 0 },
-        WriteContainerObject { fixed_object, 1, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(fixed_object), 1, std::nullopt },
         Halt { }
     };
     (void)fixed.add_process(std::move(fixed_process));
@@ -1696,7 +1696,7 @@ void test_simir_containers()
     dynamic_element_reader.container_register_count = 1U;
     dynamic_element_reader.container_register_types = { element_net_type };
     dynamic_element_reader.operations = {
-        ReadContainerObject { 0U, element_net_object },
+        ReadContainerObject { 0U, ContainerRef::direct(element_net_object) },
         LoadConstant { 0U, value(32U, 3U) },
         ContainerRead { 1U, 0U, 0U, true },
         WriteBlocking { SignalRef::direct(dynamic_element_observation), 1U },
@@ -2354,7 +2354,7 @@ void test_simir_containers()
         WriteContainerObjectElement {
             dynamic_object, 0, 1, true, false, true, std::nullopt,
             std::nullopt, { }, { } },
-        ReadContainerObject { 0, dynamic_object },
+        ReadContainerObject { 0, ContainerRef::direct(dynamic_object) },
         ContainerRead { 2, 0, 0, true, false, false },
         Halt { }
     };
@@ -2978,14 +2978,14 @@ void test_simir_containers()
     empty_queue_pop_process.container_register_count = 1;
     empty_queue_pop_process.container_register_types = { queue_type };
     empty_queue_pop_process.operations = {
-        ReadContainerObject { 0, empty_queue_object },
+        ReadContainerObject { 0, ContainerRef::direct(empty_queue_object) },
         PopContainer { 0, 0, true },
         WriteBlocking { SignalRef::direct(pop_front_value), 0 },
         PopContainer { 0, 0, false },
         WriteBlocking { SignalRef::direct(pop_back_value), 0 },
         ContainerSize { 1, 0 },
         WriteBlocking { SignalRef::direct(empty_queue_size), 1 },
-        WriteContainerObject { empty_queue_object, 0, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(empty_queue_object), 0, std::nullopt },
         Halt { }
     };
     (void)empty_queue_pop.add_process(std::move(empty_queue_pop_process));
@@ -3015,7 +3015,7 @@ void test_simir_containers()
     queue_insert_process.container_register_count = 1;
     queue_insert_process.container_register_types = { queue_type };
     queue_insert_process.operations = {
-        ReadContainerObject { 0, queue_insert_object },
+        ReadContainerObject { 0, ContainerRef::direct(queue_insert_object) },
         LoadConstant { 0, value(8, 1) },
         LoadConstant { 1, value(32, 1) },
         PushContainer { 0, 0, false, 1 },
@@ -3026,7 +3026,7 @@ void test_simir_containers()
         LoadConstant { 0, value(8, 0x22) },
         LoadConstant { 1, value(32, 2) },
         PushContainer { 0, 0, false, 1 },
-        WriteContainerObject { queue_insert_object, 0, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(queue_insert_object), 0, std::nullopt },
         Halt { }
     };
     (void)queue_insert_noop.add_process(std::move(queue_insert_process));
@@ -3104,7 +3104,7 @@ void test_simir_containers()
             ContainerWrite { 0, 0, 1, false });
     }
     expanded_process.operations.emplace_back(
-        WriteContainerObject { expanded_object, 0, std::nullopt });
+        WriteContainerObject { ContainerRef::direct(expanded_object), 0, std::nullopt });
     expanded_process.operations.emplace_back(Halt { });
     (void)expanded.add_process(std::move(expanded_process));
     require(

@@ -1463,7 +1463,7 @@ endmodule
                 process.operations, [&](const Operation& operation) {
                     const auto* read
                         = operation_get_if<ReadContainerObject>(&operation);
-                    if (read == nullptr || read->object != *dynamic_net_object) {
+                    if (read == nullptr || read->object != ::fsim::runtime::simir::ContainerRef::direct(*dynamic_net_object)) {
                         return false;
                     }
                     return std::ranges::any_of(
@@ -2925,8 +2925,8 @@ endmodule
             const auto* object_read
                 = operation_get_if<ReadContainerObject>(&operation);
             assert(object_read == nullptr
-                || (object_read->object != *down_object
-                    && object_read->object != *up_object));
+                || (object_read->object != ::fsim::runtime::simir::ContainerRef::direct(*down_object)
+                    && object_read->object != ::fsim::runtime::simir::ContainerRef::direct(*up_object)));
         }
     }
 
@@ -2967,7 +2967,7 @@ endmodule
             if (const auto* object_read
                 = operation_get_if<ReadContainerObject>(&operation);
                 object_read != nullptr
-                && object_read->object == *values_object) {
+                && object_read->object == ::fsim::runtime::simir::ContainerRef::direct(*values_object)) {
                 values_registers.push_back(object_read->destination);
             }
         }
@@ -3020,7 +3020,7 @@ endmodule
         for (const auto& operation : process.operations) {
             if (const auto* object_read
                 = operation_get_if<ReadContainerObject>(&operation);
-                object_read != nullptr && object_read->object == *bit_object) {
+                object_read != nullptr && object_read->object == ::fsim::runtime::simir::ContainerRef::direct(*bit_object)) {
                 bit_registers.push_back(object_read->destination);
             }
             const auto* signal_read = operation_get_if<ReadSignal>(&operation);

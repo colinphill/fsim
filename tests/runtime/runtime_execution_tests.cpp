@@ -1969,11 +1969,11 @@ void test_simir_alternate_executor_dynamic_wait()
     wait_pla_driver.container_register_types = { memory_type };
     wait_pla_driver.operations = {
         WaitFor { 1 },
-        ReadContainerObject { 0, one_value },
-        WriteContainerObject { memory, 0, std::nullopt },
+        ReadContainerObject { 0, ContainerRef::direct(one_value) },
+        WriteContainerObject { ContainerRef::direct(memory), 0, std::nullopt },
         WaitFor { 1 },
-        ReadContainerObject { 0, zero_value },
-        WriteContainerObject { memory, 0, std::nullopt },
+        ReadContainerObject { 0, ContainerRef::direct(zero_value) },
+        WriteContainerObject { ContainerRef::direct(memory), 0, std::nullopt },
         Halt { },
     };
     (void)wait_pla_rearm.add_process(std::move(wait_pla_driver));

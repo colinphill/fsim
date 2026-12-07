@@ -28195,9 +28195,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                 outside_closure = outside_closure
                     || container_write->nonblocking
                     || container_write->transaction_signal
-                    || !writable_container(container_write->object);
+                    || !writable_container(container_write->object.id());
                 lowered->startup_writable_container_object_ids.push_back(
-                    container_write->object);
+                    container_write->object.id());
             } else if (const auto* element_write
                 = operation_get_if<WriteContainerObjectElement>(
                     &operation)) {
@@ -28525,12 +28525,12 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                     = operation_get_if<WriteContainerObject>(&operation)) {
                     if (container_write->nonblocking
                         || container_write->transaction_signal
-                        || !writable_container(container_write->object)) {
+                        || !writable_container(container_write->object.id())) {
                         unsupported_object_write = true;
                         break;
                     }
                     lowered->startup_writable_container_object_ids.push_back(
-                        container_write->object);
+                        container_write->object.id());
                 } else if (const auto* element_write
                     = operation_get_if<WriteContainerObjectElement>(
                         &operation)) {
@@ -28611,7 +28611,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                             = operation_get_if<WriteContainerObject>(
                                 &operation)) {
                             return initializer->container_object
-                                && container_write->object
+                                && direct_object(container_write->object)
                                     == *initializer->container_object;
                         }
                         return false;

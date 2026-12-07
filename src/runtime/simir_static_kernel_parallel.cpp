@@ -408,7 +408,11 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
                 for (const auto& other : state.operations()) {
                     const auto* const bind = operation_get_if<ReadContainerObject>(&other);
                     if (bind != nullptr && bind->destination == reg) {
-                        const auto container = object_container(bind->object);
+                        // (A contextual program's slot names no one object.)
+                        if (bind->object.is_slot()) {
+                            return false;
+                        }
+                        const auto container = object_container(bind->object.id());
                         if (container == no_container) {
                             return false;
                         }

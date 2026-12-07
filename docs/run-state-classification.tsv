@@ -716,6 +716,8 @@ process.cold	hosted_tier_size	Cfg	program binding from the artifact
 process.cold	subprogram_activations	S	the invoking activations of a process suspended inside an invoked subprogram program (gate BF P1): empty at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
 process.cold	signal_bindings	S	the signals the slots of the contextual programs a suspended process runs denote (REPLAN R3): empty at every save point, since invoked_program is null there (the save audit refuses with FSIM-SAVE-0011 when it is not)
 process.cold	signal_binding_base	S	the running contextual program's first binding (REPLAN R3): 0 at every save point, as signal_bindings
+process.cold	container_bindings	S	the container objects the container slots of the contextual programs a suspended process runs denote (REPLAN R4): empty at every save point, since invoked_program is null there (the save audit refuses with FSIM-SAVE-0011 when it is not)
+process.cold	container_binding_base	S	the running contextual program's first container binding (REPLAN R4): 0 at every save point, as container_bindings
 process.dynamic_wait	waiting_process	P	dynamic wait registration
 process.dynamic_wait	process_waiters	P	dynamic wait registration
 process.dynamic_wait	dynamic_sensitivity	P	dynamic wait registration
@@ -964,6 +966,7 @@ kernel.impl	writes_	S	empty or false at every save point: the save audit refuses
 kernel.impl	profile_deopts_	Prof	profile counters
 kernel.impl	profile_contextual_activations_	Prof	profile counters
 kernel.impl	profile_contextual_generic_	Prof	profile counters
+kernel.impl	profile_container_slot_activations_	Prof	profile counters
 kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
@@ -1307,6 +1310,7 @@ kernel.member	invoke_slots	D	static member structure from the artifact (contextu
 kernel.member	contextual_compilable	D	static member structure from the artifact (contextual_member)
 kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
 kernel.member	bound_slots	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
+kernel.member	bound_containers	W	a protected method program's container binding (REPLAN R4), assigned at every activation entry (invoke_subprogram), kept with a suspended activation's state (capture_activation): dead at rest
 kernel.member	kernel_dynamic_lent	W	set for one run of reference operations (HeldContainerLoan) and cleared at its end: false at rest
 kernel.member	reference_containers	D	static: the plan's reference-format registers
 kernel.member	resident_thread	D	run_state_io spills every resident stack first (spill_resident_stack): no_slot in the saved and the restored state

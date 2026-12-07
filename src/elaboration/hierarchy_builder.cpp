@@ -1879,10 +1879,14 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 // are the process's registers. A program whose key names
                 // an occurrence is that instance's alone. A scalar process
                 // entry takes no calls, as above.
+                // The objects a protected method program's slots bind
+                // (REPLAN R4) are the instance's own objects, which the
+                // replay does not rename.
                 if ((process_source && !exact)
                     || invoke->callee >= design_.subprogram_records_.size()
                     || !design_.subprogram_records_[invoke->callee]
-                            .instance_independent) {
+                            .instance_independent
+                    || !invoke->containers.empty()) {
                     if (exact && lowering_census_enabled_) {
                         refused_reason
                             = Reason::store_instance_subprogram_invocation;

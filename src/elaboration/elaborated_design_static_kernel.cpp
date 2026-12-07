@@ -89,7 +89,7 @@ void collect_container_objects(
             || std::is_same_v<T, WriteContainerObject>
             || std::is_same_v<T, WriteContainerObjectElement>
             || std::is_same_v<T, WriteContainerObjectString>) {
-            objects.push_back(value.object);
+            objects.push_back(design_object(value.object));
         } else if constexpr (std::is_same_v<T, PlaEvaluate>
             || std::is_same_v<T, WaitPla>) {
             objects.push_back(value.memory);
@@ -531,7 +531,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<T, WriteContainerObject>) {
                         if (value.nonblocking || value.transaction_signal) {
-                            host(value.object);
+                            host(design_object(value.object));
                         }
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                         // A blocking write of a whole element is a kernel
@@ -1108,6 +1108,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                                   return "signal";
                               }
                           }
+                          // (Its container slots, REPLAN R4, are bound per
+                          // activation too: StaticKernel::invoke_subprogram.)
                           return !self(self, value.callee, vhdl) ? "callee" : nullptr;
                       } else {
                           return nullptr;
@@ -1688,31 +1690,31 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 using T = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<T, ReadContainerObject>) {
                     if (is_dynamic(value.destination)) {
-                        if (!dynamic_object_ok(value.object, value.destination)) {
+                        if (!dynamic_object_ok(design_object(value.object), value.destination)) {
                             dynamic_reason = dynamic_object_reason(
-                                value.object, value.destination);
+                                design_object(value.object), value.destination);
                         }
                         return;
                     }
                     bound_containers.insert(value.destination);
-                    binding_objects[value.destination].insert(value.object);
+                    binding_objects[value.destination].insert(design_object(value.object));
                 } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                     // An element write of a host object (a dynamic array,
                     // queue or associative array of the design, IEEE
                     // 1800-2023 7.5-7.10, or a host-access array), through
                     // the host: blocking now, nonblocking from its NBA
                     // region (Impl::write_object_element).
-                    if (!vhdl && value.object < container_objects_.size()
+                    if (!vhdl && design_object(value.object) < container_objects_.size()
                         && ((!static_kernel_arena_container_type(
-                                    container_objects_[value.object].initial_value.type)
-                                && !kernel_dynamic(value.object))
-                            || host_access_objects[value.object] != 0U)) {
-                        if (!host_container_ok(value.object)) {
+                                    container_objects_[design_object(value.object)].initial_value.type)
+                                && !kernel_dynamic(design_object(value.object)))
+                            || host_access_objects[design_object(value.object)] != 0U)) {
+                        if (!host_container_ok(design_object(value.object))) {
                             dynamic_reason = "dynamic_container_alias";
                         } else if (value.transaction_signal) {
                             dynamic_reason = "dynamic_container_transaction";
                         } else if (dynamic_written != nullptr) {
-                            dynamic_written->insert(value.object);
+                            dynamic_written->insert(design_object(value.object));
                         }
                     }
                 } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
@@ -1720,13 +1722,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     // container is never kernel storage), through the host:
                     // blocking now, nonblocking from its NBA region
                     // (Impl::write_object_string_element).
-                    if (vhdl || value.object >= container_objects_.size()
+                    if (vhdl || design_object(value.object) >= container_objects_.size()
                         || static_kernel_arena_container_type(
-                            container_objects_[value.object].initial_value.type)
-                        || !host_container_ok(value.object)) {
+                            container_objects_[design_object(value.object)].initial_value.type)
+                        || !host_container_ok(design_object(value.object))) {
                         dynamic_reason = "dynamic_container_alias";
                     } else if (dynamic_written != nullptr) {
-                        dynamic_written->insert(value.object);
+                        dynamic_written->insert(design_object(value.object));
                     }
                 } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
                     // $fread into an array register: private storage (or
@@ -1753,20 +1755,20 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         // a kernel array stages its elements for the kernel's.
                         const bool host = (!static_kernel_arena_container_type(
                                 types[value.source])
-                                && !kernel_dynamic(value.object))
-                            || (value.object < host_access_objects.size()
-                                && host_access_objects[value.object] != 0U);
-                        if (!dynamic_object_ok(value.object, value.source)) {
+                                && !kernel_dynamic(design_object(value.object)))
+                            || (design_object(value.object) < host_access_objects.size()
+                                && host_access_objects[design_object(value.object)] != 0U);
+                        if (!dynamic_object_ok(design_object(value.object), value.source)) {
                             dynamic_reason = dynamic_object_reason(
-                                value.object, value.source);
+                                design_object(value.object), value.source);
                         } else if (value.transaction_signal) {
                             dynamic_reason = "dynamic_container_transaction";
                         } else if (dynamic_written != nullptr && host) {
-                            dynamic_written->insert(value.object);
+                            dynamic_written->insert(design_object(value.object));
                         }
                         return;
                     }
-                    object_writes.push_back({ value.object, value.source,
+                    object_writes.push_back({ design_object(value.object), value.source,
                         !value.transaction_signal, value.nonblocking });
                 } else if constexpr (std::is_same_v<T, ContainerRead>) {
                     if (is_dynamic(value.source)) {
@@ -1810,7 +1812,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                             && write->source == value.destination
                             && !write->nonblocking
                             && !write->transaction_signal) {
-                            written_back = write->object;
+                            written_back = design_object(write->object);
                         }
                     }
                     container_copies.push_back({ value.destination,
@@ -1968,7 +1970,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 host_container_write[op] = is_dynamic(write->target);
             } else if (const auto* object
                 = operation_get_if<WriteContainerObject>(&operation)) {
-                host_container_write[op] = host_object(object->object, object->source);
+                host_container_write[op] = host_object(design_object(object->object), object->source);
             } else if (const auto* element
                 = operation_get_if<WriteContainerObjectElement>(&operation)) {
                 host_container_write[op] = dynamic_written.contains(element->object);
@@ -1988,9 +1990,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             Operation expanded_scratch;
             const auto& operation = operations.expanded_ref(op, expanded_scratch);
             if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
-                bind != nullptr && host_object(bind->object, bind->destination)) {
+                bind != nullptr && host_object(design_object(bind->object), bind->destination)) {
                 // A slice view reads its root's elements (slice_alias_root).
-                for (const auto object : { bind->object, slice_alias_root(bind->object) }) {
+                for (const auto object : { design_object(bind->object), slice_alias_root(design_object(bind->object)) }) {
                     if (object < host_read_object.size()) {
                         host_read_object[object] = 1U;
                     }
@@ -1998,7 +2000,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 continue;
             }
             if (const auto* write = operation_get_if<WriteContainerObject>(&operation);
-                write != nullptr && host_object(write->object, write->source)) {
+                write != nullptr && host_object(design_object(write->object), write->source)) {
                 continue;
             }
             if (const auto* element
@@ -2217,10 +2219,10 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         || std::is_same_v<T, WriteContainerObjectString>
                         || std::is_same_v<T, WriteContainerObject>) {
                         if (host_container_write[op] == 0U
-                            && value.object < container_objects_.size()
-                            && host_access_objects[value.object] == 0U
-                            && host_container_ok(value.object)) {
-                            region_written_objects.push_back(value.object);
+                            && design_object(value.object) < container_objects_.size()
+                            && host_access_objects[design_object(value.object)] == 0U
+                            && host_container_ok(design_object(value.object))) {
+                            region_written_objects.push_back(design_object(value.object));
                         }
                         return true;
                     }

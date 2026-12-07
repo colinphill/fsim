@@ -22,7 +22,7 @@ static_assert(fsim::library::kCompiledHirSchemaVersion == 15);
 static_assert(fsim::artifact::kDesignFormatVersion == 18);
 static_assert(fsim::app::kRuntimeStateSchema == 149);
 static_assert(fsim::app::kSemanticStateSchema == 9);
-static_assert(fsim::app::kDesignIrStateSchema == 27);
+static_assert(fsim::app::kDesignIrStateSchema == 28);
 static_assert(fsim::app::kCompiledHirBundleSchema == 15);
 static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 56);
 static_assert(fsim::app::kSystemVerilogCoverageStateSchema == 10);

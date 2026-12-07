@@ -5270,6 +5270,21 @@ private:
     std::vector<HirVhdlProtectedHeap> hir_vhdl_protected_heaps_;
     void load_hir_vhdl_protected_heaps(
         std::span<const HirVhdlProtectedMember> members);
+    // The access types whose heaps the private variables of the object
+    // `members` names reach (load_hir_vhdl_protected_heaps).
+    [[nodiscard]] std::vector<std::pair<const semantic::vhdl::TypeDefinition*,
+        frontend::SourceSpan>>
+    hir_vhdl_protected_heap_types(
+        std::span<const HirVhdlProtectedMember> members);
+    // The design storage of the heap of access type `type` (its objects, or
+    // its issued handles) of the protected objects the owner of `anchor`
+    // holds, created with `container_type` when absent; find_ only finds.
+    ContainerObjectId hir_vhdl_protected_heap_storage(ContainerObjectId anchor,
+        std::uint32_t type, bool handles, const ContainerType& container_type,
+        const frontend::SourceSpan& span);
+    [[nodiscard]] std::optional<ContainerObjectId>
+    find_hir_vhdl_protected_heap_storage(ContainerObjectId anchor,
+        std::uint32_t type, bool handles) const;
     void flush_hir_vhdl_protected_heaps();
     void reload_hir_vhdl_protected_heaps();
     [[nodiscard]] bool hir_vhdl_shared_access_heaps_active() const;
@@ -9379,6 +9394,9 @@ private:
         // hir_shared_subprogram has decided.
         std::optional<runtime::simir::SubprogramId> shared_subprogram;
         bool shared_decided { };
+        // The objects its invocation binds to the program's container slots
+        // (REPLAN R4, ElaboratedDesign::SubprogramRecord::container_slots).
+        std::vector<runtime::simir::ContainerRef> shared_container_operands;
         bool function { true };
         // The design-level name prefix of this class method's static
         // locals; empty for any other callable (IEEE 1800-2017 6.21, 8.25).
@@ -9401,8 +9419,47 @@ private:
     // The sharing key of frame `callable`, or nullopt when its frame cannot
     // be shared. A signal formal's actual enters it by shape (a contextual
     // program, REPLAN R3), never by identity.
+    // A method frame on a declared protected object names the object by
+    // its private variables' declarations when `protected_slots` (its
+    // program reaches the object through container slots, REPLAN R4), else
+    // by their storages.
     [[nodiscard]] std::optional<CallableKey> hir_shared_subprogram_key(
-        const HirCallableFrame& frame);
+        const HirCallableFrame& frame, bool protected_slots);
+    // Whether frame's program can reach its protected object through
+    // container slots (REPLAN R4): a method frame on a declared object (a
+    // pool object's method takes the access value, its storages are its
+    // type's).
+    [[nodiscard]] static bool hir_protected_slot_frame(
+        const HirCallableFrame& frame) noexcept;
+    // The design objects a method program reaches through the declared
+    // protected object `members` names (anchor first), in slot order, with
+    // where each comes from: the object's private variables, those of its
+    // private protected objects (recursively), and the heaps of each that
+    // exist (IEEE 1076-2008 5.6.2). Nullopt when a nested object has no
+    // storage.
+    struct HirProtectedSlot {
+        ElaboratedDesign::ProtectedSlotSource source;
+        ContainerObjectId storage { };
+    };
+    [[nodiscard]] std::optional<std::vector<HirProtectedSlot>>
+    hir_vhdl_protected_slots(std::span<const HirVhdlProtectedMember> members);
+    // The objects an invocation on the object `members` names binds to the
+    // slots `sources` describe; nullopt when one has another container type
+    // than the program's (its frame is then lowered in the process).
+    [[nodiscard]] std::optional<std::vector<ContainerObjectId>>
+    hir_vhdl_protected_slot_objects(
+        std::span<const HirVhdlProtectedMember> members,
+        std::span<const ElaboratedDesign::ProtectedSlotSource> sources);
+    // The protected type body of a private variable of protected type, or
+    // null for any other member.
+    [[nodiscard]] const semantic::vhdl::TypeDefinition*
+    hir_vhdl_protected_member_body(semantic::DeclarationId member);
+    // The protected objects (anchors) whose identity a lowering used beyond
+    // their storage: a protected object found by its name, not through the
+    // active frame (hir_vhdl_protected_anchor), or whose path an item's
+    // 'PATH_NAME names. A program reaching an object through slots refuses
+    // them (its body would name the representative object).
+    mutable std::unordered_set<ContainerObjectId> hir_protected_object_identities_;
     // The index of a signal's shape in ElaboratedDesign::signal_shapes_, or
     // the declaration fact that has no typed form yet (a spelling: the
     // signal is no contextual actual, REPLAN R3, owner 12-06).
@@ -9429,13 +9486,14 @@ private:
         std::vector<std::pair<std::uint32_t, runtime::simir::Sensitivity>>
             slot_reads;
         std::vector<SlotDriverRegion> slot_drivers;
+        std::vector<ElaboratedDesign::ProtectedSlotSource> container_slots;
     };
     // Lower frame `frame`'s body as a subprogram program of its own, in a
     // lowerer with this one's context; nullopt when its program does more
     // than compute.
     [[nodiscard]] std::optional<HirSharedSubprogram>
     lower_hir_shared_subprogram(const HirCallableFrame& frame,
-        const CallableKey& key);
+        const CallableKey& key, bool protected_slots);
     // The call of a shared frame: its interface copied into the program and
     // its result and out formals back.
     void emit_hir_shared_invocation(const HirCallableFrame& frame);

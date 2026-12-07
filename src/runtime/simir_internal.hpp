@@ -618,6 +618,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
             const ProcessProgramOverlay* program { };
             InstructionIndex pc { };
             std::uint32_t signal_binding_base { };
+            std::uint32_t container_binding_base { };
             // The invoking frame's callable frames (its inline callable
             // contexts, callable_frames below): they describe registers of
             // `frame`, not of the invoked program's, and come back with it.
@@ -631,6 +632,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
         // + k]; an activation's binding ends where the next begins.
         std::vector<SignalId> signal_bindings;
         std::uint32_t signal_binding_base { };
+        // Its container-object bindings likewise (REPLAN R4,
+        // InvokeSubprogram::containers).
+        std::vector<ContainerObjectId> container_bindings;
+        std::uint32_t container_binding_base { };
         ProcessId design_process { };
         std::optional<ProcessDeferredExecutor> deferred_executor;
         SourceLocation current_source;
@@ -3174,7 +3179,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
     // execution order with the member's other updates, 4.6 b)); otherwise
     // the NBA region takes it now.
     using NonblockingSink = std::function<void(Scheduler::Task)>;
+    // `object`: the design object the operation's operand denotes for the
+    // writing process (container_object_of).
     void write_object(const WriteContainerObject& operation,
+        ContainerObjectId object,
         ProcessSchedulingDomain process_domain, ProcessId driver,
         InstructionIndex instruction, const ContainerValue& source,
         const NonblockingSink& nonblocking_sink = { });
@@ -3722,6 +3730,18 @@ struct Interpreter::Impl : SchedulerBatchTask {
     }
     [[nodiscard]] SignalId bound_signal(
         const ProcessState& process, SignalSlot slot) const;
+    // The design container object an operand of the running program denotes
+    // (REPLAN R4), as signal_of.
+    [[nodiscard]] ContainerObjectId container_object_of(
+        const ProcessState& process, const ContainerRef ref) const
+    {
+        if (!ref.is_slot()) [[likely]] {
+            return ref.id();
+        }
+        return bound_container(process, ref.slot_index());
+    }
+    [[nodiscard]] ContainerObjectId bound_container(
+        const ProcessState& process, ContainerSlot slot) const;
 
     void push_callable_frame(
         ProcessState& process,

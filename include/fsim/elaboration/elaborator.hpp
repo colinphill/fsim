@@ -2905,6 +2905,26 @@ private:
     struct SubprogramKey {
         std::optional<runtime::simir::SubprogramId> program;
         bool content_refused { };
+        // A key naming a protected method's object by its type (REPLAN R4,
+        // container slots) whose body uses that object's identity: calls
+        // key their program by the object instead.
+        bool slots_refused { };
+    };
+    // One container slot of a protected method program (REPLAN R4): the
+    // design object each invocation binds to it, derived from the declared
+    // object the call runs on (IEEE 1076-2008 5.6.2). The slot holds a
+    // private variable's storage (`member`: its position in its object's
+    // member list, 0 the anchor) or a heap of the object
+    // (`heap_type`, Lowerer::load_hir_vhdl_protected_heaps); `owner` is the
+    // slot of the anchor of the nested protected object it belongs to, none
+    // for the object the call runs on. `representative` is the storage the
+    // program was lowered with: every binding has its container type.
+    struct ProtectedSlotSource {
+        std::optional<std::uint32_t> owner;
+        std::uint32_t member { };
+        std::optional<std::uint32_t> heap_type;
+        bool heap_handles { };
+        runtime::simir::ContainerObjectId representative { };
     };
     // `instance_independent`: the key names no occurrence (a package
     // subprogram's, CallableKey::Part::package_body), so every instance
@@ -2925,6 +2945,8 @@ private:
         // drives those regions of the signals it binds, as the invoking
         // process's drivers.
         std::vector<SlotDriverRegion> slot_drivers;
+        // Its container slots (InvokeSubprogram::containers), in slot order.
+        std::vector<ProtectedSlotSource> container_slots;
     };
     std::unordered_map<CallableKey, SubprogramKey, CallableKeyHash>
         subprogram_keys_;

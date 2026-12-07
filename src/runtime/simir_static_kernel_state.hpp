@@ -860,6 +860,11 @@ private:
         /// kernel slot's arena offset and index.
         std::vector<SignalId> bound_signals;
         std::vector<std::uint32_t> bound_slots;
+        /// A protected method program's running activation: the design
+        /// object per container slot (REPLAN R4, InvokeSubprogram::
+        /// containers), which its container operations name
+        /// (container_object_of).
+        std::vector<ContainerObjectId> bound_containers;
         /// A VHDL process (delta rounds); otherwise SystemVerilog.
         bool vhdl { };
         /// A VHDL-2019 process: reports and assertions follow the std.env
@@ -1617,8 +1622,31 @@ private:
         /// A contextual program's binding (Member::bound_signals, bound_slots).
         std::vector<SignalId> bound_signals;
         std::vector<std::uint32_t> bound_slots;
+        /// A protected method program's container binding
+        /// (Member::bound_containers).
+        std::vector<ContainerObjectId> bound_containers;
     };
     void capture_activation(const Member& member, SubprogramActivationState& state) const;
+    /// The design object a member's container operand denotes: a program's
+    /// slot through its running activation's binding (REPLAN R4).
+    [[nodiscard]] static ContainerObjectId container_object_of(
+        const Member& member, const ContainerRef ref)
+    {
+        if (!ref.is_slot()) [[likely]] {
+            return ref.id();
+        }
+        const auto slot = ref.slot_index().index;
+        if (slot >= member.bound_containers.size()) {
+            throw std::invalid_argument(
+                "static kernel container slot without a binding");
+        }
+        return member.bound_containers[slot];
+    }
+    [[nodiscard]] static ContainerObjectId container_object_of(
+        const Member&, const ContainerObjectId object) noexcept
+    {
+        return object;
+    }
     void load_activation(Member& member, SubprogramActivationState& state);
     /// An activation's out values, in the order of its out copies.
     /// A narrow compiled register's value word and mask word (unknown,
@@ -4911,6 +4939,8 @@ private:
     /// Contextual activations run generically (bind_activation: an actual
     /// stored unlike its representative, or no compiled body).
     std::uint64_t profile_contextual_generic_ { };
+    /// Activations binding container slots (REPLAN R4).
+    std::uint64_t profile_container_slot_activations_ { };
     std::uint64_t profile_contextual_activations_ { };
     /// Runs of members' operation tiers (a member the compiled tier does not
     /// take, e.g. dynamic_containers:type:vhdl_shaped) and the steps they ran

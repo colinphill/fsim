@@ -822,11 +822,11 @@ namespace {
             process.register_count = 1U;
             process.startup_writable_container_object_ids = { object };
             process.operations = {
-                ReadContainerObject { 0U, object },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
                 LoadConstant {
                     0U, PackedLogic4::from_msb_string("00101010") },
                 PushContainer { 0U, 0U, false, std::nullopt },
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             (void)interpreter.add_process(std::move(process));
@@ -861,12 +861,12 @@ namespace {
             process.container_register_types.push_back(fixed_array_type);
             process.startup_writable_container_object_ids = { object };
             process.operations = {
-                ReadContainerObject { 0U, object },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
                 LoadConstant { 0U, PackedLogic4::from_msb_string("0") },
                 LoadConstant {
                     1U, PackedLogic4::from_msb_string("01011010") },
                 ContainerWrite { 0U, 0U, 1U, true, false, false },
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             (void)interpreter.add_process(std::move(process));
@@ -890,8 +890,8 @@ namespace {
             process.container_register_count = 1U;
             process.container_register_types.push_back(queue_type);
             process.operations = {
-                ReadContainerObject { 0U, object },
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             process.startup_writable_container_object_ids = { object };
@@ -919,8 +919,8 @@ namespace {
             process.container_register_types.push_back(queue_type);
             process.startup_writable_container_object_ids = { object };
             process.operations = {
-                ReadContainerObject { 0U, object },
-                WriteContainerObject { object, 0U, std::nullopt, true },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, true },
                 Halt { },
             };
             require_invalid_argument(
@@ -940,9 +940,9 @@ namespace {
             process.container_register_types.push_back(queue_type);
             process.startup_writable_container_object_ids = { object };
             process.operations = {
-                ReadContainerObject { 0U, object },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
                 WriteContainerObject {
-                    object, 0U, SignalRef::direct(target), false },
+                    ContainerRef::direct(object), 0U, SignalRef::direct(target), false },
                 Halt { },
             };
             require_invalid_argument(
@@ -1053,8 +1053,8 @@ namespace {
             process.container_register_count = 1U;
             process.container_register_types.push_back(fixed_array_type);
             process.operations = {
-                ReadContainerObject { 0U, alias },
-                WriteContainerObject { alias, 0U, std::nullopt, false },
+                ReadContainerObject { 0U, ContainerRef::direct(alias) },
+                WriteContainerObject { ContainerRef::direct(alias), 0U, std::nullopt, false },
                 Halt { },
             };
             process.startup_writable_container_object_ids = { alias };
@@ -1092,8 +1092,8 @@ namespace {
             process.container_register_types.push_back(fixed_array_type);
             process.startup_writable_container_object_ids = { parent };
             process.operations = {
-                ReadContainerObject { 0U, parent },
-                WriteContainerObject { parent, 0U, std::nullopt, false },
+                ReadContainerObject { 0U, ContainerRef::direct(parent) },
+                WriteContainerObject { ContainerRef::direct(parent), 0U, std::nullopt, false },
                 Halt { },
             };
             const auto process_id
@@ -1128,7 +1128,7 @@ namespace {
             process.container_register_types.push_back(wrong_queue_type);
             process.startup_writable_container_object_ids = { object };
             process.operations = {
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             (void)interpreter.add_process(std::move(process));
@@ -1149,8 +1149,8 @@ namespace {
                 kPackageOwnerId });
             auto process = startup_process(0U, target, 1U);
             process.operations = {
-                ReadContainerObject { 0U, object },
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             process.container_register_count = 1U;
@@ -1179,8 +1179,8 @@ namespace {
             process.container_register_count = 1U;
             process.container_register_types.push_back(queue_type);
             process.operations = {
-                ReadContainerObject { 0U, object },
-                WriteContainerObject { object, 0U, std::nullopt, false },
+                ReadContainerObject { 0U, ContainerRef::direct(object) },
+                WriteContainerObject { ContainerRef::direct(object), 0U, std::nullopt, false },
                 Halt { },
             };
             process.startup_writable_container_object_ids = { object };

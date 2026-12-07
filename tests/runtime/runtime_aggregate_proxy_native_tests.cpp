@@ -1039,7 +1039,7 @@ void test_sparse_element_alias_dispatch()
     plain_process.container_register_count = 1U;
     plain_process.container_register_types = { type };
     plain_process.operations = {
-        ReadContainerObject { 0U, plain_object },
+        ReadContainerObject { 0U, ContainerRef::direct(plain_object) },
         LoadConstant { 0U, packed_index(0U) },
         ContainerRead { 1U, 0U, 0U, true },
         WriteBlocking { SignalRef::direct(first_read), 1U },
@@ -1137,7 +1137,7 @@ void test_sparse_element_alias_dispatch()
     partial_process.driver_regions.push_back(
         { owned_signal, 0U, 4U, false });
     partial_process.operations = {
-        ReadContainerObject { 0U, partial_object },
+        ReadContainerObject { 0U, ContainerRef::direct(partial_object) },
         LoadConstant { 0U, packed_index(1U) },
         ContainerRead { 1U, 0U, 0U, true },
         WriteBlocking { SignalRef::direct(owned_read), 1U },

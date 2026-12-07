@@ -2761,8 +2761,10 @@ void HierarchyBuilder::validate_process_drivers()
                             OperationType, WriteContainerObjectElement>
                         || std::is_same_v<
                             OperationType, WriteContainerObjectString>) {
-                        const auto aliases
-                            = writable_container_signals.find(value.object);
+                        const auto object = direct_object(value.object);
+                        const auto aliases = object
+                            ? writable_container_signals.find(*object)
+                            : writable_container_signals.end();
                         if (aliases != writable_container_signals.end()) {
                             continuous_signals.insert(
                                 aliases->second.begin(),
@@ -3049,10 +3051,11 @@ void HierarchyBuilder::validate_process_drivers()
                         = std::decay_t<decltype(value)>;
                     if constexpr (
                         std::is_same_v<OperationType, ReadContainerObject>) {
-                        if (nettype_array_object(value.object)) {
+                        if (const auto object = direct_object(value.object);
+                            object && nettype_array_object(*object)) {
                             element_updates.insert_or_assign(value.destination,
                                 ElementUpdate {
-                                    value.object, std::nullopt, false, true });
+                                    *object, std::nullopt, false, true });
                         } else {
                             element_updates.erase(value.destination);
                         }
@@ -3102,13 +3105,15 @@ void HierarchyBuilder::validate_process_drivers()
                         std::is_same_v<OperationType, WriteContainerObject>) {
                         const auto found = element_updates.find(value.source);
                         if (found != element_updates.end()
-                            && found->second.object == value.object
+                            && direct_object(value.object)
+                                == found->second.object
                             && found->second.set && found->second.single
                             && found->second.ordinal) {
                             record_container_object_write(
-                                value.object, found->second.ordinal);
-                        } else {
-                            record_container_object_write(value.object);
+                                found->second.object, found->second.ordinal);
+                        } else if (const auto object
+                            = direct_object(value.object)) {
+                            record_container_object_write(*object);
                         }
                     } else if constexpr (
                         std::is_same_v<

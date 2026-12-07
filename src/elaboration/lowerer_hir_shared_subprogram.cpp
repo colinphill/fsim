@@ -474,8 +474,14 @@ Lowerer::hir_frame_signal_operands(const HirCallableFrame& frame) const
     return operands;
 }
 
+bool Lowerer::hir_protected_slot_frame(const HirCallableFrame& frame) noexcept
+{
+    return !frame.vhdl_protected_members.empty()
+        && !frame.vhdl_protected_receiver;
+}
+
 std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
-    const HirCallableFrame& frame)
+    const HirCallableFrame& frame, const bool protected_slots)
 {
     const auto refuse = [&](const std::string_view reason)
         -> std::optional<CallableKey> {
@@ -513,7 +519,10 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     }
     // A method frame's key names every private variable storage of its
     // object (CallableKey::Part::protected_member): its program runs on
-    // that object, from any process. A pool object's access value is an
+    // that object, from any process. With `protected_slots` it names their
+    // declarations instead: the program reaches the object a call runs on
+    // through container slots each invocation binds (REPLAN R4), so every
+    // object of the type shares it. A pool object's access value is an
     // interface copy (hir_shared_frame_interface).
     if (!frame.vhdl_protected_formals.empty()) {
         return refuse("receiver protected formal");
@@ -569,9 +578,20 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     // The frame's key with each signal actual named by its shape: calls
     // binding signals of one shape share the program.
     std::string_view untyped_shape;
+    std::size_t protected_member { };
     const auto memo = frame.memo_key.with_values_mapped(
         [&](const CallableKey::Part part, const std::size_t position,
             const std::uint64_t value) -> std::uint64_t {
+            if (part == CallableKey::Part::protected_member && protected_slots
+                && position == 0U) {
+                const auto index = protected_member++;
+                if (index >= frame.vhdl_protected_members.size()) {
+                    throw std::logic_error {
+                        "a method frame key names more members than its object"
+                    };
+                }
+                return frame.vhdl_protected_members[index].declaration.value();
+            }
             const bool identity
                 = ((part == CallableKey::Part::signal_formal
                        || part == CallableKey::Part::ref_signal)
@@ -620,6 +640,10 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         return refuse("unit");
     }
     key.add(CallableKey::Part::language, static_cast<int>(language_));
+    if (protected_slots) {
+        // (Its members by declaration: no storage key compares equal.)
+        key.add(CallableKey::Part::protected_member);
+    }
     return key;
 }
 
@@ -786,24 +810,41 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         trace_shared("in process frame=" + frame.memo_key.debug_text());
         return std::nullopt;
     }
-    const auto key = hir_shared_subprogram_key(frame);
-    if (!key) {
-        return std::nullopt;
-    }
-    const auto found = design_.subprogram_keys_.find(*key);
+    // A method frame on a declared protected object first tries the key
+    // naming its object by type (container slots, REPLAN R4); a body that
+    // uses the object's identity is keyed by the object.
     std::optional<SubprogramId> program;
-    if (found != design_.subprogram_keys_.end()) {
-        program = found->second.program;
-        // A body this program would run in line does more than compute.
-        hir_shared_child_poisoned_ = hir_shared_child_
-            && found->second.content_refused;
-    } else {
+    bool protected_slots = hir_protected_slot_frame(frame);
+    for (;;) {
+        const auto key = hir_shared_subprogram_key(
+            hir_callable_frames_[callable], protected_slots);
+        if (!key) {
+            return std::nullopt;
+        }
+        const auto found = design_.subprogram_keys_.find(*key);
+        if (found != design_.subprogram_keys_.end()) {
+            if (protected_slots && found->second.slots_refused) {
+                protected_slots = false;
+                continue;
+            }
+            program = found->second.program;
+            // A body this program would run in line does more than compute.
+            hir_shared_child_poisoned_ = hir_shared_child_
+                && found->second.content_refused;
+            break;
+        }
         guard_design_write();
         design_.subprogram_keys_.emplace(*key, ElaboratedDesign::SubprogramKey { });
-        auto lowered = lower_hir_shared_subprogram(frame, *key);
+        auto lowered = lower_hir_shared_subprogram(
+            hir_callable_frames_[callable], *key, protected_slots);
         if (!lowered) {
+            const auto& refused = design_.subprogram_keys_.at(*key);
+            if (protected_slots && refused.slots_refused) {
+                protected_slots = false;
+                continue;
+            }
             hir_shared_child_poisoned_ = hir_shared_child_
-                && design_.subprogram_keys_.at(*key).content_refused;
+                && refused.content_refused;
             return std::nullopt;
         }
         if (design_.subprograms_.size()
@@ -820,14 +861,37 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
             { std::move(lowered->interface), std::move(lowered->reads),
                 key->starts_with(CallableKey::Part::package_body),
                 lowered->signal_slots, std::move(lowered->slot_reads),
-                std::move(lowered->slot_drivers) });
+                std::move(lowered->slot_drivers),
+                std::move(lowered->container_slots) });
         design_.subprogram_keys_.at(*key).program = program;
+        break;
     }
     if (!program) {
         return std::nullopt;
     }
+    // The objects this call binds to its container slots (the receiver's
+    // storages; through a program's own slots when lowered in one, mapped
+    // after its lowering, lower_hir_shared_subprogram).
+    std::vector<runtime::simir::ContainerRef> container_operands;
+    if (const auto& sources
+        = design_.subprogram_records_[*program].container_slots;
+        !sources.empty()) {
+        const auto objects = hir_vhdl_protected_slot_objects(
+            hir_callable_frames_[callable].vhdl_protected_members, sources);
+        if (!objects) {
+            trace_shared("protected slots differ frame="
+                + hir_callable_frames_[callable].memo_key.debug_text());
+            return std::nullopt;
+        }
+        container_operands.reserve(objects->size());
+        for (const auto object : *objects) {
+            container_operands.push_back(
+                runtime::simir::ContainerRef::direct(object));
+        }
+    }
     auto& shared = hir_callable_frames_[callable];
     shared.shared_subprogram = program;
+    shared.shared_container_operands = std::move(container_operands);
     // What the body reads is read by every call (IEEE 1076-2008 11.3,
     // IEEE 1800-2023 9.2.2.2.1).
     const auto& record = design_.subprogram_records_[*program];
@@ -868,7 +932,8 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
 
 std::optional<Lowerer::HirSharedSubprogram>
 Lowerer::lower_hir_shared_subprogram(
-    const HirCallableFrame& frame, const CallableKey& key)
+    const HirCallableFrame& frame, const CallableKey& key,
+    const bool protected_slots)
 {
     const auto refuse = [&](const std::string_view reason)
         -> std::optional<HirSharedSubprogram> {
@@ -891,6 +956,13 @@ Lowerer::lower_hir_shared_subprogram(
         -> std::optional<HirSharedSubprogram> {
         design_.subprogram_keys_.at(key).content_refused
             = true;
+        return refuse(reason);
+    };
+    // A refusal of container slots: calls key the program by the object
+    // (hir_shared_subprogram).
+    const auto refuse_slots = [&](const std::string_view reason)
+        -> std::optional<HirSharedSubprogram> {
+        design_.subprogram_keys_.at(key).slots_refused = true;
         return refuse(reason);
     };
     const auto caller_interface = hir_shared_frame_interface(frame);
@@ -1191,8 +1263,9 @@ Lowerer::lower_hir_shared_subprogram(
         if (const auto* read
             = runtime::simir::operation_get_if<runtime::simir::ReadContainerObject>(
                 &operation);
-            read != nullptr && heap_storage.contains(read->object)) {
-            loaded_heaps.emplace(read->destination, read->object);
+            read != nullptr && !read->object.is_slot()
+            && heap_storage.contains(read->object.id())) {
+            loaded_heaps.emplace(read->destination, read->object.id());
         }
     }
     std::unordered_set<ContainerObjectId> program_heap_storage;
@@ -1263,8 +1336,12 @@ Lowerer::lower_hir_shared_subprogram(
                 using namespace runtime::simir;
                 if constexpr (std::is_same_v<T, WriteContainerObject>
                     || std::is_same_v<T, WriteContainerObjectElement>) {
-                    return protected_storage.contains(op.object)
-                        || (package_object(op.object) && !op.nonblocking
+                    // A slot (REPLAN R4) is the private variable of the
+                    // object the method runs on, bound per activation: the
+                    // program's own.
+                    const auto object = direct_object(op.object);
+                    return !object || protected_storage.contains(*object)
+                        || (package_object(*object) && !op.nonblocking
                             && !op.transaction_signal);
                 }
                 if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
@@ -1328,9 +1405,11 @@ Lowerer::lower_hir_shared_subprogram(
             const auto object = visit_operation(
                 [](const auto& op) -> std::optional<ContainerObjectId> {
                     if constexpr (requires { op.object; }) {
-                        if constexpr (std::is_same_v<std::decay_t<decltype(op.object)>,
-                                          ContainerObjectId>) {
-                            return op.object;
+                        using Field = std::decay_t<decltype(op.object)>;
+                        if constexpr (std::is_same_v<Field, ContainerObjectId>
+                            || std::is_same_v<Field,
+                                runtime::simir::ContainerRef>) {
+                            return direct_object(op.object);
                         }
                     }
                     return std::nullopt;
@@ -1363,6 +1442,85 @@ Lowerer::lower_hir_shared_subprogram(
         && language_ != frontend::Language::Vhdl2008) {
         return refuse_content("drivers");
     }
+    // The object the method runs on, its private protected objects and
+    // their heaps, reached through container slots (REPLAN R4): the body
+    // lowered for this call's object names those storages; every
+    // invocation binds its own object's (emit_hir_shared_invocation).
+    std::vector<ElaboratedDesign::ProtectedSlotSource> container_slots;
+    if (protected_slots) {
+        auto slots = hir_vhdl_protected_slots(frame.vhdl_protected_members);
+        if (!slots) {
+            return refuse_slots("protected slots");
+        }
+        std::unordered_map<ContainerObjectId, std::uint32_t> slot_of;
+        for (std::size_t index { }; index < slots->size(); ++index) {
+            slot_of.try_emplace((*slots)[index].storage,
+                static_cast<std::uint32_t>(index));
+        }
+        // A body naming the object otherwise than as the object its frame
+        // runs on (by a name, or by its path) would name this object in
+        // every invocation.
+        for (const auto anchor : child.hir_protected_object_identities_) {
+            if (slot_of.contains(anchor)) {
+                return refuse_slots("protected object identity");
+            }
+        }
+        const auto slot = [&](runtime::simir::ContainerRef& ref) {
+            if (ref.is_slot()) {
+                return;
+            }
+            if (const auto found = slot_of.find(ref.id());
+                found != slot_of.end()) {
+                ref = runtime::simir::ContainerRef::slot(
+                    runtime::simir::ContainerSlot { found->second });
+            }
+        };
+        std::optional<ContainerObjectId> unslotted;
+        for (std::size_t at { }; at < child.process_.operations.size(); ++at) {
+            auto& operation = child.process_.operations[at];
+            visit_operation(
+                [&](auto& op) {
+                    using T = std::decay_t<decltype(op)>;
+                    using namespace runtime::simir;
+                    if constexpr (std::is_same_v<T, ReadContainerObject>
+                        || std::is_same_v<T, WriteContainerObject>) {
+                        slot(op.object);
+                    } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                        for (auto& operand : op.containers) {
+                            slot(operand);
+                        }
+                    } else if constexpr (std::is_same_v<T,
+                                             WriteContainerObjectElement>
+                        || std::is_same_v<T, WriteContainerObjectString>) {
+                        if (slot_of.contains(op.object)) {
+                            unslotted = op.object;
+                        }
+                    } else if constexpr (std::is_same_v<T, PlaEvaluate>
+                        || std::is_same_v<T, WaitPla>) {
+                        if (slot_of.contains(op.memory)) {
+                            unslotted = op.memory;
+                        }
+                    } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
+                        if (op.target_kind
+                                == FileBinaryTargetKind::container_object
+                            && slot_of.contains(op.target)) {
+                            unslotted = op.target;
+                        }
+                    }
+                },
+                operation);
+            if (unslotted) {
+                return refuse_slots("protected slot operation object="
+                    + design_.container_objects_.at(*unslotted).name);
+            }
+        }
+        container_slots.reserve(slots->size());
+        for (const auto& entry : *slots) {
+            container_slots.push_back(entry.source);
+        }
+        trace_shared("protected slots " + std::to_string(slots->size())
+            + " key=" + key.debug_text());
+    }
     auto& program = child.process_;
     program.driver_regions = std::move(driver_regions);
     program.register_count = child.next_register_;
@@ -1379,6 +1537,7 @@ Lowerer::lower_hir_shared_subprogram(
         static_cast<std::uint32_t>(operands->size()),
         std::move(child.hir_slot_reads_),
         std::move(slot_drivers),
+        std::move(container_slots),
     };
 }
 
@@ -1433,9 +1592,18 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
             "a contextual subprogram frame does not match its program"
         };
     }
+    // The objects its container slots denote (REPLAN R4).
+    if (frame.shared_container_operands.size()
+        != design_.subprogram_records_.at(program).container_slots.size()) {
+        throw std::logic_error {
+            "a protected method frame does not match its program"
+        };
+    }
     process_.operations.emplace_back(InvokeSubprogram { program,
         std::move(copies),
-        runtime::simir::RareVector<runtime::simir::SignalRef> { *operands } });
+        runtime::simir::RareVector<runtime::simir::SignalRef> { *operands },
+        runtime::simir::RareVector<runtime::simir::ContainerRef> {
+            frame.shared_container_operands } });
     if (hir_invoked_programs_.insert(program).second) {
         const auto& written = design_.subprograms_.at(program).driver_regions;
         hir_invoked_driver_regions_.insert(

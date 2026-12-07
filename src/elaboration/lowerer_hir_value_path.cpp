@@ -1055,7 +1055,7 @@ Lowerer::lower_hir_sv_value_path_descend(const HirSvValuePath& path)
     } else {
         cursor.root = allocate_container_register(*path.root.type);
         process_.operations.emplace_back(ReadContainerObject {
-            cursor.root, path.root.object });
+            cursor.root, ContainerRef::direct(path.root.object) });
         record_container_object_dependency(path.root.object);
     }
     cursor.container = cursor.root;
@@ -1185,7 +1185,7 @@ void Lowerer::publish_hir_sv_value_path(
         }
     } else if (!path.root.local) {
         process_.operations.emplace_back(WriteContainerObject {
-            path.root.object, cursor.root, std::nullopt });
+            ContainerRef::direct(path.root.object), cursor.root, std::nullopt });
     }
 }
 

@@ -1023,7 +1023,7 @@ void test_simir_text_files()
         FileBinaryRead {
             3, 0, 0, FileBinaryTargetKind::container_register,
             8, false, 4, 5, true, true },
-        WriteContainerObject { binary_memory, 0, std::nullopt },
+        WriteContainerObject { ContainerRef::direct(binary_memory), 0, std::nullopt },
         FilePosition { 8, 0, 0, 0, FilePositionKind::tell },
         FileBinaryRead {
             7, 0, 6, FileBinaryTargetKind::packed_register,

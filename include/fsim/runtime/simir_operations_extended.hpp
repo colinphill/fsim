@@ -268,10 +268,15 @@ struct SubprogramCopy {
 /// operand `signals[k]` denotes (a design signal, or a slot of the caller
 /// when the caller is itself a contextual program), resolved when the
 /// invocation starts (IEEE 1076-2008 4.2.2.3: the formal denotes the actual).
+/// `containers` binds its container slots likewise (REPLAN R4: the private
+/// variables of the protected object a method program runs on, IEEE
+/// 1076-2008 5.6.2): slot k denotes the object the caller's operand
+/// `containers[k]` denotes.
 struct InvokeSubprogram {
     SubprogramId callee { };
     RareVector<SubprogramCopy> copies;
     RareVector<SignalRef> signals;
+    RareVector<ContainerRef> containers;
 };
 
 /// End the activation of the subprogram program that is running; the

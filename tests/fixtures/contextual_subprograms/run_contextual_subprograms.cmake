@@ -32,6 +32,11 @@
 # container register invoked from two processes (budget 0), one for a
 # shared procedure waiting under a process's own procedure (budget 0) and
 # one for two processes parked in a shared procedure (budget 0, native),
+# one per protected method and constant actual for the methods of four
+# objects of one protected type, with a heap and a private protected object
+# of their own, reached through container slots (REPLAN R4: key part 32
+# names each private variable by its declaration, so no program is any one
+# object's; the kernel binds the slots per activation),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -112,6 +117,7 @@ set(cases
   "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=10,ctx b0=1,ctx bl=01,ctx fl=10|2|10|contextual_activations=3 contextual_generic=0"
   "kernel_waits|kernel_waits.vhd|work.tb|--standard,2008|ctx pa=4000,ctx pb=3000,ctx px=2000,ctx pxt=20000,ctx th=2499,ctx tm=2501|4|10|contextual_activations=4 contextual_generic=0"
   "timed_wait_part|timed_wait_part.vhd|work.tb|--standard,2008|ctx n=50,ctx t10=50,ctx t11=57,ctx t12=60,ctx t1=7,ctx t2=10,ctx t3=17,ctx t4=20,ctx t5=27,ctx t6=30,ctx t7=37,ctx t8=40,ctx t9=47|0|10"
+  "protected_slots|protected_slots.vhd|work.protected_slots|--standard,2008|ctx ae=3,ctx ag=19007,ctx al=19,ctx an=1,ctx be=3,ctx bg=102001,ctx bl=102,ctx bn=1,ctx ce=1,ctx cg=3003,ctx cl=3,ctx cn=1,ctx me=3,ctx mg=15002,ctx ml=15,ctx mn=1|24|32|container_slot_activations=49"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
