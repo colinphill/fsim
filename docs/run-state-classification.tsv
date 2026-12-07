@@ -1201,6 +1201,7 @@ kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue again
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
 kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)
 kernel.impl	driving_members_	D	static: the member of each driving program per invoking process, from the plan (REPLAN R3 step 4d)
+kernel.impl	subprogram_projected_slots_	D	static: the slots each program makes later transactions on, from the plan (REPLAN R3 step 4d-2)
 kernel.impl	subprogram_interface_widths_	D	static: interface register widths of each shared program, from the plan
 kernel.impl	subprogram_container_defaults_	D	static: default container values of each shared program, from the artifact types
 kernel.impl	subprogram_returned_	W	set on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included (Activation::restore): false at rest

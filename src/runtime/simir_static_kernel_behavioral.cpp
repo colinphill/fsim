@@ -66,6 +66,26 @@ constexpr bool signal_assignment_operation
     && !std::is_same_v<T, EventArrayElement> && !std::is_same_v<T, ForceSignalSlice>
     && !std::is_same_v<T, ReleaseSignalSlice>;
 
+/// Whether a projected assignment makes transactions after the current delta
+/// (a delay, a rejection limit, transport delay, or a waveform), so its
+/// driver may hold pending transactions (IEEE 1076-2008 10.5.2.2).
+template <typename T>
+[[nodiscard]] bool projects_transactions(const T& op)
+{
+    if constexpr (std::is_same_v<T, WriteProjected>
+        || std::is_same_v<T, WriteProjectedSlice>
+        || std::is_same_v<T, WriteProjectedDynamicSlice>) {
+        return op.delay != 0U || op.rejection != 0U
+            || op.mode != ProjectedDelayMode::inertial;
+    } else if constexpr (std::is_same_v<T, WriteProjectedWaveform>
+        || std::is_same_v<T, WriteProjectedWaveformSlice>
+        || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
+        return true;
+    } else {
+        return false;
+    }
+}
+
 /// An operation's type name without its namespaces, for verify messages.
 std::string operation_type_name(const Operation& operation)
 {
@@ -2085,6 +2105,60 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             }
         }
     }
+    // The slots each program's assignments make later transactions on (step
+    // 4d-2: a delay, a rejection limit, transport delay, a waveform),
+    // directly or through an invocation passing the slot on, to a fixed
+    // point: the invoking process's driver of such an actual may hold
+    // pending transactions (member_projects).
+    subprogram_projected_slots_.assign(count, { });
+    {
+        // Per (callee << 32 | callee slot), the (invoker, invoker slot)
+        // pairs passing an invoker's slot to it.
+        std::unordered_map<std::uint64_t,
+            std::vector<std::pair<SubprogramId, std::uint32_t>>> passed;
+        std::unordered_set<std::uint64_t> marked;
+        std::vector<std::pair<SubprogramId, std::uint32_t>> pending;
+        const auto mark = [&](const SubprogramId id, const std::uint32_t slot) {
+            if (marked.insert((std::uint64_t { id } << 32U) | slot).second) {
+                subprogram_projected_slots_[id].push_back(slot);
+                pending.emplace_back(id, slot);
+            }
+        };
+        for (SubprogramId id = 0U; id < count; ++id) {
+            if (!impl_.subprograms[id]) {
+                continue;
+            }
+            const auto& listed = impl_.subprograms[id]->operations;
+            Operation expanded;
+            for (std::size_t at = 0U; at < listed.size(); ++at) {
+                visit_operation([&](const auto& op) {
+                    using T = std::decay_t<decltype(op)>;
+                    if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                        for (std::size_t entry = 0U; entry < op.signals.size(); ++entry) {
+                            if (op.callee < count && op.signals[entry].is_slot()) {
+                                passed[(std::uint64_t { op.callee } << 32U) | entry]
+                                    .emplace_back(id, op.signals[entry].slot_index().index);
+                            }
+                        }
+                    } else if constexpr (requires { op.signal.is_slot(); }) {
+                        if (op.signal.is_slot() && projects_transactions(op)) {
+                            mark(id, op.signal.slot_index().index);
+                        }
+                    }
+                }, listed.expanded_ref(at, expanded));
+            }
+        }
+        while (!pending.empty()) {
+            const auto [id, slot] = pending.back();
+            pending.pop_back();
+            if (const auto found = passed.find((std::uint64_t { id } << 32U) | slot);
+                found != passed.end()) {
+                for (const auto& [invoker, invoker_slot] : found->second) {
+                    mark(invoker, invoker_slot);
+                }
+            }
+        }
+    }
     std::vector<std::uint8_t> queued(count, 0U);
     // (program, the first member invoking it), in the order found; a
     // driving program's once per invoking process.
@@ -2638,8 +2712,10 @@ void Interpreter::Impl::StaticKernel::install_native_binding(Member& member)
 }
 
 bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
-    const std::uint32_t caller_pc, const InvokeSubprogram& operation, Member& callee)
+    const std::uint32_t caller_pc, const InvokeSubprogram& operation,
+    const std::uint32_t callee_index)
 {
+    auto& callee = members_[callee_index];
     const auto slots = callee.contextual_representatives.size();
     if (operation.signals.size() != slots) {
         throw std::invalid_argument(
@@ -2683,7 +2759,10 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     }
     // A slot an assignment drives (step 4d): compiled code stores to the
     // actual's slot as a plain update, so the invoking process's driver of
-    // it must have no projected transactions (member_projects); a resolved
+    // it must have no projected transactions (member_projects), unless the
+    // body assigns the slot through the driver's waveform (the program
+    // member projects the representative: its own assignments, or its
+    // driver's, step 4d-2); a resolved
     // actual takes the representative's source in generated code, so it is
     // the representative (the invoking process's own first site).
     for (const auto slot : callee.written_slots) {
@@ -2694,7 +2773,8 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
         const auto kernel_slot = slot_of_signal_[actual];
         if ((slots_[kernel_slot].resolved
                 && kernel_slot != slot_of_signal_[callee.contextual_representatives[slot]])
-            || (callee.driver != no_slot && member_projects(callee.driver, actual))) {
+            || (callee.driver != no_slot && member_projects(callee.driver, actual)
+                && !member_projects(callee_index, callee.contextual_representatives[slot]))) {
             compiled = false;
         }
     }
@@ -2953,7 +3033,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     // A contextual program's slots: this invocation's actuals (an actual
     // the compiled body cannot take runs the activation generically).
     if (!callee.contextual_representatives.empty()) {
-        const bool compiled = bind_activation(caller, pc, operation, callee)
+        const bool compiled = bind_activation(caller, pc, operation, callee_index)
             && callee.compiled.has_value();
         if (!compiled) {
             callee.generic_mode = true;
@@ -9586,19 +9666,33 @@ bool Interpreter::Impl::StaticKernel::member_projects(
         member_projects_cache_.emplace(key, value);
         return value;
     };
+    // A driving program's assignments edit its invoking process's driver
+    // (step 4d): what that process's other assignments and programs make
+    // later transactions on, the program's compiled body assigns through
+    // the waveform too (step 4d-2).
+    if (const auto driver = members_[member_index].driver;
+        driver != no_slot && member_projects(driver, signal)) {
+        return remember(true);
+    }
     for (const auto& operation : members_[member_index].operations()) {
         const bool found = visit_operation([&](const auto& op) -> bool {
             using T = std::decay_t<decltype(op)>;
-            if constexpr (std::is_same_v<T, WriteProjected>
-                || std::is_same_v<T, WriteProjectedSlice>
-                || std::is_same_v<T, WriteProjectedDynamicSlice>) {
-                return op.signal.id() == signal
-                    && (op.delay != 0U || op.rejection != 0U
-                        || op.mode != ProjectedDelayMode::inertial);
-            } else if constexpr (std::is_same_v<T, WriteProjectedWaveform>
-                || std::is_same_v<T, WriteProjectedWaveformSlice>
-                || std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
-                return op.signal.id() == signal;
+            if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                // A program the member invokes makes later transactions on
+                // the actual of a slot (step 4d-2): on the member's driver,
+                // the invoking process's (10.5.2.1).
+                if (op.callee >= subprogram_projected_slots_.size()) {
+                    return false;
+                }
+                for (const auto slot : subprogram_projected_slots_[op.callee]) {
+                    if (slot < op.signals.size() && !op.signals[slot].is_slot()
+                        && op.signals[slot].id() == signal) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if constexpr (requires { op.signal.id(); }) {
+                return projects_transactions(op) && op.signal.id() == signal;
             } else {
                 return false;
             }

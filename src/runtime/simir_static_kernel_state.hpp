@@ -1578,6 +1578,12 @@ private:
     /// process (Member::driver), found by SubprogramId << 32 | ProcessId.
     std::vector<std::uint8_t> subprogram_drives_;
     std::unordered_map<std::uint64_t, std::uint32_t> driving_members_;
+    /// Per program, the slots its assignments make later transactions on
+    /// (a delay, rejection, transport or waveform; directly or through an
+    /// invocation passing the slot on; REPLAN R3 step 4d-2): its invoking
+    /// process's driver of the actual may hold pending transactions
+    /// (member_projects).
+    std::vector<std::vector<std::uint32_t>> subprogram_projected_slots_;
     std::vector<std::vector<std::pair<RegisterId, std::uint32_t>>>
         subprogram_interface_widths_;
     /// Each program's container registers as an activation starts: the
@@ -1672,7 +1678,7 @@ private:
     /// false when an actual's kernel slot differs from the representative's
     /// in what compiled code bakes (the activation runs generically).
     bool bind_activation(const Member& caller, std::uint32_t caller_pc,
-        const InvokeSubprogram& operation, Member& callee);
+        const InvokeSubprogram& operation, std::uint32_t callee);
     /// Makes `member` (a program's, its operations copied) a contextual
     /// program's: chooses representatives from `sites` (invocations as
     /// (member, position)) and names them in place of its slots.

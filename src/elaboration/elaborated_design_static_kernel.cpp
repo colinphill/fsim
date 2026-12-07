@@ -1076,15 +1076,18 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                                           || std::is_same_v<T, SignalLastActive>) {
                                           return nullptr;
                                       } else if constexpr (std::is_same_v<T, WriteProjected>
-                                          || std::is_same_v<T, WriteProjectedSlice>) {
-                                          // A zero-delay inertial
-                                          // assignment (step 4d): the
-                                          // invoking process's driver of
-                                          // the actual (StaticKernel::
-                                          // projected_write).
-                                          return value.delay == 0U && value.rejection == 0U
-                                                  && value.mode == ProjectedDelayMode::inertial
-                                              ? nullptr : "contextual_write";
+                                          || std::is_same_v<T, WriteProjectedSlice>
+                                          || std::is_same_v<T, WriteProjectedDynamicSlice>
+                                          || std::is_same_v<T, WriteProjectedWaveform>
+                                          || std::is_same_v<T, WriteProjectedWaveformSlice>
+                                          || std::is_same_v<T,
+                                              WriteProjectedWaveformDynamicSlice>) {
+                                          // An assignment (step 4d, any
+                                          // delay mechanism and waveform
+                                          // 4d-2): it edits the invoking
+                                          // process's driver of the actual
+                                          // (StaticKernel::projected_write).
+                                          return nullptr;
                                       }
                                       return "contextual_signal";
                                   }
