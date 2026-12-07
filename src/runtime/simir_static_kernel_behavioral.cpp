@@ -2251,12 +2251,16 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             if (subprogram_container_defaults_.size() < impl_.subprograms.size()) {
                 subprogram_container_defaults_.resize(impl_.subprograms.size());
             }
+            // Once per program: a driving program has a member per
+            // invoking process (step 4d), all with the program's registers.
             auto& defaults = subprogram_container_defaults_[id];
-            const auto types = process_layout_detail::ProcessLayoutAccess::view(
-                program.container_register_types());
-            defaults.reserve(types.size());
-            for (const auto& type : types) {
-                defaults.push_back(impl_.default_container_register(type));
+            if (defaults.empty()) {
+                const auto types = process_layout_detail::ProcessLayoutAccess::view(
+                    program.container_register_types());
+                defaults.reserve(types.size());
+                for (const auto& type : types) {
+                    defaults.push_back(impl_.default_container_register(type));
+                }
             }
             member.dynamic_containers = defaults;
         }
@@ -2406,20 +2410,32 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
 {
     // The body's call stack becomes the loaded activation's.
     spill_resident_stack(static_cast<std::uint32_t>(&member - members_.data()));
+    // Element by element into the member's own storage: code of an
+    // activation the load interrupts (native or threaded code on the host
+    // stack that called into the kernel, resume_parked_activation) holds
+    // the addresses of these buffers, and the outer activation's state
+    // comes back into them when the loaded one parks or returns.
+    const auto load = [](auto& into, auto& from) {
+        if (into.size() == from.size()) {
+            std::ranges::move(from, into.begin());
+        } else {
+            into = std::move(from);
+        }
+    };
     if (member.compiled) {
         auto& body = *member.compiled;
         std::ranges::copy(state.registers, body.registers.begin());
-        body.wide_registers = std::move(state.wide);
+        load(body.wide_registers, state.wide);
         std::ranges::copy(state.call_entries, body.call_entries.entries);
         std::ranges::copy(state.frame_entries, body.frame_entries.entries);
     }
-    member.registers = std::move(state.reference);
-    member.strings = std::move(state.strings);
-    member.dynamic_containers = std::move(state.containers);
+    load(member.registers, state.reference);
+    load(member.strings, state.strings);
+    load(member.dynamic_containers, state.containers);
     member.generic_mode = state.generic_mode;
     if (!member.contextual_representatives.empty()) {
-        member.bound_signals = std::move(state.bound_signals);
-        member.bound_slots = std::move(state.bound_slots);
+        load(member.bound_signals, state.bound_signals);
+        load(member.bound_slots, state.bound_slots);
         install_native_binding(member);
     }
 }

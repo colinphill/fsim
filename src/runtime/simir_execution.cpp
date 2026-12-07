@@ -564,9 +564,13 @@ void Interpreter::Impl::invoke_subprogram(
     // The program runs in the process's own loop (Impl::execute) from its
     // first operation, under the process's identity; ReturnSubprogram
     // (return_subprogram) comes back here.
+    // The caller's callable frames stay with its frame: a suspension inside
+    // the program captures the program's own (snapshot_callable_context).
     cold.subprogram_activations.push_back(ProcessColdState::SubprogramActivation {
         std::move(process.frame), cold.invoked_program, process.pc,
-        caller_binding });
+        caller_binding, std::move(cold.callable_frames),
+        std::exchange(cold.callable_frame_storage_bytes, std::size_t { }) });
+    cold.callable_frames.clear();
     cold.signal_binding_base = static_cast<std::uint32_t>(callee_binding);
     process.frame = std::move(frame);
     cold.invoked_program = &callee;
@@ -597,6 +601,11 @@ void Interpreter::Impl::return_subprogram(ProcessState& process)
     cold.signal_binding_base = activation.signal_binding_base;
     const auto callee = std::move(process.frame);
     process.frame = std::move(activation.frame);
+    if (!cold.callable_frames.empty()) {
+        fail(process, "subprogram return inside a callable frame of its program");
+    }
+    cold.callable_frames = std::move(activation.callable_frames);
+    cold.callable_frame_storage_bytes = activation.callable_frame_storage_bytes;
     cold.invoked_program = activation.program;
     process.pc = activation.pc;
     const auto& operations = process.program().operations();

@@ -618,6 +618,11 @@ struct Interpreter::Impl : SchedulerBatchTask {
             const ProcessProgramOverlay* program { };
             InstructionIndex pc { };
             std::uint32_t signal_binding_base { };
+            // The invoking frame's callable frames (its inline callable
+            // contexts, callable_frames below): they describe registers of
+            // `frame`, not of the invoked program's, and come back with it.
+            std::vector<ProcessCallableFrameState> callable_frames;
+            std::size_t callable_frame_storage_bytes { };
         };
         std::vector<SubprogramActivation> subprogram_activations;
         // The signal bindings of the contextual programs the process runs

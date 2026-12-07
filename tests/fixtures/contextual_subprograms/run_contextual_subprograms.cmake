@@ -28,7 +28,10 @@
 # such procedures run natively, eleven and three for the procedures making
 # later transactions on their formals (step 4d-2: delays, transport,
 # rejection, waveforms and dynamic-index elements on the invoking process's
-# waveform; the second run natively),
+# waveform; the second run natively), one for a driving procedure with a
+# container register invoked from two processes (budget 0), one for a
+# shared procedure waiting under a process's own procedure (budget 0) and
+# one for two processes parked in a shared procedure (budget 0, native),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -43,7 +46,7 @@ if(NOT DEFINED FSIM_FIXTURE_DIR OR NOT IS_DIRECTORY "${FSIM_FIXTURE_DIR}")
 endif()
 foreach(variable IN ITEMS FSIM_STATIC_KERNEL FSIM_KERNEL_VERIFY
     FSIM_PROFILE_PHASES FSIM_PROFILE_KERNEL FSIM_VERIFY_ARTIFACT
-    FSIM_SHARED_SUBPROGRAMS FSIM_TRACE)
+    FSIM_SHARED_SUBPROGRAMS FSIM_TRACE FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET)
   unset(ENV{${variable}})
 endforeach()
 
@@ -80,7 +83,9 @@ endfunction()
 # [|the static kernel's profile with sharing ('&' separated texts,
 # FSIM_PROFILE_KERNEL; REPLAN R3 step 4: compiled bodies bound per
 # activation, generic only for actuals stored unlike the representative)
-# [|aot: elaborated ahead of time, so the native units run]].
+# [|flags, '&' separated: aot (elaborated ahead of time, so the native
+# units run), b0 (elaborated with the parameter-unit budget 0: generic
+# bodies, REPLAN R0)]].
 set(cases
   "count_ones|count_ones.vhd|work.tb|--standard,2008|ctx w0=7,ctx w1=1,ctx x2=4,ctx x=3,ctx y=7,ctx z=2|2|10"
   "native_vector|native_vector.vhd|work.tb|--standard,2008|ctx u=3,ctx x=3,ctx y=7|2|10"
@@ -101,6 +106,9 @@ set(cases
   "kernel_writes_native|kernel_writes_native.vhd|work.tb|--standard,2008|ctx sv=15992,ctx sx=101949000,ctx sy=201899|2|10|contextual_activations=300000 contextual_generic=0&native_units=5|aot"
   "kernel_writes_delayed|kernel_writes_delayed.vhd|work.tb|--standard,2008|ctx c=6,ctx ea=10,ctx eb=10,ctx ec=3,ctx eg=1,ctx er=4,ctx g=1,ctx r=2,ctx va=11111111,ctx vb=11110100|11|10|contextual_activations=37 contextual_generic=0"
   "kernel_writes_delayed_native|kernel_writes_delayed_native.vhd|work.tb|--standard,2008|ctx sv=14000,ctx sx=101949000,ctx sy=136863375|3|10|contextual_activations=300000 contextual_generic=0&native_units=6|aot"
+  "kernel_write_containers|kernel_write_containers.vhd|work.tb|--standard,2008|ctx x=11000011,ctx y=01111110|1|10|contextual_activations=4 contextual_generic=0|b0"
+  "callable_frame_invoke|callable_frame_invoke.vhd|work.tb|--standard,2008|ctx t=56,ctx total=78|1|10|contextual_activations=3 contextual_generic=0|b0"
+  "kernel_parked_strings|kernel_parked_strings.vhd|work.tb|--standard,2008|ctx t1=790400,ctx t2=742800|1|10|contextual_activations=700 contextual_generic=0|aot&b0"
   "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=10,ctx b0=1,ctx bl=01,ctx fl=10|2|10|contextual_activations=3 contextual_generic=0"
   "kernel_waits|kernel_waits.vhd|work.tb|--standard,2008|ctx pa=4000,ctx pb=3000,ctx px=2000,ctx pxt=20000,ctx th=2499,ctx tm=2501|4|10|contextual_activations=4 contextual_generic=0"
   "timed_wait_part|timed_wait_part.vhd|work.tb|--standard,2008|ctx n=50,ctx t10=50,ctx t11=57,ctx t12=60,ctx t1=7,ctx t2=10,ctx t3=17,ctx t4=20,ctx t5=27,ctx t6=30,ctx t7=37,ctx t8=40,ctx t9=47|0|10"
@@ -124,10 +132,17 @@ foreach(entry IN LISTS cases)
     list(GET parts 7 kernel_counts)
     string(REPLACE "&" ";" kernel_counts "${kernel_counts}")
   endif()
+  set(budget_zero OFF)
   if(part_count GREATER 8)
-    list(GET parts 8 aot)
-    if(aot STREQUAL "aot")
+    list(GET parts 8 flags)
+    string(REPLACE "&" ";" flags "${flags}")
+    list(FIND flags aot aot_at)
+    if(NOT aot_at EQUAL -1)
       set(elaborate_mode)
+    endif()
+    list(FIND flags b0 budget_at)
+    if(NOT budget_at EQUAL -1)
+      set(budget_zero ON)
     endif()
   endif()
   if(options STREQUAL "-")
@@ -143,7 +158,11 @@ foreach(entry IN LISTS cases)
   foreach(share IN ITEMS 0 1)
     set(ENV{FSIM_SHARED_SUBPROGRAMS} ${share})
     set(ENV{FSIM_TRACE} hir-frames)
+    if(budget_zero)
+      set(ENV{FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET} 0)
+    endif()
     run_fsim_step("${case_dir}" elaborate elaborate -q ${top} ${elaborate_mode})
+    unset(ENV{FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET})
     unset(ENV{FSIM_TRACE})
     unset(ENV{FSIM_SHARED_SUBPROGRAMS})
     if(share)

@@ -3493,14 +3493,17 @@ tests/fixtures/compliance/vhdl_user_function_standard_type_name_20261126.vhd
 tests/fixtures/compliance/vhdl_user_integer_physical_signed_20261126.vhd
 tests/fixtures/compliance/vhdl_user_resolved_port_driver_initial_20261127.vhd
 tests/fixtures/compliance/vhdl_wait_on_stored_names_20261128.vhd
+tests/fixtures/contextual_subprograms/callable_frame_invoke.vhd
 tests/fixtures/contextual_subprograms/const_ref.sv
 tests/fixtures/contextual_subprograms/count_ones.vhd
 tests/fixtures/contextual_subprograms/element_last_value.vhd
 tests/fixtures/contextual_subprograms/kernel_attributes.vhd
 tests/fixtures/contextual_subprograms/kernel_attributes_native.vhd
 tests/fixtures/contextual_subprograms/kernel_native.vhd
+tests/fixtures/contextual_subprograms/kernel_parked_strings.vhd
 tests/fixtures/contextual_subprograms/kernel_reads.vhd
 tests/fixtures/contextual_subprograms/kernel_waits.vhd
+tests/fixtures/contextual_subprograms/kernel_write_containers.vhd
 tests/fixtures/contextual_subprograms/kernel_write_drivers.vhd
 tests/fixtures/contextual_subprograms/kernel_writes.vhd
 tests/fixtures/contextual_subprograms/kernel_writes_delayed.vhd
