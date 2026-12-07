@@ -7,6 +7,7 @@
 #include "hierarchy_builder_internal.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
+#include "../runtime/simir_operation_list_sharing.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -131,14 +133,33 @@ bool elaboration_program_memoizable(const runtime::simir::Process& process)
         trace_evaluation("memo", "string registers");
         return false;
     }
-    if (!process_operations_shareable(process)) {
-        trace_evaluation("memo", "operations without a structural comparison");
+    // Its operations compare structurally, invocations of the design's
+    // shared subprogram programs included (REPLAN R4: the memo compares the
+    // programs it reaches by id, their signals by the renamed sequence).
+    using operation_list_detail::ShareAccess;
+    if (const auto refused = std::ranges::find_if(process.operations,
+            [](const Operation& operation) {
+                return !ShareAccess::comparable_operation(operation);
+            });
+        refused != process.operations.end()) {
+        if (elaboration_detail::trace_lowering_failures()) {
+            visit_operation([](const auto& value) {
+                trace_evaluation("memo",
+                    std::string { "operation without a structural comparison " }
+                        + typeid(value).name());
+            }, *refused);
+        }
         return false;
     }
     if (std::ranges::any_of(process.operations,
             [](const Operation& operation) {
+                const auto* const invoke
+                    = operation_get_if<InvokeSubprogram>(&operation);
+                // A program bound to container objects reads them, which
+                // the memo does not compare (REPLAN R4 protected methods).
                 return operation_get_if<ReadContainerObject>(&operation)
                     != nullptr
+                    || (invoke != nullptr && !invoke->containers.empty())
                     || operation_get_if<CodeCoverageHit>(&operation) != nullptr
                     || operation_get_if<CodeCoverageToggle>(&operation)
                         != nullptr
@@ -548,9 +569,11 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
                 }
                 // The signal sequences match, so equal operations name the
                 // same signals.
+                // Both lists are comparable (elaboration_program_memoizable).
                 auto candidate = compacted;
-                if (runtime::simir::share_process_operations(
-                        entry.program, candidate, named)) {
+                if (runtime::simir::process_program_detail::share_operations(
+                        runtime::simir::ProcessProgramView { entry.program },
+                        candidate, named, nullptr, true)) {
                     if (entry.failure) {
                         trace_evaluation("memo", "an earlier run's failure");
                         throw std::runtime_error { *entry.failure };

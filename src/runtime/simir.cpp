@@ -747,9 +747,30 @@ OperationList::signal_remap() const noexcept
 bool operation_list_detail::ShareAccess::shareable(
     const OperationList& operations)
 {
-    return std::ranges::all_of(
-        operations,
-        [](const Operation& operation) {
+    return std::ranges::all_of(operations, &shareable_operation);
+}
+
+bool operation_list_detail::ShareAccess::comparable(
+    const OperationList& operations)
+{
+    return std::ranges::all_of(operations, &comparable_operation);
+}
+
+bool operation_list_detail::ShareAccess::comparable_operation(
+    const Operation& operation)
+{
+    // An invocation names a design subprogram program by its id (one
+    // program per id) and binds its slots to operands compared as the
+    // process's own; a return has no operands.
+    return shareable_operation(operation)
+        || operation_holds<InvokeSubprogram>(operation)
+        || operation_holds<ReturnSubprogram>(operation);
+}
+
+bool operation_list_detail::ShareAccess::shareable_operation(
+    const Operation& operation)
+{
+    return [&] {
             bool shareable = false;
             visit_operation(
                 [&](const auto& value) {
@@ -800,7 +821,7 @@ bool operation_list_detail::ShareAccess::shareable(
                 },
                 operation);
             return shareable;
-        });
+        }();
 }
 
 std::vector<OperationList::size_type>
@@ -1228,6 +1249,29 @@ bool operation_list_detail::ShareAccess::share_impl(
                         && left.target == right->target
                         && left.source == right->source
                         && left.offset == right->offset;
+                } else if constexpr (std::is_same_v<Type, InvokeSubprogram>) {
+                    // Only lists ShareAccess::comparable admits hold one.
+                    compatible = left.callee == right->callee
+                        && left.copies == right->copies
+                        && left.containers == right->containers
+                        && left.windows == right->windows
+                        && left.signals.size() == right->signals.size();
+                    for (std::size_t operand = 0U;
+                         compatible && operand < left.signals.size();
+                         ++operand) {
+                        const auto own = left.signals[operand];
+                        const auto other = right->signals[operand];
+                        compatible = own.is_slot() || other.is_slot()
+                            ? own == other
+                            : map_signal(own.id(), other.id());
+                    }
+                    if (compatible && !(left.signals == right->signals)) {
+                        operation_overrides.push_back(
+                            { static_cast<InstructionIndex>(index),
+                                candidate_view[index] });
+                    }
+                } else if constexpr (
+                    std::is_same_v<Type, ReturnSubprogram>) {
                 } else if constexpr (std::is_same_v<Type, Return>) {
                     compatible = left.stack.pointer == right->stack.pointer
                         && left.stack.entries == right->stack.entries

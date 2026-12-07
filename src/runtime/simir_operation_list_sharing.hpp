@@ -18,6 +18,13 @@ namespace operation_list_detail {
 /// operation alternative and stores hierarchy-specific differences sparsely.
 struct ShareAccess {
     [[nodiscard]] static bool shareable(const OperationList& operations);
+    [[nodiscard]] static bool shareable_operation(const Operation& operation);
+    /// shareable, or also invocations of design subprogram programs and
+    /// their returns: lists share() can compare (with `shareable_checked`)
+    /// though the process sharing that shareable() gates does not take them
+    /// (the elaboration-time evaluation memo does).
+    [[nodiscard]] static bool comparable(const OperationList& operations);
+    [[nodiscard]] static bool comparable_operation(const Operation& operation);
     /// `shareable_checked`: both lists are known to be shareable.
     [[nodiscard]] static bool share(
         const OperationList& representative,
