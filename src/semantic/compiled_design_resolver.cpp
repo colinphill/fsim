@@ -4864,6 +4864,66 @@ bool CompiledDesignResolver::vhdl_subtype_iteration_independent(
             });
 }
 
+// (Declared in vhdl_subtype_marks.hpp; every field it reads is compared by
+// SubtypeIndication::operator==.)
+std::size_t vhdl::subtype_indication_hash(const vhdl::SubtypeIndication& input)
+{
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    const auto mix = [&hash](const std::uint64_t value) {
+        hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+    };
+    const auto mix_optional = [&](const auto& value) {
+        if (value) {
+            mix(1U);
+            mix(static_cast<std::uint64_t>(*value));
+        } else {
+            mix(0U);
+        }
+    };
+    const auto mix_range = [&](const vhdl::RangeConstraint& range) {
+        mix(static_cast<std::uint64_t>(range.kind));
+        mix_optional(range.left);
+        mix_optional(range.right);
+        mix(range.left_expression ? range.left_expression->value() + 1ULL : 0U);
+        mix(range.right_expression ? range.right_expression->value() + 1ULL : 0U);
+        mix((range.descending ? 1U : 0U) | (range.null ? 2U : 0U)
+            | (range.direction_from_bounds ? 4U : 0U));
+        mix(range.source.value());
+    };
+    const auto self = [&](const auto& recurse,
+                          const vhdl::SubtypeIndication& value) -> void {
+        mix(std::hash<std::string_view> { }(value.type_mark.spelling));
+        mix(value.type_mark.target.value());
+        mix(value.type_mark.source.value());
+        mix(static_cast<std::uint64_t>(value.domain));
+        mix_optional(value.executable_width);
+        mix(static_cast<std::uint64_t>(value.builtin_type));
+        mix(static_cast<std::uint64_t>(value.provided_type));
+        mix((value.signed_value ? 1U : 0U) | (value.unconstrained ? 2U : 0U));
+        mix(value.integer_storage_width);
+        mix(value.constraints.size());
+        for (const auto& range : value.constraints) {
+            mix_range(range);
+        }
+        mix(value.element_constraints.size());
+        for (const auto& element : value.element_constraints) {
+            mix(element.path.size());
+            for (const auto& part : element.path) {
+                mix(std::hash<std::string_view> { }(part));
+            }
+            for (const auto& range : element.constraints) {
+                mix_range(range);
+            }
+        }
+        mix(value.unspecified_components.size());
+        for (const auto& component : value.unspecified_components) {
+            recurse(recurse, component);
+        }
+    };
+    self(self, input);
+    return static_cast<std::size_t>(hash);
+}
+
 std::optional<vhdl::SubtypeIndication>
 CompiledDesignResolver::effective_vhdl_subtype(
     const vhdl::SubtypeIndication& input, const ScopeId use_scope) const
@@ -4914,9 +4974,8 @@ CompiledDesignResolver::effective_vhdl_subtype(
     if (!resolutions_memoizable()) {
         return stamped(compute_effective_vhdl_subtype(input, use_scope));
     }
-    auto key = std::hash<std::string_view> { }(input.type_mark.spelling);
+    auto key = vhdl::subtype_indication_hash(input);
     key = key * 31U + use_scope.value();
-    key = key * 31U + input.type_mark.target.value();
     auto* const family = effective_->iteration_family_memo();
     auto& memo = family != nullptr
             && vhdl_subtype_iteration_independent(input, use_scope, *family)

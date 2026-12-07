@@ -619,13 +619,11 @@ private:
         const semantic::ScopeId scope) const
     {
         const auto use_scope = scope.valid() ? scope : specialization_.scope();
-        auto hash = std::hash<std::string_view> { }(subtype.type_mark.spelling);
-        for (const std::size_t part : { std::size_t { use_scope.value() },
-                 std::size_t { subtype.type_mark.target.value() },
-                 subtype.constraints.size(),
-                 subtype.element_constraints.size() }) {
-            hash ^= part + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
-        }
+        // (The whole indication's hash: instances' constraints differ in
+        // their expressions, so a mark's hash alone made long buckets.)
+        auto hash = semantic::vhdl::subtype_indication_hash(subtype);
+        hash ^= std::size_t { use_scope.value() } + 0x9e3779b97f4a7c15ULL
+            + (hash << 6U) + (hash >> 2U);
         auto& bucket = specialized_subtypes_[hash];
         for (const auto& entry : bucket) {
             if (entry.scope == use_scope && entry.subtype == subtype) {

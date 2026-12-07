@@ -70,6 +70,10 @@
 # parameterized compilation-unit class (one per method and specialization,
 # 8.25; key part 34), two for package tasks without timing controls called
 # from three processes (13.3),
+# one for a procedure driving its signal formal, called by a process that
+# also writes that signal and another before the call: the process has one
+# driver of it (IEEE 1076-2008 14.7.2; a second, idle one would resolve
+# '1' with '0' to 'X'; values: nvc 1.23.1 and Vivado xsim 2025.2.1),
 # nine (six at budget 0) package programs for procedures and functions that
 # reach themselves through other programs (IEEE 1076-2008 4.2.1: ping and
 # pong, one using a LINE, lowered once in line and again as one recursive
@@ -173,6 +177,7 @@ set(cases
   "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
   "interface_methods|interface_methods.sv|work.top|-|ctx s=4989,ctx w=7|4|42"
   "recursive_programs|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|9|34"
+  "repeated_drivers|repeated_drivers.vhd|work.top|--standard,2008|ctx s=3,ctx u=3|1|10"
   "recursive_programs_b0|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|6|34|container_slot_activations=3&deopts=0|b0"
   "specialized_class_methods|specialized_class_methods.sv|work.top|-|ctx r1=1118,ctx r2=480|10|34"
   "timing_free_tasks|timing_free_tasks.sv|work.top|-|ctx r1=8483,ctx r2=242,ctx r3=1121|2|34"

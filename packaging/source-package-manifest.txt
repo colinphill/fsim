@@ -3525,6 +3525,7 @@ tests/fixtures/contextual_subprograms/protected_formals.vhd
 tests/fixtures/contextual_subprograms/protected_slots.vhd
 tests/fixtures/contextual_subprograms/recursive_programs.vhd
 tests/fixtures/contextual_subprograms/ref_write.sv
+tests/fixtures/contextual_subprograms/repeated_drivers.vhd
 tests/fixtures/contextual_subprograms/run_contextual_subprograms.cmake
 tests/fixtures/contextual_subprograms/shared_random.sv
 tests/fixtures/contextual_subprograms/signal_parts.vhd

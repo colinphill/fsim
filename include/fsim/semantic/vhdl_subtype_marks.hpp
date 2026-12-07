@@ -6,11 +6,21 @@
 #include "fsim/support/vhdl_standard_declaration.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace fsim::semantic::vhdl {
+
+/// A hash of what tells two subtype indications apart, consistent with
+/// SubtypeIndication::operator== (it reads only fields that compares): the
+/// key of memos that then compare whole indications, so a bucket holds
+/// equal-hash entries only, not every indication of one type mark
+/// (CompiledDesignResolver::effective_vhdl_subtype, the elaboration type
+/// validator).
+[[nodiscard]] std::size_t subtype_indication_hash(
+    const SubtypeIndication& subtype);
 
 // Subtype indications and type marks the compiler builds itself (a result
 // subtype, an element or index subtype, the subtype of a synthesized
