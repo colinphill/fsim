@@ -1059,10 +1059,10 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                               if constexpr (std::is_same_v<Field,
                                                 ::fsim::runtime::simir::SignalRef>) {
                                   // A contextual program's slot (REPLAN R3
-                                  // step 4): a current-value read (4a) or a
-                                  // history attribute (4b), bound per
-                                  // activation (StaticKernel::
-                                  // bind_activation).
+                                  // step 4): a current-value read (4a), a
+                                  // history attribute (4b) or an
+                                  // assignment (4d), bound per activation
+                                  // (StaticKernel::bind_activation).
                                   if (value.signal.is_slot()) {
                                       if constexpr (std::is_same_v<T, ReadSignal>) {
                                           return value.kind == SignalReadKind::current
@@ -1075,6 +1075,16 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                                           || std::is_same_v<T, SignalLastEvent>
                                           || std::is_same_v<T, SignalLastActive>) {
                                           return nullptr;
+                                      } else if constexpr (std::is_same_v<T, WriteProjected>
+                                          || std::is_same_v<T, WriteProjectedSlice>) {
+                                          // A zero-delay inertial
+                                          // assignment (step 4d): the
+                                          // invoking process's driver of
+                                          // the actual (StaticKernel::
+                                          // projected_write).
+                                          return value.delay == 0U && value.rejection == 0U
+                                                  && value.mode == ProjectedDelayMode::inertial
+                                              ? nullptr : "contextual_write";
                                       }
                                       return "contextual_signal";
                                   }

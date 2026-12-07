@@ -1199,6 +1199,8 @@ kernel.impl	nettype_pending_	S	empty or false at every save point: the save audi
 kernel.impl	nettype_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue against a parallel batch
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
+kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)
+kernel.impl	driving_members_	D	static: the member of each driving program per invoking process, from the plan (REPLAN R3 step 4d)
 kernel.impl	subprogram_interface_widths_	D	static: interface register widths of each shared program, from the plan
 kernel.impl	subprogram_container_defaults_	D	static: default container values of each shared program, from the artifact types
 kernel.impl	subprogram_returned_	W	set on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included (Activation::restore): false at rest
@@ -1297,6 +1299,9 @@ kernel.member	slot_actuals	D	static member structure from the artifact (add_subp
 kernel.member	contextual_derived	D	static member structure from the artifact (rewrite_last_value_reads: derived table entries per queried slot and selection)
 kernel.member	attribute_derived	D	static member structure from the artifact (rewrite_last_value_reads)
 kernel.member	wait_slots	D	static member structure from the artifact (contextual_member: the slots a program's waits name, REPLAN R3 step 4c)
+kernel.member	write_slots	D	static member structure from the artifact (contextual_member: the slots a program's signal assignments target, REPLAN R3 step 4d)
+kernel.member	written_slots	D	static member structure from the artifact (contextual_member: the slots any assignment targets, REPLAN R3 step 4d)
+kernel.member	driver	D	static member structure from the plan (the scheduled member of a driving program member's process, REPLAN R3 step 4d)
 kernel.member	invoke_slots	D	static member structure from the artifact (contextual_member)
 kernel.member	contextual_compilable	D	static member structure from the artifact (contextual_member)
 kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest

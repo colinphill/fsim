@@ -846,6 +846,16 @@ private:
         /// by position (REPLAN R3 step 4c): the thread waits on the
         /// activation's actuals.
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> wait_slots;
+        /// The slot a signal assignment targets, by position (REPLAN R3
+        /// step 4d), and the slots any assignment targets, ascending: the
+        /// assignment drives the activation's actual.
+        std::unordered_map<std::uint32_t, std::uint32_t> write_slots;
+        std::vector<std::uint32_t> written_slots;
+        /// A program that drives signals (step 4d) runs as one member per
+        /// invoking process, whose drivers its assignments edit (IEEE
+        /// 1076-2008 10.5.2.1: a procedure executes in its caller's
+        /// process): the scheduled member of that process, else no_slot.
+        std::uint32_t driver { static_kernel_detail::no_slot };
         /// The running activation's actual per slot, and per slot its
         /// kernel slot's arena offset and index.
         std::vector<SignalId> bound_signals;
@@ -1563,6 +1573,11 @@ private:
     /// its interface registers the invocations copy (SubprogramCopy::width,
     /// 0 when they differ or one is unknown).
     std::vector<std::uint32_t> subprogram_members_;
+    /// Per program, 1 when it drives signals (a signal assignment, or an
+    /// invocation of such a program): it runs as one member per invoking
+    /// process (Member::driver), found by SubprogramId << 32 | ProcessId.
+    std::vector<std::uint8_t> subprogram_drives_;
+    std::unordered_map<std::uint64_t, std::uint32_t> driving_members_;
     std::vector<std::vector<std::pair<RegisterId, std::uint32_t>>>
         subprogram_interface_widths_;
     /// Each program's container registers as an activation starts: the

@@ -53,6 +53,19 @@ ValueKind register_kind(const MemberState& member, const RegisterId reg)
                                               : ValueKind::logic4;
 }
 
+/// A signal assignment's operation type (REPLAN R3 step 4d): a signal
+/// operation that is no read, attribute, force or release.
+template <typename T>
+constexpr bool signal_assignment_operation
+    = operation_group_contains_v<T, SignalOperationGroup>
+    && !std::is_same_v<T, ReadSignal> && !std::is_same_v<T, SignalEvent>
+    && !std::is_same_v<T, SignalLastValue> && !std::is_same_v<T, SignalLastEvent>
+    && !std::is_same_v<T, SignalActive> && !std::is_same_v<T, SignalLastActive>
+    && !std::is_same_v<T, SignalDriving> && !std::is_same_v<T, SignalDrivingValue>
+    && !std::is_same_v<T, ReadSimulationTime> && !std::is_same_v<T, VitalDelay>
+    && !std::is_same_v<T, EventArrayElement> && !std::is_same_v<T, ForceSignalSlice>
+    && !std::is_same_v<T, ReleaseSignalSlice>;
+
 /// An operation's type name without its namespaces, for verify messages.
 std::string operation_type_name(const Operation& operation)
 {
@@ -2022,8 +2035,59 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     subprogram_members_.assign(count, no_slot);
     subprogram_interface_widths_.assign(count, { });
+    // The programs that drive signals (REPLAN R3 step 4d): a signal
+    // assignment, or an invocation of such a program, to a fixed point.
+    // Each runs as one member per invoking process, whose drivers its
+    // assignments are (IEEE 1076-2008 10.5.2.1, 14.7.2).
+    subprogram_drives_.assign(count, 0U);
+    driving_members_.clear();
+    {
+        std::vector<std::vector<SubprogramId>> invokers(count);
+        std::vector<SubprogramId> pending;
+        for (SubprogramId id = 0U; id < count; ++id) {
+            if (!impl_.subprograms[id]) {
+                continue;
+            }
+            const auto& listed = impl_.subprograms[id]->operations;
+            Operation expanded;
+            for (std::size_t at = 0U; at < listed.size(); ++at) {
+                const bool drives = visit_operation([&](const auto& op) -> bool {
+                    using T = std::decay_t<decltype(op)>;
+                    if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                        if (op.callee < count) {
+                            invokers[op.callee].push_back(id);
+                        }
+                        return false;
+                    } else if constexpr (signal_assignment_operation<T>
+                        && requires { op.signal.is_slot(); }) {
+                        // A slot's: the invoking process's driver of the
+                        // actual. (A design signal's is a VHDL shared
+                        // variable's blocking write, no driver.)
+                        return op.signal.is_slot();
+                    } else {
+                        return false;
+                    }
+                }, listed.expanded_ref(at, expanded));
+                if (drives && subprogram_drives_[id] == 0U) {
+                    subprogram_drives_[id] = 1U;
+                    pending.push_back(id);
+                }
+            }
+        }
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            for (const auto invoker : invokers[id]) {
+                if (subprogram_drives_[invoker] == 0U) {
+                    subprogram_drives_[invoker] = 1U;
+                    pending.push_back(invoker);
+                }
+            }
+        }
+    }
     std::vector<std::uint8_t> queued(count, 0U);
-    // (program, the first member invoking it), in the order found.
+    // (program, the first member invoking it), in the order found; a
+    // driving program's once per invoking process.
     std::vector<std::pair<SubprogramId, std::uint32_t>> work;
     // A contextual program's invocations found so far: (member, position).
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> sites(count);
@@ -2047,7 +2111,13 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                     widths.emplace_back(copy.callee, copy.width);
                 }
             }
-            if (queued[invoke->callee] == 0U) {
+            if (subprogram_drives_[invoke->callee] != 0U) {
+                const auto key = (std::uint64_t { invoke->callee } << 32U)
+                    | members_[index].process;
+                if (driving_members_.emplace(key, no_slot).second) {
+                    work.emplace_back(invoke->callee, index);
+                }
+            } else if (queued[invoke->callee] == 0U) {
                 queued[invoke->callee] = 1U;
                 work.emplace_back(invoke->callee, index);
             }
@@ -2068,6 +2138,11 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         Member member;
         member.process = calling.process;
         member.subprogram = id;
+        if (subprogram_drives_[id] != 0U) {
+            // The invoking process's scheduled member, whose drivers the
+            // program's assignments edit.
+            member.driver = invoker < scheduled ? invoker : calling.driver;
+        }
         member.kind = StaticKernelMemberKind::behavioral;
         member.vhdl = calling.vhdl;
         member.vhdl_2019 = calling.vhdl_2019;
@@ -2117,7 +2192,12 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                 + std::to_string(id));
         }
         const auto index = static_cast<std::uint32_t>(members_.size());
-        subprogram_members_[id] = index;
+        if (subprogram_members_[id] == no_slot) {
+            subprogram_members_[id] = index;
+        }
+        if (subprogram_drives_[id] != 0U) {
+            driving_members_[(std::uint64_t { id } << 32U) | member.process] = index;
+        }
         members_.push_back(std::move(member));
         note(index);
     }
@@ -2125,11 +2205,12 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     // caller passes on its own slots' actuals), to a fixed point.
     for (bool changed = true; changed;) {
         changed = false;
-        for (SubprogramId id = 0U; id < count; ++id) {
-            if (subprogram_members_[id] == no_slot || sites[id].empty()) {
+        for (auto instance = scheduled; instance < members_.size(); ++instance) {
+            auto& callee = members_[instance];
+            const auto id = callee.subprogram;
+            if (sites[id].empty()) {
                 continue;
             }
-            auto& callee = members_[subprogram_members_[id]];
             const auto slots = callee.contextual_representatives.size();
             callee.slot_actuals.resize(slots);
             for (const auto& [index, at] : sites[id]) {
@@ -2318,6 +2399,11 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
         if (invoke.signals.size() != slots) {
             continue;
         }
+        // A driving program's member stands in its own process's actuals
+        // (step 4d): a resolved one's source is that process's.
+        if (member.driver != no_slot && members_[index].process != member.process) {
+            continue;
+        }
         std::vector<SignalId> candidate;
         std::unordered_set<std::uint32_t> used;
         bool fits = true;
@@ -2400,6 +2486,25 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             }
             continue;
         }
+        // A signal assignment to a slot drives the activation's actual
+        // (step 4d): the invoking process's driver (Member::driver).
+        if (const auto slot = visit_operation([&](auto& op) -> std::uint32_t {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (signal_assignment_operation<T>
+                    && requires { op.signal.is_slot(); }) {
+                    if (op.signal.is_slot()) {
+                        return stand_in(op.signal);
+                    }
+                }
+                return no_slot;
+            }, operation);
+            slot != no_slot) {
+            member.write_slots.emplace(at, slot);
+            if (std::ranges::find(member.written_slots, slot) == member.written_slots.end()) {
+                member.written_slots.push_back(slot);
+            }
+            continue;
+        }
         if (auto* wait = operation_get_if<WaitOn>(&operation)) {
             // A wait on slots waits on the activation's actuals (step 4c).
             std::vector<std::uint32_t> through(wait->signals.size(), no_slot);
@@ -2418,7 +2523,7 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
         }
         // The elaboration hands the kernel no other slot operation
         // (static_kernel_subprogram_check: current-value reads, 4a,
-        // attributes, 4b).
+        // attributes, 4b, waits, 4c, assignments, 4d).
         visit_operation([&](const auto& op) {
             if constexpr (requires { op.signal; }) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>,
@@ -2431,6 +2536,7 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             }
         }, operation);
     }
+    std::ranges::sort(member.written_slots);
     member.bound_signals = chosen;
     member.bound_slots.assign(2U * chosen.size(), no_slot);
     for (std::size_t slot = 0U; slot < chosen.size(); ++slot) {
@@ -2575,6 +2681,23 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
         callee.bound_slots[2U * slot] = bound.offset;
         callee.bound_slots[2U * slot + 1U] = kernel_slot;
     }
+    // A slot an assignment drives (step 4d): compiled code stores to the
+    // actual's slot as a plain update, so the invoking process's driver of
+    // it must have no projected transactions (member_projects); a resolved
+    // actual takes the representative's source in generated code, so it is
+    // the representative (the invoking process's own first site).
+    for (const auto slot : callee.written_slots) {
+        if (!compiled || slot >= slots) {
+            break;
+        }
+        const auto actual = callee.bound_signals[slot];
+        const auto kernel_slot = slot_of_signal_[actual];
+        if ((slots_[kernel_slot].resolved
+                && kernel_slot != slot_of_signal_[callee.contextual_representatives[slot]])
+            || (callee.driver != no_slot && member_projects(callee.driver, actual))) {
+            compiled = false;
+        }
+    }
     // The derived entries (step 4b): the actual's history for each query.
     const auto derived_count = callee.contextual_derived.size();
     callee.bound_signals.resize(slots + derived_count, no_signal_binding);
@@ -2715,9 +2838,19 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         fail(caller_index, pc, "subprogram calls nest deeper than "
             + std::to_string(maximum_depth) + " activations");
     }
-    const auto callee_index = subprogram_members_[operation.callee];
-    auto& callee = members_[callee_index];
     auto& caller = members_[caller_index];
+    auto callee_index = subprogram_members_[operation.callee];
+    if (subprogram_drives_[operation.callee] != 0U) {
+        // A driving program's member for the invoking process (step 4d).
+        const auto found = driving_members_.find(
+            (std::uint64_t { operation.callee } << 32U) | caller.process);
+        if (found == driving_members_.end() || found->second == no_slot) {
+            fail(caller_index, pc,
+                "invoked subprogram program has no member for the invoking process");
+        }
+        callee_index = found->second;
+    }
+    auto& callee = members_[callee_index];
     const auto copy_failure = [&](const SubprogramCopy& copy) {
         fail(caller_index, pc, copy.kind == SubprogramRegisterKind::string
                 ? "subprogram copy names an invalid string register"
@@ -9527,6 +9660,15 @@ void Interpreter::Impl::StaticKernel::projected_operation(
             }
         }
     }, members_[member_index].operations()[pc]);
+    // An assignment to a contextual program's slot drives the activation's
+    // actual (REPLAN R3 step 4d).
+    if (const auto& member = members_[member_index]; !member.write_slots.empty()) {
+        if (const auto found = member.write_slots.find(pc);
+            found != member.write_slots.end()
+            && found->second < member.bound_signals.size()) {
+            signal = member.bound_signals[found->second];
+        }
+    }
     projected_write(member_index, pc, signal, elements, offset, rejection, mode);
 }
 
@@ -9587,9 +9729,13 @@ void Interpreter::Impl::StaticKernel::projected_write(
             rejection, mode);
         return;
     }
+    // A driving program's assignment edits its invoking process's driver
+    // (step 4d), which may have pending transactions of the process's own.
+    const auto driver = members_[member_index].driver;
     if (elements.size() == 1U && elements.front().delay == 0U && rejection == 0U
         && mode == ProjectedDelayMode::inertial && elements.front().null == 0U
-        && !member_projects(member_index, signal)) {
+        && !member_projects(member_index, signal)
+        && (driver == no_slot || !member_projects(driver, signal))) {
         // A single zero-delay inertial element of a driver that never has
         // pending transactions: applied in the round's update phase
         // (commit_round).
@@ -9665,13 +9811,17 @@ void Interpreter::Impl::StaticKernel::projected_edit(
                 "simulation time overflow while scheduling projected waveform");
         }
     }
-    const auto key = (std::uint64_t { member_index } << 32U) | slot_index;
+    // The driver's waveform: a driving program's assignment edits its
+    // invoking process's (step 4d).
+    const auto driver = members_[member_index].driver != no_slot
+        ? members_[member_index].driver : member_index;
+    const auto key = (std::uint64_t { driver } << 32U) | slot_index;
     auto found = projected_site_of_.find(key);
     if (found == projected_site_of_.end()) {
         found = projected_site_of_.emplace(key,
             static_cast<std::uint32_t>(projected_sites_.size())).first;
         auto& made = projected_sites_.emplace_back();
-        made.member = member_index;
+        made.member = driver;
         made.slot = slot_index;
         made.bits.resize(slot.width);
     }
