@@ -2373,6 +2373,18 @@ private:
                  std::string>,
         std::vector<std::size_t>>
         concurrent_process_template_index_;
+    // The owner unit's signals of one occurrence by the declaration that
+    // binds each (collect_formals in lower_cached_vhdl_occurrence): built
+    // once per (occurrence, unit) instead of once per statement, whose
+    // exact entry rebinds only the owner signals it names. Signals two
+    // declarations bind are `shared` (an entry naming one is refused).
+    struct OwnerSignalDeclarations {
+        std::optional<OccurrenceId> occurrence;
+        std::uint32_t unit { };
+        std::unordered_map<SignalId, semantic::DeclarationId> declarations;
+        std::unordered_set<SignalId> shared;
+    };
+    OwnerSignalDeclarations owner_signal_declarations_;
 
     struct SystemVerilogConcurrentProcessTemplate {
         std::string language_standard;
@@ -3679,7 +3691,12 @@ private:
     // VHDL validation depends only on the unit, its entity and the
     // specialization actuals. Combinations that validated without any
     // diagnostic skip validation when another instance repeats them.
+    // Value actuals that differ only in their association's source span and
+    // expression are the same here (the identity encodes the value; each
+    // instance's association has its own ids). Hashed by unit, entity,
+    // declarations and the actuals' declarations, identities and forms.
     struct CleanVhdlValidation {
+        std::uint32_t unit { };
         const semantic::vhdl::Unit* entity { };
         std::vector<semantic::SpecializedHirActualIdentity> actuals;
         // Type validation alone (interface step) or the full declaration set.
@@ -3693,7 +3710,7 @@ private:
         const semantic::vhdl::Unit* entity,
         const std::vector<semantic::SpecializedHirActualIdentity>& actuals,
         bool declarations);
-    std::unordered_map<std::uint32_t, std::vector<CleanVhdlValidation>>
+    std::unordered_map<std::size_t, std::vector<CleanVhdlValidation>>
         clean_vhdl_validations_;
     // The package template spec/body diagnostics of
     // validate_compiled_vhdl_subprograms, which no instance changes.

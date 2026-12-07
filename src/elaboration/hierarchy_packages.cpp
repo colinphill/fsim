@@ -33526,17 +33526,65 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
     };
 }
 
+namespace {
+
+// Validation reads the specialized unit, not the association: a value
+// actual's identity encodes its value (SpecializedHirActualForm::value), so
+// two that differ only in their association's source span and expression
+// validate alike.
+[[nodiscard]] bool same_validation_actual(
+    const semantic::SpecializedHirActualIdentity& left,
+    const semantic::SpecializedHirActualIdentity& right)
+{
+    if (left == right) {
+        return true;
+    }
+    if (left.form != semantic::SpecializedHirActualForm::value
+        || right.form != semantic::SpecializedHirActualForm::value
+        || left.declaration != right.declaration
+        || left.identity != right.identity) {
+        return false;
+    }
+    auto relaxed = left;
+    relaxed.source = right.source;
+    relaxed.actual_expression = right.actual_expression;
+    return relaxed == right;
+}
+
+[[nodiscard]] std::size_t clean_vhdl_validation_key(
+    const semantic::UnitId unit, const semantic::vhdl::Unit* const entity,
+    const std::vector<semantic::SpecializedHirActualIdentity>& actuals,
+    const bool declarations)
+{
+    std::size_t hash = unit.value();
+    const auto mix = [&hash](const std::size_t value) {
+        hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+    };
+    mix(entity != nullptr ? std::size_t { entity->id.value() } + 1U : 0U);
+    mix(declarations ? 1U : 0U);
+    for (const auto& actual : actuals) {
+        mix(actual.declaration.value());
+        mix(std::hash<std::string> { }(actual.identity));
+        mix(static_cast<std::size_t>(actual.form));
+    }
+    return hash;
+}
+
+} // namespace
+
 bool HierarchyBuilder::clean_vhdl_validation(const semantic::UnitId unit,
     const semantic::vhdl::Unit* const entity,
     const std::vector<semantic::SpecializedHirActualIdentity>& actuals,
     const bool declarations) const
 {
-    const auto found = clean_vhdl_validations_.find(unit.value());
+    const auto found = clean_vhdl_validations_.find(
+        clean_vhdl_validation_key(unit, entity, actuals, declarations));
     return found != clean_vhdl_validations_.end()
         && std::ranges::any_of(found->second, [&](const auto& clean) {
-               return clean.entity == entity
+               return clean.unit == unit.value() && clean.entity == entity
                    && clean.declarations == declarations
-                   && clean.actuals == actuals;
+                   && std::ranges::equal(clean.actuals, actuals,
+                       same_validation_actual);
            });
 }
 
@@ -33546,8 +33594,10 @@ void HierarchyBuilder::record_clean_vhdl_validation(
     const std::vector<semantic::SpecializedHirActualIdentity>& actuals,
     const bool declarations)
 {
-    clean_vhdl_validations_[unit.value()].push_back(
-        CleanVhdlValidation { entity, actuals, declarations });
+    clean_vhdl_validations_[clean_vhdl_validation_key(
+                                unit, entity, actuals, declarations)]
+        .push_back(CleanVhdlValidation {
+            unit.value(), entity, actuals, declarations });
 }
 
 std::vector<const semantic::vhdl::Unit*>

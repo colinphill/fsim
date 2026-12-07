@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -1838,14 +1839,72 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 }
             }
         }
-        // An exact replay also rebinds the owning unit's own signals.
-        for (const auto declaration_id : exact
-                 ? std::span<const semantic::DeclarationId> {
-                       owner.declarations }
-                 : std::span<const semantic::DeclarationId> { }) {
-            if (appended_declarations.insert(declaration_id).second
-                && !append_signal_binding(declaration_id)) {
-                return false;
+        // An exact replay also rebinds the owning unit's own signals that
+        // the statement names (its operands, sensitivity and drivers); the
+        // check below refuses an entry naming any other signal.
+        if (exact) {
+            auto& owned = owner_signal_declarations_;
+            const auto occurrence = lowerer.occurrence();
+            if (!occurrence || owned.occurrence != occurrence
+                || owned.unit != owner.id.value()) {
+                owned.occurrence = occurrence;
+                owned.unit = owner.id.value();
+                owned.declarations.clear();
+                owned.shared.clear();
+                for (const auto declaration_id : owner.declarations) {
+                    const auto declaration
+                        = specialized.find_declaration(declaration_id);
+                    if (!declaration || declaration->vhdl == nullptr
+                        || (declaration->vhdl->form
+                                != semantic::vhdl::DeclarationForm::port
+                            && declaration->vhdl->form
+                                != semantic::vhdl::DeclarationForm::signal)) {
+                        continue;
+                    }
+                    const auto signal
+                        = lowerer.hir_concurrent_port_signal(declaration_id);
+                    if (signal
+                        && !owned.declarations.try_emplace(
+                               *signal, declaration_id).second) {
+                        owned.shared.insert(*signal);
+                    }
+                }
+                if (!occurrence) {
+                    // No identity to keep it under: this statement only.
+                    owned.occurrence.reset();
+                    owned.unit = std::numeric_limits<std::uint32_t>::max();
+                }
+            }
+            std::set<SignalId> named;
+            const auto name = [&](SignalId& signal) {
+                named.insert(signal);
+                return true;
+            };
+            for (std::size_t index = 0; index < lowered->operations.size();
+                 ++index) {
+                auto operation = lowered->operations.expanded(index);
+                static_cast<void>(
+                    remap_operation_signals(operation, name, std::nullopt));
+            }
+            for (const auto& sensitivity : lowered->static_sensitivity) {
+                named.insert(sensitivity.signal);
+            }
+            for (const auto& driver : lowered->driver_regions) {
+                named.insert(driver.signal);
+            }
+            for (const auto signal : named) {
+                if (formal_signals.contains(signal)) {
+                    continue;
+                }
+                if (owned.shared.contains(signal)) {
+                    return false;
+                }
+                const auto found = owned.declarations.find(signal);
+                if (found != owned.declarations.end()
+                    && appended_declarations.insert(found->second).second
+                    && !append_signal_binding(found->second)) {
+                    return false;
+                }
             }
         }
         if (formals.empty()) {

@@ -30842,10 +30842,14 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
 
 void Lowerer::materialize_hir_procedural_continuous_assignments()
 {
-    if (specialized_hir_unit_ == nullptr) {
+    if (specialized_hir_unit_ == nullptr
+        || std::ranges::none_of(procedural_continuous_assignments_,
+            [](const auto& assignment) { return assignment.valid; })) {
         return;
     }
-    auto extended_signals = signals_;
+    // This scope's bindings, under which the assignments' activity signals
+    // are added (insertion only, as into a copy).
+    SignalBindings extended_signals { &signals_ };
     for (const auto& assignment : procedural_continuous_assignments_) {
         if (assignment.valid) {
             extended_signals.emplace(
