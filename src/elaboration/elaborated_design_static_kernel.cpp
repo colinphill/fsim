@@ -1096,13 +1096,6 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                               }
                           }
                           return !self(self, value.callee, vhdl) ? "callee" : nullptr;
-                      } else if constexpr (std::is_same_v<T, WaitOn>) {
-                          // A wait on a contextual program's slot waits on
-                          // the activation's actual (REPLAN R3 step 4c, not
-                          // yet in the kernel): the reference runs it.
-                          return std::ranges::any_of(value.signals,
-                                     [](const auto ref) { return ref.is_slot(); })
-                              ? "contextual_wait" : nullptr;
                       } else {
                           return nullptr;
                       }

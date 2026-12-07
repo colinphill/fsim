@@ -1749,12 +1749,26 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
     add_subprogram_members(keep_names);
     // A program's wait (gate BF P1) waits on its signals as a thread of
     // the invoking member does.
+    // A wait on a contextual program's slot waits on every actual the slot
+    // may bind (REPLAN R3 step 4c).
     for (auto index = scheduled_members; index < members_.size(); ++index) {
-        for (const auto& operation : members_[index].operations()) {
-            if (const auto* wait = operation_get_if<WaitOn>(&operation)) {
-                for (std::size_t entry = 0U; entry < wait->signals.size(); ++entry) {
-                    waitable(wait->signals[entry].id(), wait->edges.empty()
-                        ? EdgeKind::any : wait->edges[entry]);
+        const auto& member = members_[index];
+        const auto& operations = member.operations();
+        for (std::uint32_t at = 0U; at < operations.size(); ++at) {
+            const auto* wait = operation_get_if<WaitOn>(&operations[at]);
+            if (wait == nullptr) {
+                continue;
+            }
+            const auto slots = member.wait_slots.find(at);
+            for (std::size_t entry = 0U; entry < wait->signals.size(); ++entry) {
+                const auto edge = wait->edges.empty() ? EdgeKind::any : wait->edges[entry];
+                waitable(wait->signals[entry].id(), edge);
+                const auto slot = slots != member.wait_slots.end()
+                    ? slots->second[entry] : no_slot;
+                if (slot != no_slot && slot < member.slot_actuals.size()) {
+                    for (const auto actual : member.slot_actuals[slot]) {
+                        waitable(actual, edge);
+                    }
                 }
             }
         }

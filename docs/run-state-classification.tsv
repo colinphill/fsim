@@ -816,7 +816,7 @@ kernel.impl	armed_timer_	D	derived: the kernel.timer doorbell is not saved; rear
 kernel.impl	vhdl_ready_threads_	P	kernel dynamic state (S5)
 kernel.impl	vhdl_ready_threads_spare_	W	allocator cache or spare buffer: holds capacity, never run state
 kernel.impl	vhdl_timers_	P	kernel dynamic state (S5)
-kernel.impl	armed_vhdl_timer_	D	derived: the kernel.vhdl_timer doorbell is not saved; rearm() arms it for the earliest saved VHDL timer (S5)
+kernel.impl	armed_vhdl_timers_	D	derived: the kernel.vhdl_timer doorbells are not saved; rearm() arms one for the earliest saved VHDL timer (S5)
 kernel.impl	vhdl_timers_released_	P	kernel dynamic state (S5)
 kernel.impl	vhdl_threads_	Cfg	kernel mode from the artifact or command line
 kernel.impl	behavioral_	Cfg	kernel mode from the artifact or command line
@@ -1296,6 +1296,7 @@ kernel.member	attribute_slots	D	static member structure from the artifact (conte
 kernel.member	slot_actuals	D	static member structure from the artifact (add_subprogram_members: every actual a slot may bind)
 kernel.member	contextual_derived	D	static member structure from the artifact (rewrite_last_value_reads: derived table entries per queried slot and selection)
 kernel.member	attribute_derived	D	static member structure from the artifact (rewrite_last_value_reads)
+kernel.member	wait_slots	D	static member structure from the artifact (contextual_member: the slots a program's waits name, REPLAN R3 step 4c)
 kernel.member	invoke_slots	D	static member structure from the artifact (contextual_member)
 kernel.member	contextual_compilable	D	static member structure from the artifact (contextual_member)
 kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest

@@ -18,7 +18,9 @@
 # activation (REPLAN R3 step 4a), one for the program run natively
 # (step 4a-2), six for the programs querying their formals' signal
 # attributes and one for such a program run natively (step 4b), two for
-# the 'LAST_VALUE of indexed and sliced formals,
+# the 'LAST_VALUE of indexed and sliced formals, four for the programs
+# waiting on their formals in the kernel (step 4c), none for a process's
+# timed wait on a record element,
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -87,6 +89,8 @@ set(cases
   "kernel_attributes|kernel_attributes.vhd|work.tb|--standard,2008|ctx ac=2,ctx ad=1,ctx ea=3,ctx eb=3,ctx la=1,ctx lb=1,ctx ta=6,ctx tb=5,ctx tc=6,ctx td=8,ctx xa=13,ctx xb=01|6|10|contextual_activations=65 contextual_generic=0"
   "kernel_attributes_native|kernel_attributes_native.vhd|work.tb|--standard,2008|ctx sa=169115800,ctx sa=169160000,ctx sb=171515400,ctx sb=171560000,ctx sc=84479920,ctx sc=84480000|1|10|contextual_activations=720120 contextual_generic=0&native_units=4|aot"
   "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=10,ctx b0=1,ctx bl=01,ctx fl=10|2|10|contextual_activations=3 contextual_generic=0"
+  "kernel_waits|kernel_waits.vhd|work.tb|--standard,2008|ctx pa=4000,ctx pb=3000,ctx px=2000,ctx pxt=20000,ctx th=2499,ctx tm=2501|4|10|contextual_activations=4 contextual_generic=0"
+  "timed_wait_part|timed_wait_part.vhd|work.tb|--standard,2008|ctx n=50,ctx t10=50,ctx t11=57,ctx t12=60,ctx t1=7,ctx t2=10,ctx t3=17,ctx t4=20,ctx t5=27,ctx t6=30,ctx t7=37,ctx t8=40,ctx t9=47|0|10"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

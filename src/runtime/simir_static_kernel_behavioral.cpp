@@ -2400,12 +2400,21 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             }
             continue;
         }
-        if (const auto* wait = operation_get_if<WaitOn>(&operation);
-            wait != nullptr
-            && std::ranges::any_of(wait->signals,
-                [](const SignalRef ref) { return ref.is_slot(); })) {
-            throw std::invalid_argument(
-                "static kernel contextual program waits on a slot");
+        if (auto* wait = operation_get_if<WaitOn>(&operation)) {
+            // A wait on slots waits on the activation's actuals (step 4c).
+            std::vector<std::uint32_t> through(wait->signals.size(), no_slot);
+            bool any = false;
+            for (std::size_t entry = 0U; entry < wait->signals.size(); ++entry) {
+                auto& ref = wait->signals[entry];
+                if (ref.is_slot()) {
+                    through[entry] = stand_in(ref);
+                    any = true;
+                }
+            }
+            if (any) {
+                member.wait_slots.emplace(at, std::move(through));
+            }
+            continue;
         }
         // The elaboration hands the kernel no other slot operation
         // (static_kernel_subprogram_check: current-value reads, 4a,
@@ -6186,8 +6195,14 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
             suspend_point = true;
             auto& entries = wait_entries_;
             entries.clear();
+            // A contextual program's wait on a slot waits on the
+            // activation's actual (REPLAN R3 step 4c).
+            const auto slots = member.wait_slots.find(pc);
             for (std::size_t entry = 0U; entry < op.signals.size(); ++entry) {
-                entries.push_back({ op.signals[entry].id(),
+                const auto slot = slots != member.wait_slots.end()
+                    ? slots->second[entry] : no_slot;
+                entries.push_back({ slot != no_slot && slot < member.bound_signals.size()
+                        ? member.bound_signals[slot] : op.signals[entry].id(),
                     op.edges.empty() ? EdgeKind::any : op.edges[entry] });
             }
             wait_on(index, entries);
@@ -9102,12 +9117,15 @@ void Interpreter::Impl::StaticKernel::arm_vhdl_timer()
         return;
     }
     // A task already pending at this time, or at an earlier one (which
-    // re-arms when it runs), covers the timer.
-    if (armed_vhdl_timer_ && *armed_vhdl_timer_ <= time
-        && *armed_vhdl_timer_ > impl_.scheduler.now()) {
+    // re-arms when it runs), covers the timer. A later pending task stays
+    // scheduled: its time is not armed again (a second task at one time
+    // would begin a second update cycle there, after the first one's
+    // projected transactions were stamped; IEEE 1076-2019 16.2.4).
+    if (const auto pending = armed_vhdl_timers_.upper_bound(impl_.scheduler.now());
+        pending != armed_vhdl_timers_.end() && *pending <= time) {
         return;
     }
-    armed_vhdl_timer_ = time;
+    armed_vhdl_timers_.insert(time);
     struct KernelVhdlTimerTask {
         Interpreter::Impl* owner { };
         SimulationTick time { };
@@ -9132,9 +9150,7 @@ void Interpreter::Impl::StaticKernel::arm_vhdl_timer()
 
 void Interpreter::Impl::StaticKernel::vhdl_timer_due(const SimulationTick time)
 {
-    if (armed_vhdl_timer_ && *armed_vhdl_timer_ == time) {
-        armed_vhdl_timer_.reset();
-    }
+    armed_vhdl_timers_.erase(time);
     vhdl_timers_released_ = true;
     // The update phase of a new time begins a cycle: events and transactions
     // of the cycles before it are past (IEEE 1076-2019 16.2.4).

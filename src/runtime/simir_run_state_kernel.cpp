@@ -770,7 +770,7 @@ void Kernel::rearm_run_state()
     // kernel armed (the scheduler discarded them), then arm them again for the
     // saved timers and flags.
     armed_timer_.reset();
-    armed_vhdl_timer_.reset();
+    armed_vhdl_timers_.clear();
     armed_hosted_timer_.reset();
     hosted_region_bell_.fill(false);
     const bool vhdl_round = std::exchange(vhdl_round_deferred_, false);

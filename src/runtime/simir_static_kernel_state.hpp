@@ -842,6 +842,10 @@ private:
         std::vector<ContextualDerived> contextual_derived;
         /// The derived entry of each attribute query, by position.
         std::unordered_map<std::uint32_t, std::uint32_t> attribute_derived;
+        /// The slot each entry of a wait names (no_slot: a design signal),
+        /// by position (REPLAN R3 step 4c): the thread waits on the
+        /// activation's actuals.
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> wait_slots;
         /// The running activation's actual per slot, and per slot its
         /// kernel slot's arena offset and index.
         std::vector<SignalId> bound_signals;
@@ -3591,12 +3595,14 @@ private:
     /// VHDL behavioral threads (IEEE 1076-2019 14.7.5.3): threads ready to
     /// run in the next VHDL round; their timers, which expire in the update
     /// phase of their time and resume the process in the following delta;
-    /// the wake time of the update-phase task that releases them; and
+    /// the wake times of the update-phase tasks that release them (every
+    /// task scheduled and not yet run: one per time, so an update phase
+    /// begins one cycle, 16.2.4); and
     /// whether that task has run (collect_timers then takes the due timers).
     std::vector<std::uint32_t> vhdl_ready_threads_;
     std::vector<std::uint32_t> vhdl_ready_threads_spare_;
     std::priority_queue<Timer, std::vector<Timer>, std::greater<>> vhdl_timers_;
-    std::optional<SimulationTick> armed_vhdl_timer_;
+    std::set<SimulationTick> armed_vhdl_timers_;
     bool vhdl_timers_released_ { };
     /// Some member is a VHDL behavioral member: kernel-owned time is off
     /// (a VHDL time step is a sequence of host deltas).
