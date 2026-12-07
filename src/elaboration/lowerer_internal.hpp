@@ -9507,6 +9507,10 @@ private:
             std::vector<std::pair<std::uint32_t, ContainerRegisterId>> shaped;
             std::vector<std::pair<std::uint32_t, HirVhdlStringFormalBounds>>
                 string_bounds;
+            // A LINE variable's designated object's bounds and access
+            // value (hir_vhdl_line_bounds_), by its string register.
+            std::vector<std::pair<StringRegisterId, HirVhdlStringFormalBounds>>
+                line_bounds;
         };
         std::vector<std::size_t> ancestors;
         std::vector<Level> levels;

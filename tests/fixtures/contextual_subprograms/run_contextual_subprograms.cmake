@@ -52,6 +52,12 @@
 # declarations' initializers before and after a later string variable and
 # from its statements (windows: the enclosing declarations preceding the
 # nested body only, IEEE 1076-2008 12.2, 12.3; six window bindings),
+# nine for subprograms nested in protected methods and in a procedure
+# with an inout LINE formal (the object's private variables, and a private
+# protected object, through the nested program's own frame and container
+# slots and the method's registers through windows, 5.6.2; a LINE variable
+# or formal with its bounds and access value as windows, 16.4; 46 window
+# bindings),
 # three for the methods of a compilation-unit class called from three
 # instances (the object handle an argument; key part 34; values: Vivado
 # xsim 2025.2.1),
@@ -143,6 +149,7 @@ set(cases
   "protected_formals_b0|protected_formals.vhd|work.protected_formals|--standard,2008|ctx 1h=1,ctx 1k=4,ctx 1m=1222,ctx 2h=0,ctx 2k=3,ctx 2m=111,ctx 3h=4,ctx 3k=9,ctx 3m=122334445,ctx b1=9,ctx b2=6,ctx g1=2,ctx g2=1,ctx mh=3,ctx mk=5,ctx mm=12334|5|15|container_slot_activations=82|b0"
   "nested_static_link|nested_static_link.vhd|work.nested_static_link|--standard,2008|ctx p1depth=60,ctx p1inner=34,ctx p1outer=15,ctx p1reca=6,ctx p1recb=15,ctx p1sum=15,ctx p1text=994,ctx p1total=15,ctx p2depth=10,ctx p2inner=52,ctx p2outer=23,ctx p2reca=10,ctx p2recb=35,ctx p2sum=35,ctx p2text=1014,ctx p2total=35|6|40|window_activations=38&deopts=0|b0"
   "nested_window_order|nested_window_order.vhd|work.nested_window_order|--standard,2008|ctx p1code=419,ctx p1total=297,ctx p2code=419,ctx p2total=291|1|40|window_activations=6&deopts=0|b0"
+  "nested_protected_method|nested_protected_method.vhd|work.nested_protected_method|--standard,2008|ctx a2total=689,ctx adesc=11241,ctx aspread=55,ctx atotal=256,ctx bdesc=9738,ctx bspread=0,ctx btotal=57,ctx owner1=102,ctx owner2=334,ctx pair=13143,ctx stepv=31108|9|40|window_activations=46&deopts=0|b0"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"

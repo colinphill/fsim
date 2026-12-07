@@ -534,6 +534,15 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
     };
     // The subprogram body nested in the current ancestor: the frame's own,
     // then each ancestor's for the one enclosing it.
+    // The nested frame's object members, by declaration and by storage.
+    std::unordered_map<std::uint32_t, ContainerObjectId> nested_members;
+    std::unordered_set<ContainerObjectId> nested_storages;
+    nested_members.reserve(frame.vhdl_protected_members.size());
+    nested_storages.reserve(frame.vhdl_protected_members.size());
+    for (const auto& member : frame.vhdl_protected_members) {
+        nested_members.try_emplace(member.declaration.value(), member.storage);
+        nested_storages.insert(member.storage);
+    }
     auto inner = frame.declaration;
     for (const auto index : plan.ancestors) {
         const auto& ancestor = hir_callable_frames_[index];
@@ -547,9 +556,36 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
         if (!ancestor.signal_formals.empty()) {
             return refuse("signal formal");
         }
-        if (!ancestor.vhdl_protected_members.empty()
-            || !ancestor.vhdl_protected_formals.empty()
-            || ancestor.vhdl_protected_receiver || ancestor.class_receiver
+        // A subprogram nested in a protected method names the private
+        // variables of the object the method runs on (IEEE 1076-2008 5.6.2)
+        // through its own frame's members: the program's container slots,
+        // bound per invocation to the enclosing method program's own
+        // (InvokeSubprogram operands, lower_hir_shared_subprogram). Every
+        // storage the ancestor names must be one the nested frame names.
+        for (const auto& member : ancestor.vhdl_protected_members) {
+            if (!nested_storages.contains(member.storage)) {
+                return refuse("receiver members");
+            }
+        }
+        // A protected object the ancestor names by a declaration is one the
+        // nested frame names too, with the same anchor: a protected-type
+        // formal both frames bind, or a private variable of a protected type
+        // in the object's body (a member of the nested frame's object, which
+        // its body names through its own frame when it loads the object's
+        // members, 5.6.2); the nested program reaches it through its own
+        // frame.
+        for (const auto& [declaration, anchor] : ancestor.vhdl_protected_formals) {
+            const auto own = frame.vhdl_protected_formals.find(declaration);
+            const bool bound = own != frame.vhdl_protected_formals.end()
+                && own->second == anchor;
+            const auto found = nested_members.find(declaration);
+            const bool member = found != nested_members.end()
+                && found->second == anchor;
+            if (!bound && !member) {
+                return refuse("receiver protected object");
+            }
+        }
+        if (ancestor.vhdl_protected_receiver || ancestor.class_receiver
             || ancestor.callee_unit != nullptr
             || !ancestor.interface_receiver.empty()) {
             return refuse("receiver");
@@ -605,8 +641,13 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
             if (!visible(key)) {
                 continue;
             }
-            if (hir_vhdl_line_bounds_.contains(reg)) {
-                return refuse("line");
+            // A LINE variable (IEEE 1076-2008 16.4): the STRING it
+            // designates, that object's bounds and the access value are
+            // window registers too (DEALLOCATE and WRITE in the nested
+            // body change the enclosing activation's LINE, 5.4.3).
+            if (const auto line = hir_vhdl_line_bounds_.find(reg);
+                line != hir_vhdl_line_bounds_.end()) {
+                level.line_bounds.emplace_back(reg, line->second);
             }
             level.strings.emplace_back(key, reg);
         }
@@ -618,10 +659,8 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
             }
             level.shaped.emplace_back(key, local.container);
         }
+        // A LINE formal's access value is a window as its bounds are.
         for (const auto& [key, bounds] : ancestor.vhdl_string_formal_bounds) {
-            if (bounds.handle) {
-                return refuse("line formal");
-            }
             level.string_bounds.emplace_back(key, bounds);
         }
         std::ranges::sort(level.packed);
@@ -641,6 +680,18 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
         for (const auto& [key, bounds] : level.string_bounds) {
             add_window(SubprogramRegisterKind::packed, bounds.left);
             add_window(SubprogramRegisterKind::packed, bounds.descending);
+            if (bounds.handle) {
+                add_window(SubprogramRegisterKind::packed, *bounds.handle);
+            }
+        }
+        std::ranges::sort(level.line_bounds, { },
+            [](const auto& entry) { return entry.first; });
+        for (const auto& [reg, bounds] : level.line_bounds) {
+            add_window(SubprogramRegisterKind::packed, bounds.left);
+            add_window(SubprogramRegisterKind::packed, bounds.descending);
+            if (bounds.handle) {
+                add_window(SubprogramRegisterKind::packed, *bounds.handle);
+            }
         }
         plan.levels.push_back(std::move(level));
     }
@@ -900,6 +951,19 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
             for (const auto& [declaration, bounds] : entries.string_bounds) {
                 packed_window(level, declaration, 1U, bounds.left);
                 packed_window(level, declaration, 2U, bounds.descending);
+                if (bounds.handle) {
+                    packed_window(level, declaration, 6U, *bounds.handle);
+                }
+            }
+            // A LINE's bounds and access value, by its string's window.
+            for (const auto& [reg, bounds] : entries.line_bounds) {
+                const auto line
+                    = window_index(SubprogramRegisterKind::string, reg);
+                packed_window(level, line, 3U, bounds.left);
+                packed_window(level, line, 4U, bounds.descending);
+                if (bounds.handle) {
+                    packed_window(level, line, 5U, *bounds.handle);
+                }
             }
         }
     }
@@ -1582,6 +1646,24 @@ Lowerer::lower_hir_shared_subprogram(
                 own.left = mapped(SubprogramRegisterKind::packed, bounds.left);
                 own.descending
                     = mapped(SubprogramRegisterKind::packed, bounds.descending);
+                if (bounds.handle) {
+                    own.handle
+                        = mapped(SubprogramRegisterKind::packed, *bounds.handle);
+                }
+            }
+            // The program's LINE windows designate through its own window
+            // registers.
+            for (const auto& [reg, bounds] : entries.line_bounds) {
+                HirVhdlStringFormalBounds own;
+                own.left = mapped(SubprogramRegisterKind::packed, bounds.left);
+                own.descending
+                    = mapped(SubprogramRegisterKind::packed, bounds.descending);
+                if (bounds.handle) {
+                    own.handle
+                        = mapped(SubprogramRegisterKind::packed, *bounds.handle);
+                }
+                child.hir_vhdl_line_bounds_.insert_or_assign(
+                    mapped(SubprogramRegisterKind::string, reg), own);
             }
             // Its interface registers are the enclosing lowering's: none of
             // this program's.
