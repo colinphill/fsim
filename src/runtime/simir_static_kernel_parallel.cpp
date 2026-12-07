@@ -251,6 +251,14 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
         || debug_points_) {
         return;
     }
+    // A contextual program's slots are bound per activation (REPLAN R3
+    // step 4): the plan, which reads members' slot operands, keeps the
+    // serial kernel for now.
+    if (std::ranges::any_of(members_, [](const Member& member) {
+            return !member.contextual_representatives.empty();
+        })) {
+        return;
+    }
     const auto member_count = static_cast<std::uint32_t>(members_.size());
     const auto unit_total = member_count + static_cast<std::uint32_t>(partitions_.size());
     unit_parallel_.assign(unit_total, 0U);

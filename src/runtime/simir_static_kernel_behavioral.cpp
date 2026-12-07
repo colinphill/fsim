@@ -33,6 +33,8 @@
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2023,11 +2025,17 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     std::vector<std::uint8_t> queued(count, 0U);
     // (program, the first member invoking it), in the order found.
     std::vector<std::pair<SubprogramId, std::uint32_t>> work;
+    // A contextual program's invocations found so far: (member, position).
+    std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> sites(count);
     const auto note = [&](const std::uint32_t index) {
-        for (const auto& operation : members_[index].operations()) {
-            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+        const auto& noted = members_[index].operations();
+        for (std::uint32_t at = 0U; at < noted.size(); ++at) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&noted[at]);
             if (invoke == nullptr) {
                 continue;
+            }
+            if (!invoke->signals.empty() && invoke->callee < count) {
+                sites[invoke->callee].emplace_back(index, at);
             }
             if (invoke->callee >= count || !impl_.subprograms[invoke->callee]) {
                 throw std::invalid_argument(
@@ -2072,6 +2080,9 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         member.body_end = static_cast<std::uint32_t>(member.operations().size());
         static_cast<void>(stripped);
         member.body_identity = operations.body_identity();
+        if (!sites[id].empty()) {
+            contextual_member(member, sites[id]);
+        }
         if (const auto& kinds = program.register_value_kinds();
             member.vhdl
             || std::ranges::any_of(kinds, [](const ValueKind kind) {
@@ -2191,6 +2202,8 @@ void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
     state.strings = member.strings;
     state.containers = member.dynamic_containers;
     state.generic_mode = member.generic_mode;
+    state.bound_signals = member.bound_signals;
+    state.bound_slots = member.bound_slots;
 }
 
 void Interpreter::Impl::StaticKernel::load_activation(Member& member,
@@ -2209,6 +2222,223 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
     member.strings = std::move(state.strings);
     member.dynamic_containers = std::move(state.containers);
     member.generic_mode = state.generic_mode;
+    if (!member.contextual_representatives.empty()) {
+        member.bound_signals = std::move(state.bound_signals);
+        member.bound_slots = std::move(state.bound_slots);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& sites)
+{
+    // The program's operands name its slots (SignalRef slots, REPLAN R3):
+    // each invocation binds them to its actuals. The kernel compiles one
+    // body for every binding: the operations name a representative actual
+    // per slot instead, and compiled code takes each slot's location from
+    // the running activation (bind_contextual_fields, bind_activation).
+    auto& operations = member.operations();
+    const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
+    const auto& first = operation_get<InvokeSubprogram>(
+        members_[sites.front().first].operations()[sites.front().second]);
+    const auto slots = first.signals.size();
+    // The design signals the program names itself.
+    std::unordered_set<SignalId> direct;
+    const auto note_ref = [&](const SignalRef ref) {
+        if (!ref.is_slot()) {
+            direct.insert(ref.id());
+        }
+    };
+    for (const auto& operation : operations) {
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            if constexpr (requires { op.signal; }) {
+                using Field = std::decay_t<decltype(op.signal)>;
+                if constexpr (std::is_same_v<Field, SignalRef>) {
+                    note_ref(op.signal);
+                } else if constexpr (std::is_same_v<Field, SignalId>) {
+                    direct.insert(op.signal);
+                }
+            }
+            if constexpr (std::is_same_v<T, InvokeSubprogram>
+                || std::is_same_v<T, WaitOn>) {
+                for (const auto ref : op.signals) {
+                    note_ref(ref);
+                }
+            }
+        }, operation);
+    }
+    // Representatives: one invocation's actuals, each a kernel slot of its
+    // own (no family proxy) the program does not name, so a compiled field
+    // naming one is that slot's operand.
+    std::vector<SignalId> chosen;
+    for (const auto& [index, at] : sites) {
+        const auto& invoke = operation_get<InvokeSubprogram>(
+            members_[index].operations()[at]);
+        if (invoke.signals.size() != slots) {
+            continue;
+        }
+        std::vector<SignalId> candidate;
+        std::unordered_set<std::uint32_t> used;
+        bool fits = true;
+        for (const auto ref : invoke.signals) {
+            const auto signal = ref.is_slot() ? signal_count : ref.id();
+            if (signal >= signal_count || slot_of_signal_[signal] == no_slot
+                || family_of_signal_[signal] != no_slot || direct.contains(signal)
+                || !used.insert(slot_of_signal_[signal]).second) {
+                fits = false;
+                break;
+            }
+            candidate.push_back(signal);
+        }
+        if (fits) {
+            chosen = std::move(candidate);
+            break;
+        }
+    }
+    member.contextual_compilable = !chosen.empty();
+    if (chosen.empty()) {
+        // Every activation runs generically (compile refuses the member):
+        // the first invocation's actuals stand in for plan passes.
+        for (const auto ref : first.signals) {
+            if (ref.is_slot() || ref.id() >= signal_count) {
+                throw std::invalid_argument(
+                    "static kernel contextual invocation names no design signal");
+            }
+            chosen.push_back(ref.id());
+        }
+    }
+    member.contextual_representatives = chosen;
+    member.read_slots.assign(operations.size(), no_slot);
+    const auto stand_in = [&](SignalRef& ref) {
+        const auto slot = ref.slot_index().index;
+        if (slot >= chosen.size()) {
+            throw std::invalid_argument(
+                "static kernel contextual operand names no slot of its program");
+        }
+        ref = SignalRef::direct(chosen[slot]);
+        return slot;
+    };
+    for (std::uint32_t at = 0U; at < operations.size(); ++at) {
+        auto& operation = operations[at];
+        if (auto* read = operation_get_if<ReadSignal>(&operation);
+            read != nullptr && read->signal.is_slot()) {
+            member.read_slots[at] = stand_in(read->signal);
+            continue;
+        }
+        if (auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            std::vector<std::uint32_t> through(invoke->signals.size(), no_slot);
+            bool any = false;
+            for (std::size_t entry = 0U; entry < invoke->signals.size(); ++entry) {
+                auto& ref = invoke->signals[entry];
+                if (ref.is_slot()) {
+                    through[entry] = stand_in(ref);
+                    any = true;
+                }
+            }
+            if (any) {
+                member.invoke_slots.emplace(at, std::move(through));
+            }
+            continue;
+        }
+        // The elaboration hands the kernel no other slot operation
+        // (static_kernel_subprogram_check: current-value reads, 4a).
+        visit_operation([&](const auto& op) {
+            if constexpr (requires { op.signal; }) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>,
+                                  SignalRef>) {
+                    if (op.signal.is_slot()) {
+                        throw std::invalid_argument("static kernel contextual "
+                                                    "program operation is not admitted");
+                    }
+                }
+            }
+        }, operation);
+    }
+    member.bound_signals = chosen;
+    member.bound_slots.assign(2U * chosen.size(), no_slot);
+    for (std::size_t slot = 0U; slot < chosen.size(); ++slot) {
+        if (const auto kernel_slot = slot_of_signal_[chosen[slot]]; kernel_slot != no_slot) {
+            member.bound_slots[2U * slot] = slots_[kernel_slot].offset;
+            member.bound_slots[2U * slot + 1U] = kernel_slot;
+        }
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& member,
+    CompiledBody& body) const
+{
+    std::unordered_map<std::uint32_t, std::uint32_t> slot_of_kernel_slot;
+    std::unordered_map<std::uint32_t, std::uint32_t> slot_of_offset;
+    for (std::uint32_t slot = 0U; slot < member.contextual_representatives.size(); ++slot) {
+        const auto kernel_slot = slot_of_signal_[member.contextual_representatives[slot]];
+        slot_of_kernel_slot.emplace(kernel_slot, slot);
+        slot_of_offset.emplace(slots_[kernel_slot].offset, slot);
+    }
+    body.bound_fields.assign(body.code.size(), 0U);
+    bool any = false;
+    for (std::size_t at = 0U; at < body.code.size(); ++at) {
+        auto& inst = body.code[at];
+        static_kernel_compiled_detail::visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
+            const auto& slots = offset ? slot_of_offset : slot_of_kernel_slot;
+            if (const auto found = slots.find(field); found != slots.end()) {
+                body.bound_fields[at] |= &field == &inst.d ? bound_field_d : bound_field_x;
+                field = found->second;
+                any = true;
+            }
+        });
+    }
+    if (!any) {
+        // (Its slots only reach generic operations and invocations.)
+        body.bound_fields.clear();
+    }
+    return true;
+}
+
+bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
+    const std::uint32_t caller_pc, const InvokeSubprogram& operation, Member& callee)
+{
+    const auto slots = callee.contextual_representatives.size();
+    if (operation.signals.size() != slots) {
+        throw std::invalid_argument(
+            "static kernel invocation binds another number of signal slots");
+    }
+    // A slot of a contextual caller passed on: the caller's actual.
+    const std::vector<std::uint32_t>* through = nullptr;
+    if (const auto found = caller.invoke_slots.find(caller_pc);
+        found != caller.invoke_slots.end()) {
+        through = &found->second;
+    }
+    const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
+    bool compiled = callee.contextual_compilable;
+    callee.bound_signals.resize(slots);
+    callee.bound_slots.assign(2U * slots, no_slot);
+    for (std::size_t slot = 0U; slot < slots; ++slot) {
+        const auto actual = through != nullptr && (*through)[slot] != no_slot
+            ? caller.bound_signals[(*through)[slot]]
+            : operation.signals[slot].id();
+        callee.bound_signals[slot] = actual;
+        // Compiled code reads the actual's kernel slot as it reads the
+        // representative's: the same storage shape.
+        const auto kernel_slot = actual < signal_count ? slot_of_signal_[actual] : no_slot;
+        const auto representative = slot_of_signal_[callee.contextual_representatives[slot]];
+        if (kernel_slot == no_slot || family_of_signal_[actual] != no_slot
+            || representative == no_slot) {
+            compiled = false;
+            continue;
+        }
+        const auto& bound = slots_[kernel_slot];
+        const auto& shape = slots_[representative];
+        if (bound.width != shape.width || bound.words != shape.words
+            || bound.planes != shape.planes || bound.nine() != shape.nine()
+            || bound.resolved != shape.resolved || bound.user != shape.user
+            || bound.silent != shape.silent) {
+            compiled = false;
+            continue;
+        }
+        callee.bound_slots[2U * slot] = bound.offset;
+        callee.bound_slots[2U * slot + 1U] = kernel_slot;
+    }
+    return compiled;
 }
 
 void Interpreter::Impl::StaticKernel::invoke_subprogram(
@@ -2425,6 +2655,19 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     // copies (a deoptimization in an earlier one moved nothing it keeps),
     // its container registers their types' defaults.
     callee.generic_mode = false;
+    // A contextual program's slots: this invocation's actuals (an actual
+    // the compiled body cannot take runs the activation generically).
+    if (!callee.contextual_representatives.empty()) {
+        const bool compiled = bind_activation(caller, pc, operation, callee)
+            && callee.compiled.has_value();
+        if (!compiled) {
+            callee.generic_mode = true;
+        }
+        if (profile_) {
+            ++profile_contextual_activations_;
+            profile_contextual_generic_ += compiled ? 0U : 1U;
+        }
+    }
     if (operation.callee < subprogram_container_defaults_.size()
         && !subprogram_container_defaults_[operation.callee].empty()) {
         callee.dynamic_containers = subprogram_container_defaults_[operation.callee];
@@ -2456,7 +2699,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
             }
         }
     }
-    if (callee.compiled) {
+    if (callee.compiled && !callee.generic_mode) {
         // The actuals in the compiled register file; one it cannot hold
         // exactly (an untracked 'U') runs the activation on the reference
         // registers.

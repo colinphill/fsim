@@ -28,56 +28,6 @@ namespace kw = kernel_word;
 namespace {
 constexpr std::string_view native_magic { "fsim-static-kernel-templates-v8" };
 
-/// The operands build_native binds to slots (bind_slot), in binding order:
-/// the field, and whether it holds the slot's arena offset (else its index;
-/// in a canonical body, the binding).
-template <typename Inst, typename Visit>
-void visit_slot_operands(Inst& inst, Visit&& visit)
-{
-    switch (inst.op) {
-    case KOp::load_slot:
-        visit(inst.x, true);
-        break;
-    case KOp::load_field:
-    case KOp::load_slot9:
-    case KOp::load_field9:
-        visit(inst.x, false);
-        break;
-    case KOp::wide_load:
-        // Sub 3 reads a host signal (bound as load_host's); sub 4 and 5 the
-        // sampled words and rings.
-        if (inst.sub < 3U) {
-            visit(inst.x, false);
-        }
-        break;
-    case KOp::dynamic_extract:
-    case KOp::dynamic_part_select:
-        if (inst.sub == 1U) {
-            visit(inst.x, false);
-        }
-        break;
-    case KOp::store_slot:
-    case KOp::store_slot_nba:
-    case KOp::store_slot_dynamic:
-    case KOp::store_slot_part:
-    case KOp::store_vhdl:
-        visit(inst.d, false);
-        break;
-    case KOp::wide_store:
-        // Sub 3 writes a host signal (bound as store_host's).
-        if (inst.sub != 3U) {
-            visit(inst.d, false);
-        }
-        break;
-    case KOp::wide_move:
-        visit(inst.d, false);
-        visit(inst.x, false);
-        break;
-    default:
-        break;
-    }
-}
-
 /// Whether two instructions of canonical bodies are the same; `shape` leaves
 /// open what units of one shape differ in (constants, field offsets).
 bool same_inst(const KInst& left, const KInst& right, const bool shape)
@@ -1419,7 +1369,10 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         units.push_back({ &partition_state.native, &partition_state.program, false });
     }
     for (auto& member : members_) {
-        if (member.compiled && member.partition == no_slot) {
+        // (A contextual program's body runs on the kernel bytecode, its
+        // slots bound per activation: REPLAN R3 step 4a.)
+        if (member.compiled && member.partition == no_slot
+            && member.compiled->bound_fields.empty()) {
             units.push_back({ &member.native, &*member.compiled, member.vhdl });
         }
     }
@@ -1968,7 +1921,8 @@ void Interpreter::Impl::StaticKernel::respecialize_silent(
         units.push_back(&partition_state.native);
     }
     for (auto& member : members_) {
-        if (member.compiled && member.partition == no_slot) {
+        if (member.compiled && member.partition == no_slot
+            && member.compiled->bound_fields.empty()) {
             units.push_back(&member.native);
         }
     }
@@ -2640,7 +2594,7 @@ void Interpreter::Impl::StaticKernel::graft_rebind_native(
     for (const auto& copy : copies) {
         for (const auto driver : copy.drivers) {
             auto& member = members_[driver];
-            if (!member.compiled) {
+            if (!member.compiled || !member.compiled->bound_fields.empty()) {
                 continue;
             }
             std::unique_ptr<CompiledBody> canonical;

@@ -14,6 +14,8 @@
 # three each for the procedures waiting on their formals (the wait cases also check that
 # a part of a signal is sensitive to its own events only, IEEE 1076-2008 10.2,
 # 11.3),
+# four for the programs the static kernel runs with their slots bound per
+# activation (REPLAN R3 step 4a),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -61,7 +63,10 @@ endfunction()
 
 # Each case: name|source|top|compile options (',' separated, '-' for
 # none)|expected reports (sorted, ',' separated)|shared programs|key part
-# naming the signal actual (10: a VHDL signal formal, 18: a ref signal).
+# naming the signal actual (10: a VHDL signal formal, 18: a ref signal)
+# [|the static kernel's contextual activation counts with sharing
+# (FSIM_PROFILE_KERNEL; REPLAN R3 step 4: compiled bodies bound per
+# activation, generic only for actuals stored unlike the representative)].
 set(cases
   "count_ones|count_ones.vhd|work.tb|--standard,2008|ctx w0=7,ctx w1=1,ctx x2=4,ctx x=3,ctx y=7,ctx z=2|2|10"
   "native_vector|native_vector.vhd|work.tb|--standard,2008|ctx u=3,ctx x=3,ctx y=7|2|10"
@@ -73,6 +78,7 @@ set(cases
   "procedure_wait_on|procedure_wait_on.vhd|work.tb|--standard,2008|ctx o1=7,ctx o2=7,ctx r1=11,ctx s1=0|3|10"
   "wait_on_parts_timed|wait_on_parts_timed.vhd|work.tb|--standard,2008|ctx d2=11,ctx f1=31,ctx f2=5,ctx g2=41,ctx u1=11|3|10"
   "process_all_parts|process_all_parts.vhd|work.tb|--standard,2008|ctx a0=11,ctx a7=00,ctx l0=1,ctx l7=1,ctx w7=1|0|10"
+  "kernel_reads|kernel_reads.vhd|work.tb|--standard,2008|ctx a1=08,ctx a2=41,ctx a3=08,ctx b1=61,ctx b2=44,ctx b3=60,ctx o1=0,ctx o2=96,ctx p1=3,ctx p2=95|4|10|contextual_activations=22 contextual_generic=6"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")
@@ -86,6 +92,11 @@ foreach(entry IN LISTS cases)
   list(GET parts 4 expected)
   list(GET parts 5 program_count)
   list(GET parts 6 key_part)
+  list(LENGTH parts part_count)
+  set(kernel_counts "")
+  if(part_count GREATER 7)
+    list(GET parts 7 kernel_counts)
+  endif()
   if(options STREQUAL "-")
     set(options "")
   else()
@@ -125,6 +136,22 @@ foreach(entry IN LISTS cases)
           "workspace: ${case_dir}")
       endif()
     endforeach()
+    if(share AND NOT kernel_counts STREQUAL "")
+      set(ENV{FSIM_PROFILE_KERNEL} 1)
+      execute_process(
+        COMMAND "${FSIM_EXECUTABLE}" simulate --engine v4
+        WORKING_DIRECTORY "${case_dir}"
+        RESULT_VARIABLE result
+        OUTPUT_VARIABLE stdout
+        ERROR_VARIABLE stderr)
+      unset(ENV{FSIM_PROFILE_KERNEL})
+      string(FIND "${stdout}\n${stderr}" "${kernel_counts}" found)
+      if(NOT result EQUAL 0 OR found EQUAL -1)
+        message(FATAL_ERROR
+          "${case}: kernel counts differ (expected '${kernel_counts}')\n"
+          "${stderr}\nworkspace: ${case_dir}")
+      endif()
+    endif()
   endforeach()
 endforeach()
 

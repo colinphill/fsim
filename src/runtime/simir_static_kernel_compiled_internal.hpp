@@ -832,6 +832,73 @@ inline void operation_registers(const Operation& operation,
     return { value_a & m, value_b & m };
 }
 
+/// The operands build_native binds to slots (bind_slot), in binding order:
+/// the field, and whether it holds the slot's arena offset (else its index;
+/// in a canonical body, the binding; in a contextual program's body, a
+/// bound field's slot k, CompiledBody::bound_fields).
+template <typename Inst, typename Visit>
+inline void visit_slot_operands(Inst& inst, Visit&& visit)
+{
+    switch (inst.op) {
+    case KOp::load_slot:
+        visit(inst.x, true);
+        break;
+    case KOp::load_field:
+    case KOp::load_slot9:
+    case KOp::load_field9:
+        visit(inst.x, false);
+        break;
+    case KOp::wide_load:
+        // Sub 3 reads a host signal (bound as load_host's); sub 4 and 5 the
+        // sampled words and rings.
+        if (inst.sub < 3U) {
+            visit(inst.x, false);
+        }
+        break;
+    case KOp::dynamic_extract:
+    case KOp::dynamic_part_select:
+        if (inst.sub == 1U) {
+            visit(inst.x, false);
+        }
+        break;
+    case KOp::store_slot:
+    case KOp::store_slot_nba:
+    case KOp::store_slot_dynamic:
+    case KOp::store_slot_part:
+    case KOp::store_vhdl:
+        visit(inst.d, false);
+        break;
+    case KOp::wide_store:
+        // Sub 3 writes a host signal (bound as store_host's).
+        if (inst.sub != 3U) {
+            visit(inst.d, false);
+        }
+        break;
+    case KOp::wide_move:
+        visit(inst.d, false);
+        visit(inst.x, false);
+        break;
+    default:
+        break;
+    }
+}
+
+/// `inst` with its bound fields (CompiledBody::bound_fields `mask`) taken
+/// from a contextual activation's table: per slot k, its kernel slot's arena
+/// offset and index (Member::bound_slots).
+[[nodiscard]] inline KInst with_bound_slots(KInst inst, const std::uint8_t mask,
+    const std::uint32_t* slots) noexcept
+{
+    visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
+        const bool bound = &field == &inst.d ? (mask & bound_field_d) != 0U
+                                             : (mask & bound_field_x) != 0U;
+        if (bound) {
+            field = slots[2U * field + (offset ? 0U : 1U)];
+        }
+    });
+    return inst;
+}
+
 /// Instructions whose static bit offset a canonical template may take from a
 /// per-unit binding instead (StaticKernel::build_native, step 2):
 /// load_field (then sub 1, binding y), load_field9 and static store_vhdl

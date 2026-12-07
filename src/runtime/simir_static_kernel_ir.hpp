@@ -1127,6 +1127,11 @@ inline constexpr std::uint32_t reduce_nine_valued = 1U;
 /// when the register has masks (a Logic9 register).
 inline constexpr std::uint32_t wide_unknown_flag = 1U << 31U;
 
+/// CompiledBody::bound_fields bits: the instruction's d, or x, operand is a
+/// contextual program's slot k (visit_slot_operands' fields).
+inline constexpr std::uint8_t bound_field_d = 1U;
+inline constexpr std::uint8_t bound_field_x = 2U;
+
 // Logic9 values in registers. A register holds a Logic4 word (a, b) and, when
 // it may hold 'U' or one of 'H', 'L', 'W' and '-' (a tracked register, or a
 // wide Logic9 register), a mask pair (u, w): u marks the 'U' elements, w the
@@ -1451,6 +1456,11 @@ inline constexpr std::uint32_t no_variable_store = 0xffffffffU;
 
 struct CompiledBody {
     std::vector<KInst> code;
+    /// A contextual program's body (REPLAN R3 step 4): by instruction, the
+    /// slot operands holding a slot k of the program instead of a kernel
+    /// slot (bound_field_d: d, bound_field_x: x); the running activation's
+    /// table gives the location (Member::bound_slots). Empty otherwise.
+    std::vector<std::uint8_t> bound_fields;
     std::vector<kernel_word::Word> registers;
     std::vector<std::uint32_t> register_widths;
     std::vector<DynamicIndex> indices;

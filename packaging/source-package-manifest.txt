@@ -3494,6 +3494,7 @@ tests/fixtures/compliance/vhdl_user_resolved_port_driver_initial_20261127.vhd
 tests/fixtures/compliance/vhdl_wait_on_stored_names_20261128.vhd
 tests/fixtures/contextual_subprograms/const_ref.sv
 tests/fixtures/contextual_subprograms/count_ones.vhd
+tests/fixtures/contextual_subprograms/kernel_reads.vhd
 tests/fixtures/contextual_subprograms/native_vector.vhd
 tests/fixtures/contextual_subprograms/out_formal.vhd
 tests/fixtures/contextual_subprograms/procedure_drivers.vhd

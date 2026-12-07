@@ -147,6 +147,7 @@ void Interpreter::Impl::StaticKernel::execute_body(
     std::uint32_t stored_variable = no_variable_store;
     // The observed kernel dynamic object the last instruction wrote.
     std::uint32_t written_object = no_variable_store;
+    KInst bound_inst;
     try {
     while (pc < size) {
         if (written_object != no_variable_store) [[unlikely]] {
@@ -160,7 +161,15 @@ void Interpreter::Impl::StaticKernel::execute_body(
         if (++steps > run_step_limit && !behavioral) {
             fail_at(pc, "static kernel member did not terminate");
         }
-        const auto& inst = code[pc];
+        // A contextual program's slot operand: the running activation's
+        // actual (REPLAN R3 step 4a).
+        const KInst* fetched = &code[pc];
+        if (!body.bound_fields.empty() && body.bound_fields[pc] != 0U) [[unlikely]] {
+            bound_inst = with_bound_slots(code[pc], body.bound_fields[pc],
+                current->bound_slots.data());
+            fetched = &bound_inst;
+        }
+        const auto& inst = *fetched;
         const auto at = pc;
         executing = at;
         if (variable_hooks_active_ && at < body.variable_stores.size()) [[unlikely]] {

@@ -2928,6 +2928,9 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                       << '\n';
         }
     }
+    std::cerr << "fsim-kernel: contextual_activations="
+              << profile_contextual_activations_ << " contextual_generic="
+              << profile_contextual_generic_ << '\n';
     std::cerr << "fsim-kernel: deopts=" << profile_deopts_
               << " generic_runs=" << profile_generic_runs_
               << " fused_group_runs=" << profile_fused_runs_ << '\n';
@@ -9831,10 +9834,16 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 // 1800-2023 21.2.1.3), whatever the register's kind: the
                 // compiled body's load_host does the same, and case equality
                 // (===) then sees the value an SV process reads.
+                // (A contextual program's slot: the activation's actual,
+                // REPLAN R3 step 4a.)
+                const auto signal = pc < member.read_slots.size()
+                        && member.read_slots[pc] != no_slot
+                    ? member.bound_signals[member.read_slots[pc]]
+                    : op.signal.id();
                 reg(op.destination, pc) = Impl::coerce_value_kind(
-                    read_signal(op.signal.id()),
-                    !member.vhdl && !owned(op.signal.id()) ? ValueKind::logic4
-                                                      : kind_of(op.destination));
+                    read_signal(signal),
+                    !member.vhdl && !owned(signal) ? ValueKind::logic4
+                                                   : kind_of(op.destination));
             } else if constexpr (std::is_same_v<T, UnaryNot>) {
                 reg(op.destination, pc) = unary_not(reg(op.source, pc));
             } else if constexpr (std::is_same_v<T, LogicalNot>) {
@@ -15262,7 +15271,7 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
     // The member's own native unit over the new body.
     detach_native_unit(member.native);
     member.native = NativeUnit { };
-    if (member.compiled) {
+    if (member.compiled && member.compiled->bound_fields.empty()) {
         std::unordered_map<std::uint32_t, std::uint32_t> slot_of_offset;
         slot_of_offset.reserve(slots_.size());
         for (std::uint32_t slot = 0U; slot < slots_.size(); ++slot) {

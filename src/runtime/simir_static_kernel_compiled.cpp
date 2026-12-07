@@ -1184,7 +1184,10 @@ void Interpreter::Impl::StaticKernel::compile_members()
         }
         holds_dynamic = hold_string_file(index) || holds_dynamic;
         try {
+            // (A contextual program's body is compiled again: its bound
+            // fields are not in the record yet, REPLAN R3 step 5.)
             if (index < restored_bodies.size() && restored_bodies[index].present
+                && members_[index].contextual_representatives.empty()
                 && restored_bodies[index].process == members_[index].process
                 && restored_bodies[index].operations
                     == members_[index].operations().size()) {
@@ -1447,6 +1450,30 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
 std::optional<Interpreter::Impl::StaticKernel::CompiledBody>
 Interpreter::Impl::StaticKernel::compile(const std::uint32_t member_index)
 {
+    if (const auto& member = members_[member_index];
+        !member.contextual_representatives.empty()) {
+        // A contextual program (REPLAN R3 step 4a): one body for every
+        // binding, its slots' fields bound per activation. Its operations
+        // keep their positions (read_slots, invoke_slots): no family
+        // expansion or call split; a body that needs one, or names a
+        // representative some other way, is not used (its activations run
+        // generically).
+        if (!member.contextual_compilable) {
+            return std::nullopt;
+        }
+        family_generic_ = false;
+        const auto positions = member.operations().size();
+        auto body = compile_once(member_index);
+        if (members_[member_index].operations().size() != positions) {
+            throw std::invalid_argument(
+                "static kernel contextual program changed its operations");
+        }
+        if (body && (family_generic_
+                || !bind_contextual_fields(members_[member_index], *body))) {
+            return std::nullopt;
+        }
+        return body;
+    }
     family_generic_ = false;
     auto first = compile_family(member_index);
     if (!family_generic_ || !first) {
@@ -6108,6 +6135,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     for (const auto operand : operands) {
                         if (operand >= register_count || width[operand] == 0U) {
+                            if (profile_) {
+                                // Which copy has no width (FSIM_PROFILE_KERNEL).
+                                std::cerr << "fsim-kernel: invocation operand without "
+                                             "width member=" << member_index
+                                          << " pc=" << pc << " register=" << operand;
+                                for (const auto& copy : op.copies) {
+                                    if (copy.caller == operand) {
+                                        std::cerr << " copy kind="
+                                                  << static_cast<int>(copy.kind)
+                                                  << " out=" << copy.out
+                                                  << " callee=" << copy.callee
+                                                  << " width=" << copy.width;
+                                    }
+                                }
+                                std::cerr << '\n';
+                            }
                             throw reject("generic_operand");
                         }
                         has_wide = has_wide || width[operand] > 64U;

@@ -962,6 +962,8 @@ kernel.impl	round_before_	S	empty or false at every save point: the save audit r
 kernel.impl	write_storage_	W	backing store of a write queue, kept for its capacity; the queue's count (writes_, parked_writes_) is the state at rest and is checked
 kernel.impl	writes_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	profile_deopts_	Prof	profile counters
+kernel.impl	profile_contextual_activations_	Prof	profile counters
+kernel.impl	profile_contextual_generic_	Prof	profile counters
 kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
@@ -1288,6 +1290,12 @@ kernel.member	debug_defined_pc	W	debugger scratch of the member being stepped
 kernel.member	retired_partition	D	plan structure: set when a member leaves its partition, rebuilt with the plan
 kernel.member	subprogram	D	static member structure from the artifact (the shared program it runs)
 kernel.member	subprogram_active	W	set on entry to an activation and restored on every exit, a suspension included (Activation::restore): false at rest
+kernel.member	contextual_representatives	D	static member structure from the artifact (contextual_member: a contextual program's representative actuals, REPLAN R3)
+kernel.member	read_slots	D	static member structure from the artifact (contextual_member)
+kernel.member	invoke_slots	D	static member structure from the artifact (contextual_member)
+kernel.member	contextual_compilable	D	static member structure from the artifact (contextual_member)
+kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
+kernel.member	bound_slots	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
 kernel.member	kernel_dynamic_lent	W	set for one run of reference operations (HeldContainerLoan) and cleared at its end: false at rest
 kernel.member	reference_containers	D	static: the plan's reference-format registers
 kernel.member	resident_thread	D	run_state_io spills every resident stack first (spill_resident_stack): no_slot in the saved and the restored state

@@ -670,6 +670,13 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
             // container below.
             continue;
         }
+        if (index < frame.formals.size()
+            && frame.signal_formals.contains(frame.formals[index].value())) {
+            // A signal formal's placeholder register (always mode in) is
+            // never loaded: the formal denotes the signal its slot binds
+            // (REPLAN R3), so no copy reads an undefined register.
+            continue;
+        }
         if (!frame.argument_is_container.empty()
             && frame.argument_is_container[index]) {
             interface.push_back({ SubprogramRegisterKind::container, out, 0U,

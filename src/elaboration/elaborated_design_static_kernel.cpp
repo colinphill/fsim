@@ -1055,7 +1055,24 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                           // writes it where it is, with no sensitivity of
                           // its own.
                           if constexpr (requires { value.signal; }) {
-                              if constexpr (::fsim::runtime::simir::is_signal_field_v<std::decay_t<decltype(value.signal)>>) {
+                              using Field = std::decay_t<decltype(value.signal)>;
+                              if constexpr (std::is_same_v<Field,
+                                                ::fsim::runtime::simir::SignalRef>) {
+                                  // A contextual program's slot (REPLAN R3
+                                  // step 4a): a current-value read, bound
+                                  // per activation (StaticKernel::
+                                  // bind_activation).
+                                  if (value.signal.is_slot()) {
+                                      if constexpr (std::is_same_v<T, ReadSignal>) {
+                                          return value.kind == SignalReadKind::current
+                                                  && value.ticks == 1U && !value.clock
+                                                  && !value.gate
+                                              ? nullptr : "contextual_signal";
+                                      }
+                                      return "contextual_signal";
+                                  }
+                              }
+                              if constexpr (::fsim::runtime::simir::is_signal_field_v<Field>) {
                                   return ::fsim::runtime::simir::signal_field_id(value.signal) < signal_count ? nullptr
                                                                      : "signal";
                               }
@@ -1063,9 +1080,15 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                           return std::is_same_v<T, ReadSimulationTime> ? nullptr
                                                                        : "signal";
                       } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
-                          // (A contextual callee: hosted, as above.)
-                          return !value.signals.empty() ? "contextual_callee"
-                              : !self(self, value.callee, vhdl) ? "callee" : nullptr;
+                          // A contextual callee's slots are bound per
+                          // activation (REPLAN R3 step 4a); its operands are
+                          // the invoking body's signals or slots.
+                          for (const auto ref : value.signals) {
+                              if (!ref.is_slot() && ref.id() >= signal_count) {
+                                  return "signal";
+                              }
+                          }
+                          return !self(self, value.callee, vhdl) ? "callee" : nullptr;
                       } else {
                           return nullptr;
                       }
@@ -2027,12 +2050,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     failed_reason = "operation";
                     break;
                 }
-                // A contextual program (signal slots, REPLAN R3) is hosted
-                // until the kernel addresses signals through a binding.
+                // A contextual program (signal slots, REPLAN R3) runs with
+                // its slots bound per activation (step 4a) when its slot
+                // operations are the kernel's (subprogram_check).
                 if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
                     invoke != nullptr
-                    && (!invoke->signals.empty()
-                        || !subprogram_supported(invoke->callee, false))) {
+                    && !subprogram_supported(invoke->callee, false)) {
                     supported = false;
                     failed_reason = invoke->signals.empty()
                         ? "invoked_subprogram" : "invoked_contextual_subprogram";
@@ -2325,12 +2348,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     failed_reason = "operation";
                     break;
                 }
-                // A contextual program (signal slots, REPLAN R3) is hosted
-                // until the kernel addresses signals through a binding.
+                // A contextual program (signal slots, REPLAN R3) runs with
+                // its slots bound per activation (step 4a) when its slot
+                // operations are the kernel's (subprogram_check).
                 if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
                     invoke != nullptr
-                    && (!invoke->signals.empty()
-                        || !subprogram_supported(invoke->callee, true))) {
+                    && !subprogram_supported(invoke->callee, true)) {
                     supported = false;
                     failed_reason = invoke->signals.empty()
                         ? "invoked_subprogram" : "invoked_contextual_subprogram";

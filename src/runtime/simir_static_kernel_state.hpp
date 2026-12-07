@@ -806,6 +806,25 @@ private:
         /// Its program runs an activation (a recursive invocation keeps
         /// that activation's state aside).
         bool subprogram_active { };
+        /// A contextual program's member (REPLAN R3 step 4): its signal
+        /// slots, each named in its operations by a representative design
+        /// signal (contextual_representatives[k], the actual of one
+        /// invocation; plan passes and the compiler see a direct body).
+        /// The operations that named slot k: read_slots (ReadSignal by
+        /// position) and invoke_slots (an InvokeSubprogram's operands).
+        /// Compiled code takes slot k's location from the running
+        /// activation's bound_slots (CompiledBody::bound_fields), generic
+        /// operations its signal from bound_signals.
+        std::vector<SignalId> contextual_representatives;
+        std::vector<std::uint32_t> read_slots;
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> invoke_slots;
+        /// The representatives name distinct kernel slots none of its
+        /// operations names directly: compiled fields map back to slots.
+        bool contextual_compilable { };
+        /// The running activation's actual per slot, and per slot its
+        /// kernel slot's arena offset and index.
+        std::vector<SignalId> bound_signals;
+        std::vector<std::uint32_t> bound_slots;
         /// A VHDL process (delta rounds); otherwise SystemVerilog.
         bool vhdl { };
         /// A VHDL-2019 process: reports and assertions follow the std.env
@@ -1549,6 +1568,9 @@ private:
         std::vector<KernelString> strings;
         std::vector<Impl::SharedContainerValue> containers;
         bool generic_mode { };
+        /// A contextual program's binding (Member::bound_signals, bound_slots).
+        std::vector<SignalId> bound_signals;
+        std::vector<std::uint32_t> bound_slots;
     };
     void capture_activation(const Member& member, SubprogramActivationState& state) const;
     void load_activation(Member& member, SubprogramActivationState& state);
@@ -1605,6 +1627,21 @@ private:
     /// `caller_body`: the actuals are read from that compiled register file
     /// (`caller_registers`), and results the body can hold come back as
     /// SubprogramResults::words.
+    /// A contextual program's activation binding from an invocation's
+    /// operands (each the caller's own signal, or the caller's slot):
+    /// false when an actual's kernel slot differs from the representative's
+    /// in what compiled code bakes (the activation runs generically).
+    bool bind_activation(const Member& caller, std::uint32_t caller_pc,
+        const InvokeSubprogram& operation, Member& callee);
+    /// Makes `member` (a program's, its operations copied) a contextual
+    /// program's: chooses representatives from `sites` (invocations as
+    /// (member, position)) and names them in place of its slots.
+    void contextual_member(Member& member,
+        const std::vector<std::pair<std::uint32_t, std::uint32_t>>& sites);
+    /// A contextual member's compiled body: slot fields naming a
+    /// representative's slot become bound fields (CompiledBody::bound_fields);
+    /// false when some other field names one (the body is not used).
+    bool bind_contextual_fields(const Member& member, CompiledBody& body) const;
     std::uint32_t run_activation(std::uint32_t member, std::uint32_t caller_thread,
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
         const CompiledBody* caller_body = nullptr, const Word* caller_registers = nullptr);
@@ -4820,6 +4857,10 @@ private:
     StaticKernelWriteQueue writes_;
     void push_write(const StaticKernelWrite& write);
     std::uint64_t profile_deopts_ { };
+    /// Contextual activations run generically (bind_activation: an actual
+    /// stored unlike its representative, or no compiled body).
+    std::uint64_t profile_contextual_generic_ { };
+    std::uint64_t profile_contextual_activations_ { };
     /// Runs of members' operation tiers (a member the compiled tier does not
     /// take, e.g. dynamic_containers:type:vhdl_shaped) and the steps they ran
     /// through a per-operation helper (inline steps are not counted).
