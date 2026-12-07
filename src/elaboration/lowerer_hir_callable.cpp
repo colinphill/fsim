@@ -25077,6 +25077,11 @@ Lowerer::lower_hir_function_call_value(
               operator_name ? &*operator_name
                             : &*expression->vhdl->referenced_name)
         : std::nullopt;
+    // A method is its body, whichever declaration names it (the method
+    // declaration the typing stored, or the body itself within the
+    // protected body, 5.6.3): one frame, key and profile for every call.
+    const auto callable_profile
+        = protected_members ? resolution->body : resolution->key;
     // A method of an allocated object runs on the one its access value
     // designates (IEEE 1076-2019 5.4.1).
     const auto protected_receiver = protected_members
@@ -25493,7 +25498,7 @@ Lowerer::lower_hir_function_call_value(
     if (declaration->vhdl != nullptr && !interface_callable) {
         HirVhdlGenericCall generic_call;
         parameter_unit = hir_vhdl_call_parameter_unit(resolution->body,
-            resolution->key, formals, static_integer_actuals,
+            callable_profile, formals, static_integer_actuals,
             vhdl_actual_ranges, vhdl_actual_element_constraints,
             generic_call, expression_id);
         if (generic_call) {
@@ -25542,7 +25547,7 @@ Lowerer::lower_hir_function_call_value(
     }
 
     const auto callable_identity
-        = (static_cast<std::uint64_t>(resolution->key.value()) << 32U)
+        = (static_cast<std::uint64_t>(callable_profile.value()) << 32U)
         | static_cast<std::uint64_t>(type->width);
     const auto lexical_parent = declaration->vhdl != nullptr
         ? hir_vhdl_lexical_enclosing_callable(declaration->vhdl->scope)
@@ -25672,8 +25677,8 @@ Lowerer::lower_hir_function_call_value(
         frame.vhdl_parameter_unit = parameter_unit;
         bind_hir_instance_parameters(frame);
         const auto debug_declaration
-            = specialized_hir_unit_->find_declaration(resolution->key);
-        if (resolution->key != resolution->body
+            = specialized_hir_unit_->find_declaration(callable_profile);
+        if (callable_profile != resolution->body
             && debug_declaration
             && debug_declaration->vhdl != nullptr
             && debug_declaration->vhdl->callable
@@ -28461,6 +28466,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
               operator_name ? &*operator_name
                             : &*expression->vhdl->referenced_name)
         : std::nullopt;
+    // A method is its body, whichever declaration names it (the method
+    // declaration the typing stored, or the body itself within the
+    // protected body, 5.6.3): one frame, key and profile for every call.
+    const auto callable_profile
+        = protected_members ? resolution->body : resolution->key;
     // A method of an allocated object runs on the one its access value
     // designates (IEEE 1076-2019 5.4.1).
     const auto protected_receiver = protected_members
@@ -28662,7 +28672,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         HirVhdlIndexedValues no_values;
         HirVhdlGenericCall generic_call;
         parameter_unit = hir_vhdl_call_parameter_unit(resolution->body,
-            resolution->key, formals, no_values, call_ranges,
+            callable_profile, formals, no_values, call_ranges,
             vhdl_actual_element_constraints, generic_call, expression_id);
         if (generic_call) {
             for (std::size_t index { }; index < formals.size(); ++index) {
@@ -28683,7 +28693,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         ? hir_vhdl_lexical_enclosing_callable(declaration->vhdl->scope)
         : std::nullopt;
     const auto callable_key = std::uint64_t { 1 } << 63U
-        | (static_cast<std::uint64_t>(resolution->key.value()) << 32U);
+        | (static_cast<std::uint64_t>(callable_profile.value()) << 32U);
     CallableKey frame_key;
     frame_key.add(CallableKey::Part::callable, callable_key);
     if (interface_callable) {
@@ -28783,8 +28793,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         frame.formals = formals;
         frame.vhdl_parameter_unit = parameter_unit;
         const auto profile_declaration
-            = specialized_hir_unit_->find_declaration(resolution->key);
-        if (resolution->key != resolution->body
+            = specialized_hir_unit_->find_declaration(callable_profile);
+        if (callable_profile != resolution->body
             && profile_declaration
             && profile_declaration->vhdl != nullptr
             && profile_declaration->vhdl->callable
@@ -29691,6 +29701,15 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     }
     const auto declaration = specialized_hir_unit_->find_declaration(
         resolution->body);
+    // A protected method runs on the object its call selects.
+    const auto protected_members = hir_vhdl_protected_call_members(
+        statement->vhdl->procedure.text(), statement->vhdl->scope,
+        resolution->body, &statement->vhdl->procedure);
+    // A method is its body, whichever declaration names it (the method
+    // declaration the typing stored, or the body itself within the
+    // protected body, 5.6.3): one frame, key and profile for every call.
+    const auto callable_profile
+        = protected_members ? resolution->body : resolution->key;
     std::vector<std::optional<semantic::DeclarationId>> formal_conversions;
     auto actuals = bind_hir_vhdl_procedure_actuals(
         statement_id, resolution->body, &formal_conversions);
@@ -30625,7 +30644,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     HirVhdlGenericCall generic_call;
     if (declaration->vhdl != nullptr) {
         parameter_unit = hir_vhdl_call_parameter_unit(resolution->body,
-            resolution->key, formals, procedure_values, procedure_ranges,
+            callable_profile, formals, procedure_values, procedure_ranges,
             procedure_element_constraints, generic_call);
     }
     // Each value the frame binds (static_integer_bindings, or its derived
@@ -30693,17 +30712,13 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         ? hir_vhdl_lexical_enclosing_callable(declaration->vhdl->scope)
         : std::nullopt;
     const auto callable_key = vhdl_procedure_callable_key(
-        resolution->key);
+        callable_profile);
     CallableKey frame_key;
     frame_key.add(CallableKey::Part::callable, callable_key)
         .append(signal_actual_key)
         .append(protected_actual_key)
         .append(constant_actual_key)
         .append(range_actual_key);
-    // A protected method runs on the object its call selects.
-    const auto protected_members = hir_vhdl_protected_call_members(
-        statement->vhdl->procedure.text(), statement->vhdl->scope,
-        resolution->body, &statement->vhdl->procedure);
     // A method of an allocated object runs on the one its access value
     // designates (IEEE 1076-2019 5.4.1).
     const auto protected_receiver = protected_members
@@ -30776,8 +30791,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         frame.formals = formals;
         frame.vhdl_parameter_unit = parameter_unit;
         const auto profile_declaration
-            = specialized_hir_unit_->find_declaration(resolution->key);
-        if (resolution->key != resolution->body
+            = specialized_hir_unit_->find_declaration(callable_profile);
+        if (callable_profile != resolution->body
             && profile_declaration
             && profile_declaration->vhdl != nullptr
             && profile_declaration->vhdl->callable
