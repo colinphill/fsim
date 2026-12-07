@@ -518,8 +518,30 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
             plan.windows.push_back({ kind, reg });
         }
     };
+    // Where a declaration starts in its source (IEEE 1076-2008 12.2: a
+    // declaration's scope begins at its point of declaration).
+    const auto& spans = semantics.source_spans();
+    const auto start = [&](const semantic::DeclarationId id)
+        -> std::optional<std::pair<semantic::SourceFileId, std::uint64_t>> {
+        const auto declaration = specialized_hir_unit_->find_declaration(id);
+        if (!declaration || declaration->vhdl == nullptr
+            || !declaration->vhdl->source.valid()
+            || declaration->vhdl->source.value() >= spans.size()) {
+            return std::nullopt;
+        }
+        const auto& span = spans[declaration->vhdl->source.value()];
+        return std::pair { span.file, span.begin.offset };
+    };
+    // The subprogram body nested in the current ancestor: the frame's own,
+    // then each ancestor's for the one enclosing it.
+    auto inner = frame.declaration;
     for (const auto index : plan.ancestors) {
         const auto& ancestor = hir_callable_frames_[index];
+        const auto inner_start = start(inner);
+        if (!inner_start) {
+            return refuse("source");
+        }
+        inner = ancestor.declaration;
         // What the nested body could reach of the ancestor's activation
         // other than its registers stays in the process.
         if (!ancestor.signal_formals.empty()) {
@@ -556,15 +578,22 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
             ? ancestor.body_string_registers
             : hir_local_string_registers_;
         // Only the declarations of the ancestor's declarative regions (not
-        // a loop parameter of its statements): visible in a nested body.
+        // a loop parameter of its statements) that precede the nested body:
+        // the only ones its body can name (IEEE 1076-2008 12.2, 12.3). Each
+        // of them is elaborated before any call of the nested subprogram
+        // (14.4.1), so every invocation, from the ancestor's declarations or
+        // its statements, binds the same windows.
         const auto visible = [&](const std::uint32_t key) {
-            const auto declaration = specialized_hir_unit_->find_declaration(
-                semantic::DeclarationId::from_index(key));
-            if (!declaration || declaration->vhdl == nullptr) {
+            const auto id = semantic::DeclarationId::from_index(key);
+            const auto declaration = specialized_hir_unit_->find_declaration(id);
+            if (!declaration || declaration->vhdl == nullptr
+                || !semantic::scope_within(
+                    semantics, ancestor.scope, declaration->vhdl->scope)) {
                 return false;
             }
-            return semantic::scope_within(
-                semantics, ancestor.scope, declaration->vhdl->scope);
+            const auto at = start(id);
+            return at && at->first == inner_start->first
+                && at->second < inner_start->second;
         };
         HirWindowPlan::Level level;
         for (const auto& [key, reg] : packed) {

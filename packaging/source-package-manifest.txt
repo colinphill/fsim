@@ -3513,6 +3513,7 @@ tests/fixtures/contextual_subprograms/kernel_writes_delayed_native.vhd
 tests/fixtures/contextual_subprograms/kernel_writes_native.vhd
 tests/fixtures/contextual_subprograms/native_vector.vhd
 tests/fixtures/contextual_subprograms/nested_static_link.vhd
+tests/fixtures/contextual_subprograms/nested_window_order.vhd
 tests/fixtures/contextual_subprograms/out_formal.vhd
 tests/fixtures/contextual_subprograms/procedure_drivers.vhd
 tests/fixtures/contextual_subprograms/procedure_wait_on.vhd
