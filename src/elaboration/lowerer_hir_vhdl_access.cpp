@@ -696,6 +696,8 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
                 found != design_.vhdl_shared_heap_storage_.end()) {
                 return found->second;
             }
+            // Made once per owner and type (vhdl_shared_heap_storage_).
+            const CachedDesignObjectScope made_once { *this };
             const auto name = owner + ".@vhdl-heap."
                 + std::to_string(type->id.value()) + "."
                 + std::string { part };
@@ -833,6 +835,8 @@ ContainerObjectId Lowerer::hir_vhdl_protected_heap_storage(
     const auto key = std::tuple { owner_key, type, handles };
     const auto name = owner_name + ".@vhdl-heap." + std::to_string(type)
         + (handles ? ".handles" : ".objects");
+    // Made once per owner and type (vhdl_shared_heap_storage_).
+    const CachedDesignObjectScope made_once { *this };
     guard_design_write();
     const auto object = static_cast<ContainerObjectId>(
         design_.container_objects_.size());

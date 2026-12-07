@@ -70,6 +70,16 @@
 # parameterized compilation-unit class (one per method and specialization,
 # 8.25; key part 34), two for package tasks without timing controls called
 # from three processes (13.3),
+# nine (six at budget 0) package programs for procedures and functions that
+# reach themselves through other programs (IEEE 1076-2008 4.2.1: ping and
+# pong, one using a LINE, lowered once in line and again as one recursive
+# program that invokes itself; a recursive call takes no static actual
+# value, so no frame per value), a record formal taking its element
+# constraints from the actual (4.2.2.2) and a protected method allocating
+# in an access type of its protected body, a heap of its own per
+# activation (5.4.1, 5.6.2; key part 34; at budget 0 its three calls bind
+# container slots in the kernel; values: nvc 1.23.1 and Vivado xsim
+# 2025.2.1),
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -162,6 +172,8 @@ set(cases
   "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"
   "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
   "interface_methods|interface_methods.sv|work.top|-|ctx s=4989,ctx w=7|4|42"
+  "recursive_programs|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|9|34"
+  "recursive_programs_b0|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|6|34|container_slot_activations=3&deopts=0|b0"
   "specialized_class_methods|specialized_class_methods.sv|work.top|-|ctx r1=1118,ctx r2=480|10|34"
   "timing_free_tasks|timing_free_tasks.sv|work.top|-|ctx r1=8483,ctx r2=242,ctx r3=1121|2|34"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

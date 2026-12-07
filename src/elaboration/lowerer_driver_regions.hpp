@@ -18,6 +18,12 @@ collect_driver_regions(
     std::span<const runtime::simir::Signal> signals = { },
     std::vector<SlotDriverRegion>* slots = nullptr);
 
+// Drop repeated regions, keeping the first of each in place: a process has
+// one driver of each scalar subelement it writes (IEEE 1076-2008 14.7.2),
+// however many of its statements, or the programs it invokes, write it.
+void unique_driver_regions(
+    std::vector<runtime::simir::Process::DriverRegion>& regions);
+
 // The region of `signal` a call drives that binds the slot of `region` to it.
 runtime::simir::Process::DriverRegion bind_slot_driver_region(
     const SlotDriverRegion& region, runtime::simir::SignalId signal,

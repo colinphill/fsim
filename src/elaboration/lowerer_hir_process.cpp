@@ -9004,8 +9004,15 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
     process_.driver_regions = collect_driver_regions(
         process_, register_widths_, design_.signals_);
     // What the programs it invokes write, it writes (gate BF P1).
+    if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+        support::trace(support::TraceChannel::hir_frames,
+            "process drivers name=" + process_.name + " own="
+                + std::to_string(process_.driver_regions.size()) + " invoked="
+                + std::to_string(hir_invoked_driver_regions_.size()));
+    }
     process_.driver_regions.insert(process_.driver_regions.end(),
         hir_invoked_driver_regions_.begin(), hir_invoked_driver_regions_.end());
+    unique_driver_regions(process_.driver_regions);
     if (!hir_virtual_interface_writes_.empty()) {
         guard_design_write();
         design_.virtual_interface_write_counts_.insert_or_assign(

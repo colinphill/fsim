@@ -24436,10 +24436,7 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
         // A recursive call runs in the caller's unspecialized frame: a
         // call per static value would also lower every dead recursive
         // branch, without end.
-        if (actual_value && active_hir_callable_
-            && *active_hir_callable_ < hir_callable_frames_.size()
-            && hir_callable_frames_[*active_hir_callable_].declaration
-                == body) {
+        if (actual_value && hir_recursive_call(body)) {
             actual_value.reset();
         }
         if (actual_value) {
@@ -30239,10 +30236,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     // A recursive call runs with its formals unfixed, as a function's does
     // (hir_vhdl_function_actual_shapes): a frame per static value would
     // also lower every dead recursive branch, without end.
-    const bool recursive_call = active_hir_callable_
-        && *active_hir_callable_ < hir_callable_frames_.size()
-        && hir_callable_frames_[*active_hir_callable_].declaration
-            == resolution->body;
+    const bool recursive_call = hir_recursive_call(resolution->body);
     // An unconstrained array formal takes the index range of its actual
     // (IEEE 1076-2008 4.2.2.2): each distinct range needs its own frame.
     std::vector<std::pair<std::size_t,
@@ -33748,6 +33742,7 @@ bool Lowerer::lower_pending_hir_callables()
             ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point { };
         lowered = lower_hir_callable_body(callable);
+        ++hir_bodies_lowered_;
         if (body_stats) {
             const auto declaration = specialized_hir_unit_->find_declaration(
                 hir_callable_frames_[callable].declaration);

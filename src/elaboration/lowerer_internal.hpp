@@ -8562,31 +8562,81 @@ private:
     static void guard_design_write() { note_design_write(); }
     // The package object callbacks. A first request for a declaration can
     // materialize a design object; the builder notes that write.
+    // The design objects a package object request makes: materialized once
+    // per declaration, so a lowering made again finds them (counted in
+    // hir_cached_design_objects_, lower_hir_shared_keyed).
+    template <typename Request>
+    [[nodiscard]] auto cached_design_objects(const Request& request) const
+    {
+        const CachedDesignObjectScope scope { *this };
+        return request();
+    }
+    // Counts the design objects made while it lives (the outermost scope
+    // alone) in hir_cached_design_objects_: objects made once, which a
+    // lowering made again finds.
+    class CachedDesignObjectScope {
+    public:
+        explicit CachedDesignObjectScope(const Lowerer& lowerer) noexcept
+            : lowerer_ { lowerer }
+            , before_ { lowerer.design_object_count() }
+            , containers_ { lowerer.design_.container_objects_.size() }
+            , outermost_ { hir_cached_design_object_depth_++ == 0U }
+        {
+        }
+        CachedDesignObjectScope(const CachedDesignObjectScope&) = delete;
+        CachedDesignObjectScope& operator=(const CachedDesignObjectScope&)
+            = delete;
+        ~CachedDesignObjectScope()
+        {
+            --hir_cached_design_object_depth_;
+            if (outermost_) {
+                hir_cached_design_objects_
+                    += lowerer_.design_object_count() - before_;
+                if (lowerer_.design_.container_objects_.size() != containers_
+                    && support::trace_enabled(
+                        support::TraceChannel::hir_frames)) {
+                    hir_cached_container_ranges_.emplace_back(containers_,
+                        lowerer_.design_.container_objects_.size());
+                }
+            }
+        }
+
+    private:
+        const Lowerer& lowerer_;
+        std::size_t before_ { };
+        std::size_t containers_ { };
+        bool outermost_ { };
+    };
+    [[nodiscard]] std::size_t design_object_count() const noexcept
+    {
+        return design_.signals_.size() + design_.container_objects_.size()
+            + design_.string_objects_.size();
+    }
     [[nodiscard]] std::optional<SignalId> request_package_constant_signal(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return package_constant_signal_(declaration);
+        return cached_design_objects([&] { return package_constant_signal_(declaration); });
     }
     [[nodiscard]] std::optional<ContainerObjectId>
     request_package_container_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return package_container_object_(declaration);
+        return cached_design_objects([&] { return package_container_object_(declaration); });
     }
     [[nodiscard]] std::optional<StringObjectId> request_package_string_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return package_string_object_(declaration);
+        return cached_design_objects([&] { return package_string_object_(declaration); });
     }
     [[nodiscard]] std::optional<ContainerObjectId>
     request_package_protected_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return package_protected_object_(declaration);
+        return cached_design_objects([&] { return package_protected_object_(declaration); });
     }
     const StringObjectBindings& string_objects_;
     const ReadOnlyStringBindings& read_only_string_objects_;
@@ -9545,9 +9595,26 @@ private:
     [[nodiscard]] std::optional<HirSharedSubprogram>
     lower_hir_shared_subprogram(const HirCallableFrame& frame,
         const CallableKey& key, bool protected_slots);
+    // Lower frame `callable`'s program under `key` (entered, with no
+    // program) and record it; nullopt when it is refused. A program a call
+    // inside its own lowering reached (a recursive call) is lowered again,
+    // its id reserved first, so that call invokes it.
+    [[nodiscard]] std::optional<runtime::simir::SubprogramId>
+    lower_hir_shared_keyed(std::size_t callable, const CallableKey& key,
+        bool protected_slots);
     // The call of a shared frame: its interface copied into the program and
     // its result and out formals back.
     void emit_hir_shared_invocation(const HirCallableFrame& frame);
+    // Whether a call of `body` here is a recursive call (IEEE 1076-2008
+    // 4.2.1): from the frame of `body` being lowered, or inside the lowering
+    // of a program of `body` (a call through other programs).
+    [[nodiscard]] bool hir_recursive_call(semantic::DeclarationId body) const;
+    // Why a program lowered in `child` for `frame` cannot allocate in
+    // `heaps` (access types, the invoking process's heaps) as heaps of its
+    // own activation; nullopt when it can.
+    [[nodiscard]] std::optional<std::string_view> hir_activation_heap_refusal(
+        const HirCallableFrame& frame, const Lowerer& child,
+        const std::unordered_set<std::uint32_t>& heaps) const;
     // The design-wide key under which the body of `frame` may be recorded
     // and replayed: a package-level VHDL function, or a SystemVerilog
     // function declared at the top of the module being lowered, within
@@ -10183,6 +10250,36 @@ private:
     // the rest of what it calls.
     bool hir_shared_child_ { };
     bool hir_shared_child_poisoned_ { };
+    // The programs an outermost program lowering and the program lowerings
+    // inside it have in progress (lower_hir_shared_keyed): `stack` in
+    // nesting order (`depth` each one's place in it), `recursive` those a
+    // call inside their own lowering reached (a recursive call, IEEE
+    // 1076-2008 4.2.1, 4.3; IEEE 1800-2023 13.4.2), `doomed` (by depth) those
+    // lowered while a program below them was reached so (their lowering is
+    // discarded with that program's first), and `log` every key entered in
+    // the nesting, in order, and `published` the programs it recorded (less
+    // those it discarded). The keys are the design's (node-stable).
+    struct HirSharedNesting {
+        std::vector<const CallableKey*> stack;
+        std::vector<std::uint8_t> doomed;
+        std::unordered_map<const CallableKey*, std::size_t> depth;
+        std::unordered_set<const CallableKey*> recursive;
+        std::vector<const CallableKey*> log;
+        std::size_t published { };
+        // The declarations of the programs in progress (counted).
+        std::unordered_map<std::uint32_t, std::uint32_t> declarations;
+    };
+    HirSharedNesting* hir_shared_nesting_ { };
+    // Callable bodies lowered by every lowerer (hir-frames: the bodies a
+    // discarded first lowering of a recursive program held).
+    static inline std::uint64_t hir_bodies_lowered_ { };
+    // Design objects package object requests made (cached_design_objects).
+    static inline std::uint64_t hir_cached_design_objects_ { };
+    static inline std::uint32_t hir_cached_design_object_depth_ { };
+    // (hir-frames: the container objects outermost scopes counted, as
+    // [first, end) ranges.)
+    static inline std::vector<std::pair<std::size_t, std::size_t>>
+        hir_cached_container_ranges_ { };
     // An access reclamation was lowered (emit_hir_vhdl_access_reclamation).
     bool hir_vhdl_access_reclaimed_ { };
     // The driver regions of the subprogram programs this lowering's process

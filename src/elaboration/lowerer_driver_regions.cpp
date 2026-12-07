@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 
 namespace fsim::elaboration::elaboration_detail {
 
@@ -46,6 +47,31 @@ runtime::simir::Process::DriverRegion projected_dynamic_region(
       false};
 }
 } // namespace
+
+void unique_driver_regions(
+    std::vector<runtime::simir::Process::DriverRegion>& regions)
+{
+  using Region = runtime::simir::Process::DriverRegion;
+  if (regions.size() < 2U) {
+    return;
+  }
+  struct RegionHash {
+    std::size_t operator()(const Region& region) const noexcept
+    {
+      auto mixed = static_cast<std::uint64_t>(region.signal);
+      mixed = mixed * 0x9E3779B97F4A7C15ULL + region.offset;
+      mixed = mixed * 0x9E3779B97F4A7C15ULL + region.width;
+      mixed = mixed * 0x9E3779B97F4A7C15ULL
+          + (region.whole ? 1U : 0U) + (region.dormant ? 2U : 0U);
+      return static_cast<std::size_t>(mixed ^ (mixed >> 29U));
+    }
+  };
+  std::unordered_set<Region, RegionHash> seen;
+  seen.reserve(regions.size());
+  const auto kept = std::ranges::remove_if(regions,
+      [&](const Region& region) { return !seen.insert(region).second; });
+  regions.erase(kept.begin(), kept.end());
+}
 
 runtime::simir::Process::DriverRegion bind_slot_driver_region(
     const SlotDriverRegion& region, const runtime::simir::SignalId signal,

@@ -11,6 +11,7 @@
 #include "specialization_cache.hpp"
 #include "systemverilog_template_bindings.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
+#include "fsim/support/stack_growth.hpp"
 
 #include <boost/pfr.hpp>
 
@@ -794,9 +795,28 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         && (!frame.type.container || !frame.container_result)) {
         return refuse("formals shaped result");
     }
-    if (frame.vhdl_line_result_bounds
-        || !frame.vhdl_formal_element_constraints.empty()) {
+    if (frame.vhdl_line_result_bounds) {
         return refuse("formals");
+    }
+    // The element constraints a formal takes from its actual (IEEE
+    // 1076-2008 4.2.2.2) enter the frame's key by their bounds
+    // (append_vhdl_element_constraint_key): the program takes them as
+    // values (lower_hir_shared_subprogram), so each bound is static.
+    for (const auto& [formal, constraints] :
+        frame.vhdl_formal_element_constraints) {
+        for (const auto& constraint : constraints) {
+            for (const auto& range : constraint.constraints) {
+                if (!(range.left
+                        || (range.left_expression
+                            && hir_constant_integer(*range.left_expression)))
+                    || !(range.right
+                        || (range.right_expression
+                            && hir_constant_integer(
+                                *range.right_expression)))) {
+                    return refuse("formals element constraint");
+                }
+            }
+        }
     }
     // A signal formal is a slot of the program (REPLAN R3), bound to a whole
     // signal or a constant selection of one.
@@ -1236,6 +1256,22 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
                 continue;
             }
             program = found->second.program;
+            // A call inside the lowering of its own program (a recursive
+            // call): lowered in place this time; the program is lowered
+            // again with its id reserved (lower_hir_shared_keyed), and every
+            // program lowered inside it meanwhile is discarded with it.
+            if (!program && hir_shared_nesting_ != nullptr) {
+                auto& nesting = *hir_shared_nesting_;
+                if (const auto at = nesting.depth.find(&found->first);
+                    at != nesting.depth.end()) {
+                    nesting.recursive.insert(&found->first);
+                    for (auto above = at->second + 1U;
+                        above < nesting.doomed.size(); ++above) {
+                        nesting.doomed[above] = 1U;
+                    }
+                    trace_shared("recursive key=" + key->debug_text());
+                }
+            }
             // A body this program would run in line does more than compute.
             hir_shared_child_poisoned_ = hir_shared_child_
                 && found->second.content_refused;
@@ -1243,9 +1279,8 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         }
         guard_design_write();
         design_.subprogram_keys_.emplace(*key, ElaboratedDesign::SubprogramKey { });
-        auto lowered = lower_hir_shared_subprogram(
-            hir_callable_frames_[callable], *key, protected_slots);
-        if (!lowered) {
+        program = lower_hir_shared_keyed(callable, *key, protected_slots);
+        if (!program) {
             const auto& refused = design_.subprogram_keys_.at(*key);
             if (protected_slots && refused.slots_refused) {
                 protected_slots = false;
@@ -1255,23 +1290,6 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
                 && refused.content_refused;
             return std::nullopt;
         }
-        if (design_.subprograms_.size()
-            >= std::numeric_limits<SubprogramId>::max()) {
-            return std::nullopt;
-        }
-        program = static_cast<SubprogramId>(design_.subprograms_.size());
-        lowered->program.name = "$subprogram_" + std::to_string(*program);
-        trace_shared("new id=" + std::to_string(*program) + " ops="
-            + std::to_string(lowered->program.operations.size())
-            + " key=" + key->debug_text());
-        design_.subprograms_.push_back(std::move(lowered->program));
-        design_.subprogram_records_.push_back(
-            { std::move(lowered->interface), std::move(lowered->reads),
-                key->starts_with(CallableKey::Part::package_body),
-                lowered->signal_slots, std::move(lowered->slot_reads),
-                std::move(lowered->slot_drivers),
-                std::move(lowered->container_slots) });
-        design_.subprogram_keys_.at(*key).program = program;
         break;
     }
     if (!program) {
@@ -1336,6 +1354,332 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         }
     }
     return program;
+}
+
+namespace {
+
+// The facts of a program its invocations rely on, in a form two lowerings
+// of one program compare by (the order of what a lowering collects is not
+// one of them).
+template <typename Item, typename Key>
+[[nodiscard]] auto sorted_facts(const std::vector<Item>& items, const Key key)
+{
+    std::vector<decltype(key(items.front()))> facts;
+    facts.reserve(items.size());
+    for (const auto& item : items) {
+        facts.push_back(key(item));
+    }
+    std::ranges::sort(facts);
+    facts.erase(std::unique(facts.begin(), facts.end()), facts.end());
+    return facts;
+}
+
+[[nodiscard]] auto sensitivity_fact(const runtime::simir::Sensitivity& read)
+{
+    return std::tuple { read.signal, static_cast<std::uint32_t>(read.edge),
+        read.offset, read.width };
+}
+
+} // namespace
+
+std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
+    const std::size_t callable, const CallableKey& key,
+    const bool protected_slots)
+{
+    // An outermost program lowering holds the state of its nesting.
+    std::optional<HirSharedNesting> own;
+    if (hir_shared_nesting_ == nullptr) {
+        own.emplace();
+        hir_shared_nesting_ = &*own;
+    }
+    struct Release {
+        Lowerer& lowerer;
+        bool own;
+        Release(Lowerer& owner, const bool owned) : lowerer { owner }, own { owned } { }
+        Release(const Release&) = delete;
+        Release& operator=(const Release&) = delete;
+        ~Release()
+        {
+            if (own) {
+                lowerer.hir_shared_nesting_ = nullptr;
+            }
+        }
+    } release { *this, own.has_value() };
+    auto& nesting = *hir_shared_nesting_;
+    const CallableKey* const self = &design_.subprogram_keys_.find(key)->first;
+    const auto log_mark = nesting.log.size();
+    nesting.log.push_back(self);
+    const auto first_program = design_.subprograms_.size();
+    const auto signals_before = design_.signals_.size();
+    const auto containers_before = design_.container_objects_.size();
+    const auto strings_before = design_.string_objects_.size();
+    const auto cached_before = hir_cached_design_objects_;
+    const auto bodies_before = hir_bodies_lowered_;
+    const auto published_before = nesting.published;
+    struct Lowered {
+        std::optional<HirSharedSubprogram> program;
+        bool recursive { };
+        bool doomed { };
+    };
+    // One lowering of the program, on the nesting's stack while it runs.
+    const auto declaration = hir_callable_frames_[callable].declaration.value();
+    const auto lower = [&]() {
+        nesting.depth.insert_or_assign(self, nesting.stack.size());
+        nesting.stack.push_back(self);
+        nesting.doomed.push_back(0U);
+        ++nesting.declarations[declaration];
+        Lowered lowered;
+        lowered.program = lower_hir_shared_subprogram(
+            hir_callable_frames_[callable], key, protected_slots);
+        lowered.doomed = nesting.doomed.back() != 0U;
+        nesting.stack.pop_back();
+        nesting.doomed.pop_back();
+        nesting.depth.erase(self);
+        if (const auto counted = nesting.declarations.find(declaration);
+            --counted->second == 0U) {
+            nesting.declarations.erase(counted);
+        }
+        lowered.recursive = nesting.recursive.erase(self) != 0U;
+        return lowered;
+    };
+    const auto record = [&](HirSharedSubprogram& lowered) {
+        return ElaboratedDesign::SubprogramRecord { std::move(lowered.interface),
+            std::move(lowered.reads),
+            key.starts_with(CallableKey::Part::package_body),
+            lowered.signal_slots, std::move(lowered.slot_reads),
+            std::move(lowered.slot_drivers),
+            std::move(lowered.container_slots) };
+    };
+    const auto publish = [&](HirSharedSubprogram lowered, const bool announce)
+        -> std::optional<SubprogramId> {
+        if (design_.subprograms_.size()
+            >= std::numeric_limits<SubprogramId>::max()) {
+            return std::nullopt;
+        }
+        const auto program
+            = static_cast<SubprogramId>(design_.subprograms_.size());
+        lowered.program.name = "$subprogram_" + std::to_string(program);
+        if (announce) {
+            trace_shared("new id=" + std::to_string(program) + " ops="
+                + std::to_string(lowered.program.operations.size())
+                + " drivers="
+                + std::to_string(lowered.program.driver_regions.size())
+                + " slot_drivers=" + std::to_string(lowered.slot_drivers.size())
+                + " key=" + key.debug_text());
+        }
+        design_.subprograms_.push_back(std::move(lowered.program));
+        design_.subprogram_records_.push_back(record(lowered));
+        design_.subprogram_keys_.at(key).program = program;
+        ++nesting.published;
+        return program;
+    };
+    // What the nesting entered after this key, and the programs recorded
+    // since `from`.
+    const auto discard = [&](const std::size_t from) {
+        while (nesting.log.size() > log_mark + 1U) {
+            design_.subprogram_keys_.erase(
+                design_.subprogram_keys_.find(*nesting.log.back()));
+            nesting.log.pop_back();
+        }
+        nesting.published -= design_.subprograms_.size() - from;
+        const auto first = static_cast<std::ptrdiff_t>(from);
+        design_.subprograms_.erase(
+            design_.subprograms_.begin() + first, design_.subprograms_.end());
+        design_.subprogram_records_.erase(
+            design_.subprogram_records_.begin() + first,
+            design_.subprogram_records_.end());
+    };
+    auto first = lower();
+    if (!first.program) {
+        return std::nullopt;
+    }
+    // A program no call inside its lowering reached, or one discarded with
+    // the program below it that was reached so, is recorded as lowered.
+    if (!first.recursive || first.doomed) {
+        return publish(std::move(*first.program), true);
+    }
+    // The lowering made design objects other than a package object's
+    // (materialized once per declaration, which a second lowering finds):
+    // a second one could make them again. Or another lowering recorded
+    // programs meanwhile (which invocations outside this nesting name).
+    const auto made = (design_.signals_.size() - signals_before)
+        + (design_.container_objects_.size() - containers_before)
+        + (design_.string_objects_.size() - strings_before);
+    if (design_.subprograms_.size() - first_program
+            != nesting.published - published_before
+        || made != hir_cached_design_objects_ - cached_before) {
+        if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+            std::string text = "recursive kept objects signals="
+                + std::to_string(design_.signals_.size() - signals_before)
+                + " containers="
+                + std::to_string(
+                    design_.container_objects_.size() - containers_before)
+                + " strings="
+                + std::to_string(design_.string_objects_.size() - strings_before)
+                + " cached="
+                + std::to_string(hir_cached_design_objects_ - cached_before);
+            // The containers no counted scope made, and the signals.
+            std::vector<std::uint8_t> counted(
+                design_.container_objects_.size() - containers_before, 0U);
+            for (const auto& [from, end] : hir_cached_container_ranges_) {
+                for (auto object = std::max(from, containers_before);
+                    object < end; ++object) {
+                    counted[object - containers_before] = 1U;
+                }
+            }
+            for (auto object = containers_before;
+                object < design_.container_objects_.size(); ++object) {
+                if (counted[object - containers_before] == 0U) {
+                    text += " c:" + design_.container_objects_[object].name;
+                }
+            }
+            for (auto signal = signals_before; signal < design_.signals_.size();
+                ++signal) {
+                text += " s:" + design_.signals_[signal].name;
+            }
+            trace_shared(text + " key=" + key.debug_text());
+        }
+        return publish(std::move(*first.program), true);
+    }
+    // A recursive program (IEEE 1076-2008 4.2.1; IEEE 1800-2023 13.4.2):
+    // its id is reserved with this lowering's record, which describes the
+    // program completely (the recursive calls in it run in line), and it is
+    // lowered again: a recursive call then invokes it.
+    discard(first_program);
+    trace_shared("recursive discard from=" + std::to_string(first_program)
+        + " bodies=" + std::to_string(hir_bodies_lowered_ - bodies_before)
+        + " key=" + key.debug_text());
+    const auto reserved = publish(*first.program, false);
+    if (!reserved) {
+        return std::nullopt;
+    }
+    auto second = lower();
+    // The invocations made in the second lowering copy the interface
+    // registers of the first: each must be the second's register of the
+    // same position (only a LINE heap's are allocated where first used).
+    std::unordered_map<std::uint64_t, std::uint32_t> callee_of;
+    const auto register_key = [](const runtime::simir::SubprogramCopy& copy) {
+        return (static_cast<std::uint64_t>(copy.kind) << 32U) | copy.callee;
+    };
+    const auto matches = [&]() {
+        if (!second.program) {
+            return false;
+        }
+        const auto& one = *first.program;
+        const auto& two = *second.program;
+        if (one.interface.size() != two.interface.size()
+            || one.signal_slots != two.signal_slots
+            || one.container_slots.size() != two.container_slots.size()
+            || one.program.windows != two.program.windows) {
+            return false;
+        }
+        for (std::size_t index { }; index < one.interface.size(); ++index) {
+            const auto& a = one.interface[index];
+            const auto& b = two.interface[index];
+            if (a.kind != b.kind || a.out != b.out || a.width != b.width) {
+                return false;
+            }
+            const auto [entry, inserted]
+                = callee_of.try_emplace(register_key(a), b.callee);
+            if (!inserted && entry->second != b.callee) {
+                return false;
+            }
+        }
+        for (std::size_t index { }; index < one.container_slots.size();
+            ++index) {
+            const auto& a = one.container_slots[index];
+            const auto& b = two.container_slots[index];
+            if (a.owner != b.owner || a.formal != b.formal
+                || a.member != b.member || a.heap_type != b.heap_type
+                || a.heap_handles != b.heap_handles
+                || a.representative != b.representative
+                || a.alias != b.alias) {
+                return false;
+            }
+        }
+        const auto slot_read = [](const auto& entry) {
+            return std::tuple_cat(
+                std::tuple { entry.first }, sensitivity_fact(entry.second));
+        };
+        const auto slot_driver = [](const SlotDriverRegion& region) {
+            return std::tuple { region.slot, region.offset, region.width,
+                region.whole, region.dynamic.has_value(), region.dynamic_width };
+        };
+        const auto driver = [](const runtime::simir::Process::DriverRegion& region) {
+            return std::tuple { region.signal, region.offset, region.width,
+                region.whole, region.dormant };
+        };
+        const auto same_dynamic = [&]() {
+            // A dynamic slot region compares whole: none differ in order.
+            if (one.slot_drivers.size() != two.slot_drivers.size()) {
+                return false;
+            }
+            for (std::size_t index { }; index < one.slot_drivers.size();
+                ++index) {
+                if (one.slot_drivers[index].dynamic
+                    != two.slot_drivers[index].dynamic) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return sorted_facts(one.reads, sensitivity_fact)
+                == sorted_facts(two.reads, sensitivity_fact)
+            && sorted_facts(one.slot_reads, slot_read)
+                == sorted_facts(two.slot_reads, slot_read)
+            && sorted_facts(one.slot_drivers, slot_driver)
+                == sorted_facts(two.slot_drivers, slot_driver)
+            && same_dynamic()
+            && sorted_facts(one.program.driver_regions, driver)
+                == sorted_facts(two.program.driver_regions, driver);
+    };
+    if (matches()) {
+        const auto renumber = [&](runtime::simir::Process& program) {
+            for (auto& operation : program.operations) {
+                auto* invoke = runtime::simir::operation_get_if<
+                    runtime::simir::InvokeSubprogram>(&operation);
+                if (invoke == nullptr || invoke->callee != *reserved) {
+                    continue;
+                }
+                for (auto& copy : invoke->copies) {
+                    copy.callee = callee_of.at(register_key(copy));
+                }
+            }
+        };
+        bool identity = true;
+        for (const auto& [from, to] : callee_of) {
+            identity = identity && (from & 0xffffffffULL) == to;
+        }
+        if (!identity) {
+            for (auto program = static_cast<std::size_t>(*reserved) + 1U;
+                program < design_.subprograms_.size(); ++program) {
+                renumber(design_.subprograms_[program]);
+            }
+            renumber(second.program->program);
+        }
+        second.program->program.name
+            = "$subprogram_" + std::to_string(*reserved);
+        trace_shared("new id=" + std::to_string(*reserved) + " ops="
+            + std::to_string(second.program->program.operations.size())
+            + " drivers="
+            + std::to_string(second.program->program.driver_regions.size())
+            + " slot_drivers="
+            + std::to_string(second.program->slot_drivers.size())
+            + " recursive key=" + key.debug_text());
+        design_.subprograms_[*reserved] = std::move(second.program->program);
+        design_.subprogram_records_[*reserved] = record(*second.program);
+        return reserved;
+    }
+    // The second lowering describes another program: it is lowered once
+    // more as the first time, its recursive calls in line.
+    trace_shared("recursive differs key=" + key.debug_text());
+    discard(first_program);
+    design_.subprogram_keys_.at(key) = ElaboratedDesign::SubprogramKey { };
+    auto third = lower();
+    if (!third.program) {
+        return std::nullopt;
+    }
+    return publish(std::move(*third.program), true);
 }
 
 std::optional<Lowerer::HirSharedSubprogram>
@@ -1416,6 +1760,7 @@ Lowerer::lower_hir_shared_subprogram(
     child.process_.name = process_.name;
     child.process_.scheduling_domain = process_.scheduling_domain;
     child.hir_shared_child_ = true;
+    child.hir_shared_nesting_ = hir_shared_nesting_;
 
     // The frame again, its interface in registers of the program, allocated
     // first and in frame order.
@@ -1541,6 +1886,20 @@ Lowerer::lower_hir_shared_subprogram(
     }
     // The body's copy of the access value is the program's own.
     adopted.vhdl_protected_index.reset();
+    // An element constraint's bounds are values in the program: its
+    // expressions are the caller's (hir_shared_subprogram_key keys them).
+    for (auto& [formal, constraints] : adopted.vhdl_formal_element_constraints) {
+        for (auto& constraint : constraints) {
+            for (auto& range : constraint.constraints) {
+                if (!range.left && range.left_expression) {
+                    range.left = hir_constant_integer(*range.left_expression);
+                }
+                if (!range.right && range.right_expression) {
+                    range.right = hir_constant_integer(*range.right_expression);
+                }
+            }
+        }
+    }
     // A LINE formal's view and bounds are the program's interface
     // registers, owned by its frame (allocate_hir_vhdl_line_frame_bounds).
     for (std::size_t index { }; index < frame.arguments.size(); ++index) {
@@ -1881,9 +2240,24 @@ Lowerer::lower_hir_shared_subprogram(
         }
     }
     std::unordered_set<ContainerObjectId> program_heap_storage;
+    // A heap the program allocates in that is no design storage: the
+    // invoking process's heap of an access type. One declared in the
+    // protected type body of the object a method runs on, or in the
+    // subprogram itself, is named nowhere else (IEEE 1076-2008 12.1, 12.3):
+    // only the formals, the result, the enclosing activations and the
+    // object's private variables could hold a value of it past the
+    // activation. When none can, no value of the type outlives the
+    // activation, and each activation allocates in a heap of its own (its
+    // registers start empty, InvokeSubprogram).
+    std::unordered_set<std::uint32_t> activation_heaps;
     for (const auto& [type, heap] : child.hir_vhdl_access_heaps_) {
         const auto objects = loaded_heaps.find(heap.objects);
         const auto handles = loaded_heaps.find(heap.issued_handles);
+        if (!heap.shared_objects && objects == loaded_heaps.end()
+            && handles == loaded_heaps.end()) {
+            activation_heaps.insert(type);
+            continue;
+        }
         // A shared variable's heap is also the process's (loaded when it
         // resumes, stored before it suspends): a program would leave the
         // process's copy stale.
@@ -1893,6 +2267,13 @@ Lowerer::lower_hir_shared_subprogram(
         }
         program_heap_storage.insert(objects->second);
         program_heap_storage.insert(handles->second);
+    }
+    if (!activation_heaps.empty()) {
+        if (const auto reason = hir_activation_heap_refusal(
+                frame, child, activation_heaps)) {
+            return refuse_content(
+                "side state access heap " + std::string { *reason });
+        }
     }
     if (child.hir_vhdl_access_reclaimed_) {
         return refuse_content("side state access reclamation");
@@ -2065,6 +2446,9 @@ Lowerer::lower_hir_shared_subprogram(
     driver_regions.insert(driver_regions.end(),
         child.hir_invoked_driver_regions_.begin(),
         child.hir_invoked_driver_regions_.end());
+    // (Each region once: a program's list joins its callees' lists, so
+    // repeats would grow with the call paths, not the signals.)
+    elaboration_detail::unique_driver_regions(driver_regions);
     // (What the programs it invokes drive through its own slots.)
     slot_drivers.insert(slot_drivers.end(),
         child.hir_slot_driver_regions_.begin(),
@@ -2171,6 +2555,170 @@ Lowerer::lower_hir_shared_subprogram(
         std::move(slot_drivers),
         std::move(container_slots),
     };
+}
+
+bool Lowerer::hir_recursive_call(const semantic::DeclarationId body) const
+{
+    return (active_hir_callable_
+               && *active_hir_callable_ < hir_callable_frames_.size()
+               && hir_callable_frames_[*active_hir_callable_].declaration
+                   == body)
+        || (hir_shared_nesting_ != nullptr
+            && hir_shared_nesting_->declarations.contains(body.value()));
+}
+
+std::optional<std::string_view> Lowerer::hir_activation_heap_refusal(
+    const HirCallableFrame& frame, const Lowerer& child,
+    const std::unordered_set<std::uint32_t>& heaps) const
+{
+    const auto& unit = *specialized_hir_unit_;
+    const auto callee = unit.find_declaration(frame.declaration);
+    if (!callee || callee->vhdl == nullptr) {
+        return "callee";
+    }
+    if (frame.enclosing_callable_invocation_identity) {
+        return "enclosing";
+    }
+    if (!frame.vhdl_protected_formals.empty()) {
+        return "protected formal";
+    }
+    const bool method = frame.vhdl_protected_receiver.has_value()
+        || !frame.vhdl_protected_members.empty();
+    for (const auto type : heaps) {
+        const auto definition
+            = unit.find_type(semantic::TypeId::from_index(type));
+        if (!definition || definition->vhdl == nullptr) {
+            return "type";
+        }
+        const auto declared
+            = unit.find_declaration(definition->vhdl->declaration);
+        if (!declared || declared->vhdl == nullptr) {
+            return "type declaration";
+        }
+        const auto scope = declared->vhdl->scope;
+        if (callee->vhdl->nested_scope != scope
+            && !(method && callee->vhdl->scope == scope)) {
+            return "type scope";
+        }
+    }
+    // Whether an object of `subtype` can hold a value of one of the heaps'
+    // types: of the type, in a subelement, or in an object one designates
+    // (5.3, 5.4).
+    std::unordered_set<std::uint32_t> visited;
+    bool unknown { };
+    std::string_view unknown_reason;
+    const auto holds = [&](const auto& self,
+                           const semantic::vhdl::SubtypeIndication& subtype)
+        -> bool {
+        const auto effective
+            = hir_effective_vhdl_subtype(subtype).value_or(subtype);
+        // A type STD or IEEE provides (STD.STANDARD, STD_LOGIC_1164,
+        // NUMERIC_STD, FIXED_PKG) holds no access value, but for TEXTIO's
+        // LINE and LINE_VECTOR (IEEE 1076-2008 16.4).
+        for (const auto* provided : { &subtype, &effective }) {
+            using semantic::vhdl::ProvidedType;
+            if (provided->provided_type == ProvidedType::textio_line
+                || provided->provided_type == ProvidedType::textio_line_vector) {
+                break;
+            }
+            if (provided->builtin_type
+                    != semantic::vhdl::BuiltinTypeIdentity::none
+                || provided->provided_type != ProvidedType::none) {
+                return false;
+            }
+        }
+        auto target = effective.type_mark.target;
+        if (!target.valid()) {
+            target = subtype.type_mark.target;
+        }
+        if (!target.valid()) {
+            // A predefined type the tool supplies (STD.STANDARD) holds no
+            // access value.
+            if (effective.type_mark.builtin_declaration
+                || subtype.type_mark.builtin_declaration) {
+                return false;
+            }
+            unknown = true;
+            unknown_reason = "unresolved";
+            if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+                trace_shared("activation heap type mark raw='"
+                    + subtype.type_mark.spelling + "' effective='"
+                    + effective.type_mark.spelling + "' domain="
+                    + std::to_string(static_cast<int>(effective.domain))
+                    + " unconstrained="
+                    + std::to_string(effective.unconstrained));
+            }
+            return true;
+        }
+        if (!visited.insert(target.value()).second) {
+            return false;
+        }
+        const auto type = unit.find_type(target);
+        if (!type || type->vhdl == nullptr) {
+            unknown = true;
+            unknown_reason = "missing";
+            return true;
+        }
+        const auto& definition = *type->vhdl;
+        switch (definition.form) {
+        case semantic::vhdl::TypeForm::access:
+            return heaps.contains(definition.id.value())
+                || (definition.designated_subtype
+                    && support::with_stack([&] {
+                           return self(self, *definition.designated_subtype);
+                       }));
+        case semantic::vhdl::TypeForm::array:
+            return definition.element_subtype
+                && support::with_stack([&] {
+                       return self(self, *definition.element_subtype);
+                   });
+        case semantic::vhdl::TypeForm::record:
+            return std::ranges::any_of(definition.record_elements,
+                [&](const semantic::vhdl::RecordElement& element) {
+                    return support::with_stack(
+                        [&] { return self(self, element.subtype); });
+                });
+        default:
+            return false;
+        }
+    };
+    const auto declaration_holds = [&](const semantic::DeclarationId id) {
+        const auto declaration = unit.find_declaration(id);
+        if (!declaration || declaration->vhdl == nullptr) {
+            unknown = true;
+            unknown_reason = "declaration";
+            return true;
+        }
+        visited.clear();
+        return declaration->vhdl->subtype
+            && holds(holds, *declaration->vhdl->subtype);
+    };
+    for (const auto formal : frame.formals) {
+        if (declaration_holds(formal)) {
+            if (unknown && support::trace_enabled(support::TraceChannel::hir_frames)) {
+                trace_shared("activation heap formal " + std::to_string(formal.value())
+                    + " " + std::string { unknown_reason });
+            }
+            return unknown ? "formal type" : "formal";
+        }
+    }
+    visited.clear();
+    if (callee->vhdl->callable && callee->vhdl->callable->return_type
+        && holds(holds, *callee->vhdl->callable->return_type)) {
+        return unknown ? "result type" : "result";
+    }
+    for (const auto& lowered : child.hir_callable_frames_) {
+        for (const auto& member : lowered.vhdl_protected_members) {
+            // The object's anchor (no declaration) holds no value.
+            if (!member.declaration.valid()) {
+                continue;
+            }
+            if (declaration_holds(member.declaration)) {
+                return unknown ? "private variable type" : "private variable";
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)

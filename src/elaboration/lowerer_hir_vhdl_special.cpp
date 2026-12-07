@@ -1989,6 +1989,8 @@ bool Lowerer::hir_vhdl_design_level_declaration(
 std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
     const std::span<const semantic::ExpressionId> actuals)
 {
+    // A file object's support storage is made once (vhdl_support_storage_).
+    const CachedDesignObjectScope made_once { *this };
     std::vector<HirVhdlGlobalFile> bound;
     if (specialized_hir_unit_ == nullptr) {
         return bound;
@@ -2150,6 +2152,8 @@ void Lowerer::release_hir_vhdl_global_files(
 bool Lowerer::materialize_hir_vhdl_global_constant(
     const HirLazyGlobalConstant& constant)
 {
+    // Its support storage is made once (vhdl_support_storage_).
+    const CachedDesignObjectScope made_once { *this };
     const auto declaration_id = constant.declaration;
     const auto* declaration = find_vhdl_declaration(
         *specialized_hir_unit_, declaration_id);
@@ -2332,6 +2336,8 @@ std::optional<std::vector<Lowerer::HirVhdlProtectedMember>>
 Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
     const semantic::vhdl::TypeDefinition& body)
 {
+    // Its member storage is made once, at the object's first use.
+    const CachedDesignObjectScope made_once { *this };
     // BD2 E1 R2c: the first object whose first member is the anchor
     // (ElaboratedDesign index).
     const auto anchored_object = design_.protected_object_first_anchored(anchor);
