@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -184,9 +185,9 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
-    // The program runs on its own interpreter, which holds no subprogram
-    // programs of the design.
-    lowerer.set_shared_subprograms_allowed(false);
+    // The bodies the program calls are the design's shared subprogram
+    // programs (REPLAN R4): the run copies the ones it invokes
+    // (run_compiled_vhdl_elaboration_program).
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     // The design entity instance (or region) being elaborated, whose
@@ -418,6 +419,77 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     for (auto& driver : compacted.driver_regions) {
         compact = compact && rename(driver.signal);
     }
+    // The design's shared subprogram programs the run invokes (REPLAN R4),
+    // in the order first reached: the run's interpreter holds copies of
+    // those only, numbered densely in that order. Their signals are named
+    // after the process's (the memo compares the whole sequence and their
+    // values: a callee reads the package signals it names).
+    std::vector<runtime::simir::SubprogramId> callees;
+    std::unordered_map<runtime::simir::SubprogramId, runtime::simir::SubprogramId>
+        local_callees;
+    const auto reach = [&](const runtime::simir::Process& program) {
+        for (const auto& operation : program.operations) {
+            if (const auto* const invoke
+                = runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(
+                    &operation);
+                invoke != nullptr
+                && local_callees
+                       .try_emplace(invoke->callee,
+                           static_cast<runtime::simir::SubprogramId>(
+                               callees.size()))
+                       .second) {
+                if (invoke->callee >= design_.subprograms_.size()) {
+                    throw std::logic_error(
+                        "elaboration program invokes an unknown subprogram program");
+                }
+                callees.push_back(invoke->callee);
+            }
+        }
+    };
+    reach(process);
+    std::vector<runtime::simir::Process> callee_programs;
+    std::vector<runtime::simir::Process> renamed_callees;
+    for (std::size_t next = 0; next < callees.size(); ++next) {
+        const auto& program = design_.subprograms_[callees[next]];
+        reach(program);
+        callee_programs.push_back(program);
+        if (!compact) {
+            continue;
+        }
+        auto renamed = program;
+        for (std::size_t index = 0;
+             compact && index < renamed.operations.size(); ++index) {
+            auto operation = renamed.operations.expanded(index);
+            bool changed { };
+            compact = remap_operation_signals(
+                operation, rename, std::nullopt, &changed);
+            if (compact && changed) {
+                renamed.operations.replace(index, std::move(operation));
+            }
+        }
+        renamed_callees.push_back(std::move(renamed));
+    }
+    // Each invocation names its program's copy.
+    const auto number_callees = [&](runtime::simir::Process& program) {
+        std::vector<std::size_t> invocations;
+        std::size_t at { };
+        for (const auto& operation : program.operations) {
+            if (runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(
+                    &operation)
+                != nullptr) {
+                invocations.push_back(at);
+            }
+            ++at;
+        }
+        for (const auto index : invocations) {
+            auto operation = program.operations.expanded(index);
+            auto& invoke
+                = *runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(
+                    &operation);
+            invoke.callee = local_callees.at(invoke.callee);
+            program.operations.replace(index, std::move(operation));
+        }
+    };
     // The signals the program itself names; the container objects' change
     // signals follow.
     const auto named_signals = sources.size();
@@ -448,6 +520,10 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     const bool memoize_early = value != nullptr && compact && named_result
         && design_.container_change_signals_below(design_.signals_.size())
         && elaboration_program_memoizable(compacted)
+        && std::ranges::all_of(renamed_callees,
+            [](const runtime::simir::Process& program) {
+                return elaboration_program_memoizable(program);
+            })
         && std::ranges::none_of(
             std::span { sources }.first(named_signals),
             [&](const SignalId signal) {
@@ -549,6 +625,12 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     for (auto& object : containers) {
         static_cast<void>(interpreter.add_container_object(std::move(object)));
     }
+    auto& programs = compact ? renamed_callees : callee_programs;
+    for (auto& program : programs) {
+        number_callees(program);
+        static_cast<void>(interpreter.add_subprogram(std::move(program)));
+    }
+    number_callees(process);
     static_cast<void>(interpreter.add_process(std::move(process)));
     // A value too costly to compute at elaboration is rejected, not
     // computed indefinitely. The budget counts operations and their work
@@ -794,9 +876,8 @@ std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
-    // The program runs on its own interpreter, which holds no subprogram
-    // programs of the design.
-    lowerer.set_shared_subprograms_allowed(false);
+    // The bodies the program calls are the design's shared subprogram
+    // programs (REPLAN R4): the run copies the ones it invokes.
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
@@ -864,8 +945,7 @@ HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&specialization);
-    // The program runs on its own interpreter, which holds no subprogram
-    // programs of the design.
+    // Only the shape is asked: nothing runs, so no body becomes a program.
     lowerer.set_shared_subprograms_allowed(false);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
