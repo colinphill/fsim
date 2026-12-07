@@ -710,26 +710,33 @@ public:
     /// `newer_activations` reads the register as an outer activation of its
     /// automatic callable held it: the value saved when the callable was
     /// entered again that many activations deeper.
+    /// `frame` names a shared program's frame (gate BF P1): the activation at
+    /// that depth of the running thread's program activations.
     [[nodiscard]] PackedLogic4 debug_register(ProcessId process,
         RegisterId reg, std::size_t width,
-        std::size_t newer_activations = 0U, bool written_here = false) const;
+        std::size_t newer_activations = 0U, bool written_here = false,
+        const DebugFrameProgram& frame = { }) const;
     /// Writes the register as an outer activation of its callable saved it
     /// (debug_register with `newer_activations`).
     void debug_write_saved_register(ProcessId process, RegisterId reg,
         const PackedLogic4& value, std::size_t newer_activations);
     [[nodiscard]] std::string debug_string_register(ProcessId process,
-        StringRegisterId reg, std::size_t newer_activations = 0U) const;
+        StringRegisterId reg, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { }) const;
     [[nodiscard]] ContainerValue debug_container_register(
-        ProcessId process, ContainerRegisterId reg) const;
+        ProcessId process, ContainerRegisterId reg,
+        const DebugFrameProgram& frame = { }) const;
     /// Replaces a dynamic array, queue or associative array register of a
     /// thread member (vpi_put_value_array on a frame's automatic container,
     /// IEEE 1800-2023 38.34); a kernel fixed array throws.
     void debug_write_container_register(
-        ProcessId process, ContainerRegisterId reg, const ContainerValue& value);
+        ProcessId process, ContainerRegisterId reg, const ContainerValue& value,
+        const DebugFrameProgram& frame = { });
     /// Writes a string register of a thread member (a frame's automatic
     /// string, IEEE 1800-2023 37.43 with vpi_put_value, 38.34).
     void debug_write_string_register(ProcessId process, StringRegisterId reg,
-        std::string_view value, std::size_t newer_activations = 0U);
+        std::string_view value, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { });
     /// A design container object the kernel holds in its own element
     /// storage (a protected type's variable of a shared variable, an array
     /// no signal aliases) is current only there: a host read copies its
@@ -777,7 +784,8 @@ public:
     /// assignments first (schedule_initial_update).
     void run_initial_update();
     void debug_write_register(
-        ProcessId process, RegisterId reg, const PackedLogic4& value);
+        ProcessId process, RegisterId reg, const PackedLogic4& value,
+        const DebugFrameProgram& frame = { });
 
 private:
     struct NativeUnit {
@@ -1591,6 +1599,14 @@ private:
     std::vector<std::vector<std::uint32_t>> subprogram_projected_slots_;
     std::vector<std::vector<std::pair<RegisterId, std::uint32_t>>>
         subprogram_interface_widths_;
+    /// Per program, the container registers invocations copy in or out
+    /// (SubprogramCopy::callee), which stay reference-format values.
+    std::vector<std::vector<ContainerRegisterId>> subprogram_copied_containers_;
+    /// Per program, 1 when the kernel may hold its other container
+    /// registers natively as a process's (plan_reference_containers): no
+    /// activation of it is ever set aside, as a recursive or suspending
+    /// program's is (capture_activation keeps only reference values).
+    std::vector<std::uint8_t> subprogram_native_containers_;
     /// Each program's container registers as an activation starts: the
     /// default value of each register's type (copy-on-write, as the
     /// reference's invoke_subprogram makes them).
@@ -1627,6 +1643,39 @@ private:
         std::vector<ContainerObjectId> bound_containers;
     };
     void capture_activation(const Member& member, SubprogramActivationState& state) const;
+    /// The program activations of the running thread, outermost first: a
+    /// debug frame of depth d (DebugFrameProgram::activation_depth) is entry
+    /// d - 1 (gate BF P1, kernel debug half). `state` holds an activation
+    /// that does not run on its member's own state (a parked ancestor of a
+    /// resumed one); `set_aside` is the state of the member's previous
+    /// activation this one set aside on entry (a recursive invocation's
+    /// outer one), which holds that activation's frame meanwhile.
+    struct LiveActivation {
+        std::uint32_t member { static_kernel_detail::no_slot };
+        SubprogramActivationState* state { };
+        SubprogramActivationState* set_aside { };
+    };
+    std::vector<LiveActivation> live_activations_;
+    /// The member a debug frame of `process` reads, and the state holding
+    /// it when that is not the member's own (null).
+    struct DebugFrameTarget {
+        std::uint32_t member { static_kernel_detail::no_slot };
+        SubprogramActivationState* state { };
+    };
+    [[nodiscard]] DebugFrameTarget debug_frame_target(
+        ProcessId process, const DebugFrameProgram& frame) const;
+    /// A program member's points name its program and the depth of its
+    /// running activation; none for any other member.
+    [[nodiscard]] std::optional<DebugFrameProgram> point_frame_program(
+        std::uint32_t member) const;
+    /// A register of an activation set aside (debug_frame_target), as the
+    /// member's own would read and take it.
+    [[nodiscard]] PackedLogic4 saved_register(std::uint32_t member,
+        const SubprogramActivationState& state, RegisterId reg,
+        std::size_t width) const;
+    void write_saved_register(std::uint32_t member,
+        SubprogramActivationState& state, RegisterId reg,
+        const PackedLogic4& value);
     /// The design object a member's container operand denotes: a program's
     /// slot through its running activation's binding (REPLAN R4).
     [[nodiscard]] static ContainerObjectId container_object_of(
@@ -3411,6 +3460,11 @@ private:
         /// The last debug point the thread passed (a source position for
         /// its process_suspend notification); no_slot before the first.
         std::uint32_t last_point { static_kernel_detail::no_slot };
+        /// The member whose operations last_point indexes: the thread's own
+        /// (no_slot), or a shared program's whose activation ran last in
+        /// the thread's step (run_activation), as the reference's process
+        /// state passes the program's statements.
+        std::uint32_t last_point_member { static_kernel_detail::no_slot };
         /// Debugger plan: the process id of a fork child (as the reference
         /// evaluator numbers them); no_slot for a member's own threads.
         std::uint32_t debug_process { static_kernel_detail::no_slot };

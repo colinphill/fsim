@@ -75,6 +75,13 @@ Capture run_once(
        project->design.processes().front().debug_locals) {
     capture.locals.push_back(local.name);
   }
+  // A body the design shares (FSIM_SHARED_SUBPROGRAMS) keeps its locals in
+  // its program's tables, which its frames read (IEEE 1800-2023 37.43).
+  for (const auto& program : project->design.subprograms()) {
+    for (const auto& local : program.debug_locals) {
+      capture.locals.push_back(local.name);
+    }
+  }
 
   fsim::app::Simulation simulation{
       std::move(*project), config.run.max_deltas, engine};

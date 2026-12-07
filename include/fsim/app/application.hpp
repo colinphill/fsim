@@ -612,9 +612,11 @@ public:
         runtime::simir::ProcessId process, std::size_t slot,
         const runtime::simir::DebugFrameProgram& frame = { }) const;
     /// Deposit a value into a variable of a process (VHPI 22.5.2).
+    /// `frame` names the frame's program and activation, as for the reads.
     void write_process_local(runtime::simir::ProcessId process,
         std::size_t local_index, const runtime::PackedLogic4& value,
-        std::size_t newer_activations = 0U);
+        std::size_t newer_activations = 0U,
+        const runtime::simir::DebugFrameProgram& frame = { });
     /// Force or release bits [offset, offset + width) of a variable of a
     /// process (VHPI 22.5.2).
     void force_process_local(runtime::simir::ProcessId process,
@@ -639,7 +641,8 @@ public:
         const runtime::simir::DebugFrameProgram& frame = { }) const;
     void write_process_string_local(runtime::simir::ProcessId process,
         std::size_t local_index, std::string_view value,
-        std::size_t newer_activations = 0U);
+        std::size_t newer_activations = 0U,
+        const runtime::simir::DebugFrameProgram& frame = { });
     /// An automatic variable of a frame of a method the host class executor
     /// runs (IEEE 1800-2023 37.43 detail 1): its HIR declaration index and
     /// name, and whether it holds a string.
@@ -669,7 +672,8 @@ public:
     /// of an event array that no thread has used yet takes on its first use.
     [[nodiscard]] std::uint64_t create_dynamic_event();
     void write_process_container_local(runtime::simir::ProcessId process,
-        std::size_t local_index, const runtime::simir::ContainerValue& value);
+        std::size_t local_index, const runtime::simir::ContainerValue& value,
+        const runtime::simir::DebugFrameProgram& frame = { });
     [[nodiscard]] runtime::simir::ContainerValue
     read_process_container_local(
         runtime::simir::ProcessId process, std::size_t local_index,

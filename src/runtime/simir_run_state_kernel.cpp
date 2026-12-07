@@ -524,6 +524,7 @@ void Kernel::run_state_io(RunStateArchive& ar)
         FSIM_RS_IO("kernel.thread", delivered, ar, thread);
         FSIM_RS_IO("kernel.thread", stack, ar, thread);
         FSIM_RS_IO("kernel.thread", last_point, ar, thread);
+        FSIM_RS_IO("kernel.thread", last_point_member, ar, thread);
         FSIM_RS_IO("kernel.thread", debug_process, ar, thread);
         FSIM_RS_IO("kernel.thread", order, ar, thread);
     }

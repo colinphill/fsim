@@ -3088,6 +3088,8 @@ struct Interpreter::Impl : SchedulerBatchTask {
     /// Registers the signals a program's sampled reads need histories of
     /// (sampled_value_dependency_mask).
     void record_sampled_dependencies(const ProcessProgramView& process);
+    /// The same for a subprogram program's operations (add_subprogram).
+    void record_sampled_dependencies(const OperationList& operations);
     /// Run-time growth for a lazy MIPD graft (Interpreter::graft_net_delay):
     /// the signal and process tables extended past the ones sized at start.
     SignalId push_signal_late(Signal signal);
@@ -4200,7 +4202,8 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::string_view scope = { },
         std::string_view callee = { },
         std::optional<ProcessId> parent = std::nullopt,
-        const DebugPoint* frame = nullptr);
+        const DebugPoint* frame = nullptr,
+        const DebugFrameProgram* frame_program = nullptr);
 
     [[nodiscard]] bool monitor_watches(
         const SignalId signal) const;

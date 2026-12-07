@@ -202,6 +202,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::spawn_thread(
     thread.delivered.clear();
     thread.stack.clear();
     thread.last_point = no_slot;
+    thread.last_point_member = no_slot;
     thread.debug_process = no_slot;
     thread.member = member;
     thread.pc = pc;
@@ -262,7 +263,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::spawn_thread(
             debug_children_[id] = member;
         }
     }
-    if (debug_points_ && impl_.execution_point_hook) {
+    // A program's activation runs on a thread of its own as a part of the
+    // invoking thread's step: no thread of its own for the debugger (a fork
+    // inside it is one).
+    if (debug_points_ && impl_.execution_point_hook
+        && (parent != no_slot || members_[member].subprogram == no_slot)) {
         notify_thread(index, ExecutionPointKind::thread_start);
     }
     return index;
@@ -309,14 +314,25 @@ void Interpreter::Impl::StaticKernel::notify_thread(
         for (std::uint32_t at = pc; at < operation_count && at < pc + 8U
              && !take(at); ++at) {
         }
+    } else if (thread.last_point_member != no_slot) {
+        const auto& last = members_[thread.last_point_member];
+        if (thread.last_point < last.operations().size()) {
+            if (const auto* point
+                = operation_get_if<DebugPoint>(&last.operations()[thread.last_point])) {
+                source = point->source;
+                scope = point->scope.str();
+            }
+        }
     } else if (thread.last_point < operation_count) {
         take(thread.last_point);
     }
+    const auto frame_program = point_frame_program(thread.member);
     impl_.notify_execution_point(identity(thread), member.process,
-        program_of(member),
+        frame_program ? member_program(thread.member) : program_of(member),
         static_cast<InstructionIndex>(
             pc < member.origin.size() ? member.origin[pc] : pc),
-        kind, source, scope, { }, parent);
+        kind, source, scope, { }, parent, nullptr,
+        frame_program ? &*frame_program : nullptr);
 }
 
 void Interpreter::Impl::StaticKernel::ready_thread(const std::uint32_t index)
@@ -836,7 +852,8 @@ void Interpreter::Impl::StaticKernel::wake_transaction_waiters()
 void Interpreter::Impl::StaticKernel::release_thread(const std::uint32_t index)
 {
     auto& thread = threads_[index];
-    if (thread.alive && debug_points_ && impl_.execution_point_hook) {
+    if (thread.alive && debug_points_ && impl_.execution_point_hook
+        && (thread.parent != no_slot || members_[thread.member].subprogram == no_slot)) {
         notify_thread(index, ExecutionPointKind::thread_end);
     }
     thread.alive = false;
@@ -2055,6 +2072,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     subprogram_members_.assign(count, no_slot);
     subprogram_interface_widths_.assign(count, { });
+    subprogram_copied_containers_.assign(count, { });
     // The programs that drive signals (REPLAN R3 step 4d): a signal
     // assignment, or an invocation of such a program, to a fixed point.
     // Each runs as one member per invoking process, whose drivers its
@@ -2183,6 +2201,9 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             for (const auto& copy : invoke->copies) {
                 if (copy.kind == SubprogramRegisterKind::packed && !copy.out) {
                     widths.emplace_back(copy.callee, copy.width);
+                } else if (copy.kind == SubprogramRegisterKind::container) {
+                    subprogram_copied_containers_[invoke->callee].push_back(
+                        static_cast<ContainerRegisterId>(copy.callee));
                 }
             }
             if (subprogram_drives_[invoke->callee] != 0U) {
@@ -2358,6 +2379,78 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                 pending.push_back(invoker);
             }
         }
+    }
+    // The programs whose activations are never set aside hold their
+    // containers natively: none that may suspend, and none on a cycle of
+    // invocations (a recursive one, IEEE 1800-2023 13.4.2), found as the
+    // strongly connected components of the invocation graph (Kosaraju:
+    // finishing order over the invoked edges, then components over the
+    // invoking ones).
+    std::vector<std::vector<SubprogramId>> invoked(count);
+    std::vector<std::uint8_t> self_invoking(count, 0U);
+    for (SubprogramId id = 0U; id < count; ++id) {
+        for (const auto invoker : invokers[id]) {
+            invoked[invoker].push_back(id);
+            if (invoker == id) {
+                self_invoking[id] = 1U;
+            }
+        }
+    }
+    std::vector<SubprogramId> finished;
+    finished.reserve(count);
+    {
+        std::vector<std::uint8_t> seen(count, 0U);
+        std::vector<std::pair<SubprogramId, std::size_t>> stack;
+        for (SubprogramId root = 0U; root < count; ++root) {
+            if (seen[root] != 0U) {
+                continue;
+            }
+            seen[root] = 1U;
+            stack.emplace_back(root, 0U);
+            while (!stack.empty()) {
+                auto& [id, next] = stack.back();
+                if (next < invoked[id].size()) {
+                    const auto to = invoked[id][next++];
+                    if (seen[to] == 0U) {
+                        seen[to] = 1U;
+                        stack.emplace_back(to, 0U);
+                    }
+                    continue;
+                }
+                finished.push_back(id);
+                stack.pop_back();
+            }
+        }
+    }
+    std::vector<std::uint32_t> component(count, no_slot);
+    std::vector<std::uint32_t> component_size;
+    for (auto order = finished.size(); order-- > 0U;) {
+        const auto root = finished[order];
+        if (component[root] != no_slot) {
+            continue;
+        }
+        const auto label = static_cast<std::uint32_t>(component_size.size());
+        component_size.push_back(0U);
+        std::vector<SubprogramId> walk { root };
+        component[root] = label;
+        while (!walk.empty()) {
+            const auto id = walk.back();
+            walk.pop_back();
+            ++component_size[label];
+            for (const auto invoker : invokers[id]) {
+                if (component[invoker] == no_slot) {
+                    component[invoker] = label;
+                    walk.push_back(invoker);
+                }
+            }
+        }
+    }
+    subprogram_native_containers_.assign(count, 0U);
+    for (SubprogramId id = 0U; id < count; ++id) {
+        subprogram_native_containers_[id] = subprogram_suspends_[id] == 0U
+                && self_invoking[id] == 0U
+                && component_size[component[id]] == 1U
+            ? 1U : 0U;
     }
     // An interface register whose invocations copy different widths (or
     // one the lowering left unknown) is a reference value.
@@ -3030,6 +3123,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
             if (std::exchange(restored, true)) {
                 return;
             }
+            kernel.live_activations_.pop_back();
             --kernel.subprogram_depth_;
             kernel.subprogram_returned_ = returned;
             callee.process = process;
@@ -3041,6 +3135,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         ~Activation() { restore(); }
     } activation { *this, callee, saved, callee.process, callee.subprogram_active,
         subprogram_returned_ };
+    live_activations_.push_back(
+        { callee_index, nullptr, saved ? &*saved : nullptr });
     ++subprogram_depth_;
     callee.process = caller.process;
     callee.subprogram_active = true;
@@ -3078,7 +3174,40 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     }
     if (operation.callee < subprogram_container_defaults_.size()
         && !subprogram_container_defaults_[operation.callee].empty()) {
-        callee.dynamic_containers = subprogram_container_defaults_[operation.callee];
+        const auto& defaults = subprogram_container_defaults_[operation.callee];
+        if (!callee.holds_kernel_dynamic) {
+            callee.dynamic_containers = defaults;
+        } else {
+            // A register the kernel holds takes its default in place
+            // (plan_reference_containers); the others are reference values.
+            if (callee.dynamic_containers.size() < defaults.size()) {
+                callee.dynamic_containers.resize(defaults.size());
+            }
+            for (std::size_t id = 0U; id < defaults.size(); ++id) {
+                const auto reg = static_cast<ContainerRegisterId>(id);
+                if (callee.generic_container(reg)
+                    || id >= callee.container_registers.size()
+                    || callee.container_registers[id] == no_container) {
+                    callee.dynamic_containers[id] = defaults[id];
+                    continue;
+                }
+                const auto held = callee.container_registers[id];
+                const auto& container = containers_[held];
+                // A register aliasing a design object's storage (an object
+                // it binds, dynamic_object_aliases) takes its value from that
+                // binding: the object keeps its own.
+                if (container.object < container_of_object_.size()
+                    && container_of_object_[container.object] == held) {
+                    continue;
+                }
+                if (container.storage != StaticKernelContainerStorage::dynamic) {
+                    callee.dynamic_containers[id] = defaults[id];
+                    continue;
+                }
+                static_kernel_detail::assign_dynamic_value(
+                    dynamic_headers_[container.dynamic_header], *defaults[id]);
+            }
+        }
     }
     // Its string registers start empty (the reference's fresh frame): a
     // string an earlier activation built is not this one's.
@@ -3164,11 +3293,24 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
         }
     }
     subprogram_returned_ = false;
+    // The invoking thread: the one passed, or (a compiled invocation) the
+    // thread running the caller's step.
+    const auto invoking_thread = caller_thread != no_slot ? caller_thread
+        : running_thread_ != no_slot && threads_[running_thread_].member == caller_index
+        ? running_thread_ : no_slot;
     const auto thread = spawn_thread(callee_index, 0U, no_slot, no_slot);
     // The activation is part of the invoking thread's step: no thread
     // events of its own for the debugger.
     threads_[thread].entered = true;
     run_thread(thread);
+    // The invoking thread's last statement is the program's last (the
+    // reference runs it in the invoking process's state).
+    if (invoking_thread != no_slot && threads_[thread].last_point != no_slot) {
+        threads_[invoking_thread].last_point = threads_[thread].last_point;
+        threads_[invoking_thread].last_point_member
+            = threads_[thread].last_point_member != no_slot
+            ? threads_[thread].last_point_member : callee_index;
+    }
     if (threads_[thread].alive && threads_[thread].member == callee_index) {
         // The program suspended the invoking process (a wait, STOP: IEEE
         // 1076-2008 10.2, 16.5): its activation is parked on its thread
@@ -3316,7 +3458,22 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     ++subprogram_depth_;
     subprogram_returned_ = false;
     threads_[thread].parked_activation = no_slot;
+    // The resumed thread's activations (debug frames): its parked ancestors
+    // (each invoking thread waits in its own parked activation), outermost
+    // first, then this one; the interrupted thread's come back after.
+    auto interrupted = std::move(live_activations_);
+    live_activations_.clear();
+    for (auto caller = record.caller_thread; caller != no_slot
+         && threads_[caller].parked_activation != no_slot;) {
+        auto& ancestor = *parked_activations_[threads_[caller].parked_activation];
+        live_activations_.insert(live_activations_.begin(),
+            { ancestor.callee_member, &ancestor.state, nullptr });
+        caller = ancestor.caller_thread;
+    }
+    live_activations_.push_back(
+        { record.callee_member, nullptr, outer ? &*outer : nullptr });
     const auto restore = [&] {
+        live_activations_ = std::move(interrupted);
         if (outer) {
             load_activation(callee, *outer);
         }
@@ -3348,6 +3505,12 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     record.returned = returned;
     record.ended = !returned;
     restore();
+    if (record.caller_thread != no_slot && threads_[thread].last_point != no_slot) {
+        threads_[record.caller_thread].last_point = threads_[thread].last_point;
+        threads_[record.caller_thread].last_point_member
+            = threads_[thread].last_point_member != no_slot
+            ? threads_[thread].last_point_member : record.callee_member;
+    }
     // The invoking process goes on at once (as after a return on the host
     // stack): its thread takes the results at the invocation, or ends
     // there when a halt ended the activation.
@@ -6733,7 +6896,7 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
         } else if constexpr (std::is_same_v<T, ReturnSubprogram>) {
             // The end of a shared subprogram program's activation: its
             // thread ends, and invoke_subprogram copies the results back.
-            suspend_point = true;
+            // The invoking process goes on: no suspension point.
             subprogram_returned_ = true;
             outcome = Boundary::finish;
         } else if constexpr (std::is_same_v<T, Halt>) {
@@ -6890,6 +7053,7 @@ bool Interpreter::Impl::StaticKernel::debug_point(
             || probe_point->kind == DebugPointKind::block_exit);
     if (!probe_only) {
         thread.last_point = pc;
+        thread.last_point_member = no_slot;
         member.debug_pc = pc;
     }
     member.debug_reached_pc = pc;
@@ -6957,12 +7121,16 @@ bool Interpreter::Impl::StaticKernel::debug_point(
         pc < member.origin.size() ? member.origin[pc] : pc);
     // A member is a design process: its runtime and design ids agree; a fork
     // child has an id of its own.
+    // A program member's point names the program and its activation (gate
+    // BF P1): its tables describe the frame.
+    const auto frame_program = point_frame_program(thread.member);
     impl_.notify_execution_point(
         thread.debug_process != no_slot ? thread.debug_process : member.process,
         member.process,
-        program_of(member), instruction, kind,
+        frame_program ? member_program(thread.member) : program_of(member),
+        instruction, kind,
         point->source, point->scope.str(), point->callee.str(), std::nullopt,
-        point);
+        point, frame_program ? &*frame_program : nullptr);
     if (probe_only || !impl_.scheduler.stop_requested()) {
         return false;
     }
@@ -6980,9 +7148,11 @@ void Interpreter::Impl::StaticKernel::debug_suspend(
     const auto& member = members_[thread.member];
     SourceLocation source;
     std::string scope;
-    if (thread.last_point < member.operations().size()) {
+    const auto& last = thread.last_point_member != no_slot
+        ? members_[thread.last_point_member] : member;
+    if (thread.last_point < last.operations().size()) {
         if (const auto* point = operation_get_if<DebugPoint>(
-                &member.operations()[thread.last_point])) {
+                &last.operations()[thread.last_point])) {
             source = point->source;
             scope = point->scope.str();
         }
@@ -7027,19 +7197,24 @@ bool Interpreter::Impl::StaticKernel::debug_member(
 PackedLogic4 Interpreter::Impl::StaticKernel::debug_register(
     const ProcessId process, const RegisterId reg,
     const std::size_t width, const std::size_t newer_activations,
-    const bool written_here) const
+    const bool written_here, const DebugFrameProgram& frame) const
 {
-    const auto found = std::ranges::find_if(members_, [&](const Member& member) {
-        return member.process == process;
-    });
-    if (found == members_.end()) {
-        throw std::logic_error { "debug process is not a kernel member" };
-    }
+    const auto target = debug_frame_target(process, frame);
+    const auto found = members_.begin() + target.member;
     const auto& member = *found;
     if (width == 0U) {
         // A null array (IEEE 1076-2019 5.3.2.2) has no elements to leave
         // uninitialized; the reference shows it empty.
         return PackedLogic4 { };
+    }
+    if (target.state != nullptr) {
+        // An activation set aside: its frame is in the state it keeps.
+        if (newer_activations != 0U) {
+            throw std::logic_error {
+                "the saved frames of an invoking activation cannot be read"
+            };
+        }
+        return saved_register(target.member, *target.state, reg, width);
     }
     // A value read at the probe point right after the operation that wrote
     // it (a system function's result) is defined by construction.
@@ -7067,14 +7242,14 @@ PackedLogic4 Interpreter::Impl::StaticKernel::debug_register(
             frames = &compiled_frames;
         }
         auto remaining = newer_activations;
-        for (auto frame = frames->rbegin(); frame != frames->rend();
-             ++frame) {
-            const auto saved = std::ranges::find(frame->ids, reg);
-            if (saved == frame->ids.end() || --remaining != 0U) {
+        for (auto held = frames->rbegin(); held != frames->rend();
+             ++held) {
+            const auto saved = std::ranges::find(held->ids, reg);
+            if (saved == held->ids.end() || --remaining != 0U) {
                 continue;
             }
-            auto outer = frame->values[static_cast<std::size_t>(
-                saved - frame->ids.begin())];
+            auto outer = held->values[static_cast<std::size_t>(
+                saved - held->ids.begin())];
             if (outer.width() != width) {
                 throw std::logic_error {
                     "SimIR debug local has not been initialized"
@@ -7113,6 +7288,123 @@ PackedLogic4 Interpreter::Impl::StaticKernel::debug_register(
         throw std::logic_error { "SimIR debug local has not been initialized" };
     }
     return value;
+}
+
+Interpreter::Impl::StaticKernel::DebugFrameTarget
+Interpreter::Impl::StaticKernel::debug_frame_target(
+    const ProcessId process, const DebugFrameProgram& frame) const
+{
+    if (!frame.subprogram) {
+        // The process's own frame: its member (a program member names the
+        // invoking process only while it runs).
+        const auto found = std::ranges::find_if(members_, [&](const Member& member) {
+            return member.process == process && member.subprogram == no_slot;
+        });
+        if (found == members_.end()) {
+            throw std::logic_error { "debug process is not a kernel member" };
+        }
+        return { static_cast<std::uint32_t>(found - members_.begin()), nullptr };
+    }
+    if (frame.activation_depth == 0U
+        || frame.activation_depth > live_activations_.size()) {
+        throw std::logic_error { "SimIR debug frame's activation has returned" };
+    }
+    const auto at = std::size_t { frame.activation_depth } - 1U;
+    const auto& entry = live_activations_[at];
+    if (members_[entry.member].subprogram != *frame.subprogram) {
+        throw std::logic_error { "SimIR debug frame names another program" };
+    }
+    if (entry.state != nullptr) {
+        return { entry.member, entry.state };
+    }
+    // A later activation of the same member set this one's state aside.
+    for (auto later = at + 1U; later < live_activations_.size(); ++later) {
+        if (live_activations_[later].member == entry.member) {
+            if (live_activations_[later].set_aside == nullptr) {
+                throw std::logic_error { "SimIR debug frame has no registers" };
+            }
+            return { entry.member, live_activations_[later].set_aside };
+        }
+    }
+    return { entry.member, nullptr };
+}
+
+std::optional<DebugFrameProgram>
+Interpreter::Impl::StaticKernel::point_frame_program(
+    const std::uint32_t member) const
+{
+    const auto subprogram = members_[member].subprogram;
+    if (subprogram == no_slot) {
+        return std::nullopt;
+    }
+    for (auto at = live_activations_.size(); at-- > 0U;) {
+        if (live_activations_[at].member == member) {
+            DebugFrameProgram frame;
+            frame.subprogram = static_cast<SubprogramId>(subprogram);
+            frame.activation_depth = static_cast<std::uint32_t>(at + 1U);
+            return frame;
+        }
+    }
+    return std::nullopt;
+}
+
+PackedLogic4 Interpreter::Impl::StaticKernel::saved_register(
+    const std::uint32_t member, const SubprogramActivationState& state,
+    const RegisterId reg, const std::size_t width) const
+{
+    const auto& owner = members_[member];
+    PackedLogic4 value;
+    if (state.generic_mode || !owner.compiled) {
+        if (reg >= state.reference.size()) {
+            throw std::out_of_range { "invalid SimIR register ID" };
+        }
+        value = state.reference[reg];
+    } else {
+        const auto& body = *owner.compiled;
+        if (reg >= body.register_widths.size() || body.register_widths[reg] == 0U
+            || state.registers.size() != body.registers.size()) {
+            throw std::logic_error { "SimIR debug local has not been initialized" };
+        }
+        if (body.register_widths[reg] > 64U
+            && !(reg < body.wide_base.size() && body.wide_base[reg] != 0U)) {
+            if (reg >= state.wide.size()) {
+                throw std::logic_error { "SimIR debug local has not been initialized" };
+            }
+            value = state.wide[reg];
+        } else {
+            value = register_operand(body, state.registers.data(), member, 0U, reg);
+        }
+    }
+    if (value.width() != width) {
+        throw std::logic_error { "SimIR debug local has not been initialized" };
+    }
+    return value;
+}
+
+void Interpreter::Impl::StaticKernel::write_saved_register(
+    const std::uint32_t member, SubprogramActivationState& state,
+    const RegisterId reg, const PackedLogic4& value)
+{
+    auto& owner = members_[member];
+    if (state.generic_mode || !owner.compiled) {
+        if (reg >= state.reference.size()) {
+            throw std::out_of_range { "invalid SimIR register ID" };
+        }
+        state.reference[reg] = value;
+        return;
+    }
+    auto& body = *owner.compiled;
+    if (reg >= body.register_widths.size()
+        || body.register_widths[reg] != value.width()
+        || state.registers.size() != body.registers.size()) {
+        throw std::invalid_argument { "invalid SimIR scalar debug-local payload" };
+    }
+    if (value.width() > 64U
+        && !(reg < body.wide_base.size() && body.wide_base[reg] != 0U)) {
+        state.wide.at(reg) = value;
+        return;
+    }
+    write_exact_register(body, state.registers.data(), reg, value);
 }
 
 std::optional<ProcessId> Interpreter::Impl::StaticKernel::debug_owner(
@@ -7167,12 +7459,19 @@ Interpreter::Impl::StaticKernel::call_sites(const ProcessId process)
 }
 
 ContainerValue Interpreter::Impl::StaticKernel::debug_container_register(
-    const ProcessId process, const ContainerRegisterId reg) const
+    const ProcessId process, const ContainerRegisterId reg,
+    const DebugFrameProgram& frame) const
 {
-    const auto found = std::ranges::find_if(members_, [&](const Member& member) {
-        return member.process == process;
-    });
-    if (found != members_.end() && found->dynamic_container(reg)) {
+    const auto target = debug_frame_target(process, frame);
+    if (target.state != nullptr) {
+        if (reg >= target.state->containers.size()
+            || !target.state->containers[reg]) {
+            throw std::logic_error { "SimIR debug container local is unbound" };
+        }
+        return *target.state->containers[reg];
+    }
+    const auto found = members_.begin() + target.member;
+    if (found->dynamic_container(reg)) {
         return *found->dynamic_containers[reg];
     }
     if (found == members_.end() || reg >= found->container_registers.size()
@@ -7355,14 +7654,16 @@ void Interpreter::Impl::StaticKernel::debug_write_saved_register(
 }
 
 void Interpreter::Impl::StaticKernel::debug_write_register(
-    const ProcessId process, const RegisterId reg, const PackedLogic4& value)
+    const ProcessId process, const RegisterId reg, const PackedLogic4& value,
+    const DebugFrameProgram& frame)
 {
-    const auto found = std::ranges::find_if(members_, [&](Member& member) {
-        return member.process == process;
-    });
-    if (found == members_.end()) {
-        throw std::logic_error { "debug process is not a kernel member" };
+    const auto target = debug_frame_target(process, frame);
+    if (target.state != nullptr) {
+        // An activation set aside gets the value back when it runs again.
+        write_saved_register(target.member, *target.state, reg, value);
+        return;
     }
+    const auto found = members_.begin() + target.member;
     auto& member = *found;
     if (member.kind != StaticKernelMemberKind::behavioral) {
         // A registered or combinational member: its reference registers and
@@ -7408,12 +7709,17 @@ void Interpreter::Impl::StaticKernel::debug_write_register(
 
 std::string Interpreter::Impl::StaticKernel::debug_string_register(
     const ProcessId process, const StringRegisterId reg,
-    const std::size_t newer_activations) const
+    const std::size_t newer_activations, const DebugFrameProgram& frame) const
 {
-    const auto found = std::ranges::find_if(members_, [&](const Member& member) {
-        return member.process == process;
-    });
-    if (found == members_.end() || reg >= found->strings.size()) {
+    const auto target = debug_frame_target(process, frame);
+    if (target.state != nullptr) {
+        if (newer_activations != 0U || reg >= target.state->strings.size()) {
+            throw std::logic_error { "SimIR debug string local is unavailable" };
+        }
+        return target.state->strings[reg].str();
+    }
+    const auto found = members_.begin() + target.member;
+    if (reg >= found->strings.size()) {
         throw std::logic_error { "SimIR debug string local is unavailable" };
     }
     if (newer_activations != 0U) {
@@ -7421,14 +7727,14 @@ std::string Interpreter::Impl::StaticKernel::debug_string_register(
         // ones saved on entry (the runtime's part of a frame that lists
         // strings, also for a compiled body).
         auto remaining = newer_activations;
-        for (auto frame = found->frames.rbegin(); frame != found->frames.rend();
-             ++frame) {
-            const auto saved = std::ranges::find(frame->string_ids, reg);
-            if (saved == frame->string_ids.end() || --remaining != 0U) {
+        for (auto held = found->frames.rbegin(); held != found->frames.rend();
+             ++held) {
+            const auto saved = std::ranges::find(held->string_ids, reg);
+            if (saved == held->string_ids.end() || --remaining != 0U) {
                 continue;
             }
-            return frame->strings[static_cast<std::size_t>(
-                saved - frame->string_ids.begin())].str();
+            return held->strings[static_cast<std::size_t>(
+                saved - held->string_ids.begin())].str();
         }
         throw std::logic_error { "SimIR debug string local has no outer activation" };
     }
@@ -7437,14 +7743,17 @@ std::string Interpreter::Impl::StaticKernel::debug_string_register(
 
 void Interpreter::Impl::StaticKernel::debug_write_container_register(
     const ProcessId process, const ContainerRegisterId reg,
-    const ContainerValue& value)
+    const ContainerValue& value, const DebugFrameProgram& frame)
 {
-    const auto found = std::ranges::find_if(members_, [&](const Member& member) {
-        return member.process == process;
-    });
-    if (found == members_.end()) {
-        throw std::logic_error { "debug process is not a kernel member" };
+    const auto target = debug_frame_target(process, frame);
+    if (target.state != nullptr) {
+        if (reg >= target.state->containers.size()) {
+            throw std::logic_error { "SimIR debug container local is unbound" };
+        }
+        target.state->containers[reg] = std::make_shared<ContainerValue>(value);
+        return;
     }
+    const auto found = members_.begin() + target.member;
     if (found->dynamic_container(reg)) {
         found->dynamic_containers[reg] = std::make_shared<ContainerValue>(value);
         return;
@@ -7482,24 +7791,31 @@ void Interpreter::Impl::StaticKernel::debug_write_container_register(
 
 void Interpreter::Impl::StaticKernel::debug_write_string_register(
     const ProcessId process, const StringRegisterId reg,
-    const std::string_view value, const std::size_t newer_activations)
+    const std::string_view value, const std::size_t newer_activations,
+    const DebugFrameProgram& frame)
 {
-    const auto found = std::ranges::find_if(members_, [&](Member& member) {
-        return member.process == process;
-    });
-    if (found == members_.end() || reg >= found->strings.size()) {
+    const auto target = debug_frame_target(process, frame);
+    if (target.state != nullptr) {
+        if (newer_activations != 0U || reg >= target.state->strings.size()) {
+            throw std::logic_error { "SimIR debug string local is unavailable" };
+        }
+        target.state->strings[reg] = value;
+        return;
+    }
+    const auto found = members_.begin() + target.member;
+    if (reg >= found->strings.size()) {
         throw std::logic_error { "SimIR debug string local is unavailable" };
     }
     if (newer_activations != 0U) {
         auto remaining = newer_activations;
-        for (auto frame = found->frames.rbegin(); frame != found->frames.rend();
-             ++frame) {
-            const auto saved = std::ranges::find(frame->string_ids, reg);
-            if (saved == frame->string_ids.end() || --remaining != 0U) {
+        for (auto held = found->frames.rbegin(); held != found->frames.rend();
+             ++held) {
+            const auto saved = std::ranges::find(held->string_ids, reg);
+            if (saved == held->string_ids.end() || --remaining != 0U) {
                 continue;
             }
-            frame->strings[static_cast<std::size_t>(
-                saved - frame->string_ids.begin())] = value;
+            held->strings[static_cast<std::size_t>(
+                saved - held->string_ids.begin())] = value;
             return;
         }
         throw std::logic_error { "SimIR debug string local has no outer activation" };

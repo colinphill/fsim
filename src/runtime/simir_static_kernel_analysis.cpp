@@ -278,6 +278,18 @@ bool Interpreter::Impl::StaticKernel::debug_register_defined(
         std::vector<std::uint32_t> next;
         std::vector<std::uint32_t> work { 0U };
         seen[0] = 1U;
+        // A shared program's activation starts with its copied-in formals
+        // written (invoke_subprogram).
+        if (member.subprogram != no_slot
+            && member.subprogram < subprogram_interface_widths_.size()) {
+            for (const auto& [copied, width] :
+                subprogram_interface_widths_[member.subprogram]) {
+                (void)width;
+                if (copied < registers) {
+                    in[copied / 64U] |= std::uint64_t { 1 } << (copied % 64U);
+                }
+            }
+        }
         std::vector<std::uint64_t> out(words);
         while (!work.empty()) {
             const auto pc = work.back();

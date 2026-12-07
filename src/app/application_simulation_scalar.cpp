@@ -163,10 +163,11 @@ runtime::simir::ContainerValue Simulation::read_process_call_result_container(
 void Simulation::write_process_local(
     const runtime::simir::ProcessId process,
     const std::size_t local_index,
-    const PackedLogic4& value, const std::size_t newer_activations)
+    const PackedLogic4& value, const std::size_t newer_activations,
+    const runtime::simir::DebugFrameProgram& frame)
 {
     impl_->interpreter->write_debug_local(
-        process, local_index, value, newer_activations);
+        process, local_index, value, newer_activations, frame);
 }
 
 void Simulation::force_process_local(const runtime::simir::ProcessId process,

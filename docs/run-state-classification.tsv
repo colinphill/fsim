@@ -1210,6 +1210,9 @@ kernel.impl	subprogram_container_defaults_	D	static: default container values of
 kernel.impl	subprogram_returned_	W	set on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included (Activation::restore): false at rest
 kernel.impl	subprogram_depth_	W	incremented on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included: 0 at rest
 kernel.impl	subprogram_suspends_	D	static: whether each shared program may suspend its invoker, from the plan
+kernel.impl	subprogram_copied_containers_	D	static: the container registers each shared program's invocations copy, from the plan
+kernel.impl	subprogram_native_containers_	D	static: whether each shared program holds its other containers natively (neither suspending nor on an invocation cycle), from the plan
+kernel.impl	live_activations_	W	pushed on entry to run_activation/resume_parked_activation and popped on every exit, a suspension included: empty at rest
 kernel.impl	parked_activations_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (no parked subprogram activation; gate BF P1)
 kernel.impl	free_parked_activations_	D	free slots of parked_activations_, which is empty at every save point (checked): a restored run starts both empty
 kernel.impl	member_interpreted_steps_	Prof	operation-tier step counts (operation_tier_due): a restored run counts afresh; results do not depend on them
@@ -1416,6 +1419,7 @@ kernel.thread	timeout_result	P	kernel thread state
 kernel.thread	delivered	P	kernel thread state
 kernel.thread	stack	P	kernel thread state
 kernel.thread	last_point	P	last debug point passed; saved with the thread
+kernel.thread	last_point_member	P	the member whose operations last_point indexes (no_slot: the thread's own; a shared program's after its activation ran in the thread's step); saved with the thread (kernel_version 10)
 kernel.thread	debug_process	P	debugger process number of a fork child; saved with the thread
 kernel.thread	order	P	kernel thread state
 kernel.thread	parked_activation	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (gate BF P1)

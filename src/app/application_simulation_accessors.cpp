@@ -686,10 +686,11 @@ bool Simulation::write_host_frame_string(const std::uint64_t frame,
 
 void Simulation::write_process_string_local(
     const runtime::simir::ProcessId process, const std::size_t local_index,
-    const std::string_view value, const std::size_t newer_activations)
+    const std::string_view value, const std::size_t newer_activations,
+    const runtime::simir::DebugFrameProgram& frame)
 {
     impl_->interpreter->write_debug_string_local(
-        process, local_index, value, newer_activations);
+        process, local_index, value, newer_activations, frame);
 }
 
 bool Simulation::trigger_dynamic_event(const std::uint64_t handle)
@@ -704,9 +705,11 @@ std::uint64_t Simulation::create_dynamic_event()
 
 void Simulation::write_process_container_local(
     const runtime::simir::ProcessId process, const std::size_t local_index,
-    const runtime::simir::ContainerValue& value)
+    const runtime::simir::ContainerValue& value,
+    const runtime::simir::DebugFrameProgram& frame)
 {
-    impl_->interpreter->write_debug_container_local(process, local_index, value);
+    impl_->interpreter->write_debug_container_local(
+        process, local_index, value, frame);
 }
 
 runtime::simir::ContainerValue

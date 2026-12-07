@@ -14376,15 +14376,10 @@ private:
         if (const auto serial = host_frame_of(*variable)) {
             return put_host_frame_variable(*variable, *serial, input, result);
         }
-        if (frame->program.subprogram) {
-            // A put to a variable of a shared subprogram program's frame
-            // (gate BF P1) is not supported yet.
-            error_message_ = "vpi_put_value: the variable belongs to a frame "
-                             "of a shared subprogram program";
-            error_ = true;
-            return FSIM_VPI_STATUS_INVALID_ARGUMENT;
-        }
         const auto newer = frame_variable_newer(*variable);
+        // The frame's program and activation: a shared program's frame, or
+        // a frame an invocation set aside (gate BF P1).
+        const auto frame_program = frame_variable_program(*variable);
         try {
             // An element of an event array: the event object the array's
             // container holds for it (a never used element has none, and no
@@ -14410,7 +14405,8 @@ private:
                         *variable->element,
                         runtime::PackedLogic4::from_aval_bval(64, event_handle, 0));
                     simulation_.write_process_container_local(
-                        owner->process, variable->local, created);
+                        owner->process, variable->local, created,
+                        frame_program);
                 }
                 (void)simulation_.trigger_dynamic_event(event_handle);
                 return succeed(result);
@@ -14422,7 +14418,7 @@ private:
                 simulation_.write_process_string_local(owner->process,
                     variable->local,
                     input->value.str != nullptr ? input->value.str : "",
-                    newer);
+                    newer, frame_program);
                 return succeed(result);
             }
             const auto* const local = frame_variable_local(*variable);
@@ -14459,7 +14455,7 @@ private:
                 }
             }
             simulation_.write_process_local(
-                owner->process, variable->local, bits, newer);
+                owner->process, variable->local, bits, newer, frame_program);
             return succeed(result);
         } catch (const std::exception&) {
             return FSIM_VPI_STATUS_NOT_FOUND;
@@ -23330,6 +23326,8 @@ private:
         runtime::simir::ContainerValue container;
         runtime::simir::ProcessId process { };
         std::size_t local { };
+        // The frame's program and activation (frame_variable_program).
+        runtime::simir::DebugFrameProgram program;
         std::size_t start { };
         std::size_t count { };
         // The class container property the section was read from; 0 for a
@@ -23425,17 +23423,14 @@ private:
                     != runtime::simir::ContainerElementKind::Packed
                 && local->type.element_kind
                     != runtime::simir::ContainerElementKind::Scalar)
-            || frame_variable_newer(*variable) != 0U
-            // (A shared subprogram program's frame takes no array put yet:
-            // gate BF P1.)
-            || frame_variable_program(*variable).subprogram) {
+            || frame_variable_newer(*variable) != 0U) {
             return std::nullopt;
         }
         try {
             FrameSection section;
+            section.program = frame_variable_program(*variable);
             section.container = simulation_.read_process_container_local(
-                owner->process, variable->local,
-                frame_variable_program(*variable));
+                owner->process, variable->local, section.program);
             section.process = owner->process;
             section.local = variable->local;
             section.start = static_cast<std::size_t>(arguments.indexes[0]);
@@ -23732,7 +23727,8 @@ private:
         if (frame_section) {
             try {
                 simulation_.write_process_container_local(frame_section->process,
-                    frame_section->local, frame_section->container);
+                    frame_section->local, frame_section->container,
+                    frame_section->program);
             } catch (const std::exception&) {
                 return FSIM_VPI_STATUS_NOT_FOUND;
             }

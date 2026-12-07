@@ -951,8 +951,11 @@ public:
     /// Deposit a value into a debug local (a variable of a process): the
     /// value has the local's width (VHPI vhpi_put_value, IEEE 1076-2019
     /// 22.5.2).
+    /// `frame` names a shared program's frame or one an invocation set
+    /// aside (gate BF P1), as for read_debug_local.
     void write_debug_local(ProcessId process, std::size_t local_index,
-        const PackedLogic4& value, std::size_t newer_activations = 0U);
+        const PackedLogic4& value, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { });
     /// Forces bits [offset, offset + width) of a debug local to those of
     /// `value` (the local's width) and writes them: variable assignments
     /// and the association of out or inout formals leave forced bits as
@@ -980,7 +983,8 @@ public:
     /// Deposit a value into a string debug local (a frame's automatic
     /// string, vpi_put_value on it, IEEE 1800-2023 37.43, 38.34).
     void write_debug_string_local(ProcessId process, std::size_t local_index,
-        std::string_view value, std::size_t newer_activations = 0U);
+        std::string_view value, std::size_t newer_activations = 0U,
+        const DebugFrameProgram& frame = { });
     /// Triggers the event object a handle register holds (an automatic or
     /// callable event, IEEE 1800-2023 15.5.1, 37.43): its waiters wake as for
     /// `-> e`. False for a null or foreign handle, which names no event
@@ -993,7 +997,8 @@ public:
     /// Replace a container debug local of the same type (vpi_put_value_array
     /// on a frame's automatic container, IEEE 1800-2023 38.34).
     void write_debug_container_local(ProcessId process,
-        std::size_t local_index, const ContainerValue& value);
+        std::size_t local_index, const ContainerValue& value,
+        const DebugFrameProgram& frame = { });
     /// The string or container a call-result slot of a function returning
     /// one holds (IEEE 1800-2023 37.42, 38.15), read at the frame's end.
     [[nodiscard]] std::string read_call_result_string(ProcessId process,

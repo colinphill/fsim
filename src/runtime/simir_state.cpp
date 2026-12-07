@@ -2767,7 +2767,8 @@ void Interpreter::Impl::notify_execution_point(
     const std::string_view scope,
     const std::string_view callee,
     const std::optional<ProcessId> parent,
-    const DebugPoint* const frame)
+    const DebugPoint* const frame,
+    const DebugFrameProgram* const frame_program)
 {
     if (execution_point_hook) {
         ExecutionPoint point {
@@ -2776,8 +2777,11 @@ void Interpreter::Impl::notify_execution_point(
             program.compatibility_profile(), std::string { callee },
             parent };
         // A point of an invoked shared subprogram program names it and the
-        // activation running it (DebugFrameProgram, gate BF P1).
-        if (const auto* const state = processes.full_state_if_present(process);
+        // activation running it (DebugFrameProgram, gate BF P1): the static
+        // kernel's program members name theirs.
+        if (frame_program != nullptr) {
+            point.frame_program = *frame_program;
+        } else if (const auto* const state = processes.full_state_if_present(process);
             state != nullptr && state->cold_state != nullptr) {
             const auto& cold = state->cold();
             if (cold.invoked_program != nullptr) {

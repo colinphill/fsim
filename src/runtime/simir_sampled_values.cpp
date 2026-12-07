@@ -235,22 +235,38 @@ Interpreter::Impl::sampled_ring_plan() const
     // instructions (KOp::sva_sampled_load) before the rings exist.
     std::map<SampledHistoryKey, std::size_t> capacities;
     std::vector<SampledHistoryKey> order;
-    for (ProcessId id = 0U; id < processes.size(); ++id) {
-        if (processes.is_compact_constant(id)) {
-            // Every compact constant shape is read-free; startup-write bank
-            // rows therefore contribute no sampled clock history.
-            continue;
+    // A subprogram program runs in its invoking process (its reads are
+    // keyed by that process's domain): the domains of the processes
+    // that reach it, directly or through other programs.
+    std::vector<std::uint8_t> program_domains(subprograms.size(), 0U);
+    std::vector<SubprogramId> reached;
+    const auto reach_one = [&](const Operation& operation,
+                               const std::uint8_t domains) {
+        const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+        if (invoke == nullptr || invoke->callee >= subprograms.size()
+            || (program_domains[invoke->callee] | domains)
+                == program_domains[invoke->callee]) {
+            return;
         }
-        const auto program = processes.program_view(id);
-        // Scan the full instruction array. Fork branches refer to PCs in this
-        // same program, so their statically present reads are indexed too.
-        // Every domain gets its rings here, so a kernel member never
-        // allocates one while it runs; only the SystemVerilog keys are
-        // captured at clock publication.
+        program_domains[invoke->callee] |= domains;
+        reached.push_back(invoke->callee);
+    };
+    // Scan the full instruction array. Fork branches refer to PCs in the
+    // same program, so their statically present reads are indexed too.
+    // Every domain gets its rings here, so a kernel member never
+    // allocates one while it runs; only the SystemVerilog keys are
+    // captured at clock publication.
+    const auto scan = [&](const OperationList& operations,
+                          const ProcessSchedulingDomain domain,
+                          const bool invokes) {
         for (std::size_t instruction = 0U;
-             instruction < program.operations().size();
+             instruction < operations.size();
              ++instruction) {
-            const auto expanded = program.operations().expanded(instruction);
+            const auto expanded = operations.expanded(instruction);
+            if (invokes) {
+                reach_one(expanded, static_cast<std::uint8_t>(
+                    1U << static_cast<unsigned>(domain)));
+            }
             const auto* read = operation_get_if<ReadSignal>(&expanded);
             // An unclocked history read (no clock in scope) keeps a ring
             // too: it samples on every evaluation, and a ring added while
@@ -268,12 +284,40 @@ Interpreter::Impl::sampled_ring_plan() const
                 runtime::simir::optional_signal_id(read->clock),
                 read->clock_edge,
                 runtime::simir::optional_signal_id(read->gate),
-                program.scheduling_domain()
+                domain
             };
             const auto [entry, inserted] = capacities.try_emplace(key, 0U);
             entry->second = std::max(entry->second, sampled_history_capacity(*read));
             if (inserted) {
                 order.push_back(key);
+            }
+        }
+    };
+    for (ProcessId id = 0U; id < processes.size(); ++id) {
+        if (processes.is_compact_constant(id)) {
+            // Every compact constant shape is read-free; startup-write bank
+            // rows therefore contribute no sampled clock history.
+            continue;
+        }
+        const auto program = processes.program_view(id);
+        scan(program.operations(), program.scheduling_domain(),
+            !subprograms.empty());
+    }
+    for (std::size_t position = 0U; position < reached.size(); ++position) {
+        const auto id = reached[position];
+        const auto& operations = subprograms[id]->operations;
+        for (std::size_t instruction = 0U; instruction < operations.size();
+             ++instruction) {
+            reach_one(operations.expanded(instruction), program_domains[id]);
+        }
+    }
+    // Then the programs' reads, in program order, per domain.
+    for (SubprogramId id = 0U; id < subprograms.size(); ++id) {
+        for (const auto domain : { ProcessSchedulingDomain::generic,
+                 ProcessSchedulingDomain::systemverilog }) {
+            if ((program_domains[id]
+                    & (1U << static_cast<unsigned>(domain))) != 0U) {
+                scan(subprograms[id]->operations, domain, false);
             }
         }
     }
@@ -824,8 +868,14 @@ void Interpreter::Impl::run_kernel_sampled_read(
     }
     const auto slot = make_sampled_history_slot(kernel_sampled_now(),
         ProcessSchedulingDomain::systemverilog, SignalChangeOrigin { }, 0U);
-    const auto initial = coerce_value_kind(
-        get_signal(operation.signal.id()).initial_value, ValueKind::logic4);
+    // The default sampled value is the value at the start of simulation
+    // (16.5.1), recorded before time zero (sampled_defaults); a signal's
+    // initial_value is its current value by now.
+    const auto signal = operation.signal.id();
+    if (signal >= sampled_defaults.size() || sampled_defaults[signal].width() == 0U) {
+        storage.fail("sampled history of a kernel signal has no default sampled value");
+    }
+    const auto initial = coerce_value_kind(sampled_defaults[signal], ValueKind::logic4);
     storage.write(operation.destination, sampled_history_result(operation, ring,
         slot_value, initial, same_sampled_history_slot(ring, slot), true));
 }

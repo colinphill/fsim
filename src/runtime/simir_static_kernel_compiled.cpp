@@ -389,11 +389,22 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     if (reference.empty()) {
         return;
     }
-    // A shared subprogram program's registers are its activation's:
-    // reference-format all (add_subprogram_members).
+    // A shared subprogram program's registers are its activation's: a
+    // recursive or suspending program's stay reference-format all (an
+    // activation set aside keeps reference values, capture_activation), and
+    // so do the registers invocations copy (invoke_subprogram). The others
+    // the kernel holds as a process's, fresh at each activation.
     if (member.subprogram != no_slot) {
-        reference.assign(reference.size(), 1U);
-        return;
+        if (member.subprogram >= subprogram_native_containers_.size()
+            || subprogram_native_containers_[member.subprogram] == 0U) {
+            reference.assign(reference.size(), 1U);
+            return;
+        }
+        for (const auto id : subprogram_copied_containers_[member.subprogram]) {
+            if (id < reference.size()) {
+                reference[id] = 1U;
+            }
+        }
     }
     for (std::size_t id = 0U; id < reference.size(); ++id) {
         if (member.dynamic_container(static_cast<ContainerRegisterId>(id))
