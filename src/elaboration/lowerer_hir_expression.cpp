@@ -5085,6 +5085,46 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     }
     case HirVhdlSignalAttributeKind::last_value: {
         record_implicit_signal_dependency(attribute->signal, 0U, 0U);
+        // A composite's last value is that of each element, taken before
+        // that element's own last event (IEEE 1076-2008 16.2.4): a whole
+        // array signal, or a slice of one (S(L to R)'LAST_VALUE, the
+        // elements as the whole signal's). A scalar element's prefix
+        // (S(I)'LAST_VALUE) counts only events on that element.
+        const auto prefix_subtype = !expression->vhdl->operands.empty()
+            ? hir_vhdl_expression_subtype(expression->vhdl->operands.front())
+            : std::nullopt;
+        const auto element_width = prefix_subtype
+            ? hir_vhdl_vector_element_width(*prefix_subtype)
+            : std::nullopt;
+        const std::size_t base = runtime_selection ? runtime_selection->offset : 0U;
+        const std::size_t total = runtime_selection ? runtime_selection->width
+                                                    : attribute->storage_width;
+        if (element_width && *element_width != 0U && *element_width < total
+            && total % *element_width == 0U
+            && base + total <= std::numeric_limits<std::uint32_t>::max()) {
+            std::vector<RegisterId> elements;
+            for (auto offset = total; offset != 0U; offset -= *element_width) {
+                const auto element = allocate_register(
+                    *element_width, attribute->storage_domain);
+                SignalLastValue operation { element, attribute->signal };
+                operation.selection = runtime::simir::SignalSelection {
+                    static_cast<std::uint32_t>(base + offset - *element_width),
+                    static_cast<std::uint32_t>(*element_width),
+                    true,
+                };
+                process_.operations.emplace_back(std::move(operation));
+                elements.push_back(element);
+            }
+            const auto destination = allocate_register(
+                static_cast<std::uint32_t>(total), attribute->storage_domain);
+            process_.operations.emplace_back(Concatenate {
+                destination,
+                std::move(elements),
+                static_cast<std::uint32_t>(total),
+            });
+            return runtime_selection ? resize(destination)
+                                     : select_signal_value(destination);
+        }
         if (runtime_selection) {
             const auto destination = allocate_register(
                 attribute->width, attribute->domain);
@@ -5094,43 +5134,6 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             operation.selection = runtime_selection;
             process_.operations.emplace_back(std::move(operation));
             return resize(destination);
-        }
-        // A whole array signal's last value is that of each element, taken
-        // before that element's own last event (IEEE 1076-2008 16.2.4).
-        const auto prefix_subtype = !attribute->selection
-                && !expression->vhdl->operands.empty()
-            ? hir_vhdl_expression_subtype(expression->vhdl->operands.front())
-            : std::nullopt;
-        const auto element_width = prefix_subtype
-            ? hir_vhdl_vector_element_width(*prefix_subtype)
-            : std::nullopt;
-        if (element_width && *element_width != 0U
-            && *element_width < attribute->storage_width
-            && attribute->storage_width % *element_width == 0U
-            && attribute->storage_width
-                <= std::numeric_limits<std::uint32_t>::max()) {
-            std::vector<RegisterId> elements;
-            for (auto offset = attribute->storage_width;
-                offset != 0U; offset -= *element_width) {
-                const auto element = allocate_register(
-                    *element_width, attribute->storage_domain);
-                SignalLastValue operation { element, attribute->signal };
-                operation.selection = runtime::simir::SignalSelection {
-                    static_cast<std::uint32_t>(offset - *element_width),
-                    static_cast<std::uint32_t>(*element_width),
-                    true,
-                };
-                process_.operations.emplace_back(std::move(operation));
-                elements.push_back(element);
-            }
-            const auto destination = allocate_register(
-                attribute->storage_width, attribute->storage_domain);
-            process_.operations.emplace_back(Concatenate {
-                destination,
-                std::move(elements),
-                static_cast<std::uint32_t>(attribute->storage_width),
-            });
-            return select_signal_value(destination);
         }
         const auto destination = allocate_register(
             attribute->storage_width, attribute->storage_domain);

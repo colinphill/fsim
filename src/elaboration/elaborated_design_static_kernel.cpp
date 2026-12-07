@@ -1059,8 +1059,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                               if constexpr (std::is_same_v<Field,
                                                 ::fsim::runtime::simir::SignalRef>) {
                                   // A contextual program's slot (REPLAN R3
-                                  // step 4a): a current-value read, bound
-                                  // per activation (StaticKernel::
+                                  // step 4): a current-value read (4a) or a
+                                  // history attribute (4b), bound per
+                                  // activation (StaticKernel::
                                   // bind_activation).
                                   if (value.signal.is_slot()) {
                                       if constexpr (std::is_same_v<T, ReadSignal>) {
@@ -1068,6 +1069,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                                                   && value.ticks == 1U && !value.clock
                                                   && !value.gate
                                               ? nullptr : "contextual_signal";
+                                      } else if constexpr (std::is_same_v<T, SignalEvent>
+                                          || std::is_same_v<T, SignalActive>
+                                          || std::is_same_v<T, SignalLastValue>
+                                          || std::is_same_v<T, SignalLastEvent>
+                                          || std::is_same_v<T, SignalLastActive>) {
+                                          return nullptr;
                                       }
                                       return "contextual_signal";
                                   }
@@ -1089,6 +1096,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                               }
                           }
                           return !self(self, value.callee, vhdl) ? "callee" : nullptr;
+                      } else if constexpr (std::is_same_v<T, WaitOn>) {
+                          // A wait on a contextual program's slot waits on
+                          // the activation's actual (REPLAN R3 step 4c, not
+                          // yet in the kernel): the reference runs it.
+                          return std::ranges::any_of(value.signals,
+                                     [](const auto ref) { return ref.is_slot(); })
+                              ? "contextual_wait" : nullptr;
                       } else {
                           return nullptr;
                       }

@@ -16,7 +16,9 @@
 # 11.3),
 # four for the programs the static kernel runs with their slots bound per
 # activation (REPLAN R3 step 4a), one for the program run natively
-# (step 4a-2),
+# (step 4a-2), six for the programs querying their formals' signal
+# attributes and one for such a program run natively (step 4b), two for
+# the 'LAST_VALUE of indexed and sliced formals,
 # one for the SystemVerilog `const ref` function and one for
 # the `const ref` task (a and b share each), and none for functions writing
 # through a plain `ref` (not read-only).
@@ -82,6 +84,9 @@ set(cases
   "process_all_parts|process_all_parts.vhd|work.tb|--standard,2008|ctx a0=11,ctx a7=00,ctx l0=1,ctx l7=1,ctx w7=1|0|10"
   "kernel_reads|kernel_reads.vhd|work.tb|--standard,2008|ctx a1=08,ctx a2=41,ctx a3=08,ctx b1=61,ctx b2=44,ctx b3=60,ctx o1=0,ctx o2=96,ctx p1=3,ctx p2=95|4|10|contextual_activations=22 contextual_generic=6"
   "kernel_native|kernel_native.vhd|work.tb|--standard,2008|ctx sa=500000,ctx sb=1500000,ctx sc=200000|1|10|contextual_activations=300000 contextual_generic=0&native_units=4|aot"
+  "kernel_attributes|kernel_attributes.vhd|work.tb|--standard,2008|ctx ac=2,ctx ad=1,ctx ea=3,ctx eb=3,ctx la=1,ctx lb=1,ctx ta=6,ctx tb=5,ctx tc=6,ctx td=8,ctx xa=13,ctx xb=01|6|10|contextual_activations=65 contextual_generic=0"
+  "kernel_attributes_native|kernel_attributes_native.vhd|work.tb|--standard,2008|ctx sa=169115800,ctx sa=169160000,ctx sb=171515400,ctx sb=171560000,ctx sc=84479920,ctx sc=84480000|1|10|contextual_activations=720120 contextual_generic=0&native_units=4|aot"
+  "element_last_value|element_last_value.vhd|work.tb|--standard,2008|ctx a0=0,ctx a1=0,ctx al=10,ctx b0=1,ctx bl=01,ctx fl=10|2|10|contextual_activations=3 contextual_generic=0"
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "ref_write|ref_write.sv|work.top|-|ctx a1=6,ctx a2=7,ctx a3=42,ctx at=42,ctx b=11,ctx bump1=6,ctx bump2=7,ctx bumpb=11,ctx peek=42,ctx t=1,ctx v1=08,ctx v2=88,ctx v3=0f,ctx vv=0f,ctx w3=88|0|18")

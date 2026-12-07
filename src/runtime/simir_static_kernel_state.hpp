@@ -98,6 +98,9 @@ constexpr auto no_container_object
 constexpr std::size_t run_step_limit = 100'000'000U;
 constexpr std::size_t edge_iteration_limit = 100'000U;
 constexpr std::uint32_t partition_tag = std::uint32_t { 1 } << 31U;
+/// Member::bound_signals of a table entry with no design signal (a host
+/// actual's attribute: the generic query asks the host).
+constexpr SignalId no_signal_binding = std::numeric_limits<SignalId>::max();
 /// Tags a dispatch group in edge readers and the triggered list.
 constexpr std::uint32_t dispatch_group_tag = std::uint32_t { 1 } << 31U;
 
@@ -821,6 +824,24 @@ private:
         /// The representatives name distinct kernel slots none of its
         /// operations names directly: compiled fields map back to slots.
         bool contextual_compilable { };
+        /// The attribute queries ('EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT,
+        /// 'LAST_ACTIVE) that named slot k, by position (REPLAN R3 step 4b).
+        std::unordered_map<std::uint32_t, std::uint32_t> attribute_slots;
+        /// Per slot, every actual an invocation may bind (through a
+        /// contextual caller, that caller's actuals): the histories the
+        /// queries need (build_histories).
+        std::vector<std::vector<SignalId>> slot_actuals;
+        /// Table entries after the slots (index slots + d): per queried
+        /// (slot, selection), the actual's hidden last-value slot
+        /// (last_value) or its history record (else).
+        struct ContextualDerived {
+            std::uint32_t slot { };
+            std::optional<SignalSelection> selection;
+            bool last_value { };
+        };
+        std::vector<ContextualDerived> contextual_derived;
+        /// The derived entry of each attribute query, by position.
+        std::unordered_map<std::uint32_t, std::uint32_t> attribute_derived;
         /// The running activation's actual per slot, and per slot its
         /// kernel slot's arena offset and index.
         std::vector<SignalId> bound_signals;

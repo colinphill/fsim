@@ -22343,9 +22343,9 @@ Lowerer::hir_vhdl_signal_attribute_profile(
                // Signal attributes of an indexed or sliced name apply to
                // its scalar subelements (IEEE 1076-2008 16.2.4).
                hir_attribute_is(source, Attribute::driving,
-                   Attribute::driving_value, Attribute::last_event,
-                   Attribute::last_active, Attribute::transaction,
-                   Attribute::delayed)
+                   Attribute::driving_value, Attribute::last_value,
+                   Attribute::last_event, Attribute::last_active,
+                   Attribute::transaction, Attribute::delayed)
                    && selected && selected->vhdl != nullptr
                    && (selected->vhdl->kind
                            == semantic::vhdl::ExpressionKind::index
@@ -22480,9 +22480,24 @@ Lowerer::hir_vhdl_signal_attribute_profile(
         result.kind = HirVhdlSignalAttributeKind::event;
     } else if (hir_attribute_is(source, Attribute::last_value)) {
         result.kind = HirVhdlSignalAttributeKind::last_value;
-        result.width = member_prefix ? member_prefix->width : binding->width;
-        result.domain
-            = member_prefix ? member_prefix->domain : binding->domain;
+        if (selected_signal_prefix) {
+            // S(i)'LAST_VALUE and S(L to R)'LAST_VALUE have the selected
+            // name's subtype (IEEE 1076-2008 16.2.4).
+            const auto selected_width = hir_expression_width(
+                *selected_signal_prefix, process_scope);
+            const auto selected_domain = hir_expression_domain(
+                *selected_signal_prefix, process_scope);
+            if (!selected_width || !selected_domain
+                || *selected_width != active_selection->width) {
+                return rejected(__LINE__);
+            }
+            result.width = *selected_width;
+            result.domain = *selected_domain;
+        } else {
+            result.width = member_prefix ? member_prefix->width : binding->width;
+            result.domain
+                = member_prefix ? member_prefix->domain : binding->domain;
+        }
     } else if (hir_attribute_is(source, Attribute::last_event)) {
         result.kind = HirVhdlSignalAttributeKind::last_event;
         result.width = 64U;

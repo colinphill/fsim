@@ -2440,6 +2440,12 @@ Signal attributes (16.2.4):
   `s(i)'LAST_VALUE` counts only events on that element. The element reads of
   a whole-signal query are marked in `SignalSelection` (runtime state
   schema 89).
+- A slice prefix such as `s(1 downto 0)'LAST_VALUE` is a composite and is
+  taken element by element as the whole signal's elements are (Vivado xsim
+  2025.2.1 agrees; nvc 1.23.1 counts each element's own events only). Lead
+  decision 2026-12-06 for this contested case (F-BF-ELEMENT-LAST-VALUE,
+  fixture `contextual_subprograms/element_last_value.vhd`); indexed and
+  sliced prefixes of `'LAST_VALUE` were rejected at elaboration before.
 
 Open leads:
 - issue1074 elaborates but its sink reads the source's values a delta late:

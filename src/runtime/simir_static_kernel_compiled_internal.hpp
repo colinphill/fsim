@@ -889,6 +889,12 @@ inline void visit_slot_operands(Inst& inst, Visit&& visit)
 [[nodiscard]] inline KInst with_bound_slots(KInst inst, const std::uint8_t mask,
     const std::uint32_t* slots) noexcept
 {
+    if ((mask & bound_field_history) != 0U) {
+        // The actual's history record (the instance form, aux 16).
+        inst.x = slots[2U * inst.x];
+        inst.aux = 16U;
+        return inst;
+    }
     visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
         const bool bound = &field == &inst.d ? (mask & bound_field_d) != 0U
                                              : (mask & bound_field_x) != 0U;

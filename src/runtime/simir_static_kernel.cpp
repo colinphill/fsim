@@ -5299,6 +5299,26 @@ void Interpreter::Impl::StaticKernel::commit_round()
     collapsing_ = false;
 }
 
+namespace {
+
+/// The selection a history attribute query names (SignalEvent, SignalActive,
+/// SignalLastValue, SignalLastEvent, SignalLastActive), else none.
+std::optional<SignalSelection> attribute_selection(const Operation& operation)
+{
+    return visit_operation([](const auto& op) -> std::optional<SignalSelection> {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<T, SignalEvent> || std::is_same_v<T, SignalActive>
+            || std::is_same_v<T, SignalLastValue> || std::is_same_v<T, SignalLastEvent>
+            || std::is_same_v<T, SignalLastActive>) {
+            return op.selection;
+        } else {
+            return std::nullopt;
+        }
+    }, operation);
+}
+
+} // namespace
+
 void Interpreter::Impl::StaticKernel::build_histories()
 {
     // The histories a member queries (IEEE 1076-2019 16.2.4). A history slot
@@ -5323,6 +5343,36 @@ void Interpreter::Impl::StaticKernel::build_histories()
         key.width = slots_[key.slot].width;
         keys.push_back(key);
     };
+    // A contextual program's query of slot k needs the history of every
+    // actual k may bind (REPLAN R3 step 4b), with the query's selection.
+    const auto note_query = [&](const SignalId signal,
+                                const std::optional<SignalSelection>& selection) {
+        if (signal >= slot_of_signal_.size() || slot_of_signal_[signal] == no_slot) {
+            return;
+        }
+        SlotHistory key;
+        key.slot = slot_of_signal_[signal];
+        const auto& state = slots_[key.slot];
+        key.whole = !selection;
+        key.offset = selection ? selection->offset : 0U;
+        key.width = selection ? selection->width : state.width;
+        key.element = selection && selection->composite_element;
+        if (key.width != 0U && key.offset <= state.width
+            && key.width <= state.width - key.offset) {
+            keys.push_back(key);
+        }
+    };
+    for (const auto& member : members_) {
+        for (const auto& [at, slot] : member.attribute_slots) {
+            if (slot >= member.slot_actuals.size()) {
+                continue;
+            }
+            const auto selection = attribute_selection(member.operations()[at]);
+            for (const auto actual : member.slot_actuals[slot]) {
+                note_query(actual, selection);
+            }
+        }
+    }
     for (const auto& member : members_) {
         // A wait on a kernel signal's transactions (S'TRANSACTION, IEEE
         // 1076-2019 16.2.4) needs its transactions recorded and wakes on them.
@@ -5467,6 +5517,42 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
     // 'LAST_VALUE of a history reads its hidden signal, one operation for
     // one (the operation numbering does not move).
     for (auto& member : members_) {
+        // A contextual program's query of a slot (REPLAN R3 step 4b): a
+        // derived table entry per (slot, selection, form), the actual's
+        // hidden slot ('LAST_VALUE, read as table entry slots + d) or its
+        // history record (the other attributes).
+        const auto slots = static_cast<std::uint32_t>(
+            member.contextual_representatives.size());
+        for (const auto& [at, slot] : member.attribute_slots) {
+            if (member.attribute_derived.contains(at)) {
+                // (Rewritten before: a 'LAST_VALUE query is a read now.)
+                continue;
+            }
+            const auto& operation = member.operations()[at];
+            const bool last_value = operation_holds<SignalLastValue>(operation);
+            const auto selection = attribute_selection(operation);
+            const auto same = [&](const Member::ContextualDerived& entry) {
+                return entry.slot == slot && entry.last_value == last_value
+                    && entry.selection.has_value() == selection.has_value()
+                    && (!selection
+                        || (entry.selection->offset == selection->offset
+                            && entry.selection->width == selection->width
+                            && entry.selection->composite_element
+                                == selection->composite_element));
+            };
+            auto found = std::ranges::find_if(member.contextual_derived, same);
+            if (found == member.contextual_derived.end()) {
+                member.contextual_derived.push_back({ slot, selection, last_value });
+                found = std::prev(member.contextual_derived.end());
+            }
+            const auto derived = static_cast<std::uint32_t>(
+                found - member.contextual_derived.begin());
+            member.attribute_derived[at] = derived;
+            if (last_value && at < member.read_slots.size()) {
+                // The rewritten read below reads the activation's entry.
+                member.read_slots[at] = slots + derived;
+            }
+        }
         for (auto& operation : member.operations()) {
             const auto* last = operation_get_if<SignalLastValue>(&operation);
             if (last == nullptr) {
@@ -9836,10 +9922,25 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 // (===) then sees the value an SV process reads.
                 // (A contextual program's slot: the activation's actual,
                 // REPLAN R3 step 4a.)
-                const auto signal = pc < member.read_slots.size()
-                        && member.read_slots[pc] != no_slot
-                    ? member.bound_signals[member.read_slots[pc]]
-                    : op.signal.id();
+                const auto slot = pc < member.read_slots.size()
+                    ? member.read_slots[pc] : no_slot;
+                const auto signal = slot != no_slot ? member.bound_signals[slot]
+                                                    : op.signal.id();
+                if (signal == no_signal_binding) {
+                    // A slot's 'LAST_VALUE whose actual has no kernel
+                    // history (a host signal): the host's (step 4b).
+                    const auto& entry = member.contextual_derived.at(
+                        slot - member.contextual_representatives.size());
+                    try {
+                        reg(op.destination, pc) = Impl::coerce_value_kind(
+                            impl_.signal_last_value_attribute(
+                                member.bound_signals[entry.slot], entry.selection),
+                            kind_of(op.destination));
+                    } catch (const std::invalid_argument& error) {
+                        fail(member_index, pc, error.what());
+                    }
+                    return;
+                }
                 reg(op.destination, pc) = Impl::coerce_value_kind(
                     read_signal(signal),
                     !member.vhdl && !owned(signal) ? ValueKind::logic4
@@ -10091,9 +10192,17 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 // from the host's history; the kernel's rounds are host
                 // cycles (vhdl_host_cycles_), so the current one is the
                 // host's (IEEE 1076-2019 16.2.4).
-                if (owned(op.signal.id())) {
+                // A contextual program's query of a slot asks the
+                // activation's actual (REPLAN R3 step 4b).
+                SignalId queried = op.signal.id();
+                if (const auto found = member.attribute_slots.find(pc);
+                    found != member.attribute_slots.end()
+                    && found->second < member.bound_signals.size()) {
+                    queried = member.bound_signals[found->second];
+                }
+                if (owned(queried)) {
                     // A kernel signal's history is the kernel's (build_histories).
-                    const auto history = history_index(op.signal.id(), op.selection);
+                    const auto history = history_index(queried, op.selection);
                     if (history == no_slot) {
                         fail(member_index, pc,
                             "static kernel attribute of a kernel signal");
@@ -10119,21 +10228,21 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                         if constexpr (std::is_same_v<T, SignalEvent>
                             || std::is_same_v<T, SignalActive>) {
                             const auto value = std::is_same_v<T, SignalEvent>
-                                ? impl_.signal_event_attribute(op.signal.id(), op.selection)
-                                : impl_.signal_active_attribute(op.signal.id(), op.selection);
+                                ? impl_.signal_event_attribute(queried, op.selection)
+                                : impl_.signal_active_attribute(queried, op.selection);
                             reg(op.destination, pc) = PackedLogic4(
                                 1, value ? Logic4::one : Logic4::zero);
                         } else if constexpr (std::is_same_v<T, SignalLastValue>) {
                             reg(op.destination, pc) = Impl::coerce_value_kind(
                                 impl_.signal_last_value_attribute(
-                                    op.signal.id(), op.selection),
+                                    queried, op.selection),
                                 kind_of(op.destination));
                         } else {
                             const auto elapsed = std::is_same_v<T, SignalLastEvent>
                                 ? impl_.signal_last_event_attribute(
-                                      op.signal.id(), op.selection)
+                                      queried, op.selection)
                                 : impl_.signal_last_active_attribute(
-                                      op.signal.id(), op.selection);
+                                      queried, op.selection);
                             reg(op.destination, pc)
                                 = PackedLogic4::from_aval_bval(64, elapsed, 0);
                         }

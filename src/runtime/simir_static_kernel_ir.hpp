@@ -1131,6 +1131,12 @@ inline constexpr std::uint32_t wide_unknown_flag = 1U << 31U;
 /// contextual program's slot k (visit_slot_operands' fields).
 inline constexpr std::uint8_t bound_field_d = 1U;
 inline constexpr std::uint8_t bound_field_x = 2U;
+/// A history attribute (KOp::sva_sampled_load, aux sva_history_bound): x is
+/// a table entry holding the actual's history record word.
+inline constexpr std::uint8_t bound_field_history = 4U;
+/// KOp::sva_sampled_load aux of a history attribute whose record word is
+/// the binding x (a contextual program's native template), else 16.
+inline constexpr std::uint32_t sva_history_bound = 16U | 32U;
 
 // Logic9 values in registers. A register holds a Logic4 word (a, b) and, when
 // it may hold 'U' or one of 'H', 'L', 'W' and '-' (a tracked register, or a
@@ -1461,8 +1467,9 @@ struct CompiledBody {
     /// slot (bound_field_d: d, bound_field_x: x); the running activation's
     /// table gives the location (Member::bound_slots). Empty otherwise.
     std::vector<std::uint8_t> bound_fields;
-    /// The program's slot count (bindings 0 .. bound_slot_count - 1 of its
-    /// native unit, canonicalize_unit).
+    /// The program's table size, its slots then its derived entries
+    /// (bindings 0 .. bound_slot_count - 1 of its native unit,
+    /// canonicalize_unit).
     std::uint32_t bound_slot_count { };
     std::vector<kernel_word::Word> registers;
     std::vector<std::uint32_t> register_widths;

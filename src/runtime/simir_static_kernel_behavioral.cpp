@@ -2121,6 +2121,46 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         members_.push_back(std::move(member));
         note(index);
     }
+    // Every actual each contextual program's slots may bind (a contextual
+    // caller passes on its own slots' actuals), to a fixed point.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (SubprogramId id = 0U; id < count; ++id) {
+            if (subprogram_members_[id] == no_slot || sites[id].empty()) {
+                continue;
+            }
+            auto& callee = members_[subprogram_members_[id]];
+            const auto slots = callee.contextual_representatives.size();
+            callee.slot_actuals.resize(slots);
+            for (const auto& [index, at] : sites[id]) {
+                const auto& caller = members_[index];
+                const auto& invoke = operation_get<InvokeSubprogram>(
+                    caller.operations()[at]);
+                const auto through = caller.invoke_slots.find(at);
+                for (std::size_t slot = 0U; slot < slots && slot < invoke.signals.size();
+                     ++slot) {
+                    auto& actuals = callee.slot_actuals[slot];
+                    const auto add = [&](const SignalId signal) {
+                        if (std::ranges::find(actuals, signal) == actuals.end()) {
+                            actuals.push_back(signal);
+                            changed = true;
+                        }
+                    };
+                    if (through != caller.invoke_slots.end()
+                        && through->second[slot] != no_slot) {
+                        if (through->second[slot] < caller.slot_actuals.size()) {
+                            for (const auto signal :
+                                caller.slot_actuals[through->second[slot]]) {
+                                add(signal);
+                            }
+                        }
+                    } else {
+                        add(invoke.signals[slot].id());
+                    }
+                }
+            }
+        }
+    }
     // The programs that may suspend the invoking thread: those with a wait
     // or STOP/FINISH, and those invoking one.
     subprogram_suspends_.assign(count, 0U);
@@ -2326,6 +2366,25 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             member.read_slots[at] = stand_in(read->signal);
             continue;
         }
+        // An attribute query of a slot (step 4b): its history is the
+        // actual's (attribute_derived, bind_activation).
+        if (const auto slot = visit_operation([&](auto& op) -> std::uint32_t {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, SignalEvent>
+                    || std::is_same_v<T, SignalActive>
+                    || std::is_same_v<T, SignalLastValue>
+                    || std::is_same_v<T, SignalLastEvent>
+                    || std::is_same_v<T, SignalLastActive>) {
+                    if (op.signal.is_slot()) {
+                        return stand_in(op.signal);
+                    }
+                }
+                return no_slot;
+            }, operation);
+            slot != no_slot) {
+            member.attribute_slots.emplace(at, slot);
+            continue;
+        }
         if (auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
             std::vector<std::uint32_t> through(invoke->signals.size(), no_slot);
             bool any = false;
@@ -2341,8 +2400,16 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
             }
             continue;
         }
+        if (const auto* wait = operation_get_if<WaitOn>(&operation);
+            wait != nullptr
+            && std::ranges::any_of(wait->signals,
+                [](const SignalRef ref) { return ref.is_slot(); })) {
+            throw std::invalid_argument(
+                "static kernel contextual program waits on a slot");
+        }
         // The elaboration hands the kernel no other slot operation
-        // (static_kernel_subprogram_check: current-value reads, 4a).
+        // (static_kernel_subprogram_check: current-value reads, 4a,
+        // attributes, 4b).
         visit_operation([&](const auto& op) {
             if constexpr (requires { op.signal; }) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>,
@@ -2375,10 +2442,40 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
         slot_of_kernel_slot.emplace(kernel_slot, slot);
         slot_of_offset.emplace(slots_[kernel_slot].offset, slot);
     }
+    // A derived entry's representative form: the representative's hidden
+    // last-value slot (a slot field) or its history record word.
+    const auto slot_count
+        = static_cast<std::uint32_t>(member.contextual_representatives.size());
+    std::unordered_map<std::uint32_t, std::uint32_t> entry_of_word;
+    for (std::uint32_t derived = 0U; derived < member.contextual_derived.size(); ++derived) {
+        const auto& entry = member.contextual_derived[derived];
+        const auto history = history_index(
+            member.contextual_representatives[entry.slot], entry.selection);
+        if (history == no_slot) {
+            continue;
+        }
+        if (entry.last_value) {
+            const auto hidden = histories_[history].last_value_slot;
+            slot_of_kernel_slot.emplace(hidden, slot_count + derived);
+            slot_of_offset.emplace(slots_[hidden].offset, slot_count + derived);
+        } else {
+            entry_of_word.emplace(2U + 8U * history, slot_count + derived);
+        }
+    }
     body.bound_fields.assign(body.code.size(), 0U);
     bool any = false;
     for (std::size_t at = 0U; at < body.code.size(); ++at) {
         auto& inst = body.code[at];
+        if (inst.op == KOp::sva_sampled_load && inst.aux == 16U) {
+            if (const auto found = entry_of_word.find(inst.x);
+                found != entry_of_word.end()) {
+                inst.x = found->second;
+                inst.aux = sva_history_bound;
+                body.bound_fields[at] |= bound_field_history;
+                any = true;
+            }
+            continue;
+        }
         static_kernel_compiled_detail::visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
             const auto& slots = offset ? slot_of_offset : slot_of_kernel_slot;
             if (const auto found = slots.find(field); found != slots.end()) {
@@ -2393,7 +2490,7 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
         body.bound_fields.clear();
     }
     body.bound_slot_count = any
-        ? static_cast<std::uint32_t>(member.contextual_representatives.size()) : 0U;
+        ? slot_count + static_cast<std::uint32_t>(member.contextual_derived.size()) : 0U;
     return true;
 }
 
@@ -2401,19 +2498,26 @@ void Interpreter::Impl::StaticKernel::install_native_binding(Member& member)
 {
     auto& bindings = member.native.bindings;
     const auto slots = member.contextual_representatives.size();
+    const auto entries = slots + member.contextual_derived.size();
     // (No bindings of its own: the unit has no native code, or the body
-    // binds no slot field.)
-    if (!member.compiled || member.compiled->bound_slot_count != slots
-        || bindings.size() < 2U * slots) {
+    // binds no field.)
+    if (!member.compiled || member.compiled->bound_slot_count != entries
+        || bindings.size() < 2U * entries || member.bound_slots.size() < 2U * entries) {
         return;
     }
-    for (std::size_t slot = 0U; slot < slots; ++slot) {
-        const auto kernel_slot = member.bound_slots[2U * slot + 1U];
+    for (std::size_t entry = 0U; entry < entries; ++entry) {
+        if (entry >= slots && !member.contextual_derived[entry - slots].last_value) {
+            // A history record word (KOp::sva_sampled_load, sva_history_bound).
+            bindings[2U * entry] = member.bound_slots[2U * entry];
+            bindings[2U * entry + 1U] = 0U;
+            continue;
+        }
+        const auto kernel_slot = member.bound_slots[2U * entry + 1U];
         if (kernel_slot == no_slot) {
             continue;
         }
-        bindings[2U * slot] = member.bound_slots[2U * slot];
-        bindings[2U * slot + 1U]
+        bindings[2U * entry] = member.bound_slots[2U * entry];
+        bindings[2U * entry + 1U]
             = kernel_slot | (slots_[kernel_slot].silent ? partition_tag : 0U);
     }
 }
@@ -2434,7 +2538,7 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     }
     const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
     bool compiled = callee.contextual_compilable;
-    callee.bound_signals.resize(slots);
+    callee.bound_signals.assign(slots, no_signal_binding);
     callee.bound_slots.assign(2U * slots, no_slot);
     for (std::size_t slot = 0U; slot < slots; ++slot) {
         const auto actual = through != nullptr && (*through)[slot] != no_slot
@@ -2461,6 +2565,31 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
         }
         callee.bound_slots[2U * slot] = bound.offset;
         callee.bound_slots[2U * slot + 1U] = kernel_slot;
+    }
+    // The derived entries (step 4b): the actual's history for each query.
+    const auto derived_count = callee.contextual_derived.size();
+    callee.bound_signals.resize(slots + derived_count, no_signal_binding);
+    callee.bound_slots.resize(2U * (slots + derived_count), no_slot);
+    for (std::size_t derived = 0U; derived < derived_count; ++derived) {
+        const auto& entry = callee.contextual_derived[derived];
+        const auto at = slots + derived;
+        const auto history = history_index(callee.bound_signals[entry.slot], entry.selection);
+        if (history == no_slot) {
+            // (A host signal's attribute: the generic query asks the host.)
+            compiled = false;
+            callee.bound_signals[at] = no_signal_binding;
+            continue;
+        }
+        if (entry.last_value) {
+            const auto hidden = histories_[history].last_value_slot;
+            callee.bound_signals[at] = slots_[hidden].signal;
+            callee.bound_slots[2U * at] = slots_[hidden].offset;
+            callee.bound_slots[2U * at + 1U] = hidden;
+        } else {
+            callee.bound_signals[at] = callee.bound_signals[entry.slot];
+            callee.bound_slots[2U * at] = 2U + 8U * history;
+            callee.bound_slots[2U * at + 1U] = no_slot;
+        }
     }
     return compiled;
 }

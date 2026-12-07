@@ -1292,6 +1292,10 @@ kernel.member	subprogram	D	static member structure from the artifact (the shared
 kernel.member	subprogram_active	W	set on entry to an activation and restored on every exit, a suspension included (Activation::restore): false at rest
 kernel.member	contextual_representatives	D	static member structure from the artifact (contextual_member: a contextual program's representative actuals, REPLAN R3)
 kernel.member	read_slots	D	static member structure from the artifact (contextual_member)
+kernel.member	attribute_slots	D	static member structure from the artifact (contextual_member: a contextual program's slot attribute queries, REPLAN R3 step 4b)
+kernel.member	slot_actuals	D	static member structure from the artifact (add_subprogram_members: every actual a slot may bind)
+kernel.member	contextual_derived	D	static member structure from the artifact (rewrite_last_value_reads: derived table entries per queried slot and selection)
+kernel.member	attribute_derived	D	static member structure from the artifact (rewrite_last_value_reads)
 kernel.member	invoke_slots	D	static member structure from the artifact (contextual_member)
 kernel.member	contextual_compilable	D	static member structure from the artifact (contextual_member)
 kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest

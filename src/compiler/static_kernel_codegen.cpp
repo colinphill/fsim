@@ -20084,24 +20084,31 @@ private:
                 store_register(inst.d, { builder_.CreateAnd(word, m), constant(0U) });
                 break;
             }
-            if (inst.aux == 16U) {
+            if (inst.aux == 16U || inst.aux == runtime::simir::static_kernel_detail::sva_history_bound) {
                 // A history attribute of a kernel signal (IEEE 1076-2019
                 // 16.2.4): sub 0 'EVENT, 1 'ACTIVE, 2 'LAST_EVENT, 3
                 // 'LAST_ACTIVE, from the history's record in the kernel's
-                // history words (x its first word): flags (bit 0 an event
-                // happened, bit 1 a transaction did), then the time and the
-                // update cycle of each. A stamp with the current time and
-                // cycle is of the cycle the running processes belong to.
+                // history words (x its first word, or for a contextual
+                // program the word binding x holds, the activation's actual's
+                // record): flags (bit 0 an event happened, bit 1 a
+                // transaction did), then the time and the update cycle of
+                // each. A stamp with the current time and cycle is of the
+                // cycle the running processes belong to.
                 auto* history = builder_.CreateLoad(ptr_,
                     builder_.CreateConstInBoundsGEP1_64(i8_, table, 64U));
                 auto* cycle = builder_.CreateLoad(i64_, history);
+                auto* records = inst.aux == runtime::simir::static_kernel_detail::sva_history_bound
+                    ? builder_.CreateInBoundsGEP(i64_, history,
+                          builder_.CreateZExt(binding(inst.x, 0U), i64_))
+                    : history;
+                const std::uint64_t record = inst.aux == runtime::simir::static_kernel_detail::sva_history_bound ? 0U : inst.x;
                 auto* now = builder_.CreateLoad(i64_,
                     builder_.CreateLoad(ptr_,
                         builder_.CreateConstInBoundsGEP1_64(i8_, table, 40U)));
                 const auto word = [&](const std::uint64_t at) {
                     return builder_.CreateLoad(i64_,
-                        builder_.CreateConstInBoundsGEP1_64(i64_, history,
-                            inst.x + at));
+                        builder_.CreateConstInBoundsGEP1_64(i64_, records,
+                            record + at));
                 };
                 const bool transaction = (inst.sub & 1U) != 0U;
                 auto* has = builder_.CreateICmpNE(
