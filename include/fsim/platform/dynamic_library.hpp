@@ -31,6 +31,12 @@ public:
     /// `address`; empty when none does.
     [[nodiscard]] static std::filesystem::path module_path(
         const void* address);
+    /// Load `file` from the directory of the module holding `address` (a
+    /// library fsim installs beside its own), else by `file` alone. The
+    /// library stays loaded for the life of the process; null on failure.
+    [[nodiscard]] static void* open_beside(const void* address,
+        const std::filesystem::path& file, std::string_view entry,
+        std::string& error);
 
     [[nodiscard]] void* symbol(std::string_view name, std::string& error) const;
     [[nodiscard]] bool valid() const noexcept;

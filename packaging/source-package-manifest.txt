@@ -343,6 +343,7 @@ include/fsim/elaboration/coverage_inventory.hpp
 include/fsim/elaboration/coverage_points.hpp
 include/fsim/elaboration/dpi_c_type.hpp
 include/fsim/elaboration/elaborator.hpp
+include/fsim/elaboration/elaborator_entries.hpp
 include/fsim/elaboration/occurrence.hpp
 include/fsim/elaboration/sdf_net_delay_split.hpp
 include/fsim/elaboration/storage_key.hpp
@@ -734,6 +735,8 @@ src/app/application_design_ir.cpp
 src/app/application_direct_read_map_cache.hpp
 src/app/application_dpi_foreign.cpp
 src/app/application_dpi_foreign.hpp
+src/app/application_elaborator.cpp
+src/app/application_elaborator.hpp
 src/app/application_event_type.hpp
 src/app/application_foreign_run_state.cpp
 src/app/application_foreign_run_state.hpp
@@ -953,6 +956,7 @@ src/elaboration/elaboration_targets.cpp
 src/elaboration/elaboration_targets.hpp
 src/elaboration/elaboration_vhdl_configuration_hir.cpp
 src/elaboration/elaboration_vhdl_configuration_hir.hpp
+src/elaboration/elaborator_entries.cpp
 src/elaboration/elaborator_internal.hpp
 src/elaboration/hierarchy_builder.cpp
 src/elaboration/hierarchy_builder_internal.hpp
@@ -1029,6 +1033,7 @@ src/elaboration/lowerer_hir_vhdl_vital_timing.cpp
 src/elaboration/lowerer_internal.hpp
 src/elaboration/lowerer_sensitivity.cpp
 src/elaboration/lowerer_vhdl_vital_names.hpp
+src/elaboration/operation_signal_remap.cpp
 src/elaboration/scoped_bindings.hpp
 src/elaboration/sdf_net_delay_dual_write.cpp
 src/elaboration/sdf_net_delay_dual_write.hpp
@@ -1041,6 +1046,7 @@ src/elaboration/vhdl_analysis_rules_physical.cpp
 src/elaboration/vhdl_analysis_rules_subprogram.cpp
 src/elaboration/vhdl_callable_legality.cpp
 src/elaboration/vhdl_callable_legality.hpp
+src/elaboration/vhdl_environment_types.cpp
 src/elaboration/vhdl_hir_type_validation.cpp
 src/elaboration/vhdl_hir_type_validation.hpp
 src/elaboration/vhdl_lowering_index.hpp

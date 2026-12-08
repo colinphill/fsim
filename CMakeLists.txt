@@ -547,6 +547,10 @@ function(fsim_configure_test target)
     target_link_libraries(
       ${target} PRIVATE fsim_common_test_support)
   endif()
+  # Tests call the elaborator directly; the application loads it on demand.
+  if(TARGET fsim_elaborator)
+    target_link_libraries(${target} PRIVATE fsim_elaborator)
+  endif()
   # Several small, dependency-free tests intentionally use assert(). Keep
   # those assertions live in multi-config and Release test builds. A forced
   # header avoids the MSVC D9025 command-line warning produced by pairing
@@ -1035,97 +1039,32 @@ if(WIN32)
   target_link_libraries(fsim_runtime PUBLIC Advapi32)
 endif()
 
+  # The elaborated-design model and the VHDL analysis checks: every command
+  # loads them. The elaborator (hierarchy builder, lowerer) is fsim_elaborator,
+  # which the application loads when it elaborates.
   add_library(
     fsim_elaboration
     ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
-      src/elaboration/coverage_exclusion_persistence.cpp
       src/elaboration/coverage_external_exclusions.cpp
+      src/elaboration/coverage_hir_points.cpp
       src/elaboration/coverage_instance_identity.cpp
       src/elaboration/coverage_inventory.cpp
-      src/elaboration/coverage_hir_fsm_hints.cpp
-      src/elaboration/coverage_hir_points.cpp
-      src/elaboration/coverage_points.cpp
+      src/elaboration/dpi_c_type.cpp
       src/elaboration/elaborated_design.cpp
       src/elaboration/elaborated_design_cone_fusion.cpp
       src/elaboration/elaborated_design_static_kernel.cpp
-      src/elaboration/elaborate.cpp
-      src/frontend/verilog_coverage_points.cpp
-      src/frontend/vhdl_coverage_points.cpp
       src/elaboration/elaboration_constants.cpp
-      src/elaboration/elaboration_vhdl_configuration_hir.cpp
-      src/elaboration/elaboration_targets.cpp
-      src/elaboration/hierarchy_packages.cpp
-      src/elaboration/hierarchy_vhdl_associations.cpp
-      src/elaboration/hierarchy_vhdl_instance_worklist.cpp
-      src/elaboration/hierarchy_vhdl_processes.cpp
-      src/elaboration/hierarchy_vhdl_resolution.cpp
-      src/elaboration/hierarchy_vhdl_subprograms.cpp
-      src/elaboration/hierarchy_builder.cpp
-      src/elaboration/hierarchy_compiled_occurrence.cpp
-      src/elaboration/hierarchy_coverage_monitors.cpp
-      src/elaboration/hierarchy_resolution.cpp
-      src/elaboration/hierarchy_specify.cpp
-      src/elaboration/hierarchy_specify_expression.cpp
-      src/elaboration/sdf_net_delay_dual_write.cpp
-      src/elaboration/sdf_net_delay_split.cpp
-      src/elaboration/vital_wire_sources.cpp
-      src/elaboration/hierarchy_sv_aliases.cpp
-      src/elaboration/hierarchy_sv_configuration.cpp
       src/elaboration/hierarchy_sv_constant_evaluator.cpp
       src/elaboration/hierarchy_sv_constant_program.cpp
-      src/elaboration/hierarchy_sv_declarations.cpp
-      src/elaboration/hierarchy_sv_generate.cpp
-      src/elaboration/hierarchy_sv_instance_worklist.cpp
-      src/elaboration/hierarchy_sv_interface_ports.cpp
-      src/elaboration/hierarchy_sv_nettype.cpp
-      src/elaboration/hierarchy_sv_parameters.cpp
-      src/elaboration/hierarchy_sv_ports.cpp
-      src/elaboration/hierarchy_sv_processes.cpp
-      src/elaboration/hierarchy_sv_strings.cpp
-      src/elaboration/hierarchy_sv_type_layout.cpp
-      src/elaboration/hierarchy_systemc.cpp
-      src/elaboration/hierarchy_udp.cpp
-      src/elaboration/vhdl_hir_type_validation.cpp
+      src/elaboration/lowerer_driver_regions.cpp
+      src/elaboration/operation_signal_remap.cpp
+      src/elaboration/sdf_net_delay_dual_write.cpp
+      src/elaboration/sdf_net_delay_split.cpp
       src/elaboration/vhdl_analysis_rules_choice.cpp
       src/elaboration/vhdl_analysis_rules_physical.cpp
       src/elaboration/vhdl_analysis_rules_subprogram.cpp
-      src/elaboration/virtual_interface_definition.cpp
-      src/elaboration/lowerer_driver_regions.cpp
-      src/elaboration/lowerer_hir_capability.cpp
-      src/elaboration/lowerer_hir_callable.cpp
-      src/elaboration/lowerer_hir_callable_memo.cpp
-      src/elaboration/lowerer_hir_shared_subprogram.cpp
-      src/elaboration/dpi_c_type.cpp
-      src/elaboration/lowerer_hir_container.cpp
-      src/elaboration/lowerer_hir_coverage_fsm.cpp
-      src/elaboration/lowerer_hir_value_path.cpp
-      src/elaboration/lowerer_hir_vhdl_shape.cpp
-      src/elaboration/lowerer_hir_expression.cpp
-      src/elaboration/lowerer_hir_file.cpp
-      src/elaboration/lowerer_hir_file_image.cpp
-      src/elaboration/lowerer_hir_let.cpp
-      src/elaboration/lowerer_hir_math.cpp
-      src/elaboration/lowerer_hir_process.cpp
-      src/elaboration/lowerer_sensitivity.cpp
-      src/elaboration/lowerer_hir_statement.cpp
-      src/elaboration/lowerer_hir_synchronization.cpp
-      src/elaboration/hierarchy_vhdl_elaboration_evaluation.cpp
-      src/elaboration/lowerer_hir_vhdl_access.cpp
-      src/elaboration/lowerer_hir_vhdl_fixed.cpp
-      src/elaboration/lowerer_hir_vhdl_float.cpp
-      src/elaboration/lowerer_hir_vhdl_synopsys_misc.cpp
-      src/elaboration/lowerer_hir_sv_resolution.cpp
-      src/elaboration/lowerer_hir_sva.cpp
-      src/elaboration/lowerer_hir_vhdl_shaped.cpp
-      src/elaboration/lowerer_hir_vhdl_shaped_record.cpp
-      src/elaboration/lowerer_hir_vhdl_shaped_result.cpp
-      src/elaboration/lowerer_hir_vhdl_special.cpp
-      src/elaboration/lowerer_hir_vhdl_vital.cpp
-      src/elaboration/lowerer_hir_vhdl_vital_delay.cpp
-      src/elaboration/lowerer_hir_vhdl_vital_memory.cpp
-      src/elaboration/lowerer_hir_vhdl_vital_state.cpp
-      src/elaboration/lowerer_hir_vhdl_vital_timing.cpp
-      src/elaboration/vhdl_callable_legality.cpp
+      src/elaboration/vhdl_environment_types.cpp
+      src/elaboration/vhdl_hir_type_validation.cpp
   )
 add_library(fsim::elaboration ALIAS fsim_elaboration)
 fsim_configure_subsystem_library(fsim_elaboration)
@@ -1134,6 +1073,91 @@ target_link_libraries(
   # The occurrence and declaration-storage tables in its public headers are
   # Boost.Unordered containers.
   PUBLIC fsim_frontend fsim_runtime fsim_boost_pfr_headers
+  PRIVATE fsim_support
+)
+
+# The elaborator, loaded on demand by the application
+# (src/app/application_elaborator_loader.cpp); tests link it.
+add_library(
+  fsim_elaborator
+  ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
+    src/elaboration/elaborator_entries.cpp
+    src/elaboration/coverage_exclusion_persistence.cpp
+    src/elaboration/coverage_hir_fsm_hints.cpp
+    src/elaboration/coverage_points.cpp
+    src/elaboration/elaborate.cpp
+    src/frontend/verilog_coverage_points.cpp
+    src/frontend/vhdl_coverage_points.cpp
+    src/elaboration/elaboration_vhdl_configuration_hir.cpp
+    src/elaboration/elaboration_targets.cpp
+    src/elaboration/hierarchy_packages.cpp
+    src/elaboration/hierarchy_vhdl_associations.cpp
+    src/elaboration/hierarchy_vhdl_instance_worklist.cpp
+    src/elaboration/hierarchy_vhdl_processes.cpp
+    src/elaboration/hierarchy_vhdl_resolution.cpp
+    src/elaboration/hierarchy_vhdl_subprograms.cpp
+    src/elaboration/hierarchy_builder.cpp
+    src/elaboration/hierarchy_compiled_occurrence.cpp
+    src/elaboration/hierarchy_coverage_monitors.cpp
+    src/elaboration/hierarchy_resolution.cpp
+    src/elaboration/hierarchy_specify.cpp
+    src/elaboration/hierarchy_specify_expression.cpp
+    src/elaboration/vital_wire_sources.cpp
+    src/elaboration/hierarchy_sv_aliases.cpp
+    src/elaboration/hierarchy_sv_configuration.cpp
+    src/elaboration/hierarchy_sv_declarations.cpp
+    src/elaboration/hierarchy_sv_generate.cpp
+    src/elaboration/hierarchy_sv_instance_worklist.cpp
+    src/elaboration/hierarchy_sv_interface_ports.cpp
+    src/elaboration/hierarchy_sv_nettype.cpp
+    src/elaboration/hierarchy_sv_parameters.cpp
+    src/elaboration/hierarchy_sv_ports.cpp
+    src/elaboration/hierarchy_sv_processes.cpp
+    src/elaboration/hierarchy_sv_strings.cpp
+    src/elaboration/hierarchy_sv_type_layout.cpp
+    src/elaboration/hierarchy_systemc.cpp
+    src/elaboration/hierarchy_udp.cpp
+    src/elaboration/virtual_interface_definition.cpp
+    src/elaboration/lowerer_hir_capability.cpp
+    src/elaboration/lowerer_hir_callable.cpp
+    src/elaboration/lowerer_hir_callable_memo.cpp
+    src/elaboration/lowerer_hir_shared_subprogram.cpp
+    src/elaboration/lowerer_hir_container.cpp
+    src/elaboration/lowerer_hir_coverage_fsm.cpp
+    src/elaboration/lowerer_hir_value_path.cpp
+    src/elaboration/lowerer_hir_vhdl_shape.cpp
+    src/elaboration/lowerer_hir_expression.cpp
+    src/elaboration/lowerer_hir_file.cpp
+    src/elaboration/lowerer_hir_file_image.cpp
+    src/elaboration/lowerer_hir_let.cpp
+    src/elaboration/lowerer_hir_math.cpp
+    src/elaboration/lowerer_hir_process.cpp
+    src/elaboration/lowerer_sensitivity.cpp
+    src/elaboration/lowerer_hir_statement.cpp
+    src/elaboration/lowerer_hir_synchronization.cpp
+    src/elaboration/hierarchy_vhdl_elaboration_evaluation.cpp
+    src/elaboration/lowerer_hir_vhdl_access.cpp
+    src/elaboration/lowerer_hir_vhdl_fixed.cpp
+    src/elaboration/lowerer_hir_vhdl_float.cpp
+    src/elaboration/lowerer_hir_vhdl_synopsys_misc.cpp
+    src/elaboration/lowerer_hir_sv_resolution.cpp
+    src/elaboration/lowerer_hir_sva.cpp
+    src/elaboration/lowerer_hir_vhdl_shaped.cpp
+    src/elaboration/lowerer_hir_vhdl_shaped_record.cpp
+    src/elaboration/lowerer_hir_vhdl_shaped_result.cpp
+    src/elaboration/lowerer_hir_vhdl_special.cpp
+    src/elaboration/lowerer_hir_vhdl_vital.cpp
+    src/elaboration/lowerer_hir_vhdl_vital_delay.cpp
+    src/elaboration/lowerer_hir_vhdl_vital_memory.cpp
+    src/elaboration/lowerer_hir_vhdl_vital_state.cpp
+    src/elaboration/lowerer_hir_vhdl_vital_timing.cpp
+    src/elaboration/vhdl_callable_legality.cpp
+)
+add_library(fsim::elaborator ALIAS fsim_elaborator)
+fsim_configure_subsystem_library(fsim_elaborator)
+target_link_libraries(
+  fsim_elaborator
+  PUBLIC fsim_elaboration fsim_frontend fsim_runtime fsim_boost_pfr_headers
   PRIVATE fsim_support
 )
 
@@ -1545,6 +1569,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_workspace.cpp
       src/app/application_workspace_catalogs.cpp
       src/app/application_workspace_compile.cpp
+      src/app/application_elaborator.cpp
       src/app/application_workspace_objects.cpp
       src/app/application_standard_library_load.cpp
       src/app/application_workspace_selection.cpp
@@ -1748,6 +1773,13 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     fsim_application
     PUBLIC fsim_simulation
   )
+  # The elaborator is loaded from beside fsim_application when a command
+  # elaborates (application_elaborator.cpp).
+  set_source_files_properties(
+    src/app/application_elaborator.cpp
+    PROPERTIES COMPILE_DEFINITIONS
+      "FSIM_ELABORATOR_MODULE=\"$<TARGET_FILE_NAME:fsim_elaborator>\"")
+  add_dependencies(fsim_application fsim_elaborator)
   if(FSIM_WITH_LLVM)
     # FSIM_HAS_LLVM changes the layout of types every application layer
     # shares, so it is PUBLIC on the lowest one.
@@ -2048,6 +2080,7 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
   # and development symlinks are not a public link surface.
   set(FSIM_SUBSYSTEM_TARGETS
     fsim_base fsim_semantic fsim_frontend fsim_runtime fsim_elaboration
+    fsim_elaborator
     fsim_systemc)
   foreach(target IN ITEMS
       fsim_lowering fsim_simulation fsim_application fsim_tcl)

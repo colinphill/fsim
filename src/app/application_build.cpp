@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_elaborator.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "application_internal.hpp"
 #include "fsim/artifact/object.hpp"
@@ -903,7 +904,7 @@ std::optional<BuiltProject> build_checked_project(
         ScopedPhaseProfile elaboration_phase { "elaboration" };
         // Finalize's per-process passes run on the --jobs threads.
         const support::ParallelJobsScope jobs { config.build.jobs };
-        return elaboration::elaborate(
+        return elaborator().elaborate(
             *checked,
             elaboration_roots,
             bindings,
@@ -960,7 +961,7 @@ std::optional<BuiltProject> build_checked_project(
             // which exist once the design is elaborated.
             if (elaborated.design && !elaborated.vital_wire_locations.empty()) {
                 auto state = elaborated.design->state();
-                const auto sources = elaboration::apply_vital_wire_sources(
+                const auto sources = elaborator().apply_vital_wire_sources(
                     state, elaborated.vital_wire_locations);
                 for (const auto& failure : sources.failures) {
                     diagnostics.error("FSIM-SDF-VITAL-013", failure);

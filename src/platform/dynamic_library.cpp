@@ -219,6 +219,27 @@ std::filesystem::path DynamicLibrary::module_path(const void* const address) {
 #endif
 }
 
+void* DynamicLibrary::open_beside(const void* const address,
+    const std::filesystem::path& file, const std::string_view entry,
+    std::string& error) {
+    const auto self = module_path(address);
+    const auto path = self.empty() ? file : self.parent_path() / file;
+    auto library = open(path, error);
+    if (!library) {
+        error = "cannot load '" + path.string() + "': " + error;
+        return nullptr;
+    }
+    auto* const symbol = library->symbol(entry, error);
+    if (symbol == nullptr) {
+        error = "'" + path.string() + "' has no entry " + std::string{entry}
+            + ": " + error;
+        return nullptr;
+    }
+    // Never unloaded: code and objects the library made stay in use.
+    static_cast<void>(library.release());
+    return symbol;
+}
+
 void* DynamicLibrary::symbol(const std::string_view name, std::string& error) const {
     error.clear();
     if (handle_ == nullptr || name.empty() || name.find('\0') != std::string_view::npos) {

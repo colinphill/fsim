@@ -43,7 +43,7 @@
 
 namespace fsim::elaboration {
 
-// Defined with the lowerer's STD.ENV support (lowerer_hir_capability.cpp).
+// STD.ENV's TIME_RECORD (vhdl_environment_types.cpp).
 [[nodiscard]] bool vhdl_environment_time_record_subtype(
     const semantic::SpecializedHirUnit&,
     const semantic::vhdl::SubtypeIndication&,

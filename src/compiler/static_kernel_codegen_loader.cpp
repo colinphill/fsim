@@ -40,24 +40,14 @@ using CreateCodegen = decltype(&fsim_static_kernel_codegen_create_v1);
 {
     static const CreateCodegen entry = [] {
         static constexpr char anchor { };
-        const auto self = platform::DynamicLibrary::module_path(&anchor);
-        const auto module = self.empty()
-            ? std::filesystem::path { FSIM_STATIC_KERNEL_CODEGEN_MODULE }
-            : self.parent_path() / FSIM_STATIC_KERNEL_CODEGEN_MODULE;
         std::string error;
-        auto library = platform::DynamicLibrary::open(module, error);
-        if (!library) {
-            throw std::runtime_error { "cannot load the native code generator '"
-                + module.string() + "': " + error };
-        }
-        auto* const symbol
-            = library->symbol("fsim_static_kernel_codegen_create_v1", error);
+        auto* const symbol = platform::DynamicLibrary::open_beside(&anchor,
+            FSIM_STATIC_KERNEL_CODEGEN_MODULE,
+            "fsim_static_kernel_codegen_create_v1", error);
         if (symbol == nullptr) {
-            throw std::runtime_error { "the native code generator '"
-                + module.string() + "' has no entry: " + error };
+            throw std::runtime_error {
+                "cannot load the native code generator: " + error };
         }
-        // Never unloaded (see above).
-        static_cast<void>(library.release());
         // The loader's symbol address is the entry's (dlsym/GetProcAddress).
         return reinterpret_cast<CreateCodegen>(symbol);
     }();

@@ -225,6 +225,11 @@ systemverilog_random_distribution_kind(support::SystemTf routine) noexcept;
 // The static range constraint of an integer subtype, if it has one.
 [[nodiscard]] std::optional<frontend::IntegerRange> vhdl_integer_range(
     const semantic::vhdl::SubtypeIndication& subtype);
+// STD.ENV's TIME_RECORD (vhdl_environment_types.cpp): the type `owner`
+// denotes through a subtype chain, invalid when it is another type.
+[[nodiscard]] semantic::TypeId vhdl_environment_time_record_type(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::vhdl::SubtypeIndication& owner);
 [[nodiscard]] bool vhdl_environment_time_record_subtype(
     const semantic::SpecializedHirUnit&,
     const semantic::vhdl::SubtypeIndication&,
