@@ -15280,6 +15280,9 @@ std::vector<Diagnostic> validate_vhdl_package_instances(
             && generic_clause(**declaration);
     };
     VhdlAnalysisFacts facts;
+    // The design is validated once, at the first package copy, not by each
+    // copy's specialization (a whole-design walk per copy).
+    std::optional<std::optional<semantic::ValidatedCompiledDesign>> validated;
     for (const auto& unit : compiled.vhdl_hir.units()) {
         if (!unit.id.valid() || unit.kind != semantic::vhdl::UnitKind::package
             || unit.standard_package_form != support::VhdlStandardPackageForm { }) {
@@ -15299,8 +15302,14 @@ std::vector<Diagnostic> validate_vhdl_package_instances(
                 continue;
             }
         }
+        if (!validated) {
+            validated.emplace(semantic::validate_compiled_design(compiled));
+        }
+        if (!*validated) {
+            break;
+        }
         const auto specialization = semantic::make_specialized_hir_unit(
-            compiled, unit.id,
+            **validated, unit.id,
             std::span<const semantic::SpecializedHirActualIdentity> { });
         if (!specialization) {
             continue;
