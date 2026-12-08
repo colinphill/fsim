@@ -180,6 +180,45 @@ bool DynamicLibrary::is_loaded(
 #endif
 }
 
+std::filesystem::path DynamicLibrary::module_path(const void* const address) {
+    if (address == nullptr) {
+        return {};
+    }
+#if defined(_WIN32)
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(address),
+            &module)
+        == 0) {
+        return {};
+    }
+    std::wstring path(MAX_PATH, L'\0');
+    while (path.size() <= 32768U) {
+        const auto length = GetModuleFileNameW(
+            module, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) {
+            return {};
+        }
+        if (length < path.size()) {
+            path.resize(length);
+            return std::filesystem::path{path};
+        }
+        path.resize(path.size() * 2U);
+    }
+    return {};
+#else
+    Dl_info info{};
+    if (dladdr(address, &info) == 0 || info.dli_fname == nullptr) {
+        return {};
+    }
+    std::error_code error;
+    auto path = std::filesystem::absolute(info.dli_fname, error);
+    return error ? std::filesystem::path{} : path.lexically_normal();
+#endif
+}
+
 void* DynamicLibrary::symbol(const std::string_view name, std::string& error) const {
     error.clear();
     if (handle_ == nullptr || name.empty() || name.find('\0') != std::string_view::npos) {

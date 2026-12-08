@@ -23555,8 +23555,9 @@ private:
             }
             return text;
         }();
-        std::string identity = "fsim-static-kernel-object-v2;";
+        std::string identity = "fsim-static-kernel-object-v3;";
         identity += __DATE__ " " __TIME__ ";";
+        identity += FSIM_BUILD_CONFIGURATION ";";
         identity += LLVM_VERSION_STRING ";";
         identity += host;
         for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
@@ -23810,6 +23811,13 @@ private:
         if (!cache_->store(index_key_,
                 std::as_bytes(std::span { text.data(), text.size() }), error)) {
             cache_store_failures_.fetch_add(1U, std::memory_order_relaxed);
+            return;
+        }
+        // Tells a later run there is code to restore (make_static_kernel_codegen).
+        static constexpr char marker[] = "1";
+        if (!cache_->store(static_kernel_index_marker_key(),
+                std::as_bytes(std::span { marker, 1U }), error)) {
+            cache_store_failures_.fetch_add(1U, std::memory_order_relaxed);
         }
     }
 
@@ -23896,65 +23904,11 @@ private:
 
 } // namespace
 
-std::shared_ptr<runtime::simir::StaticKernelCodegen> make_static_kernel_codegen(
-    StaticKernelCodegenOptions options)
-{
-    return std::make_shared<LlvmStaticKernelCodegen>(std::move(options));
-}
-
-namespace {
-
-thread_local std::size_t ahead_of_time_scopes { };
-thread_local std::uint32_t ahead_of_time_jobs { 1U };
-
-} // namespace
-
-StaticKernelAheadOfTimeScope::StaticKernelAheadOfTimeScope(
-    const std::uint32_t jobs) noexcept
-    : previous_jobs_ { ahead_of_time_jobs }
-{
-    ++ahead_of_time_scopes;
-    ahead_of_time_jobs = jobs;
-}
-
-StaticKernelAheadOfTimeScope::~StaticKernelAheadOfTimeScope()
-{
-    --ahead_of_time_scopes;
-    ahead_of_time_jobs = previous_jobs_;
-}
-
-bool StaticKernelAheadOfTimeScope::active() noexcept
-{
-    return ahead_of_time_scopes != 0U;
-}
-
-std::uint32_t StaticKernelAheadOfTimeScope::jobs() noexcept
-{
-    return ahead_of_time_jobs;
-}
-
-std::string native_host_fingerprint()
-{
-    // Names the host the v4 kernel's native code is generated for: LLVM
-    // version, target triple, CPU and enabled CPU features, in a stable order.
-    std::vector<std::string> features;
-    for (const auto& [feature, enabled] : llvm::sys::getHostCPUFeatures()) {
-        if (enabled) {
-            features.push_back(feature.str());
-        }
-    }
-    std::ranges::sort(features);
-    CacheKeyBuilder builder;
-    builder.add("kind", "fsim-static-kernel-host-v1");
-    builder.add("build-configuration", FSIM_BUILD_CONFIGURATION);
-    builder.add("llvm-version", LLVM_VERSION_STRING);
-    builder.add("target", llvm::sys::getProcessTriple());
-    builder.add("cpu", std::string { llvm::sys::getHostCPUName() });
-    builder.add("feature-count", std::to_string(features.size()));
-    for (const auto& feature : features) {
-        builder.add("feature", feature);
-    }
-    return builder.finish();
-}
-
 } // namespace fsim::compiler
+
+fsim::runtime::simir::StaticKernelCodegen* fsim_static_kernel_codegen_create_v1(
+    const fsim::compiler::StaticKernelCodegenOptions* const options)
+{
+    return new fsim::compiler::LlvmStaticKernelCodegen(*options);
+}
+

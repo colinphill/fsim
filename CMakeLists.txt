@@ -439,17 +439,19 @@ function(fsim_configure_library target)
   fsim_configure_debug_footprint(${target})
 endfunction()
 
-# Subsystems are shared libraries, so executables, tests, and the C API share
-# one copy of each. MSVC-style frontends keep static libraries: without
-# dllimport annotations they cannot import data.
+# Subsystems are shared libraries, so executables, tests, the C API and the
+# native code generator module share one copy of each. MSVC-style frontends
+# (static subsystems: no dllimport annotations) are no longer supported;
+# Windows builds use clang with the MinGW runtime.
 if(
   MSVC
   OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
 )
-  set(FSIM_SUBSYSTEM_LIBRARY_TYPE STATIC)
-else()
-  set(FSIM_SUBSYSTEM_LIBRARY_TYPE SHARED)
+  message(FATAL_ERROR
+    "MSVC-style compilers are no longer supported; build fsim on Windows "
+    "with clang and the MinGW runtime (llvm-mingw)")
 endif()
+set(FSIM_SUBSYSTEM_LIBRARY_TYPE SHARED)
 
 function(fsim_configure_subsystem_library target)
   fsim_configure_library(${target})
@@ -1354,9 +1356,12 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(FSIM_WITH_LLVM)
+  # The native code generator (and LLVM) is a module loaded on first use
+  # (src/compiler/static_kernel_codegen_loader.cpp), beside the subsystem
+  # libraries.
   add_library(
     fsim_compiler
-    ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
+    MODULE
       src/compiler/static_kernel_codegen.cpp
   )
   add_library(fsim::compiler ALIAS fsim_compiler)
@@ -1365,7 +1370,6 @@ if(FSIM_WITH_LLVM)
   # consumers may keep that name. It now carries the v4 kernel code generator.
   add_library(fsim_llvm INTERFACE)
   add_library(fsim::llvm ALIAS fsim_llvm)
-  target_link_libraries(fsim_llvm INTERFACE fsim_compiler)
   target_link_libraries(fsim_compiler PUBLIC fsim_runtime fsim_base
     PRIVATE fsim_boost_pfr_headers)
   target_include_directories(fsim_compiler SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
@@ -1748,7 +1752,14 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     # FSIM_HAS_LLVM changes the layout of types every application layer
     # shares, so it is PUBLIC on the lowest one.
     target_compile_definitions(fsim_lowering PUBLIC FSIM_HAS_LLVM=1)
-    target_link_libraries(fsim_simulation PUBLIC fsim_compiler)
+    # The generator module is loaded from beside fsim_simulation.
+    target_sources(fsim_simulation PRIVATE
+      src/compiler/static_kernel_codegen_loader.cpp)
+    set_source_files_properties(
+      src/compiler/static_kernel_codegen_loader.cpp
+      PROPERTIES COMPILE_DEFINITIONS
+        "FSIM_STATIC_KERNEL_CODEGEN_MODULE=\"$<TARGET_FILE_NAME:fsim_compiler>\"")
+    add_dependencies(fsim_simulation fsim_compiler)
   endif()
   if(FSIM_WITH_TCL)
     add_library(fsim_isocline STATIC third_party/isocline/src/isocline.c)
@@ -2039,7 +2050,7 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     fsim_base fsim_semantic fsim_frontend fsim_runtime fsim_elaboration
     fsim_systemc)
   foreach(target IN ITEMS
-      fsim_compiler fsim_lowering fsim_simulation fsim_application fsim_tcl)
+      fsim_lowering fsim_simulation fsim_application fsim_tcl)
     if(TARGET ${target})
       list(APPEND FSIM_SUBSYSTEM_TARGETS ${target})
     endif()
@@ -2050,6 +2061,19 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" NAMELINK_SKIP
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" EXCLUDE_FROM_ALL
   )
+  if(TARGET fsim_compiler)
+    # A module is a LIBRARY artifact on every platform; it is installed
+    # beside fsim_simulation, which loads it from its own directory.
+    if(WIN32)
+      set(FSIM_COMPILER_MODULE_DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    else()
+      set(FSIM_COMPILER_MODULE_DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    install(
+      TARGETS fsim_compiler
+      LIBRARY DESTINATION "${FSIM_COMPILER_MODULE_DESTINATION}"
+    )
+  endif()
 endif()
 install(
   TARGETS

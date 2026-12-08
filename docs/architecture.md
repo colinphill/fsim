@@ -2652,8 +2652,12 @@ performance threshold must never relax a diagnostic, limit or deterministic
 output contract. The historical Batch 175 Windows MSVC/clang-cl rows are not
 release-support claims after the LLVM-MinGW migration. The frozen
 qualification ledger maps all twelve deferred workloads to the current
-LLVM-MinGW 20260616 targets; MSVC and clang-cl remain source/command
-portability contracts and are retired as package targets. Local Debug/Release,
+LLVM-MinGW 20260616 targets; MSVC and clang-cl are retired as package
+targets, and building fsim itself with an MSVC-style compiler is no longer
+supported (configure refuses it, 2026-12-08): fsim's subsystems are shared
+libraries everywhere, and the v4 native code generator is a module loaded
+beside them on first use. SystemC plug-in command planning for MSVC/clang-cl
+toolchains is unchanged. Local Debug/Release,
 sanitizer, release-gate and package evidence is complete. Measured Windows
 behavior remains owned only by the pinned post-push LLVM-MinGW lanes. The
 checked support matrix and release identities are frozen in

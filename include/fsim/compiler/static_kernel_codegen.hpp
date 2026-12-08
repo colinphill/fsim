@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "fsim/compiler/object_cache.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -24,14 +26,21 @@ struct StaticKernelCodegenOptions {
     std::uint32_t jobs { 1U };
 };
 
-/// LLVM native code generator for engine v4 static kernel templates.
+/// LLVM native code generator for engine v4 static kernel templates. The
+/// generator (and LLVM) is loaded on first use: a run that compiles no
+/// template and finds no code built ahead of time never loads it.
 [[nodiscard]] std::shared_ptr<runtime::simir::StaticKernelCodegen>
 make_static_kernel_codegen(StaticKernelCodegenOptions options = { });
 
-/// A stable fingerprint of the host the kernel's native code targets (LLVM
-/// version, triple, CPU and features). Cache and library keys include it so
-/// entries built for another host are never reused.
-[[nodiscard]] std::string native_host_fingerprint();
+/// The entry an ahead-of-time build stores in its object cache beside its
+/// index: a run finds whether the cache holds native code without loading
+/// the generator (whose keys name the host it targets).
+[[nodiscard]] inline std::string static_kernel_index_marker_key()
+{
+    CacheKeyBuilder key;
+    key.add("kind", "fsim-static-kernel-index-marker-v1");
+    return key.finish();
+}
 
 /// While one exists, simulations set up on this thread build their static
 /// kernel code ahead of time (elaborate --aot), on `jobs` threads (0: one
@@ -53,3 +62,9 @@ private:
 };
 
 } // namespace fsim::compiler
+
+/// The generator module's entry (version 1 of the boundary): a new
+/// generator, which the caller owns.
+extern "C" fsim::runtime::simir::StaticKernelCodegen*
+fsim_static_kernel_codegen_create_v1(
+    const fsim::compiler::StaticKernelCodegenOptions* options);

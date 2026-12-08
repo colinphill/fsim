@@ -930,6 +930,7 @@ src/cocotb/fsim_cocotb/__init__.py
 src/cocotb/fsim_cocotb/runner.py
 src/compiler/object_cache.cpp
 src/compiler/static_kernel_codegen.cpp
+src/compiler/static_kernel_codegen_loader.cpp
 src/diagnostic/artifact_identity.cpp
 src/diagnostic/artifact_identity.hpp
 src/diagnostic/diagnostic.cpp

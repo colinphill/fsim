@@ -27,6 +27,10 @@ public:
     [[nodiscard]] static void* default_symbol(std::string_view name);
     [[nodiscard]] static bool is_loaded(
         const std::filesystem::path& path) noexcept;
+    /// The file of the loaded module (program or library) holding
+    /// `address`; empty when none does.
+    [[nodiscard]] static std::filesystem::path module_path(
+        const void* address);
 
     [[nodiscard]] void* symbol(std::string_view name, std::string& error) const;
     [[nodiscard]] bool valid() const noexcept;

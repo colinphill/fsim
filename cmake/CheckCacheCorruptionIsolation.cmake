@@ -92,17 +92,21 @@ fsim_require_cache_tokens(tests/compiler/cache_test.cpp
   "older_database" "objects.sqlite3")
 fsim_require_cache_tokens(CMakeLists.txt
   "FSIM_BUILD_CONFIGURATION=\"$<CONFIG>\"")
+# The v4 kernel's native code is keyed by its generator's identity: build
+# configuration, LLVM version, target triple, host CPU and features.
 fsim_require_cache_tokens(src/compiler/static_kernel_codegen.cpp
-  "build-configuration" "llvm-version" "native_host_fingerprint")
+  "FSIM_BUILD_CONFIGURATION" "LLVM_VERSION_STRING" "getHostCPUFeatures"
+  "codegen_identity")
 fsim_require_cache_tokens(src/systemc/plugin_compiler.cpp
   "build-configuration" "toolchain" "systemc-abi" "scv-compatibility")
 fsim_require_cache_tokens(src/library/artifact.cpp
   "checksum_spelling(native.compiler_fingerprint)")
 # The per-process JIT checks (llvm_jit.cpp, llvm_jit_*cache_test.cpp, mapped
-# LLVM objects in the library import/export) went with the JIT; the host
-# fingerprint of the v4 kernel cache replaces them.
-fsim_require_cache_tokens(src/app/application_run.cpp
-  "static-kernel-host")
+# LLVM objects in the library import/export) went with the JIT; the v4
+# generator's identity (above) replaces them. A run whose cache holds no code
+# built ahead of time (no index marker) never loads the generator.
+fsim_require_cache_tokens(src/compiler/static_kernel_codegen_loader.cpp
+  "static_kernel_index_marker_key")
 fsim_require_cache_tokens(tests/systemc/incremental_compiler_test.cpp
   "compiler_fingerprint" "stale_target_plugin")
 

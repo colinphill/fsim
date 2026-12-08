@@ -713,11 +713,6 @@ make_specialization_cache_keys(
         return inserted.first->second;
     };
 
-#if defined(FSIM_HAS_LLVM)
-    const auto native_host_fingerprint = compiler::native_host_fingerprint();
-#else
-    const std::string native_host_fingerprint;
-#endif
     // The SystemC runtime mapping is the same for every specialization, so
     // its key fields are derived once.
     std::vector<std::pair<std::string_view, std::string>> systemc_fields;
@@ -805,7 +800,7 @@ make_specialization_cache_keys(
                 compiler::CacheKeyBuilder key;
                 key.add(
                     "specialization-provenance-schema",
-                    "fsim-specialization-provenance-v10-uvm-library");
+                    "fsim-specialization-provenance-v11-uvm-library");
                 key.add("fsim-version", version);
                 key.add("standard-library", standard_library_cache_version);
                 key.add("delay-mode", project::to_string(config.run.delay_mode));
@@ -817,7 +812,6 @@ make_specialization_cache_keys(
                     project::to_string(checked.systemverilog_uvm_provenance.release));
                 key.add("uvm-source-identity",
                     checked.systemverilog_uvm_provenance.source_identity);
-                key.add("static-kernel-host", native_host_fingerprint);
                 for (const auto& parameter : specialization.parameters) {
                     key.add("parameter-name", parameter.name);
                     key.add("parameter-value", parameter.identity);
@@ -841,7 +835,7 @@ make_specialization_cache_keys(
         compiler::CacheKeyBuilder key;
         key.add(
             "specialization-provenance-schema",
-            "fsim-specialization-provenance-v10-compiled-source-identity");
+            "fsim-specialization-provenance-v11-compiled-source-identity");
         key.add("fsim-version", version);
         key.add("standard-library", standard_library_cache_version);
         key.add("workspace-object-order", "managed-catalog-identity-v2");
@@ -869,8 +863,6 @@ make_specialization_cache_keys(
         key.add(
             "uvm-source-identity",
             checked.systemverilog_uvm_provenance.source_identity);
-        // v4: the host the static-kernel code is generated for.
-        key.add("static-kernel-host", native_host_fingerprint);
         std::vector<std::string> specialization_search_libraries;
         specialization_search_libraries.reserve(
             config.elaboration.search_libraries.size());
