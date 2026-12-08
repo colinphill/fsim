@@ -9,6 +9,9 @@
 
 #include "fsim/app/artifact_schema.hpp"
 #include "fsim/support/sha256.hpp"
+#include "fsim/support/trace.hpp"
+
+#include <boost/pfr.hpp>
 
 #include <algorithm>
 #include <concepts>
@@ -980,6 +983,23 @@ void write_prepared_runtime_state(
     writer.write(prepared.path_binding);
     writer.set_runtime_path_strings(prepared.external_paths);
     writer.write(prepared.dto.path_ids);
+    if (support::trace_enabled(support::TraceChannel::artifact_bytes)) {
+        // Each state field encoded alone (its own string table): which
+        // fields grow with the design (ElaboratedDesignState field order).
+        std::string message = "runtime_state_fields";
+        std::size_t field_index = 0U;
+        boost::pfr::for_each_field(prepared.dto.state, [&](const auto& field) {
+            Writer scratch;
+            scratch.set_runtime_path_projection(true);
+            scratch.set_runtime_operation_body_sharing(true);
+            scratch.set_runtime_process_layout_sharing(true);
+            scratch.set_runtime_string_table(true);
+            scratch.write(field);
+            message += " " + std::to_string(field_index++) + "="
+                + std::to_string(std::move(scratch).finish().size());
+        });
+        support::trace(support::TraceChannel::artifact_bytes, message);
+    }
     writer.write(prepared.dto.state);
     writer.write(prepared.dto.process_table);
     writer.set_runtime_path_strings(nullptr);

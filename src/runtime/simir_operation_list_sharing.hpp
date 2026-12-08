@@ -4,6 +4,7 @@
 #include "fsim/runtime/simir.hpp"
 
 #include <cstddef>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,21 @@ struct ShareAccess {
     /// canonical scope is empty or repeated.
     [[nodiscard]] static bool set_debug_scopes(OperationList& operations,
         std::vector<std::pair<InternedString, InternedString>> scopes);
+    /// An instance list's binding record (REPLAN R5 S2): the signal remap
+    /// (canonical body signal to instance signal, ascending, identities
+    /// left out) that rewrites the shared body's signal operands into this
+    /// instance's, and the instructions whose overrides it does not
+    /// explain (ascending). False when no remap of the body's signal
+    /// operands reproduces the instance (its overrides then stand alone).
+    [[nodiscard]] static bool binding_record(const OperationList& operations,
+        std::vector<std::pair<SignalId, SignalId>>& remap,
+        std::vector<OperationList::size_type>& unexplained);
+    /// Rebuilds an instance list holding only its shared body from its
+    /// binding record: the remapped signal operands, then the unexplained
+    /// overrides. False (nothing changed) when the record is not canonical.
+    [[nodiscard]] static bool apply_binding_record(OperationList& operations,
+        const std::vector<std::pair<SignalId, SignalId>>& remap,
+        std::vector<std::pair<OperationList::size_type, Operation>> unexplained);
 
 private:
     template<typename SignalRecord>
@@ -74,7 +90,9 @@ private:
         OperationList& candidate,
         std::span<const SignalRecord> signals,
         OperationList::Storage* recycled_operations,
-        bool shareable_checked);
+        bool shareable_checked,
+        std::map<SignalId, SignalId>* assigned_signals = nullptr,
+        bool check_signal_layouts = true);
 };
 
 } // namespace operation_list_detail

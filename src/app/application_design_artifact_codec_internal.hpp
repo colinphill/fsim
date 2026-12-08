@@ -2641,8 +2641,22 @@ namespace codec_detail {
                 }
             }
 
+            // The instance's binding record (REPLAN R5 S2): the signal remap
+            // of the body's signal operands, then only the overrides it does
+            // not explain; a list no remap explains writes its overrides.
             using Share = runtime::simir::operation_list_detail::ShareAccess;
-            const auto indices = Share::instance_override_indices(operations);
+            std::vector<std::pair<runtime::simir::SignalId,
+                runtime::simir::SignalId>> remap;
+            std::vector<runtime::simir::OperationList::size_type> indices;
+            if (!Share::binding_record(operations, remap, indices)) {
+                remap.clear();
+                indices = Share::instance_override_indices(operations);
+            }
+            u64(remap.size());
+            for (const auto& [canonical, instance] : remap) {
+                write(canonical);
+                write(instance);
+            }
             u64(indices.size());
             for (const auto index : indices) {
                 u64(index);
@@ -3650,6 +3664,23 @@ namespace codec_detail {
             }
 
             value = operation_bodies_[static_cast<std::size_t>(body_id)];
+            std::uint64_t remap_count { };
+            if (!u64(remap_count)
+                || remap_count > static_cast<std::uint64_t>(remaining()) / 8U
+                || !consume_allocation(remap_count,
+                    sizeof(std::pair<runtime::simir::SignalId,
+                        runtime::simir::SignalId>))) {
+                return fail(
+                    "design state signal remaps exceed the payload");
+            }
+            std::vector<std::pair<runtime::simir::SignalId,
+                runtime::simir::SignalId>> remap(
+                static_cast<std::size_t>(remap_count));
+            for (auto& [canonical, instance] : remap) {
+                if (!read(canonical) || !read(instance)) {
+                    return false;
+                }
+            }
             std::uint64_t override_count { };
             if (!u64(override_count)
                 || override_count > value.size()
@@ -3685,7 +3716,10 @@ namespace codec_detail {
                 }
                 at = static_cast<std::size_t>(index);
             }
-            value.replace_sorted(std::move(overrides));
+            if (!runtime::simir::operation_list_detail::ShareAccess::
+                    apply_binding_record(value, remap, std::move(overrides))) {
+                return fail("design state signal remaps are not canonical");
+            }
             std::uint64_t scope_count { };
             if (!u64(scope_count)
                 || scope_count > static_cast<std::uint64_t>(remaining()) / 2U

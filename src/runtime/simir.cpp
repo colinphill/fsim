@@ -960,7 +960,9 @@ bool operation_list_detail::ShareAccess::share_impl(
     const OperationList& representative, OperationList& candidate,
     const std::span<const SignalRecord> signals,
     OperationList::Storage* const recycled_operations,
-    const bool shareable_checked)
+    const bool shareable_checked,
+    std::map<SignalId, SignalId>* const assigned_signals,
+    const bool check_signal_layouts)
 {
     if (representative.size() != candidate.size()
         || (!shareable_checked
@@ -970,10 +972,11 @@ bool operation_list_detail::ShareAccess::share_impl(
     std::map<SignalId, SignalId> assigned;
     const auto map_signal = [&](const SignalId source,
                                 const SignalId target) {
-        if (source >= signals.size() || target >= signals.size()
-            || signals[source].initial_value.width()
-                != signals[target].initial_value.width()
-            || signals[source].value_kind != signals[target].value_kind) {
+        if (check_signal_layouts
+            && (source >= signals.size() || target >= signals.size()
+                || signals[source].initial_value.width()
+                    != signals[target].initial_value.width()
+                || signals[source].value_kind != signals[target].value_kind)) {
             return false;
         }
         const auto [found, inserted] = assigned.try_emplace(source, target);
@@ -1358,6 +1361,121 @@ bool operation_list_detail::ShareAccess::share_impl(
             |= UINT64_C(1) << (override.instruction & 63U);
     }
     candidate.advance_access_revision();
+    if (assigned_signals != nullptr) {
+        *assigned_signals = std::move(assigned);
+    }
+    return true;
+}
+
+namespace {
+
+// The operations remap_program_signals rewrites (their signal operands are
+// the ones share_impl maps; any other difference makes an override).
+bool signal_remap_operation(const Operation& operation)
+{
+    return operation_holds<ReadSignal>(operation)
+        || operation_holds<WriteBlocking>(operation)
+        || operation_holds<WriteUpdate>(operation)
+        || operation_holds<WriteProjected>(operation)
+        || operation_holds<WriteBlockingSlice>(operation)
+        || operation_holds<WriteUpdateSlice>(operation)
+        || operation_holds<WriteProjectedSlice>(operation)
+        || operation_holds<WriteUpdateDynamicPartSlice>(operation);
+}
+
+} // namespace
+
+bool operation_list_detail::ShareAccess::binding_record(
+    const OperationList& operations,
+    std::vector<std::pair<SignalId, SignalId>>& remap,
+    std::vector<OperationList::size_type>& unexplained)
+{
+    remap.clear();
+    unexplained.clear();
+    const auto indices = instance_override_indices(operations);
+    if (indices.empty() || !operations.storage_) {
+        unexplained = indices;
+        return true;
+    }
+    // The body alone, and the instance spelled out; share_impl compares
+    // them as it compares two elaborated instances, and the signals it
+    // assigns are the remap. (Layouts are the elaborator's to check: both
+    // signals already exist.)
+    OperationList canonical;
+    canonical.storage_ = operations.storage_;
+    OperationList::Storage spelled;
+    spelled.reserve(operations.size());
+    for (OperationList::size_type index = 0; index < operations.size(); ++index) {
+        spelled.push_back(operations.expanded(index));
+    }
+    OperationList candidate { std::move(spelled) };
+    std::map<SignalId, SignalId> assigned;
+    if (!share_impl(canonical, candidate, std::span<const Signal> { }, nullptr,
+            false, &assigned, false)) {
+        return false;
+    }
+    for (const auto& [canonical_signal, instance_signal] : assigned) {
+        if (canonical_signal != instance_signal) {
+            remap.emplace_back(canonical_signal, instance_signal);
+        }
+    }
+    // A remapped signal operand is the only difference share_impl lets a
+    // signal operation's override have; every other override stays.
+    const auto& body = *operations.storage_;
+    for (const auto index : indices) {
+        if (!signal_remap_operation(body[index])) {
+            unexplained.push_back(index);
+        }
+    }
+    return true;
+}
+
+bool operation_list_detail::ShareAccess::apply_binding_record(
+    OperationList& operations,
+    const std::vector<std::pair<SignalId, SignalId>>& remap,
+    std::vector<std::pair<OperationList::size_type, Operation>> unexplained)
+{
+    for (std::size_t at = 1U; at < remap.size(); ++at) {
+        if (remap[at - 1U].first >= remap[at].first) {
+            return false;
+        }
+    }
+    for (std::size_t at = 0U; at < unexplained.size(); ++at) {
+        if (unexplained[at].first >= operations.size()
+            || (at != 0U && unexplained[at - 1U].first >= unexplained[at].first)) {
+            return false;
+        }
+    }
+    std::vector<std::pair<OperationList::size_type, Operation>> overrides;
+    overrides.reserve(unexplained.size());
+    auto next = unexplained.begin();
+    for (OperationList::size_type index = 0;
+         index < operations.size(); ++index) {
+        if (next != unexplained.end() && next->first == index) {
+            overrides.push_back(std::move(*next));
+            ++next;
+            continue;
+        }
+        const auto& stored = std::as_const(operations)[index];
+        if (remap.empty() || !signal_remap_operation(stored)) {
+            continue;
+        }
+        auto operation = stored;
+        bool changed { };
+        remap_program_signals(operation, [&](const SignalId canonical) {
+            const auto found = std::ranges::lower_bound(remap, canonical, { },
+                &std::pair<SignalId, SignalId>::first);
+            if (found == remap.end() || found->first != canonical) {
+                return canonical;
+            }
+            changed = true;
+            return found->second;
+        });
+        if (changed) {
+            overrides.emplace_back(index, std::move(operation));
+        }
+    }
+    operations.replace_sorted(std::move(overrides));
     return true;
 }
 

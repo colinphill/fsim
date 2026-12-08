@@ -664,8 +664,9 @@ std::string with_overrides(
 {
     constexpr std::size_t kBodyOperationsOffset = 17U;
     const auto operation_count = read_u64(body, 9U);
-    // The body ends with its override count and debug-scope remap count.
-    const auto end = body.size() - 16U;
+    // The body ends with its signal remap count, override count and
+    // debug-scope remap count (all zero for a canonical body).
+    const auto end = body.size() - 24U;
     assert(end > kBodyOperationsOffset);
     assert(operation_count != 0U);
     const auto encoded_operations_size = end - kBodyOperationsOffset;
@@ -675,11 +676,33 @@ std::string with_overrides(
     const std::string operation_bytes {
         body.substr(kBodyOperationsOffset, one_operation_size) };
     std::string result { body.substr(0U, end) };
+    append_u64(result, 0U);
     append_u64(result, indices.size());
     for (const auto index : indices) {
         append_u64(result, index);
         result.append(operation_bytes);
     }
+    append_u64(result, 0U);
+    return result;
+}
+
+// A canonical body with its signal remap record replaced by `remap`
+// (canonical signal, instance signal) pairs.
+std::string with_remap(const std::string& body,
+    const std::vector<std::pair<fsim::runtime::simir::SignalId,
+        fsim::runtime::simir::SignalId>>& remap)
+{
+    const auto end = body.size() - 24U;
+    std::string result { body.substr(0U, end) };
+    append_u64(result, remap.size());
+    codec_detail::Writer pairs;
+    for (const auto& [canonical, instance] : remap) {
+        pairs.write(canonical);
+        pairs.write(instance);
+    }
+    assert(pairs.failure().empty());
+    result.append(std::move(pairs).finish());
+    append_u64(result, 0U);
     append_u64(result, 0U);
     return result;
 }
@@ -720,6 +743,29 @@ void test_untrusted_operation_body_records()
     OperationList duplicate_result;
     assert(!duplicate_reader.read(duplicate_result));
     assert(duplicate_reader.failure().find("not canonical")
+        != std::string::npos);
+
+    // Signal remaps name each canonical signal once, in increasing order.
+    const OperationList one_read {
+        Operation { ReadSignal { 0U, SignalRef::direct(0U) } }
+    };
+    const auto read_body = encode_operations(one_read);
+    const auto remapped = with_remap(read_body, { { 0U, 3U } });
+    codec_detail::Reader remap_reader { remapped };
+    remap_reader.set_runtime_operation_body_sharing(true);
+    OperationList remap_result;
+    assert(remap_reader.read(remap_result));
+    const auto remapped_operation = remap_result[0U];
+    const auto* const remapped_read
+        = operation_get_if<ReadSignal>(&remapped_operation);
+    assert(remapped_read != nullptr
+        && remapped_read->signal == SignalRef::direct(3U));
+    const auto unsorted = with_remap(read_body, { { 1U, 4U }, { 0U, 3U } });
+    codec_detail::Reader unsorted_reader { unsorted };
+    unsorted_reader.set_runtime_operation_body_sharing(true);
+    OperationList unsorted_result;
+    assert(!unsorted_reader.read(unsorted_result));
+    assert(unsorted_reader.failure().find("signal remaps are not canonical")
         != std::string::npos);
 
     const auto budgeted = with_overrides(one_body, { 0U });
