@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_builder_internal.hpp"
+#include "fsim/support/rare_vector.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/trace.hpp"
 #include "../runtime/simir_operation_list_sharing.hpp"
@@ -423,6 +424,8 @@ template <typename T>
 struct ContextScanOptional : std::false_type { };
 template <typename T>
 struct ContextScanOptional<std::optional<T>> : std::true_type { };
+template <typename T>
+struct ContextScanOptional<support::RareOptional<T>> : std::true_type { };
 template <typename T>
 struct ContextScanPair : std::false_type { };
 template <typename A, typename B>

@@ -226,6 +226,14 @@ private:
         }
     }
 
+    void emit(support::RareOptional<vhdl::Name>& name, const ScopeId scope,
+        const NameRole role)
+    {
+        if (name) {
+            emit(*name, scope, role);
+        }
+    }
+
     // ---- expressions ----
 
     void expression(const std::optional<ExpressionId>& id)
@@ -517,6 +525,14 @@ private:
     }
 
     void subtype(std::optional<vhdl::SubtypeIndication>& value,
+        const ScopeId scope)
+    {
+        if (value) {
+            subtype(*value, scope);
+        }
+    }
+
+    void subtype(support::RareOptional<vhdl::SubtypeIndication>& value,
         const ScopeId scope)
     {
         if (value) {

@@ -1551,7 +1551,7 @@ struct Declaration {
     std::optional<TypeId> declared_type;
     std::optional<ValueId> declared_value;
     std::optional<SubtypeIndication> subtype;
-    std::optional<SubtypeIndication> default_type;
+    support::RareOptional<SubtypeIndication> default_type;
     std::optional<ExpressionId> initializer;
     std::optional<ExpressionId> file_open_kind;
     ObjectClass object_class { ObjectClass::constant };
@@ -1562,19 +1562,22 @@ struct Declaration {
     bool local { };
     // Present for an alias declaration. Protected method aliases are untyped,
     // so the target is retained independently from the optional subtype.
-    std::optional<Name> alias_target;
+    support::RareOptional<Name> alias_target;
     // Present for an alias of a subprogram.
     // Only subprogram aliases carry one (IEEE 1076-2008 6.6.3); out of
     // line, it keeps every other declaration small.
     support::RareOptional<AliasSignature> alias_signature;
     std::optional<ScopeId> nested_scope;
-    std::optional<CallableProfile> callable;
-    std::optional<ComponentProfile> component;
-    std::optional<PackageProfile> package;
-    std::optional<AttributeProfile> attribute;
-    std::optional<GroupProfile> group;
-    std::optional<ModeViewProfile> mode_view;
-    std::optional<ModeViewInterfaceProfile> interface_view;
+    // The kind-specific profiles are boxed (support::RareOptional, one
+    // pointer when absent): each kind of declaration has at most one, and
+    // inline they made every declaration record 6.7 KB (REPLAN R6 S5).
+    support::RareOptional<CallableProfile> callable;
+    support::RareOptional<ComponentProfile> component;
+    support::RareOptional<PackageProfile> package;
+    support::RareOptional<AttributeProfile> attribute;
+    support::RareOptional<GroupProfile> group;
+    support::RareOptional<ModeViewProfile> mode_view;
+    support::RareOptional<ModeViewInterfaceProfile> interface_view;
     bool deferred { };
     // A package constant (deferred or full): the lexical elements of its
     // subtype indication, compared with the other declaration's by the

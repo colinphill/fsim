@@ -138,7 +138,9 @@ void unify_mixed_standards(Hir& hir, const std::string_view newest_standard)
     }
     for (auto& declaration : hir.mutable_declarations()) {
         widen_integer_subtype(declaration.subtype);
-        widen_integer_subtype(declaration.default_type);
+        if (declaration.default_type) {
+            widen_integer_subtype(*declaration.default_type);
+        }
         if (declaration.callable) {
             widen_integer_subtype(declaration.callable->return_type);
         }

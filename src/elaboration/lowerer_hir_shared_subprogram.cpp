@@ -11,6 +11,7 @@
 #include "specialization_cache.hpp"
 #include "systemverilog_template_bindings.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
+#include "fsim/support/rare_vector.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <boost/pfr.hpp>
@@ -63,6 +64,8 @@ template <typename T>
 struct UnitScanOptional : std::false_type { };
 template <typename T>
 struct UnitScanOptional<std::optional<T>> : std::true_type { };
+template <typename T>
+struct UnitScanOptional<support::RareOptional<T>> : std::true_type { };
 template <typename T>
 struct UnitScanPair : std::false_type { };
 template <typename A, typename B>

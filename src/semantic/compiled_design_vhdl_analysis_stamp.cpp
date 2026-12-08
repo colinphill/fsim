@@ -1655,7 +1655,12 @@ std::string rebind_vhdl_declaration_anchors(
             }
         } else if (write.slot == AnchoredSlot::declaration_alias_target_selected
             || write.slot == AnchoredSlot::declaration_alias_target_overload) {
-            name = &declarations.at(write.position).alias_target;
+            auto& target = declarations.at(write.position).alias_target;
+            if (!target) {
+                throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                         "name is missing" };
+            }
+            return *target;
         } else if (auto& attribute = declarations.at(write.position).attribute) {
             name = &attribute->designator;
         }
