@@ -1940,6 +1940,11 @@ void HierarchyBuilder::finish()
                   << " rejected=" << vhdl_process_template_rejections_
                   << " lowered_cpu_ns=" << vhdl_process_template_lower_cpu_ns_
                   << '\n';
+        std::cerr << "fsim-profile: vhdl-class-template"
+                  << " lowerings=" << vhdl_class_lowerings_
+                  << " replays=" << vhdl_class_replays_
+                  << " refusals=" << vhdl_class_refusals_
+                  << " unverified=" << vhdl_class_unverified_ << '\n';
         std::cerr << "fsim-profile: systemverilog-concurrent-process-template"
                   << " occurrences="
                   << systemverilog_concurrent_occurrences_

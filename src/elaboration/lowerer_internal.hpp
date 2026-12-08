@@ -825,6 +825,35 @@ public:
     [[nodiscard]] bool hir_concurrent_signal_read_only(
         SignalId signal) const noexcept;
     [[nodiscard]] bool has_generated_processes() const noexcept;
+    // The processes generated so far, and dropping those generated after a
+    // count (a class lowering discarded for an exact one, REPLAN R5 S3).
+    [[nodiscard]] std::size_t generated_process_count() const noexcept
+    {
+        return generated_processes_.size();
+    }
+    void discard_generated_processes_from(std::size_t count);
+    // A process template's class lowering (REPLAN R5 S3): `unit` replaces
+    // the instance's specialization (caches of either never serve the
+    // other); its run-time generics load the value `instance` gives them.
+    // `instance` null ends the class lowering.
+    void set_hir_class_lowering(const semantic::SpecializedHirUnit* unit,
+        const semantic::SpecializedHirUnit* instance);
+    // Each context-generic load of the last class lowering: the register
+    // it loads and the name expression whose value it is.
+    struct HirContextGenericLoad {
+        RegisterId destination { };
+        semantic::ExpressionId expression;
+    };
+    [[nodiscard]] std::vector<HirContextGenericLoad>
+    take_hir_context_generic_loads() noexcept
+    {
+        return std::exchange(hir_context_generic_loads_, { });
+    }
+    void reset_hir_callable_invocation_identity(
+        const std::uint32_t value) noexcept
+    {
+        next_callable_invocation_identity_ = value;
+    }
     /// Design signals, containers and strings, generated processes, package
     /// object requests and this thread's design writes, so far
     /// (ScopedLoweringEntryProfile).
@@ -9988,6 +10017,11 @@ private:
         deferred_assertion_action_effects_;
     std::optional<std::uint32_t> systemverilog_program_owner_;
     std::vector<GeneratedProcess> generated_processes_;
+    // A class lowering's instance specialization and its context loads
+    // (set_hir_class_lowering).
+    const semantic::SpecializedHirUnit* hir_context_value_unit_ { };
+    std::vector<HirContextGenericLoad> hir_context_generic_loads_;
+    std::unordered_set<RegisterId> hir_context_generic_registers_;
     void record_implicit_signal_dependency(SignalId signal,
         std::uint32_t offset = 0U, std::uint32_t width = 0U);
     // A read of an operand: a slot's is the contextual body's slot read

@@ -83,6 +83,11 @@ struct ShareAccess {
         const std::vector<std::pair<SignalId, SignalId>>& remap,
         std::vector<std::pair<OperationList::size_type, Operation>> unexplained);
 
+    /// Whether two comparable lists hold the same operations, every signal
+    /// the same signal (no remap), debug scopes aside.
+    [[nodiscard]] static bool same_operations(
+        const OperationList& first, const OperationList& second);
+
 private:
     template<typename SignalRecord>
     [[nodiscard]] static bool share_impl(

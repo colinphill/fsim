@@ -4948,6 +4948,27 @@ bool Lowerer::has_generated_processes() const noexcept
     return !generated_processes_.empty();
 }
 
+void Lowerer::discard_generated_processes_from(const std::size_t count)
+{
+    if (count < generated_processes_.size()) {
+        generated_processes_.resize(count);
+    }
+}
+
+void Lowerer::set_hir_class_lowering(
+    const semantic::SpecializedHirUnit* const unit,
+    const semantic::SpecializedHirUnit* const instance)
+{
+    // Same unit, so the same editions; only the unit caches restart (a
+    // value cached with a generic folded never serves the class lowering,
+    // nor one cached with it deferred the instance's).
+    clear_hir_unit_caches();
+    specialized_hir_unit_ = unit;
+    hir_context_value_unit_ = instance;
+    hir_context_generic_loads_.clear();
+    hir_context_generic_registers_.clear();
+}
+
 std::array<std::size_t, 6> Lowerer::profile_allocation_counts()
     const noexcept
 {

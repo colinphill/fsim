@@ -2363,7 +2363,43 @@ private:
         // no signal: another occurrence replays the entry only when every
         // owner signal has this occurrence's layout.
         std::optional<OccurrenceId> owner_occurrence;
+        // A class entry (REPLAN R5 S3): the generics its lowering deferred
+        // (sorted), which a lookup ignores in the overlay, and each context
+        // load (instruction, name expression) a replay loads with the
+        // instance's value of that expression.
+        std::vector<semantic::DeclarationId> context;
+        std::vector<std::pair<InstructionIndex, semantic::ExpressionId>>
+            context_loads;
     };
+    // REPLAN R5 S3: by (unit, statement, process + 1), the generic
+    // constants of the unit that the statement's lowering reads only as
+    // values (vhdl_context_generics), and the statements whose class
+    // lowering failed.
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>,
+        std::vector<semantic::DeclarationId>>
+        vhdl_context_generic_statements_;
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>>
+        vhdl_class_lowering_refused_;
+    // By callee declaration: which formals its body reads in a shape role
+    // (vhdl_context_generics' call arguments).
+    std::unordered_map<std::uint32_t, std::vector<bool>>
+        vhdl_callee_formal_shapes_;
+    // The class specializations of the instance being lowered (its own
+    // with each context set deferred), by context; replays never read
+    // them, so a new instance drops them.
+    std::optional<semantic::SpecializedHirOverlay> vhdl_class_base_;
+    std::vector<semantic::DeclarationId> vhdl_class_base_generates_;
+    std::map<std::vector<semantic::DeclarationId>,
+        std::unique_ptr<semantic::SpecializedHirUnit>>
+        vhdl_class_specializations_;
+    [[nodiscard]] std::vector<semantic::DeclarationId> vhdl_context_generics(
+        const semantic::vhdl::Unit& entity, const semantic::vhdl::Unit& owner,
+        const semantic::SpecializedHirUnit& specialized,
+        semantic::StatementId statement,
+        std::optional<semantic::ProcessId> process_source);
+    [[nodiscard]] const semantic::SpecializedHirUnit& vhdl_class_specialization(
+        const semantic::SpecializedHirUnit& specialized,
+        std::span<const semantic::DeclarationId> context);
     // Signals each SystemVerilog generate region may name (the unit's and its
     // enclosing regions'), by unit then region; they depend only on the unit.
     std::unordered_map<const semantic::sv::Unit*,
@@ -3762,6 +3798,11 @@ private:
     std::size_t vhdl_process_template_hits_ { };
     std::size_t vhdl_process_template_misses_ { };
     std::size_t vhdl_process_template_rejections_ { };
+    // REPLAN R5 S3 census: class lowerings, class replays, refusals.
+    std::size_t vhdl_class_lowerings_ { };
+    std::size_t vhdl_class_replays_ { };
+    std::size_t vhdl_class_refusals_ { };
+    std::size_t vhdl_class_unverified_ { };
     std::uint64_t vhdl_process_template_lower_cpu_ns_ { };
     std::size_t vhdl_generated_process_lower_requests_ { };
     std::size_t systemverilog_process_lower_requests_ { };

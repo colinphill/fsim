@@ -92,6 +92,12 @@ enum class SpecializedHirActualForm : std::uint8_t {
     value,
     type,
     unclassified,
+    // A VHDL scalar generic whose value a process template's lowering
+    // defers to run time (REPLAN R5 S3, class specializations only): the
+    // actual holds no value (empty identity, no expression, no value
+    // fields), so no evaluator folds it; each instance loads its own value.
+    // Never in a specialization that elaborates declarations, never saved.
+    run_time,
 };
 
 struct SpecializedHirActualIdentity {

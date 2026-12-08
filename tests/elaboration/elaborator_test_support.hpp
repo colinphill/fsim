@@ -191,6 +191,7 @@ void test_systemverilog_concurrent_template_replay();
 void test_systemverilog_generated_process_template_replay();
 void test_vhdl_ordinary_process_template_replay();
 void test_vhdl_generate_relative_process_template_replay();
+void test_vhdl_value_generic_class_template();
 void test_vhdl_concurrent_statement_template_rows();
 void test_vhdl_projected_constant_startup_lowering();
 void test_systemverilog_ordinary_process_template_replay();

@@ -919,6 +919,118 @@ end architecture;
         == fsim::runtime::PackedLogic4::from_msb_string("01"));
 }
 
+// REPLAN R5 S3: a process that reads a generic only as a value shares one
+// template across instances whose values differ (a class entry, from the
+// second instance on, each replay loading its own value); a process that
+// ranges over the generic, or passes it where a callee sizes its result,
+// is lowered for each value.
+void test_vhdl_value_generic_class_template()
+{
+    const auto parsed = fsim::frontend::parse_text(
+        "vhdl-class-template.vhd", R"(
+library ieee;
+use ieee.numeric_bit.all;
+
+entity class_leaf is
+  generic (K : natural);
+  port (trig : in bit;
+        value_out : out bit_vector(3 downto 0);
+        ranged_out : out bit_vector(3 downto 0);
+        sized_out : out bit_vector(3 downto 0));
+end entity;
+library ieee;
+use ieee.numeric_bit.all;
+
+architecture rtl of class_leaf is
+begin
+  valued : process(trig)
+  begin
+    value_out <= bit_vector(to_unsigned(K + 1, 4));
+  end process;
+  ranged : process(trig)
+    variable acc : bit_vector(3 downto 0);
+  begin
+    acc := (others => '0');
+    for i in 0 to K loop
+      acc(i) := '1';
+    end loop;
+    ranged_out <= acc;
+  end process;
+  sized : process(trig)
+  begin
+    sized_out <= bit_vector(resize(to_unsigned(1, K + 1), 4));
+  end process;
+end architecture;
+entity class_top is
+end entity;
+architecture rtl of class_top is
+  signal trig : bit;
+  signal v1, v2, v3, r1, r2, r3, s1, s2, s3 : bit_vector(3 downto 0);
+begin
+  one : entity work.class_leaf(rtl) generic map (K => 1)
+    port map (trig, v1, r1, s1);
+  two : entity work.class_leaf(rtl) generic map (K => 2)
+    port map (trig, v2, r2, s2);
+  three : entity work.class_leaf(rtl) generic map (K => 3)
+    port map (trig, v3, r3, s3);
+end architecture;
+)", fsim::frontend::Language::Vhdl2008);
+    assert(parsed.ok());
+    fsim::elaboration::ElaborationResult elaborated;
+    std::ostringstream census;
+    {
+        const VhdlTemplateProfile capture { census };
+        elaborated = compile_and_elaborate(
+            parsed.design, "vhdl:work.class_top(rtl)");
+    }
+    if (!elaborated.ok()) {
+        for (const auto& diagnostic : elaborated.diagnostics) {
+            std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+        }
+    }
+    assert(elaborated.ok() && elaborated.design);
+    const auto output = census.str();
+    const auto census_row = [&](const std::string_view prefix) {
+        const auto start = output.find(prefix);
+        assert(start != std::string::npos);
+        return std::string_view { output }.substr(
+            start, output.find('\n', start) - start);
+    };
+    const auto row = census_row("fsim-profile: vhdl-process-template ");
+    // valued: exact (one), class (two), replay (three); ranged (a loop
+    // range) and sized (TO_UNSIGNED's SIZE): 3 lowerings each.
+    assert(metric(row, "occurrences") == 9U);
+    assert(metric(row, "hits") == 1U);
+    assert(metric(row, "lowerer_calls") == 8U);
+    const auto class_row = census_row("fsim-profile: vhdl-class-template ");
+    assert(metric(class_row, "lowerings") == 1U);
+    assert(metric(class_row, "replays") == 1U);
+    assert(metric(class_row, "refusals") == 0U);
+
+    const auto signal = [&](const std::string_view name) {
+        const auto found = elaborated.design->find_signal(name);
+        assert(found);
+        return *found;
+    };
+    auto interpreter = elaborated.design->create_interpreter();
+    interpreter->start();
+    assert(interpreter->run().status == fsim::runtime::RunStatus::completed);
+    // BIT_VECTOR values, as their bits.
+    const auto bits = [&](const std::string_view name) {
+        return interpreter->signal_value(signal(name)).to_msb_string();
+    };
+    assert(bits("class_top.v1") == "0010");
+    assert(bits("class_top.v2") == "0011");
+    assert(bits("class_top.v3") == "0100");
+    assert(bits("class_top.r1") == "0011");
+    assert(bits("class_top.r2") == "0111");
+    assert(bits("class_top.r3") == "1111");
+    for (const auto* const name :
+        { "class_top.s1", "class_top.s2", "class_top.s3" }) {
+        assert(bits(name) == "0001");
+    }
+}
+
 void test_vhdl_concurrent_statement_template_rows()
 {
     using namespace fsim::runtime::simir;

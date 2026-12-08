@@ -11851,7 +11851,10 @@ std::optional<InstructionIndex> Lowerer::begin_hir_fixed_array_write(
         const auto definition = process_.operations.expanded(
             process_.operations.size() - 1U);
         const auto* literal = operation_get_if<LoadConstant>(&definition);
-        if (literal != nullptr && literal->destination == index) {
+        // A context-generic load is no literal: other instances replay the
+        // write with their own value (REPLAN R5 S3).
+        if (literal != nullptr && literal->destination == index
+            && !hir_context_generic_registers_.contains(index)) {
             const auto coordinate = literal->value.known_signed_value();
             const auto low = std::min(
                 element.type->index_left, element.type->index_right);
@@ -18719,6 +18722,40 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         expression_id);
     if (!expression) {
         return std::nullopt;
+    }
+    // A generic the class lowering defers (REPLAN R5 S3): the instance's
+    // value, loaded by one instruction of its own register, which each
+    // other instance's replay loads with its value. No evaluator of the
+    // class specialization folds it (its actual holds no value).
+    if (hir_context_value_unit_ != nullptr && expression->vhdl != nullptr
+        && expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        && expression->vhdl->referenced_name
+        && expression->vhdl->referenced_name->selected) {
+        const auto* const actual = specialized_hir_unit_->specialization()
+                                       .actual_identities.find(
+                                           *expression->vhdl->referenced_name
+                                                ->selected);
+        if (actual != nullptr
+            && actual->form == semantic::SpecializedHirActualForm::run_time) {
+            const auto value
+                = hir_context_value_unit_->evaluate_integral_expression(
+                    expression_id);
+            const auto width = expected_width != 0U
+                ? std::optional { expected_width }
+                : hir_expression_width(expression_id, hir_process_scope_);
+            if (!value || !width || *width == 0U) {
+                return std::nullopt;
+            }
+            const auto domain = hir_expression_domain(
+                expression_id, hir_process_scope_)
+                                    .value_or(frontend::ValueDomain::Integer);
+            const auto destination = load_constant(unsigned_value(
+                    static_cast<std::uint64_t>(*value), *width), domain);
+            hir_context_generic_loads_.push_back(
+                { destination, expression_id });
+            hir_context_generic_registers_.insert(destination);
+            return destination;
+        }
     }
     if (expression->systemverilog != nullptr
         && expression->systemverilog->kind

@@ -8,6 +8,9 @@
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/semantic/vhdl_native_intrinsics.hpp"
+
+#include <boost/pfr.hpp>
 
 #include <cxxabi.h>
 #include <typeinfo>
@@ -22,6 +25,8 @@
 #include <set>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace fsim::elaboration {
@@ -308,10 +313,13 @@ bool same_vhdl_template_actual(
 // for value actuals' association provenance and, for an iteration-invariant
 // statement, the generate parameters' values (REPLAN R1: identical instances
 // written at different associations shared no entry).
+// `context`: a class entry's deferred generics (sorted, REPLAN R5 S3),
+// whose actuals need only be values on both sides.
 bool same_vhdl_template_overlay(
     const semantic::SpecializedHirOverlay& first,
     const semantic::SpecializedHirOverlay& second,
-    const bool ignore_hierarchy)
+    const bool ignore_hierarchy,
+    const std::span<const semantic::DeclarationId> context = { })
 {
     if (first.unit != second.unit || first.scope != second.scope
         || first.language != second.language
@@ -325,8 +333,17 @@ bool same_vhdl_template_overlay(
     }
     for (std::size_t index = 0; index < first.actual_identities.size();
          ++index) {
-        if (!same_vhdl_template_actual(first.actual_identities[index],
-                second.actual_identities[index])) {
+        const auto& left = first.actual_identities[index];
+        const auto& right = second.actual_identities[index];
+        if (!context.empty() && left.declaration == right.declaration
+            && std::ranges::binary_search(context, left.declaration)) {
+            if (!vhdl_value_template_actual(left)
+                || !vhdl_value_template_actual(right)) {
+                return false;
+            }
+            continue;
+        }
+        if (!same_vhdl_template_actual(left, right)) {
             return false;
         }
     }
@@ -366,6 +383,461 @@ const bool vhdl_iteration_templates_enabled = [] {
     const char* setting = std::getenv("FSIM_VHDL_ITERATION_TEMPLATES");
     return setting == nullptr || std::string_view { setting } != "0";
 }();
+
+// REPLAN R5 S3: process templates shared across instances whose scalar
+// generics differ (class lowering); FSIM_VHDL_CONTEXT_GENERICS=0 disables.
+const bool vhdl_context_generics_enabled = [] {
+    const char* setting = std::getenv("FSIM_VHDL_CONTEXT_GENERICS");
+    return setting == nullptr || std::string_view { setting } != "0";
+}();
+
+// The formal positions of a compiler-served subprogram (vhdl native
+// intrinsic) that it reads only as values: its result's length is not
+// theirs (IEEE 1076-2008 numeric_std/numeric_bit, 16.8.5.3: TO_UNSIGNED
+// and TO_SIGNED take their length from SIZE, the shifts and rotations
+// from ARG). Any other intrinsic: none (every argument may shape).
+std::uint32_t vhdl_native_value_formals(
+    const semantic::VhdlNativeName name) noexcept
+{
+    using Name = semantic::VhdlNativeName;
+    switch (name) {
+    case Name::to_unsigned:
+    case Name::to_signed:
+        return 1U << 0U;
+    case Name::shift_left:
+    case Name::shift_right:
+    case Name::rotate_left:
+    case Name::rotate_right:
+        return 1U << 1U;
+    default:
+        return 0U;
+    }
+}
+
+template <typename T>
+struct ContextScanVector : std::false_type { };
+template <typename T, typename Allocator>
+struct ContextScanVector<std::vector<T, Allocator>> : std::true_type { };
+template <typename T>
+struct ContextScanOptional : std::false_type { };
+template <typename T>
+struct ContextScanOptional<std::optional<T>> : std::true_type { };
+template <typename T>
+struct ContextScanPair : std::false_type { };
+template <typename A, typename B>
+struct ContextScanPair<std::pair<A, B>> : std::true_type { };
+template <typename T>
+struct ContextScanShared : std::false_type { };
+template <typename T>
+struct ContextScanShared<std::shared_ptr<T>> : std::true_type { };
+
+// Which generic constants of a unit (`candidates`) a statement's lowering
+// reads in other than a value role (REPLAN R5 S3). Every field of every
+// record reachable from the statement is followed (boost::pfr), so a field
+// added to a HIR record is scanned without a change here. A candidate is
+// read as a value where it is an expression of the statement tree; it is
+// `shaped` where it appears inside a subtype indication, as a slice or
+// range bound or aggregate choice, or anywhere in a declaration or type of
+// the unit the statement reaches (their elaboration is not the template's:
+// a subtype, an initial value, a constant's value).
+class VhdlContextGenericScan {
+public:
+    // By callee declaration: whether each formal (by position) is read in
+    // a shape role of the callee (an empty entry while its scan runs).
+    using CalleeShapes = std::unordered_map<std::uint32_t, std::vector<bool>>;
+
+    VhdlContextGenericScan(const semantic::SpecializedHirUnit& unit,
+        const semantic::Model& semantics,
+        std::unordered_set<std::uint32_t> units,
+        std::unordered_set<std::uint32_t> candidates,
+        CalleeShapes& callee_shapes)
+        : unit_ { unit }
+        , semantics_ { semantics }
+        , units_ { std::move(units) }
+        , candidates_ { std::move(candidates) }
+        , callee_shapes_ { callee_shapes }
+    {
+    }
+
+    template <typename Value>
+    void root(const Value& value)
+    {
+        visit(value, Role::value);
+    }
+
+    [[nodiscard]] const std::unordered_set<std::uint32_t>& shaped()
+        const noexcept
+    {
+        return shaped_;
+    }
+
+private:
+    enum class Role : std::uint8_t { value, shape };
+
+    [[nodiscard]] std::optional<std::uint32_t> unit_of(
+        const semantic::ScopeId scope) const
+    {
+        const auto& scopes = semantics_.scopes();
+        if (!scope.valid() || scope.value() >= scopes.size()) {
+            return std::nullopt;
+        }
+        return scopes[scope.value()].unit.value();
+    }
+
+    [[nodiscard]] bool in_units(const semantic::ScopeId scope) const
+    {
+        const auto unit = unit_of(scope);
+        return unit && units_.contains(*unit);
+    }
+
+    // Which formals of `callee` (by position) its body reads in a shape
+    // role: its return subtype, a local declaration, a loop range, an
+    // aggregate choice, an argument a callee of its own shapes. None when
+    // no body says (a foreign, implicit or STANDARD subprogram), or while
+    // the callee's own scan runs (recursion).
+    [[nodiscard]] std::optional<std::vector<bool>> callee_formal_shapes(
+        const semantic::DeclarationId callee)
+    {
+        if (const auto found = callee_shapes_.find(callee.value());
+            found != callee_shapes_.end()) {
+            return found->second.empty() ? std::nullopt
+                                         : std::optional { found->second };
+        }
+        const auto declaration = unit_.find_declaration(callee);
+        if (!declaration || declaration->vhdl == nullptr
+            || !declaration->vhdl->callable
+            || declaration->vhdl->callable->formals.empty()) {
+            return std::nullopt;
+        }
+        const auto& specification = *declaration->vhdl;
+        if (specification.native_intrinsic != 0U) {
+            const auto* const intrinsic
+                = semantic::vhdl_native_intrinsic(specification.native_intrinsic);
+            const auto values = intrinsic != nullptr
+                    && intrinsic->kind == semantic::VhdlNativeKind::function
+                ? vhdl_native_value_formals(intrinsic->name) : 0U;
+            std::vector<bool> shaped(specification.callable->formals.size());
+            for (std::size_t index { }; index < shaped.size(); ++index) {
+                shaped[index] = index >= 32U || (values & (1U << index)) == 0U;
+            }
+            callee_shapes_.emplace(callee.value(), shaped);
+            return shaped;
+        }
+        // The executable body (a package subprogram's is in the package
+        // body, which the specification does not name).
+        const auto resolved = semantic::CompiledDesignResolver { unit_ }
+                                  .resolve_vhdl_callable(callee)
+                                  .unique();
+        const auto body_id = resolved
+            ? resolved->body : specification.completion.value_or(callee);
+        const auto body = unit_.find_declaration(body_id);
+        // No statements: no body this scan can read (a specification, an
+        // implicit or foreign subprogram), so every argument shapes.
+        if (!body || body->vhdl == nullptr || !body->vhdl->callable
+            || body->vhdl->callable->foreign
+            || body->vhdl->callable->formals.size()
+                != specification.callable->formals.size()
+            || body->vhdl->statements.empty()) {
+            return std::nullopt;
+        }
+        callee_shapes_.emplace(callee.value(), std::vector<bool> { });
+        std::unordered_set<std::uint32_t> units;
+        for (const auto scope : { specification.scope, body->vhdl->scope }) {
+            if (const auto unit = unit_of(scope)) {
+                units.insert(*unit);
+            }
+        }
+        std::unordered_set<std::uint32_t> formals;
+        for (const auto* const profile :
+            { &*specification.callable, &*body->vhdl->callable }) {
+            for (const auto formal : profile->formals) {
+                formals.insert(formal.value());
+            }
+        }
+        VhdlContextGenericScan scan { unit_, semantics_, std::move(units),
+            formals, callee_shapes_ };
+        scan.subprogram_body_ = true;
+        support::with_stack([&] {
+            if (body->vhdl->callable->return_type) {
+                scan.visit(*body->vhdl->callable->return_type, Role::shape);
+            }
+            for (const auto child : body->vhdl->children) {
+                if (!formals.contains(child.value())) {
+                    scan.declaration(child, Role::value);
+                }
+            }
+            for (const auto statement : body->vhdl->statements) {
+                scan.statement(statement);
+            }
+        });
+        std::vector<bool> shaped(specification.callable->formals.size());
+        for (std::size_t index { }; index < shaped.size(); ++index) {
+            shaped[index] = scan.shaped().contains(
+                    specification.callable->formals[index].value())
+                || scan.shaped().contains(
+                    body->vhdl->callable->formals[index].value());
+        }
+        callee_shapes_[callee.value()] = shaped;
+        return shaped;
+    }
+
+    // The role of the argument at `index` of a call of `callee` whose
+    // arguments name formals `formals` (no_formal or empty: by position).
+    [[nodiscard]] Role argument_role(
+        const std::optional<std::vector<bool>>& shapes,
+        const std::vector<std::uint32_t>& formals, const std::size_t index,
+        const Role role) const
+    {
+        if (!shapes) {
+            return Role::shape;
+        }
+        const auto position = index < formals.size()
+                && formals[index] != semantic::vhdl::no_formal
+            ? std::size_t { formals[index] } : index;
+        return position < shapes->size() && !(*shapes)[position] ? role
+                                                                  : Role::shape;
+    }
+
+    // Once per record and role (a shape visit finds what a value visit
+    // does, and more).
+    [[nodiscard]] bool first(const std::uint32_t table,
+        const std::uint32_t id, const Role role)
+    {
+        return visited_
+            .insert((std::uint64_t { table } << 34U)
+                | (std::uint64_t { static_cast<std::uint8_t>(role) } << 32U)
+                | id)
+            .second;
+    }
+
+    void declaration(const semantic::DeclarationId id, const Role role)
+    {
+        if (!id.valid()) {
+            return;
+        }
+        if (candidates_.contains(id.value())) {
+            if (role == Role::shape) {
+                shaped_.insert(id.value());
+            }
+            return;
+        }
+        // A declaration is elaborated, not run by the template: whatever
+        // reads a candidate there shapes it (a constant's value folds; a
+        // process variable's initial value is checked at elaboration where
+        // certain, owner V69). A subprogram's variable is elaborated at
+        // each call (IEEE 1076-2008 14.6), so its initial value takes the
+        // role the variable is read in; its subtype is a shape.
+        const auto record = unit_.find_declaration(id);
+        if (!record || record->vhdl == nullptr
+            || !in_units(record->vhdl->scope)) {
+            return;
+        }
+        const auto effective = subprogram_body_
+                && record->vhdl->form
+                    == semantic::vhdl::DeclarationForm::variable
+                && !record->vhdl->shared
+            ? role : Role::shape;
+        if (!first(0U, id.value(), effective)) {
+            return;
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(*record->vhdl,
+                [&](const auto& field) { visit(field, effective); });
+        });
+    }
+
+    void type(const semantic::TypeId id)
+    {
+        if (!id.valid()) {
+            return;
+        }
+        const auto record = unit_.find_type(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        const auto declared = unit_.find_declaration(record->vhdl->declaration);
+        if (!declared || declared->vhdl == nullptr
+            || !in_units(declared->vhdl->scope)
+            || !first(1U, id.value(), Role::shape)) {
+            return;
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(*record->vhdl,
+                [&](const auto& field) { visit(field, Role::shape); });
+        });
+    }
+
+    void expression(const semantic::ExpressionId id, const Role role)
+    {
+        if (!id.valid() || !first(2U, id.value(), role)) {
+            return;
+        }
+        const auto record = unit_.find_expression(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        const auto& node = *record->vhdl;
+        using Kind = semantic::vhdl::ExpressionKind;
+        // A range's bounds, a slice's bounds and an aggregate's choices
+        // decide shapes; a slice's prefix and an element's value do not.
+        const bool range = node.kind == Kind::binary
+            && node.range_direction
+                != semantic::vhdl::WrittenRangeDirection::none;
+        // A subprogram call's argument takes the role its formal has in
+        // the callee (an argument may give a result its length). A
+        // predefined operator (no body) keeps its operands' role: on
+        // scalars it yields a scalar.
+        // A compiler-served operator (predefined, or of a standard
+        // package) takes its result's length from its array operands
+        // (IEEE 1076-2008 9.2, numeric_std 16.8.5.3), never from a scalar.
+        std::optional<std::optional<std::vector<bool>>> call_shapes;
+        if (node.resolved_declaration && !range) {
+            const auto callee = unit_.find_declaration(*node.resolved_declaration);
+            const bool served_operator
+                = (node.kind == Kind::binary || node.kind == Kind::unary)
+                && callee && callee->vhdl != nullptr
+                && callee->vhdl->native_intrinsic != 0U;
+            if (callee && callee->vhdl != nullptr && callee->vhdl->callable
+                && !served_operator) {
+                auto shapes = callee_formal_shapes(*node.resolved_declaration);
+                if (shapes || (node.kind != Kind::binary
+                        && node.kind != Kind::unary)) {
+                    call_shapes.emplace(std::move(shapes));
+                }
+            }
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(node, [&](const auto& field) {
+                const void* const address = &field;
+                if (address == &node.operands && call_shapes) {
+                    for (std::size_t index { }; index < node.operands.size();
+                         ++index) {
+                        expression(node.operands[index],
+                            argument_role(*call_shapes, node.resolved_formals,
+                                index, role));
+                    }
+                    return;
+                }
+                if (address == &node.operands
+                    && (range || node.kind == Kind::slice)) {
+                    for (std::size_t index { }; index < node.operands.size();
+                         ++index) {
+                        expression(node.operands[index],
+                            node.kind == Kind::slice && index == 0U
+                                ? role : Role::shape);
+                    }
+                    return;
+                }
+                if (address == &node.associations) {
+                    for (const auto& association : node.associations) {
+                        visit(association.choices, Role::shape);
+                        expression(association.value, role);
+                    }
+                    return;
+                }
+                visit(field, role);
+            });
+        });
+    }
+
+    void statement(const semantic::StatementId id)
+    {
+        if (!id.valid() || !first(3U, id.value(), Role::value)) {
+            return;
+        }
+        const auto record = unit_.find_statement(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        const auto& node = *record->vhdl;
+        // A loop's range decides its iterations (its bounds and the
+        // parameter's subtype, IEEE 1076-2008 10.10), which the lowering
+        // may unroll or index statically.
+        std::optional<std::optional<std::vector<bool>>> call_shapes;
+        if (node.kind == semantic::vhdl::StatementKind::procedure_call) {
+            call_shapes.emplace(node.resolved_procedure
+                    ? callee_formal_shapes(*node.resolved_procedure)
+                    : std::nullopt);
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(node, [&](const auto& field) {
+                const void* const address = &field;
+                if (address == &node.procedure_arguments && call_shapes) {
+                    for (std::size_t index { };
+                         index < node.procedure_arguments.size(); ++index) {
+                        const auto& argument = node.procedure_arguments[index];
+                        visit(argument.formal, Role::shape);
+                        visit(argument.conversion, Role::shape);
+                        expression(argument.actual,
+                            argument_role(*call_shapes, node.resolved_formals,
+                                index, Role::value));
+                    }
+                    return;
+                }
+                visit(field,
+                    address == &node.loop_initial
+                            || address == &node.loop_limit
+                            || address == &node.loop_range_type
+                        ? Role::shape : Role::value);
+            });
+        });
+    }
+
+    template <typename Value>
+    void visit(const Value& value, const Role role)
+    {
+        using Type = std::remove_cvref_t<Value>;
+        if constexpr (std::is_same_v<Type, semantic::ExpressionId>) {
+            expression(value, role);
+        } else if constexpr (std::is_same_v<Type, semantic::StatementId>) {
+            statement(value);
+        } else if constexpr (std::is_same_v<Type, semantic::DeclarationId>) {
+            declaration(value, role);
+        } else if constexpr (std::is_same_v<Type, semantic::TypeId>) {
+            type(value);
+        } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type>
+            || std::is_same_v<Type, std::string>) {
+        } else if constexpr (std::is_same_v<Type,
+                                 semantic::vhdl::SubtypeIndication>
+            || std::is_same_v<Type, semantic::vhdl::RangeConstraint>) {
+            boost::pfr::for_each_field(value,
+                [&](const auto& field) { visit(field, Role::shape); });
+        } else if constexpr (std::is_same_v<Type,
+                                 semantic::vhdl::CaseAlternative>) {
+            // Case choices are locally static (10.9).
+            visit(value.choices, Role::shape);
+            visit(value.statements, role);
+        } else if constexpr (ContextScanVector<Type>::value) {
+            for (const auto& item : value) {
+                visit(item, role);
+            }
+        } else if constexpr (ContextScanOptional<Type>::value
+            || ContextScanShared<Type>::value) {
+            if (value) {
+                visit(*value, role);
+            }
+        } else if constexpr (ContextScanPair<Type>::value) {
+            visit(value.first, role);
+            visit(value.second, role);
+        } else if constexpr (std::is_aggregate_v<Type>
+            && !std::is_array_v<Type>) {
+            boost::pfr::for_each_field(value,
+                [&](const auto& field) { visit(field, role); });
+        }
+        // Other ids (scopes, spans, origins, symbols) and classes name no
+        // declaration of the unit's values.
+    }
+
+    const semantic::SpecializedHirUnit& unit_;
+    const semantic::Model& semantics_;
+    std::unordered_set<std::uint32_t> units_;
+    std::unordered_set<std::uint32_t> candidates_;
+    std::unordered_set<std::uint32_t> shaped_;
+    std::unordered_set<std::uint64_t> visited_;
+    CalleeShapes& callee_shapes_;
+    // Scanning a subprogram body (callee_formal_shapes).
+    bool subprogram_body_ { };
+};
 
 bool complete_systemverilog_template_actual(
     const semantic::SpecializedHirActualIdentity& actual)
@@ -1000,6 +1472,111 @@ HierarchyBuilder::collect_generate_occurrences(const semantic::sv::Unit& unit,
 // any identifier token spelled like a generate parameter or like another
 // declaration of those bodies disqualifies the statement, which also covers
 // names that are resolved only by their spelling.
+std::vector<semantic::DeclarationId> HierarchyBuilder::vhdl_context_generics(
+    const semantic::vhdl::Unit& entity, const semantic::vhdl::Unit& owner,
+    const semantic::SpecializedHirUnit& specialized,
+    const semantic::StatementId statement,
+    const std::optional<semantic::ProcessId> process_source)
+{
+    // The unit's scalar generic constants with a value actual here
+    // (integer or Boolean, as the scalar entries take them).
+    std::vector<semantic::DeclarationId> candidates;
+    for (const auto& actual : specialized.specialization().actual_identities) {
+        const auto formal = specialized.find_declaration(actual.declaration);
+        if (formal && formal->vhdl != nullptr
+            && formal->vhdl->form
+                == semantic::vhdl::DeclarationForm::generic_constant
+            && formal->vhdl->subtype
+            && (formal->vhdl->subtype->domain
+                    == semantic::vhdl::ValueDomain::integer
+                || formal->vhdl->subtype->domain
+                    == semantic::vhdl::ValueDomain::boolean)
+            && vhdl_value_template_actual(actual)) {
+            candidates.push_back(actual.declaration);
+        }
+    }
+    if (candidates.empty()) {
+        return candidates;
+    }
+    const auto key = std::tuple { owner.id.value(), statement.value(),
+        process_source ? process_source->value() + 1U : 0U };
+    auto found = vhdl_context_generic_statements_.find(key);
+    if (found == vhdl_context_generic_statements_.end()) {
+        // The generics of the unit that the statement reads only as values
+        // (a property of the unit's HIR, the same for every instance).
+        std::unordered_set<std::uint32_t> generics;
+        for (const auto declaration : entity.declarations) {
+            const auto formal = specialized.find_declaration(declaration);
+            if (formal && formal->vhdl != nullptr
+                && formal->vhdl->form
+                    == semantic::vhdl::DeclarationForm::generic_constant) {
+                generics.insert(declaration.value());
+            }
+        }
+        VhdlContextGenericScan scan { specialized, compiled_->semantics,
+            { entity.id.value(), owner.id.value() }, generics,
+            vhdl_callee_formal_shapes_ };
+        if (process_source) {
+            if (const auto process = specialized.find_process(*process_source);
+                process && process->vhdl != nullptr) {
+                scan.root(*process->vhdl);
+            } else {
+                generics.clear();
+            }
+        } else if (const auto source = specialized.find_statement(statement);
+                   source && source->vhdl != nullptr) {
+            scan.root(*source->vhdl);
+        } else {
+            generics.clear();
+        }
+        std::vector<semantic::DeclarationId> value_only;
+        for (const auto declaration : entity.declarations) {
+            if (generics.contains(declaration.value())
+                && !scan.shaped().contains(declaration.value())) {
+                value_only.push_back(declaration);
+            }
+        }
+        std::ranges::sort(value_only);
+        found = vhdl_context_generic_statements_.emplace(key,
+            std::move(value_only)).first;
+    }
+    std::vector<semantic::DeclarationId> context;
+    std::ranges::sort(candidates);
+    std::ranges::set_intersection(candidates, found->second,
+        std::back_inserter(context));
+    return context;
+}
+
+const semantic::SpecializedHirUnit& HierarchyBuilder::vhdl_class_specialization(
+    const semantic::SpecializedHirUnit& specialized,
+    const std::span<const semantic::DeclarationId> context)
+{
+    if (!vhdl_class_base_ || *vhdl_class_base_ != specialized.specialization()
+        || !std::ranges::equal(vhdl_class_base_generates_,
+            specialized.selected_generates())) {
+        vhdl_class_specializations_.clear();
+        vhdl_class_base_ = specialized.specialization();
+        vhdl_class_base_generates_.assign(
+            specialized.selected_generates().begin(),
+            specialized.selected_generates().end());
+    }
+    auto& unit = vhdl_class_specializations_[
+        std::vector<semantic::DeclarationId>(context.begin(), context.end())];
+    if (!unit) {
+        std::vector<semantic::SpecializedHirActualIdentity> deferred;
+        deferred.reserve(context.size());
+        for (const auto declaration : context) {
+            semantic::SpecializedHirActualIdentity actual;
+            actual.declaration = declaration;
+            actual.form = semantic::SpecializedHirActualForm::run_time;
+            deferred.push_back(std::move(actual));
+        }
+        unit = std::make_unique<semantic::SpecializedHirUnit>(
+            specialized.with_local_actual_identities(deferred));
+    }
+    return *unit;
+}
+
 bool HierarchyBuilder::vhdl_statement_iteration_invariant(
     const semantic::vhdl::Unit& owner,
     const semantic::SpecializedHirUnit& specialized,
@@ -1337,9 +1914,16 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
     record_lowering_census(process_source
         ? vhdl_process_template_occurrences_
         : vhdl_concurrent_template_occurrences_);
+    // Verify mode: a class replay to compare with this instance's own class
+    // lowering, and the entry's deferred generics (REPLAN R5 S3). The census
+    // counts it as the hit it is outside verify mode.
+    std::optional<ProcessInstanceProgram> verify_class_replay;
+    std::vector<semantic::DeclarationId> verify_class_context;
     const auto lower_occurrence = [&] {
         if (process_source) {
-            record_lowering_census(vhdl_process_lower_requests_);
+            if (!verify_class_replay) {
+                record_lowering_census(vhdl_process_lower_requests_);
+            }
             return lowerer.lower_hir_process(
                 *process_source, frontend::Language::Vhdl2008, path);
         }
@@ -1618,7 +2202,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 cached.selected_generates, selected_generates)
             || (cached.exact
                     ? !same_vhdl_template_overlay(cached.overlay,
-                        specialized.specialization(), iteration_invariant)
+                        specialized.specialization(), iteration_invariant,
+                        cached.context)
                     : !scalar
                         || !same_concurrent_scalar_actuals(
                             cached.overlay, specialized.specialization(),
@@ -1750,6 +2335,27 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         if (!replay_instance) {
             continue;
         }
+        // A class entry's context loads take this instance's values, as
+        // its own lowering evaluates the same names (REPLAN R5 S3).
+        bool context_loaded = true;
+        for (const auto& [at, name] : cached.context_loads) {
+            const auto value = specialized.evaluate_integral_expression(name);
+            const auto* const load = at < replay_instance->operations.size()
+                ? operation_get_if<LoadConstant>(
+                      &std::as_const(replay_instance->operations)[at])
+                : nullptr;
+            if (!value || load == nullptr) {
+                context_loaded = false;
+                break;
+            }
+            auto replacement = *load;
+            replacement.value = unsigned_value(
+                static_cast<std::uint64_t>(*value), load->value.width());
+            replay_instance->operations.replace(at, std::move(replacement));
+        }
+        if (!context_loaded) {
+            continue;
+        }
         if (!lowerer.advance_hir_callable_invocation_identity(
                 invocation_before,
                 cached.callable_invocation_after)) {
@@ -1761,20 +2367,106 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         if (iteration_invariant) {
             record_lowering_census(concurrent_template_iteration_hits_);
         }
+        if (!cached.context.empty() && semantic::lookup_verify_enabled()) {
+            // The oracle: this instance's own class lowering. Any other
+            // difference is a deferred generic's value that reached the
+            // entry's lowering past its context loads.
+            lowerer.reset_hir_callable_invocation_identity(invocation_before);
+            verify_class_replay.emplace(std::move(*replay_instance));
+            verify_class_context = cached.context;
+            break;
+        }
+        if (!cached.context.empty()) {
+            ++vhdl_class_replays_;
+        }
         return VhdlProcessOccurrence {
             cached.common, std::move(*replay_instance)
         };
     }
 
-    record_lowering_census(process_source
-        ? vhdl_process_template_misses_ : concurrent_template_misses_);
-    record_template_reason(process_source.has_value(), lookup_reason);
+    if (!verify_class_replay) {
+        record_lowering_census(process_source
+            ? vhdl_process_template_misses_ : concurrent_template_misses_);
+        record_template_reason(process_source.has_value(), lookup_reason);
+    }
     const auto diagnostics_before = diagnostics_.size();
     const bool measure = lowering_census_enabled_;
     const auto started = measure
         ? diagnostic::thread_cpu_now() : std::nullopt;
-    const auto instance_path_uses_before = lowerer.hir_instance_path_uses();
-    auto lowered = lower_occurrence();
+    auto instance_path_uses_before = lowerer.hir_instance_path_uses();
+    // REPLAN R5 S3: the generics this statement reads only as values are
+    // deferred (class lowering), so the entry serves every instance that
+    // differs from this one only in them.
+    const auto class_key = std::tuple { owner.id.value(), statement.value(),
+        process_source ? process_source->value() + 1U : 0U };
+    std::vector<semantic::DeclarationId> context;
+    if (verify_class_replay) {
+        context = verify_class_context;
+    } else if (vhdl_context_generics_enabled && !candidates.empty()
+        && !vhdl_class_lowering_refused_.contains(class_key)) {
+        // Only a statement an earlier instance lowered: a unit's first
+        // instance keeps the exact lowering, as one never shared.
+        context = vhdl_context_generics(
+            entity, owner, specialized, statement, process_source);
+    }
+    std::vector<Lowerer::HirContextGenericLoad> context_registers;
+    decltype(lower_occurrence()) lowered;
+    if (!context.empty()) {
+        const auto generated_before = lowerer.generated_process_count();
+        const auto signals_before = design_.signals_.size();
+        lowerer.set_hir_class_lowering(
+            &vhdl_class_specialization(specialized, context), &specialized);
+        lowered = lower_occurrence();
+        context_registers = lowerer.take_hir_context_generic_loads();
+        lowerer.set_hir_class_lowering(&specialized, nullptr);
+        if (!lowered || diagnostics_.size() != diagnostics_before) {
+            // No lowering of this occurrence: the exact one replaces it.
+            // An eligible statement's lowering made no signal (its
+            // deferred generics are values, never a signal's subtype).
+            if (design_.signals_.size() != signals_before
+                && semantic::lookup_verify_enabled()) {
+                semantic::lookup_mismatch(
+                    "vhdl class lowering made signals before failing");
+            }
+            if (verify_class_replay) {
+                semantic::lookup_mismatch(
+                    "vhdl class replay whose class lowering failed");
+            }
+            diagnostics_.erase(diagnostics_.begin()
+                    + static_cast<std::ptrdiff_t>(diagnostics_before),
+                diagnostics_.end());
+            lowerer.discard_generated_processes_from(generated_before);
+            lowerer.reset_hir_callable_invocation_identity(invocation_before);
+            instance_path_uses_before = lowerer.hir_instance_path_uses();
+            vhdl_class_lowering_refused_.insert(class_key);
+            ++vhdl_class_refusals_;
+            context.clear();
+            context_registers.clear();
+            lowered.reset();
+        } else if (!verify_class_replay) {
+            ++vhdl_class_lowerings_;
+        }
+    }
+    if (context.empty()) {
+        lowered = lower_occurrence();
+    }
+    if (verify_class_replay && lowered) {
+        // The replay equals this instance's own class lowering, signals
+        // included (the identity map), or a deferred value leaked.
+        using runtime::simir::operation_list_detail::ShareAccess;
+        if (ShareAccess::comparable(verify_class_replay->operations)
+            && ShareAccess::comparable(lowered->operations)) {
+            if (!ShareAccess::same_operations(
+                    verify_class_replay->operations, lowered->operations)) {
+                semantic::lookup_mismatch("vhdl class template replay");
+            }
+            ++vhdl_class_replays_;
+        } else {
+            ++vhdl_class_unverified_;
+        }
+        // This occurrence keeps its own lowering; the entry stays as is.
+        return lowered;
+    }
     const auto invocation_after =
         lowerer.next_hir_callable_invocation_identity();
     if (const auto elapsed = diagnostic::thread_cpu_elapsed(
@@ -2020,8 +2712,43 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                     return formal_signals.contains(driver.signal);
                 });
     };
+    // A class lowering's context loads, by instruction: each register a
+    // load defined is written by that one instruction (REPLAN R5 S3).
+    std::vector<std::pair<InstructionIndex, semantic::ExpressionId>>
+        context_loads;
+    if (!context_registers.empty()) {
+        std::unordered_map<RegisterId, semantic::ExpressionId> names;
+        for (const auto& load : context_registers) {
+            names.emplace(load.destination, load.expression);
+        }
+        std::unordered_set<RegisterId> seen;
+        bool single = true;
+        for (std::size_t index { }; index < lowered->operations.size();
+             ++index) {
+            const auto* const load = operation_get_if<LoadConstant>(
+                &std::as_const(lowered->operations)[index]);
+            if (load == nullptr) {
+                continue;
+            }
+            const auto name = names.find(load->destination);
+            if (name == names.end()) {
+                continue;
+            }
+            if (!seen.insert(load->destination).second
+                || index > std::numeric_limits<InstructionIndex>::max()) {
+                single = false;
+                break;
+            }
+            context_loads.emplace_back(
+                static_cast<InstructionIndex>(index), name->second);
+        }
+        if (!single || seen.size() != names.size()) {
+            return lowered;
+        }
+    }
     bool exact = false;
-    if (!(scalar && scalar_admissible() && collect_formals(false))) {
+    if (!context.empty()
+        || !(scalar && scalar_admissible() && collect_formals(false))) {
         if (!collect_formals(true)) {
             record_template_reason(process_source.has_value(),
                 refused_reason.value_or(Reason::store_formals));
@@ -2070,7 +2797,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         discriminator,
         std::vector<semantic::DeclarationId>(
             selected_generates.begin(), selected_generates.end()),
-        exact, iteration_invariant, lowerer.occurrence()
+        exact, iteration_invariant, lowerer.occurrence(),
+        std::move(context), std::move(context_loads)
     });
     if (lowerer.occurrence()) {
         const auto occurrence = lowerer.occurrence()->value();

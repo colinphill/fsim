@@ -120,6 +120,7 @@ int main()
     FSIM_RUN_TEST(test_systemverilog_generated_process_template_replay);
     FSIM_RUN_TEST(test_vhdl_ordinary_process_template_replay);
     FSIM_RUN_TEST(test_vhdl_generate_relative_process_template_replay);
+    FSIM_RUN_TEST(test_vhdl_value_generic_class_template);
     FSIM_RUN_TEST(test_vhdl_concurrent_statement_template_rows);
     FSIM_RUN_TEST(test_vhdl_projected_constant_startup_lowering);
     FSIM_RUN_TEST(test_systemverilog_ordinary_process_template_replay);

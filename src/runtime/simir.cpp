@@ -1430,6 +1430,21 @@ bool operation_list_detail::ShareAccess::binding_record(
     return true;
 }
 
+bool operation_list_detail::ShareAccess::same_operations(
+    const OperationList& first, const OperationList& second)
+{
+    if (!comparable(first) || !comparable(second)) {
+        return false;
+    }
+    auto candidate = second;
+    std::map<SignalId, SignalId> assigned;
+    return share_impl(first, candidate, std::span<const Signal> { }, nullptr,
+               false, &assigned, false)
+        && std::ranges::all_of(assigned, [](const auto& pair) {
+               return pair.first == pair.second;
+           });
+}
+
 bool operation_list_detail::ShareAccess::apply_binding_record(
     OperationList& operations,
     const std::vector<std::pair<SignalId, SignalId>>& remap,
