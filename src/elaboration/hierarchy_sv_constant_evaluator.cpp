@@ -3638,8 +3638,17 @@ private:
                 || index > std::max(left, right)) {
                 return std::nullopt;
             }
+            // The distance from the right bound, exact in unsigned
+            // arithmetic for any bounds; a range wider than the value
+            // selects no bit past its width (IEEE 1800-2017 11.5.1: x).
             const auto offset = left >= right
-                ? index - right : right - index;
+                ? static_cast<std::uint64_t>(index)
+                    - static_cast<std::uint64_t>(right)
+                : static_cast<std::uint64_t>(right)
+                    - static_cast<std::uint64_t>(index);
+            if (offset >= base.packed.width()) {
+                return std::nullopt;
+            }
             return static_cast<std::uint32_t>(offset);
         }
         if (index < 0
