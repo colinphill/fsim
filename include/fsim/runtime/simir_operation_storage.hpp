@@ -427,6 +427,57 @@ decltype(auto) visit_operation(
         std::forward<OperationType>(operation).storage);
 }
 
+/// Calls visit(signal) for each design signal an operation names: its
+/// signal operands (SignalRef fields, optional or listed) and SignalId
+/// `signal` fields, under the field names operations use for signals (the
+/// static kernel's body copies and the VHDL replay oracle, REPLAN R5).
+template <typename Visit>
+void visit_operation_signal_operands(const Operation& operation, Visit&& visit)
+{
+    visit_operation([&](const auto& op) {
+        const auto field = [&](const auto& value) {
+            using F = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<F, SignalRef>) {
+                if (!value.is_slot()) {
+                    visit(value.id());
+                }
+            } else if constexpr (std::is_same_v<F, std::optional<SignalRef>>) {
+                if (value && !value->is_slot()) {
+                    visit(value->id());
+                }
+            } else if constexpr (std::is_same_v<F, std::vector<SignalRef>>) {
+                for (const auto ref : value) {
+                    if (!ref.is_slot()) {
+                        visit(ref.id());
+                    }
+                }
+            }
+        };
+        if constexpr (requires { op.signal; }) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(op.signal)>, SignalId>) {
+                visit(op.signal);
+            } else {
+                field(op.signal);
+            }
+        }
+        if constexpr (requires { op.clock; }) { field(op.clock); }
+        if constexpr (requires { op.gate; }) { field(op.gate); }
+        if constexpr (requires { op.signals; }) { field(op.signals); }
+        if constexpr (requires { op.events; }) { field(op.events); }
+        if constexpr (requires { op.event; }) { field(op.event); }
+        if constexpr (requires { op.target; }) { field(op.target); }
+        if constexpr (requires { op.source; }) { field(op.source); }
+        if constexpr (requires { op.elements; }) { field(op.elements); }
+        if constexpr (requires { op.test_signal; }) { field(op.test_signal); }
+        if constexpr (requires { op.reference_signal; }) { field(op.reference_signal); }
+        if constexpr (requires { op.trigger_signal; }) { field(op.trigger_signal); }
+        if constexpr (requires { op.shadow; }) { field(op.shadow); }
+        if constexpr (requires { op.mirrors; }) { field(op.mirrors); }
+        if constexpr (requires { op.output; }) { field(op.output); }
+        if constexpr (requires { op.transaction_signal; }) { field(op.transaction_signal); }
+    }, operation);
+}
+
 /// Copy-on-write SimIR program storage.
 ///
 /// Elaborated instances commonly contain the same executable program with
@@ -630,6 +681,11 @@ public:
     /// True when some instruction of this instance replaces its shared-body
     /// operation, so the body alone does not determine operation kinds.
     [[nodiscard]] bool has_operation_overrides() const noexcept;
+    /// True when no assertion, container-object or coverage-counter override
+    /// applies to this instance: it differs from its shared body only in
+    /// signal operands (the remap or operation overrides), debug points and
+    /// debug scopes (StaticKernel::copy_compiled_body, REPLAN R5 E4).
+    [[nodiscard]] bool instance_values_shared() const noexcept;
     /// Calls `visit(position)` for each position whose shared-body operation
     /// an operation override of this instance replaces, ascending (replace()
     /// keeps the overrides sorted).

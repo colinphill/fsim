@@ -738,6 +738,12 @@ bool OperationList::has_operation_overrides() const noexcept
     return !operation_overrides().empty();
 }
 
+bool OperationList::instance_values_shared() const noexcept
+{
+    return assert_overrides_.empty() && container_object_overrides_.empty()
+        && coverage_hit_overrides_.empty();
+}
+
 const std::vector<std::pair<SignalId, SignalId>>&
 OperationList::signal_remap() const noexcept
 {

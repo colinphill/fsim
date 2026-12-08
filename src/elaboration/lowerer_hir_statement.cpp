@@ -4153,9 +4153,11 @@ std::optional<Lowerer::HirClockingEvent> Lowerer::hir_named_clocking_event(
             const auto saved_used = hierarchical_reference_used_;
             const auto saved_signal_used = hierarchical_signal_reference_used_;
             const auto saved_missed = hierarchical_reference_missed_;
+            const auto oracle_state_4156 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old = by_text();
             hierarchical_verifying_ = false;
+            restore_hierarchical_oracle_state(oracle_state_4156);
             hierarchical_reference_used_ = saved_used;
             hierarchical_signal_reference_used_ = saved_signal_used;
             hierarchical_reference_missed_ = saved_missed;
@@ -4181,9 +4183,11 @@ std::optional<Lowerer::HirClockingEvent> Lowerer::hir_named_clocking_event(
         const auto saved_used = hierarchical_reference_used_;
         const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
+        const auto oracle_state_4184 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_named_clocking_event_by_text(sensitivities, scope);
         hierarchical_verifying_ = false;
+        restore_hierarchical_oracle_state(oracle_state_4184);
         hierarchical_reference_used_ = saved_used;
         hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
@@ -4565,10 +4569,12 @@ Lowerer::hir_sensitivity_virtual_interface_member(
     // No record: no member through a handle (the text route only verifies
     // that, gate BE R5).
     if (semantic::lookup_verify_enabled() && !hierarchical_verifying_) {
+        const auto oracle_state_4568 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_virtual_interface_member(
             sensitivity.signal, hir_process_scope_);
         hierarchical_verifying_ = false;
+        restore_hierarchical_oracle_state(oracle_state_4568);
         if (old && !old->candidates.empty()) {
             std::fprintf(stderr,
                 "hir_sensitivity_virtual_interface_member: '%s' in '%s': "

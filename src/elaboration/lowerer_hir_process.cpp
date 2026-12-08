@@ -4149,9 +4149,11 @@ std::optional<Process> Lowerer::lower_hir_process(
                 const auto saved_signal_used = hierarchical_signal_reference_used_;
                 const auto saved_missed = hierarchical_reference_missed_;
                 const auto saved_verifying = hierarchical_verifying_;
+                const auto oracle_state_4152 = save_hierarchical_oracle_state();
                 hierarchical_verifying_ = true;
                 const auto old = lexical_walk();
                 hierarchical_verifying_ = saved_verifying;
+                restore_hierarchical_oracle_state(oracle_state_4152);
                 hierarchical_reference_used_ = saved_used;
                 hierarchical_signal_reference_used_ = saved_signal_used;
                 hierarchical_reference_missed_ = saved_missed;

@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1051,6 +1052,10 @@ private:
         /// expands it (null once specialization rewrote them); members
         /// with equal bodies share prune_operations results.
         const void* body_identity { };
+        /// The specializer's recipe this member applied (one a member of the
+        /// same stored body may share), or null: not specialized, or by a
+        /// recipe of its own (compile_or_copy_body keys copies by it).
+        const void* specialize_recipe { };
         /// Runtime-owned call stack and automatic callable frames.
         std::vector<InstructionIndex> call_stack;
         struct Frame {
@@ -2825,6 +2830,29 @@ private:
     static void native_fail(StaticKernelNativeFrame* frame, std::uint32_t at,
         std::uint32_t reason);
     void compile_members();
+    /// REPLAN R5 E4 (owner 12-08 answer C): the members of one stored body
+    /// (an instance list sharing its operations with others) compile it once
+    /// for the kernel tier; each later member gets a copy of the first
+    /// member's body with its slot operands patched to its own slots
+    /// (copy_compiled_body). A member whose instance list, planning state or
+    /// signal layouts differ compiles its own. Verify mode
+    /// (FSIM_VERIFY_LOOKUP_INDEXES=1) also compiles every copied member and
+    /// compares the bodies.
+    using BodyShareKey = std::pair<const void*, const void*>;
+    /// A shared body's first compiled member: its instance list's override
+    /// positions, and by design signal the positions it reads that signal
+    /// at without an override (a member that does not override one of them
+    /// reads the same signal there: an absolute name, never rebound).
+    struct BodyTemplate {
+        std::uint32_t member { };
+        std::vector<OperationList::size_type> overrides;
+        std::unordered_map<SignalId, std::vector<OperationList::size_type>> shared_positions;
+    };
+    void compile_or_copy_body(std::uint32_t index, bool shareable,
+        std::map<BodyShareKey, BodyTemplate>& templates);
+    /// `refused` names the first difference found (profile output).
+    [[nodiscard]] std::optional<static_kernel_detail::CompiledBody> copy_compiled_body(
+        const BodyTemplate& source, std::uint32_t index, const char*& refused) const;
     /// Whether the design can hold 'H', 'L', 'W' or '-' in a register: a
     /// VHDL constant, an initial value, a driver strength, a conversion or
     /// attribute that makes Logic9 values at run time, a file read, or a
@@ -6116,6 +6144,11 @@ private:
     std::shared_ptr<const std::string_view> restored_native_;
     std::shared_ptr<std::string> recorded_native_;
     std::size_t specialize_cache_hits_ { };
+    /// compile_or_copy_body: copied bodies, and members of a shared stored
+    /// body that compiled their own (a difference copy_compiled_body found).
+    std::size_t body_copies_ { };
+    std::size_t body_copy_refusals_ { };
+    std::map<std::string, std::size_t> body_copy_refusal_reasons_;
     std::string compile_failure_detail_;
     std::size_t wide_members_ { };
     std::size_t wide_member_ops_ { };

@@ -8060,6 +8060,11 @@ private:
         std::uint64_t offset { };
         std::uint64_t width { };
         bool signed_value { };
+        // The path the name's object resolved to (`top.u1.p` of
+        // `top.u1.p.hi`), which a read through the name records for SDF
+        // net delays (IEEE 1364-2005 16.2.4); empty for a data object of
+        // the reference's own scopes and for the verify text walk.
+        std::string path;
     };
     [[nodiscard]] bool hir_is_interface_hierarchical_path(
         std::string_view name) const;
@@ -10297,6 +10302,44 @@ private:
     [[nodiscard]] std::string hir_instance_path() const;
     mutable bool hierarchical_reference_used_ { };
     mutable bool hierarchical_signal_reference_used_ { };
+    // The state a template store decides by (hierarchical references used
+    // or missed, instance paths written): a verify oracle's text route
+    // (hierarchical_verifying_) leaves it as it found it, so verify mode
+    // takes the same template decisions as a default run and the replay
+    // oracle sees every replay a default run makes (REPLAN R5 S7).
+    // What a verify-mode text walk may change and a default run never
+    // does, restored after it: the reference flags, the instance-path
+    // count, and the last name found (a member read after an oracle walk
+    // must not see the walk's path: be_sv_packed_struct_member_element).
+    struct HierarchicalOracleState {
+        bool used { };
+        bool signal_used { };
+        bool missed { };
+        std::uint64_t instance_path_uses { };
+        bool last_found { };
+        SignalId last_signal { };
+        std::string last_path;
+    };
+    [[nodiscard]] HierarchicalOracleState save_hierarchical_oracle_state()
+        const
+    {
+        return { hierarchical_reference_used_,
+            hierarchical_signal_reference_used_,
+            hierarchical_reference_missed_, hir_instance_path_uses_,
+            hierarchical_last_found_, hierarchical_last_signal_,
+            hierarchical_last_path_ };
+    }
+    void restore_hierarchical_oracle_state(
+        const HierarchicalOracleState& state) const
+    {
+        hierarchical_reference_used_ = state.used;
+        hierarchical_signal_reference_used_ = state.signal_used;
+        hierarchical_reference_missed_ = state.missed;
+        hir_instance_path_uses_ = state.instance_path_uses;
+        hierarchical_last_found_ = state.last_found;
+        hierarchical_last_signal_ = state.last_signal;
+        hierarchical_last_path_ = state.last_path;
+    }
     // Records the use of a signal a hierarchical name `name` found: a name
     // whose analysis record starts at an interface port of the unit or is
     // a data object's member select names, in every instance, the object

@@ -16624,6 +16624,12 @@ std::optional<SignalId> Lowerer::hir_vhdl_external_signal_lookup(
         || expression->vhdl->operands.size() != 2U) {
         return std::nullopt;
     }
+    // An external name names its object from the root or this occurrence's
+    // place in the hierarchy (IEEE 1076-2008 8.7): a lowering that resolves
+    // one names instances, as one reading the instance path does (a process
+    // template never replays it into another instance, where the object an
+    // absolute name denotes may be the template's own signal).
+    ++hir_instance_path_uses_;
     const auto target = specialized_hir_unit_->find_expression(
         expression->vhdl->operands.front());
     // The object by the pathname analysis recorded, walking the occurrences
@@ -16843,7 +16849,7 @@ Lowerer::hir_hierarchical_member_of(const SignalId signal,
     const std::vector<PackedMemberMetadata>* members
         = &info.packed_members;
     HirHierarchicalSignalMember result { signal, 0U, info.width,
-        info.is_signed };
+        info.is_signed, { } };
     if (!element_indices.empty()) {
         // The bridge of a fixed unpacked array holds equally wide
         // elements, the leftmost in the most significant bits.
@@ -17068,10 +17074,12 @@ Lowerer::hir_hierarchical_signal_member(
         }
         if (semantic::lookup_verify_enabled()) {
             const auto saved_verifying = hierarchical_verifying_;
+            const auto oracle_state_17071 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old
                 = hir_hierarchical_signal_member_by_text(expression_id);
             hierarchical_verifying_ = saved_verifying;
+            restore_hierarchical_oracle_state(oracle_state_17071);
             if (old) {
                 std::fprintf(stderr,
                     "hir_hierarchical_signal_member: '%s' in '%s': keyed none"
@@ -17096,9 +17104,11 @@ Lowerer::hir_hierarchical_signal_member(
         && hir_referenced_declaration(expression_id)) {
         if (semantic::lookup_verify_enabled()) {
             const auto saved_verifying = hierarchical_verifying_;
+            const auto oracle_state_17099 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old = hir_hierarchical_signal_member_by_text(expression_id);
             hierarchical_verifying_ = saved_verifying;
+            restore_hierarchical_oracle_state(oracle_state_17099);
             if (old) {
                 semantic::lookup_mismatch("hir_hierarchical_signal_member");
             }
@@ -17115,8 +17125,8 @@ Lowerer::hir_hierarchical_signal_member(
     bool member_element { };
     (void)hir_walk_occurrence_hierarchical_name(*reference,
         [&](const OccurrenceId occurrence,
-            const semantic::DeclarationId declaration, const std::string&,
-            const std::size_t object,
+            const semantic::DeclarationId declaration,
+            const std::string& walked_path, const std::size_t object,
             const std::vector<std::int64_t>& object_indices,
             const std::optional<SignalId> direct) {
             const auto found
@@ -17145,6 +17155,19 @@ Lowerer::hir_hierarchical_signal_member(
             }
             keyed = hir_hierarchical_member_of(
                 *found, object_indices, members);
+            // The walk's path less the member selects after the object
+            // (`.name` each, no indices: those are left above).
+            std::size_t members_length { };
+            for (const auto member : members) {
+                members_length += 1U + member.size();
+            }
+            if (keyed
+                && reference->start
+                    != semantic::sv::HierarchicalStart::data_object
+                && walked_path.size() > members_length) {
+                keyed->path = walked_path.substr(
+                    0U, walked_path.size() - members_length);
+            }
             return true;
         },
         true);
@@ -17154,9 +17177,11 @@ Lowerer::hir_hierarchical_signal_member(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_17157 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_hierarchical_signal_member_by_text(expression_id);
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_17157);
         if (old.has_value() != keyed.has_value()
             || (old
                 && (old->signal != keyed->signal
@@ -18346,13 +18371,13 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         process_.operations.emplace_back(ReadSignal {
             whole, SignalRef::direct(member->signal), SignalReadKind::current });
         // A member or select of a load port named hierarchically reads the
-        // port's delayed copy there too (IEEE 1364-2005 16.2.4).
-        if (hierarchical_last_found_
-            && hierarchical_last_signal_ == member->signal
-            && (hierarchical_signal_reference_used_
-                || hierarchical_reference_used_)) {
+        // port's delayed copy there too (IEEE 1364-2005 16.2.4): the read
+        // records the path the name's object resolved to, this lookup's
+        // own (never an earlier lookup's, F-BF-R5-03).
+        mark_hierarchical_signal(expression_id);
+        if (!member->path.empty()) {
             hierarchical_marks_.push_back({ 0U, whole, member->signal, false,
-                hierarchical_last_path_ });
+                member->path });
         } else {
             mark_callee_instance_read(whole, member->signal);
         }
@@ -18362,7 +18387,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         process_.operations.emplace_back(Extract { selected, whole,
             static_cast<std::uint32_t>(member->offset),
             static_cast<std::uint32_t>(member->width) });
-        mark_hierarchical_signal(expression_id);
         return expected_width != 0U && expected_width != member->width
             ? std::optional { resize_register(
                   selected, expected_width, member->signed_value) }

@@ -3820,6 +3820,11 @@ private:
     std::size_t vhdl_class_replays_ { };
     std::size_t vhdl_class_refusals_ { };
     std::size_t vhdl_class_unverified_ { };
+    /// Verify mode: ordinary VHDL template replays compared with the
+    /// occurrence's own lowering, and those holding an operation the
+    /// comparison cannot follow (vhdl_replay_difference).
+    std::size_t vhdl_replay_verified_ { };
+    std::size_t vhdl_replay_unverified_ { };
     std::uint64_t vhdl_process_template_lower_cpu_ns_ { };
     std::size_t vhdl_generated_process_lower_requests_ { };
     std::size_t systemverilog_process_lower_requests_ { };

@@ -3877,10 +3877,12 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
             const auto saved_signal_used = hierarchical_signal_reference_used_;
             const auto saved_missed = hierarchical_reference_missed_;
             const auto saved_verifying = hierarchical_verifying_;
+            const auto oracle_state_3880 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old
                 = hir_named_signal(sensitivity.signal, scope, source_order);
             hierarchical_verifying_ = saved_verifying;
+            restore_hierarchical_oracle_state(oracle_state_3880);
             hierarchical_reference_used_ = saved_used;
             hierarchical_signal_reference_used_ = saved_signal_used;
             hierarchical_reference_missed_ = saved_missed;
@@ -4091,9 +4093,11 @@ std::optional<SignalId> Lowerer::hir_named_signal(
         const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_4094 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_hierarchical_signal(name);
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_4094);
         hierarchical_reference_used_ = saved_used;
         hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
@@ -13548,6 +13552,7 @@ Lowerer::hir_class_receiver_instance_specialization(
     std::optional<SignalId> signal = keyed;
     if (semantic::lookup_verify_enabled() || hierarchical_verifying_) {
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_13551 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         std::optional<SignalId> text;
         for (std::string_view name { record->systemverilog->text };
@@ -13556,6 +13561,7 @@ Lowerer::hir_class_receiver_instance_specialization(
             text = hir_hierarchical_signal(name);
         }
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_13551);
         if (!saved_verifying && text != keyed) {
             std::fprintf(stderr,
                 "hir_hierarchical_object_signal: '%s' in '%s': keyed %d, "
@@ -21857,10 +21863,12 @@ Lowerer::hir_interface_function_profile(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_21860 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_interface_function_profile_by_text(
             expression_id, process_scope);
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_21860);
         if (!old || old->declaration != keyed->declaration
             || !(old->receiver == keyed->receiver)
             || old->scope != keyed->scope) {

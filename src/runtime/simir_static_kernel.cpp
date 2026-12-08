@@ -3156,6 +3156,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << " compiled_members=" << compiled_members_ << '/'
               << members_.size()
               << " specialized=" << specialized_members_
+              << " body_copies=" << body_copies_
+              << " body_copy_refusals=" << body_copy_refusals_
               << " warps=" << profile_warps_
               << " specialize_ms=" << specialize_seconds_ * 1000.0
               << " specialize_hits=" << specialize_cache_hits_

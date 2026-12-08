@@ -1180,6 +1180,9 @@ kernel.impl	recorded_bodies_	D	derived from the artifact or rebuilt after restor
 kernel.impl	restored_native_	D	derived from the artifact or rebuilt after restore
 kernel.impl	recorded_native_	D	derived from the artifact or rebuilt after restore
 kernel.impl	specialize_cache_hits_	Prof	profile counters
+kernel.impl	body_copies_	Prof	profile counters
+kernel.impl	body_copy_refusals_	Prof	profile counters
+kernel.impl	body_copy_refusal_reasons_	Prof	profile counters
 kernel.impl	compile_failure_detail_	D	derived from the artifact or rebuilt after restore
 kernel.impl	wide_members_	Prof	profile counters
 kernel.impl	wide_member_ops_	Prof	profile counters
@@ -1261,6 +1264,7 @@ kernel.member	copy_storage	D	static member structure from the artifact
 kernel.member	dynamic_containers	P	member dynamic state (S5)
 kernel.member	holds_kernel_dynamic	D	set when the kernel compiles the member (commit_dynamic_containers at build; a restart repeats it): its queues and dynamic arrays are dynamic_headers_
 kernel.member	body_identity	D	static member structure from the artifact
+kernel.member	specialize_recipe	D	static member structure from the artifact
 kernel.member	call_stack	P	member dynamic state (S5)
 kernel.member	frames	P	member dynamic state (S5)
 kernel.member	frame_bytes	P	member dynamic state (S5)

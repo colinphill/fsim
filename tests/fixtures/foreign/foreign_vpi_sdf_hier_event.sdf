@@ -9,4 +9,5 @@
       (PORT a (3))
       (PORT v (3))
       (PORT w (3))
-      (PORT bus (3))))))
+      (PORT bus (3))
+      (PORT p (3))))))

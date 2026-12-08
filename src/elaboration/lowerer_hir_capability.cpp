@@ -9690,11 +9690,13 @@ Lowerer::hir_virtual_interface_member(
                 *source.hierarchical, settled)) {
             if (semantic::lookup_verify_enabled()) {
                 const auto saved_verifying = hierarchical_verifying_;
+                const auto oracle_state_9693 = save_hierarchical_oracle_state();
                 hierarchical_verifying_ = true;
                 const auto old
                     = hir_virtual_interface_member(source.text, source.scope,
                     source.referenced_name ? &*source.referenced_name : nullptr);
                 hierarchical_verifying_ = saved_verifying;
+                restore_hierarchical_oracle_state(oracle_state_9693);
                 auto sorted = [](auto candidates) {
                     std::ranges::sort(candidates);
                     return candidates;
@@ -9716,11 +9718,13 @@ Lowerer::hir_virtual_interface_member(
     if (settled) {
         if (semantic::lookup_verify_enabled()) {
             const auto saved_verifying = hierarchical_verifying_;
+            const auto oracle_state_9719 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old
                 = hir_virtual_interface_member(source.text, source.scope,
                     source.referenced_name ? &*source.referenced_name : nullptr);
             hierarchical_verifying_ = saved_verifying;
+            restore_hierarchical_oracle_state(oracle_state_9719);
             if (old) {
                 semantic::lookup_mismatch("hir_virtual_interface_member");
             }
@@ -9735,11 +9739,13 @@ Lowerer::hir_virtual_interface_member(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_9738 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old
             = hir_virtual_interface_member(source.text, source.scope,
                     source.referenced_name ? &*source.referenced_name : nullptr);
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_9738);
         if (old) {
             std::fprintf(stderr,
                 "hir_virtual_interface_member: '%s' in '%s': keyed unsettled"
@@ -11642,9 +11648,11 @@ std::optional<SignalId> Lowerer::hir_direct_signal(
         const auto saved_used = hierarchical_reference_used_;
         const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
+        const auto oracle_state_11645 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_direct_signal_by_text(expression_id);
         hierarchical_verifying_ = false;
+        restore_hierarchical_oracle_state(oracle_state_11645);
         hierarchical_reference_used_ = saved_used;
         hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
@@ -12852,10 +12860,8 @@ std::optional<SignalId> Lowerer::hir_hierarchical_signal(
     }
     if (keyed) {
         if (semantic::lookup_verify_enabled()) {
-            const auto saved_found = hierarchical_last_found_;
-            const auto saved_signal = hierarchical_last_signal_;
-            auto saved_path = hierarchical_last_path_;
             const auto saved_verifying = hierarchical_verifying_;
+            const auto oracle_state_12859 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             // In a body run on a receiver named through a port, the text
             // walk starts at the instance the port is connected to (25.3).
@@ -12915,20 +12921,19 @@ std::optional<SignalId> Lowerer::hir_hierarchical_signal(
                 old = text_walk(oracle_base);
             }
             hierarchical_verifying_ = saved_verifying;
-            if (old != keyed || hierarchical_last_path_ != expected_path) {
+            const auto text_path = std::move(hierarchical_last_path_);
+            restore_hierarchical_oracle_state(oracle_state_12859);
+            if (old != keyed || text_path != expected_path) {
                 std::fprintf(stderr,
                     "hir_hierarchical_signal: '%.*s' from '%s': text %s "
                     "'%s', keyed %u '%s'\n",
                     static_cast<int>(name.size()), name.data(),
                     hierarchy_.c_str(),
                     old ? std::to_string(*old).c_str() : "none",
-                    old ? hierarchical_last_path_.c_str() : "",
+                    old ? text_path.c_str() : "",
                     static_cast<unsigned>(*keyed), keyed_path.c_str());
                 semantic::lookup_mismatch("hir_hierarchical_signal");
             }
-            hierarchical_last_found_ = saved_found;
-            hierarchical_last_signal_ = saved_signal;
-            hierarchical_last_path_ = std::move(saved_path);
         }
         hierarchical_last_found_ = true;
         hierarchical_last_signal_ = *keyed;
@@ -12940,27 +12945,24 @@ std::optional<SignalId> Lowerer::hir_hierarchical_signal(
     // mode. Callers that pass only text still walk it.
     if (reference) {
         if (semantic::lookup_verify_enabled() && !hierarchical_verifying_) {
-            const auto saved_found = hierarchical_last_found_;
-            const auto saved_signal = hierarchical_last_signal_;
-            auto saved_path = hierarchical_last_path_;
+            const auto oracle_state_12946 = save_hierarchical_oracle_state();
             hierarchical_verifying_ = true;
             const auto old = text_walk();
             hierarchical_verifying_ = false;
+            const auto text_path = std::move(hierarchical_last_path_);
+            restore_hierarchical_oracle_state(oracle_state_12946);
             if (old) {
                 std::fprintf(stderr,
                     "hir_hierarchical_signal: '%.*s' from '%s': text %u '%s', "
                     "keyed none (%s)\n",
                     static_cast<int>(name.size()), name.data(),
                     hierarchy_.c_str(), static_cast<unsigned>(*old),
-                    hierarchical_last_path_.c_str(),
+                    text_path.c_str(),
                     recorded == nullptr ? "no analysis record"
                         : !walk_result ? "walk declined"
                         : walked == 2U ? "no storage" : "no declaration");
                 semantic::lookup_mismatch("hir_hierarchical_signal");
             }
-            hierarchical_last_found_ = saved_found;
-            hierarchical_last_signal_ = saved_signal;
-            hierarchical_last_path_ = std::move(saved_path);
         }
         return std::nullopt;
     }
@@ -13171,6 +13173,7 @@ Lowerer::hir_systemverilog_event_array_selection(
             : std::nullopt;
         const std::vector<std::pair<std::int32_t, SignalId>>* found { };
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_13174 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         if (path) {
             (void)hir_resolve_hierarchical_path(*path,
@@ -13185,6 +13188,7 @@ Lowerer::hir_systemverilog_event_array_selection(
                 });
         }
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_13174);
         if (!outer_verifying) {
             if (semantic::lookup_verify_enabled()
                 && (found == nullptr) != (keyed == nullptr)
@@ -13419,10 +13423,12 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal(
         const auto saved_used = hierarchical_reference_used_;
         const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
+        const auto oracle_state_13422 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const auto old = hir_systemverilog_event_signal_by_text(
             expression_id, process_scope);
         hierarchical_verifying_ = false;
+        restore_hierarchical_oracle_state(oracle_state_13422);
         hierarchical_reference_used_ = saved_used;
         hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
@@ -15242,6 +15248,7 @@ Lowerer::hir_container_object_binding(
         const auto& text = path ? *path : expression->systemverilog->text;
         std::optional<HirContainerObjectBinding> binding;
         const auto saved_verifying = hierarchical_verifying_;
+        const auto oracle_state_15245 = save_hierarchical_oracle_state();
         hierarchical_verifying_ = true;
         const bool found_container = hir_walk_hierarchical_name(text,
             [&](const std::string& candidate) {
@@ -15260,6 +15267,7 @@ Lowerer::hir_container_object_binding(
                 return true;
             });
         hierarchical_verifying_ = saved_verifying;
+        restore_hierarchical_oracle_state(oracle_state_15245);
         if (!saved_verifying
             && (found_container != keyed_found
                 || (binding.has_value() != keyed.has_value())

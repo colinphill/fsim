@@ -1403,6 +1403,7 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
                 && recipe->stop == stop && recipe->kinds == member.register_kinds
                 && fits(*recipe)) {
                 ++specialize_cache_hits_;
+                member.specialize_recipe = recipe.get();
                 return apply(*recipe);
             }
         }
@@ -1416,6 +1417,7 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
         recipe->accepted = accepted;
         if (identity != nullptr) {
             cache[identity].push_back(recipe);
+            member.specialize_recipe = recipe.get();
         }
         return apply(*recipe);
     };

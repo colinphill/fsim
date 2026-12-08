@@ -3,3 +3,5 @@
 #c ev2 t=53 v1=1
 #c ev3 t=73 w1=1
 #c ev4 t=93 b2=1
+#c mem t=105 hi=0
+#c mem t=108 hi=a

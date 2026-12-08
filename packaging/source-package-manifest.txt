@@ -2293,6 +2293,7 @@ tests/fixtures/compliance/bf_r5_equal_instances_path_names.vhd
 tests/fixtures/compliance/bf_r5_sv_display_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_sv_initial_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_sv_interface_port_replay_20261208.sv
+tests/fixtures/compliance/bf_r5_vhdl_kernel_body_copies_20261208.vhd
 tests/fixtures/compliance/bf_textio_read_object_part.vhd
 tests/fixtures/compliance/bf_uvvm_access_double_dereference_shaped.vhd
 tests/fixtures/compliance/bf_uvvm_access_element_inout_actual.vhd

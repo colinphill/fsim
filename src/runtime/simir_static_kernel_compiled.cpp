@@ -15,12 +15,14 @@
 
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/sva_storage.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cxxabi.h>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -32,6 +34,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace fsim::runtime::simir {
 
@@ -945,6 +948,114 @@ void Interpreter::Impl::StaticKernel::release_dynamic_containers(
     dynamic_headers_.truncate(headers);
 }
 
+namespace {
+
+/// The first field in which two compiled bodies differ, or "" (the restored
+/// body check, FSIM_KERNEL_VERIFY_BODIES, and the shared body oracle of
+/// compile_or_copy_body).
+std::string compiled_body_difference(
+    const static_kernel_detail::CompiledBody& a, const static_kernel_detail::CompiledBody& b)
+{
+    using static_kernel_detail::KInst;
+    const auto same_inst = [](const KInst& x, const KInst& y) {
+        return x.op == y.op && x.sub == y.sub && x.flags == y.flags
+            && x.width == y.width && x.d == y.d && x.x == y.x && x.y == y.y
+            && x.z == y.z && x.offset == y.offset && x.aux == y.aux
+            && x.imm_a == y.imm_a && x.imm_b == y.imm_b;
+    };
+    const auto same_words = [](const auto& x, const auto& y) {
+        return x.size() == y.size()
+            && std::equal(x.begin(), x.end(), y.begin(),
+                [](const auto& l, const auto& r) { return l.a == r.a && l.b == r.b; });
+    };
+    const auto same_concat = [](const auto& x, const auto& y) {
+        return std::ranges::equal(x, y, [](const auto& l, const auto& r) {
+            return l.reg == r.reg && l.width == r.width && l.unknown == r.unknown;
+        });
+    };
+    if (!std::ranges::equal(a.code, b.code, same_inst)) {
+        return "code";
+    }
+    if (!same_words(a.registers, b.registers)) {
+        return "registers";
+    }
+    if (a.register_widths != b.register_widths) {
+        return "register_widths";
+    }
+    if (a.indices != b.indices) {
+        return "indices";
+    }
+    if (a.parts != b.parts) {
+        return "parts";
+    }
+    if (!same_concat(a.concat, b.concat)) {
+        return "concat";
+    }
+    if (a.containers != b.containers) {
+        return "containers";
+    }
+    if (a.entry != b.entry) {
+        return "entry";
+    }
+    if (a.wide_registers != b.wide_registers) {
+        return "wide_registers";
+    }
+    if (a.wide_base != b.wide_base) {
+        return "wide_base";
+    }
+    if (!same_words(a.wide_constants, b.wide_constants)) {
+        return "wide_constants";
+    }
+    if (a.return_targets != b.return_targets) {
+        return "return_targets";
+    }
+    if (a.string_operands != b.string_operands || a.string_bytes != b.string_bytes) {
+        return "strings";
+    }
+    if (a.coverage_counters != b.coverage_counters) {
+        return "coverage_counters";
+    }
+    if (a.string_formats != b.string_formats) {
+        return "string_formats";
+    }
+    if (a.predicate_words != b.predicate_words) {
+        return "predicate_words";
+    }
+    if (a.live_at_entry != b.live_at_entry) {
+        return "live_at_entry";
+    }
+    if (a.variable_stores != b.variable_stores
+        || a.container_publishes != b.container_publishes
+        || a.statement_starts != b.statement_starts) {
+        return "instruction_tables";
+    }
+    if (a.shadow_base != b.shadow_base || a.weak != b.weak) {
+        return "shadow_base";
+    }
+    if (a.tracked != b.tracked) {
+        return "tracked";
+    }
+    if (a.u_mode != b.u_mode) {
+        return "u_mode";
+    }
+    if (a.u_operand_begin != b.u_operand_begin || a.u_operands != b.u_operands) {
+        return "u_operands";
+    }
+    if (a.call_stack_base != b.call_stack_base || a.frame_stack_base != b.frame_stack_base
+        || a.frame_wide != b.frame_wide || a.frame_registers != b.frame_registers) {
+        return "call_stack_base";
+    }
+    if (a.resume_entries != b.resume_entries) {
+        return "resume_entries";
+    }
+    if (a.bound_fields != b.bound_fields || a.bound_slot_count != b.bound_slot_count) {
+        return "bound_fields";
+    }
+    return { };
+}
+
+} // namespace
+
 void Interpreter::Impl::StaticKernel::compile_members()
 {
     std::map<std::string, std::size_t> failures;
@@ -1065,6 +1176,9 @@ void Interpreter::Impl::StaticKernel::compile_members()
     }
     std::string recorded_bodies;
     std::uint64_t recorded_count = 0U;
+    // compile_or_copy_body: the first compiled member of each stored body
+    // (and specialization recipe).
+    std::map<BodyShareKey, BodyTemplate> body_templates;
     std::unordered_map<ProcessId, StaticKernelSpecialization*> restored_by_process;
     if (restored_specializations_) {
         for (auto& entry : restored_specializations_->members) {
@@ -1143,6 +1257,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 continue;
             }
         }
+        bool specialized_here = false;
         if (specialize && members_[index].vhdl) {
             const auto specialize_start = std::chrono::steady_clock::now();
             auto& member = members_[index];
@@ -1174,6 +1289,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
             } else {
                 specialized = specialize_member(index);
             }
+            specialized_here = specialized;
             if (specialized) {
                 ++specialized_members_;
                 specialized_size_.resize(members_.size(), 0U);
@@ -1233,66 +1349,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                     if ((a == nullptr) != (b == nullptr)) {
                         differs = "presence";
                     } else if (a != nullptr) {
-                        const auto same_inst = [](const KInst& x, const KInst& y) {
-                            return x.op == y.op && x.sub == y.sub && x.flags == y.flags
-                                && x.width == y.width && x.d == y.d && x.x == y.x
-                                && x.y == y.y && x.z == y.z && x.offset == y.offset
-                                && x.aux == y.aux && x.imm_a == y.imm_a
-                                && x.imm_b == y.imm_b;
-                        };
-                        const auto same_words = [](const auto& x, const auto& y) {
-                            return x.size() == y.size()
-                                && std::equal(x.begin(), x.end(), y.begin(),
-                                    [](const auto& l, const auto& r) {
-                                        return l.a == r.a && l.b == r.b;
-                                    });
-                        };
-                        if (!std::equal(a->code.begin(), a->code.end(), b->code.begin(),
-                                b->code.end(), same_inst)) {
-                            differs = "code";
-                        } else if (!same_words(a->registers, b->registers)) {
-                            differs = "registers";
-                        } else if (a->register_widths != b->register_widths) {
-                            differs = "register_widths";
-                        } else if (a->indices != b->indices) {
-                            differs = "indices";
-                        } else if (a->parts != b->parts) {
-                            differs = "parts";
-                        } else if (a->containers != b->containers) {
-                            differs = "containers";
-                        } else if (a->entry != b->entry) {
-                            differs = "entry";
-                        } else if (a->wide_registers != b->wide_registers) {
-                            differs = "wide_registers";
-                        } else if (a->wide_base != b->wide_base) {
-                            differs = "wide_base";
-                        } else if (!same_words(a->wide_constants, b->wide_constants)) {
-                            differs = "wide_constants";
-                        } else if (a->return_targets != b->return_targets) {
-                            differs = "return_targets";
-                        } else if (a->string_operands != b->string_operands
-                            || a->string_bytes != b->string_bytes) {
-                            differs = "strings";
-                        } else if (a->coverage_counters != b->coverage_counters) {
-                            differs = "coverage_counters";
-                        } else if (a->string_formats != b->string_formats) {
-                            differs = "string_formats";
-                        } else if (a->live_at_entry != b->live_at_entry) {
-                            differs = "live_at_entry";
-                        } else if (a->shadow_base != b->shadow_base) {
-                            differs = "shadow_base";
-                        } else if (a->tracked != b->tracked) {
-                            differs = "tracked";
-                        } else if (a->u_mode != b->u_mode) {
-                            differs = "u_mode";
-                        } else if (a->u_operand_begin != b->u_operand_begin
-                            || a->u_operands != b->u_operands) {
-                            differs = "u_operands";
-                        } else if (a->call_stack_base != b->call_stack_base) {
-                            differs = "call_stack_base";
-                        } else if (a->resume_entries != b->resume_entries) {
-                            differs = "resume_entries";
-                        }
+                        differs = compiled_body_difference(*a, *b);
                     }
                     if (!differs.empty()) {
                         std::cerr << "fsim-kernel: restored body differs member="
@@ -1301,7 +1358,13 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 }
             } else {
                 spill_resident_stack(static_cast<std::uint32_t>(index));
-                members_[index].compiled = compile(index);
+                // (A specialized member shares only a recipe the specializer
+                // shares: one of its own names its own operations.)
+                compile_or_copy_body(index,
+                    !holds_dynamic
+                        && (!specialized_here
+                            || members_[index].specialize_recipe != nullptr),
+                    body_templates);
             }
             if (recorded_bodies_) {
                 BodyWriter writer { recorded_bodies };
@@ -1379,7 +1442,349 @@ void Interpreter::Impl::StaticKernel::compile_members()
             std::cerr << "fsim-kernel: not compiled reason=" << reason
                       << " count=" << count << '\n';
         }
+        for (const auto& [reason, count] : body_copy_refusal_reasons_) {
+            std::cerr << "fsim-kernel: body copy refused reason=" << reason
+                      << " count=" << count << '\n';
+        }
     }
+}
+
+void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t index,
+    const bool shareable, std::map<BodyShareKey, BodyTemplate>& templates)
+{
+    auto& member = members_[index];
+    // Members whose body binds per activation, windows, threads, containers
+    // or programs of their own compile it themselves.
+    const bool keyed = shareable && member.contextual_representatives.empty()
+        && !member.windowed && !member.binds_windows && !member.thread_contexts
+        && !member.isolated_forks && !member.program_owner && !member.resolver
+        && !member.conversion && member.driver == no_slot
+        && member.subprogram == no_slot && member.string_file == no_slot
+        && member.dynamic_containers.empty()
+        && (index >= member_pinned_.size() || member_pinned_[index] == 0U);
+    std::optional<BodyShareKey> key;
+    if (keyed) {
+        const auto program = impl_.processes.program_view(member.process);
+        const auto& list = program.operations();
+        if (list.instance_values_shared()) {
+            key = BodyShareKey { list.body_identity(), member.specialize_recipe };
+        }
+    }
+    if (key) {
+        if (const auto found = templates.find(*key); found != templates.end()) {
+            const char* refused = nullptr;
+            if (auto copy = copy_compiled_body(found->second, index, refused)) {
+                if (semantic::lookup_verify_enabled()) {
+                    // The oracle: the member's own compile gives the copy.
+                    std::optional<CompiledBody> fresh;
+                    try {
+                        fresh = compile(index);
+                    } catch (const CompileFailure&) {
+                    }
+                    const auto differs = fresh
+                        ? compiled_body_difference(*fresh, *copy) : std::string { "presence" };
+                    if (!differs.empty()) {
+                        std::cerr << "fsim-kernel: copied body differs member=" << index
+                                  << " source=" << found->second.member << " field=" << differs
+                                  << '\n';
+                        semantic::lookup_mismatch("static kernel copied compiled body");
+                        member.compiled = std::move(fresh);
+                        return;
+                    }
+                }
+                member.compiled = std::move(copy);
+                ++body_copies_;
+                return;
+            }
+            ++body_copy_refusals_;
+            if (profile_) {
+                ++body_copy_refusal_reasons_[refused != nullptr ? refused : "none"];
+            }
+        }
+    }
+    const auto operations = member.operations().size();
+    const auto registers = member.registers.size();
+    const auto origin = member.origin.size();
+    member.compiled = compile(index);
+    // A template keeps the operations, registers and positions it compiled
+    // from (no family expansion or call split) and names no per-member
+    // table: containers, coverage counters, assertion plans.
+    if (key && member.compiled && !templates.contains(*key) && !family_generic_
+        && member.operations().size() == operations && member.registers.size() == registers
+        && member.origin.size() == origin && member.compiled->bound_fields.empty()
+        && member.compiled->containers.empty() && member.compiled->coverage_counters.empty()
+        && member.compiled->sva_plans.empty()
+        && std::ranges::none_of(member.compiled->code, [](const KInst& inst) {
+               return inst.op == KOp::sva_tick || inst.op == KOp::sva_outcome;
+           })) {
+        BodyTemplate entry;
+        entry.member = index;
+        const auto program = impl_.processes.program_view(member.process);
+        const auto& list = program.operations();
+        list.visit_operation_override_positions(
+            [&](const OperationList::size_type at) { entry.overrides.push_back(at); });
+        Operation scratch;
+        auto next = entry.overrides.begin();
+        for (OperationList::size_type at = 0U; at < list.size(); ++at) {
+            if (next != entry.overrides.end() && *next == at) {
+                ++next;
+                continue;
+            }
+            visit_operation_signal_operands(list.expanded_ref(at, scratch), [&](const SignalId signal) {
+                auto& at_positions = entry.shared_positions[signal];
+                if (at_positions.empty() || at_positions.back() != at) {
+                    at_positions.push_back(at);
+                }
+            });
+        }
+        templates.emplace(*key, std::move(entry));
+    }
+}
+
+std::optional<Interpreter::Impl::StaticKernel::CompiledBody>
+Interpreter::Impl::StaticKernel::copy_compiled_body(
+    const BodyTemplate& source, const std::uint32_t index, const char*& refused) const
+{
+    const auto& from = members_[source.member];
+    const auto& to = members_[index];
+    const auto refuse = [&](const char* reason) {
+        refused = reason;
+        return std::nullopt;
+    };
+    if (!from.compiled) {
+        return refuse("template_not_compiled");
+    }
+    // The planning state compile reads besides the operations.
+    if (from.kind != to.kind || from.vhdl != to.vhdl || from.vhdl_2019 != to.vhdl_2019
+        || from.run_at_start != to.run_at_start || from.start_late != to.start_late
+        || from.prearmed != to.prearmed || from.root_thread != to.root_thread
+        || from.start_waiting != to.start_waiting
+        || from.after_procedures != to.after_procedures
+        || from.final_block != to.final_block || from.package_startup != to.package_startup
+        || from.phase != to.phase || from.assertion != to.assertion
+        || from.lazy != to.lazy || from.collapse != to.collapse
+        || from.first_delta != to.first_delta || from.inlined_calls != to.inlined_calls
+        || from.generic_mode != to.generic_mode) {
+        return refuse("member_flags");
+    }
+    if (from.body_begin != to.body_begin || from.body_end != to.body_end
+        || from.family_expansion_begin != to.family_expansion_begin
+        || from.piece_continuations != to.piece_continuations
+        || from.exit_alt != to.exit_alt || from.prologue_end != to.prologue_end
+        || from.origin != to.origin || from.stripped_origin != to.stripped_origin
+        || from.operations().size() != to.operations().size()) {
+        return refuse("member_positions");
+    }
+    if (!to.dpi_site_at.empty() || !from.dpi_site_at.empty()
+        || from.register_kinds != to.register_kinds || from.registers != to.registers
+        || from.container_registers != to.container_registers
+        || from.copy_storage != to.copy_storage
+        || from.reference_containers != to.reference_containers
+        || from.private_frame_identities != to.private_frame_identities
+        || from.wait_sensitivity.size() != to.wait_sensitivity.size()) {
+        return refuse("member_registers");
+    }
+    // The signal operands of the two instance lists of one stored body: the
+    // remaps, then each position either overrides (the same operation apart
+    // from its signals).
+    const auto from_program = impl_.processes.program_view(from.process);
+    const auto to_program = impl_.processes.program_view(to.process);
+    const auto& from_list = from_program.operations();
+    const auto& to_list = to_program.operations();
+    if (from_list.body_identity() != to_list.body_identity()
+        || from_list.size() != to_list.size()) {
+        return refuse("list");
+    }
+    std::unordered_map<SignalId, SignalId> forward;
+    std::unordered_map<SignalId, SignalId> backward;
+    const auto pair = [&](const SignalRef left, const SignalRef right) {
+        if (left.is_slot() || right.is_slot()) {
+            return left == right;
+        }
+        return forward.try_emplace(left.id(), right.id()).first->second == right.id()
+            && backward.try_emplace(right.id(), left.id()).first->second == left.id();
+    };
+    {
+        const auto& left = from_list.signal_remap();
+        const auto& right = to_list.signal_remap();
+        for (const auto& [canonical, signal] : left) {
+            if (!pair(SignalRef::direct(signal), SignalRef::direct(to_list.signal(canonical)))) {
+                return refuse("remap");
+            }
+        }
+        for (const auto& [canonical, signal] : right) {
+            if (!pair(SignalRef::direct(from_list.signal(canonical)), SignalRef::direct(signal))) {
+                return refuse("remap");
+            }
+        }
+    }
+    std::vector<OperationList::size_type> to_positions;
+    to_list.visit_operation_override_positions(
+        [&](const OperationList::size_type at) { to_positions.push_back(at); });
+    std::vector<OperationList::size_type> positions;
+    positions.reserve(source.overrides.size() + to_positions.size());
+    std::ranges::set_union(source.overrides, to_positions, std::back_inserter(positions));
+    Operation from_scratch;
+    Operation to_scratch;
+    for (const auto at : positions) {
+        const auto& left = from_list.expanded_ref(at, from_scratch);
+        const auto& right = to_list.expanded_ref(at, to_scratch);
+        bool same = false;
+        visit_operation([&](const auto& l) {
+            using T = std::decay_t<decltype(l)>;
+            const auto* r = operation_get_if<T>(&right);
+            if (r == nullptr) {
+                return;
+            }
+            if constexpr (std::is_same_v<T, ReadSignal>) {
+                same = l.destination == r->destination && l.kind == r->kind
+                    && l.ticks == r->ticks && l.clock_edge == r->clock_edge
+                    && l.clock.has_value() == r->clock.has_value()
+                    && l.gate.has_value() == r->gate.has_value()
+                    && pair(l.signal, r->signal) && (!l.clock || pair(*l.clock, *r->clock))
+                    && (!l.gate || pair(*l.gate, *r->gate));
+            } else if constexpr (std::is_same_v<T, WriteBlocking>) {
+                same = l.source == r->source && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteUpdate>) {
+                same = l.source == r->source && l.domain == r->domain
+                    && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteProjected>) {
+                same = l.source == r->source && l.delay == r->delay
+                    && l.rejection == r->rejection && l.mode == r->mode
+                    && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteBlockingSlice>) {
+                same = l.source == r->source && l.offset == r->offset
+                    && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteUpdateSlice>) {
+                same = l.source == r->source && l.offset == r->offset
+                    && l.domain == r->domain && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteProjectedSlice>) {
+                same = l.source == r->source && l.offset == r->offset
+                    && l.delay == r->delay && l.rejection == r->rejection
+                    && l.mode == r->mode && pair(l.signal, r->signal);
+            } else if constexpr (std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
+                same = l.source == r->source && l.selection == r->selection
+                    && l.domain == r->domain && pair(l.signal, r->signal);
+            }
+        }, left);
+        if (!same) {
+            return refuse("override_operation");
+        }
+    }
+    // Each paired signal is a kernel slot of its own on both sides with the
+    // same layout; its slot index, arena offset and histories (records and
+    // hidden last-value slots), and the slots it publishes to or is driven
+    // through, map to the member's.
+    std::unordered_map<std::uint32_t, std::uint32_t> slot_map;
+    std::unordered_map<std::uint32_t, std::uint32_t> offset_map;
+    std::unordered_map<std::uint32_t, std::uint32_t> history_map;
+    std::unordered_set<std::uint32_t> mapped_to;
+    constexpr auto no_driving = std::numeric_limits<std::uint32_t>::max();
+    const auto same_layout = [&](const Slot& a, const Slot& b) {
+        return a.width == b.width && a.words == b.words && a.planes == b.planes
+            && a.chunk_shift == b.chunk_shift && a.chunk_begin.size() == b.chunk_begin.size()
+            && a.ranged.size() == b.ranged.size() && a.output == b.output
+            && a.publish_nba == b.publish_nba && a.vhdl_written == b.vhdl_written
+            && a.disjoint_writers == b.disjoint_writers && a.silent == b.silent
+            && a.deferred_write == b.deferred_write && a.tracks_writer == b.tracks_writer
+            && a.mirror == b.mirror && a.resolved == b.resolved && a.user == b.user
+            && a.split_mirror == b.split_mirror && a.writers.size() == b.writers.size()
+            && a.lazy_writers.size() == b.lazy_writers.size()
+            && a.edges.size() == b.edges.size()
+            && a.net_processes.size() == b.net_processes.size()
+            && (a.published == no_slot) == (b.published == no_slot)
+            && (a.driving_slot == no_driving) == (b.driving_slot == no_driving);
+    };
+    const auto map_slot = [&](const auto& self, const std::uint32_t a,
+                              const std::uint32_t b) -> bool {
+        if (a >= slots_.size() || b >= slots_.size()) {
+            return false;
+        }
+        // One slot each way (two signals of one slot pair with one slot).
+        const auto [slot, inserted] = slot_map.emplace(a, b);
+        if (!inserted) {
+            return slot->second == b;
+        }
+        if (a == b) {
+            return mapped_to.insert(b).second;
+        }
+        if (!same_layout(slots_[a], slots_[b])
+            || !offset_map.emplace(slots_[a].offset, slots_[b].offset).second
+            || !mapped_to.insert(b).second) {
+            return false;
+        }
+        return (slots_[a].published == no_slot
+                   || self(self, slots_[a].published, slots_[b].published))
+            && (slots_[a].driving_slot == no_driving
+                || self(self, slots_[a].driving_slot, slots_[b].driving_slot));
+    };
+    for (const auto& [left, right] : forward) {
+        if (left == right) {
+            continue;
+        }
+        // (An absolute name of the template's own signal stays the member's
+        // read of that signal there: no slot of it may be rebound.)
+        if (const auto found = source.shared_positions.find(left);
+            found != source.shared_positions.end()
+            && !std::ranges::all_of(found->second, [&](const auto at) {
+                   return std::ranges::binary_search(to_positions, at);
+               })) {
+            return refuse("absolute_name");
+        }
+        if (left >= slot_of_signal_.size() || right >= slot_of_signal_.size()) {
+            return refuse("signal_range");
+        }
+        const auto a = slot_of_signal_[left];
+        const auto b = slot_of_signal_[right];
+        if (a == no_slot || b == no_slot) {
+            return refuse("host_signal");
+        }
+        if (family_of_signal_[left] != no_slot || family_of_signal_[right] != no_slot) {
+            return refuse("family_signal");
+        }
+        if (!map_slot(map_slot, a, b)) {
+            return refuse("slot_layout");
+        }
+        const bool a_history = a < slot_history_.size() && slot_history_[a] != no_slot;
+        const bool b_history = b < slot_history_.size() && slot_history_[b] != no_slot;
+        if (a_history != b_history) {
+            return refuse("history");
+        }
+        if (!a_history || a == b) {
+            continue;
+        }
+        if (slot_history_end_[a] - slot_history_[a] != slot_history_end_[b] - slot_history_[b]) {
+            return refuse("history");
+        }
+        for (std::uint32_t at = 0U; at < slot_history_end_[a] - slot_history_[a]; ++at) {
+            const auto ha = slot_history_[a] + at;
+            const auto hb = slot_history_[b] + at;
+            const auto& x = histories_[ha];
+            const auto& y = histories_[hb];
+            if (x.offset != y.offset || x.width != y.width || x.whole != y.whole
+                || x.element != y.element
+                || !map_slot(map_slot, x.last_value_slot, y.last_value_slot)) {
+                return refuse("history");
+            }
+            history_map.emplace(2U + 8U * ha, 2U + 8U * hb);
+        }
+    }
+    auto body = *from.compiled;
+    for (auto& inst : body.code) {
+        if (inst.op == KOp::sva_sampled_load && inst.aux == 16U) {
+            if (const auto found = history_map.find(inst.x); found != history_map.end()) {
+                inst.x = found->second;
+            }
+            continue;
+        }
+        visit_slot_operands(inst, [&](std::uint32_t& field, const bool offset) {
+            const auto& map = offset ? offset_map : slot_map;
+            if (const auto found = map.find(field); found != map.end()) {
+                field = found->second;
+            }
+        });
+    }
+    return body;
 }
 
 void Interpreter::Impl::StaticKernel::report_interpreted_sites() const

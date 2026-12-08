@@ -1945,6 +1945,10 @@ void HierarchyBuilder::finish()
                   << " replays=" << vhdl_class_replays_
                   << " refusals=" << vhdl_class_refusals_
                   << " unverified=" << vhdl_class_unverified_ << '\n';
+        // (Not a template census line: verify mode alone counts here.)
+        std::cerr << "fsim-profile: vhdl-replay-oracle"
+                  << " verified=" << vhdl_replay_verified_
+                  << " unverified=" << vhdl_replay_unverified_ << '\n';
         std::cerr << "fsim-profile: systemverilog-concurrent-process-template"
                   << " occurrences="
                   << systemverilog_concurrent_occurrences_

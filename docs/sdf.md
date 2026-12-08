@@ -461,9 +461,11 @@ event list (`always @*`, a continuous assignment) that reads only through the
 name waits on the copy, one that also reads the net waits on both. The table is
 empty for a design without a hierarchical read, is persisted in the artifact
 (runtime schema 102), and so a load applied at simulate time to a loaded
-artifact (`simulate --sdf`) finds the same records. Only a whole-name read in an
-expression is recorded: an event control on the name (`@(top.u1.a)`), a
-select of it, a write or a force of it keep the net. A read inside the body of
+artifact (`simulate --sdf`) finds the same records. A whole-name read in an
+expression is recorded, and so is a read of a member of a packed structure
+through the name (`top.u1.p.hi`, recorded with the path of the object,
+`top.u1.p`); an event control on the name (`@(top.u1.a)`), a select of it, a
+write or a force of it keep the net. A read inside the body of
 a callable that the load's instance defines and another instance's process
 calls (`u1.peek()` from `top`) is recorded as a hierarchical read of the load's
 instance (`mark_callee_instance_read`), so it takes the copy too.

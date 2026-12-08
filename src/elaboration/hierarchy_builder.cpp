@@ -956,6 +956,19 @@ bool same_systemverilog_process_source(
 
 } // namespace
 
+namespace {
+
+/// Verify mode's comparison of a replayed VHDL occurrence with its own
+/// lowering (REPLAN R5): `verified` when it could compare every operation,
+/// `difference` the first differing position (or the shorter size).
+struct VhdlReplayVerdict {
+    bool verified { };
+    std::optional<std::size_t> difference;
+    const char* what { "" };
+};
+
+} // namespace
+
 bool remap_operation_signals(
     Operation& operation,
     const std::function<bool(SignalId&)>& rename,
@@ -1100,6 +1113,103 @@ bool remap_operation_signals(
     }
     return accepted;
 }
+
+namespace {
+
+/// The comparison VhdlReplayVerdict reports: lists ShareAccess compares are
+/// compared whole (signals by identity); any other list per position by
+/// operation kind and by the signals it names, in remap_operation_signals'
+/// order and in visit_operation_signal_operands' (so an operation the
+/// renaming does not cover is still compared by its signal operands); a
+/// list holding an operation the renaming refuses is not verified. The
+/// static sensitivity and drivers are compared as sets.
+template <typename Fresh>
+VhdlReplayVerdict vhdl_replay_difference(
+    const ProcessInstanceProgram& replayed, const Fresh& fresh)
+{
+    using runtime::simir::operation_list_detail::ShareAccess;
+    VhdlReplayVerdict verdict;
+    const auto& left = replayed.operations;
+    const auto& right = fresh.operations;
+    if (left.size() != right.size()) {
+        verdict.verified = true;
+        verdict.difference = std::min(left.size(), right.size());
+        verdict.what = "operation count";
+        return verdict;
+    }
+    if (!std::ranges::is_permutation(replayed.static_sensitivity, fresh.static_sensitivity)) {
+        verdict.verified = true;
+        verdict.difference = 0U;
+        verdict.what = "static sensitivity";
+        return verdict;
+    }
+    if (!std::ranges::is_permutation(replayed.driver_regions, fresh.driver_regions)) {
+        verdict.verified = true;
+        verdict.difference = 0U;
+        verdict.what = "driver regions";
+        return verdict;
+    }
+    if (ShareAccess::comparable(left) && ShareAccess::comparable(right)) {
+        verdict.verified = true;
+        if (!ShareAccess::same_operations(left, right)) {
+            std::size_t at = 0U;
+            for (; at < left.size(); ++at) {
+                runtime::simir::OperationList one;
+                runtime::simir::OperationList other;
+                one.push_back(left.expanded(at));
+                other.push_back(right.expanded(at));
+                if (!ShareAccess::same_operations(one, other)) {
+                    break;
+                }
+            }
+            verdict.difference = at;
+            verdict.what = "operation";
+        }
+        return verdict;
+    }
+    std::vector<SignalId> left_signals;
+    std::vector<SignalId> right_signals;
+    for (std::size_t at = 0U; at < left.size(); ++at) {
+        auto one = left.expanded(at);
+        auto other = right.expanded(at);
+        bool same_kind = false;
+        runtime::simir::visit_operation([&](const auto& value) {
+            same_kind = runtime::simir::operation_holds<std::decay_t<decltype(value)>>(other);
+        }, one);
+        if (!same_kind) {
+            verdict.verified = true;
+            verdict.difference = at;
+            verdict.what = "operation kind";
+            return verdict;
+        }
+        left_signals.clear();
+        right_signals.clear();
+        const auto collect = [](std::vector<SignalId>& into) {
+            return [&into](SignalId& signal) {
+                into.push_back(signal);
+                return true;
+            };
+        };
+        if (!remap_operation_signals(one, collect(left_signals), std::nullopt)
+            || !remap_operation_signals(other, collect(right_signals), std::nullopt)) {
+            return verdict;
+        }
+        runtime::simir::visit_operation_signal_operands(one,
+            [&](const SignalId signal) { left_signals.push_back(signal); });
+        runtime::simir::visit_operation_signal_operands(other,
+            [&](const SignalId signal) { right_signals.push_back(signal); });
+        if (left_signals != right_signals) {
+            verdict.verified = true;
+            verdict.difference = at;
+            verdict.what = "signal operands";
+            return verdict;
+        }
+    }
+    verdict.verified = true;
+    return verdict;
+}
+
+} // namespace
 
 namespace {
 
@@ -2001,6 +2111,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
     // counts it as the hit it is outside verify mode.
     std::optional<ProcessInstanceProgram> verify_class_replay;
     std::vector<semantic::DeclarationId> verify_class_context;
+    std::shared_ptr<const ProcessProgramTemplate> verify_replay_common;
+    std::uint32_t verify_replay_invocation_after { };
     const auto lower_occurrence = [&] {
         if (process_source) {
             if (!verify_class_replay) {
@@ -2449,13 +2561,16 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         if (iteration_invariant) {
             record_lowering_census(concurrent_template_iteration_hits_);
         }
-        if (!cached.context.empty() && semantic::lookup_verify_enabled()) {
-            // The oracle: this instance's own class lowering. Any other
-            // difference is a deferred generic's value that reached the
-            // entry's lowering past its context loads.
+        if (semantic::lookup_verify_enabled()) {
+            // The oracle: this instance's own lowering (its class lowering
+            // for a class entry). Any other difference is a deferred
+            // generic's value that reached the entry's lowering past its
+            // context loads, or a signal the replay rebound wrongly.
             lowerer.reset_hir_callable_invocation_identity(invocation_before);
             verify_class_replay.emplace(std::move(*replay_instance));
             verify_class_context = cached.context;
+            verify_replay_common = cached.common;
+            verify_replay_invocation_after = cached.callable_invocation_after;
             break;
         }
         if (!cached.context.empty()) {
@@ -2476,6 +2591,8 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
     const auto started = measure
         ? diagnostic::thread_cpu_now() : std::nullopt;
     auto instance_path_uses_before = lowerer.hir_instance_path_uses();
+    const auto verify_signals_before = design_.signals_.size();
+    const auto verify_generated_before = lowerer.generated_process_count();
     // REPLAN R5 S3: the generics this statement reads only as values are
     // deferred (class lowering), so the entry serves every instance that
     // differs from this one only in them.
@@ -2533,49 +2650,52 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         lowered = lower_occurrence();
     }
     if (verify_class_replay && lowered) {
-        // The replay equals this instance's own class lowering, signals
-        // included (the identity map), or a deferred value leaked.
-        using runtime::simir::operation_list_detail::ShareAccess;
-        if (ShareAccess::comparable(verify_class_replay->operations)
-            && ShareAccess::comparable(lowered->operations)) {
-            if (!ShareAccess::same_operations(
-                    verify_class_replay->operations, lowered->operations)) {
-                // The first operation that differs, for the report.
-                const auto& replayed = verify_class_replay->operations;
-                const auto& fresh = lowered->operations;
-                std::size_t at = 0U;
-                for (; at < std::min(replayed.size(), fresh.size()); ++at) {
-                    runtime::simir::OperationList one;
-                    runtime::simir::OperationList other;
-                    one.push_back(replayed.expanded(at));
-                    other.push_back(fresh.expanded(at));
-                    if (!ShareAccess::same_operations(one, other)) {
-                        break;
-                    }
-                }
-                const auto kind = [](const runtime::simir::OperationList& list,
-                                      const std::size_t index) {
-                    std::string name { "none" };
-                    if (index < list.size()) {
-                        runtime::simir::visit_operation(
-                            [&](const auto& value) { name = typeid(value).name(); },
-                            list.expanded(index));
-                    }
-                    return name;
-                };
-                std::fprintf(stderr,
-                    "vhdl class template replay of '%s': %zu operations, "
-                    "fresh %zu; first difference at %zu (%s, fresh %s)\n",
-                    lowered->name.c_str(), replayed.size(), fresh.size(), at,
-                    kind(replayed, at).c_str(), kind(fresh, at).c_str());
-                semantic::lookup_mismatch("vhdl class template replay");
-            }
-            ++vhdl_class_replays_;
-        } else {
-            ++vhdl_class_unverified_;
+        // The replay equals this instance's own lowering (its class lowering
+        // for a class entry), signals included (the identity map), or a
+        // deferred value leaked or a signal was rebound that the occurrence
+        // names otherwise (an absolute name, F-BF-R5-01).
+        const bool class_entry = !verify_class_context.empty();
+        const auto verdict = vhdl_replay_difference(*verify_class_replay, *lowered);
+        if (verdict.difference) {
+            std::fprintf(stderr,
+                "vhdl %s template replay of '%s': %zu operations, fresh %zu; "
+                "first difference at %zu (%s)\n",
+                class_entry ? "class" : "process", lowered->name.c_str(),
+                verify_class_replay->operations.size(), lowered->operations.size(),
+                *verdict.difference, verdict.what);
+            semantic::lookup_mismatch(class_entry
+                    ? "vhdl class template replay" : "vhdl process template replay");
         }
-        // This occurrence keeps its own lowering; the entry stays as is.
-        return lowered;
+        if (class_entry) {
+            ++(verdict.verified ? vhdl_class_replays_ : vhdl_class_unverified_);
+        } else {
+            ++(verdict.verified ? vhdl_replay_verified_ : vhdl_replay_unverified_);
+        }
+        // Verify mode runs what a default run runs, the replay: the fresh
+        // lowering only checks it. What that lowering made that a replay
+        // does not (signals, generated processes) is a difference and is
+        // dropped, and the invocation identity continues where the replay
+        // leaves it.
+        if (design_.signals_.size() != verify_signals_before
+            || lowerer.generated_process_count() != verify_generated_before
+            || lowerer.next_hir_callable_invocation_identity()
+                != verify_replay_invocation_after) {
+            std::fprintf(stderr,
+                "vhdl template replay of '%s': the fresh lowering made %zu "
+                "signals and %zu generated processes, invocation %u (replay "
+                "%u)\n",
+                lowered->name.c_str(),
+                design_.signals_.size() - verify_signals_before,
+                lowerer.generated_process_count() - verify_generated_before,
+                lowerer.next_hir_callable_invocation_identity(),
+                verify_replay_invocation_after);
+            semantic::lookup_mismatch("vhdl template replay side effects");
+        }
+        lowerer.discard_generated_processes_from(verify_generated_before);
+        lowerer.reset_hir_callable_invocation_identity(
+            verify_replay_invocation_after);
+        return VhdlProcessOccurrence { std::move(verify_replay_common),
+            std::move(*verify_class_replay) };
     }
     const auto invocation_after =
         lowerer.next_hir_callable_invocation_identity();
