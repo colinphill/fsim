@@ -15981,6 +15981,22 @@ void Lowerer::end_hir_effective_vhdl_subtype_cache_scope() const noexcept
                       << '\n';
         }
         if (profile_expression_resolution_cache()
+            && (hir_vhdl_width_cache_hits_ != 0U
+                || !hir_vhdl_width_null_keys_.empty())) {
+            std::size_t null_queries { };
+            for (const auto& [key, count] : hir_vhdl_width_null_keys_) {
+                (void)key;
+                null_queries += count;
+            }
+            std::cerr << "fsim-profile: hir-vhdl-width-cache"
+                      << " hits=" << hir_vhdl_width_cache_hits_
+                      << " valued_misses=" << hir_vhdl_width_valued_misses_
+                      << " unkeyed=" << hir_vhdl_width_unkeyed_
+                      << " null_queries=" << null_queries
+                      << " null_keys=" << hir_vhdl_width_null_keys_.size()
+                      << '\n';
+        }
+        if (profile_expression_resolution_cache()
             && (hir_effective_vhdl_subtype_cache_hits_ != 0U
                 || hir_effective_vhdl_subtype_cache_misses_ != 0U)) {
             std::cerr << "fsim-profile: hir-effective-vhdl-subtype-cache"

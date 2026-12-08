@@ -1395,9 +1395,19 @@ private:
         semantic::ScopeId process_scope) const;
     // Advanced by clear_hir_vhdl_query_caches (see hir_unit_cache_epoch).
     mutable std::uint64_t hir_unit_cache_epoch_ { 1U };
-    mutable std::unordered_map<HirVhdlQueryKey, std::size_t,
+    // A query's width, or that it has none (a value whose bounds are known
+    // only at run time), for the cache scope.
+    mutable std::unordered_map<HirVhdlQueryKey, std::optional<std::size_t>,
         HirVhdlQueryKeyHash>
         hir_vhdl_width_cache_;
+    // FSIM_PROFILE_LOWERING: width queries by outcome; the keys of the
+    // queries without a static width, by how often each was asked.
+    mutable std::size_t hir_vhdl_width_cache_hits_ { };
+    mutable std::size_t hir_vhdl_width_valued_misses_ { };
+    mutable std::size_t hir_vhdl_width_unkeyed_ { };
+    mutable std::unordered_map<HirVhdlQueryKey, std::size_t,
+        HirVhdlQueryKeyHash>
+        hir_vhdl_width_null_keys_;
     mutable std::size_t hir_pure_integral_attempt_hits_ { };
     mutable std::size_t hir_pure_integral_attempt_misses_ { };
     mutable std::size_t hir_pure_integral_attempt_cap_drops_ { };
@@ -8808,7 +8818,8 @@ private:
             std::vector<HirVhdlExpressionSubtypeCacheEntry>>
             vhdl_expression_subtype;
         std::size_t vhdl_expression_subtype_entries { };
-        std::unordered_map<HirVhdlQueryKey, std::size_t, HirVhdlQueryKeyHash>
+        std::unordered_map<HirVhdlQueryKey, std::optional<std::size_t>,
+            HirVhdlQueryKeyHash>
             vhdl_width;
         std::unordered_map<HirVhdlQueryKey, HirVhdlShape, HirVhdlQueryKeyHash>
             vhdl_shape;

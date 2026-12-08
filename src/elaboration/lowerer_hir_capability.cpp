@@ -26950,18 +26950,50 @@ std::optional<std::size_t> Lowerer::hir_expression_width(
     if (key) {
         if (const auto found = hir_vhdl_width_cache_.find(*key);
             found != hir_vhdl_width_cache_.end()) {
+            ++hir_vhdl_width_cache_hits_;
+            // Verify mode: the kept answer is the one a fresh computation
+            // gives (a width, or none).
+            if (semantic::lookup_verify_enabled()
+                && compute_hir_expression_width(expression_id, process_scope,
+                       vhdl_array_context)
+                    != found->second) {
+                semantic::lookup_mismatch(
+                    "lowerer_hir_capability.cpp:hir_expression_width: "
+                    "cached width");
+            }
             return found->second;
         }
     }
     const auto fallback_calls = hir_boundary_fallback_calls_;
     auto result = compute_hir_expression_width(
         expression_id, process_scope, vhdl_array_context);
+    static const bool profile = [] {
+        const char* lowering = std::getenv("FSIM_PROFILE_LOWERING");
+        return lowering != nullptr ? std::string_view { lowering } != "0"
+                                   : std::getenv("FSIM_PROFILE_PHASES") != nullptr;
+    }();
+    if (profile) {
+        if (!key) {
+            ++hir_vhdl_width_unkeyed_;
+        } else if (result) {
+            ++hir_vhdl_width_valued_misses_;
+        } else {
+            ++hir_vhdl_width_null_keys_[*key];
+        }
+    }
+    // That a query has no static width is kept too (budget 0 asks the
+    // width of each run-time-shaped value again and again: cr_fc asked
+    // 102,308 such queries of 6,451 keys), except while a function-call
+    // proof is in progress: a call inside its own proof has no width by
+    // the recursion guard (hir_vhdl_function_shape_frames_), not by its
+    // subtype, which the key does not record.
     constexpr std::size_t maximum_entries { 1U << 18U };
-    if (key && result && hir_boundary_fallback_calls_ == fallback_calls
+    if (key && (result || hir_vhdl_function_shape_frames_.empty())
+        && hir_boundary_fallback_calls_ == fallback_calls
         && hir_vhdl_width_cache_.size() < maximum_entries
         && hir_vhdl_expression_subtype_cacheable()) {
         try {
-            hir_vhdl_width_cache_.emplace(std::move(*key), *result);
+            hir_vhdl_width_cache_.emplace(std::move(*key), result);
         } catch (const std::bad_alloc&) {
         }
     }
