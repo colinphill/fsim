@@ -1,35 +1,35 @@
 #c top.g[0].u top.g[0].u
-#c   type=1 line=15 assigns=top.g[0].u.acc
-#c   type=1 line=16 assigns=top.g[0].u.events
-#c   type=1 line=17 assigns=top.g[0].u.q
+#c   type=1 line=15 module=top.g[0].u assigns=top.g[0].u.acc
+#c   type=1 line=16 module=top.g[0].u assigns=top.g[0].u.events
+#c   type=1 line=17 module=top.g[0].u assigns=top.g[0].u.q
 #c top.g[1].u top.g[1].u
-#c   type=1 line=15 assigns=top.g[1].u.acc
-#c   type=1 line=16 assigns=top.g[1].u.events
-#c   type=1 line=17 assigns=top.g[1].u.q
+#c   type=1 line=15 module=top.g[1].u assigns=top.g[1].u.acc
+#c   type=1 line=16 module=top.g[1].u assigns=top.g[1].u.events
+#c   type=1 line=17 module=top.g[1].u assigns=top.g[1].u.q
 #c top.g[2].u top.g[2].u
-#c   type=1 line=15 assigns=top.g[2].u.acc
-#c   type=1 line=16 assigns=top.g[2].u.events
-#c   type=1 line=17 assigns=top.g[2].u.q
+#c   type=1 line=15 module=top.g[2].u assigns=top.g[2].u.acc
+#c   type=1 line=16 module=top.g[2].u assigns=top.g[2].u.events
+#c   type=1 line=17 module=top.g[2].u assigns=top.g[2].u.q
 #c top.g[3].u top.g[3].u
-#c   type=1 line=15 assigns=top.g[3].u.acc
-#c   type=1 line=16 assigns=top.g[3].u.events
-#c   type=1 line=17 assigns=top.g[3].u.q
+#c   type=1 line=15 module=top.g[3].u assigns=top.g[3].u.acc
+#c   type=1 line=16 module=top.g[3].u assigns=top.g[3].u.events
+#c   type=1 line=17 module=top.g[3].u assigns=top.g[3].u.q
 #c top.h[0].u top.h[0].u
-#c   type=1 line=15 assigns=top.h[0].u.acc
-#c   type=1 line=16 assigns=top.h[0].u.events
-#c   type=1 line=17 assigns=top.h[0].u.q
+#c   type=1 line=15 module=top.h[0].u assigns=top.h[0].u.acc
+#c   type=1 line=16 module=top.h[0].u assigns=top.h[0].u.events
+#c   type=1 line=17 module=top.h[0].u assigns=top.h[0].u.q
 #c top.h[1].u top.h[1].u
-#c   type=1 line=15 assigns=top.h[1].u.acc
-#c   type=1 line=16 assigns=top.h[1].u.events
-#c   type=1 line=17 assigns=top.h[1].u.q
+#c   type=1 line=15 module=top.h[1].u assigns=top.h[1].u.acc
+#c   type=1 line=16 module=top.h[1].u assigns=top.h[1].u.events
+#c   type=1 line=17 module=top.h[1].u assigns=top.h[1].u.q
 #c top.h[2].u top.h[2].u
-#c   type=1 line=15 assigns=top.h[2].u.acc
-#c   type=1 line=16 assigns=top.h[2].u.events
-#c   type=1 line=17 assigns=top.h[2].u.q
+#c   type=1 line=15 module=top.h[2].u assigns=top.h[2].u.acc
+#c   type=1 line=16 module=top.h[2].u assigns=top.h[2].u.events
+#c   type=1 line=17 module=top.h[2].u assigns=top.h[2].u.q
 #c top.h[3].u top.h[3].u
-#c   type=1 line=15 assigns=top.h[3].u.acc
-#c   type=1 line=16 assigns=top.h[3].u.events
-#c   type=1 line=17 assigns=top.h[3].u.q
+#c   type=1 line=15 module=top.h[3].u assigns=top.h[3].u.acc
+#c   type=1 line=16 module=top.h[3].u assigns=top.h[3].u.events
+#c   type=1 line=17 module=top.h[3].u assigns=top.h[3].u.q
 #c 5000 change top.g[2].u.acc=00000100
 #c 15000 change top.g[2].u.acc=00001000
 #c 25000 change top.g[2].u.acc=00001100

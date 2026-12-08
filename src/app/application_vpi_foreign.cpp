@@ -18142,6 +18142,18 @@ private:
                     }
                 }
             }
+            // A process belongs to the module instance it is declared in,
+            // through any generate scopes (IEEE 1800-2023 37.63).
+            if (type == vpiModule) {
+                const auto kind = statement_model_->type(*serial);
+                if (kind == vpiAlways || kind == vpiInitial
+                    || kind == vpiFinal) {
+                    const auto scope = statement_model_->relation(
+                        *serial, vpiScope).value_or(0U);
+                    return succeed(
+                        result, scope != 0U ? enclosing_module(scope) : 0U);
+                }
+            }
             return succeed(result,
                 statement_model_->relation(*serial, type).value_or(0U));
         }

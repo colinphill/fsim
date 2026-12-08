@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // VPI over module instances whose processes share one body (REPLAN R5 S6):
-// each instance's processes (iterated from it) have statements naming its own
+// each instance's processes (iterated from it) belong to it (vpiModule, 37.63)
+// and have statements naming its own
 // objects (IEEE 1800-2023 37.10, 37.13), a value change callback on one
 // instance's variable sees that variable only (38.36.1), and each instance's
 // variables read their own values (38.15). Lines starting with "#c " form the
@@ -108,9 +109,9 @@ static PLI_INT32 start(p_cb_data data)
             printf("#c %s %s\n", name, full_name(instance));
             processes = instance != NULL ? vpi_iterate(vpiProcess, instance) : NULL;
             while (processes != NULL && (process = vpi_scan(processes)) != NULL) {
-                printf("#c   type=%d line=%d assigns=%s\n",
+                printf("#c   type=%d line=%d module=%s assigns=%s\n",
                     (int)vpi_get(vpiType, process), (int)vpi_get(vpiLineNo, process),
-                    assigned(process));
+                    full_name(vpi_handle(vpiModule, process)), assigned(process));
             }
         }
     }
