@@ -7,7 +7,10 @@
 const fsim::systemc::SystemCEntriesV1* fsim_systemc_entries_v1()
 {
     using namespace fsim::systemc;
-    static constexpr SystemCEntriesV1 entries {
+    // Not constexpr: on Windows fsim_scv_compatibility_identity is
+    // __declspec(dllimport) (FSIM_SCV_API), and the address of an imported
+    // function is read from the import table at load, not a constant.
+    static const SystemCEntriesV1 entries {
         &HierarchyRegistry::load,
         &plan_plugin_compile,
         &compile_plugin,
