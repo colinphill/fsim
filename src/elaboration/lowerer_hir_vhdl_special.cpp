@@ -129,15 +129,24 @@ frontend::VhdlSimulatorApi vhdl_environment_declared_type_api(
             ? callee.callable->return_type->type_mark.target
             : semantic::TypeId { };
     };
-    semantic::TypeId pointer;
-    for (const auto id : unit->declarations) {
-        const auto item = specialization.find_declaration(id);
-        if (item && item->vhdl != nullptr
-            && semantic::vhdl_native_is(*item->vhdl,
-                semantic::VhdlNativePackage::std_env, Name::get_call_path)) {
-            pointer = return_type(*item->vhdl);
+    // The package's native STD.ENV declarations of `name`, from the design's
+    // native index (table order, so in declaration order), not a walk of
+    // every declaration of the package: the types are only STD.ENV's.
+    const auto& design = specialization.design();
+    const auto natives = [&](const Name name, const auto& visit) {
+        for (const auto id : semantic::vhdl_native_declarations(
+                 design, semantic::VhdlNativePackage::std_env, name)) {
+            const auto item = specialization.find_declaration(id);
+            if (item && item->vhdl != nullptr
+                && design.vhdl_scope_unit(item->vhdl->scope) == unit) {
+                visit(*item->vhdl);
+            }
         }
-    }
+    };
+    semantic::TypeId pointer;
+    natives(Name::get_call_path, [&](const semantic::vhdl::Declaration& item) {
+        pointer = return_type(item);
+    });
     if (pointer.valid() && pointer == target) {
         return Api::call_path_vector_ptr;
     }
@@ -149,17 +158,25 @@ frontend::VhdlSimulatorApi vhdl_environment_declared_type_api(
             return Api::call_path_vector;
         }
     }
-    for (const auto id : unit->declarations) {
-        const auto item = specialization.find_declaration(id);
-        const auto* entry = item && item->vhdl != nullptr
-            ? semantic::vhdl_native_of(*item->vhdl)
-            : nullptr;
-        if (entry == nullptr
-            || entry->package_id != semantic::VhdlNativePackage::std_env
-            || !item->vhdl->callable) {
-            continue;
-        }
-        const auto& callee = *item->vhdl;
+    // The natives that take or return a STD.ENV type, merged back into
+    // declaration order (the first that names `target` decides).
+    std::vector<std::pair<std::uint32_t, const semantic::vhdl::Declaration*>>
+        callees;
+    for (const auto name : { Name::dir_close, Name::dir_open,
+             Name::dir_createdir, Name::dir_deletedir, Name::dir_deletefile,
+             Name::to_string }) {
+        natives(name, [&](const semantic::vhdl::Declaration& item) {
+            if (item.callable) {
+                callees.emplace_back(item.id.value(), &item);
+            }
+        });
+    }
+    std::ranges::sort(callees, { },
+        &std::pair<std::uint32_t, const semantic::vhdl::Declaration*>::first);
+    for (const auto& [position, declaration] : callees) {
+        static_cast<void>(position);
+        const auto& callee = *declaration;
+        const auto* entry = semantic::vhdl_native_of(callee);
         switch (entry->name) {
         case Name::dir_close:
             if (formal_type(callee, 0U) == target) {
