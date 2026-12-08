@@ -761,6 +761,14 @@ struct Interpreter::Impl : SchedulerBatchTask {
         void inherit_driver_owner_program(
             const ProcessColdState& model, ProcessId model_id, ProcessId owner_id);
         [[nodiscard]] ProcessProgramView program() const noexcept;
+        // The operations program() names, without building the view: an
+        // invoked subprogram program's own (gate BF P1), read once per
+        // hosted step.
+        [[nodiscard]] const OperationList& program_operations() const
+        {
+            return invoked_program != nullptr ? invoked_program->operations
+                                              : program().operations();
+        }
         [[nodiscard]] const Process& public_program() const;
     };
 

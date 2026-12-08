@@ -2448,7 +2448,7 @@ std::uint32_t Interpreter::Impl::hosted_step(ProcessState& process,
     const InstructionIndex instruction)
 {
     const auto& operation
-        = std::as_const(process.program().operations())[instruction];
+        = process.cold().program_operations()[instruction];
     const bool boundary
         = execute_operation(process, instruction, operation_get<Op>(operation));
     if (!debug_local_hooked.empty()) [[unlikely]] {

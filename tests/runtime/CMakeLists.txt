@@ -3291,6 +3291,29 @@ fsim_add_foreign_conformance_test(
   vhpi-empty-generate vhpi foreign_vhpi_empty_generate.vhd
   foreign_vhpi_empty_generate.expected ""
   fsim_foreign_vhpi_empty_generate_plugin)
+# VHPI and VPI over instances whose processes share one body: each instance's
+# processes, names and values are its own (REPLAN R5 S6; IEEE 1076-2019 19.4.2,
+# 19.7, 21.3; IEEE 1800-2023 37.10, 38.15, 38.36.1).
+add_library(fsim_foreign_vhpi_shared_bodies_plugin SHARED
+  foreign_vhpi_shared_bodies_plugin.c)
+fsim_configure_library(fsim_foreign_vhpi_shared_bodies_plugin)
+target_link_libraries(fsim_foreign_vhpi_shared_bodies_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vhpi_shared_bodies_plugin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vhpi-shared-bodies vhpi foreign_vhpi_shared_bodies.vhd
+  foreign_vhpi_shared_bodies.expected ""
+  fsim_foreign_vhpi_shared_bodies_plugin)
+add_library(fsim_foreign_vpi_shared_bodies_plugin SHARED
+  foreign_vpi_shared_bodies_plugin.c)
+fsim_configure_library(fsim_foreign_vpi_shared_bodies_plugin)
+target_link_libraries(fsim_foreign_vpi_shared_bodies_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vpi_shared_bodies_plugin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vpi-shared-bodies vpi foreign_vpi_shared_bodies.sv
+  foreign_vpi_shared_bodies.expected ""
+  fsim_foreign_vpi_shared_bodies_plugin)
 # The bookkeeping behind 'LAST_VALUE adds no signal VHPI can list or name
 # (IEEE 1076-2019 16.2.4, 23.2).
 add_library(fsim_foreign_vhpi_history_hidden_plugin SHARED

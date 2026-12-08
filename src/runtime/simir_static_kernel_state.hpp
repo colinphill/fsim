@@ -4170,6 +4170,11 @@ private:
     std::vector<std::unique_ptr<OperationTier>> hosted_tier_store_;
     std::unordered_map<std::uint64_t, std::vector<OperationTier*>>
         hosted_tiers_by_content_;
+    /// The tier of each design subprogram program (gate BF P1) by its id,
+    /// shared by every process that runs it: a process's own slot holds one
+    /// list, and a process that alternates between programs found its tier
+    /// again only by rebuilding and hashing the step code.
+    std::vector<OperationTier*> hosted_subprogram_tiers_;
     [[nodiscard]] OperationTier& hosted_tier_slot(const OperationList& operations);
     [[nodiscard]] OperationTier* hosted_tier(ProcessState& process,
         const OperationList& operations);

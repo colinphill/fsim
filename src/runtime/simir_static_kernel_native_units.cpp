@@ -758,13 +758,26 @@ Interpreter::Impl::StaticKernel::hosted_tier(ProcessState& process,
         && cold.hosted_tier_size == operations.size()) {
         return static_cast<OperationTier*>(const_cast<void*>(cold.hosted_tier));
     }
-    auto& tier = hosted_tier_slot(operations);
-    if (tier.entry == nullptr) {
+    // A design subprogram program the process runs (its list is the
+    // program's own): its tier by the program's id.
+    const auto* const invoked = cold.invoked_program;
+    const auto subprogram = invoked != nullptr && &invoked->operations == &operations
+        ? invoked->subprogram : std::nullopt;
+    OperationTier* shared = subprogram && *subprogram < hosted_subprogram_tiers_.size()
+        ? hosted_subprogram_tiers_[*subprogram] : nullptr;
+    auto& tier = shared != nullptr ? *shared : hosted_tier_slot(operations);
+    if (tier.entry == nullptr && shared == nullptr) {
         const std::array batch { operation_template(tier) };
         const auto entries = codegen_->compile(batch, native_helpers_);
         if (!entries.empty()) {
             tier.entry = entries.front();
         }
+    }
+    if (subprogram && shared == nullptr) {
+        if (*subprogram >= hosted_subprogram_tiers_.size()) {
+            hosted_subprogram_tiers_.resize(static_cast<std::size_t>(*subprogram) + 1U);
+        }
+        hosted_subprogram_tiers_[*subprogram] = &tier;
     }
     if (tier.entry == nullptr) {
         return nullptr;

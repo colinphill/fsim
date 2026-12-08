@@ -889,6 +889,7 @@ kernel.impl	shared_operation_tiers_	D	derived from the artifact or rebuilt after
 kernel.impl	operation_tiers_by_content_	D	derived from the artifact or rebuilt after restore
 kernel.impl	hosted_tier_store_	D	derived from the artifact or rebuilt after restore
 kernel.impl	hosted_tiers_by_content_	D	derived from the artifact or rebuilt after restore
+kernel.impl	hosted_subprogram_tiers_	D	derived from the artifact or rebuilt after restore
 kernel.impl	behavioral_boundary_helper_	D	derived from the artifact or rebuilt after restore
 kernel.impl	operation_tier_thread_	W	step scratch assigned or cleared before use in the same step; stale content is dead
 kernel.impl	operation_tier_steps_	W	step scratch assigned or cleared before use in the same step; stale content is dead

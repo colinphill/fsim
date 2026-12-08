@@ -3833,6 +3833,9 @@ tests/fixtures/foreign/foreign_vhpi_runtime.vhd
 tests/fixtures/foreign/foreign_vhpi_save_restart.expected
 tests/fixtures/foreign/foreign_vhpi_save_restart.expected.license
 tests/fixtures/foreign/foreign_vhpi_save_restart.vhd
+tests/fixtures/foreign/foreign_vhpi_shared_bodies.expected
+tests/fixtures/foreign/foreign_vhpi_shared_bodies.expected.license
+tests/fixtures/foreign/foreign_vhpi_shared_bodies.vhd
 tests/fixtures/foreign/foreign_vhpi_shared_variable.expected
 tests/fixtures/foreign/foreign_vhpi_shared_variable.expected.license
 tests/fixtures/foreign/foreign_vhpi_shared_variable.vhd
@@ -4166,6 +4169,9 @@ tests/fixtures/foreign/foreign_vpi_sdf_port_bits.expected
 tests/fixtures/foreign/foreign_vpi_sdf_port_bits.expected.license
 tests/fixtures/foreign/foreign_vpi_sdf_port_bits.sdf
 tests/fixtures/foreign/foreign_vpi_sdf_port_bits.sv
+tests/fixtures/foreign/foreign_vpi_shared_bodies.expected
+tests/fixtures/foreign/foreign_vpi_shared_bodies.expected.license
+tests/fixtures/foreign/foreign_vpi_shared_bodies.sv
 tests/fixtures/foreign/foreign_vpi_start_work.expected
 tests/fixtures/foreign/foreign_vpi_start_work.expected.license
 tests/fixtures/foreign/foreign_vpi_start_work.sv
@@ -5823,6 +5829,7 @@ tests/runtime/foreign_vhpi_runtime_plugin.c
 tests/runtime/foreign_vhpi_save_restart_plugin.c
 tests/runtime/foreign_vhpi_save_session_plugin.c
 tests/runtime/foreign_vhpi_save_variable_plugin.c
+tests/runtime/foreign_vhpi_shared_bodies_plugin.c
 tests/runtime/foreign_vhpi_shared_variable_live_plugin.c
 tests/runtime/foreign_vhpi_shared_variable_plugin.c
 tests/runtime/foreign_vhpi_stable_mixed_plugin.c
@@ -5922,6 +5929,7 @@ tests/runtime/foreign_vpi_save_write_plugin.c
 tests/runtime/foreign_vpi_scheduled_plugin.c
 tests/runtime/foreign_vpi_sdf_delays_plugin.c
 tests/runtime/foreign_vpi_sdf_port_bits_plugin.c
+tests/runtime/foreign_vpi_shared_bodies_plugin.c
 tests/runtime/foreign_vpi_start_work_plugin.c
 tests/runtime/foreign_vpi_statement_labels_plugin.c
 tests/runtime/foreign_vpi_statements_plugin.c

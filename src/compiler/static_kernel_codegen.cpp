@@ -45,6 +45,7 @@
 #include <sstream>
 #include <chrono>
 #include <functional>
+#include <queue>
 #include <unistd.h>
 #include <cstddef>
 #include <cstdlib>
@@ -23373,18 +23374,21 @@ private:
     /// a thread's setup is worth stays with another.
     [[nodiscard]] std::vector<std::vector<std::size_t>> split_group(
         std::span<const StaticKernelTemplate> templates,
-        const std::vector<std::size_t>& group, const std::uint8_t tier,
-        const std::size_t jobs) const
+        const std::vector<std::size_t>& group, const std::uint8_t tier) const
     {
+        // Compilation units of a bounded size (REPLAN R5 S6,
+        // F-BF-AOT-MEMORY): one program, or programs of about `unit`
+        // instructions together, so the memory of one LLVM build does not
+        // grow with the design; compile_group builds at most `jobs` at once.
         // The optimizing backend costs about twenty times as much per
         // instruction as the fast one.
-        const std::size_t minimum_chunk = tier == 2U ? 256U : 4096U;
+        const std::size_t unit = tier == 2U ? 256U : 4096U;
         std::size_t total = 0U;
         for (const auto index : group) {
             total += templates[index].body->code.size();
         }
-        const auto count = std::min({ jobs, group.size(),
-            std::max<std::size_t>(1U, total / minimum_chunk) });
+        const auto count = std::min(group.size(),
+            std::max<std::size_t>(1U, (total + unit - 1U) / unit));
         if (count <= 1U) {
             return { group };
         }
@@ -23392,13 +23396,18 @@ private:
         std::ranges::stable_sort(order, [&](const std::size_t left, const std::size_t right) {
             return templates[left].body->code.size() > templates[right].body->code.size();
         });
+        // Largest first into the lightest unit (a heap of (load, unit)).
         std::vector<std::vector<std::size_t>> chunks(count);
-        std::vector<std::size_t> load(count, 0U);
+        using Load = std::pair<std::size_t, std::size_t>;
+        std::priority_queue<Load, std::vector<Load>, std::greater<>> lightest;
+        for (std::size_t chunk = 0U; chunk < count; ++chunk) {
+            lightest.emplace(0U, chunk);
+        }
         for (const auto index : order) {
-            const auto lightest = static_cast<std::size_t>(
-                std::ranges::min_element(load) - load.begin());
-            chunks[lightest].push_back(index);
-            load[lightest] += templates[index].body->code.size();
+            auto [load, chunk] = lightest.top();
+            lightest.pop();
+            chunks[chunk].push_back(index);
+            lightest.emplace(load + templates[index].body->code.size(), chunk);
         }
         for (auto& chunk : chunks) {
             std::ranges::sort(chunk);
@@ -23426,7 +23435,7 @@ private:
             // The index of an ahead-of-time build has no code for these.
             cache_misses_.fetch_add(group.size(), std::memory_order_relaxed);
         }
-        const auto chunks = split_group(templates, group, tier, jobs);
+        const auto chunks = split_group(templates, group, tier);
         if (chunks.size() == 1U) {
             auto built = build_module(jit.getDataLayout(), templates, keys, group, tier, 0U);
             if (auto error = jit.addIRModule(llvm::orc::ThreadSafeModule(
@@ -23449,16 +23458,21 @@ private:
             std::atomic_size_t next { 0U };
             const auto layout = jit.getDataLayout();
             const auto work = [&] {
+                // One target machine per worker, for every unit it compiles.
+                std::unique_ptr<llvm::TargetMachine> target;
                 for (auto chunk = next.fetch_add(1U); chunk < chunks.size();
                      chunk = next.fetch_add(1U)) {
                     try {
                         auto built = build_module(
                             layout, templates, keys, chunks[chunk], tier, chunk);
-                        auto target = target_builder(machine).createTargetMachine();
-                        if (!target) {
-                            throw std::runtime_error(error_text(target.takeError()));
+                        if (target == nullptr) {
+                            auto created = target_builder(machine).createTargetMachine();
+                            if (!created) {
+                                throw std::runtime_error(error_text(created.takeError()));
+                            }
+                            target = std::move(*created);
                         }
-                        llvm::orc::SimpleCompiler compiler(**target);
+                        llvm::orc::SimpleCompiler compiler(*target);
                         auto object = compiler(*built.module);
                         if (!object) {
                             throw std::runtime_error(error_text(object.takeError()));
@@ -23471,7 +23485,8 @@ private:
             };
             {
                 std::vector<std::jthread> workers;
-                for (std::size_t worker = 1U; worker < chunks.size(); ++worker) {
+                const auto threads = std::min(chunks.size(), std::max<std::size_t>(jobs, 1U));
+                for (std::size_t worker = 1U; worker < threads; ++worker) {
                     workers.emplace_back(work);
                 }
                 work();
