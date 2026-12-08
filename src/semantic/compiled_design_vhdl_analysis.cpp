@@ -5316,6 +5316,37 @@ private:
             return;
         }
         const auto& mark = *written_at.name;
+        // 6.3: a mark analysis resolved to a named entity that has no
+        // declaration and is no type (a library, a design unit, STD.STANDARD
+        // itself, a label or generate parameter, an enclosing construct:
+        // `natural` in entity `natural` names the entity, 12.3) denotes no
+        // type; a member of a served package of STD may be one. A mark that
+        // is only an enclosing construct's name is unanalyzed with its
+        // construct recorded (`blk.t` is analyzed as `t`).
+        bool no_type = false;
+        switch (mark.entity) {
+        case vhdl::NameEntity::library:
+        case vhdl::NameEntity::library_unit:
+        case vhdl::NameEntity::standard_package:
+        case vhdl::NameEntity::undeclared:
+        case vhdl::NameEntity::construct:
+            no_type = true;
+            break;
+        case vhdl::NameEntity::none:
+            no_type = !mark.analyzed && mark.construct_parts != 0U;
+            break;
+        case vhdl::NameEntity::served:
+            break;
+        }
+        if (no_type) {
+            if (!indication->predefined_attribute) {
+                error("FSIM-VHDL-NAME-006",
+                    "type mark '" + std::string { mark.text() }
+                        + "' denotes neither a type nor a subtype (IEEE 1076-2019 6.3)",
+                    mark.source);
+            }
+            return;
+        }
         if (!mark.analyzed || mark.selected_parts != 0U) {
             return;
         }

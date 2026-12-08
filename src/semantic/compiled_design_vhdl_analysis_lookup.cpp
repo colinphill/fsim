@@ -833,7 +833,10 @@ void collect(const Regions& regions, const support::SymbolId designator,
         // architecture body's scope is the body; a primary unit's encloses
         // its secondary units), so it hides a potentially visible
         // declaration of the same designator (`attribute foo of foo :
-        // architecture` in architecture foo names no attribute foo).
+        // architecture` in architecture foo names no attribute foo). A
+        // declaration of the compiler-served STD.STANDARD is hidden the
+        // same way: in entity `ns`, `ns` is the entity, not the unit of
+        // TIME (`wait for 1 ns` is an error; nvc and xsim agree).
         const bool own_unit_name = from != nullptr
             && (unit_name_symbol(from->name, from->extended_name) == designator
                 || (!from->primary_name.empty()
@@ -842,8 +845,25 @@ void collect(const Regions& regions, const support::SymbolId designator,
                     && unit_name_symbol(from->primary_name,
                            from->extended_primary_name)
                         == designator));
+        // The unit itself, or the primary unit of a secondary one (the
+        // units of that name in its library: one per edition), made
+        // visible by `use work.all;` is the same named entity, not a
+        // homograph of its name.
+        const auto denotes_own_unit = [&](const Potential& hit) {
+            if (hit.declaration != nullptr || hit.standard || hit.served
+                || hit.undeclared || hit.standard_package
+                || hit.served_package.valid() || !hit.unit.valid()) {
+                return false;
+            }
+            if (hit.unit == from->id) {
+                return true;
+            }
+            const auto primaries = regions.primary_units(
+                support::vhdl_symbol(from->library), designator, from);
+            return std::ranges::find(primaries, hit.unit) != primaries.end();
+        };
         for (const auto& hit : hits) {
-            if (own_unit_name && hit.declaration != nullptr) {
+            if (own_unit_name && !denotes_own_unit(hit)) {
                 continue;
             }
             // A directly visible declaration hides a potentially visible
@@ -1132,7 +1152,19 @@ Resolution Lookup::member(const Denotation& prefix,
         const auto* const architecture = prefix.kind == Denotation::Kind::region && scope
             ? corresponding_architecture(*scope, from)
             : nullptr;
-        for (const auto* const searched : { region, architecture }) {
+        // 12.1 d): a package declaration and its body are one declarative
+        // region; the body's own name (8.3, `p.k` in the body of p) selects
+        // the declarations of both. The body's region encloses in the
+        // declaration's.
+        const Region* package_declaration = nullptr;
+        if (prefix.kind == Denotation::Kind::region && scope && region->enclosing) {
+            if (const auto* const unit = regions_.unit_of(*scope); unit != nullptr
+                && unit->kind == vhdl::UnitKind::package && !unit->primary_name.empty()
+                && unit->scope == *scope) {
+                package_declaration = regions_.find(*region->enclosing);
+            }
+        }
+        for (const auto* const searched : { region, architecture, package_declaration }) {
             if (searched == nullptr) {
                 continue;
             }
