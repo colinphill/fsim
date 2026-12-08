@@ -37597,8 +37597,19 @@ Lowerer::hir_vhdl_unspecified_inference_failure(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    return VhdlUnspecifiedInferenceScanner { *specialized_hir_unit_ }
+    auto& memo = vhdl_unspecified_inference_memo(*specialized_hir_unit_);
+    {
+        const std::scoped_lock lock { memo.mutex };
+        if (const auto found = memo.processes.find(process.value());
+            found != memo.processes.end()) {
+            return found->second;
+        }
+    }
+    auto failure = VhdlUnspecifiedInferenceScanner { *specialized_hir_unit_ }
         .scan(process);
+    const std::scoped_lock lock { memo.mutex };
+    memo.processes.try_emplace(process.value(), failure);
+    return failure;
 }
 
 std::optional<semantic::SourceSpanId>
@@ -37608,8 +37619,19 @@ Lowerer::hir_vhdl_unspecified_inference_failure(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    return VhdlUnspecifiedInferenceScanner { *specialized_hir_unit_ }
+    auto& memo = vhdl_unspecified_inference_memo(*specialized_hir_unit_);
+    {
+        const std::scoped_lock lock { memo.mutex };
+        if (const auto found = memo.statements.find(statement.value());
+            found != memo.statements.end()) {
+            return found->second;
+        }
+    }
+    auto failure = VhdlUnspecifiedInferenceScanner { *specialized_hir_unit_ }
         .scan(statement);
+    const std::scoped_lock lock { memo.mutex };
+    memo.statements.try_emplace(statement.value(), failure);
+    return failure;
 }
 
 std::optional<Lowerer::HirVhdlMinMaxShape> Lowerer::hir_vhdl_min_max_shape(

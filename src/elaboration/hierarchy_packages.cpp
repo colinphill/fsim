@@ -33751,6 +33751,10 @@ void HierarchyBuilder::share_vhdl_specialization_memos(
             compiled_vhdl_signal_type_memo(donor->unit, true);
             specialization_cache(specialization).vhdl_signal_types
                 = specialization_cache(donor->unit).vhdl_signal_types;
+            (void)vhdl_unspecified_inference_memo(donor->unit);
+            specialization_cache(specialization).vhdl_unspecified_inference
+                = specialization_cache(donor->unit)
+                      .vhdl_unspecified_inference;
             std::rotate(donors.begin(), donor, std::next(donor));
             return;
         }

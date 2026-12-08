@@ -123,6 +123,17 @@ struct SpecializationConstants {
         name_declarations;
 };
 
+/// Lowerer::hir_vhdl_unspecified_inference_failure results, by process and
+/// by concurrent statement: a property of the specialized HIR alone, so
+/// equal interface specializations share one (REPLAN R5 instance share).
+struct VhdlUnspecifiedInferenceMemo {
+    std::mutex mutex;
+    std::unordered_map<std::uint32_t, std::optional<semantic::SourceSpanId>>
+        processes;
+    std::unordered_map<std::uint32_t, std::optional<semantic::SourceSpanId>>
+        statements;
+};
+
 struct SpecializationCache {
     static constexpr std::uint32_t unassigned
         = std::numeric_limits<std::uint32_t>::max();
@@ -140,6 +151,8 @@ struct SpecializationCache {
     /// (hierarchy_packages.cpp, CompiledVhdlSignalTypeMemo); equal
     /// interface specializations share one.
     std::shared_ptr<void> vhdl_signal_types;
+    /// Shared by equal interface specializations, as vhdl_signal_types.
+    std::shared_ptr<VhdlUnspecifiedInferenceMemo> vhdl_unspecified_inference;
 };
 
 [[nodiscard]] inline SpecializationCache& specialization_cache(
@@ -153,6 +166,21 @@ struct SpecializationCache {
         cache = std::make_shared<SpecializationCache>();
     }
     return *static_cast<SpecializationCache*>(cache.get());
+}
+
+[[nodiscard]] inline VhdlUnspecifiedInferenceMemo&
+vhdl_unspecified_inference_memo(
+    const semantic::SpecializedHirUnit& specialization)
+{
+    auto& cache = specialization_cache(specialization);
+    semantic::detail::SharedCacheLock lock {
+        semantic::detail::shared_cache_creation_mutex()
+    };
+    if (!cache.vhdl_unspecified_inference) {
+        cache.vhdl_unspecified_inference
+            = std::make_shared<VhdlUnspecifiedInferenceMemo>();
+    }
+    return *cache.vhdl_unspecified_inference;
 }
 
 /// `parent` with other hierarchy identities (with_hierarchy_identities). The

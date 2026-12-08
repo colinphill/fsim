@@ -4092,9 +4092,20 @@ void HierarchyBuilder::canonicalize_process_operations(
     // representative; try it before building the grouping key.
     const auto remembered = representative_of_template_.find(common.get());
     if (remembered != representative_of_template_.end()
-        && remembered->second < design_.process_count()
-        && share(remembered->second)) {
-        return;
+        && remembered->second < design_.process_count()) {
+        // A replay of the template already holds the representative's body
+        // (remap_template_operations overrides operands, never the body):
+        // sharing it again would only unshare, compare and re-share it.
+        if (instance.operations.body_identity() != nullptr
+            && instance.operations.body_identity()
+                == design_.process_view(remembered->second)
+                       .operations()
+                       .body_identity()) {
+            return;
+        }
+        if (share(remembered->second)) {
+            return;
+        }
     }
 
     const ProcessProgramView process { *common, instance };
