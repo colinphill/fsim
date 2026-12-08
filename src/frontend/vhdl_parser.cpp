@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_conditional_analysis_internal.hpp"
+#include "parser_library.hpp"
 #include "vhdl_parser_internal.hpp"
 
 #include <algorithm>
@@ -12,8 +13,8 @@ ParseResult parse_vhdl(SourceText source, const VhdlStandard vhdl_standard)
     return parse_vhdl(std::move(source), vhdl_standard, { });
 }
 
-ParseResult parse_vhdl(SourceText source, const VhdlStandard vhdl_standard,
-    const VhdlConditionalIdentifiers& identifiers)
+ParseResult parser_library::parse_vhdl(SourceText source,
+    const VhdlStandard vhdl_standard, const VhdlConditionalIdentifiers& identifiers)
 {
     auto conditional = analyze_vhdl_conditionals(
         std::move(source), vhdl_standard, identifiers);
@@ -22,7 +23,7 @@ ParseResult parse_vhdl(SourceText source, const VhdlStandard vhdl_standard,
             return diagnostic.code == "FSIM-VHDL-CA-001"
                 || diagnostic.code == "FSIM-VHDL-PROTECT-001";
         });
-    auto lexed = lex(
+    auto lexed = parser_library::lex(
         std::move(conditional.source), Language::Vhdl2008, vhdl_standard);
     lexed.diagnostics.insert(lexed.diagnostics.begin(),
         std::make_move_iterator(conditional.diagnostics.begin()),

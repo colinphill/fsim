@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/token.hpp"
+#include "parser_library.hpp"
 #include "fsim/support/symbol.hpp"
 #include "string_case.hpp"
 
@@ -1024,7 +1025,7 @@ class Lexer {
 
 }  // namespace
 
-LexResult lex(
+LexResult parser_library::lex(
     SourceText source, Language language, const VhdlStandard vhdl_standard)
 {
     return Lexer(std::move(source), language, vhdl_standard).run();

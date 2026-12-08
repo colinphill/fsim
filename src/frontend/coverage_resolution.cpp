@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/coverage_resolution.hpp"
+#include "parser_library.hpp"
 #include "fsim/frontend/coverage_cross_inventory.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
 #include "fsim/frontend/coverage_options.hpp"
@@ -2129,7 +2130,7 @@ namespace {
 
 } // namespace
 
-bool resolve_systemverilog_covergroups(
+bool parser_library::resolve_systemverilog_covergroups(
     ParsedDesign& design,
     std::vector<Diagnostic>& diagnostics)
 {

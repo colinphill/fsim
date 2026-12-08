@@ -3580,35 +3580,3 @@ void Resolver::resolve_class(SystemVerilogClassDeclaration& declaration, Scope s
   }
 }
 } // namespace fsim::frontend::class_resolution_detail
-
-namespace fsim::frontend {
-
-support::ExpressionMarker systemverilog_container_method_marker(
-    const support::BuiltinMethod method) {
-  using Marker = support::ExpressionMarker;
-  using Method = support::BuiltinMethod;
-  switch (method) {
-  case Method::pop_front:
-    return Marker::sv_container_pop_front;
-  case Method::pop_back:
-    return Marker::sv_container_pop_back;
-  case Method::size:
-    return Marker::sv_container_size;
-  case Method::sum:
-    return Marker::sv_container_sum;
-  case Method::product:
-    return Marker::sv_container_product;
-  case Method::reduce_and:
-    return Marker::sv_container_and;
-  case Method::reduce_or:
-    return Marker::sv_container_or;
-  case Method::reduce_xor:
-    return Marker::sv_container_xor;
-  case Method::push_back:
-    return Marker::sv_container_push_back;
-  default:
-    return Marker::sv_container_method;
-  }
-}
-
-} // namespace fsim::frontend

@@ -557,9 +557,13 @@ function(fsim_configure_test target)
     target_link_libraries(
       ${target} PRIVATE fsim_common_test_support)
   endif()
-  # Tests call the elaborator directly; the application loads it on demand.
+  # Tests call the elaborator and the parsers directly; the application and
+  # the design model load them on demand.
   if(TARGET fsim_elaborator)
     target_link_libraries(${target} PRIVATE fsim_elaborator)
+  endif()
+  if(TARGET fsim_parser)
+    target_link_libraries(${target} PRIVATE fsim_parser)
   endif()
   # Several small, dependency-free tests intentionally use assert(). Keep
   # those assertions live in multi-config and Release test builds. A forced
@@ -750,31 +754,23 @@ target_link_libraries(fsim_semantic PRIVATE fsim_base fsim_boost_pfr_headers)
 # The generated native declaration enumerators (vhdl_native_names.hpp).
 target_include_directories(fsim_semantic PUBLIC "${FSIM_NATIVE_NAMES_INCLUDE_DIR}")
 
+# The design model of the front end (source names, coverage, SDF, scalar
+# constants, package members): every command loads it.
 set(
   FSIM_FRONTEND_SOURCES
   "${PROJECT_SOURCE_DIR}/src/frontend/common.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/parser_support.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution_core.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution_calls.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_resolution.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_inheritance.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/uvm_roles.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_cross_inventory.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_database_systemverilog.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_execution.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_limits.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_observation.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_options.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_persistence.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_resolution.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_percentage.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_point_identity.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_report.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_sampling.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_source_control.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_source_identity.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf_lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf21_adapter.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf30_adapter.cpp"
@@ -782,9 +778,31 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf_ir.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf_normalization.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/sdf_parser.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/verilog_preprocessor_support.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/systemverilog_scalar_folding.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/systemverilog_standard_package.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/verilog_udp.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_selection_support.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/parser_entries.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/systemverilog_package_members.cpp"
+)
+# The lexers, preprocessor, parsers and parse-time resolution: the design
+# model loads them (src/frontend/parser_entries.cpp) when a command first
+# reads source text.
+set(
+  FSIM_PARSER_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/frontend/parser_support.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution_core.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_expression_resolution_calls.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_resolution.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/class_inheritance.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/uvm_roles.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_database_systemverilog.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/coverage_resolution.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/lexer.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/parser.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_preprocessor.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/verilog_preprocessor_support.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_annex.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_standard_support.cpp"
@@ -821,9 +839,6 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_fork.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_units.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/verilog_parser_generate_names.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/systemverilog_scalar_folding.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/systemverilog_standard_package.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/verilog_udp.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_conditional_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_parser.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_parser_concurrent.cpp"
@@ -838,6 +853,7 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_psl_analysis.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_parser_statements.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/vhdl_parser_support.cpp"
+  "${PROJECT_SOURCE_DIR}/src/frontend/parser_entries_table.cpp"
 )
 add_library(
   fsim_frontend ${FSIM_SUBSYSTEM_LIBRARY_TYPE} ${FSIM_FRONTEND_SOURCES})
@@ -848,6 +864,17 @@ target_link_libraries(
   PUBLIC fsim_semantic fsim_base
   PRIVATE fsim_boost_pfr_headers
 )
+
+# The parsers, loaded from beside fsim_frontend on the first parse; tests
+# link them.
+add_library(fsim_parser ${FSIM_SUBSYSTEM_LIBRARY_TYPE} ${FSIM_PARSER_SOURCES})
+add_library(fsim::parser ALIAS fsim_parser)
+fsim_configure_subsystem_library(fsim_parser EXPORT_LIST)
+target_link_libraries(fsim_parser PUBLIC fsim_frontend)
+set_source_files_properties(
+  src/frontend/parser_entries.cpp
+  PROPERTIES COMPILE_DEFINITIONS
+    "FSIM_PARSER_MODULE=\"$<TARGET_FILE_NAME:fsim_parser>\"")
 
 add_library(
   fsim_runtime
@@ -1789,7 +1816,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     src/app/application_elaborator.cpp
     PROPERTIES COMPILE_DEFINITIONS
       "FSIM_ELABORATOR_MODULE=\"$<TARGET_FILE_NAME:fsim_elaborator>\"")
-  add_dependencies(fsim_application fsim_elaborator)
+  add_dependencies(fsim_application fsim_elaborator fsim_parser)
   if(FSIM_WITH_LLVM)
     # FSIM_HAS_LLVM changes the layout of types every application layer
     # shares, so it is PUBLIC on the lowest one.
@@ -2212,8 +2239,8 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
   # Subsystem libraries are runtime dependencies only: their import libraries
   # and development symlinks are not a public link surface.
   set(FSIM_SUBSYSTEM_TARGETS
-    fsim_base fsim_semantic fsim_frontend fsim_runtime fsim_elaboration
-    fsim_elaborator
+    fsim_base fsim_semantic fsim_frontend fsim_parser fsim_runtime
+    fsim_elaboration fsim_elaborator
     fsim_systemc)
   foreach(target IN ITEMS
       fsim_lowering fsim_simulation fsim_application fsim_tcl)

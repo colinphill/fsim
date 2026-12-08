@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/uvm_roles.hpp"
+#include "parser_library.hpp"
 
 #include <array>
 #include <map>
@@ -323,7 +324,7 @@ struct RoleInheritance {
 
 } // namespace
 
-void record_uvm_library_roles(DesignUnit& package)
+void parser_library::record_uvm_library_roles(DesignUnit& package)
 {
     package.uvm_role = UvmRole::member;
     package.uvm_declaration_roles.clear();

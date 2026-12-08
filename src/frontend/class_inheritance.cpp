@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/class_inheritance.hpp"
+#include "parser_library.hpp"
 #include "fsim/frontend/class_resolution.hpp"
 #include "fsim/support/stack_growth.hpp"
 
@@ -283,7 +284,7 @@ void collect_base_constructor_calls(
 
 }  // namespace
 
-bool validate_systemverilog_class_inheritance(
+bool parser_library::validate_systemverilog_class_inheritance(
     const ParsedDesign& design,
     std::vector<Diagnostic>& diagnostics) {
   const auto initial_diagnostic_count = diagnostics.size();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/parser.hpp"
+#include "parser_library.hpp"
 #include "fsim/frontend/preprocessor.hpp"
 #include "fsim/support/native_filesystem.hpp"
 
@@ -11,16 +12,16 @@
 
 namespace fsim::frontend {
 
-ParseResult parse(SourceText source, Language language,
+ParseResult parser_library::parse(SourceText source, Language language,
     VhdlStandard vhdl_standard)
 {
     switch (language) {
     case Language::Vhdl2008:
-        return parse_vhdl(std::move(source), vhdl_standard);
+        return frontend::parse_vhdl(std::move(source), vhdl_standard);
     case Language::Verilog2005:
-      return parse_verilog(std::move(source), false);
+      return frontend::parse_verilog(std::move(source), false);
     case Language::SystemVerilog2017:
-      return parse_verilog(std::move(source), true);
+      return frontend::parse_verilog(std::move(source), true);
     }
   return {};
 }

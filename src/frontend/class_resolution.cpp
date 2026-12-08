@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/class_resolution.hpp"
+#include "parser_library.hpp"
 #include "fsim/frontend/class_specialization_selection.hpp"
 
 #include "class_expression_resolution.hpp"
@@ -900,7 +901,7 @@ void resolve_unit_types(
 
 }  // namespace
 
-bool resolve_systemverilog_classes(
+bool parser_library::resolve_systemverilog_classes(
     ParsedDesign& design,
     std::vector<Diagnostic>& diagnostics) {
   const auto initial_diagnostic_count = diagnostics.size();
@@ -1242,55 +1243,6 @@ bool resolve_systemverilog_classes(
       [](const Diagnostic& diagnostic) {
         return diagnostic.severity == DiagnosticSeverity::Error;
       });
-}
-
-std::shared_ptr<const Type> systemverilog_class_scope_owner(
-    const Type& selection, const support::ScopedName& declaration_identity) {
-  auto owner = selection;
-  set_class_declaration(owner, declaration_identity);
-  return std::make_shared<const Type>(std::move(owner));
-}
-
-static Type class_specialization_type(
-    const SystemVerilogClassSelection& specialization,
-    const SourceSpan& span) {
-  Type result;
-  set_systemverilog_type_name(result, specialization.name);
-  set_named_type(result, support::scoped_name(specialization.name));
-  result.named_type_span = span;
-  result.systemverilog_class_name = specialization.name;
-  set_class_declaration(result, specialization.declaration_identity);
-  result.systemverilog_class_parameter_actuals
-      = systemverilog_class_specialization_actuals(specialization, span);
-  return result;
-}
-
-std::vector<SystemVerilogClassTypeActual>
-systemverilog_class_specialization_actuals(
-    const SystemVerilogClassSelection& specialization,
-    const SourceSpan& span) {
-  std::vector<SystemVerilogClassTypeActual> actuals;
-  for (const auto& actual : specialization.actuals) {
-    SystemVerilogClassTypeActual converted;
-    converted.name = actual.formal;
-    converted.span = span;
-    if (actual.type) {
-      converted.type_actual = std::make_shared<Type>(
-          class_specialization_type(*actual.type, span));
-    } else {
-      converted.value = { actual.literal_kind, actual.literal_text, {}, span };
-      converted.value.decoded_string = actual.decoded_string;
-    }
-    actuals.push_back(std::move(converted));
-  }
-  return actuals;
-}
-
-std::shared_ptr<const Type> systemverilog_class_specialization_owner(
-    const SystemVerilogClassSelection& specialization,
-    const SourceSpan& span) {
-  return std::make_shared<const Type>(
-      class_specialization_type(specialization, span));
 }
 
 }  // namespace fsim::frontend

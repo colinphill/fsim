@@ -2656,7 +2656,9 @@ LLVM-MinGW 20260616 targets; MSVC and clang-cl are retired as package
 targets, and building fsim itself with an MSVC-style compiler is no longer
 supported (configure refuses it, 2026-12-08): fsim's subsystems are shared
 libraries everywhere, and the v4 native code generator is a module loaded
-beside them on first use. The build tree's subsystem libraries export
+beside them on first use, as are the elaborator (libfsim_elaborator, when a
+command elaborates) and the lexers, preprocessor and parsers (libfsim_parser,
+loaded by the front end's design model on the first parse). The build tree's subsystem libraries export
 every symbol, for tests; every subsystem library and the code generator
 module (EXPORT_LIST) is installed and packaged as a shipped copy (same
 objects, built in `shipped/`) that exports only what the shipped binaries

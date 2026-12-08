@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/preprocessor.hpp"
+#include "parser_library.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -2456,7 +2457,7 @@ namespace {
 
 } // namespace
 
-PreprocessResult preprocess_verilog_file(
+PreprocessResult parser_library::preprocess_verilog_file(
     const std::filesystem::path& path,
     const Language language,
     const PreprocessorOptions& options)
@@ -2472,7 +2473,7 @@ PreprocessResult preprocess_verilog(
     return VerilogPreprocessor(language, options).run(std::move(source));
 }
 
-PreprocessCompilationUnitResult preprocess_verilog_compilation_unit(
+PreprocessCompilationUnitResult parser_library::preprocess_verilog_compilation_unit(
     const std::vector<std::filesystem::path>& paths,
     const Language language,
     const PreprocessorOptions& options)

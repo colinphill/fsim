@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/diagnostic.hpp"
+#include "fsim/frontend/parser.hpp"
 #include "fsim/frontend/source.hpp"
 
 #include <algorithm>
@@ -1069,6 +1070,15 @@ PackedRangeExpression flattened_packed_range_expression(
             span },
         Expression { ExpressionKind::IntegerLiteral, "0", { }, span }, span,
         std::nullopt };
+}
+
+// The VHDL edition that declares a STD.ENV simulator API (IEEE 1076-2008
+// 16.5; 1076-2019 16.5 adds the rest).
+VhdlStandard vhdl_simulator_api_standard(const VhdlSimulatorApi api) noexcept {
+  return api == VhdlSimulatorApi::stop || api == VhdlSimulatorApi::finish ||
+                 api == VhdlSimulatorApi::resolution_limit
+             ? VhdlStandard::Vhdl2008
+             : VhdlStandard::Vhdl2019;
 }
 
 } // namespace fsim::frontend

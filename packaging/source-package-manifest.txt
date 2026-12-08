@@ -1062,6 +1062,7 @@ src/frontend/class_expression_resolution_core.cpp
 src/frontend/class_expression_resolution_internal.hpp
 src/frontend/class_inheritance.cpp
 src/frontend/class_resolution.cpp
+src/frontend/class_selection_support.cpp
 src/frontend/common.cpp
 src/frontend/coverage_cross_inventory.cpp
 src/frontend/coverage_database_systemverilog.cpp
@@ -1081,6 +1082,9 @@ src/frontend/input_format.cpp
 src/frontend/lexer.cpp
 src/frontend/output_format.cpp
 src/frontend/parser.cpp
+src/frontend/parser_entries.cpp
+src/frontend/parser_entries_table.cpp
+src/frontend/parser_library.hpp
 src/frontend/parser_support.cpp
 src/frontend/parser_support.hpp
 src/frontend/sdf21_adapter.cpp
@@ -1091,6 +1095,7 @@ src/frontend/sdf_lexer.cpp
 src/frontend/sdf_normalization.cpp
 src/frontend/sdf_parser.cpp
 src/frontend/string_case.hpp
+src/frontend/systemverilog_package_members.cpp
 src/frontend/systemverilog_scalar_folding.cpp
 src/frontend/systemverilog_standard_package.cpp
 src/frontend/uvm_roles.cpp

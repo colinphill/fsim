@@ -8,8 +8,11 @@ endif()
 # Keeping this separate from fsim_frontend prevents fuzzer-only objects and
 # runtime requirements from leaking into normal executables. ASan and UBSan
 # remain exclusive to the scheduled local ten-batch sanitizer preset.
-add_library(fsim_frontend_fuzz_subject STATIC ${FSIM_FRONTEND_SOURCES})
+add_library(fsim_frontend_fuzz_subject STATIC
+  ${FSIM_FRONTEND_SOURCES} ${FSIM_PARSER_SOURCES})
 fsim_configure_library(fsim_frontend_fuzz_subject)
+# One static subject: the parser entries are linked, not loaded.
+target_compile_definitions(fsim_frontend_fuzz_subject PRIVATE FSIM_PARSER_STATIC=1)
 target_link_libraries(
   fsim_frontend_fuzz_subject
   PUBLIC fsim_semantic
