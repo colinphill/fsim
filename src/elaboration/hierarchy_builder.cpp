@@ -1497,6 +1497,75 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
                 design_.signal_info_[first], design_.signal_info_[second],
                 design_.signals_[first], design_.signals_[second]);
     };
+    // The owner unit's port and signal declarations of this occurrence and
+    // their signals (OwnerSignalDeclarations), built once per occurrence.
+    const auto owner_signals = [&]() -> OwnerSignalDeclarations& {
+        auto& owned = owner_signal_declarations_;
+        const auto occurrence = lowerer.occurrence();
+        if (occurrence && owned.occurrence == occurrence
+            && owned.unit == owner.id.value()) {
+            return owned;
+        }
+        owned.occurrence = occurrence;
+        owned.unit = owner.id.value();
+        owned.declarations.clear();
+        owned.shared.clear();
+        owned.ordered.clear();
+        owned.layouts_match.clear();
+        for (const auto declaration_id : owner.declarations) {
+            const auto declaration
+                = specialized.find_declaration(declaration_id);
+            if (!declaration || declaration->vhdl == nullptr
+                || (declaration->vhdl->form
+                        != semantic::vhdl::DeclarationForm::port
+                    && declaration->vhdl->form
+                        != semantic::vhdl::DeclarationForm::signal)) {
+                continue;
+            }
+            const auto signal
+                = lowerer.hir_concurrent_port_signal(declaration_id);
+            if (!signal) {
+                continue;
+            }
+            owned.ordered.emplace_back(declaration_id, *signal);
+            if (!owned.declarations.try_emplace(*signal, declaration_id)
+                     .second) {
+                owned.shared.insert(*signal);
+            }
+        }
+        if (!occurrence) {
+            // No identity to keep it under: this statement only.
+            owned.occurrence.reset();
+            owned.unit = std::numeric_limits<std::uint32_t>::max();
+        }
+        return owned;
+    };
+    // Whether this occurrence's owner signals have the layouts of those of
+    // the occurrence an entry was lowered in (owner_occurrence).
+    const auto owner_layouts_match
+        = [&](const std::optional<OccurrenceId> stored) {
+              const auto occurrence = lowerer.occurrence();
+              if (!stored || !occurrence) {
+                  return false;
+              }
+              if (*stored == *occurrence) {
+                  return true;
+              }
+              auto& owned = owner_signals();
+              const auto known = owned.layouts_match.find(stored->value());
+              if (known != owned.layouts_match.end()) {
+                  return known->second;
+              }
+              const auto found = owner_signal_layouts_.find(stored->value());
+              const bool match = found != owner_signal_layouts_.end()
+                  && std::ranges::equal(found->second, owned.ordered,
+                      [&](const auto& left, const auto& right) {
+                          return left.first == right.first
+                              && equivalent_binding(left.second, right.second);
+                      });
+              owned.layouts_match.emplace(stored->value(), match);
+              return match;
+          };
     // A statement that every iteration of its generate bodies lowers alike
     // shares one entry across the iterations.
     const bool iteration_invariant = vhdl_iteration_templates_enabled
@@ -1560,6 +1629,10 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             || cached.common == nullptr
             || cached.callable_invocation_before
                 != invocation_before) {
+            continue;
+        }
+        if (!owner_layouts_match(cached.owner_occurrence)) {
+            lookup_reason = Reason::lookup_formals;
             continue;
         }
         std::map<SignalId, SignalId> signal_remap;
@@ -1843,38 +1916,7 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         // the statement names (its operands, sensitivity and drivers); the
         // check below refuses an entry naming any other signal.
         if (exact) {
-            auto& owned = owner_signal_declarations_;
-            const auto occurrence = lowerer.occurrence();
-            if (!occurrence || owned.occurrence != occurrence
-                || owned.unit != owner.id.value()) {
-                owned.occurrence = occurrence;
-                owned.unit = owner.id.value();
-                owned.declarations.clear();
-                owned.shared.clear();
-                for (const auto declaration_id : owner.declarations) {
-                    const auto declaration
-                        = specialized.find_declaration(declaration_id);
-                    if (!declaration || declaration->vhdl == nullptr
-                        || (declaration->vhdl->form
-                                != semantic::vhdl::DeclarationForm::port
-                            && declaration->vhdl->form
-                                != semantic::vhdl::DeclarationForm::signal)) {
-                        continue;
-                    }
-                    const auto signal
-                        = lowerer.hir_concurrent_port_signal(declaration_id);
-                    if (signal
-                        && !owned.declarations.try_emplace(
-                               *signal, declaration_id).second) {
-                        owned.shared.insert(*signal);
-                    }
-                }
-                if (!occurrence) {
-                    // No identity to keep it under: this statement only.
-                    owned.occurrence.reset();
-                    owned.unit = std::numeric_limits<std::uint32_t>::max();
-                }
-            }
+            auto& owned = owner_signals();
             std::set<SignalId> named;
             const auto name = [&](SignalId& signal) {
                 named.insert(signal);
@@ -2028,8 +2070,14 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
         discriminator,
         std::vector<semantic::DeclarationId>(
             selected_generates.begin(), selected_generates.end()),
-        exact, iteration_invariant
+        exact, iteration_invariant, lowerer.occurrence()
     });
+    if (lowerer.occurrence()) {
+        const auto occurrence = lowerer.occurrence()->value();
+        if (!owner_signal_layouts_.contains(occurrence)) {
+            owner_signal_layouts_.emplace(occurrence, owner_signals().ordered);
+        }
+    }
     return VhdlProcessOccurrence {
         std::move(common), std::move(instance)
     };
@@ -2799,6 +2847,40 @@ bool HierarchyBuilder::remember_systemverilog_process_template(
     return true;
 }
 
+namespace {
+
+// A hash of fields ProcessProgramTemplate::matches compares: templates it
+// finds equal hash alike.
+[[nodiscard]] std::size_t process_template_match_hash(
+    const ProcessProgramView& process)
+{
+    std::size_t hash = std::hash<std::string> { }(process.language_standard());
+    const auto mix = [&hash](const std::size_t value) {
+        hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+    };
+    mix(std::hash<std::string> { }(process.compatibility_profile()));
+    mix(process.register_count());
+    mix(process.string_register_count());
+    mix(process.container_register_count());
+    mix(static_cast<std::size_t>(process.scheduling_domain()));
+    for (const auto& local : process.debug_locals()) {
+        mix(std::hash<std::string> { }(local.name));
+        mix(local.register_id);
+        mix(local.width);
+    }
+    for (const auto& profile : process.expression_profiles()) {
+        mix(profile.source.line);
+        mix(profile.source.column);
+        mix(profile.width);
+        mix(static_cast<std::size_t>(profile.sizing));
+        mix(static_cast<std::size_t>(profile.domain));
+        mix(profile.is_signed ? 1U : 0U);
+    }
+    return hash;
+}
+
+} // namespace
+
 void HierarchyBuilder::canonicalize_process_operations(Process& process)
 {
     if (coverage_ != nullptr) {
@@ -2839,7 +2921,8 @@ void HierarchyBuilder::canonicalize_process_operations(Process& process)
     key.language_standard = process.language_standard;
     key.compatibility_profile = process.compatibility_profile;
 
-    auto& representatives = process_operation_representatives_[key];
+    auto& group = process_operation_representatives_[key];
+    auto& representatives = group.all;
     std::erase_if(
         representatives,
         [&](const ProcessId representative) {
@@ -2858,6 +2941,9 @@ void HierarchyBuilder::canonicalize_process_operations(Process& process)
         }
     }
     representatives.push_back(process.id);
+    group.by_template[process_template_match_hash(
+                          ProcessProgramView { process })]
+        .push_back(process.id);
 }
 
 void HierarchyBuilder::canonicalize_process_operations(
@@ -2917,12 +3003,15 @@ void HierarchyBuilder::canonicalize_process_operations(
     key.language_standard = process.language_standard();
     key.compatibility_profile = process.compatibility_profile();
 
-    auto& representatives = process_operation_representatives_[key];
-    std::erase_if(
-        representatives,
-        [&](const ProcessId representative) {
-            return representative >= design_.process_count();
-        });
+    auto& group = process_operation_representatives_[key];
+    const auto stale = [&](const ProcessId representative) {
+        return representative >= design_.process_count();
+    };
+    std::erase_if(group.all, stale);
+    // Only a representative whose template matches this one can share.
+    auto& representatives
+        = group.by_template[process_template_match_hash(process)];
+    std::erase_if(representatives, stale);
     for (const auto representative : representatives) {
         if (remembered != representative_of_template_.end()
             && representative == remembered->second) {
@@ -2933,6 +3022,7 @@ void HierarchyBuilder::canonicalize_process_operations(
             return;
         }
     }
+    group.all.push_back(instance.id);
     representatives.push_back(instance.id);
     representative_of_template_[common.get()] = instance.id;
 }

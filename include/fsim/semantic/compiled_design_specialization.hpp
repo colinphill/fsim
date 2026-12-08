@@ -604,6 +604,11 @@ public:
     /// share them; replace() and select_generate() detach them, and a unit
     /// with_parameter_bindings derives starts with its own.
     [[nodiscard]] detail::ResolutionMemo& resolution_memo() const;
+    /// Shares `donor`'s resolution and operator-selection memos, as a copy
+    /// of it would. Only for a unit made from the same design unit and an
+    /// overlay equal to the donor's up to association provenance, before
+    /// either was changed: its resolutions then compute what the donor's do.
+    void share_resolution_memos(const SpecializedHirUnit& donor);
 
     /// The memo this generate iteration shares with the other iterations of
     /// its generate bodies (with_hierarchy_identities), whose overlays differ

@@ -21998,6 +21998,9 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
         auto child_interface_specialization = compiled_specialization(
             validated_compiled_, child->identity->id, child_actuals,
             &child_specialization_failures);
+        if (child_interface_specialization) {
+            share_vhdl_specialization_memos(*child_interface_specialization);
+        }
         for (const auto& failure : child_specialization_failures) {
             report(
                 failure.code,
@@ -33572,6 +33575,41 @@ namespace {
 
 } // namespace
 
+void HierarchyBuilder::share_vhdl_specialization_memos(
+    semantic::SpecializedHirUnit& specialization)
+{
+    const auto& overlay = specialization.specialization();
+    if (overlay.language != semantic::Language::vhdl) {
+        return;
+    }
+    const std::vector<semantic::SpecializedHirActualIdentity> actuals(
+        overlay.actual_identities.begin(), overlay.actual_identities.end());
+    auto key = clean_vhdl_validation_key(overlay.unit, nullptr, actuals, false);
+    key ^= std::size_t { overlay.scope.value() } + 0x9e3779b97f4a7c15ULL
+        + (key << 6U) + (key >> 2U);
+    auto& donors = vhdl_specialization_memo_donors_[overlay.unit.value()];
+    for (auto donor = donors.begin(); donor != donors.end(); ++donor) {
+        const auto& other = donor->unit.specialization();
+        if (donor->hash == key && other.unit == overlay.unit
+            && other.scope == overlay.scope
+            && other.language == overlay.language
+            && other.hierarchy_identities == overlay.hierarchy_identities
+            && other.residual_expressions == overlay.residual_expressions
+            && other.dependent_generates == overlay.dependent_generates
+            && std::ranges::equal(other.actual_identities,
+                overlay.actual_identities, same_validation_actual)) {
+            specialization.share_resolution_memos(donor->unit);
+            std::rotate(donors.begin(), donor, std::next(donor));
+            return;
+        }
+    }
+    if (donors.size() == vhdl_specialization_memo_donor_limit) {
+        donors.pop_back();
+    }
+    donors.insert(donors.begin(),
+        VhdlSpecializationMemoDonor { key, specialization });
+}
+
 bool HierarchyBuilder::clean_vhdl_validation(const semantic::UnitId unit,
     const semantic::vhdl::Unit* const entity,
     const std::vector<semantic::SpecializedHirActualIdentity>& actuals,
@@ -37778,6 +37816,9 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         auto child_interface_specialization = compiled_specialization(
             validated_compiled_, child->identity->id, child_actuals,
             &child_specialization_failures);
+        if (child_interface_specialization) {
+            share_vhdl_specialization_memos(*child_interface_specialization);
+        }
         for (const auto& failure : child_specialization_failures) {
             report(
                 failure.code,

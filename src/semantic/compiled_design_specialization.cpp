@@ -21348,6 +21348,13 @@ detail::ResolutionMemo& SpecializedHirUnit::resolution_memo() const
     return *memo;
 }
 
+void SpecializedHirUnit::share_resolution_memos(
+    const SpecializedHirUnit& donor)
+{
+    vhdl_operator_selections_ = donor.vhdl_operator_selections_;
+    resolution_memo_ = donor.resolution_memo_;
+}
+
 Language SpecializedHirUnit::language() const noexcept
 {
     return specialization_.language;

@@ -2289,6 +2289,7 @@ tests/fixtures/compliance/bf_elaborate_optimization_o3.vhd
 tests/fixtures/compliance/bf_file_open_kind_runtime.vhd
 tests/fixtures/compliance/bf_others_assignment_constrained_target.vhd
 tests/fixtures/compliance/bf_partial_record_constant_aggregate_element.vhd
+tests/fixtures/compliance/bf_r5_equal_instances_path_names.vhd
 tests/fixtures/compliance/bf_textio_read_object_part.vhd
 tests/fixtures/compliance/bf_uvvm_access_double_dereference_shaped.vhd
 tests/fixtures/compliance/bf_uvvm_access_element_inout_actual.vhd
@@ -2604,6 +2605,7 @@ tests/fixtures/compliance/elaboration_errors/be_sv_assertion_class_property.sv
 tests/fixtures/compliance/elaboration_errors/be_sv_assertion_sampled_class_property.sv
 tests/fixtures/compliance/elaboration_errors/be_sv_mailbox_get_not_equivalent.sv
 tests/fixtures/compliance/elaboration_errors/be_sv_mailbox_put_incompatible.sv
+tests/fixtures/compliance/elaboration_errors/bf_r5_equal_instances_second_port_width.vhd
 tests/fixtures/compliance/elaboration_errors/child_cast_size.sv
 tests/fixtures/compliance/elaboration_errors/child_enum_literal_overflow.sv
 tests/fixtures/compliance/elaboration_errors/child_part_select_direction.sv

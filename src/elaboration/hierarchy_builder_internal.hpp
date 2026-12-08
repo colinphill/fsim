@@ -2357,6 +2357,12 @@ private:
         // The entry serves every iteration of its generate bodies: overlays
         // match up to the generate parameters' values.
         bool iteration_invariant { };
+        // The occurrence the entry was lowered in. Its owner signals' shapes
+        // are not all in the overlay (a subtype sized by 'PATH_NAME, IEEE
+        // 1076-2008 16.2.5), and a folded attribute of one (s'LENGTH) names
+        // no signal: another occurrence replays the entry only when every
+        // owner signal has this occurrence's layout.
+        std::optional<OccurrenceId> owner_occurrence;
     };
     // Signals each SystemVerilog generate region may name (the unit's and its
     // enclosing regions'), by unit then region; they depend only on the unit.
@@ -2383,8 +2389,18 @@ private:
         std::uint32_t unit { };
         std::unordered_map<SignalId, semantic::DeclarationId> declarations;
         std::unordered_set<SignalId> shared;
+        // Each port or signal declaration with its signal, in declaration
+        // order, and whether they have the layouts of another occurrence's
+        // (owner_signal_layouts_), by that occurrence.
+        std::vector<std::pair<semantic::DeclarationId, SignalId>> ordered;
+        std::unordered_map<std::uint32_t, bool> layouts_match;
     };
     OwnerSignalDeclarations owner_signal_declarations_;
+    // OwnerSignalDeclarations::ordered of each occurrence an entry was
+    // lowered in (ConcurrentProcessTemplate::owner_occurrence).
+    std::unordered_map<std::uint32_t,
+        std::vector<std::pair<semantic::DeclarationId, SignalId>>>
+        owner_signal_layouts_;
 
     struct SystemVerilogConcurrentProcessTemplate {
         std::string language_standard;
@@ -3678,7 +3694,16 @@ private:
     std::unordered_map<StringObjectId, std::vector<std::string>>
         string_boundary_driver_paths_;
 
-    std::map<ProcessOperationGroupingKey, std::vector<ProcessId>>
+    struct ProcessOperationRepresentatives {
+        std::vector<ProcessId> all;
+        // The same, by a hash of the template fields
+        // ProcessProgramTemplate::matches compares (equal templates hash
+        // alike): a template instance can share only with a representative
+        // its template matches, and distinct source statements never match
+        // (their expression profiles hold their source locations).
+        std::unordered_map<std::size_t, std::vector<ProcessId>> by_template;
+    };
+    std::map<ProcessOperationGroupingKey, ProcessOperationRepresentatives>
         process_operation_representatives_;
     // The representative an instance of each template last shared with;
     // tried first (instances of one template almost always share with it).
@@ -3712,6 +3737,22 @@ private:
         bool declarations);
     std::unordered_map<std::size_t, std::vector<CleanVhdlValidation>>
         clean_vhdl_validations_;
+    // VHDL interface specializations kept as made (copies share their
+    // memos), the most recently used first, at most
+    // vhdl_specialization_memo_donor_limit per unit: a later one equal to one
+    // of them up to the provenance of value actuals takes its resolution
+    // memos, so equal instances resolve each subtype once
+    // (share_resolution_memos). The bound keeps distinct instances from
+    // holding every specialization's memos for the whole elaboration.
+    static constexpr std::size_t vhdl_specialization_memo_donor_limit { 8U };
+    struct VhdlSpecializationMemoDonor {
+        std::size_t hash { };
+        semantic::SpecializedHirUnit unit;
+    };
+    std::unordered_map<std::uint32_t, std::vector<VhdlSpecializationMemoDonor>>
+        vhdl_specialization_memo_donors_;
+    void share_vhdl_specialization_memos(
+        semantic::SpecializedHirUnit& specialization);
     // The package template spec/body diagnostics of
     // validate_compiled_vhdl_subprograms, which no instance changes.
     std::optional<std::vector<CompiledVhdlSubprogramDiagnostic>>
