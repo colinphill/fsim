@@ -15919,9 +15919,11 @@ Lowerer::hir_hierarchical_parameter(
     if (const auto decided = keyed()) {
         if (semantic::lookup_verify_enabled()) {
             const auto saved_used = hierarchical_reference_used_;
+            const auto saved_signal_used = hierarchical_signal_reference_used_;
             const auto saved_missed = hierarchical_reference_missed_;
             const auto old = text_cascade();
             hierarchical_reference_used_ = saved_used;
+            hierarchical_signal_reference_used_ = saved_signal_used;
             hierarchical_reference_missed_ = saved_missed;
             if ((old.has_value() != decided->has_value()
                     && !(generate_unit_answer && !old))
@@ -15950,9 +15952,11 @@ Lowerer::hir_hierarchical_parameter(
     // verify mode.
     if (semantic::lookup_verify_enabled()) {
         const auto saved_used = hierarchical_reference_used_;
+        const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         const auto old = text_cascade();
         hierarchical_reference_used_ = saved_used;
+        hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
         if (old) {
             std::fprintf(stderr,
@@ -18345,7 +18349,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // port's delayed copy there too (IEEE 1364-2005 16.2.4).
         if (hierarchical_last_found_
             && hierarchical_last_signal_ == member->signal
-            && hierarchical_reference_used_) {
+            && (hierarchical_signal_reference_used_
+                || hierarchical_reference_used_)) {
             hierarchical_marks_.push_back({ 0U, whole, member->signal, false,
                 hierarchical_last_path_ });
         } else {
@@ -18357,7 +18362,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         process_.operations.emplace_back(Extract { selected, whole,
             static_cast<std::uint32_t>(member->offset),
             static_cast<std::uint32_t>(member->width) });
-        hierarchical_reference_used_ = true;
+        mark_hierarchical_signal(expression_id);
         return expected_width != 0U && expected_width != member->width
             ? std::optional { resize_register(
                   selected, expected_width, member->signed_value) }
@@ -19549,7 +19554,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // A read through a hierarchical name is kept for SDF net delays: it
         // is the read of a delayed load port when the name is one.
         if (hierarchical_last_found_ && hierarchical_last_signal_ == *signal
-            && hierarchical_reference_used_) {
+            && (hierarchical_signal_reference_used_
+                || hierarchical_reference_used_)) {
             hierarchical_marks_.push_back({ 0U, destination, *signal, false,
                 hierarchical_last_path_ });
         } else {

@@ -3874,6 +3874,7 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
             = hir_hierarchical_object_signal(*sensitivity.signal_name);
         if (semantic::lookup_verify_enabled()) {
             const auto saved_used = hierarchical_reference_used_;
+            const auto saved_signal_used = hierarchical_signal_reference_used_;
             const auto saved_missed = hierarchical_reference_missed_;
             const auto saved_verifying = hierarchical_verifying_;
             hierarchical_verifying_ = true;
@@ -3881,6 +3882,7 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
                 = hir_named_signal(sensitivity.signal, scope, source_order);
             hierarchical_verifying_ = saved_verifying;
             hierarchical_reference_used_ = saved_used;
+            hierarchical_signal_reference_used_ = saved_signal_used;
             hierarchical_reference_missed_ = saved_missed;
             if (old != keyed) {
                 std::fprintf(stderr,
@@ -3891,7 +3893,7 @@ std::optional<SignalId> Lowerer::hir_sensitivity_signal(
             }
         }
         if (keyed) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(sensitivity.signal_name);
         } else if (hierarchical_reference_retry_) {
             // An instance elaborated after this process: the second pass.
             hierarchical_reference_missed_ = true;
@@ -4086,12 +4088,14 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     if (name.find('.') != std::string::npos
         && semantic::lookup_verify_enabled()) {
         const auto saved_used = hierarchical_reference_used_;
+        const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         const auto saved_verifying = hierarchical_verifying_;
         hierarchical_verifying_ = true;
         const auto old = hir_hierarchical_signal(name);
         hierarchical_verifying_ = saved_verifying;
         hierarchical_reference_used_ = saved_used;
+        hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
         if (old) {
             std::fprintf(stderr,
@@ -6921,6 +6925,11 @@ Lowerer::hir_class_task_profile(
             if (selected_declaration) {
                 interface_receiver = InterfaceReceiver::named(receiver);
                 interface_receiver.occurrence = interface_occurrence;
+                const auto* const callee_record = hir_task_callee_record(call);
+                interface_receiver.through_interface_port
+                    = callee_record != nullptr
+                    && callee_record->start
+                        == semantic::sv::HierarchicalStart::interface_port;
             } else if (const auto instance = hir_instance_callable(
                            receiver, identity.substr(separator + 1U), false,
                            receiver_occurrence)) {
@@ -21672,6 +21681,81 @@ Lowerer::hir_upward_callable(
     return keyed;
 }
 
+std::optional<OccurrenceId> Lowerer::hir_interface_port_occurrence(
+    const semantic::DeclarationId formal) const
+{
+    if (!occurrence_) {
+        return std::nullopt;
+    }
+    const auto& holder = design_.occurrences_.at(*occurrence_);
+    if (holder.kind != OccurrenceKind::instance || !holder.parent) {
+        return std::nullopt;
+    }
+    const auto handle = design_.interface_port_handles_.find(
+        InterfacePortKey { OccurrenceChildKey { *holder.parent,
+                               OccurrenceKind::instance,
+                               holder.instance.value(), holder.indices },
+            formal });
+    if (handle == design_.interface_port_handles_.end()) {
+        return std::nullopt;
+    }
+    const auto actual
+        = design_.interface_handle_occurrences_.find(handle->second);
+    if (actual == design_.interface_handle_occurrences_.end()) {
+        return std::nullopt;
+    }
+    return actual->second;
+}
+
+std::optional<SignalId> Lowerer::hir_interface_port_member_signal(
+    const semantic::DeclarationId formal,
+    const semantic::DeclarationId member) const
+{
+    const auto bound = hir_interface_port_occurrence(formal);
+    if (!bound) {
+        return std::nullopt;
+    }
+    const auto found = design_.declaration_signals_.find(
+        DeclarationStorageKey { *bound, member });
+    if (found == design_.declaration_signals_.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+std::vector<std::pair<semantic::DeclarationId, SignalId>>
+Lowerer::hir_interface_port_member_signals(
+    const semantic::DeclarationId formal) const
+{
+    std::vector<std::pair<semantic::DeclarationId, SignalId>> result;
+    const auto bound = hir_interface_port_occurrence(formal);
+    if (!bound || specialized_hir_unit_ == nullptr
+        || occurrence_interface_tables_ == nullptr) {
+        return result;
+    }
+    const auto& positions
+        = occurrence_interface_tables_->specialization_positions;
+    const auto position = positions.find(bound->value());
+    if (position == positions.end()
+        || position->second >= design_.specializations_.size()
+        || !design_.specializations_[position->second].source_unit) {
+        return result;
+    }
+    const auto* const unit = hir_unit_by_id(specialized_hir_unit_->design(),
+        *design_.specializations_[position->second].source_unit);
+    if (unit == nullptr) {
+        return result;
+    }
+    for (const auto declaration : unit->declarations) {
+        const auto found = design_.declaration_signals_.find(
+            DeclarationStorageKey { *bound, declaration });
+        if (found != design_.declaration_signals_.end()) {
+            result.emplace_back(declaration, found->second);
+        }
+    }
+    return result;
+}
+
 std::optional<Lowerer::HirInterfaceFunctionProfile>
 Lowerer::hir_interface_function_profile(
     const semantic::ExpressionId expression_id,
@@ -21746,6 +21830,8 @@ Lowerer::hir_interface_function_profile(
                             ? std::string_view { receiver->systemverilog->text }
                             : std::string_view { spelled });
                     named.occurrence = occurrence;
+                    named.through_interface_port
+                        = reference->start == Start::interface_port;
                     // A port's functions run in the scope the port is
                     // named in; a generate block's in their own.
                     keyed = HirInterfaceFunctionProfile { declaration,

@@ -4146,12 +4146,14 @@ std::optional<Process> Lowerer::lower_hir_process(
             // close-out: it never decided over ctest, UVM and the corpora).
             if (!signal && semantic::lookup_verify_enabled()) {
                 const auto saved_used = hierarchical_reference_used_;
+                const auto saved_signal_used = hierarchical_signal_reference_used_;
                 const auto saved_missed = hierarchical_reference_missed_;
                 const auto saved_verifying = hierarchical_verifying_;
                 hierarchical_verifying_ = true;
                 const auto old = lexical_walk();
                 hierarchical_verifying_ = saved_verifying;
                 hierarchical_reference_used_ = saved_used;
+                hierarchical_signal_reference_used_ = saved_signal_used;
                 hierarchical_reference_missed_ = saved_missed;
                 hierarchical_last_found_ = false;
                 if (old) {
@@ -4164,7 +4166,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                 }
             }
             if (signal) {
-                hierarchical_reference_used_ = true;
+                mark_hierarchical_signal(reference);
                 if (hierarchical_last_found_
                     && hierarchical_last_signal_ == *signal
                     && std::ranges::find(

@@ -2839,6 +2839,27 @@ std::optional<OccurrenceId> Lowerer::hir_name_record_occurrence(
         : std::nullopt;
 }
 
+void Lowerer::mark_hierarchical_signal(
+    const std::optional<semantic::ExpressionId> name) const
+{
+    using Start = semantic::sv::HierarchicalStart;
+    const auto expression = name && specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(*name)
+        : decltype(specialized_hir_unit_->find_expression(*name)) { };
+    const auto* const record = expression
+            && expression->systemverilog != nullptr
+            && expression->systemverilog->hierarchical
+        ? &*expression->systemverilog->hierarchical
+        : nullptr;
+    if (record != nullptr
+        && (record->start == Start::interface_port
+            || record->start == Start::data_object)) {
+        hierarchical_signal_reference_used_ = true;
+    } else {
+        hierarchical_reference_used_ = true;
+    }
+}
+
 std::optional<OccurrenceId> Lowerer::hir_interface_occurrence(
     const std::optional<OccurrenceId> occurrence) const
 {
@@ -11619,11 +11640,13 @@ std::optional<SignalId> Lowerer::hir_direct_signal(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_used = hierarchical_reference_used_;
+        const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         hierarchical_verifying_ = true;
         const auto old = hir_direct_signal_by_text(expression_id);
         hierarchical_verifying_ = false;
         hierarchical_reference_used_ = saved_used;
+        hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
         if (old != keyed.signal) {
             std::fprintf(stderr,
@@ -11637,7 +11660,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal(
         }
     }
     if (keyed.signal) {
-        hierarchical_reference_used_ = true;
+        mark_hierarchical_signal(expression_id);
         return keyed.signal;
     }
     // The element's instance may be elaborated later (23.6).
@@ -11662,12 +11685,12 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             expression->systemverilog->text, expression_id)
         && !hir_interface_path_has_lexical_root_binding(expression_id)) {
         if (const auto member = hir_hierarchical_signal_member(expression_id)) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(expression_id);
             return member->signal;
         }
         if (const auto signal = hir_hierarchical_signal(
                 expression->systemverilog->text, expression_id)) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(expression_id);
             return signal;
         }
         hierarchical_reference_missed_ = true;
@@ -11732,7 +11755,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             }
             if (const auto signal
                 = hir_hierarchical_signal(*path, expression_id)) {
-                hierarchical_reference_used_ = true;
+                mark_hierarchical_signal(expression_id);
                 return signal;
             }
             // A member of an element of a multidimensional interface
@@ -11759,7 +11782,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
                             + member);
                         found != design_.signal_by_name_.end()
                         && found->second < design_.signal_info_.size()) {
-                        hierarchical_reference_used_ = true;
+                        mark_hierarchical_signal(expression_id);
                         return found->second;
                     }
                     hierarchical_reference_missed_ = true;
@@ -11801,7 +11824,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
                                 candidate + "." + member);
                             found != design_.signal_by_name_.end()
                             && found->second < design_.signal_info_.size()) {
-                            hierarchical_reference_used_ = true;
+                            mark_hierarchical_signal(expression_id);
                             return found->second;
                         }
                         break;
@@ -11850,7 +11873,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             }
             if (const auto signal = hir_hierarchical_signal(path,
                     built ? std::optional { expression_id } : std::nullopt)) {
-                hierarchical_reference_used_ = true;
+                mark_hierarchical_signal(expression_id);
                 return signal;
             }
             // An element of a module instance array may be elaborated
@@ -11916,7 +11939,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
                 *element_path + "." + member);
             found != design_.signal_by_name_.end()
             && found->second < design_.signal_info_.size()) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(expression_id);
             return found->second;
         }
         // The element instance may not be elaborated yet.
@@ -11939,7 +11962,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
             return found->second;
         }
         if (const auto signal = hir_hierarchical_signal(*path)) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(expression_id);
             return signal;
         }
         return std::nullopt;
@@ -12087,7 +12110,7 @@ std::optional<SignalId> Lowerer::hir_direct_signal_by_text(
     }
     if (dotted && !declaration) {
         if (const auto signal = hir_hierarchical_signal(name, expression_id)) {
-            hierarchical_reference_used_ = true;
+            mark_hierarchical_signal(expression_id);
             return signal;
         }
         hierarchical_reference_missed_ = true;
@@ -13394,12 +13417,14 @@ std::optional<SignalId> Lowerer::hir_systemverilog_event_signal(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_used = hierarchical_reference_used_;
+        const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         hierarchical_verifying_ = true;
         const auto old = hir_systemverilog_event_signal_by_text(
             expression_id, process_scope);
         hierarchical_verifying_ = false;
         hierarchical_reference_used_ = saved_used;
+        hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
         // The path text cannot walk an escaped identifier (`\u.a `,
         // `\v[1] `, 5.6.1), which the record names whole.
@@ -14869,7 +14894,14 @@ Lowerer::hir_runtime_binding(
                 bool missed { };
                 if (receiver_keyed != nullptr) {
                     signal_id = *receiver_keyed;
-                    hierarchical_reference_used_ = true;
+                    // The receiver's member: the member of the interface
+                    // the port connects when the call names it through an
+                    // interface port of the unit (REPLAN R5 S7).
+                    if (frame.interface_receiver.through_interface_port) {
+                        hierarchical_signal_reference_used_ = true;
+                    } else {
+                        hierarchical_reference_used_ = true;
+                    }
                 } else if (frame.interface_receiver.is_instance_path()
                     || (declaration->systemverilog != nullptr
                         && declaration->systemverilog->scope

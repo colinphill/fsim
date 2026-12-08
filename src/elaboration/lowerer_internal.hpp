@@ -487,6 +487,11 @@ struct InterfaceReceiver {
     // none for a variable or the method's own object's property.
     std::optional<semantic::DeclarationId> virtual_object { };
     std::vector<std::string> virtual_steps { };
+    // The call's analysis record starts at an interface port of the
+    // calling unit (HierarchicalStart::interface_port, 25.5): the members
+    // its body names are the ones that port connects in every instance of
+    // the unit, roles a process template binds (REPLAN R5 S7).
+    bool through_interface_port { };
 
     [[nodiscard]] static InterfaceReceiver named(std::string_view name)
     {
@@ -820,6 +825,18 @@ public:
         = std::nullopt);
     [[nodiscard]] std::optional<SignalId>
     hir_concurrent_port_signal(semantic::DeclarationId declaration) const;
+    // The interface instance occurrence this instance's interface port
+    // `formal` connects (IEEE 1800-2023 25.5), by the port binding table;
+    // none for another declaration or outside an instance's own lowering.
+    [[nodiscard]] std::optional<OccurrenceId> hir_interface_port_occurrence(
+        semantic::DeclarationId formal) const;
+    // The signal of member `member` of the interface `formal` connects, and
+    // every member signal of it with its declaration, in the interface's
+    // declaration order (process template roles, REPLAN R5 S7).
+    [[nodiscard]] std::optional<SignalId> hir_interface_port_member_signal(
+        semantic::DeclarationId formal, semantic::DeclarationId member) const;
+    [[nodiscard]] std::vector<std::pair<semantic::DeclarationId, SignalId>>
+    hir_interface_port_member_signals(semantic::DeclarationId formal) const;
     using HirConcurrentContainerElementSignal
         = SystemVerilogTemplateElementSignalBinding;
     /// Return a complete, validated per-element signal map for one exact
@@ -876,12 +893,22 @@ public:
     void reset_hierarchical_reference_state() noexcept
     {
         hierarchical_reference_used_ = false;
+        hierarchical_signal_reference_used_ = false;
         hierarchical_reference_missed_ = false;
         hir_class_dispatch_deferred_ = false;
     }
     [[nodiscard]] bool hierarchical_reference_used() const noexcept
     {
         return hierarchical_reference_used_;
+    }
+    // A signal found through a hierarchical name (23.6-23.8) since the last
+    // reset: a process template takes it only as a role its instances bind
+    // (their own declarations, or members of the interfaces their interface
+    // ports connect: REPLAN R5 S7); hierarchical_reference_used() counts
+    // every other kind of hierarchical reference.
+    [[nodiscard]] bool hierarchical_signal_reference_used() const noexcept
+    {
+        return hierarchical_signal_reference_used_;
     }
     // The source of the first component of an interface instance a
     // continuous assignment reaches through a virtual interface (`vif.d`,
@@ -10269,6 +10296,15 @@ private:
     // a task or function of another instance (`a.t()`) is lowered inline.
     [[nodiscard]] std::string hir_instance_path() const;
     mutable bool hierarchical_reference_used_ { };
+    mutable bool hierarchical_signal_reference_used_ { };
+    // Records the use of a signal a hierarchical name `name` found: a name
+    // whose analysis record starts at an interface port of the unit or is
+    // a data object's member select names, in every instance, the object
+    // a template role binds (hierarchical_signal_reference_used); any other
+    // start (upward, $root, an instance, a generate block, ...) names one
+    // instance's object (hierarchical_reference_used).
+    void mark_hierarchical_signal(
+        std::optional<semantic::ExpressionId> name) const;
     // The signal and full path of the last name that resolved
     // hierarchically (hir_hierarchical_signal), for the read it leads to.
     mutable bool hierarchical_last_found_ { };

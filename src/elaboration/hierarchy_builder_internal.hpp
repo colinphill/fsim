@@ -2281,7 +2281,8 @@ private:
         const semantic::sv::Process& source, Lowerer& lowerer,
         frontend::Language source_language, std::string_view path,
         std::uint32_t invocation_before,
-        const ProcessInstanceProgram& replay);
+        const ProcessInstanceProgram& replay,
+        std::span<const HierarchicalSignalRead> replay_reads);
     [[nodiscard]] std::optional<SystemVerilogProcessReplay>
     replay_systemverilog_process_template(
         const semantic::sv::Unit& unit,
@@ -2468,6 +2469,13 @@ private:
         std::uint32_t callable_invocation_after { };
         /// overlay_class of the specialization it was lowered in.
         std::uint32_t overlay_class { no_overlay_class };
+        /// The reads through hierarchical names its lowering published
+        /// (HierarchicalSignalRead), each path relative to `hierarchy`: a
+        /// replay publishes them for its own instance (REPLAN R5 S7).
+        std::vector<HierarchicalSignalRead> hierarchical_reads { };
+        /// The role (index in signal_roles) each read reads: the replay
+        /// builds its path from that role in its own instance.
+        std::vector<std::uint32_t> hierarchical_read_roles { };
     };
 
     struct ProcessOperationGroupingKey {

@@ -37,6 +37,10 @@ struct SystemVerilogTemplateSignalRole {
     // Whether the template's program writes the signal; a role it only
     // reads lowers the same for a `reg` as for a `wire`.
     bool written { true };
+    // A member of the interface instance the interface port `declaration`
+    // connects (IEEE 1800-2023 25.5): that member's declaration in the
+    // interface (REPLAN R5 S7).
+    std::optional<semantic::DeclarationId> interface_member { };
 };
 
 [[nodiscard]] std::optional<

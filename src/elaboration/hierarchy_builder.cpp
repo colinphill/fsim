@@ -1058,6 +1058,17 @@ bool remap_operation_signals(
                 || std::is_same_v<Type, IntegerCheck>
                 // A source location, a message and a condition register.
                 || std::is_same_v<Type, Assert>
+                // Output text and registers: text the lowering formats
+                // from this instance's path (%m, 21.2.1.6) counts in
+                // Lowerer::hir_instance_path_uses, which every template
+                // store checks, so the text of a stored template names no
+                // instance (REPLAN R5 S7).
+                || std::is_same_v<Type, Display>
+                || std::is_same_v<Type, FormatDisplay>
+                || std::is_same_v<Type, StringDisplay>
+                || std::is_same_v<Type, TimeDisplay>
+                // $finish/$stop (20.2): an optional status register.
+                || std::is_same_v<Type, Stop>
                 || std::is_same_v<Type, LoadConstant>
                 || std::is_same_v<Type, DynamicInsert>
                 || std::is_same_v<Type, DynamicPartInsert>
@@ -1092,6 +1103,28 @@ bool remap_operation_signals(
 
 namespace {
 
+// The path of interface member role `role` (an interface port and a member
+// of the interface it connects, 25.5) in instance `instance`: the path a
+// read through that port names (`top.u.b.clk`), built from the two
+// declarations (REPLAN R5 S7); none for another role.
+std::optional<std::string> systemverilog_interface_member_path(
+    const semantic::CompiledDesign& design,
+    const SystemVerilogTemplateSignalRole& role,
+    const std::string_view instance)
+{
+    if (!role.interface_member) {
+        return std::nullopt;
+    }
+    const auto port = design.find_declaration(role.declaration);
+    const auto member = design.find_declaration(*role.interface_member);
+    if (!port || port->systemverilog == nullptr || !member
+        || member->systemverilog == nullptr) {
+        return std::nullopt;
+    }
+    return std::string { instance } + "." + port->systemverilog->name + "."
+        + member->systemverilog->name;
+}
+
 bool remap_concurrent_operation(
     Operation& operation,
     const std::map<SignalId, SignalId>& signals,
@@ -1125,6 +1158,23 @@ resolve_systemverilog_template_roles(
     for (std::size_t index = 0;
          compatible && index < source_roles.size(); ++index) {
         const auto& role = source_roles[index];
+        if (role.interface_member) {
+            const auto actual = lowerer.hir_interface_port_member_signal(
+                role.declaration, *role.interface_member);
+            if (!actual) {
+                compatible = false;
+                break;
+            }
+            const auto read_only
+                = lowerer.hir_concurrent_signal_read_only(*actual);
+            auto target = role;
+            target.signal = *actual;
+            target.read_only = read_only;
+            target.readable = true;
+            target.writable = !read_only;
+            target_roles.push_back(std::move(target));
+            continue;
+        }
         if (role.container_element_ordinal) {
             auto [found, inserted] = element_bindings.try_emplace(
                 role.declaration);
@@ -1189,8 +1239,14 @@ make_systemverilog_template_signal_remap(
     const SignalInfoView signal_info,
     const std::span<const Signal> signals)
 {
-    using RoleKey = std::pair<std::uint32_t,
-                              std::optional<std::uint32_t>>;
+    // The declaration, the container element, the interface member.
+    using RoleKey = std::tuple<std::uint32_t, std::optional<std::uint32_t>,
+        std::optional<std::uint32_t>>;
+    const auto member_of = [](const SystemVerilogTemplateSignalRole& role) {
+        return role.interface_member
+            ? std::optional<std::uint32_t> { role.interface_member->value() }
+            : std::nullopt;
+    };
     if (source_roles.empty() || source_roles.size() != target_roles.size()) {
         return std::nullopt;
     }
@@ -1201,7 +1257,7 @@ make_systemverilog_template_signal_remap(
                 != target.container_type.has_value()
             || !targets.emplace(
                     RoleKey { target.declaration.value(),
-                        target.container_element_ordinal },
+                        target.container_element_ordinal, member_of(target) },
                     &target).second) {
             return std::nullopt;
         }
@@ -1215,6 +1271,7 @@ make_systemverilog_template_signal_remap(
         const RoleKey key {
             source.declaration.value(),
             source.container_element_ordinal,
+            member_of(source),
         };
         const auto target = targets.find(key);
         if (!source_keys.insert(key).second
@@ -3339,6 +3396,31 @@ HierarchyBuilder::systemverilog_process_signal_roles(
             !read_only,
         });
     }
+    // The members of the interfaces the instance's interface ports connect
+    // (25.5), each a role of the port and the member's declaration.
+    if (bound_signals.size() != used_signals.size()) {
+        for (const auto declaration_id : signal_declarations) {
+            for (const auto& [member, signal] :
+                lowerer.hir_interface_port_member_signals(declaration_id)) {
+                if (!used_signals.contains(signal)) {
+                    continue;
+                }
+                if (signal >= design_.signals_.size()
+                    || signal >= design_.signal_info_.size()
+                    || !bound_signals.insert(signal).second) {
+                    return std::nullopt;
+                }
+                const auto read_only
+                    = lowerer.hir_concurrent_signal_read_only(signal);
+                SystemVerilogTemplateSignalRole role {
+                    declaration_id, signal, std::nullopt, std::nullopt,
+                    read_only, true, !read_only,
+                };
+                role.interface_member = member;
+                roles.push_back(std::move(role));
+            }
+        }
+    }
     if (roles.empty() || bound_signals.size() != used_signals.size()) {
         return std::nullopt;
     }
@@ -3387,7 +3469,8 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
     const semantic::sv::Process& source, Lowerer& lowerer,
     const frontend::Language source_language, const std::string_view path,
     const std::uint32_t invocation_before,
-    const ProcessInstanceProgram& replay)
+    const ProcessInstanceProgram& replay,
+    const std::span<const HierarchicalSignalRead> replay_reads)
 {
     using runtime::simir::OperationList;
     using ShareAccess = runtime::simir::operation_list_detail::ShareAccess;
@@ -3395,6 +3478,7 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
         = lowerer.next_hir_callable_invocation_identity();
     const auto generated_before = lowerer.generated_process_count();
     const auto diagnostics_before = diagnostics_.size();
+    const auto reads_before = design_.hierarchical_reads_.size();
     lowerer.reset_hir_callable_invocation_identity(invocation_before);
     lowerer.reset_hierarchical_reference_state();
     auto fresh = lowerer.lower_hir_process(source.id, source_language, path);
@@ -3403,6 +3487,17 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
         == invocation_replayed;
     lowerer.discard_generated_processes_from(generated_before);
     diagnostics_.resize(diagnostics_before);
+    // The reads through hierarchical names it published: the replay's.
+    const auto same_read = [](const HierarchicalSignalRead& left,
+                               const HierarchicalSignalRead& right) {
+        return left.reg == right.reg && left.signal == right.signal
+            && left.implicit == right.implicit && left.path == right.path
+            && left.sensitivity == right.sensitivity;
+    };
+    const bool same_reads = std::ranges::equal(
+        std::span { design_.hierarchical_reads_ }.subspan(reads_before),
+        replay_reads, same_read);
+    design_.hierarchical_reads_.resize(reads_before);
     lowerer.reset_hir_callable_invocation_identity(invocation_replayed);
     const auto expanded = [](const OperationList& list) {
         OperationList result;
@@ -3425,6 +3520,8 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
         difference = "the instance's own lowering failed";
     } else if (!same_invocations) {
         difference = "callable invocation identities";
+    } else if (!same_reads) {
+        difference = "reads through hierarchical names";
     } else if (sensitivities(fresh->static_sensitivity)
         != sensitivities(replay.static_sensitivity)) {
         difference = "static sensitivity";
@@ -3553,6 +3650,28 @@ HierarchyBuilder::replay_systemverilog_process_template(
                 design_.signal_info_)) {
             continue;
         }
+        std::vector<HierarchicalSignalRead> reads;
+        reads.reserve(cached.hierarchical_reads.size());
+        for (std::size_t index = 0;
+             index < cached.hierarchical_reads.size(); ++index) {
+            const auto& cached_read = cached.hierarchical_reads[index];
+            const auto mapped = signal_remap->find(cached_read.signal);
+            auto member_path = systemverilog_interface_member_path(
+                specialized.design(),
+                cached.signal_roles[cached.hierarchical_read_roles[index]],
+                path);
+            if (mapped == signal_remap->end() || !member_path) {
+                break;
+            }
+            auto read = cached_read;
+            read.process = replay.id;
+            read.signal = mapped->second;
+            read.path = std::move(*member_path);
+            reads.push_back(std::move(read));
+        }
+        if (reads.size() != cached.hierarchical_reads.size()) {
+            continue;
+        }
         replay.observed = source.concurrent_assertion;
         replay.reactive = !source.concurrent_assertion
             && program_owner.has_value();
@@ -3568,7 +3687,11 @@ HierarchyBuilder::replay_systemverilog_process_template(
                 : systemverilog_ordinary_process_template_replays_);
         if (semantic::lookup_verify_enabled()) {
             verify_systemverilog_process_replay(source, lowerer,
-                source_language, path, callable_invocation_before, replay);
+                source_language, path, callable_invocation_before, replay,
+                reads);
+        }
+        for (auto& read : reads) {
+            design_.hierarchical_reads_.push_back(std::move(read));
         }
         return SystemVerilogProcessReplay {
             cached.common, std::move(replay)
@@ -3663,6 +3786,37 @@ bool HierarchyBuilder::remember_systemverilog_process_template(
         }
     }
 
+    // The reads through hierarchical names the lowering published for SDF
+    // net delays (the last rows, the process's id being new). Each must read
+    // a member of an interface an interface port connects (its role), by
+    // the path that port and member give in this instance: a replay
+    // publishes it with the path they give in its own (REPLAN R5 S7).
+    std::vector<HierarchicalSignalRead> hierarchical_reads;
+    std::vector<std::uint32_t> hierarchical_read_roles;
+    std::unordered_map<SignalId, std::uint32_t> role_of_signal;
+    for (std::size_t index = 0; index < signal_roles->size(); ++index) {
+        role_of_signal.emplace((*signal_roles)[index].signal,
+            static_cast<std::uint32_t>(index));
+    }
+    const auto& reads = design_.hierarchical_reads_;
+    for (auto index = reads.size();
+         index-- > 0U && reads[index].process == process.id;) {
+        const auto& read = reads[index];
+        const auto role = role_of_signal.find(read.signal);
+        if (role == role_of_signal.end()) {
+            return false;
+        }
+        const auto expected = systemverilog_interface_member_path(
+            specialized.design(), (*signal_roles)[role->second], hierarchy);
+        if (!expected || *expected != read.path) {
+            return false;
+        }
+        hierarchical_reads.push_back(read);
+        hierarchical_read_roles.push_back(role->second);
+    }
+    std::ranges::reverse(hierarchical_reads);
+    std::ranges::reverse(hierarchical_read_roles);
+
     const SystemVerilogProcessTemplateKey key {
         unit.id, source.id, source_language, generated_occurrence,
         std::move(generated_identity)
@@ -3690,6 +3844,9 @@ bool HierarchyBuilder::remember_systemverilog_process_template(
         callable_invocation_after,
     });
     templates.back().overlay_class = overlay;
+    templates.back().hierarchical_reads = std::move(hierarchical_reads);
+    templates.back().hierarchical_read_roles
+        = std::move(hierarchical_read_roles);
     record_lowering_census(generated_occurrence
             ? systemverilog_generated_process_templates_lowered_
             : systemverilog_ordinary_process_templates_lowered_);

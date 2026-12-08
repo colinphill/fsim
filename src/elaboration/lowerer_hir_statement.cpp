@@ -4151,11 +4151,13 @@ std::optional<Lowerer::HirClockingEvent> Lowerer::hir_named_clocking_event(
         // record (gate BE R5); the text route only verifies one exists.
         if (semantic::lookup_verify_enabled()) {
             const auto saved_used = hierarchical_reference_used_;
+            const auto saved_signal_used = hierarchical_signal_reference_used_;
             const auto saved_missed = hierarchical_reference_missed_;
             hierarchical_verifying_ = true;
             const auto old = by_text();
             hierarchical_verifying_ = false;
             hierarchical_reference_used_ = saved_used;
+            hierarchical_signal_reference_used_ = saved_signal_used;
             hierarchical_reference_missed_ = saved_missed;
             const auto member = hierarchical_reference_retry_
                 ? std::nullopt
@@ -4177,11 +4179,13 @@ std::optional<Lowerer::HirClockingEvent> Lowerer::hir_named_clocking_event(
     }
     if (semantic::lookup_verify_enabled()) {
         const auto saved_used = hierarchical_reference_used_;
+        const auto saved_signal_used = hierarchical_signal_reference_used_;
         const auto saved_missed = hierarchical_reference_missed_;
         hierarchical_verifying_ = true;
         const auto old = hir_named_clocking_event_by_text(sensitivities, scope);
         hierarchical_verifying_ = false;
         hierarchical_reference_used_ = saved_used;
+        hierarchical_signal_reference_used_ = saved_signal_used;
         hierarchical_reference_missed_ = saved_missed;
         const auto old_flag = old && old->size() == 1U
             && old->front().signal.find("$clocking$") != std::string::npos;
@@ -6754,7 +6758,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     process_.operations.emplace_back(WriteBlockingSlice {
                         SignalRef::direct(member->signal), *lowered, offset });
                 }
-                hierarchical_reference_used_ = true;
+                mark_hierarchical_signal(*target);
                 return true;
             }
         }
