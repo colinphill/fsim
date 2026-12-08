@@ -4181,7 +4181,42 @@ private:
     {
         Interpretations result;
         const auto symbol = support::vhdl_symbol(e.marker_argument);
-        const auto resolution = lookup_.visible(symbol, scope_of(e), regions_.begin(e.source));
+        const auto scope = scope_of(e);
+        const auto at = regions_.begin(e.source);
+        // A unit name written as an expanded name (`5 work.p.cm`, 5.2.4.1,
+        // 8.3): its prefix denotes a library, a primary unit or a region by
+        // visibility, and the unit is selected from it; else the unit name
+        // is a simple name resolved by visibility (12.3).
+        Resolution resolution;
+        const auto* const written = e.referenced_name && !e.referenced_name->spelling.empty()
+            ? &*e.referenced_name
+            : nullptr;
+        if (written == nullptr) {
+            resolution = lookup_.visible(symbol, scope, at);
+        } else {
+            // As name analysis resolves an expanded name (resolve_ordinary):
+            // a library prefix is denoted through its logical name (13.2),
+            // not a visible declaration, so the denotation decides.
+            const auto parts = selected_parts(*written);
+            auto denotation = parts.size() >= 2U
+                ? lookup_.denote(parts.front(), scope, at, resolution)
+                : Denotation { };
+            for (std::size_t i = 1; i < parts.size(); ++i) {
+                if (denotation.kind == Denotation::Kind::none
+                    || denotation.kind == Denotation::Kind::object) {
+                    resolution = Resolution { };
+                    break;
+                }
+                resolution = lookup_.member(denotation, parts[i], scope);
+                if (resolution.status != Visibility::found) {
+                    break;
+                }
+                denotation = lookup_.denote(resolution);
+            }
+            if (parts.size() < 2U) {
+                resolution = Resolution { };
+            }
+        }
         // The unit name a physical literal uses (5.2.4.1): a declared unit
         // (its declaration) or a unit of STD.STANDARD.TIME (its row).
         struct Found {
@@ -4219,7 +4254,9 @@ private:
                     reported_.insert(e.id.value());
                 }
                 error("FSIM-VHDL-NAME-001",
-                    "no visible declaration of '" + e.marker_argument + "'", e.source);
+                    "no visible declaration of '"
+                        + (written != nullptr ? written->spelling : e.marker_argument) + "'",
+                    e.source);
             }
             result.unmodeled = true;
         }
@@ -7152,7 +7189,38 @@ private:
         return { };
     }
 
-    void type_delay(const std::optional<vhdl::Delay>& delay)
+    /// A delay `N unit` the front end folded to its magnitude and unit name
+    /// (no expression node): the unit is a name resolved by visibility
+    /// like any physical literal's (5.2.4.1, 12.3), and a delay is of type
+    /// TIME (10.2, 10.5.2.1), so it must denote a unit of STD.STANDARD.TIME
+    /// where it is written: an object `ns` or the design unit `ns` hides it
+    /// (12.3, 12.4 a)). The folded spelling is the unit's own (an alias or
+    /// a declared unit is no TIME unit row), which lowering reads.
+    void check_folded_delay_unit(const vhdl::DelayValue& value, const ScopeId scope)
+    {
+        if (value.expression || value.unit.empty() || !scope.valid()) {
+            return;
+        }
+        const auto resolution = lookup_.visible(
+            support::vhdl_symbol(value.unit), scope, regions_.begin(value.source));
+        for (const auto& entry : resolution.standard) {
+            if (entry.kind == StandardEntry::Kind::unit
+                && entry.declaration == support::StandardDeclaration::time) {
+                return;
+            }
+        }
+        if (resolution.status == Visibility::not_found) {
+            error("FSIM-VHDL-NAME-001",
+                "no visible declaration of '" + value.unit + "'", value.source);
+            return;
+        }
+        error("FSIM-VHDL-TYPE-001",
+            "no interpretation of '" + value.unit
+                + "' fits: it denotes no unit of type TIME here (IEEE 1076-2019 5.2.4.1, 12.5)",
+            value.source);
+    }
+
+    void type_delay(const std::optional<vhdl::Delay>& delay, const ScopeId scope)
     {
         if (!delay) {
             return;
@@ -7162,6 +7230,7 @@ private:
             if (value.expression) {
                 (void)select(*value.expression, time);
             }
+            check_folded_delay_unit(value, scope);
         };
         one(delay->primary);
         for (const auto& value : { delay->minimum, delay->typical, delay->maximum }) {
@@ -7170,7 +7239,7 @@ private:
             }
         }
         for (const auto& additional : delay->additional) {
-            type_delay(additional);
+            type_delay(additional, scope);
         }
     }
 
@@ -7205,13 +7274,13 @@ private:
                 }
                 for (const auto& element : s.waveform) {
                     if (source && element.value == *source) {
-                        type_delay(element.delay);
+                        type_delay(element.delay, s.scope);
                         continue;
                     }
                     if (!element.disconnect && target) {
                         (void)select(element.value, target);
                     }
-                    type_delay(element.delay);
+                    type_delay(element.delay, s.scope);
                 }
                 break;
             }
@@ -7237,7 +7306,7 @@ private:
                 } else {
                     store_pseudo(element.value, Interpretation::null_value);
                 }
-                type_delay(element.delay);
+                type_delay(element.delay, s.scope);
             }
             if (target) {
                 check_others_assignment_value(s);
@@ -7325,9 +7394,9 @@ private:
                 condition(*s.guard);
             }
         }
-        type_delay(s.delay);
-        type_delay(s.rejection_limit);
-        type_delay(s.disconnection_delay);
+        type_delay(s.delay, s.scope);
+        type_delay(s.rejection_limit, s.scope);
+        type_delay(s.disconnection_delay, s.scope);
         for (const auto& sensitivity : s.sensitivities) {
             if (sensitivity.expression) {
                 (void)select(*sensitivity.expression, { });

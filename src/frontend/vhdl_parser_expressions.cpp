@@ -1043,10 +1043,28 @@ Expression VhdlParser::parse_primary()
         if (at(TokenKind::Identifier) && !binary_operation() && std::ranges::find(physical_literal_terminators, vhdl_name(current().text)) == physical_literal_terminators.end()) {
             const auto unit = advance();
             // The unit by identity (15.4: `u` and `\u\` are different
-            // units; F-K-V162).
-            return marked_expression(support::ExpressionMarker::vhdl_physical,
-                vhdl_identity_key(unit), { std::move(literal) },
-                cover(token.span, unit.span));
+            // units; F-K-V162). A unit name is a name (5.2.4.1, 8.1): an
+            // expanded name `5 work.p.cm` keeps its written spelling for
+            // typing to resolve (8.3); the argument is its last part.
+            auto argument = vhdl_identity_key(unit);
+            auto end = unit.span;
+            std::optional<std::string> selected;
+            while (at(TokenKind::Dot) && at(TokenKind::Identifier, 1)) {
+                advance();
+                const auto part = advance();
+                if (!selected) {
+                    selected = std::string { unit.text };
+                }
+                *selected += '.';
+                *selected += part.text;
+                argument = vhdl_identity_key(part);
+                end = part.span;
+            }
+            auto physical = marked_expression(
+                support::ExpressionMarker::vhdl_physical, std::move(argument),
+                { std::move(literal) }, cover(token.span, end));
+            physical.vhdl_selected_name_spelling = std::move(selected);
+            return physical;
         }
         return literal;
     }

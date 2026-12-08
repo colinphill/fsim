@@ -1890,6 +1890,7 @@ Delay VhdlParser::parse_vhdl_delay(const Token& start) {
   delay.span = cover(start.span, expression.span);
   if (expression.kind == ExpressionKind::Call
       && expression.marker == support::ExpressionMarker::vhdl_physical
+      && !expression.vhdl_selected_name_spelling
       && expression.operands.size() == 1
       && expression.operands.front().kind
           == ExpressionKind::IntegerLiteral) {
