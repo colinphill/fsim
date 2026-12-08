@@ -2656,7 +2656,13 @@ LLVM-MinGW 20260616 targets; MSVC and clang-cl are retired as package
 targets, and building fsim itself with an MSVC-style compiler is no longer
 supported (configure refuses it, 2026-12-08): fsim's subsystems are shared
 libraries everywhere, and the v4 native code generator is a module loaded
-beside them on first use. SystemC plug-in command planning for MSVC/clang-cl
+beside them on first use. The build tree's subsystem libraries export
+every symbol, for tests; a library configured with EXPORT_LIST is installed
+and packaged as a shipped copy (same objects, built in `shipped/`) that
+exports only what the shipped binaries call in it and its data objects, an
+export file each build computes from its own objects
+(scripts/fsim_export_list.py: a version script on ELF, a module-definition
+file on Windows). SystemC plug-in command planning for MSVC/clang-cl
 toolchains is unchanged. Local Debug/Release,
 sanitizer, release-gate and package evidence is complete. Measured Windows
 behavior remains owned only by the pinned post-push LLVM-MinGW lanes. The

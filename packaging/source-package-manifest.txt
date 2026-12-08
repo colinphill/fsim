@@ -143,6 +143,7 @@ cmake/RunScvClosure.cmake
 cmake/RunSdfApplicationClosure.cmake
 cmake/RunSdfClosure.cmake
 cmake/RunSdfVitalClosure.cmake
+cmake/RunShippedLibrariesSmoke.cmake
 cmake/RunSystemVerilogClosureMatrix.cmake
 cmake/RunTclDebuggerTest.cmake
 cmake/RunUvmPhaseTlmExample.cmake
@@ -666,6 +667,7 @@ scripts/cocotb_suite.py
 scripts/create_deterministic_zip.py
 scripts/derive_ieee_packages.py
 scripts/derive_intrinsic_revisions.py
+scripts/fsim_export_list.py
 scripts/gen_vhdl_standard_catalog.py
 scripts/generate_intrinsic_signatures.py
 scripts/generate_vhdl_native_intrinsics.py

@@ -453,10 +453,20 @@ if(
 endif()
 set(FSIM_SUBSYSTEM_LIBRARY_TYPE SHARED)
 
+# EXPORT_LIST: the installed and packaged copy of the library (the shipped
+# copy, linked once the shipped binaries are built) exports only what they
+# call in it and its data objects (scripts/fsim_export_list.py). Every
+# process that loads a library reads its export names, and most of a
+# library's functions are called only inside it. The build tree's library
+# exports every symbol, for tests.
 function(fsim_configure_subsystem_library target)
+  cmake_parse_arguments(PARSE_ARGV 1 FSIM_LIBRARY "EXPORT_LIST" "" "")
   fsim_configure_library(${target})
   if(NOT FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     return()
+  endif()
+  if(FSIM_LIBRARY_EXPORT_LIST)
+    set_property(GLOBAL APPEND PROPERTY FSIM_EXPORT_LIST_LIBRARIES ${target})
   endif()
   # Export every symbol, as static linking made every symbol reachable.
   # Clang keeps hidden symbols out of MinGW's automatic export, so the
@@ -1031,7 +1041,7 @@ add_library(
     src/runtime/vcd_writer.cpp
 )
 add_library(fsim::runtime ALIAS fsim_runtime)
-fsim_configure_subsystem_library(fsim_runtime)
+fsim_configure_subsystem_library(fsim_runtime EXPORT_LIST)
 target_link_libraries(fsim_runtime
   PUBLIC fsim_semantic fsim_tf
   PRIVATE fsim_boost_pfr_headers)
@@ -2075,6 +2085,120 @@ install(
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
+# Shipped copies of the EXPORT_LIST libraries. Every target that compiles
+# sources is listed with its objects in export-lists/objects.tsv, as "ship"
+# (installed binaries, plug-in SDK libraries, third-party code) or "test"
+# (targets under tests/). A library's shipped copy links its own objects
+# with an export file that names what the "ship" targets call in it.
+function(fsim_collect_compiled_targets directory out)
+  get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+  set(found)
+  foreach(target IN LISTS targets)
+    get_target_property(type ${target} TYPE)
+    if(type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY|STATIC_LIBRARY|OBJECT_LIBRARY)$")
+      list(APPEND found ${target})
+    endif()
+  endforeach()
+  get_property(subdirectories DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(subdirectory IN LISTS subdirectories)
+    fsim_collect_compiled_targets("${subdirectory}" nested)
+    list(APPEND found ${nested})
+  endforeach()
+  set(${out} ${found} PARENT_SCOPE)
+endfunction()
+
+get_property(FSIM_EXPORT_LIST_LIBRARIES GLOBAL PROPERTY FSIM_EXPORT_LIST_LIBRARIES)
+if(FSIM_EXPORT_LIST_LIBRARIES)
+  set(FSIM_EXPORT_LIST_OBJECTS "${PROJECT_BINARY_DIR}/export-lists/objects.tsv")
+  fsim_collect_compiled_targets("${PROJECT_SOURCE_DIR}" FSIM_COMPILED_TARGETS)
+  set(FSIM_EXPORT_LIST_OBJECT_LINES)
+  set(FSIM_SHIPPED_CONSUMERS)
+  foreach(target IN LISTS FSIM_COMPILED_TARGETS)
+    get_target_property(source_dir ${target} SOURCE_DIR)
+    file(RELATIVE_PATH relative "${PROJECT_SOURCE_DIR}" "${source_dir}")
+    if(relative MATCHES "^tests(/|$)")
+      set(kind test)
+    else()
+      set(kind ship)
+      get_target_property(excluded ${target} EXCLUDE_FROM_ALL)
+      get_property(directory_excluded DIRECTORY "${source_dir}"
+        PROPERTY EXCLUDE_FROM_ALL)
+      if(NOT excluded AND NOT directory_excluded)
+        list(APPEND FSIM_SHIPPED_CONSUMERS ${target})
+      endif()
+    endif()
+    string(APPEND FSIM_EXPORT_LIST_OBJECT_LINES
+      "${target}\t${kind}\t$<JOIN:$<TARGET_OBJECTS:${target}>,\n${target}\t${kind}\t>\n")
+  endforeach()
+  file(GENERATE OUTPUT "${FSIM_EXPORT_LIST_OBJECTS}"
+    CONTENT "${FSIM_EXPORT_LIST_OBJECT_LINES}")
+
+  foreach(library IN LISTS FSIM_EXPORT_LIST_LIBRARIES)
+    set(shipped ${library}_shipped)
+    if(WIN32)
+      set(exports "${PROJECT_BINARY_DIR}/export-lists/${library}.def")
+      set(format def)
+    else()
+      set(exports "${PROJECT_BINARY_DIR}/export-lists/${library}.map")
+      set(format elf)
+    endif()
+    set(consumers ${FSIM_SHIPPED_CONSUMERS})
+    list(REMOVE_ITEM consumers ${library})
+    add_custom_command(
+      OUTPUT "${exports}"
+      COMMAND "${FSIM_PYTHON_EXECUTABLE}" -I
+        "${PROJECT_SOURCE_DIR}/scripts/fsim_export_list.py"
+        --nm "${CMAKE_NM}" --objects "${FSIM_EXPORT_LIST_OBJECTS}"
+        --library ${library} --format ${format} --output "${exports}"
+      DEPENDS
+        "${PROJECT_SOURCE_DIR}/scripts/fsim_export_list.py"
+        "${FSIM_EXPORT_LIST_OBJECTS}" ${library} ${consumers}
+      COMMENT "Computing the exports of the shipped ${library}"
+      VERBATIM
+    )
+    add_custom_target(${shipped}_exports DEPENDS "${exports}")
+    add_library(${shipped} SHARED $<TARGET_OBJECTS:${library}>)
+    add_dependencies(${shipped} ${shipped}_exports)
+    target_link_libraries(${shipped}
+      PRIVATE $<TARGET_PROPERTY:${library},LINK_LIBRARIES>)
+    get_target_property(options ${library} LINK_OPTIONS)
+    if(options)
+      target_link_options(${shipped} PRIVATE ${options})
+    endif()
+    if(WIN32)
+      target_link_options(${shipped} PRIVATE "${exports}")
+    else()
+      target_link_options(${shipped} PRIVATE
+        "LINKER:--version-script=${exports}")
+      set_target_properties(${shipped} PROPERTIES
+        VERSION "${PROJECT_VERSION}" SOVERSION "${PROJECT_VERSION}")
+    endif()
+    set_target_properties(${shipped} PROPERTIES
+      OUTPUT_NAME ${library}
+      LINKER_LANGUAGE CXX
+      LINK_DEPENDS "${exports}"
+      LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/shipped"
+      RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/shipped"
+      ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/shipped")
+    get_target_property(install_rpath ${library} INSTALL_RPATH)
+    if(install_rpath)
+      set_target_properties(${shipped} PROPERTIES INSTALL_RPATH "${install_rpath}")
+    endif()
+  endforeach()
+  if(FSIM_BUILD_TESTS)
+    # The shipped copies must serve every shipped binary (CI: fsim on them).
+    add_test(
+      NAME fsim.shipped-libraries
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_SHIPPED_DIR=${PROJECT_BINARY_DIR}/shipped"
+        "-DFSIM_OUTPUT_DIR=${PROJECT_BINARY_DIR}/tests/shipped-libraries"
+        -P "${PROJECT_SOURCE_DIR}/cmake/RunShippedLibrariesSmoke.cmake")
+    set_tests_properties(fsim.shipped-libraries PROPERTIES
+      LABELS "fast;install;packaging" TIMEOUT 600)
+  endif()
+endif()
+
 if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
   # Subsystem libraries are runtime dependencies only: their import libraries
   # and development symlinks are not a public link surface.
@@ -2087,6 +2211,10 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     if(TARGET ${target})
       list(APPEND FSIM_SUBSYSTEM_TARGETS ${target})
     endif()
+  endforeach()
+  # A library with an export list is installed as its shipped copy.
+  foreach(library IN LISTS FSIM_EXPORT_LIST_LIBRARIES)
+    list(TRANSFORM FSIM_SUBSYSTEM_TARGETS REPLACE "^${library}$" "${library}_shipped")
   endforeach()
   install(
     TARGETS ${FSIM_SUBSYSTEM_TARGETS}
