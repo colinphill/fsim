@@ -136,6 +136,10 @@ struct SpecializationCache {
     /// replacement records): every specialization of its class is then the
     /// same, set with overlay_class.
     bool overlay_determined { };
+    /// VHDL signal types and layouts by subtype indication
+    /// (hierarchy_packages.cpp, CompiledVhdlSignalTypeMemo); equal
+    /// interface specializations share one.
+    std::shared_ptr<void> vhdl_signal_types;
 };
 
 [[nodiscard]] inline SpecializationCache& specialization_cache(

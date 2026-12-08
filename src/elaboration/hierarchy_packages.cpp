@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "specialization_cache.hpp"
 #include "elaboration_vhdl_configuration_hir.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "hierarchy_builder_internal.hpp"
@@ -2844,14 +2845,108 @@ provided_type_of_stored_identity(
         return leaves(leaves, root, owner_scope, 0U);
     }
 
-    std::optional<CompiledVhdlSignalLayout>
-    compiled_vhdl_named_signal_layout(
+    // The signal types and layouts of subtype indications in one
+    // specialization, by indication and owner scope. A memo lives in the
+    // specialization's client cache (SpecializationCache::vhdl_signal_types),
+    // so copies share it and replace() drops it; equal interface
+    // specializations share it like their resolution memos
+    // (HierarchyBuilder::share_vhdl_specialization_memos). An entry is keyed
+    // by the whole indication (SubtypeIndication::operator==, names with
+    // their sources), so a hit is the computation the entry recorded.
+    struct CompiledVhdlSignalTypeMemo {
+        struct Entry {
+            semantic::vhdl::SubtypeIndication root;
+            std::optional<semantic::ScopeId> scope;
+            std::optional<std::optional<PackedTypeMetadata>> type;
+            std::optional<std::optional<CompiledVhdlSignalLayout>> layout;
+        };
+        std::mutex mutex;
+        std::unordered_map<std::size_t, std::vector<Entry>> entries;
+    };
+
+    // A specialization has a memo only while the builder keeps it as a
+    // memo donor or it shares a donor's
+    // (HierarchyBuilder::share_vhdl_specialization_memos): later equal
+    // instances are what the memo serves, and a distinct specialization
+    // would otherwise keep one for the whole elaboration. Owning: a donor
+    // the builder drops releases its memo while a caller may still hold it.
+    std::shared_ptr<CompiledVhdlSignalTypeMemo> compiled_vhdl_signal_type_memo(
+        const semantic::SpecializedHirUnit& specialization, const bool create)
+    {
+        auto& cache = specialization_cache(specialization);
+        semantic::detail::SharedCacheLock lock {
+            semantic::detail::shared_cache_creation_mutex()
+        };
+        if (!cache.vhdl_signal_types && create) {
+            cache.vhdl_signal_types = std::make_shared<CompiledVhdlSignalTypeMemo>();
+        }
+        return std::static_pointer_cast<CompiledVhdlSignalTypeMemo>(cache.vhdl_signal_types);
+    }
+
+    std::size_t compiled_vhdl_signal_type_memo_hash(
+        const semantic::vhdl::SubtypeIndication& root,
+        const std::optional<semantic::ScopeId> scope)
+    {
+        auto hash = semantic::vhdl::subtype_indication_hash(root);
+        const std::size_t scope_value = scope ? std::size_t { scope->value() } + 1U : 0U;
+        hash ^= scope_value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+        return hash;
+    }
+
+    // The memoized result `Member` of (root, scope), else `compute()`
+    // recorded there.
+    template <auto Member, typename Compute>
+    auto compiled_vhdl_memoized_signal_type(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& root,
-        const std::optional<semantic::ScopeId> owner_scope = std::nullopt,
+        const std::optional<semantic::ScopeId> scope,
+        Compute&& compute)
+    {
+        const auto held = compiled_vhdl_signal_type_memo(specialization, false);
+        if (!held) {
+            return compute();
+        }
+        auto& memo = *held;
+        const auto hash = compiled_vhdl_signal_type_memo_hash(root, scope);
+        const auto find = [&]() -> CompiledVhdlSignalTypeMemo::Entry* {
+            const auto bucket = memo.entries.find(hash);
+            if (bucket == memo.entries.end()) {
+                return nullptr;
+            }
+            for (auto& entry : bucket->second) {
+                if (entry.scope == scope && entry.root == root) {
+                    return &entry;
+                }
+            }
+            return nullptr;
+        };
+        {
+            const std::scoped_lock lock { memo.mutex };
+            if (const auto* const entry = find(); entry && (entry->*Member)) {
+                return *(entry->*Member);
+            }
+        }
+        auto result = compute();
+        const std::scoped_lock lock { memo.mutex };
+        auto* entry = find();
+        if (entry == nullptr) {
+            entry = &memo.entries[hash].emplace_back(
+                CompiledVhdlSignalTypeMemo::Entry { root, scope, std::nullopt, std::nullopt });
+        }
+        if (!(entry->*Member)) {
+            entry->*Member = result;
+        }
+        return result;
+    }
+
+    std::optional<CompiledVhdlSignalLayout>
+    compiled_vhdl_named_signal_layout_uncached(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& root,
+        const std::optional<semantic::ScopeId> owner_scope,
         const std::function<std::optional<semantic::vhdl::RangeConstraint>(
             const semantic::vhdl::RangeConstraint&)>*
-            inherited_array_range = nullptr)
+            inherited_array_range)
     {
         std::unordered_set<std::uint32_t> visiting;
         std::unordered_set<std::uint32_t> element_visiting;
@@ -3685,6 +3780,25 @@ provided_type_of_stored_identity(
         };
         return resolve_subtype(compiled_vhdl_link_subtype(
             specialization, root, owner_scope));
+    }
+    std::optional<CompiledVhdlSignalLayout>
+    compiled_vhdl_named_signal_layout(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& root,
+        const std::optional<semantic::ScopeId> owner_scope = std::nullopt,
+        const std::function<std::optional<semantic::vhdl::RangeConstraint>(
+            const semantic::vhdl::RangeConstraint&)>*
+            inherited_array_range = nullptr)
+    {
+        if (inherited_array_range != nullptr) {
+            return compiled_vhdl_named_signal_layout_uncached(
+                specialization, root, owner_scope, inherited_array_range);
+        }
+        return compiled_vhdl_memoized_signal_type<&CompiledVhdlSignalTypeMemo::Entry::layout>(
+            specialization, root, owner_scope, [&] {
+                return compiled_vhdl_named_signal_layout_uncached(
+                    specialization, root, owner_scope, nullptr);
+            });
     }
 
     void insert_compiled_default(
@@ -4597,10 +4711,10 @@ provided_type_of_stored_identity(
         return type_default(reference, width);
     }
 
-    std::optional<PackedTypeMetadata> compiled_vhdl_signal_type(
+    std::optional<PackedTypeMetadata> compiled_vhdl_signal_type_uncached(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& root,
-        const std::optional<semantic::ScopeId> owner_scope = std::nullopt)
+        const std::optional<semantic::ScopeId> owner_scope)
     {
         std::unordered_set<std::uint32_t> visiting;
         const semantic::CompiledDesignResolver type_resolver {
@@ -5556,6 +5670,16 @@ provided_type_of_stored_identity(
             result->integer_range.reset();
         }
         return result;
+    }
+    std::optional<PackedTypeMetadata> compiled_vhdl_signal_type(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& root,
+        const std::optional<semantic::ScopeId> owner_scope = std::nullopt)
+    {
+        return compiled_vhdl_memoized_signal_type<&CompiledVhdlSignalTypeMemo::Entry::type>(
+            specialization, root, owner_scope, [&] {
+                return compiled_vhdl_signal_type_uncached(specialization, root, owner_scope);
+            });
     }
 
     CompiledVhdlResolutionBinding compiled_vhdl_resolution_binding(
@@ -6911,24 +7035,27 @@ provided_type_of_stored_identity(
     // by the STANDARD declaration a mark along the subtype chain denotes as
     // analysis stored it (12.3), never by a spelling: a design type named
     // REAL is not the predefined one.
-    bool compiled_vhdl_predefined_subtype(
+    // Visits the STANDARD base type each mark along a subtype's chain
+    // denotes, the subtype first, until `visit` returns true (then true) or
+    // the chain ends (false).
+    template <typename Visit>
+    bool compiled_vhdl_visit_standard_marks(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
         const semantic::ScopeId scope,
-        const support::StandardDeclaration row)
+        Visit&& visit)
     {
-        const auto denotes_row = [&](const semantic::vhdl::SubtypeIndication& mark) {
+        const auto row_of = [](const semantic::vhdl::SubtypeIndication& mark) {
             return semantic::vhdl::standard_base_type(
-                       compiled_vhdl_standard_mark(mark))
-                == row;
+                compiled_vhdl_standard_mark(mark));
         };
-        if (denotes_row(subtype)) {
+        if (visit(row_of(subtype))) {
             return true;
         }
         auto current = compiled_vhdl_link_subtype(specialization, subtype, scope);
         std::unordered_set<std::uint32_t> visited;
         for (;;) {
-            if (denotes_row(current)) {
+            if (visit(row_of(current))) {
                 return true;
             }
             const auto type_id = current.type_mark.target;
@@ -6951,6 +7078,16 @@ provided_type_of_stored_identity(
         }
     }
 
+    bool compiled_vhdl_predefined_subtype(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const semantic::ScopeId scope,
+        const support::StandardDeclaration row)
+    {
+        return compiled_vhdl_visit_standard_marks(specialization, subtype, scope,
+            [&](const support::StandardDeclaration denoted) { return denoted == row; });
+    }
+
     bool compiled_vhdl_real_subtype(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
@@ -6964,19 +7101,31 @@ provided_type_of_stored_identity(
     // INTEGER_VECTOR, REAL_VECTOR or TIME_VECTOR; IEEE 1076-2019 16.3) a
     // subtype denotes or is derived from, by the STANDARD declarations its
     // marks denote as analysis stored them (12.3); none for any other
-    // subtype, a design type named BIT_VECTOR included.
+    // subtype, a design type named BIT_VECTOR included. One walk of the
+    // chain; the first row in this order that any mark denotes.
     support::StandardDeclaration compiled_vhdl_standard_array_root(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
         const semantic::ScopeId scope)
     {
         using SD = support::StandardDeclaration;
-        for (const auto row : { SD::string, SD::bit_vector,
-                 SD::boolean_vector, SD::integer_vector, SD::real_vector,
-                 SD::time_vector }) {
-            if (compiled_vhdl_predefined_subtype(
-                    specialization, subtype, scope, row)) {
-                return row;
+        static constexpr std::array rows { SD::string, SD::bit_vector,
+            SD::boolean_vector, SD::integer_vector, SD::real_vector,
+            SD::time_vector };
+        std::array<bool, rows.size()> denoted { };
+        compiled_vhdl_visit_standard_marks(specialization, subtype, scope,
+            [&](const SD row) {
+                for (std::size_t index = 0; index < rows.size(); ++index) {
+                    if (rows[index] == row) {
+                        denoted[index] = true;
+                    }
+                }
+                // The first row cannot be preceded; stop once it is seen.
+                return denoted[0];
+            });
+        for (std::size_t index = 0; index < rows.size(); ++index) {
+            if (denoted[index]) {
+                return rows[index];
             }
         }
         return SD::none;
@@ -33599,13 +33748,24 @@ void HierarchyBuilder::share_vhdl_specialization_memos(
             && std::ranges::equal(other.actual_identities,
                 overlay.actual_identities, same_validation_actual)) {
             specialization.share_resolution_memos(donor->unit);
+            compiled_vhdl_signal_type_memo(donor->unit, true);
+            specialization_cache(specialization).vhdl_signal_types
+                = specialization_cache(donor->unit).vhdl_signal_types;
             std::rotate(donors.begin(), donor, std::next(donor));
             return;
         }
     }
     if (donors.size() == vhdl_specialization_memo_donor_limit) {
+        // Its signal-type memo serves later equal instances only; the
+        // specialization itself stays in the hierarchy and would keep it.
+        auto& dropped = specialization_cache(donors.back().unit);
+        const semantic::detail::SharedCacheLock lock {
+            semantic::detail::shared_cache_creation_mutex()
+        };
+        dropped.vhdl_signal_types.reset();
         donors.pop_back();
     }
+    compiled_vhdl_signal_type_memo(specialization, true);
     donors.insert(donors.begin(),
         VhdlSpecializationMemoDonor { key, specialization });
 }
