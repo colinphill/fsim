@@ -20,7 +20,9 @@ foreach(FSIM_REQUIRED IN ITEMS
     FSIM_API_LIBRARY_DIR
     FSIM_CMAKE_GENERATOR
     FSIM_C_COMPILER
-    FSIM_CXX_COMPILER)
+    FSIM_CXX_COMPILER
+    FSIM_PYTHON_EXECUTABLE
+    FSIM_NM)
   if(NOT DEFINED ${FSIM_REQUIRED} OR "${${FSIM_REQUIRED}}" STREQUAL "")
     message(FATAL_ERROR "${FSIM_REQUIRED} is required")
   endif()
@@ -72,10 +74,6 @@ set(FSIM_EXPECTED_PATHS
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/vpi_user.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/sv_vpi_user.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/api.h"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/diagnostic/diagnostic.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/hierarchy_path.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/lookup_verify.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/model.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/native_plugin_abi.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/tf_plugin_abi.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/veriuser.h"
@@ -84,25 +82,8 @@ set(FSIM_EXPECTED_PATHS
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/vpi_bridge.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/vhpi_bridge.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/simir_driver_inventory.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/transaction_record.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/project/project.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/platform/dynamic_library.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/accellera.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_protocol.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_direct.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_session.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_execution.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_synchronization.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_value_codec.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_value_endpoint.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_tlm1.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_tlm2.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_inventory.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_inventory_accellera.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_binding_inventory.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_binding_inventory_accellera.hpp"
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_observation.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc_abi.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/version.hpp"
   "${FSIM_STAGE}/${FSIM_LIBDIR}/cmake/fsim/fsimConfig.cmake"
@@ -154,9 +135,32 @@ foreach(FSIM_HEADER IN LISTS FSIM_INSTALLED_HEADERS)
   endif()
 endforeach()
 list(LENGTH FSIM_INSTALLED_HEADERS FSIM_INSTALLED_HEADER_COUNT)
-if(FSIM_INSTALLED_HEADER_COUNT LESS 40)
+if(FSIM_INSTALLED_HEADER_COUNT LESS 10)
   message(FATAL_ERROR
     "installed header check found ${FSIM_INSTALLED_HEADER_COUNT} fsim headers")
+endif()
+
+# Every C++ function an installed header declares out of line is exported by
+# an installed library: the shipped libraries export only what fsim's own
+# binaries call (clang AST of the installed headers, ELF dynamic symbols).
+execute_process(
+  COMMAND "${FSIM_CXX_COMPILER}" --version
+  OUTPUT_VARIABLE FSIM_CXX_VERSION
+  ERROR_QUIET)
+if(FSIM_CXX_VERSION MATCHES "clang" AND CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
+  execute_process(
+    COMMAND "${FSIM_PYTHON_EXECUTABLE}" -I
+      "${FSIM_SOURCE_DIR}/scripts/check_installed_header_exports.py"
+      "${FSIM_CXX_COMPILER}" "${FSIM_NM}"
+      "${FSIM_STAGE}/${FSIM_INCLUDEDIR}" "${FSIM_HEADER_CHECK_DIR}"
+      "${FSIM_STAGE}/${FSIM_LIBDIR}"
+    RESULT_VARIABLE FSIM_EXPORT_RESULT
+    OUTPUT_VARIABLE FSIM_EXPORT_OUTPUT
+    ERROR_VARIABLE FSIM_EXPORT_OUTPUT)
+  if(NOT FSIM_EXPORT_RESULT EQUAL 0)
+    message(FATAL_ERROR "${FSIM_EXPORT_OUTPUT}")
+  endif()
+  message(STATUS "${FSIM_EXPORT_OUTPUT}")
 endif()
 
 file(SHA256
@@ -212,30 +216,6 @@ foreach(FSIM_FRONTIER_HEADER IN ITEMS
 endforeach()
 
 file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/diagnostic/diagnostic.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/diagnostic/diagnostic.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: diagnostic/diagnostic.hpp")
-endif()
-
-foreach(FSIM_SEMANTIC_HEADER IN ITEMS hierarchy_path.hpp lookup_verify.hpp model.hpp)
-  file(SHA256
-    "${FSIM_SOURCE_DIR}/include/fsim/semantic/${FSIM_SEMANTIC_HEADER}"
-    FSIM_SOURCE_DIGEST)
-  file(SHA256
-    "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/${FSIM_SEMANTIC_HEADER}"
-    FSIM_INSTALLED_DIGEST)
-  if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-    message(FATAL_ERROR
-      "installed public header changed: semantic/${FSIM_SEMANTIC_HEADER}")
-  endif()
-endforeach()
-
-file(SHA256
   "${FSIM_SOURCE_DIR}/include/fsim/systemc/accellera.hpp"
   FSIM_SOURCE_DIGEST)
 file(SHA256
@@ -245,122 +225,23 @@ if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
   message(FATAL_ERROR "installed public header changed: systemc/accellera.hpp")
 endif()
 
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_protocol.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_protocol.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
+# fsim's own C++ interfaces are not installed (owner 2026-12-08): the
+# installed C++ surface is what SystemC models compile against.
+file(GLOB FSIM_INTERNAL_HEADERS
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_*"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/scv_*"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/hierarchy.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/incremental.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/plugin_*"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/transaction_record.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/diagnostic"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/project"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/platform")
+if(FSIM_INTERNAL_HEADERS)
   message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_protocol.hpp")
+    "fsim's internal headers are installed: ${FSIM_INTERNAL_HEADERS}")
 endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_direct.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_direct.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_direct.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_session.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_session.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_session.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_execution.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_execution.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_execution.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_synchronization.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_synchronization.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_synchronization.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_value_codec.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_value_codec.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_value_codec.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_value_endpoint.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_value_endpoint.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_value_endpoint.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_tlm1.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_tlm1.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_tlm1.hpp")
-endif()
-
-file(SHA256
-  "${FSIM_SOURCE_DIR}/include/fsim/systemc/kernel_backend_tlm2.hpp"
-  FSIM_SOURCE_DIGEST)
-file(SHA256
-  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_tlm2.hpp"
-  FSIM_INSTALLED_DIGEST)
-if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-  message(FATAL_ERROR
-    "installed public header changed: systemc/kernel_backend_tlm2.hpp")
-endif()
-
-foreach(FSIM_INVENTORY_HEADER IN ITEMS
-    kernel_backend_inventory.hpp
-    kernel_backend_inventory_accellera.hpp
-    kernel_backend_binding_inventory.hpp
-    kernel_backend_binding_inventory_accellera.hpp
-    kernel_backend_observation.hpp)
-  file(SHA256
-    "${FSIM_SOURCE_DIR}/include/fsim/systemc/${FSIM_INVENTORY_HEADER}"
-    FSIM_SOURCE_DIGEST)
-  file(SHA256
-    "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/${FSIM_INVENTORY_HEADER}"
-    FSIM_INSTALLED_DIGEST)
-  if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
-    message(FATAL_ERROR
-      "installed public header changed: systemc/${FSIM_INVENTORY_HEADER}")
-  endif()
-endforeach()
 
 foreach(FSIM_UPSTREAM_HEADER IN ITEMS systemc systemc.h tlm tlm.h)
   file(SHA256

@@ -2044,17 +2044,6 @@ install(
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim"
 )
 install(
-  FILES include/fsim/diagnostic/diagnostic.hpp
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/diagnostic"
-)
-install(
-  FILES
-    include/fsim/semantic/hierarchy_path.hpp
-    include/fsim/semantic/lookup_verify.hpp
-    include/fsim/semantic/model.hpp
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/semantic"
-)
-install(
   FILES
     include/fsim/runtime/native_plugin_abi.h
     include/fsim/runtime/tf_plugin_abi.h
@@ -2064,24 +2053,18 @@ install(
     include/fsim/runtime/vpi_bridge.h
     include/fsim/runtime/vhpi_bridge.h
     include/fsim/runtime/simir_driver_inventory.hpp
-    include/fsim/runtime/transaction_record.hpp
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/runtime"
 )
-# The headers the installed SystemC facade tree includes (incremental and
-# plug-in compiler: the project model; plug-in loader: dynamic libraries):
-# every installed header compiles on its own (fsim.installed-public-contract).
+# The installed C++ surface is what SystemC models compile against: the
+# Accellera bridge (and SCV's scv.hpp, installed with SCV). fsim's own C++
+# interfaces (SystemC/SCV backends, workspace compilation, plug-in loading,
+# project, diagnostics, semantic model) are not installed (owner 2026-12-08):
+# the shipped libraries export only what fsim's binaries call, so their
+# functions could not be linked (fsim.installed-public-contract checks every
+# out-of-line C++ function an installed header declares is exported).
 install(
-  FILES include/fsim/project/project.hpp
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/project"
-)
-install(
-  FILES include/fsim/platform/dynamic_library.hpp
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/platform"
-)
-install(
-  DIRECTORY include/fsim/systemc/
+  FILES include/fsim/systemc/accellera.hpp
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/systemc"
-  PATTERN "scv.hpp" EXCLUDE
 )
 if(TARGET fsim)
   install(

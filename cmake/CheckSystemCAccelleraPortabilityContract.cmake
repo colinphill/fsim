@@ -35,7 +35,9 @@ function(fsim_forbid_tokens relative_path)
 endfunction()
 
 fsim_require_tokens(include/fsim/systemc.hpp
-  "fsim/systemc/accellera.hpp"
+  "fsim/systemc/accellera.hpp")
+# The convenience include is the model surface only (owner 2026-12-08).
+fsim_forbid_tokens(include/fsim/systemc.hpp
   "fsim/systemc/incremental.hpp")
 fsim_require_tokens(include/systemc "fsim/systemc.hpp")
 foreach(path IN ITEMS

@@ -11,8 +11,13 @@ The installed v1 surface is:
 
 - `fsim`, `fsim-vhdl`, `fsim-sv`, `fsim-elab`, and `fsim-run` commands;
 - `fsim/api.h`, `fsim/systemc.hpp`, `fsim/systemc_abi.h`,
-  `fsim/version.hpp`, the `<systemc>` compatibility header, and the complete
-  `fsim/systemc/` facade header tree;
+  `fsim/version.hpp`, the `<systemc>` compatibility header, and the C++
+  headers SystemC models compile against (`fsim/systemc/accellera.hpp` and
+  SCV's `fsim/systemc/scv.hpp`). fsim's own C++ interfaces (SystemC and SCV
+  backends, workspace compilation, plug-in loading, project, diagnostics,
+  semantic model) are not installed: every installed header compiles on its
+  own against the install, and every C++ function an installed header
+  declares out of line is exported by an installed library;
 - the `fsim_api` shared library and `fsim_systemc_plugin_exports` library;
 - the bundled Tcl runtime and license when selected; and
 - project documentation including the producer-independent UVM tutorial and

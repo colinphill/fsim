@@ -131,17 +131,18 @@ corresponding receipt alternative for lifecycle or execution results and
 closes the backend explicitly. The former serialized message exchange,
 handshake, framing, and loopback replay are not part of this interface.
 
-`kernel_backend_direct.hpp` declares this C++ interface. The native plug-in
+`kernel_backend_direct.hpp` declares this C++ interface; it is internal to
+fsim and not installed (nor are the other `kernel_backend_*` and fsim's
+`scv_*` backend headers). The native plug-in
 C ABI and its version are unchanged: model authors continue using the
 `SC_FSIM_EXPORT` helpers and do not need to adopt the internal request types.
 Value, TLM, observation, and transaction-record serializers remain available
 where persisted artifact formats require them; they are not used to marshal
 an in-process kernel call.
 
-For installed C++ SCV probe callers, `ScvResourceMetrics::serialized_bytes`
-is now `record_payload_bytes`. The metric counts standalone persisted
-`TransactionRecord` payload bytes, not a removed transport envelope; update
-source references to the new member name.
+Inside fsim, `ScvResourceMetrics::serialized_bytes` is now
+`record_payload_bytes`. The metric counts standalone persisted
+`TransactionRecord` payload bytes, not a removed transport envelope.
 
 ## Workspace compilation and linking
 

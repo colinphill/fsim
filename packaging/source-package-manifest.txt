@@ -659,6 +659,7 @@ packaging/v3-supply-chain-inventory.tsv
 scripts/audit_msvc_test_strings.py
 scripts/check_elaboration_text_matching.py
 scripts/check_ieee_derived_sources.py
+scripts/check_installed_header_exports.py
 scripts/check_run_state_classification.py
 scripts/check_vhdl_native_spellings.py
 scripts/check_vhdl_operator_spellings.py

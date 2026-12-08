@@ -2,4 +2,3 @@
 #pragma once
 
 #include "fsim/systemc/accellera.hpp"
-#include "fsim/systemc/incremental.hpp"
