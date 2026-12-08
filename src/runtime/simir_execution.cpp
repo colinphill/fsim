@@ -517,6 +517,13 @@ void Interpreter::Impl::invoke_subprogram(
     if (operation.callee >= subprograms.size()) {
         fail(process, "invoked subprogram program is not in the design");
     }
+    static const bool profile = std::getenv("FSIM_PROFILE_PHASES") != nullptr;
+    if (profile) {
+        if (invoked_subprogram_programs.size() != subprograms.size()) {
+            invoked_subprogram_programs.resize(subprograms.size(), 0U);
+        }
+        invoked_subprogram_programs[operation.callee] = 1U;
+    }
     auto& cold = process.cold();
     constexpr std::size_t maximum_depth { 2000U };
     if (cold.subprogram_activations.size() >= maximum_depth) {

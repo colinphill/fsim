@@ -344,6 +344,12 @@ struct InterpretationCounts {
     std::vector<std::pair<const char*, std::uint64_t>> kernel_operations_by;
     /// FSIM_PROFILE_PHASES: `executes` by program name.
     std::vector<std::pair<std::string, std::uint64_t>> executed_programs;
+    /// FSIM_PROFILE_PHASES: the design's subprogram programs and their
+    /// operations, and those the reference evaluator invoked.
+    std::uint64_t subprogram_programs { };
+    std::uint64_t subprogram_operations { };
+    std::uint64_t invoked_subprogram_programs { };
+    std::uint64_t invoked_subprogram_operations { };
     /// Compact constant drivers run (Impl::execute_compact_constant): one
     /// fixed routine per driver shape, which does not interpret operations.
     std::uint64_t constant_drivers { };

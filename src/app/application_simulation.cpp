@@ -410,6 +410,12 @@ runtime::RunResult Simulation::run(
                 std::cerr << "fsim-profile: class-executor-site " << site
                           << " count=" << count << '\n';
             }
+            std::cerr << "fsim-profile: subprogram-programs programs="
+                      << counts.subprogram_programs
+                      << " operations=" << counts.subprogram_operations
+                      << " invoked_programs=" << counts.invoked_subprogram_programs
+                      << " invoked_operations="
+                      << counts.invoked_subprogram_operations << '\n';
             for (const auto& [program, count] : counts.executed_programs) {
                 auto name = program;
                 std::ranges::replace(name, ' ', '_');

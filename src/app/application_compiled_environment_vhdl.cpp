@@ -7,6 +7,7 @@
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -164,6 +165,74 @@ namespace {
                 "VHDL package subprogram '" + specification.name
                     + "' has no unique conforming body",
                 source_span(design, specification.source));
+        }
+    }
+
+    /// The subprogram bodies of a package body (IEEE 1076-2019 4.8), by
+    /// designator (15.4: one symbol per identifier).
+    using SubprogramBodies = std::unordered_map<std::uint32_t,
+        std::vector<const vh::Declaration*>>;
+
+    [[nodiscard]] SubprogramBodies subprogram_bodies(
+        const semantic::CompiledDesign& design, const vh::Unit& body)
+    {
+        SubprogramBodies result;
+        for (const auto id : body.declarations) {
+            const auto* item = declaration(design, id);
+            if (item != nullptr
+                && (item->form == vh::DeclarationForm::function
+                    || item->form == vh::DeclarationForm::procedure)
+                && item->callable && item->callable->defined) {
+                result[vh::declared_identifier_symbol(*item).index()].push_back(item);
+            }
+        }
+        return result;
+    }
+
+    /// 4.8, 4.10: the subprogram body of the package body that completes
+    /// subprogram declaration `specification` of its package: the one of
+    /// its designator and kind whose specification conforms to it. Stored
+    /// as the declaration's completion, so the callable resolver reads the
+    /// body from the link instead of searching the package body by name
+    /// (gate BD2 E5, as analysis links the subprograms of a package that
+    /// is a declarative item; REPLAN R6 S5). In verify mode the link is
+    /// checked against that search.
+    void link_callable(const semantic::CompiledDesign& design,
+        const vh::Unit& package, const vh::Declaration& specification,
+        const SubprogramBodies& bodies, std::vector<Completion>& completions)
+    {
+        const auto found = bodies.find(
+            vh::declared_identifier_symbol(specification).index());
+        const vh::Declaration* linked = nullptr;
+        if (found != bodies.end()) {
+            for (const auto* const body : found->second) {
+                if (body->callable->function == specification.callable->function
+                    && semantic::vhdl_specifications_conform(
+                        design, specification, *body)) {
+                    linked = body;
+                    break;
+                }
+            }
+        }
+        if (semantic::lookup_verify_enabled()) {
+            const semantic::CompiledDesignResolver resolver { design, package.id };
+            const auto searched
+                = resolver.resolve_vhdl_callable(specification.id).unique();
+            const auto* const body = searched
+                ? declaration(design, searched->body)
+                : nullptr;
+            const auto* const conforming = body != nullptr && body->callable
+                    && semantic::vhdl_specifications_conform(design, specification, *body)
+                ? body
+                : nullptr;
+            if (conforming != linked) {
+                semantic::lookup_mismatch(
+                    "application_compiled_environment_vhdl.cpp:link_callable: "
+                    "package subprogram completion");
+            }
+        }
+        if (linked != nullptr) {
+            completions.push_back({ specification.id, linked->id, linked->source });
         }
     }
 
@@ -439,6 +508,14 @@ namespace {
             const auto constants = package.body != nullptr
                 ? body_constants(design, package.body->declarations, std::nullopt)
                 : BodyConstants { };
+            // Subprogram completions are linked on the analyzed design the
+            // elaboration lowers (validate_and_link_vhdl_compiled_environment):
+            // the compile-time pairing pass runs before name analysis, when
+            // the profiles' type marks are not yet resolved.
+            const bool link_subprograms = pass == PackagePass::both;
+            const auto subprograms = package.body != nullptr && link_subprograms
+                ? subprogram_bodies(design, *package.body)
+                : SubprogramBodies { };
             for (const auto id : specification.declarations) {
                 const auto* item = declaration(design, id);
                 // A copy of a generic-mapped package (IEEE 1076-2019 4.9: a
@@ -455,9 +532,14 @@ namespace {
                         *item, diagnostics, completions, pass);
                 } else if ((item->form == vh::DeclarationForm::function
                                || item->form == vh::DeclarationForm::procedure)
-                    && item->callable && !item->callable->defined
-                    && conforms(pass)) {
-                    validate_callable(design, specification, *item, diagnostics);
+                    && item->callable && !item->callable->defined) {
+                    if (conforms(pass)) {
+                        validate_callable(design, specification, *item, diagnostics);
+                    }
+                    if (link_subprograms && package.body != nullptr && !item->completion) {
+                        link_callable(design, specification, *item, subprograms,
+                            completions);
+                    }
                 } else if ((item->form == vh::DeclarationForm::generic_function_template
                                || item->form == vh::DeclarationForm::generic_procedure_template)
                     && conforms(pass)) {

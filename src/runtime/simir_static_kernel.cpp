@@ -14305,6 +14305,19 @@ InterpretationCounts InterpreterProgramAccess::interpretation_counts(
         counts.executed_programs.emplace_back(
             std::string { impl.processes.program_view(process).name() }, count);
     }
+    for (std::size_t id { }; id < impl.subprograms.size(); ++id) {
+        if (!impl.subprograms[id]) {
+            continue;
+        }
+        const auto operations = impl.subprograms[id]->operations.size();
+        ++counts.subprogram_programs;
+        counts.subprogram_operations += operations;
+        if (id < impl.invoked_subprogram_programs.size()
+            && impl.invoked_subprogram_programs[id] != 0U) {
+            ++counts.invoked_subprogram_programs;
+            counts.invoked_subprogram_operations += operations;
+        }
+    }
     return counts;
 }
 

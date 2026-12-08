@@ -2772,6 +2772,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
     std::uint64_t constant_driver_executes { };
     /// FSIM_PROFILE_PHASES: interpreted_executes by program.
     std::map<ProcessId, std::uint64_t> interpreted_programs;
+    /// FSIM_PROFILE_PHASES: 1 per subprogram program the reference
+    /// evaluator invoked (how much of the lowered code runs).
+    std::vector<std::uint8_t> invoked_subprogram_programs;
     void note_interpreted_execute(ProcessId id);
     std::vector<std::uint8_t> static_kernel_owned_signal;
     bool static_kernel_materializing { };
