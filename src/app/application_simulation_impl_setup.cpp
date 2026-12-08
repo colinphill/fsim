@@ -6,6 +6,8 @@
 #include "application_phase_profile.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "../runtime/simir_static_kernel.hpp"
+#include "../runtime/simir_static_kernel_native.hpp"
+#include "fsim/support/path.hpp"
 #include "fsim/semantic/sva_plan.hpp"
 #if defined(FSIM_HAS_LLVM)
 #include "application_design_artifact_codec_internal.hpp"
@@ -216,6 +218,37 @@ struct PersistedPlanSlot {
     std::string key;
 };
 
+// A persisted entry that is present but corrupt (its checksum or blob does
+// not read back, or its size is past the ceiling) is erased, so that it
+// is not read again, and reported (FSIM-CACHE-0002); an absent entry is a
+// miss. The next ahead-of-time build stores it again.
+void discard_corrupt_entry(const PersistedPlanSlot& slot,
+    const std::string_view kind, const std::error_code& error,
+    std::vector<diagnostic::Diagnostic>* const warnings)
+{
+    if (!slot.cache || (error != std::errc::illegal_byte_sequence
+            && error != std::errc::file_too_large)) {
+        return;
+    }
+    std::error_code erase_error;
+    static_cast<void>(slot.cache->erase(slot.key, erase_error));
+    if (warnings == nullptr) {
+        return;
+    }
+    diagnostic::Diagnostic warning;
+    warning.severity = diagnostic::Severity::warning;
+    warning.code = "FSIM-CACHE-0002";
+    warning.message = "discarded a corrupt static-kernel cache entry ("
+        + std::string { kind } + ", "
+        + (error == std::errc::file_too_large
+                ? "larger than the cache's entry limit"
+                : "its contents do not match its checksum")
+        + ") in '"
+        + support::path_to_utf8(slot.cache->path())
+        + "'; the kernel is built without it";
+    warnings->push_back(std::move(warning));
+}
+
 PersistedPlanSlot persisted_plan_slot(const BuiltProject& built,
     const std::string_view kind = "plan")
 {
@@ -362,7 +395,9 @@ class_static_container_objects(const elaboration::ElaboratedDesign& design)
 std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
     BuiltProject& built, const std::uint64_t max_deltas,
     const SimulationEngine engine,
-    std::shared_ptr<runtime::simir::StaticKernelCodegen>* codegen = nullptr)
+    std::shared_ptr<runtime::simir::StaticKernelCodegen>* codegen = nullptr,
+    [[maybe_unused]] std::vector<diagnostic::Diagnostic>* const
+        cache_warnings = nullptr)
 {
     const application_detail::ScopedPhaseProfile profile {
         "create_simulation_interpreter"
@@ -423,7 +458,9 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                 = compiler::StaticKernelAheadOfTimeScope::active();
             if (slot.cache && !ahead_of_time) {
                 std::error_code error;
-                if (const auto bytes = slot.cache->load(slot.key, error)) {
+                const auto bytes = slot.cache->load(slot.key, error);
+                discard_corrupt_entry(slot, "plan", error, cache_warnings);
+                if (bytes) {
                     if (auto restored = elaboration::detail::restore_static_kernel_plan(
                             built.design,
                             std::string_view { reinterpret_cast<const char*>(
@@ -535,8 +572,11 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                     plan.spec->record_specializations = recorded;
                 } else {
                     std::error_code error;
-                    if (const auto bytes = specializations.cache->load_payload(
-                            specializations.key, error)) {
+                    const auto bytes = specializations.cache->load_payload(
+                        specializations.key, error);
+                    discard_corrupt_entry(specializations, "specializations",
+                        error, cache_warnings);
+                    if (bytes) {
                         plan.spec->specializations = restore_specializations(
                             bytes->text());
                     }
@@ -544,6 +584,10 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
             }
             // Compiled member bodies, likewise.
             const auto bodies = persisted_plan_slot(built, "bodies");
+            // The bodies load lazily (while the kernel builds): their
+            // warnings collect here and join the others after it.
+            const auto bodies_warnings
+                = std::make_shared<std::vector<diagnostic::Diagnostic>>();
             std::shared_ptr<std::string> recorded_bodies;
             if (bodies.cache) {
                 if (compiler::StaticKernelAheadOfTimeScope::active()) {
@@ -552,10 +596,13 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                 } else {
                     // Read only when the kernel builds afresh: a restored
                     // kernel image holds the bodies.
-                    plan.spec->load_compiled_bodies = [bodies]()
+                    plan.spec->load_compiled_bodies = [bodies, bodies_warnings]()
                         -> std::shared_ptr<const std::string_view> {
                         std::error_code error;
-                        if (auto bytes = bodies.cache->load_payload(bodies.key, error)) {
+                        auto bytes = bodies.cache->load_payload(bodies.key, error);
+                        discard_corrupt_entry(bodies, "bodies", error,
+                            bodies_warnings.get());
+                        if (bytes) {
                             return std::move(*bytes).share();
                         }
                         return nullptr;
@@ -571,8 +618,11 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                     plan.spec->record_native_image = recorded_native;
                 } else {
                     std::error_code error;
-                    if (auto bytes = native_image.cache->load_payload(
-                            native_image.key, error)) {
+                    auto bytes = native_image.cache->load_payload(
+                        native_image.key, error);
+                    discard_corrupt_entry(native_image, "native", error,
+                        cache_warnings);
+                    if (bytes) {
                         plan.spec->native_image = std::move(*bytes).share();
                     }
                 }
@@ -591,8 +641,11 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                     plan.spec->record_kernel_image = recorded_image;
                 } else {
                     std::error_code error;
-                    if (auto bytes = kernel_image.cache->load_payload(
-                            kernel_image.key, error)) {
+                    auto bytes = kernel_image.cache->load_payload(
+                        kernel_image.key, error);
+                    discard_corrupt_entry(kernel_image, "image", error,
+                        cache_warnings);
+                    if (bytes) {
                         if (verify) {
                             stored_image.emplace(bytes->text());
                             recorded_image = std::make_shared<std::string>();
@@ -605,8 +658,32 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
             }
             plan.spec->debug_points = built.kernel_access.debug;
             plan.spec->weak_sources = built.kernel_access.weak_sources;
+            // The kernel takes the plan's spec (and its code generator).
+            const auto kernel_codegen = plan.spec->codegen;
             auto interpreter = std::move(built.design).create_interpreter(
                 options, built.seed, plan);
+            if (cache_warnings != nullptr) {
+                cache_warnings->insert(cache_warnings->end(),
+                    bodies_warnings->begin(), bodies_warnings->end());
+                // Corrupt native entries the code generator erased (their
+                // templates are compiled again).
+                if (kernel_codegen) {
+                    const auto discarded
+                        = kernel_codegen->cache_statistics().discarded_entries;
+                    if (discarded != 0U) {
+                        diagnostic::Diagnostic warning;
+                        warning.severity = diagnostic::Severity::warning;
+                        warning.code = "FSIM-CACHE-0002";
+                        warning.message = "discarded " + std::to_string(discarded)
+                            + " corrupt native static-kernel cache entr"
+                            + (discarded == 1U ? "y" : "ies") + " in '"
+                            + support::path_to_utf8(built.cache_path
+                                / "static-kernel.sqlite3")
+                            + "'; their code is compiled again";
+                        cache_warnings->push_back(std::move(warning));
+                    }
+                }
+            }
             if (stored_image && recorded_image && !recorded_image->empty()
                 && *recorded_image != *stored_image) {
                 throw std::runtime_error { "FSIM-ART-0014: the persisted "
@@ -891,7 +968,8 @@ Simulation::Impl::Impl(
     , simulation_control_tasks(built.design.uses_simulation_control())
     , class_static_containers(class_static_container_objects(built.design))
     , interpreter(create_simulation_interpreter(
-          built, max_deltas, engine, &static_kernel_codegen))
+          built, max_deltas, engine, &static_kernel_codegen,
+          &setup_diagnostics))
 {
     if (interpreter) {
         interpreter->retain_state_until_exit();

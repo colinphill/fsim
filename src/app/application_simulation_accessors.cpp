@@ -59,6 +59,12 @@ const semantic::design::DesignIr& Simulation::design_ir() const noexcept
     return impl_->built.design_ir;
 }
 
+const std::vector<diagnostic::Diagnostic>&
+Simulation::setup_diagnostics() const noexcept
+{
+    return impl_->setup_diagnostics;
+}
+
 std::vector<fsim_vpi_handle_v1> Simulation::vpi_signal_object_handles(
     const SignalId signal) const
 {

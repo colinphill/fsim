@@ -427,6 +427,9 @@ namespace fsim::app::tcl_detail {
             std::move(*context.built),
             context.config.run.max_deltas,
             engine);
+        for (const auto& warning : context.simulation->setup_diagnostics()) {
+            context.diagnostics.report(warning);
+        }
         context.simulation->set_foreign_probes(
             context.config.run.foreign_probes);
         context.simulation->set_vhpi_end_of_step_timers(

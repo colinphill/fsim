@@ -484,6 +484,7 @@ interp.impl	static_kernel	D	rebuilt from the artifact; own rows under kernel.*
 interp.impl	interpreted_executes	Prof	profile counters, not saved
 interp.impl	constant_driver_executes	Prof	profile counters, not saved
 interp.impl	interpreted_programs	Prof	profile counters, not saved
+interp.impl	invoked_subprogram_programs	Prof	profile counters, not saved
 interp.impl	static_kernel_owned_signal	D	derived tables rebuilt from the artifact or from saved values
 interp.impl	static_kernel_materializing	S	commit scratch, empty at a save point
 interp.impl	static_kernel_import_enabled	Cfg	configuration from the artifact or command line
@@ -1551,6 +1552,7 @@ sim.impl	uvm_roots_by_scope	P+ids	saved by the app.uvm section (#188); handles t
 sim.impl	class_execution	D	unreviewed: derived (S6 reviews)
 sim.impl	class_hir_execution	D	unreviewed: derived (S6 reviews)
 sim.impl	design_process_count	D	artifact products and caches
+sim.impl	setup_diagnostics	D	artifact products and caches: warnings of the set-up (FSIM-CACHE-0002), reported once by the front end
 sim.impl	simulation_control_tasks	D	read from the design at construction
 sim.impl	interpreter	D	artifact products and caches
 sim.impl	vpi_registry	Cfg	VPI services; handles are not saved, only restart callbacks (owner decision 5)

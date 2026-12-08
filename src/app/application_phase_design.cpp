@@ -1780,6 +1780,9 @@ int elaborate_built_workspace(
         Simulation simulation { std::move(*reloaded), config.run.max_deltas,
             SimulationEngine::v4,
             SystemVerilogVpiRuntimeUpdates::omitted };
+        for (const auto& warning : simulation.setup_diagnostics()) {
+            diagnostics.report(warning);
+        }
         output << "AOT populated the v4 static-kernel cache, cache="
                << support::path_to_utf8(receipt_cache_path) << '\n';
     } catch (const std::exception& error) {

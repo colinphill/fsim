@@ -836,6 +836,9 @@ struct StaticKernelCodegenCacheStatistics {
     std::uint64_t rejected_entries { };
     std::uint64_t load_failures { };
     std::uint64_t store_failures { };
+    /// Corrupt entries a load erased (FSIM-CACHE-0002); a subset of
+    /// load_failures, which also counts objects or symbols that do not link.
+    std::uint64_t discarded_entries { };
 };
 
 class StaticKernelCodegen {

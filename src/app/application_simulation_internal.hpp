@@ -1325,6 +1325,8 @@ struct Simulation::Impl {
     /// built ahead of time (native_cache_statistics); null without one.
     /// Set by create_simulation_interpreter, so declared before interpreter.
     std::shared_ptr<runtime::simir::StaticKernelCodegen> static_kernel_codegen;
+    // Filled while `interpreter` is created (declared before it).
+    std::vector<diagnostic::Diagnostic> setup_diagnostics;
     std::unique_ptr<runtime::simir::Interpreter> interpreter;
 
     std::unique_ptr<runtime::SystemVerilogVpiObjectRegistry> vpi_registry;

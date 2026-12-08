@@ -166,6 +166,8 @@ fsim::project::Config
 make_config(const std::filesystem::path &work,
             const fsim::project::Optimization optimization,
             const std::string_view release) {
+  // The project directory is the simulation's file root (it must exist).
+  std::filesystem::create_directories(work);
   fsim::project::Config config;
   config.base_directory = work;
   config.project.name = "uvm-phase-tlm-example";

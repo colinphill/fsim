@@ -20,7 +20,9 @@
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/compiler/static_kernel_codegen.hpp"
+#include "fsim/support/sqlite_database.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -477,7 +479,29 @@ struct RunCapture {
     std::vector<std::string> lines;
     std::vector<std::string> mid_internal;
     std::vector<std::string> final_internal;
+    /// The codes of the simulation's set-up warnings.
+    std::vector<std::string> setup_codes;
+    /// Native cache loads that failed, at set-up and after the run.
+    std::uint64_t setup_load_failures { };
+    std::uint64_t load_failures { };
 };
+
+/// Appends a byte to every entry of a cache database, which each entry's
+/// checksum then rejects.
+void corrupt_every_entry(const std::filesystem::path& database)
+{
+    fsim::support::sqlite::Database cache { "corrupted static-kernel cache" };
+    std::string error;
+    require(cache.open(database,
+                fsim::support::sqlite::Database::OpenMode::read_write_existing,
+                { }, error),
+        "the static-kernel cache must open");
+    require(cache.execute(
+                "UPDATE entries SET data = data || x'78', size = size + 1",
+                error),
+        "the static-kernel cache entries must be rewritten");
+    require(cache.changes() > 0, "the static-kernel cache must hold entries");
+}
 
 const std::vector<std::string> internal_paths {
     "vk_top.dut.s",
@@ -521,6 +545,11 @@ const std::vector<std::string> internal_paths {
         SystemVerilogVpiRuntimeUpdates::omitted);
     aot.reset();
     RunCapture capture;
+    for (const auto& warning : simulation.setup_diagnostics()) {
+        capture.setup_codes.push_back(warning.code);
+    }
+    capture.setup_load_failures
+        = simulation.native_cache_statistics(false).load_failures;
     std::string pending;
     simulation.set_output_hook(
         [&](fsim::runtime::simir::ProcessId, std::string_view text,
@@ -552,6 +581,8 @@ const std::vector<std::string> internal_paths {
     sample(capture.mid_internal);
     (void)simulation.run();
     sample(capture.final_internal);
+    capture.load_failures
+        = simulation.native_cache_statistics(false).load_failures;
     return capture;
 }
 
@@ -615,6 +646,34 @@ int main()
                         && capture->final_internal == reference.final_internal,
                     "kernel code built ahead of time must keep hidden values");
             }
+            require(loaded.setup_codes.empty(),
+                "an intact static-kernel cache must load without warnings");
+            require(loaded.load_failures == 0U,
+                "an intact static-kernel cache must load every entry");
+            // A corrupt entry is a miss that is reported and erased: the run
+            // compiles the kernel afresh, and the next run is a plain miss.
+            corrupt_every_entry(cache / "static-kernel.sqlite3");
+            const auto corrupt = run(root / "corrupt", engine, true, cache, false);
+            require(corrupt.lines == reference.lines
+                    && corrupt.final_internal == reference.final_internal,
+                "a corrupt static-kernel cache must not change the run");
+            if (std::ranges::find(corrupt.setup_codes, "FSIM-CACHE-0002")
+                == corrupt.setup_codes.end()) {
+                std::cerr << "corrupt run: setup warnings="
+                          << corrupt.setup_codes.size()
+                          << " setup load failures="
+                          << corrupt.setup_load_failures
+                          << " load failures after the run="
+                          << corrupt.load_failures << '\n';
+            }
+            require(std::ranges::find(corrupt.setup_codes, "FSIM-CACHE-0002")
+                    != corrupt.setup_codes.end(),
+                "a corrupt static-kernel cache entry must be reported");
+            const auto after = run(root / "after", engine, true, cache, false);
+            require(after.lines == reference.lines,
+                "the run after a discarded entry must match the reference");
+            require(after.setup_codes.empty(),
+                "a discarded entry must not be reported again");
         }
     }
     std::filesystem::remove_all(root);

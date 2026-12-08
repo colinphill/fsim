@@ -22595,6 +22595,7 @@ public:
             cache_rejected_.load(std::memory_order_relaxed),
             cache_load_failures_.load(std::memory_order_relaxed),
             cache_store_failures_.load(std::memory_order_relaxed),
+            cache_discarded_.load(std::memory_order_relaxed),
         };
     }
 
@@ -22826,7 +22827,7 @@ private:
                         continue;
                     }
                 } else {
-                    note_load_error(error);
+                    note_load_error(key, error);
                 }
                 if (image_) {
                     cache_misses_.fetch_add(1U, std::memory_order_relaxed);
@@ -23722,7 +23723,7 @@ private:
         if (!loaded_objects_.contains(object_key)) {
             const auto object = cache_->load(object_key, error);
             if (!object) {
-                note_load_error(error);
+                note_load_error(object_key, error);
                 return nullptr;
             }
             auto buffer = llvm::MemoryBuffer::getMemBufferCopy(
@@ -23821,11 +23822,22 @@ private:
         }
     }
 
-    /// A failed load other than a miss (ObjectCache::load).
-    void note_load_error(const std::error_code& error) noexcept
+    /// A failed load other than a miss (ObjectCache::load). A corrupt
+    /// entry (checksum, blob or size) is erased, so a later run compiles
+    /// and stores it again instead of failing on it each time; the
+    /// application reports the failures (FSIM-CACHE-0002).
+    void note_load_error(const std::string_view key,
+        const std::error_code& error) noexcept
     {
-        if (error && error != std::errc::no_such_file_or_directory) {
-            cache_load_failures_.fetch_add(1U, std::memory_order_relaxed);
+        if (!error || error == std::errc::no_such_file_or_directory) {
+            return;
+        }
+        cache_load_failures_.fetch_add(1U, std::memory_order_relaxed);
+        if (error == std::errc::illegal_byte_sequence
+            || error == std::errc::file_too_large) {
+            std::error_code erase_error;
+            static_cast<void>(cache_->erase(key, erase_error));
+            cache_discarded_.fetch_add(1U, std::memory_order_relaxed);
         }
     }
 
@@ -23834,7 +23846,7 @@ private:
         std::error_code error;
         const auto payload = cache_->load(key, error);
         if (!payload) {
-            note_load_error(error);
+            note_load_error(key, error);
             return;
         }
         std::istringstream lines { std::string {
@@ -23882,6 +23894,7 @@ private:
     std::atomic<std::uint64_t> cache_stores_ { };
     std::atomic<std::uint64_t> cache_rejected_ { };
     std::atomic<std::uint64_t> cache_load_failures_ { };
+    std::atomic<std::uint64_t> cache_discarded_ { };
     std::atomic<std::uint64_t> cache_store_failures_ { };
     std::vector<IndexEntry> index_;
     std::string index_key_;

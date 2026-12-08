@@ -541,6 +541,10 @@ public:
     [[nodiscard]] std::optional<runtime::simir::SignalId>
     nettype_resolution_signal(runtime::simir::ProcessId process) const;
     [[nodiscard]] const semantic::design::DesignIr& design_ir() const noexcept;
+    /// Warnings of the simulation's set-up: a corrupt static-kernel cache
+    /// entry it discarded and rebuilds (FSIM-CACHE-0002).
+    [[nodiscard]] const std::vector<diagnostic::Diagnostic>&
+    setup_diagnostics() const noexcept;
     [[nodiscard]] const semantic::vhdl::Hir& vhdl_hir() const noexcept;
     [[nodiscard]] const semantic::sv::Hir& systemverilog_hir() const noexcept;
     [[nodiscard]] const semantic::Model& semantics() const noexcept;

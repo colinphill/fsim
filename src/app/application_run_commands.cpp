@@ -162,6 +162,9 @@ int handle_build(
         std::move(*built),
         config.run.max_deltas,
         SimulationEngine::compiled);
+    for (const auto& warning : prepared.setup_diagnostics()) {
+        diagnostics.report(warning);
+    }
     for (const auto& request : invocation.library_exports) {
         if (!export_library(
                 config, request.library, request.path, diagnostics)) {
@@ -753,6 +756,9 @@ int run_built_project(
         return 1;
     }
     Simulation& simulation = *constructed;
+    for (const auto& warning : simulation.setup_diagnostics()) {
+        diagnostics.report(warning);
+    }
     simulation.set_foreign_probes(foreign && config.run.foreign_probes);
     // $reset, vpi_control(vpiReset) and vhpi_control(vhpiReset) rebuild the
     // time-zero state from the design artifact (IEEE 1800-2023 D.8, 38.4;
