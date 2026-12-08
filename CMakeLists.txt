@@ -623,7 +623,7 @@ add_library(
   src/support/trace.cpp
 )
 add_library(fsim::base ALIAS fsim_base)
-fsim_configure_subsystem_library(fsim_base)
+fsim_configure_subsystem_library(fsim_base EXPORT_LIST)
 target_link_libraries(fsim_base PRIVATE ${CMAKE_DL_LIBS} fsim_sqlite)
 if(WIN32 AND FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
   # Windows binds operator new per module, so fsim_base supplies the one the
@@ -744,7 +744,7 @@ add_library(fsim_semantic ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
   src/frontend/input_format.cpp
   src/frontend/output_format.cpp)
 add_library(fsim::semantic ALIAS fsim_semantic)
-fsim_configure_subsystem_library(fsim_semantic)
+fsim_configure_subsystem_library(fsim_semantic EXPORT_LIST)
 # Deep recursion continues on support::with_stack segments (fsim_base).
 target_link_libraries(fsim_semantic PRIVATE fsim_base fsim_boost_pfr_headers)
 # The generated native declaration enumerators (vhdl_native_names.hpp).
@@ -842,7 +842,7 @@ set(
 add_library(
   fsim_frontend ${FSIM_SUBSYSTEM_LIBRARY_TYPE} ${FSIM_FRONTEND_SOURCES})
 add_library(fsim::frontend ALIAS fsim_frontend)
-fsim_configure_subsystem_library(fsim_frontend)
+fsim_configure_subsystem_library(fsim_frontend EXPORT_LIST)
 target_link_libraries(
   fsim_frontend
   PUBLIC fsim_semantic fsim_base
@@ -1077,7 +1077,7 @@ endif()
       src/elaboration/vhdl_hir_type_validation.cpp
   )
 add_library(fsim::elaboration ALIAS fsim_elaboration)
-fsim_configure_subsystem_library(fsim_elaboration)
+fsim_configure_subsystem_library(fsim_elaboration EXPORT_LIST)
 target_link_libraries(
   fsim_elaboration
   # The occurrence and declaration-storage tables in its public headers are
@@ -1164,7 +1164,7 @@ add_library(
     src/elaboration/vhdl_callable_legality.cpp
 )
 add_library(fsim::elaborator ALIAS fsim_elaborator)
-fsim_configure_subsystem_library(fsim_elaborator)
+fsim_configure_subsystem_library(fsim_elaborator EXPORT_LIST)
 target_link_libraries(
   fsim_elaborator
   PUBLIC fsim_elaboration fsim_frontend fsim_runtime fsim_boost_pfr_headers
@@ -1271,7 +1271,7 @@ add_library(
     src/systemc/scv_smart_ptr.cpp
 )
 add_library(fsim::systemc ALIAS fsim_systemc)
-fsim_configure_subsystem_library(fsim_systemc)
+fsim_configure_subsystem_library(fsim_systemc EXPORT_LIST)
 if(WIN32)
   set(FSIM_SYSTEMC_INSTALLED_ACCELERA_LINK_LIBRARY
       "${CMAKE_INSTALL_FULL_LIBDIR}/${CMAKE_IMPORT_LIBRARY_PREFIX}fsim_systemc_accellera_runtime${CMAKE_IMPORT_LIBRARY_SUFFIX}")
@@ -1399,7 +1399,7 @@ if(FSIM_WITH_LLVM)
       src/compiler/static_kernel_codegen.cpp
   )
   add_library(fsim::compiler ALIAS fsim_compiler)
-  fsim_configure_subsystem_library(fsim_compiler)
+  fsim_configure_subsystem_library(fsim_compiler EXPORT_LIST)
   # The LLVM layer was once fsim_llvm (the per-process JIT, since removed);
   # consumers may keep that name. It now carries the v4 kernel code generator.
   add_library(fsim_llvm INTERFACE)
@@ -1624,7 +1624,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
         src/app/tcl_transcript.cpp
     )
     add_library(fsim::tcl ALIAS fsim_tcl)
-    fsim_configure_subsystem_library(fsim_tcl)
+    fsim_configure_subsystem_library(fsim_tcl EXPORT_LIST)
     target_link_libraries(fsim_tcl PUBLIC fsim_application)
     set(FSIM_CLI_LIBRARY fsim_tcl)
   else()
@@ -1645,7 +1645,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
   add_library(fsim::simulation ALIAS fsim_simulation)
   add_library(fsim::application ALIAS fsim_application)
   foreach(target IN ITEMS fsim_lowering fsim_simulation fsim_application)
-    fsim_configure_subsystem_library(${target})
+    fsim_configure_subsystem_library(${target} EXPORT_LIST)
   endforeach()
   file(
     RELATIVE_PATH
@@ -2157,7 +2157,14 @@ if(FSIM_EXPORT_LIST_LIBRARIES)
       VERBATIM
     )
     add_custom_target(${shipped}_exports DEPENDS "${exports}")
-    add_library(${shipped} SHARED $<TARGET_OBJECTS:${library}>)
+    # A module (loaded by path, beside the library that loads it) stays a
+    # module: shipped/ holds every library a shipped run loads.
+    get_target_property(library_type ${library} TYPE)
+    if(library_type STREQUAL "MODULE_LIBRARY")
+      add_library(${shipped} MODULE $<TARGET_OBJECTS:${library}>)
+    else()
+      add_library(${shipped} SHARED $<TARGET_OBJECTS:${library}>)
+    endif()
     add_dependencies(${shipped} ${shipped}_exports)
     target_link_libraries(${shipped}
       PRIVATE $<TARGET_PROPERTY:${library},LINK_LIBRARIES>)
@@ -2170,6 +2177,8 @@ if(FSIM_EXPORT_LIST_LIBRARIES)
     else()
       target_link_options(${shipped} PRIVATE
         "LINKER:--version-script=${exports}")
+    endif()
+    if(NOT WIN32 AND NOT library_type STREQUAL "MODULE_LIBRARY")
       set_target_properties(${shipped} PROPERTIES
         VERSION "${PROJECT_VERSION}" SOVERSION "${PROJECT_VERSION}")
     endif()
@@ -2230,8 +2239,12 @@ if(FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     else()
       set(FSIM_COMPILER_MODULE_DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     endif()
+    set(FSIM_COMPILER_INSTALLED fsim_compiler)
+    if(TARGET fsim_compiler_shipped)
+      set(FSIM_COMPILER_INSTALLED fsim_compiler_shipped)
+    endif()
     install(
-      TARGETS fsim_compiler
+      TARGETS ${FSIM_COMPILER_INSTALLED}
       LIBRARY DESTINATION "${FSIM_COMPILER_MODULE_DESTINATION}"
     )
   endif()

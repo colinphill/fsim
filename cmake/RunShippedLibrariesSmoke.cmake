@@ -4,6 +4,8 @@
 # a function a shipped binary calls but the copy does not export fails here
 # rather than in an installed fsim. On ELF every symbol binds at load.
 
+cmake_minimum_required(VERSION 3.25)
+
 foreach(FSIM_REQUIRED IN ITEMS
     FSIM_EXECUTABLE FSIM_SHIPPED_DIR FSIM_OUTPUT_DIR)
   if(NOT DEFINED ${FSIM_REQUIRED} OR "${${FSIM_REQUIRED}}" STREQUAL "")
@@ -69,23 +71,17 @@ function(fsim_shipped_run directory expected)
     message(FATAL_ERROR
       "fsim ${ARGN} on the shipped libraries printed no '${expected}':\n${output}")
   endif()
+  set_property(GLOBAL APPEND_STRING PROPERTY FSIM_SHIPPED_OUTPUT "${output}")
 endfunction()
 
+# The loader names every object it initializes, by path, at start-up and on
+# demand (the elaborator and the native code generator are loaded beside the
+# library that loads them).
+set(FSIM_SHIPPED_LOADER_TRACE OFF)
 if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
-  # The run must load the shipped copies, not the build tree's libraries.
-  set(ENV{LD_TRACE_LOADED_OBJECTS} 1)
-  execute_process(COMMAND "${FSIM_EXECUTABLE}" OUTPUT_VARIABLE loaded)
-  unset(ENV{LD_TRACE_LOADED_OBJECTS})
-  file(GLOB FSIM_SHIPPED_FILES RELATIVE "${FSIM_SHIPPED_DIR}"
-    "${FSIM_SHIPPED_DIR}/*.so.*")
-  foreach(file IN LISTS FSIM_SHIPPED_FILES)
-    string(FIND "${loaded}" "${FSIM_SHIPPED_DIR}/${file}" at)
-    if(at EQUAL -1)
-      message(FATAL_ERROR "fsim did not load the shipped ${file}:\n${loaded}")
-    endif()
-  endforeach()
+  set(FSIM_SHIPPED_LOADER_TRACE ON)
+  set(ENV{LD_DEBUG} libs)
 endif()
-
 fsim_shipped_run(vhdl "" --version)
 fsim_shipped_run(vhdl "" compile -q --standard 2008 shipped_vhdl.vhd)
 fsim_shipped_run(vhdl "" elaborate -q work.shipped_vhdl)
@@ -93,4 +89,34 @@ fsim_shipped_run(vhdl "shipped vhdl count=20" simulate)
 fsim_shipped_run(sv "" compile -q shipped_sv.sv)
 fsim_shipped_run(sv "" elaborate -q work.shipped_sv)
 fsim_shipped_run(sv "shipped sv count=20" simulate)
+unset(ENV{LD_DEBUG})
+
+if(FSIM_SHIPPED_LOADER_TRACE)
+  get_property(trace GLOBAL PROPERTY FSIM_SHIPPED_OUTPUT)
+  get_filename_component(shipped "${FSIM_SHIPPED_DIR}" REALPATH)
+  file(GLOB FSIM_SHIPPED_FILES RELATIVE "${shipped}" "${shipped}/*")
+  string(REGEX MATCHALL "calling init: [^\n]+" opened "${trace}")
+  list(REMOVE_DUPLICATES opened)
+  set(opened_shipped)
+  foreach(file IN LISTS opened)
+    string(REGEX REPLACE "^calling init: " "" file "${file}")
+    get_filename_component(name "${file}" NAME)
+    if(NOT name IN_LIST FSIM_SHIPPED_FILES)
+      continue()
+    endif()
+    # A library with a shipped copy is opened from shipped/ only ...
+    get_filename_component(directory "${file}" DIRECTORY)
+    get_filename_component(directory "${directory}" REALPATH)
+    if(NOT directory STREQUAL shipped)
+      message(FATAL_ERROR "fsim opened ${file}, not its shipped copy")
+    endif()
+    list(APPEND opened_shipped "${name}")
+  endforeach()
+  # ... and every shipped copy served a run.
+  foreach(name IN LISTS FSIM_SHIPPED_FILES)
+    if(NOT IS_SYMLINK "${shipped}/${name}" AND NOT name IN_LIST opened_shipped)
+      message(FATAL_ERROR "no run opened the shipped ${name}")
+    endif()
+  endforeach()
+endif()
 message(STATUS "fsim ran on the shipped libraries")
