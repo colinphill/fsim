@@ -799,6 +799,12 @@ public:
     {
         return hir_design_uses_uvm_library();
     }
+    // Whether a specialized unit (and so the compiled design) is set:
+    // design_has_uvm_component answers for the design only then.
+    [[nodiscard]] bool has_specialized_hir_unit() const noexcept
+    {
+        return specialized_hir_unit_ != nullptr;
+    }
     [[nodiscard]] bool diagnose_hir_vhdl_block_guard(
         semantic::ExpressionId expression);
     [[nodiscard]] std::optional<semantic::SourceSpanId>
@@ -10344,6 +10350,18 @@ private:
         // The instance occurrence the receiver names, when known (gate BE
         // H3): taken instead of the upward search by path.
         std::optional<OccurrenceId> receiver_occurrence = std::nullopt) const;
+    // The search of hir_instance_callable, which marks a callable found
+    // outside this instance a hierarchical reference.
+    [[nodiscard]] std::optional<
+        std::pair<semantic::DeclarationId, InterfaceReceiver>>
+    hir_instance_callable_search(std::string_view receiver,
+        std::string_view member, bool function,
+        std::optional<OccurrenceId> receiver_occurrence) const;
+    // Whether `occurrence` is this lowering's occurrence or a generate
+    // block of it (no instance between): what it elaborates is the
+    // instance's own specialization.
+    [[nodiscard]] bool hir_occurrence_within_instance(
+        std::optional<OccurrenceId> occurrence) const;
     // The occurrence the receiver of a task call written with a selected
     // name (`u.t;`) names, by its analysis record (gate BE H3).
     [[nodiscard]] std::optional<OccurrenceId> hir_task_receiver_occurrence(

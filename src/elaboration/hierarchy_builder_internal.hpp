@@ -2277,6 +2277,11 @@ private:
         ProcessInstanceProgram instance;
     };
 
+    void verify_systemverilog_process_replay(
+        const semantic::sv::Process& source, Lowerer& lowerer,
+        frontend::Language source_language, std::string_view path,
+        std::uint32_t invocation_before,
+        const ProcessInstanceProgram& replay);
     [[nodiscard]] std::optional<SystemVerilogProcessReplay>
     replay_systemverilog_process_template(
         const semantic::sv::Unit& unit,
@@ -2817,6 +2822,10 @@ private:
         std::optional<std::uint32_t> program_owner,
         frontend::Language language, const std::string& path, bool retry);
     bool uvm_api_process_emitted_ { };
+    // Whether the design uses the UVM library (Lowerer::
+    // design_has_uvm_component), asked once: a property of the compiled
+    // design, which every instance's lowerer shares (REPLAN R5 S7).
+    std::optional<bool> design_has_uvm_component_;
     /// The instance whose later pass retries the deferred dispatch process.
     std::optional<std::string> uvm_api_process_deferred_path_;
     void append_generated_systemverilog_processes(Lowerer& source,

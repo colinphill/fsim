@@ -298,7 +298,13 @@ HierarchyBuilder::UvmApiEmission HierarchyBuilder::emit_uvm_api_process(
     const frontend::Language language, const std::string& path,
     const bool retry)
 {
-    if (uvm_api_process_emitted_ || !source.design_has_uvm_component()) {
+    if (uvm_api_process_emitted_) {
+        return UvmApiEmission::done;
+    }
+    if (!design_has_uvm_component_ && source.has_specialized_hir_unit()) {
+        design_has_uvm_component_ = source.design_has_uvm_component();
+    }
+    if (!design_has_uvm_component_.value_or(false)) {
         return UvmApiEmission::done;
     }
     if (uvm_api_process_deferred_path_

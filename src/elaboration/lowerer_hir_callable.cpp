@@ -16893,6 +16893,42 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
     const std::string_view member, const bool function,
     const std::optional<OccurrenceId> receiver_occurrence) const
 {
+    auto found = hir_instance_callable_search(
+        receiver, member, function, receiver_occurrence);
+    // A callable of another instance or of an enclosing one (23.8): its
+    // body is that instance's specialization's, which an instance sharing
+    // this one's template need not share (REPLAN R5 S7).
+    if (found && !hir_occurrence_within_instance(found->second.occurrence)) {
+        hierarchical_reference_used_ = true;
+    }
+    return found;
+}
+
+bool Lowerer::hir_occurrence_within_instance(
+    const std::optional<OccurrenceId> occurrence) const
+{
+    if (!occurrence || !occurrence_) {
+        return false;
+    }
+    const auto& occurrences = design_.occurrences_;
+    for (std::optional<OccurrenceId> current = occurrence; current;
+         current = occurrences.at(*current).parent) {
+        if (*current == *occurrence_) {
+            return true;
+        }
+        const auto kind = occurrences.at(*current).kind;
+        if (kind == OccurrenceKind::instance || kind == OccurrenceKind::root) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::optional<std::pair<semantic::DeclarationId, InterfaceReceiver>>
+Lowerer::hir_instance_callable_search(const std::string_view receiver,
+    const std::string_view member, const bool function,
+    const std::optional<OccurrenceId> receiver_occurrence) const
+{
     if (specialized_hir_unit_ == nullptr || receiver.empty()) {
         return std::nullopt;
     }
@@ -21592,6 +21628,8 @@ Lowerer::hir_upward_callable(
             if (auto enclosing
                 = hir_instance_callable(unit->name, name, function, *current)) {
                 keyed = std::move(enclosing);
+                // An enclosing instance's callable (23.8).
+                hierarchical_reference_used_ = true;
                 break;
             }
         }

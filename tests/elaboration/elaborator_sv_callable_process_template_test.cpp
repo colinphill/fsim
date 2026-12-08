@@ -463,10 +463,11 @@ endmodule
             ? profile.size() - row_start
             : row_end - row_start);
     // The top-level time-zero initializer is an ordinary process occurrence
-    // that intentionally remains on the direct lowerer path.
+    // lowered once; initial procedures are remembered as templates too
+    // (REPLAN R5 S7), so it is a cached program no other instance replays.
     assert(profile_metric(row, "occurrences") == 7U);
     assert(profile_metric(row, "lowerer_calls") == 5U);
-    assert(profile_metric(row, "cached_programs") == 4U);
+    assert(profile_metric(row, "cached_programs") == 5U);
     assert(profile_metric(row, "replays") == 2U);
 
     const auto generated_marker = std::string_view {

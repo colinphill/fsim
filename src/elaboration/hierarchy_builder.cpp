@@ -1301,6 +1301,30 @@ bool remap_template_operations(
     return true;
 }
 
+// The SystemVerilog processes an instance replays from a template (REPLAN
+// R5 S7): always procedures, and initial procedures, a variable
+// declaration's initializer among them (IEEE 1800-2023 6.8, 9.2.1), which
+// run once and are no more instance specific than an always procedure the
+// template's guards admit.
+namespace {
+
+bool systemverilog_template_process_kind(const semantic::sv::ProcessKind kind)
+{
+    switch (kind) {
+    case semantic::sv::ProcessKind::always:
+    case semantic::sv::ProcessKind::always_ff:
+    case semantic::sv::ProcessKind::always_comb:
+    case semantic::sv::ProcessKind::initial:
+        return true;
+    case semantic::sv::ProcessKind::always_latch:
+    case semantic::sv::ProcessKind::final:
+        return false;
+    }
+    return false;
+}
+
+} // namespace
+
 template<class ProcessInstance>
 bool remap_systemverilog_template_process(
     ProcessInstance& process,
@@ -3354,6 +3378,74 @@ HierarchyBuilder::systemverilog_generated_process_identity(
     return identity;
 }
 
+// Verify mode: a replayed SystemVerilog process against the instance's own
+// lowering (REPLAN R5 S7): the same operations, signals mapped onto
+// themselves, and the same static sensitivity. The lowering leaves no trace:
+// its generated processes are dropped and the invocation identity is the
+// replay's.
+void HierarchyBuilder::verify_systemverilog_process_replay(
+    const semantic::sv::Process& source, Lowerer& lowerer,
+    const frontend::Language source_language, const std::string_view path,
+    const std::uint32_t invocation_before,
+    const ProcessInstanceProgram& replay)
+{
+    using runtime::simir::OperationList;
+    using ShareAccess = runtime::simir::operation_list_detail::ShareAccess;
+    const auto invocation_replayed
+        = lowerer.next_hir_callable_invocation_identity();
+    const auto generated_before = lowerer.generated_process_count();
+    const auto diagnostics_before = diagnostics_.size();
+    lowerer.reset_hir_callable_invocation_identity(invocation_before);
+    lowerer.reset_hierarchical_reference_state();
+    auto fresh = lowerer.lower_hir_process(source.id, source_language, path);
+    const bool same_invocations
+        = lowerer.next_hir_callable_invocation_identity()
+        == invocation_replayed;
+    lowerer.discard_generated_processes_from(generated_before);
+    diagnostics_.resize(diagnostics_before);
+    lowerer.reset_hir_callable_invocation_identity(invocation_replayed);
+    const auto expanded = [](const OperationList& list) {
+        OperationList result;
+        for (std::size_t index = 0U; index < list.size(); ++index) {
+            result.push_back(list.expanded(index));
+        }
+        return result;
+    };
+    const auto sensitivities = [](std::vector<Sensitivity> list) {
+        normalize_sensitivities(list);
+        std::ranges::sort(list, {}, [](const Sensitivity& sensitivity) {
+            return std::tuple { sensitivity.signal,
+                static_cast<std::uint8_t>(sensitivity.edge),
+                sensitivity.offset, sensitivity.width };
+        });
+        return list;
+    };
+    const char* difference = nullptr;
+    if (!fresh) {
+        difference = "the instance's own lowering failed";
+    } else if (!same_invocations) {
+        difference = "callable invocation identities";
+    } else if (sensitivities(fresh->static_sensitivity)
+        != sensitivities(replay.static_sensitivity)) {
+        difference = "static sensitivity";
+    } else {
+        const auto replayed = expanded(replay.operations);
+        const auto lowered = expanded(fresh->operations);
+        if (ShareAccess::comparable(replayed)
+            && ShareAccess::comparable(lowered)
+            && !ShareAccess::same_operations(replayed, lowered)) {
+            difference = "operations";
+        }
+    }
+    if (difference != nullptr) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: systemverilog process template "
+            "replay of '%s' differs from its own lowering: %s\n",
+            replay.name.c_str(), difference);
+        semantic::lookup_mismatch("systemverilog process template replay");
+    }
+}
+
 std::optional<HierarchyBuilder::SystemVerilogProcessReplay>
 HierarchyBuilder::replay_systemverilog_process_template(
     const semantic::sv::Unit& unit,
@@ -3371,9 +3463,7 @@ HierarchyBuilder::replay_systemverilog_process_template(
         || unit.kind != semantic::sv::UnitKind::module
         || coverage_ != nullptr
         || program_owner.has_value()
-        || (source.kind != semantic::sv::ProcessKind::always_comb
-            && source.kind != semantic::sv::ProcessKind::always_ff
-            && source.kind != semantic::sv::ProcessKind::always)
+        || !systemverilog_template_process_kind(source.kind)
         || source.concurrent_assertion) {
         return std::nullopt;
     }
@@ -3476,6 +3566,10 @@ HierarchyBuilder::replay_systemverilog_process_template(
         record_lowering_census(generated_occurrence
                 ? systemverilog_generated_process_template_replays_
                 : systemverilog_ordinary_process_template_replays_);
+        if (semantic::lookup_verify_enabled()) {
+            verify_systemverilog_process_replay(source, lowerer,
+                source_language, path, callable_invocation_before, replay);
+        }
         return SystemVerilogProcessReplay {
             cached.common, std::move(replay)
         };
@@ -3508,9 +3602,7 @@ bool HierarchyBuilder::remember_systemverilog_process_template(
         || unit.kind != semantic::sv::UnitKind::module
         || coverage_ != nullptr
         || process.program_owner.has_value()
-        || (source.kind != semantic::sv::ProcessKind::always_comb
-            && source.kind != semantic::sv::ProcessKind::always_ff
-            && source.kind != semantic::sv::ProcessKind::always)
+        || !systemverilog_template_process_kind(source.kind)
         || source.concurrent_assertion
         || (source.kind == semantic::sv::ProcessKind::always
             && process.static_sensitivity.empty())

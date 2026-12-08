@@ -1502,7 +1502,9 @@ endmodule
     const auto replays = profile_metric(row, "replays");
     assert(occurrences == 4U);
     assert(lowerer_calls + replays == occurrences);
-    assert(profile_metric(row, "cached_programs") == 2U);
+    // The two leaf classes' always_comb and the top's initial procedure,
+    // which initial procedures join (REPLAN R5 S7).
+    assert(profile_metric(row, "cached_programs") == 3U);
     assert(replays == 1U);
 
     using ProcessAccess
