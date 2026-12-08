@@ -84,6 +84,9 @@ set(FSIM_EXPECTED_PATHS
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/vpi_bridge.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/vhpi_bridge.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/simir_driver_inventory.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/transaction_record.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/project/project.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/platform/dynamic_library.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/accellera.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/systemc/kernel_backend_protocol.hpp"
@@ -124,6 +127,37 @@ foreach(FSIM_PATH IN LISTS FSIM_EXPECTED_PATHS)
     message(FATAL_ERROR "staged public artifact is missing: ${FSIM_PATH}")
   endif()
 endforeach()
+
+# Every installed fsim header compiles on its own against the staged
+# install alone: a header that includes one the install does not ship is
+# unusable (the documented <fsim/systemc.hpp> included the project model).
+file(GLOB_RECURSE FSIM_INSTALLED_HEADERS
+  RELATIVE "${FSIM_STAGE}/${FSIM_INCLUDEDIR}"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/*.h"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/*.hpp")
+list(SORT FSIM_INSTALLED_HEADERS)
+set(FSIM_HEADER_CHECK_DIR "${FSIM_WORK_DIR}/installed-header-check")
+file(MAKE_DIRECTORY "${FSIM_HEADER_CHECK_DIR}")
+foreach(FSIM_HEADER IN LISTS FSIM_INSTALLED_HEADERS)
+  file(WRITE "${FSIM_HEADER_CHECK_DIR}/header.cpp"
+    "#include <${FSIM_HEADER}>\n")
+  execute_process(
+    COMMAND "${FSIM_CXX_COMPILER}" -std=c++20 -fsyntax-only
+      "-I${FSIM_STAGE}/${FSIM_INCLUDEDIR}" "${FSIM_HEADER_CHECK_DIR}/header.cpp"
+    RESULT_VARIABLE FSIM_HEADER_RESULT
+    OUTPUT_VARIABLE FSIM_HEADER_OUTPUT
+    ERROR_VARIABLE FSIM_HEADER_OUTPUT)
+  if(NOT FSIM_HEADER_RESULT EQUAL 0)
+    message(FATAL_ERROR
+      "installed header ${FSIM_HEADER} does not compile on its own:\n"
+      "${FSIM_HEADER_OUTPUT}")
+  endif()
+endforeach()
+list(LENGTH FSIM_INSTALLED_HEADERS FSIM_INSTALLED_HEADER_COUNT)
+if(FSIM_INSTALLED_HEADER_COUNT LESS 40)
+  message(FATAL_ERROR
+    "installed header check found ${FSIM_INSTALLED_HEADER_COUNT} fsim headers")
+endif()
 
 file(SHA256
   "${FSIM_SOURCE_DIR}/include/svdpi.h"

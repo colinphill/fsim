@@ -2064,7 +2064,19 @@ install(
     include/fsim/runtime/vpi_bridge.h
     include/fsim/runtime/vhpi_bridge.h
     include/fsim/runtime/simir_driver_inventory.hpp
+    include/fsim/runtime/transaction_record.hpp
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/runtime"
+)
+# The headers the installed SystemC facade tree includes (incremental and
+# plug-in compiler: the project model; plug-in loader: dynamic libraries):
+# every installed header compiles on its own (fsim.installed-public-contract).
+install(
+  FILES include/fsim/project/project.hpp
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/project"
+)
+install(
+  FILES include/fsim/platform/dynamic_library.hpp
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/platform"
 )
 install(
   DIRECTORY include/fsim/systemc/
