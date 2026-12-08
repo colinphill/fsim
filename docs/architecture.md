@@ -2657,8 +2657,11 @@ targets, and building fsim itself with an MSVC-style compiler is no longer
 supported (configure refuses it, 2026-12-08): fsim's subsystems are shared
 libraries everywhere, and the v4 native code generator is a module loaded
 beside them on first use, as are the elaborator (libfsim_elaborator, when a
-command elaborates) and the lexers, preprocessor and parsers (libfsim_parser,
-loaded by the front end's design model on the first parse). The build tree's subsystem libraries export
+command elaborates), the lexers, preprocessor and parsers (libfsim_parser,
+loaded by the front end's design model on the first parse) and the SystemC
+bridge (libfsim_systemc, which alone links SCV and the Accellera runtime,
+loaded when a command first touches SystemC; loaded registries are used
+through the HierarchyRegistry interface). The build tree's subsystem libraries export
 every symbol, for tests; every subsystem library and the code generator
 module (EXPORT_LIST) is installed and packaged as a shipped copy (same
 objects, built in `shipped/`) that exports only what the shipped binaries

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 #include "application_standard_library_artifact.hpp"
 #include "fsim/library/artifact.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
@@ -509,7 +510,7 @@ static std::optional<CompilationWorkspace> check_project_pass(
     diagnostics.error("FSIM-FE-0001", "the project contains no HDL source files");
   }
   for (const auto& entry : systemc_requests(config)) {
-    (void)systemc::plan_plugin_compile(entry.request, diagnostics);
+    (void)systemc_bridge().plan_plugin_compile(entry.request, diagnostics);
   }
   if (diagnostics.has_error()) {
     return std::nullopt;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 #include "application_phase_profile.hpp"
 #include "application_workspace_internal.hpp"
 #include "application_sdf_session.hpp"
@@ -218,19 +219,19 @@ namespace {
                 return std::nullopt;
             }
         }
-        auto plugin = systemc::deserialize_incremental_plugin_metadata(
+        auto plugin = systemc_bridge().deserialize_incremental_plugin_metadata(
             *bytes[0], "embedded " + record.logical_library, diagnostics);
         if (!plugin) {
             return std::nullopt;
         }
         std::string error;
-        const auto directory = systemc::private_native_directory(error);
+        const auto directory = systemc_bridge().private_native_directory(error);
         if (!directory) {
             diagnostics.error("FSIM-ART-0014", std::move(error));
             return std::nullopt;
         }
         const auto path = *directory / (record.logical_library + ".fsimscplugin");
-        if (!systemc::publish_incremental_plugin(path, *plugin, *bytes[1], diagnostics)) {
+        if (!systemc_bridge().publish_incremental_plugin(path, *plugin, *bytes[1], diagnostics)) {
             return std::nullopt;
         }
         return path;
@@ -265,7 +266,7 @@ namespace {
 
         project::SystemCSection host_settings;
         diagnostic::Engine fingerprint_diagnostics;
-        const auto current_fingerprint = systemc::plugin_producer_fingerprint(
+        const auto current_fingerprint = systemc_bridge().plugin_producer_fingerprint(
             host_settings, directory.parent_path().empty()
                 ? std::filesystem::path { "." } : directory.parent_path(),
             fingerprint_diagnostics);
@@ -280,7 +281,7 @@ namespace {
         RehydratedSystemC result;
         std::map<std::string, std::shared_ptr<systemc::HierarchyRegistry>> by_library;
         for (const auto& record : metadata.systemc_plugins) {
-            if (!systemc::validate_scv_artifact_compatibility(
+            if (!systemc_bridge().validate_scv_artifact_compatibility(
                     record.scv_compatibility,
                     "embedded .fsimdesign SystemC plug-in", diagnostics)) {
                 return std::nullopt;
@@ -291,12 +292,12 @@ namespace {
                 return std::nullopt;
             }
             const auto& plugin_artifact = *extracted;
-            auto plugin_metadata = systemc::load_incremental_plugin_metadata(
+            auto plugin_metadata = systemc_bridge().load_incremental_plugin_metadata(
                 plugin_artifact, diagnostics);
             if (!plugin_metadata) {
                 return std::nullopt;
             }
-            const auto metadata_bytes = systemc::serialize_incremental_plugin_metadata(*plugin_metadata);
+            const auto metadata_bytes = systemc_bridge().serialize_incremental_plugin_metadata(*plugin_metadata);
             std::vector<std::string> factories;
             for (const auto& factory : plugin_metadata->factories) {
                 factories.push_back(factory.name);
@@ -327,7 +328,7 @@ namespace {
                         + *current_fingerprint + ")");
                 return std::nullopt;
             }
-            auto registry = systemc::load_incremental_plugin(
+            auto registry = systemc_bridge().load_incremental_plugin(
                 plugin_artifact, diagnostics, *current_fingerprint);
             if (!registry
                 || !by_library.emplace(record.logical_library, registry).second) {
@@ -878,7 +879,7 @@ static bool publish_design_artifact_impl(
     std::set<std::string> plugin_libraries;
     for (std::size_t index = 0; index < project.systemc_plugins.size(); ++index) {
         const auto& plugin_artifact = project.systemc_plugins[index];
-        auto plugin = systemc::load_incremental_plugin_metadata(
+        auto plugin = systemc_bridge().load_incremental_plugin_metadata(
             plugin_artifact, diagnostics);
         if (!plugin) {
             diagnostics.error(
@@ -899,8 +900,8 @@ static bool publish_design_artifact_impl(
         }
         const auto embedded = std::filesystem::path { "systemc" } / "plugins"
             / ("plugin-" + std::to_string(index));
-        const auto metadata_bytes = systemc::serialize_incremental_plugin_metadata(*plugin);
-        auto native_bytes = systemc::load_incremental_plugin_native(
+        const auto metadata_bytes = systemc_bridge().serialize_incremental_plugin_metadata(*plugin);
+        auto native_bytes = systemc_bridge().load_incremental_plugin_native(
             plugin_artifact, *plugin, diagnostics);
         if (!native_bytes) {
             return false;
@@ -1567,7 +1568,7 @@ std::optional<ArtifactInspection> inspect_artifact(
         return result;
     }
     if (systemc_object_metadata) {
-        const auto metadata = systemc::load_incremental_object_metadata(
+        const auto metadata = systemc_bridge().load_incremental_object_metadata(
             directory, diagnostics);
         if (!metadata) {
             return std::nullopt;
@@ -1589,7 +1590,7 @@ std::optional<ArtifactInspection> inspect_artifact(
         return result;
     }
     if (systemc_plugin_metadata) {
-        const auto metadata = systemc::load_incremental_plugin_metadata(
+        const auto metadata = systemc_bridge().load_incremental_plugin_metadata(
             directory, diagnostics);
         if (!metadata) {
             return std::nullopt;
@@ -1941,7 +1942,7 @@ int handle_simulate_stdio(
 
 std::optional<std::filesystem::path> embedded_plugin_directory(std::string& error)
 {
-    return systemc::private_native_directory(error);
+    return systemc_bridge().private_native_directory(error);
 }
 
 } // namespace fsim::app::application_detail

@@ -135,25 +135,59 @@ void HierarchyRegistry::Impl::rollback(const fsim_sc_handle_v1 module) noexcept 
         return result;
     }
 
-HierarchyRegistry::HierarchyRegistry(
-    std::unique_ptr<Impl> impl) noexcept
-    : impl_(std::move(impl)) {}
+namespace {
 
-HierarchyRegistry::HierarchyRegistry(HierarchyRegistry&&) noexcept = default;
-HierarchyRegistry& HierarchyRegistry::operator=(
-    HierarchyRegistry&& other) noexcept {
-    if (this != &other) {
-        reset();
-        impl_ = std::move(other.impl_);
-    }
-    return *this;
-}
+// The one implementation of the registry interface: fsim's other libraries
+// call it only through HierarchyRegistry's virtual functions.
+class LoadedHierarchyRegistry final : public HierarchyRegistry {
+public:
+    explicit LoadedHierarchyRegistry(std::unique_ptr<Impl> impl) noexcept
+        : impl_(std::move(impl)) {}
+    LoadedHierarchyRegistry(const LoadedHierarchyRegistry&) = delete;
+    LoadedHierarchyRegistry& operator=(const LoadedHierarchyRegistry&) = delete;
+    ~LoadedHierarchyRegistry() override { reset(); }
 
-HierarchyRegistry::~HierarchyRegistry() {
-    reset();
-}
+    [[nodiscard]] bool has_factory(std::string_view name) const noexcept override;
+    [[nodiscard]] std::size_t factory_count() const noexcept override;
+    [[nodiscard]] std::vector<std::string> factory_names() const override;
+    [[nodiscard]] bool owns_handle(fsim_sc_handle_v1 handle) const noexcept override;
+    [[nodiscard]] std::optional<HierarchyObjectInfo> object_info(
+        fsim_sc_handle_v1 handle) const override;
+    [[nodiscard]] std::vector<HierarchyObjectInfo> child_objects(
+        fsim_sc_handle_v1 parent) const override;
+    [[nodiscard]] std::optional<HierarchyObjectInfo> find_object(
+        fsim_sc_handle_v1 root, std::string_view path) const override;
+    [[nodiscard]] std::optional<std::vector<ConstructionParameterDescription>>
+    factory_parameters(std::string_view name) const override;
+    [[nodiscard]] std::optional<ModuleDescription> instantiate(
+        std::string_view factory, std::string_view instance,
+        fsim_sc_handle_v1 parent, std::string& error) override;
+    [[nodiscard]] std::optional<ModuleDescription> instantiate(
+        std::string_view factory, std::string_view instance,
+        fsim_sc_handle_v1 parent,
+        std::span<const std::pair<std::string, std::int64_t>> construction_actuals,
+        std::string& error) override;
+    void bind_runtime_object(fsim_sc_handle_v1 object, std::uint32_t signal) override;
+    void set_time_resolution(std::uint64_t femtoseconds_per_tick) override;
+    void complete_elaboration(std::span<const fsim_sc_handle_v1> roots) override;
+    void start_simulation(std::span<const fsim_sc_handle_v1> roots) override;
+    void end_simulation(
+        std::span<const fsim_sc_handle_v1> roots, std::uint64_t current_time) override;
+    [[nodiscard]] MethodSuspendResult invoke_process(
+        fsim_sc_handle_v1 process,
+        runtime::simir::ProcessExecutionContext& context) override;
+    [[nodiscard]] const std::filesystem::path& path() const noexcept override;
 
-void HierarchyRegistry::reset() noexcept {
+private:
+    void reset() noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace
+
+HierarchyRegistry::~HierarchyRegistry() = default;
+
+void LoadedHierarchyRegistry::reset() noexcept {
     if (!impl_) {
         return;
     }
@@ -260,20 +294,20 @@ std::unique_ptr<HierarchyRegistry> HierarchyRegistry::load(
     impl->factories.swap(staged_registrations.factories);
     impl->plugin = std::move(plugin);
     return std::unique_ptr<HierarchyRegistry>{
-        new HierarchyRegistry{std::move(impl)}};
+        new LoadedHierarchyRegistry{std::move(impl)}};
 }
 
-bool HierarchyRegistry::has_factory(
+bool LoadedHierarchyRegistry::has_factory(
     const std::string_view name) const noexcept {
     return impl_ != nullptr
         && impl_->factories.contains(std::string{name});
 }
 
-std::size_t HierarchyRegistry::factory_count() const noexcept {
+std::size_t LoadedHierarchyRegistry::factory_count() const noexcept {
     return impl_ == nullptr ? 0 : impl_->factories.size();
 }
 
-std::vector<std::string> HierarchyRegistry::factory_names() const {
+std::vector<std::string> LoadedHierarchyRegistry::factory_names() const {
     std::vector<std::string> result;
     if (impl_ == nullptr) {
         return result;
@@ -287,7 +321,7 @@ std::vector<std::string> HierarchyRegistry::factory_names() const {
     return result;
 }
 
-bool HierarchyRegistry::owns_handle(
+bool LoadedHierarchyRegistry::owns_handle(
     const fsim_sc_handle_v1 handle) const noexcept {
     if (impl_ == nullptr || handle == 0) {
         return false;
@@ -302,7 +336,7 @@ bool HierarchyRegistry::owns_handle(
             });
 }
 
-std::optional<HierarchyObjectInfo> HierarchyRegistry::object_info(
+std::optional<HierarchyObjectInfo> LoadedHierarchyRegistry::object_info(
     const fsim_sc_handle_v1 handle) const {
     if (impl_ == nullptr || handle == 0) {
         return std::nullopt;
@@ -318,7 +352,7 @@ std::optional<HierarchyObjectInfo> HierarchyRegistry::object_info(
         : std::optional<HierarchyObjectInfo>{*found};
 }
 
-std::vector<HierarchyObjectInfo> HierarchyRegistry::child_objects(
+std::vector<HierarchyObjectInfo> LoadedHierarchyRegistry::child_objects(
     const fsim_sc_handle_v1 parent) const {
     std::vector<HierarchyObjectInfo> result;
     if (impl_ == nullptr || parent == 0) {
@@ -337,7 +371,7 @@ std::vector<HierarchyObjectInfo> HierarchyRegistry::child_objects(
     return result;
 }
 
-std::optional<HierarchyObjectInfo> HierarchyRegistry::find_object(
+std::optional<HierarchyObjectInfo> LoadedHierarchyRegistry::find_object(
     const fsim_sc_handle_v1 root,
     const std::string_view path) const {
     if (impl_ == nullptr || root == 0 || path.empty()) {
@@ -383,7 +417,7 @@ std::optional<HierarchyObjectInfo> HierarchyRegistry::find_object(
 }
 
 std::optional<std::vector<ConstructionParameterDescription>>
-HierarchyRegistry::factory_parameters(
+LoadedHierarchyRegistry::factory_parameters(
     const std::string_view name) const {
     if (impl_ == nullptr) {
         return std::nullopt;
@@ -395,7 +429,7 @@ HierarchyRegistry::factory_parameters(
     return found->second.parameters;
 }
 
-std::optional<ModuleDescription> HierarchyRegistry::instantiate(
+std::optional<ModuleDescription> LoadedHierarchyRegistry::instantiate(
     const std::string_view factory,
     const std::string_view instance,
     const fsim_sc_handle_v1 parent,
@@ -403,7 +437,7 @@ std::optional<ModuleDescription> HierarchyRegistry::instantiate(
     return instantiate(factory, instance, parent, {}, error);
 }
 
-std::optional<ModuleDescription> HierarchyRegistry::instantiate(
+std::optional<ModuleDescription> LoadedHierarchyRegistry::instantiate(
     const std::string_view factory,
     const std::string_view instance,
     const fsim_sc_handle_v1 parent,
@@ -553,7 +587,7 @@ std::optional<ModuleDescription> HierarchyRegistry::instantiate(
     return description;
 }
 
-void HierarchyRegistry::bind_runtime_object(
+void LoadedHierarchyRegistry::bind_runtime_object(
     const fsim_sc_handle_v1 object,
     const std::uint32_t signal) {
     if (impl_ == nullptr
@@ -569,7 +603,7 @@ void HierarchyRegistry::bind_runtime_object(
     }
 }
 
-void HierarchyRegistry::set_time_resolution(
+void LoadedHierarchyRegistry::set_time_resolution(
     const std::uint64_t femtoseconds_per_tick) {
     if (impl_ == nullptr || femtoseconds_per_tick == 0) {
         throw std::invalid_argument{
@@ -578,7 +612,7 @@ void HierarchyRegistry::set_time_resolution(
     impl_->femtoseconds_per_tick = femtoseconds_per_tick;
 }
 
-void HierarchyRegistry::complete_elaboration(
+void LoadedHierarchyRegistry::complete_elaboration(
     const std::span<const fsim_sc_handle_v1> roots) {
     if (impl_ == nullptr) {
         throw std::logic_error{"SystemC hierarchy registry is unavailable"};
@@ -651,7 +685,7 @@ void HierarchyRegistry::complete_elaboration(
     }
 }
 
-void HierarchyRegistry::start_simulation(
+void LoadedHierarchyRegistry::start_simulation(
     const std::span<const fsim_sc_handle_v1> roots) {
     if (impl_ == nullptr) {
         throw std::logic_error{"SystemC hierarchy registry is unavailable"};
@@ -692,7 +726,7 @@ void HierarchyRegistry::start_simulation(
     }
 }
 
-void HierarchyRegistry::end_simulation(
+void LoadedHierarchyRegistry::end_simulation(
     const std::span<const fsim_sc_handle_v1> roots,
     const std::uint64_t current_time) {
     if (impl_ == nullptr) {
@@ -740,7 +774,7 @@ void HierarchyRegistry::end_simulation(
     }
 }
 
-MethodSuspendResult HierarchyRegistry::invoke_process(
+MethodSuspendResult LoadedHierarchyRegistry::invoke_process(
     const fsim_sc_handle_v1 process,
     runtime::simir::ProcessExecutionContext& context) {
     if (impl_ == nullptr) {
@@ -828,7 +862,7 @@ MethodSuspendResult HierarchyRegistry::invoke_process(
         false,
         std::nullopt};
 }
-const std::filesystem::path& HierarchyRegistry::path() const noexcept {
+const std::filesystem::path& LoadedHierarchyRegistry::path() const noexcept {
     return impl_->path;
 }
 

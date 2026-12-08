@@ -634,6 +634,7 @@ include/fsim/systemc/scv_random.hpp
 include/fsim/systemc/scv_recording.hpp
 include/fsim/systemc/scv_resources.hpp
 include/fsim/systemc/scv_smart_ptr.hpp
+include/fsim/systemc/systemc_entries.hpp
 include/fsim/systemc_abi.h
 include/fsim/version.hpp
 include/sv_vpi_user.h
@@ -819,6 +820,8 @@ src/app/application_standard_library_artifact.hpp
 src/app/application_standard_library_artifact_internal.hpp
 src/app/application_standard_library_load.cpp
 src/app/application_standard_package.cpp
+src/app/application_systemc_bridge.cpp
+src/app/application_systemc_bridge.hpp
 src/app/application_systemc_trace.cpp
 src/app/application_systemc_trace.hpp
 src/app/application_systemverilog_class_hir.cpp
@@ -1500,6 +1503,7 @@ src/systemc/scv_random.cpp
 src/systemc/scv_recording.cpp
 src/systemc/scv_resources.cpp
 src/systemc/scv_smart_ptr.cpp
+src/systemc/systemc_entries.cpp
 src/systemc/systemc_exports.cpp
 src/systemc/tlm1_backend.cpp
 src/systemc/tlm2_backend.cpp

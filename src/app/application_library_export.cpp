@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 
 #include "fsim/app/design_artifact.hpp"
 #include "fsim/artifact/object.hpp"
@@ -106,7 +107,7 @@ namespace {
             if (entry.library != logical_library) {
                 continue;
             }
-            auto compiled = systemc::compile_plugin(entry.request, diagnostics);
+            auto compiled = systemc_bridge().compile_plugin(entry.request, diagnostics);
             if (!compiled.success || compiled.host_fingerprint.empty()) {
                 return false;
             }
@@ -119,7 +120,7 @@ namespace {
             metadata.native_artifacts.push_back({ "systemc_plugin", artifact,
                 support::payload_checksum(*bytes),
                 runtime_abi_version, FSIM_SYSTEMC_ABI_VERSION,
-                fsim_scv_compatibility_identity(), compiled.host_fingerprint,
+                systemc_bridge().scv_compatibility_identity(), compiled.host_fingerprint,
                 { }, application_detail::target_name(), { }, "compiler-default",
                 { }, { }, { } });
             payloads.push_back({ artifact, std::move(*bytes) });

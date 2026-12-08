@@ -4836,9 +4836,13 @@ if(TARGET fsim_application)
       LABELS "fast;application;scv;systemc;tlm;trace;vcd;fst;debugger;selection;callbacks;backpressure;lifecycle;positive;negative"
   )
 
+  # The SystemC trace pipeline is reached only from this test: built into
+  # it, the simulation library does not include <systemc> (whose static
+  # objects need the Accellera runtime loaded with every command).
   add_executable(
     fsim_systemc_trace_application_tests
     app/systemc_trace_application_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/app/application_systemc_trace.cpp"
   )
   fsim_configure_test(fsim_systemc_trace_application_tests)
   target_include_directories(

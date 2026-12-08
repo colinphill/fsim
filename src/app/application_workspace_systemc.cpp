@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_workspace_systemc.hpp"
+#include "application_systemc_bridge.hpp"
 
 #include "application_workspace_store.hpp"
 
@@ -75,7 +76,7 @@ namespace {
         }
         output << "  compiler: "
                << (request.settings.compiler.empty()
-                       ? systemc::default_plugin_compiler() + " (default)"
+                       ? systemc_bridge().default_plugin_compiler() + " (default)"
                        : request.settings.compiler)
                << "\n  object: " << support::path_to_utf8(request.output)
                << '\n';
@@ -110,10 +111,10 @@ namespace {
         request.working_directory = config.base_directory;
         request.scratch_directory = store.managed_directory() / "scratch" / "systemc";
         describe_compile(invocation, source, request, output);
-        if (!systemc::compile_incremental_object(request, diagnostics)) {
+        if (!systemc_bridge().compile_incremental_object(request, diagnostics)) {
             return false;
         }
-        const auto metadata = systemc::load_incremental_object_metadata(
+        const auto metadata = systemc_bridge().load_incremental_object_metadata(
             request.output, diagnostics);
         if (!metadata) {
             return false;
@@ -151,7 +152,7 @@ namespace {
             if (!path) {
                 return report_store_failure(diagnostics, std::move(error));
             }
-            const auto metadata = systemc::load_incremental_object_metadata(
+            const auto metadata = systemc_bridge().load_incremental_object_metadata(
                 *path, diagnostics);
             if (!metadata) {
                 return false;
@@ -275,10 +276,10 @@ int handle_workspace_systemc_link(
     }
     request.output = transaction->artifact_path(*record);
     describe_link(invocation, request, sources, output);
-    if (!systemc::link_incremental_plugin(request, diagnostics)) {
+    if (!systemc_bridge().link_incremental_plugin(request, diagnostics)) {
         return 1;
     }
-    const auto metadata = systemc::load_incremental_plugin_metadata(
+    const auto metadata = systemc_bridge().load_incremental_plugin_metadata(
         request.output, diagnostics);
     if (!metadata) {
         return 1;

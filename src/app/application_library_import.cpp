@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 
 #include "../diagnostic/artifact_identity.hpp"
 #include "fsim/app/design_artifact.hpp"
@@ -267,15 +268,15 @@ namespace {
         diagnostic::Engine& diagnostics)
     {
         diagnostic::Engine fingerprint_diagnostics;
-        const auto fingerprint = systemc::plugin_host_fingerprint(
+        const auto fingerprint = systemc_bridge().plugin_host_fingerprint(
             config.systemc, config.base_directory, fingerprint_diagnostics);
-        if (native.scv_compatibility != fsim_scv_compatibility_identity()) {
+        if (native.scv_compatibility != systemc_bridge().scv_compatibility_identity()) {
             diagnostics.error(
                 "FSIM-LIB-0008",
                 diagnostic::unsupported_artifact_identity(
                     "mapped SystemC native plug-in SCV producer",
                     native.scv_compatibility,
-                    fsim_scv_compatibility_identity(),
+                    systemc_bridge().scv_compatibility_identity(),
                     ".fsimlib native payload"));
             return false;
         }
@@ -309,7 +310,7 @@ namespace {
                     "runtime ABI " + std::to_string(runtime_abi_version)
                         + ", SystemC ABI "
                         + std::to_string(FSIM_SYSTEMC_ABI_VERSION) + ", SCV "
-                        + std::string { fsim_scv_compatibility_identity() }
+                        + std::string { systemc_bridge().scv_compatibility_identity() }
                         + ", fingerprint " + *fingerprint + ", target "
                         + target_name() + ", CPU compiler-default",
                     ".fsimlib native payload"));

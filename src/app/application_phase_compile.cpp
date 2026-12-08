@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 #include "application_standard_library_artifact.hpp"
 #include "application_phase_profile.hpp"
 #include "application_workspace.hpp"
@@ -445,7 +446,7 @@ int handle_systemc_compile(
   request.output = *invocation.artifact_output;
   request.settings = config.systemc;
   request.working_directory = config.base_directory;
-  if (!systemc::compile_incremental_object(request, diagnostics)) {
+  if (!systemc_bridge().compile_incremental_object(request, diagnostics)) {
     return 1;
   }
   output << "compiled SystemC translation unit into "
@@ -468,7 +469,7 @@ int handle_systemc_link(
   request.logical_library = invocation.library;
   request.settings = config.systemc;
   request.working_directory = config.base_directory;
-  if (!systemc::link_incremental_plugin(request, diagnostics)) {
+  if (!systemc_bridge().link_incremental_plugin(request, diagnostics)) {
     return 1;
   }
   output << "linked " << request.objects.size()
@@ -492,13 +493,13 @@ bool compile_artifact(
 bool compile_systemc_artifact(
     const systemc::IncrementalCompileRequest& request,
     diagnostic::Engine& diagnostics) {
-  return systemc::compile_incremental_object(request, diagnostics);
+  return systemc_bridge().compile_incremental_object(request, diagnostics);
 }
 
 bool link_systemc_artifact(
     const systemc::IncrementalLinkRequest& request,
     diagnostic::Engine& diagnostics) {
-  return systemc::link_incremental_plugin(request, diagnostics);
+  return systemc_bridge().link_incremental_plugin(request, diagnostics);
 }
 
 }  // namespace fsim::app

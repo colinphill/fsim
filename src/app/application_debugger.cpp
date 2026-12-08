@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_systemc_bridge.hpp"
 #include "application_simulation_internal.hpp"
 #include "application_trace_control.hpp"
 #include "fsim/support/path.hpp"
@@ -69,7 +70,7 @@ namespace {
     result.reserve(directories.size());
     for (const auto& directory : directories) {
       diagnostic::Engine metadata_diagnostics;
-      const auto metadata = systemc::load_incremental_plugin_metadata(
+      const auto metadata = systemc_bridge().load_incremental_plugin_metadata(
           directory, metadata_diagnostics);
       if (!metadata) {
         continue;

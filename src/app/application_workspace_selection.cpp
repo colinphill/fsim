@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_workspace_selection.hpp"
+#include "application_systemc_bridge.hpp"
 
 #include "fsim/artifact/object.hpp"
 #include "fsim/systemc/incremental.hpp"
@@ -925,7 +926,7 @@ namespace {
                 return workspace_error(diagnostics_, std::move(error));
             }
             if (record.kind == workspace::ArtifactKind::SystemCPlugin) {
-                const auto metadata = systemc::load_incremental_plugin_metadata(*path, diagnostics_);
+                const auto metadata = systemc_bridge().load_incremental_plugin_metadata(*path, diagnostics_);
                 if (!metadata) {
                     return false;
                 }

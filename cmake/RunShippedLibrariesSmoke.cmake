@@ -14,7 +14,8 @@ foreach(FSIM_REQUIRED IN ITEMS
 endforeach()
 
 file(REMOVE_RECURSE "${FSIM_OUTPUT_DIR}")
-file(MAKE_DIRECTORY "${FSIM_OUTPUT_DIR}/vhdl" "${FSIM_OUTPUT_DIR}/sv")
+file(MAKE_DIRECTORY
+  "${FSIM_OUTPUT_DIR}/vhdl" "${FSIM_OUTPUT_DIR}/sv" "${FSIM_OUTPUT_DIR}/systemc")
 
 if(CMAKE_HOST_WIN32)
   set(ENV{PATH} "${FSIM_SHIPPED_DIR};$ENV{PATH}")
@@ -56,6 +57,23 @@ module shipped_sv;
 endmodule
 ]=])
 
+file(WRITE "${FSIM_OUTPUT_DIR}/systemc/shipped_sc.cpp" [=[
+#include <systemc>
+#include <fsim/systemc/accellera.hpp>
+
+#include <cstdio>
+
+SC_MODULE(ShippedTop) {
+    SC_CTOR(ShippedTop) { SC_METHOD(hello); }
+    void hello() {
+        std::printf("shipped systemc hello\n");
+        std::fflush(stdout);
+    }
+};
+
+SC_FSIM_EXPORT_AS(ShippedTop, "shipped_top");
+]=])
+
 function(fsim_shipped_run directory expected)
   execute_process(
     COMMAND "${FSIM_EXECUTABLE}" ${ARGN}
@@ -72,6 +90,8 @@ function(fsim_shipped_run directory expected)
       "fsim ${ARGN} on the shipped libraries printed no '${expected}':\n${output}")
   endif()
   set_property(GLOBAL APPEND_STRING PROPERTY FSIM_SHIPPED_OUTPUT "${output}")
+  set_property(GLOBAL APPEND_STRING
+    PROPERTY "FSIM_SHIPPED_OUTPUT_${directory}" "${output}")
 endfunction()
 
 # The loader names every object it initializes, by path, at start-up and on
@@ -89,6 +109,10 @@ fsim_shipped_run(vhdl "shipped vhdl count=20" simulate)
 fsim_shipped_run(sv "" compile -q shipped_sv.sv)
 fsim_shipped_run(sv "" elaborate -q work.shipped_sv)
 fsim_shipped_run(sv "shipped sv count=20" simulate)
+fsim_shipped_run(systemc "" systemc compile shipped_sc.cpp)
+fsim_shipped_run(systemc "" systemc link)
+fsim_shipped_run(systemc "" elaborate -q work.shipped_top)
+fsim_shipped_run(systemc "shipped systemc hello" simulate)
 unset(ENV{LD_DEBUG})
 
 if(FSIM_SHIPPED_LOADER_TRACE)
@@ -112,6 +136,22 @@ if(FSIM_SHIPPED_LOADER_TRACE)
     endif()
     list(APPEND opened_shipped "${name}")
   endforeach()
+  # The SystemC bridge, SCV and the Accellera runtime are loaded only by
+  # commands that touch SystemC.
+  foreach(directory IN ITEMS vhdl sv)
+    get_property(run_trace GLOBAL PROPERTY "FSIM_SHIPPED_OUTPUT_${directory}")
+    string(REGEX MATCH
+      "calling init: [^\n]*(libfsim_systemc|libsystemc|libscv)[^\n]*"
+      systemc_init "${run_trace}")
+    if(systemc_init)
+      message(FATAL_ERROR
+        "a ${directory} run without SystemC loaded it: ${systemc_init}")
+    endif()
+  endforeach()
+  get_property(run_trace GLOBAL PROPERTY FSIM_SHIPPED_OUTPUT_systemc)
+  if(NOT run_trace MATCHES "calling init: [^\n]*/libfsim_systemc[^\n]*")
+    message(FATAL_ERROR "the SystemC runs did not load the SystemC bridge")
+  endif()
   # ... and every shipped copy served a run.
   foreach(name IN LISTS FSIM_SHIPPED_FILES)
     if(NOT IS_SYMLINK "${shipped}/${name}" AND NOT name IN_LIST opened_shipped)

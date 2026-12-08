@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_standard_library_artifact.hpp"
+#include "application_systemc_bridge.hpp"
 #include "application_internal.hpp"
 #include "fsim/project/configuration.hpp"
 #include "fsim/support/native_filesystem.hpp"
@@ -1147,7 +1148,7 @@ std::shared_ptr<systemc::HierarchyRegistry> load_systemc_plugin(
     diagnostic::Engine& diagnostics)  {
   const auto normalized = path.lexically_normal();
   std::string error;
-  auto registry = systemc::HierarchyRegistry::load(
+  auto registry = systemc_bridge().load_hierarchy(
       normalized, error, true);
   if (!registry) {
     diagnostics.error(

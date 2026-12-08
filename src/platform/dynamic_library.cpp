@@ -221,10 +221,10 @@ std::filesystem::path DynamicLibrary::module_path(const void* const address) {
 
 void* DynamicLibrary::open_beside(const void* const address,
     const std::filesystem::path& file, const std::string_view entry,
-    std::string& error) {
+    std::string& error, const bool global) {
     const auto self = module_path(address);
     const auto path = self.empty() ? file : self.parent_path() / file;
-    auto library = open(path, error);
+    auto library = open(path, error, global);
     if (!library) {
         error = "cannot load '" + path.string() + "': " + error;
         return nullptr;

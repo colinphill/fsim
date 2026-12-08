@@ -217,10 +217,11 @@ fsim_configure_debug_footprint(fsim_systemc_accellera_runtime)
 
 fsim_add_tf_link_surface(fsim_tf)
 
-# Targets created below all carry the same process-wide Accellera runtime
-# dependency. Upstream itself was created first, so the dependency cannot form
-# a private or recursive runtime copy.
-link_libraries(fsim_systemc_accellera_runtime)
+# The one process-wide Accellera runtime is linked by the SystemC bridge
+# (fsim_systemc), its plug-in exports and the tests; fsim's other libraries
+# load the bridge, and with it the runtime, only when a command touches
+# SystemC (application_systemc_bridge.cpp). Upstream itself was created
+# first, so the dependency cannot form a private or recursive runtime copy.
 
 string(TOUPPER "${FSIM_LLVM_MODE}" FSIM_LLVM_MODE_NORMALIZED)
 if(NOT FSIM_LLVM_MODE_NORMALIZED MATCHES "^(AUTO|ON|OFF)$")
@@ -557,10 +558,15 @@ function(fsim_configure_test target)
     target_link_libraries(
       ${target} PRIVATE fsim_common_test_support)
   endif()
-  # Tests call the elaborator and the parsers directly; the application and
-  # the design model load them on demand.
+  # Tests call the elaborator, the parsers and the SystemC bridge (with the
+  # Accellera runtime) directly; the application and the design model load
+  # them on demand.
   if(TARGET fsim_elaborator)
     target_link_libraries(${target} PRIVATE fsim_elaborator)
+  endif()
+  if(TARGET fsim_systemc)
+    target_link_libraries(
+      ${target} PRIVATE fsim_systemc fsim_systemc_accellera_runtime)
   endif()
   if(TARGET fsim_parser)
     target_link_libraries(${target} PRIVATE fsim_parser)
@@ -1259,7 +1265,7 @@ fsim_configure_library(fsim_systemc_plugin_exports)
 target_link_libraries(
   fsim_systemc_plugin_exports
   PUBLIC "${FSIM_SYSTEMC_INTERNAL_RUNTIME_TARGET}"
-  PRIVATE scv
+  PRIVATE scv fsim_systemc_accellera_runtime
 )
 target_link_libraries(
   fsim_systemc_headers
@@ -1271,6 +1277,7 @@ add_library(
   ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
     src/systemc/hierarchy.cpp
     src/systemc/hierarchy_callbacks.cpp
+    src/systemc/systemc_entries.cpp
     src/systemc/incremental_artifact.cpp
     src/systemc/incremental_compiler.cpp
     src/systemc/kernel_backend_execution.cpp
@@ -1377,6 +1384,7 @@ if(FSIM_WINDOWS_TOOLCHAIN_BUNDLE)
 endif()
 target_link_libraries(
   fsim_systemc
+  PRIVATE fsim_systemc_accellera_runtime
   PUBLIC
     fsim_platform
     fsim_systemc_headers
@@ -1480,6 +1488,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
       src/app/application.cpp
       src/app/application_analysis.cpp
+      src/app/application_systemc_bridge.cpp
       src/app/application_compiled_environment.cpp
       src/app/application_compiled_environment_sv.cpp
       src/app/application_compiled_environment_vhdl.cpp
@@ -1566,7 +1575,6 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_trace_hierarchy.cpp
       src/app/application_trace_observation.cpp
       src/app/application_scv_trace.cpp
-      src/app/application_systemc_trace.cpp
       src/app/application_run.cpp
       src/app/application_class_randomization.cpp
       src/app/application_class_execution.cpp
@@ -1790,10 +1798,16 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       fsim_base
       fsim_elaboration
       fsim_frontend
-      fsim_systemc
     PRIVATE
       fsim_boost_pfr_headers
   )
+  # The SystemC bridge is loaded from beside fsim_lowering when a command
+  # first touches SystemC (application_systemc_bridge.cpp).
+  set_source_files_properties(
+    src/app/application_systemc_bridge.cpp
+    PROPERTIES COMPILE_DEFINITIONS
+      "FSIM_SYSTEMC_MODULE=\"$<TARGET_FILE_NAME:fsim_systemc>\"")
+  add_dependencies(fsim_lowering fsim_systemc)
   target_link_libraries(
     fsim_simulation
     PUBLIC fsim_lowering

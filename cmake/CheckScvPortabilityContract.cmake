@@ -37,7 +37,7 @@ fsim_scv_require_tokens(
   "std::string scv_compatibility")
 fsim_scv_require_tokens(
   "src/app/application_library_import.cpp"
-  "native.scv_compatibility != fsim_scv_compatibility_identity()"
+  "native.scv_compatibility != systemc_bridge().scv_compatibility_identity()"
   "mapped SystemC native plug-in SCV producer")
 fsim_scv_require_tokens(
   "src/app/application_phase_design.cpp"

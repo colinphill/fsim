@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_elaborator.hpp"
+#include "application_systemc_bridge.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "application_internal.hpp"
 #include "fsim/artifact/object.hpp"
@@ -528,7 +529,7 @@ std::optional<BuiltProject> build_checked_project(
             compile_request.source = source;
             compile_request.settings = entry.request.settings;
             compile_request.working_directory = entry.request.working_directory;
-            auto compiled = systemc::compile_incremental_object_cached(
+            auto compiled = systemc_bridge().compile_incremental_object_cached(
                 std::move(compile_request), entry.request.cache_directory,
                 diagnostics);
             if (!compiled.success) {
@@ -541,17 +542,17 @@ std::optional<BuiltProject> build_checked_project(
         link_request.logical_library = entry.library;
         link_request.settings = entry.request.settings;
         link_request.working_directory = entry.request.working_directory;
-        auto linked = systemc::link_incremental_plugin_cached(
+        auto linked = systemc_bridge().link_incremental_plugin_cached(
             std::move(link_request), entry.request.cache_directory, diagnostics);
         if (!linked.success) {
             return std::nullopt;
         }
-        auto plugin_metadata = systemc::load_incremental_plugin_metadata(
+        auto plugin_metadata = systemc_bridge().load_incremental_plugin_metadata(
             linked.artifact, diagnostics);
         if (!plugin_metadata) {
             return std::nullopt;
         }
-        auto registry = systemc::load_incremental_plugin(
+        auto registry = systemc_bridge().load_incremental_plugin(
             linked.artifact, diagnostics,
             plugin_metadata->compiler_fingerprint);
         if (!registry) {
@@ -565,7 +566,7 @@ std::optional<BuiltProject> build_checked_project(
         systemc_plugins.push_back(linked.artifact);
     }
     for (const auto& artifact : incremental_plugins) {
-        auto plugin_metadata = systemc::load_incremental_plugin_metadata(
+        auto plugin_metadata = systemc_bridge().load_incremental_plugin_metadata(
             artifact, diagnostics);
         if (!plugin_metadata) {
             return std::nullopt;
@@ -577,7 +578,7 @@ std::optional<BuiltProject> build_checked_project(
                     + plugin_metadata->logical_library + "'");
             return std::nullopt;
         }
-        auto registry = systemc::load_incremental_plugin(artifact, diagnostics);
+        auto registry = systemc_bridge().load_incremental_plugin(artifact, diagnostics, { });
         if (!registry) {
             return std::nullopt;
         }
@@ -603,7 +604,7 @@ std::optional<BuiltProject> build_checked_project(
             request.settings = config.systemc;
             request.working_directory = config.base_directory;
             request.cache_directory = config.build.cache_path;
-            auto compiled = systemc::compile_plugin(request, diagnostics);
+            auto compiled = systemc_bridge().compile_plugin(request, diagnostics);
             if (!compiled.success) {
                 return std::nullopt;
             }

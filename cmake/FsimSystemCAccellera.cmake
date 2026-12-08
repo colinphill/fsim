@@ -726,6 +726,12 @@ function(fsim_systemc_collect_build_targets directory output_targets)
   set(${output_targets} "${targets}" PARENT_SCOPE)
 endfunction()
 
+# fsim's product targets that load the SystemC bridge on demand.
+set(FSIM_SYSTEMC_ON_DEMAND_TARGETS
+  fsim fsim_base fsim_semantic fsim_frontend fsim_parser fsim_runtime
+  fsim_elaboration fsim_elaborator fsim_lowering fsim_simulation
+  fsim_application fsim_api fsim_tcl fsim_compiler)
+
 function(fsim_systemc_write_runtime_target_manifest output_path)
   fsim_systemc_collect_build_targets("${CMAKE_SOURCE_DIR}" targets)
   list(REMOVE_DUPLICATES targets)
@@ -770,19 +776,33 @@ function(fsim_systemc_write_runtime_target_manifest output_path)
     endif()
     set(all_links ${links} ${interface_links})
     list(FIND all_links fsim_systemc_accellera_runtime runtime_index)
+    # The SystemC bridge links the one shared runtime; fsim's other product
+    # libraries and the program load the bridge, and with it the runtime,
+    # only when a command touches SystemC (they never link it).
+    if(target IN_LIST FSIM_SYSTEMC_ON_DEMAND_TARGETS)
+      if(NOT runtime_index EQUAL -1)
+        message(FATAL_ERROR
+          "fsim target links the Accellera runtime it loads on demand: ${target}")
+      endif()
+      continue()
+    endif()
     if(runtime_index EQUAL -1)
-      message(FATAL_ERROR
-        "fsim target does not link the one shared Accellera runtime: ${target}")
+      if(target STREQUAL "fsim_systemc")
+        message(FATAL_ERROR
+          "the SystemC bridge does not link the one shared Accellera runtime")
+      endif()
+      continue()
     endif()
     math(EXPR fsim_target_count "${fsim_target_count} + 1")
     string(APPEND records
       "target=${target}|type=${type}|bridge=fsim_systemc_accellera_runtime\n")
   endforeach()
-  # Every configuration has 11 product targets (LLVM, Tcl, and tests add more),
-  # so a smaller inventory means target discovery itself failed.
-  if(fsim_target_count LESS 11)
+  # The bridge is in every configuration, so its absence means target
+  # discovery itself failed.
+  string(FIND "${records}" "target=fsim_systemc|" bridge_record)
+  if(bridge_record EQUAL -1)
     message(FATAL_ERROR
-      "unexpectedly small fsim target inventory: ${fsim_target_count}")
+      "SystemC runtime inventory has no bridge: ${fsim_target_count} targets")
   endif()
   string(APPEND records "target_count=${fsim_target_count}\n")
   file(WRITE "${output_path}" "${records}")
