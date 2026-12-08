@@ -39,6 +39,15 @@ const runtime::simir::Process& Simulation::frame_program(
         : impl_->interpreter->process_program(design_process);
 }
 
+const runtime::simir::OperationList& Simulation::frame_operations(
+    const runtime::simir::ProcessId design_process,
+    const runtime::simir::DebugFrameProgram& frame) const
+{
+    return frame.subprogram
+        ? impl_->interpreter->subprogram_operations(*frame.subprogram)
+        : impl_->interpreter->process_program(design_process).operations;
+}
+
 std::optional<runtime::simir::SignalId> Simulation::nettype_resolution_signal(
     const runtime::simir::ProcessId process) const
 {

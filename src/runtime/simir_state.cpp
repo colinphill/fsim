@@ -254,7 +254,9 @@ Interpreter::Impl::get_process(ProcessId id)
 
 void Interpreter::Impl::attach_call_sites(InterpreterError& error)
 {
-    if (!error.call_sites().empty()) {
+    // (The kernel recorded the invocations, and each frame's calls, as the
+    // error left its activations.)
+    if (!error.call_sites().empty() || !error.invocations().empty()) {
         return;
     }
     if (static_kernel) {
@@ -266,14 +268,38 @@ void Interpreter::Impl::attach_call_sites(InterpreterError& error)
     if (error.process() >= processes.size()) {
         return;
     }
-    // Each entry is a Call's return target (Call::return_target).
-    std::vector<InstructionIndex> sites;
-    for (const auto entry : get_process(error.process()).cold().dynamic_call_stack) {
-        if (entry != 0U) {
-            sites.push_back(entry - 1U);
+    // Each entry is a Call's return target (Call::return_target); the
+    // entries from `from` to `to` are one frame's Calls.
+    const auto& cold = get_process(error.process()).cold();
+    const auto& stack = cold.dynamic_call_stack;
+    const auto sites = [&](const std::size_t from, const std::size_t to) {
+        std::vector<InstructionIndex> result;
+        for (auto index = from; index < to && index < stack.size(); ++index) {
+            if (stack[index] != 0U) {
+                result.push_back(stack[index] - 1U);
+            }
         }
+        return result;
+    };
+    // Raised in a shared program (gate BF P1): its own Calls, and the
+    // invocations active, innermost first, each at its InvokeSubprogram in
+    // the invoking frame with that frame's Calls.
+    const auto& activations = cold.subprogram_activations;
+    if (cold.invoked_program == nullptr || !cold.invoked_program->subprogram
+        || activations.empty()) {
+        error.set_call_sites(sites(0U, stack.size()));
+        return;
     }
-    error.set_call_sites(std::move(sites));
+    error.set_call_sites(sites(activations.back().call_depth, stack.size()));
+    for (auto at = activations.size(); at-- > 0U;) {
+        const auto& activation = activations[at];
+        error.add_invocation(*cold.invoked_program->subprogram,
+            { activation.program != nullptr ? activation.program->subprogram
+                                            : std::nullopt,
+                activation.pc,
+                sites(at == 0U ? 0U : activations[at - 1U].call_depth,
+                    activation.call_depth) });
+    }
 }
 
 void Interpreter::Impl::ProcessTable::reserve_initial(

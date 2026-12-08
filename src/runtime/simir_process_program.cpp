@@ -965,10 +965,15 @@ void Interpreter::Impl::ProcessColdState::synchronize_public_program_operations(
 
 const Process& Interpreter::Impl::ProcessColdState::public_program() const
 {
+    // The process's own program, also while it runs an invoked subprogram
+    // program (program() is then that program's view): the facade is built
+    // once and kept (gate BF P1).
     auto& storage = program_storage();
     if (!storage.public_program_facade) {
-        storage.public_program_facade
-            = std::make_unique<Process>(program().materialize());
+        storage.public_program_facade = std::make_unique<Process>(
+            ProcessProgramView { *storage.program_template,
+                storage.instance_program }
+                .materialize());
     }
     return *storage.public_program_facade;
 }

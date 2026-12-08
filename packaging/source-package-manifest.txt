@@ -3071,6 +3071,7 @@ tests/fixtures/compliance/sv_for_assigns_loop_variable.sv
 tests/fixtures/compliance/sv_force_switches_and_strengths.sv
 tests/fixtures/compliance/sv_function_statements.sv
 tests/fixtures/compliance/sv_gate_array_parameter_bounds_batch89.sv
+tests/fixtures/compliance/sv_generate_interface_port_actual_20261207.sv
 tests/fixtures/compliance/sv_generate_interfaces_and_upward_names.sv
 tests/fixtures/compliance/sv_generate_references.sv
 tests/fixtures/compliance/sv_generated_scope_callable_batch58_20261013.sv
@@ -3496,6 +3497,7 @@ tests/fixtures/compliance/vhdl_user_function_standard_type_name_20261126.vhd
 tests/fixtures/compliance/vhdl_user_integer_physical_signed_20261126.vhd
 tests/fixtures/compliance/vhdl_user_resolved_port_driver_initial_20261127.vhd
 tests/fixtures/compliance/vhdl_wait_on_stored_names_20261128.vhd
+tests/fixtures/contextual_subprograms/architecture_functions.vhd
 tests/fixtures/contextual_subprograms/callable_frame_invoke.vhd
 tests/fixtures/contextual_subprograms/class_methods.sv
 tests/fixtures/contextual_subprograms/const_ref.sv

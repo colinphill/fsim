@@ -1877,9 +1877,15 @@ private:
     /// representative's slot become bound fields (CompiledBody::bound_fields);
     /// false when some other field names one (the body is not used).
     bool bind_contextual_fields(const Member& member, CompiledBody& body) const;
+    /// One activation of `operation`'s program for the caller member; an
+    /// error leaving it records the invocation (InterpreterError::
+    /// add_invocation: the failing statement is found through it).
     std::uint32_t run_activation(std::uint32_t member, std::uint32_t caller_thread,
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
         const CompiledBody* caller_body = nullptr, const Word* caller_registers = nullptr);
+    std::uint32_t run_activation_body(std::uint32_t member, std::uint32_t caller_thread,
+        std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
+        const CompiledBody* caller_body, const Word* caller_registers);
     /// The out values of the program member's finished activation.
     void collect_activation_results(std::uint32_t callee_index, std::uint32_t caller,
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,

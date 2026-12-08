@@ -102,6 +102,7 @@ struct DriveStrength;
 struct DriverTransaction;
 struct NativeRegionAllocationTestAccess;
 struct Process;
+class OperationList;
 struct RunStateTestAccess;
 struct SystemCBridgeTestAccess;
 struct SystemVerilogScalarSignalSnapshot;
@@ -525,6 +526,11 @@ public:
     /// design process's own, or the shared subprogram program the frame
     /// runs (runtime::simir::DebugFrameProgram).
     [[nodiscard]] const runtime::simir::Process& frame_program(
+        runtime::simir::ProcessId design_process,
+        const runtime::simir::DebugFrameProgram& frame) const;
+    /// The code such a frame runs (frame_program's debug tables of a shared
+    /// program hold none).
+    [[nodiscard]] const runtime::simir::OperationList& frame_operations(
         runtime::simir::ProcessId design_process,
         const runtime::simir::DebugFrameProgram& frame) const;
     /// The number of shared subprogram programs (frame_program with

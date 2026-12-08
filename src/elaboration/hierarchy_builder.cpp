@@ -17,6 +17,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -2458,6 +2459,34 @@ HierarchyBuilder::lower_cached_vhdl_occurrence(
             && ShareAccess::comparable(lowered->operations)) {
             if (!ShareAccess::same_operations(
                     verify_class_replay->operations, lowered->operations)) {
+                // The first operation that differs, for the report.
+                const auto& replayed = verify_class_replay->operations;
+                const auto& fresh = lowered->operations;
+                std::size_t at = 0U;
+                for (; at < std::min(replayed.size(), fresh.size()); ++at) {
+                    runtime::simir::OperationList one;
+                    runtime::simir::OperationList other;
+                    one.push_back(replayed.expanded(at));
+                    other.push_back(fresh.expanded(at));
+                    if (!ShareAccess::same_operations(one, other)) {
+                        break;
+                    }
+                }
+                const auto kind = [](const runtime::simir::OperationList& list,
+                                      const std::size_t index) {
+                    std::string name { "none" };
+                    if (index < list.size()) {
+                        runtime::simir::visit_operation(
+                            [&](const auto& value) { name = typeid(value).name(); },
+                            list.expanded(index));
+                    }
+                    return name;
+                };
+                std::fprintf(stderr,
+                    "vhdl class template replay of '%s': %zu operations, "
+                    "fresh %zu; first difference at %zu (%s, fresh %s)\n",
+                    lowered->name.c_str(), replayed.size(), fresh.size(), at,
+                    kind(replayed, at).c_str(), kind(fresh, at).c_str());
                 semantic::lookup_mismatch("vhdl class template replay");
             }
             ++vhdl_class_replays_;

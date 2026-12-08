@@ -299,6 +299,9 @@ struct InvokeSubprogram {
     RareVector<SignalRef> signals;
     RareVector<ContainerRef> containers;
     RareVector<std::uint32_t> windows;
+    // The invocation's value is the returned value of the function whose
+    // body makes it, as Call::result_conversion (F-K-V178).
+    bool result_conversion { };
 };
 
 /// End the activation of the subprogram program that is running; the

@@ -28,7 +28,7 @@
 namespace fsim::elaboration {
 namespace {
 
-// Whether the failed `check` of `instruction` of `program` (the calls
+// Whether the failed `check` of `instruction` of `operations` (the calls
 // `call_sites` active, outermost first) converts the value the program
 // writes into the subtype of the signal it initializes (10.6.2.1,
 // 14.4.2.5): a shaped value's conversion (to_packed, to_result) whose
@@ -37,7 +37,7 @@ namespace {
 // statement_source climbs it (F-K-V178) to a call the program makes, when
 // no other call follows it before the program's Halt. A check of another operation
 // (an operator's operands, a body's own statement) is not the value's.
-bool vhdl_value_conversion(const runtime::simir::Process& program,
+bool vhdl_value_conversion(const runtime::simir::OperationList& operations,
     const runtime::simir::InstructionIndex instruction,
     const std::span<const runtime::simir::InstructionIndex> call_sites,
     const runtime::simir::RunTimeCheck check)
@@ -51,15 +51,21 @@ bool vhdl_value_conversion(const runtime::simir::Process& program,
     auto at = instruction;
     auto callers = call_sites.size();
     while (callers != 0U
-        && runtime::simir::result_conversion(program, at, check)) {
+        && runtime::simir::result_conversion(operations, at, check)) {
         at = call_sites[--callers];
     }
-    if (callers != 0U || at >= program.operations.size()) {
+    if (callers != 0U || at >= operations.size()) {
         return false;
     }
-    const auto operation = program.operations.expanded(at);
+    const auto operation = operations.expanded(at);
     const auto* const shaped = operation_get_if<VhdlShaped>(&operation);
-    const bool call = operation_get_if<Call>(&operation) != nullptr;
+    // A call of a body, or an invocation of a shared program (gate BF P1).
+    const auto calls = [](const runtime::simir::Operation& candidate) {
+        return operation_get_if<Call>(&candidate) != nullptr
+            || operation_get_if<runtime::simir::InvokeSubprogram>(&candidate)
+            != nullptr;
+    };
+    const bool call = calls(operation);
     if (!call
         && (shaped == nullptr
             || (shaped->operation != VhdlShapedOperation::to_packed
@@ -69,9 +75,9 @@ bool vhdl_value_conversion(const runtime::simir::Process& program,
     // The program's own operations end at its Halt (the bodies it calls
     // follow).
     for (auto index = std::size_t { at } + 1U;
-         index < program.operations.size(); ++index) {
-        const auto later = program.operations.expanded(index);
-        if (operation_get_if<Call>(&later) != nullptr) {
+         index < operations.size(); ++index) {
+        const auto later = operations.expanded(index);
+        if (calls(later)) {
             return false;
         }
         if (operation_get_if<Halt>(&later) != nullptr) {
@@ -295,11 +301,25 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         diagnostics_.resize(diagnostics_before);
         if (reports != nullptr
             && error.check() != runtime::simir::RunTimeCheck::none) {
-            const auto& program = interpreter.process_program(error.process());
+            // The frame the check is a statement of, across the invocations
+            // of shared programs (gate BF P1, F-K-V178).
+            const auto frame = runtime::simir::check_frame(error,
+                [&](const std::optional<runtime::simir::SubprogramId> program)
+                    -> const runtime::simir::OperationList* {
+                    if (!program) {
+                        return &interpreter.process_program(error.process())
+                                    .operations;
+                    }
+                    return *program < interpreter.subprogram_program_count()
+                        ? &interpreter.subprogram_operations(*program)
+                        : nullptr;
+                });
             // A check the program places at no statement is the evaluated
             // expression's.
-            auto source = runtime::simir::statement_source(program,
-                error.instruction(), error.call_sites(), error.check());
+            auto source = frame
+                ? runtime::simir::statement_source(*frame->operations,
+                      frame->instruction, frame->call_sites, error.check())
+                : std::nullopt;
             if (!source) {
                 if (const auto evaluated
                     = specialization.find_expression(expression);
@@ -312,8 +332,9 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
                 runtime::simir::AssertionSeverity::failure, error.message(),
                 source.value_or(runtime::simir::SourceLocation { }),
                 error.check(), false,
-                vhdl_value_conversion(program, error.instruction(),
-                    error.call_sites(), error.check()) };
+                frame
+                    && vhdl_value_conversion(*frame->operations,
+                        frame->instruction, frame->call_sites, error.check()) };
             *reports = std::move(issued);
         }
         return std::nullopt;

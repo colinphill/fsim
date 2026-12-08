@@ -31999,6 +31999,12 @@ void Lowerer::mark_hir_result_conversion(const HirResultFrame& frame)
             invocation->result_conversion = true;
             return;
         }
+        if (auto* const invocation
+            = runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(&operation);
+            invocation != nullptr && call) {
+            invocation->result_conversion = true;
+            return;
+        }
     }
 }
 

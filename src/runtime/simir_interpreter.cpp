@@ -6122,6 +6122,15 @@ const Process& Interpreter::subprogram_program(const SubprogramId program) const
     return impl_->subprogram_tables[program];
 }
 
+const OperationList& Interpreter::subprogram_operations(
+    const SubprogramId program) const
+{
+    if (program >= impl_->subprograms.size() || !impl_->subprograms[program]) {
+        throw std::out_of_range { "invalid SimIR subprogram program" };
+    }
+    return impl_->subprograms[program]->operations;
+}
+
 std::size_t Interpreter::subprogram_program_count() const noexcept
 {
     return impl_->subprogram_tables.size();

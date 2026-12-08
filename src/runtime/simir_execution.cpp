@@ -608,7 +608,8 @@ void Interpreter::Impl::invoke_subprogram(
     cold.subprogram_activations.push_back(ProcessColdState::SubprogramActivation {
         std::move(process.frame), cold.invoked_program, process.pc,
         caller_binding, caller_containers, std::move(cold.callable_frames),
-        std::exchange(cold.callable_frame_storage_bytes, std::size_t { }) });
+        std::exchange(cold.callable_frame_storage_bytes, std::size_t { }),
+        cold.dynamic_call_stack.size() });
     cold.callable_frames.clear();
     cold.signal_binding_base = static_cast<std::uint32_t>(callee_binding);
     cold.container_binding_base

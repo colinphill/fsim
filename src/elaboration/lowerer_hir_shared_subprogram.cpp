@@ -55,6 +55,203 @@ void trace_shared(const std::string& message)
     }
 }
 
+template <typename T>
+struct UnitScanVector : std::false_type { };
+template <typename T, typename Allocator>
+struct UnitScanVector<std::vector<T, Allocator>> : std::true_type { };
+template <typename T>
+struct UnitScanOptional : std::false_type { };
+template <typename T>
+struct UnitScanOptional<std::optional<T>> : std::true_type { };
+template <typename T>
+struct UnitScanPair : std::false_type { };
+template <typename A, typename B>
+struct UnitScanPair<std::pair<A, B>> : std::true_type { };
+template <typename T>
+struct UnitScanShared : std::false_type { };
+template <typename T>
+struct UnitScanShared<std::shared_ptr<T>> : std::true_type { };
+
+// Whether a VHDL subprogram declared in an entity or architecture names a
+// declaration of an entity or architecture (a generic, port, signal,
+// constant, type, another of its subprograms...) outside its own
+// declarative region (REPLAN R5 S5). Every field of every record its
+// declaration and body reach is followed (boost::pfr); only its own
+// declarations (formals, locals, nested subprograms) are entered.
+class VhdlUnitObjectScan {
+public:
+    VhdlUnitObjectScan(const semantic::SpecializedHirUnit& unit,
+        const semantic::ScopeId own)
+        : unit_ { unit }
+        , semantics_ { unit.design().semantics }
+        , own_ { own }
+    {
+    }
+
+    // The callable's declaration (and its body when the declaration is a
+    // specification it completes).
+    [[nodiscard]] bool names_unit_object(const semantic::DeclarationId callable)
+    {
+        enter(callable);
+        if (const auto record = unit_.find_declaration(callable);
+            record && record->vhdl != nullptr && record->vhdl->completion) {
+            enter(*record->vhdl->completion);
+        }
+        return found_;
+    }
+
+private:
+    [[nodiscard]] bool own(const semantic::ScopeId scope) const
+    {
+        return scope.valid() && semantic::scope_within(semantics_, scope, own_);
+    }
+
+    [[nodiscard]] bool unit_scope(const semantic::ScopeId scope) const
+    {
+        const auto& scopes = semantics_.scopes();
+        if (!scope.valid() || scope.value() >= scopes.size()) {
+            return true;
+        }
+        const auto unit = scopes[scope.value()].unit;
+        if (!unit.valid() || unit.value() >= semantics_.units().size()) {
+            return true;
+        }
+        const auto kind = semantics_.units()[unit.value()].kind;
+        return kind == semantic::UnitKind::vhdl_entity
+            || kind == semantic::UnitKind::vhdl_architecture;
+    }
+
+    void enter(const semantic::DeclarationId id)
+    {
+        if (found_ || !id.valid() || !declarations_.insert(id.value()).second) {
+            return;
+        }
+        const auto record = unit_.find_declaration(id);
+        if (!record || record->vhdl == nullptr) {
+            found_ = true;
+            return;
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(*record->vhdl,
+                [&](const auto& field) { visit(field); });
+        });
+    }
+
+    void declaration(const semantic::DeclarationId id)
+    {
+        if (found_ || !id.valid() || declarations_.contains(id.value())) {
+            return;
+        }
+        const auto record = unit_.find_declaration(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        if (own(record->vhdl->scope)) {
+            enter(id);
+        } else if (unit_scope(record->vhdl->scope)) {
+            found_ = true;
+        }
+    }
+
+    void type(const semantic::TypeId id)
+    {
+        if (found_ || !id.valid() || !types_.insert(id.value()).second) {
+            return;
+        }
+        const auto record = unit_.find_type(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        if (record->vhdl->declaration.valid()) {
+            declaration(record->vhdl->declaration);
+        }
+        if (const auto declared
+            = unit_.find_declaration(record->vhdl->declaration);
+            declared && declared->vhdl != nullptr
+            && own(declared->vhdl->scope)) {
+            support::with_stack([&] {
+                boost::pfr::for_each_field(*record->vhdl,
+                    [&](const auto& field) { visit(field); });
+            });
+        }
+    }
+
+    void expression(const semantic::ExpressionId id)
+    {
+        if (found_ || !id.valid() || !expressions_.insert(id.value()).second) {
+            return;
+        }
+        const auto record = unit_.find_expression(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(*record->vhdl,
+                [&](const auto& field) { visit(field); });
+        });
+    }
+
+    void statement(const semantic::StatementId id)
+    {
+        if (found_ || !id.valid() || !statements_.insert(id.value()).second) {
+            return;
+        }
+        const auto record = unit_.find_statement(id);
+        if (!record || record->vhdl == nullptr) {
+            return;
+        }
+        support::with_stack([&] {
+            boost::pfr::for_each_field(*record->vhdl,
+                [&](const auto& field) { visit(field); });
+        });
+    }
+
+    template <typename Value>
+    void visit(const Value& value)
+    {
+        using Type = std::remove_cvref_t<Value>;
+        if (found_) {
+            return;
+        }
+        if constexpr (std::is_same_v<Type, semantic::ExpressionId>) {
+            expression(value);
+        } else if constexpr (std::is_same_v<Type, semantic::StatementId>) {
+            statement(value);
+        } else if constexpr (std::is_same_v<Type, semantic::DeclarationId>) {
+            declaration(value);
+        } else if constexpr (std::is_same_v<Type, semantic::TypeId>) {
+            type(value);
+        } else if constexpr (std::is_arithmetic_v<Type> || std::is_enum_v<Type>
+            || std::is_same_v<Type, std::string>) {
+        } else if constexpr (UnitScanVector<Type>::value) {
+            for (const auto& item : value) {
+                visit(item);
+            }
+        } else if constexpr (UnitScanOptional<Type>::value
+            || UnitScanShared<Type>::value) {
+            if (value) {
+                visit(*value);
+            }
+        } else if constexpr (UnitScanPair<Type>::value) {
+            visit(value.first);
+            visit(value.second);
+        } else if constexpr (std::is_aggregate_v<Type>
+            && !std::is_array_v<Type>) {
+            boost::pfr::for_each_field(value,
+                [&](const auto& field) { visit(field); });
+        }
+    }
+
+    const semantic::SpecializedHirUnit& unit_;
+    const semantic::Model& semantics_;
+    semantic::ScopeId own_;
+    std::unordered_set<std::uint32_t> declarations_;
+    std::unordered_set<std::uint32_t> types_;
+    std::unordered_set<std::uint32_t> expressions_;
+    std::unordered_set<std::uint32_t> statements_;
+    bool found_ { };
+};
+
 } // namespace
 
 namespace {
@@ -483,6 +680,21 @@ bool Lowerer::hir_protected_slot_frame(const HirCallableFrame& frame) noexcept
     return frame.vhdl_protected_members.empty()
         ? !frame.vhdl_protected_formals.empty()
         : !frame.vhdl_protected_receiver;
+}
+
+bool Lowerer::hir_vhdl_body_names_unit_object(const HirCallableFrame& frame)
+{
+    if (specialized_hir_unit_ == nullptr || !frame.declaration.valid()
+        || !frame.scope.valid()) {
+        return true;
+    }
+    const auto [found, inserted] = hir_vhdl_unit_object_bodies_.try_emplace(
+        frame.declaration.value(), true);
+    if (inserted) {
+        found->second = VhdlUnitObjectScan { *specialized_hir_unit_, frame.scope }
+                            .names_unit_object(frame.declaration);
+    }
+    return found->second;
 }
 
 std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
@@ -964,6 +1176,16 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         key.add(CallableKey::Part::module_body);
         key.append(memo);
         key.add(CallableKey::Part::occurrence, occurrence_->value());
+    } else if ((declaring_unit.kind == semantic::UnitKind::vhdl_architecture
+                   || declaring_unit.kind == semantic::UnitKind::vhdl_entity)
+        && !frame.class_specialization && frame.callee_unit == nullptr
+        && !hir_vhdl_body_names_unit_object(frame)) {
+        // Declared in an entity or architecture, its body names nothing of
+        // them, only its own declarations and those of packages (IEEE
+        // 1076-2008 12.1): the same program in every instance, as a
+        // package subprogram's (REPLAN R5 S5).
+        key.add(CallableKey::Part::unit_independent_body);
+        key.append(memo);
     } else {
         return refuse("unit kind "
             + std::to_string(static_cast<int>(declaring_unit.kind))
@@ -1445,7 +1667,8 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
     const auto record = [&](HirSharedSubprogram& lowered) {
         return ElaboratedDesign::SubprogramRecord { std::move(lowered.interface),
             std::move(lowered.reads),
-            key.starts_with(CallableKey::Part::package_body),
+            key.starts_with(CallableKey::Part::package_body)
+                || key.starts_with(CallableKey::Part::unit_independent_body),
             lowered.signal_slots, std::move(lowered.slot_reads),
             std::move(lowered.slot_drivers),
             std::move(lowered.container_slots) };

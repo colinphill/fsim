@@ -99,6 +99,9 @@ public:
         // specialization (IEEE 1800-2023 25.7): the specialization's
         // overlay class (HierarchyBuilder::overlay_class).
         interface_body,
+        // A program of an entity or architecture subprogram whose body
+        // names nothing of its unit (REPLAN R5 S5): instance independent.
+        unit_independent_body,
     };
 
     CallableKey& add(const Part part)

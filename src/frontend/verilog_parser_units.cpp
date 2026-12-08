@@ -634,6 +634,13 @@ void VerilogParser::parse_generate_region(
     }
     if (instance_start()) {
       auto instances = parse_instances();
+      // An instance names itself in the generate block's scope: a later
+      // port actual naming it (an interface instance, IEEE 1800-2017 25.3)
+      // declares no implicit net (6.10).
+      for (const auto& instance : instances) {
+        ++current_generate_names_[instance.name];
+        direct_local_names.push_back(instance.name);
+      }
       direct_region.then_body.instances.insert(
           direct_region.then_body.instances.end(),
           std::make_move_iterator(instances.begin()),
@@ -1155,6 +1162,13 @@ void VerilogParser::parse_generate_branch(
     } else if (parse_generate_concurrent_assertion(body)) {
     } else if (instance_start()) {
         auto instances = parse_instances();
+        // As a generated signal: a later port actual naming the instance
+        // (an interface instance, IEEE 1800-2017 25.3) declares no
+        // implicit net (6.10).
+        for (const auto& instance : instances) {
+          ++current_generate_names_[instance.name];
+          local_names.push_back(instance.name);
+        }
         body.instances.insert(
             body.instances.end(),
             std::make_move_iterator(instances.begin()),

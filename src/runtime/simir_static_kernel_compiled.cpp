@@ -8933,6 +8933,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             }
         }
     }
+    // A shared program's polymorphic interface register is a reference value
+    // in wide_registers, which run_activation stores each invocation's copy
+    // into even when no operation of the body reads it (only its shape, as
+    // `"+"(l, r)'length`: gate BF P1).
+    if (!has_wide) {
+        has_wide = std::ranges::any_of(width,
+            [&](const std::uint32_t value) { return value == polymorphic; });
+    }
     if (has_wide) {
         body.wide_registers.assign(register_count, PackedLogic4 { });
     }

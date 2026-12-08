@@ -636,6 +636,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
             // `frame`, not of the invoked program's, and come back with it.
             std::vector<ProcessCallableFrameState> callable_frames;
             std::size_t callable_frame_storage_bytes { };
+            // dynamic_call_stack's size at the invocation: the entries
+            // below are the invoking frame's Calls (attach_call_sites).
+            std::size_t call_depth { };
         };
         std::vector<SubprogramActivation> subprogram_activations;
         // The signal bindings of the contextual programs the process runs

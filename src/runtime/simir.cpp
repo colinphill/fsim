@@ -1255,6 +1255,7 @@ bool operation_list_detail::ShareAccess::share_impl(
                 } else if constexpr (std::is_same_v<Type, InvokeSubprogram>) {
                     // Only lists ShareAccess::comparable admits hold one.
                     compatible = left.callee == right->callee
+                        && left.result_conversion == right->result_conversion
                         && left.copies == right->copies
                         && left.containers == right->containers
                         && left.windows == right->windows
@@ -1438,8 +1439,10 @@ bool operation_list_detail::ShareAccess::same_operations(
     }
     auto candidate = second;
     std::map<SignalId, SignalId> assigned;
+    // (comparable above admits invocations of programs, which share_impl
+    // compares; its own shareable check would refuse every list holding one.)
     return share_impl(first, candidate, std::span<const Signal> { }, nullptr,
-               false, &assigned, false)
+               true, &assigned, false)
         && std::ranges::all_of(assigned, [](const auto& pair) {
                return pair.first == pair.second;
            });
@@ -1679,7 +1682,12 @@ namespace {
 bool result_conversion(const Process& program,
     const InstructionIndex instruction, const RunTimeCheck check)
 {
-    const auto& operations = program.operations;
+    return result_conversion(program.operations, instruction, check);
+}
+
+bool result_conversion(const OperationList& operations,
+    const InstructionIndex instruction, const RunTimeCheck check)
+{
     if (instruction >= operations.size()) {
         return false;
     }
@@ -1698,6 +1706,9 @@ bool result_conversion(const Process& program,
     if (const auto* call = operation_get_if<Call>(&operation)) {
         return call->result_conversion;
     }
+    if (const auto* invocation = operation_get_if<InvokeSubprogram>(&operation)) {
+        return invocation->result_conversion;
+    }
     return false;
 }
 
@@ -1706,7 +1717,14 @@ std::optional<SourceLocation> statement_source(
     const std::span<const InstructionIndex> call_sites,
     const RunTimeCheck check)
 {
-    const auto& operations = program.operations;
+    return statement_source(program.operations, instruction, call_sites, check);
+}
+
+std::optional<SourceLocation> statement_source(
+    const OperationList& operations, const InstructionIndex instruction,
+    const std::span<const InstructionIndex> call_sites,
+    const RunTimeCheck check)
+{
     if (operations.size() == 0U) {
         return std::nullopt;
     }
@@ -1716,13 +1734,15 @@ std::optional<SourceLocation> statement_source(
     // returned value of the function that makes it (F-K-V178).
     auto at = instruction;
     auto callers = call_sites.size();
-    while (callers != 0U && result_conversion(program, at, check)) {
+    while (callers != 0U && result_conversion(operations, at, check)) {
         at = call_sites[--callers];
     }
     const auto start = std::min<std::size_t>(at, operations.size() - 1U);
     // At a Call the source is the statement that makes the call, not the
-    // call or another call of that statement.
-    const bool call_site = operation_get_if<Call>(&operations[start]) != nullptr;
+    // call or another call of that statement; likewise at an invocation of
+    // a shared program (gate BF P1).
+    const bool call_site = operation_get_if<Call>(&operations[start]) != nullptr
+        || operation_get_if<InvokeSubprogram>(&operations[start]) != nullptr;
     for (auto index = start + 1U; index-- > 0U;) {
         const auto* const point = operation_get_if<DebugPoint>(&operations[index]);
         if (point == nullptr) {
@@ -1748,6 +1768,57 @@ std::optional<SourceLocation> statement_source(
         }
     }
     return std::nullopt;
+}
+
+std::optional<CheckFrame> check_frame(
+    const InterpreterError& error,
+    const std::function<const OperationList*(std::optional<SubprogramId>)>&
+        program_of)
+{
+    const auto check = error.check();
+    const auto* program = program_of(error.program());
+    if (program == nullptr) {
+        return std::nullopt;
+    }
+    auto at = error.instruction();
+    auto sites = error.call_sites();
+    for (const auto& invocation : error.invocations()) {
+        auto callers = sites.size();
+        auto here = at;
+        while (callers != 0U && result_conversion(*program, here, check)) {
+            here = sites[--callers];
+        }
+        // The frame's returned value, the invoking statement's check: the
+        // climb passed every call of the frame (the interpreter's first is
+        // the program's call of its own body), or, with none known (the
+        // kernel's program frames), the check is a result conversion.
+        const bool own_result = callers == 0U
+            && (!sites.empty() || result_conversion(*program, here, check));
+        if (!own_result) {
+            break;
+        }
+        const auto* const invoking = program_of(invocation.program);
+        if (invoking == nullptr) {
+            break;
+        }
+        program = invoking;
+        at = invocation.invoke;
+        sites = invocation.call_sites;
+    }
+    return CheckFrame { program, at, sites };
+}
+
+std::optional<SourceLocation> check_statement_source(
+    const InterpreterError& error,
+    const std::function<const OperationList*(std::optional<SubprogramId>)>&
+        program_of)
+{
+    const auto frame = check_frame(error, program_of);
+    if (!frame) {
+        return std::nullopt;
+    }
+    return statement_source(*frame->operations, frame->instruction,
+        frame->call_sites, error.check());
 }
 
 InterpreterError::InterpreterError(ProcessId process,

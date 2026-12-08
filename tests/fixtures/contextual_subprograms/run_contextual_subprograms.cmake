@@ -66,7 +66,10 @@
 # four for the interface functions naming no interface object, one per
 # method and interface specialization (two instances of bus_if #(8) share;
 # key part 42, the overlay class; 25.7), the methods naming the instance's
-# objects staying in line, ten for the methods of two specializations of a
+# objects staying in line, one for an architecture function naming nothing
+# of its entity or architecture called from three instances (REPLAN R5 S5,
+# key part 43; one naming the entity's generic stays in line; values: nvc
+# 1.23.1), ten for the methods of two specializations of a
 # parameterized compilation-unit class (one per method and specialization,
 # 8.25; key part 34), two for package tasks without timing controls called
 # from three processes (13.3),
@@ -176,6 +179,7 @@ set(cases
   "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"
   "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
   "interface_methods|interface_methods.sv|work.top|-|ctx s=4989,ctx w=7|4|42"
+  "architecture_functions|architecture_functions.vhd|work.top|--standard,2008|ctx g=676,ctx r=33|1|43"
   "recursive_programs|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|9|34"
   "repeated_drivers|repeated_drivers.vhd|work.top|--standard,2008|ctx s=3,ctx u=3|1|10"
   "recursive_programs_b0|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|6|34|container_slot_activations=3&deopts=0|b0"

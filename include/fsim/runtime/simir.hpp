@@ -2740,6 +2740,35 @@ public:
     {
         call_sites_ = std::move(sites);
     }
+    /// The shared subprogram program instruction() indexes (gate BF P1),
+    /// none for the process's own program; with the invocations active
+    /// when the error was raised, innermost first: each the program making
+    /// it (none: the process's) and its InvokeSubprogram's position there
+    /// (statement_source climbs them, F-K-V178), with the Calls active in
+    /// the invoking frame at it, outermost first (call_sites() are then the
+    /// raising program's own).
+    struct Invocation {
+        std::optional<SubprogramId> program;
+        InstructionIndex invoke { };
+        std::vector<InstructionIndex> call_sites;
+    };
+    [[nodiscard]] std::optional<SubprogramId> program() const noexcept
+    {
+        return program_;
+    }
+    [[nodiscard]] std::span<const Invocation> invocations() const noexcept
+    {
+        return invocations_;
+    }
+    /// Records the next enclosing invocation; the first names the program
+    /// the error was raised in.
+    void add_invocation(const SubprogramId program, Invocation invocation)
+    {
+        if (invocations_.empty()) {
+            program_ = program;
+        }
+        invocations_.push_back(std::move(invocation));
+    }
 
 private:
     ProcessId process_ { };
@@ -2747,6 +2776,8 @@ private:
     RunTimeCheck check_ { RunTimeCheck::none };
     std::string message_;
     std::vector<InstructionIndex> call_sites_;
+    std::optional<SubprogramId> program_;
+    std::vector<Invocation> invocations_;
 };
 
 class AssertionError final : public InterpreterError {
@@ -2790,6 +2821,37 @@ private:
     const Process& program, InstructionIndex instruction,
     std::span<const InstructionIndex> call_sites = { },
     RunTimeCheck check = RunTimeCheck::none);
+/// statement_source of a failed check `error`, raised in a shared
+/// subprogram program or a process's own (gate BF P1): the program's own
+/// result conversion, with no call of it left to climb, is the check of the
+/// statement making the invocation, in the invoking program, and so on
+/// outwards (InterpreterError::invocations, F-K-V178). `program_of` gives
+/// the code a frame runs (none: the process's), nullptr when unknown.
+[[nodiscard]] std::optional<SourceLocation> check_statement_source(
+    const InterpreterError& error,
+    const std::function<const OperationList*(std::optional<SubprogramId>)>&
+        program_of);
+/// The frame whose statement a failed check `error` is (check_statement_source
+/// climbs to it): its code, the instruction and the calls active in it,
+/// outermost first (spans into `error`). Empty when `program_of` knows no
+/// code of the raising frame.
+struct CheckFrame {
+    const OperationList* operations { };
+    InstructionIndex instruction { };
+    std::span<const InstructionIndex> call_sites;
+};
+[[nodiscard]] std::optional<CheckFrame> check_frame(
+    const InterpreterError& error,
+    const std::function<const OperationList*(std::optional<SubprogramId>)>&
+        program_of);
+/// statement_source and result_conversion of an operation list (a shared
+/// subprogram program's code, which its debug tables do not hold).
+[[nodiscard]] std::optional<SourceLocation> statement_source(
+    const OperationList& operations, InstructionIndex instruction,
+    std::span<const InstructionIndex> call_sites = { },
+    RunTimeCheck check = RunTimeCheck::none);
+[[nodiscard]] bool result_conversion(const OperationList& operations,
+    InstructionIndex instruction, RunTimeCheck check);
 /// Whether a failed `check` of `instruction` of `program` is that of the
 /// conversion of a function's returned value into the result the call's
 /// context gave it: a to_result, the length check of a slice_result, a

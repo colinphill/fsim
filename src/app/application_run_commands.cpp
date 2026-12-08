@@ -1087,14 +1087,27 @@ int run_built_project(
                 ? &simulation.process_program(error.process())
                 : nullptr;
             // A function result's length check names the calling statement
-            // (F-K-V178); another check names its own source.
+            // (F-K-V178), through the invocations of shared programs too;
+            // another check names its own source.
             auto source = std::optional { error.source() };
-            if (design && !error.call_sites().empty()
+            const auto program_of
+                = [&](const std::optional<runtime::simir::SubprogramId>
+                          subprogram) -> const runtime::simir::OperationList* {
+                if (subprogram
+                    && *subprogram >= simulation.subprogram_program_count()) {
+                    return nullptr;
+                }
+                return &simulation.frame_operations(
+                    error.process(), runtime::simir::DebugFrameProgram {
+                                         .subprogram = subprogram });
+            };
+            if (const auto* const raised = design
+                    ? program_of(error.program()) : nullptr;
+                raised != nullptr
                 && runtime::simir::result_conversion(
-                    *program, error.instruction(), error.check())) {
-                if (auto caller = runtime::simir::statement_source(*program,
-                        error.instruction(), error.call_sites(),
-                        error.check())) {
+                    *raised, error.instruction(), error.check())) {
+                if (auto caller = runtime::simir::check_statement_source(
+                        error, program_of)) {
                     source = std::move(caller);
                 }
             }
@@ -1140,11 +1153,21 @@ int run_built_project(
             const auto* const program = design
                 ? &simulation.process_program(error.process())
                 : nullptr;
+            const auto program_of
+                = [&](const std::optional<runtime::simir::SubprogramId>
+                          subprogram) -> const runtime::simir::OperationList* {
+                if (subprogram
+                    && *subprogram >= simulation.subprogram_program_count()) {
+                    return nullptr;
+                }
+                return &simulation.frame_operations(
+                    error.process(), runtime::simir::DebugFrameProgram {
+                                         .subprogram = subprogram });
+            };
             foreign_libraries->run_error(report_run_time_check(diagnostics,
                 error,
-                design ? runtime::simir::statement_source(*program,
-                             error.instruction(), error.call_sites(),
-                             error.check())
+                design ? runtime::simir::check_statement_source(
+                             error, program_of)
                        : std::nullopt,
                 design ? std::string_view { program->name }
                        : std::string_view { }));

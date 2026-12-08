@@ -821,6 +821,10 @@ public:
     /// names, frame roles and registers of the frames it runs; its code is
     /// not here.
     [[nodiscard]] const Process& subprogram_program(SubprogramId program) const;
+    /// The code of a shared subprogram program (a run-time check's source
+    /// reads it: check_statement_source).
+    [[nodiscard]] const OperationList& subprogram_operations(
+        SubprogramId program) const;
     [[nodiscard]] std::size_t subprogram_program_count() const noexcept;
     /// The net whose user-defined nettype's resolution function `process`
     /// runs (IEEE 1800-2023 6.6.7; a frame's vpiOrigin, 37.43 detail 6).

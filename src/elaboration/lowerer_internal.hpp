@@ -9564,6 +9564,12 @@ private:
     // part association), which a contextual program does not take yet.
     [[nodiscard]] std::optional<std::vector<runtime::simir::SignalRef>>
     hir_frame_signal_operands(const HirCallableFrame& frame) const;
+    // Whether a VHDL entity or architecture subprogram's body names a
+    // declaration of an entity or architecture outside its own region, by
+    // declaration (REPLAN R5 S5: else its program is instance independent).
+    [[nodiscard]] bool hir_vhdl_body_names_unit_object(
+        const HirCallableFrame& frame);
+    std::unordered_map<std::uint32_t, bool> hir_vhdl_unit_object_bodies_;
     // Why hir_frame_signal_operands last gave nullopt (hir-frames trace).
     mutable std::string_view hir_signal_operand_refusal_;
     // A frame's interface registers in frame order: its result, then each

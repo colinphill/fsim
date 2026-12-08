@@ -3082,6 +3082,40 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation(
     SubprogramResults& results, const CompiledBody* const caller_body,
     const Word* const caller_registers)
 {
+    try {
+        return run_activation_body(caller_index, caller_thread, pc, operation,
+            results, caller_body, caller_registers);
+    } catch (InterpreterError& error) {
+        // Raised in this activation or one it made: the invoking program
+        // (none: the caller's process program) and the invocation's
+        // position in it, innermost first (gate BF P1, F-K-V178).
+        // The calls of the raising program's frame are not known here
+        // (none); the process's own are its member's.
+        const auto caller_program = caller_index < members_.size()
+            ? members_[caller_index].subprogram : no_slot;
+        if (error.invocations().empty()) {
+            error.set_call_sites({ });
+        }
+        std::vector<InstructionIndex> caller_sites;
+        if (caller_program == no_slot && caller_index < members_.size()) {
+            caller_sites = call_sites(members_[caller_index].process)
+                               .value_or(std::vector<InstructionIndex> { });
+        }
+        error.add_invocation(operation.callee,
+            { caller_program != no_slot
+                    ? std::optional<SubprogramId> { caller_program }
+                    : std::nullopt,
+                pc, std::move(caller_sites) });
+        throw;
+    }
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
+    const std::uint32_t caller_index, const std::uint32_t caller_thread,
+    const std::uint32_t pc, const InvokeSubprogram& operation,
+    SubprogramResults& results, const CompiledBody* const caller_body,
+    const Word* const caller_registers)
+{
     if (operation.callee >= subprogram_members_.size()
         || subprogram_members_[operation.callee] == no_slot) {
         fail(caller_index, pc, "invoked subprogram program is not in the kernel");
