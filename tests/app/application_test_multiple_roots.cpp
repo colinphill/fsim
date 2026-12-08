@@ -56,6 +56,22 @@ endmodule
   auto reference_project =
       fsim::app::build_project(config, reference_diagnostics);
   assert(reference_project && !reference_diagnostics.has_error());
+
+  // The project directory is the simulation's file root: a missing one is
+  // a build error (FSIM-WS-005), not a failure when the simulation starts.
+  {
+    auto missing = config;
+    missing.base_directory = directory / "missing-project-directory";
+    fsim::diagnostic::Engine missing_diagnostics;
+    const auto missing_project =
+        fsim::app::build_project(missing, missing_diagnostics);
+    assert(!missing_project);
+    assert(std::ranges::any_of(
+        missing_diagnostics.diagnostics(), [](const auto &diagnostic) {
+          return diagnostic.code == "FSIM-WS-005";
+        }));
+    assert(!std::filesystem::exists(missing.base_directory));
+  }
   assert((
       reference_project->design.roots()
       == std::vector<std::string>{"source", "sink"}));

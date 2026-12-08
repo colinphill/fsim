@@ -120,11 +120,12 @@ void Interpreter::Impl::set_file_root(
         return;
     }
     std::error_code error;
+    const auto requested = root;
     root = support::native_fs::weakly_canonical(root, error);
     if (error || !support::native_fs::is_directory(root, error)) {
-        throw std::invalid_argument {
-            "SimIR file root is not an accessible directory"
-        };
+        throw std::invalid_argument { "the SimIR file root '"
+            + support::path_to_utf8(requested)
+            + "' is not an accessible directory" };
     }
     file_root = std::move(root);
     vhdl_working_directory = file_root;

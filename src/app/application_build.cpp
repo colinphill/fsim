@@ -400,6 +400,21 @@ std::optional<BuiltProject> build_checked_project(
     if (!workspace) {
         return std::nullopt;
     }
+    // The project directory is the simulation's file root: the files the
+    // design opens by relative name resolve in it (IEEE 1076-2019 16.4,
+    // IEEE 1800-2023 21.3.1), so it must exist.
+    if (!config.base_directory.empty()) {
+        std::error_code directory_error;
+        if (!support::native_fs::is_directory(
+                config.base_directory, directory_error)) {
+            diagnostics.error("FSIM-WS-005",
+                "the project directory '"
+                    + support::path_to_utf8(config.base_directory)
+                    + "' does not exist or is not a directory; it is the "
+                      "directory the design's files resolve in");
+            return std::nullopt;
+        }
+    }
     if (!validate_and_link_vhdl_compiled_environment(
             *workspace, diagnostics, false)) {
         return std::nullopt;
