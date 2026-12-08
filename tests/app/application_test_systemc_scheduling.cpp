@@ -325,7 +325,7 @@ void ApplicationTestFixture::test_systemc_scheduling_matrix() {
   fsim::diagnostic::Engine edited_diagnostics;
   auto edited_project = fsim::app::build_project(
       edited_config, edited_diagnostics);
-  assert(edited_project && !edited_project->cache_hit);
+  assert(edited_project);
   auto edited_capture = run(
       std::move(*edited_project),
       edited_config,

@@ -48,8 +48,8 @@ fsim_require_tokens(
   "fsim::semantic::design::BoundaryKind::systemc_instance"
   "fsim::app::SimulationEngine::interpreter"
   "fsim::app::SimulationEngine::compiled"
-  "assert(cold.project_cache_hit);"
-  "assert(warm.project_cache_hit);")
+  "assert(cold.project_cache_key == reference.project_cache_key);"
+  "assert(warm.project_cache_key == reference.project_cache_key);")
 
 fsim_require_tokens(
   tests/app/application_test_non_project_cli.cpp
@@ -79,7 +79,7 @@ fsim_require_tokens(
   "collision_diagnostics"
   "conflicting_diagnostics"
   "relocated_project->cache_key == cold_key"
-  "mapped_warm->cache_hit")
+  "mapped_warm->cache_key == mapped_cold->cache_key")
 
 fsim_require_tokens(
   tests/CMakeLists.txt

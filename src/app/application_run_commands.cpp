@@ -155,7 +155,6 @@ int handle_build(
         }));
     const auto process_count = built->design_ir.processes().size();
     const auto plugin_count = built->systemc_plugins.size();
-    const auto cache_hit = built->cache_hit;
     const auto mapped_libraries = built->mapped_libraries;
     const auto selected_seed = built->seed;
     const auto entropy_seed_selected = built->entropy_seed;
@@ -197,8 +196,7 @@ int handle_build(
         }
         output << ']';
     }
-    output << "; analysis cache " << (cache_hit ? "hit" : "populated")
-           << ")\n";
+    output << ")\n";
     if (entropy_seed_selected) {
         output << "random seed " << selected_seed << '\n';
     }

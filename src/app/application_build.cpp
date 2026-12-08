@@ -26,7 +26,6 @@
 #include "fsim/app/trace_api.hpp"
 #include "fsim/app/trace_archive.hpp"
 #include "fsim/artifact/coverage_identity.hpp"
-#include "fsim/compiler/object_cache.hpp"
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/elaboration/coverage_inventory.hpp"
 #include "fsim/elaboration/elaborator.hpp"
@@ -259,52 +258,6 @@ namespace {
         return result;
     }
 
-    constexpr std::string_view kCompiledHirCacheEnvelope
-        = "FSIM-COMPILED-HIR-CACHE-V2\n";
-
-    [[nodiscard]] std::string compiled_hir_cache_payload(
-        const std::string_view key,
-        const std::string_view bundle)
-    {
-        std::string payload;
-        payload.reserve(kCompiledHirCacheEnvelope.size()
-            + key.size() + 1U + bundle.size());
-        payload.append(kCompiledHirCacheEnvelope);
-        payload.append(key);
-        payload.push_back('\n');
-        payload.append(bundle);
-        return payload;
-    }
-
-    [[nodiscard]] std::optional<std::string_view>
-    compiled_hir_cache_bundle(
-        const std::span<const std::byte> payload,
-        const std::string_view expected_key,
-        std::string& failure)
-    {
-        const auto header_size = kCompiledHirCacheEnvelope.size()
-            + expected_key.size() + 1U;
-        if (payload.size() < header_size) {
-            failure = "compiled-HIR cache envelope is truncated";
-            return std::nullopt;
-        }
-        const auto bytes = std::string_view {
-            reinterpret_cast<const char*>(payload.data()), payload.size()
-        };
-        if (!bytes.starts_with(kCompiledHirCacheEnvelope)) {
-            failure = "compiled-HIR cache envelope version is unsupported";
-            return std::nullopt;
-        }
-        const auto stored_key = bytes.substr(
-            kCompiledHirCacheEnvelope.size(), expected_key.size());
-        if (stored_key != expected_key
-            || bytes[header_size - 1U] != '\n') {
-            failure = "compiled-HIR cache payload belongs to another key";
-            return std::nullopt;
-        }
-        return bytes.substr(header_size);
-    }
-
     [[nodiscard]] std::vector<VhdlUnitProvenance>
     vhdl_unit_provenance(const CheckedProject& checked)
     {
@@ -409,15 +362,6 @@ namespace {
             return Revision::SystemVerilog2023;
         }
         return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<std::string> canonical_cache_payload(
-        const semantic::CompiledDesign& design,
-        const std::span<const library::SourceNameMapping> mappings,
-        diagnostic::Engine& diagnostics)
-    {
-        return serialize_cache_compiled_hir_bundle_with_source_projection(
-            design, mappings, diagnostics);
     }
 
     /// A VITAL timing-generic annotation of the project as the elaborator
@@ -669,100 +613,6 @@ std::optional<BuiltProject> build_checked_project(
         diagnostics);
     if (key.empty()) {
         return std::nullopt;
-    }
-
-    const auto source_mappings = compiled_cache_source_mappings(
-        *checked, config.base_directory, diagnostics);
-    if (!source_mappings) {
-        return std::nullopt;
-    }
-    std::vector<library::SourceNameMapping> consumer_mappings;
-    consumer_mappings.reserve(source_mappings->size());
-    for (const auto& mapping : *source_mappings) {
-        consumer_mappings.push_back(
-            { mapping.logical_name, mapping.producer_name });
-    }
-
-    compiler::ObjectCache cache(config.build.cache_path / "compiled-hir.sqlite3");
-    std::error_code cache_error;
-    const auto existing = cache.load(key, cache_error);
-    bool hit = false;
-    std::string cache_failure;
-    if (existing) {
-        diagnostic::Engine cache_diagnostics;
-        const auto bundle = compiled_hir_cache_bundle(
-            *existing, key, cache_failure);
-        auto cached = bundle
-            ? deserialize_compiled_hir_bundle(
-                  *bundle, support::path_to_utf8(cache.path()), cache_diagnostics)
-            : std::nullopt;
-        if (cached
-            && !relocate_compiled_design_sources(
-                *cached, consumer_mappings, cache_diagnostics)) {
-            cached.reset();
-        }
-        if (cached
-            && effective_resolution(config, *cached) != resolution) {
-            cache_failure = "compiled-HIR cache time resolution is inconsistent";
-            cached.reset();
-        }
-        if (cached) {
-            // The cache envelope binds the decoded bundle to the complete
-            // checked-input/configuration key used for root and binding
-            // selection.
-            std::vector<semantic::CompiledDesign> inputs;
-            inputs.push_back(std::move(*cached));
-            auto linked = install_linked_compiled_design(
-                *checked, std::move(inputs));
-            hit = linked.ok();
-            cache_failure = std::move(linked.error);
-        }
-        if (!hit && cache_failure.empty()
-            && !cache_diagnostics.empty()) {
-            cache_failure = cache_diagnostics.diagnostics().front().message;
-        }
-        if (!hit && cache_failure.empty()) {
-            cache_failure = "compiled-HIR cache payload is invalid";
-        }
-    } else if (cache_error != std::errc::no_such_file_or_directory) {
-        cache_failure = cache_error.message();
-    }
-    if (!cache_failure.empty()) {
-        std::error_code erase_error;
-        (void)cache.erase(key, erase_error);
-        diagnostics.warning(
-            "FSIM-CACHE-0002",
-            "discarded an unreadable or incompatible cache entry: "
-                + cache_failure);
-    }
-    if (!hit) {
-        diagnostic::Engine canonical_diagnostics;
-        auto canonical_fresh = canonical_cache_payload(
-            static_cast<const semantic::CompiledDesign&>(*checked),
-            *source_mappings, canonical_diagnostics);
-        if (!canonical_fresh) {
-            const auto reason = canonical_diagnostics.empty()
-                ? std::string { "compiled-HIR serialization failed" }
-                : canonical_diagnostics.diagnostics().front().message;
-            diagnostics.error(
-                "FSIM-CACHE-0003",
-                "cannot prepare cache payload: " + reason);
-            return std::nullopt;
-        }
-        const auto cache_payload = compiled_hir_cache_payload(
-            key, *canonical_fresh);
-        const auto payload_bytes = std::as_bytes(
-            std::span<const char> {
-                cache_payload.data(), cache_payload.size() });
-        if (compiler::object_cache_payload_fits(payload_bytes.size())) {
-            cache_error.clear();
-            if (!cache.store(key, payload_bytes, cache_error)) {
-                diagnostics.error(
-                    "FSIM-CACHE-0003",
-                    "cannot populate cache: " + cache_error.message());
-                return std::nullopt;
-            }
-        }
     }
 
     resolution = effective_resolution(
@@ -1274,7 +1124,6 @@ std::optional<BuiltProject> build_checked_project(
         std::move(systemc_roots),
         selected_seed,
         config.project.random_seed,
-        hit,
         config.base_directory,
         std::move(systemc_hierarchies),
         std::move(mapped_libraries),

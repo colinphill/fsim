@@ -642,9 +642,7 @@ fsim_require_ast_lifetime_tokens("${FSIM_COMPILED_HIR_TEST}"
   "worker-count-checkout worker-"
   "at 4 workers vs worker-count-checkout worker-4"
   "assert_parser_independent_object(object, true);"
-  "assert_parser_independent_library(library, \"work\", true);"
-  "const std::string corrupt_bundle = \"FSIMCHIR\";"
-  "recovered && !recovered->cache_hit")
+  "assert_parser_independent_library(library, \"work\", true);")
 
 fsim_require_ast_lifetime_tokens("${FSIM_DIFFERENTIAL_TEST}"
   "void assert_five_path_warning_equivalence("

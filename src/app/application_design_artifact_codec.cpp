@@ -376,17 +376,6 @@ deserialize_systemverilog_class_specializations(
 #if defined(FSIM_DESIGN_ARTIFACT_CODEC_SEMANTIC)
 namespace codec_detail {
 
-std::optional<std::string> serialize_semantic_records(
-    semantic::ModelRecords records,
-    diagnostic::Engine& diagnostics)
-{
-    if (!portable_semantics(records.source_files, diagnostics)) {
-        return std::nullopt;
-    }
-    return serialize(
-        "FSIMSEM1", kSemanticStateSchema, records, diagnostics);
-}
-
 std::optional<std::string> serialize_validated_semantic_state(
     const semantic::Model& model,
     diagnostic::Engine& diagnostics)
@@ -412,25 +401,6 @@ std::optional<std::string> serialize_semantic_state(
     return codec_detail::serialize_validated_semantic_state(
         model, diagnostics);
 }
-
-namespace application_detail {
-
-std::optional<std::string>
-serialize_cache_semantic_state_with_source_projection(
-    const semantic::Model& semantics,
-    const std::span<const library::SourceNameMapping> mappings,
-    diagnostic::Engine& diagnostics)
-{
-    auto records = project_compiled_semantic_source_names(
-        semantics, mappings, diagnostics);
-    if (!records) {
-        return std::nullopt;
-    }
-    return codec_detail::serialize_semantic_records(
-        std::move(*records), diagnostics);
-}
-
-} // namespace application_detail
 
 std::optional<semantic::Model> deserialize_semantic_state(
     const std::string_view bytes,

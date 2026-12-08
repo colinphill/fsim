@@ -84,7 +84,6 @@ endmodule
   auto compiled_project =
       fsim::app::build_project(config, compiled_diagnostics);
   assert(compiled_project && !compiled_diagnostics.has_error());
-  assert(compiled_project->cache_hit);
   assert(compiled_project->cache_key == reference_key);
   const auto compiled = capture_simulation(
       std::move(*compiled_project),

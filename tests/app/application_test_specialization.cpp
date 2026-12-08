@@ -57,7 +57,7 @@ provenance_config.source_sets.push_back(
     std::move(provenance_sources));
 struct ProvenanceRun {
   std::string specialization_key;
-  bool analysis_cache_hit{};
+  std::string design_key;
   CapturedSimulation simulation;
 };
 const auto run_provenance =
@@ -69,7 +69,7 @@ const auto run_provenance =
       assert(project->design.specializations().size() == 1);
       assert(project->specialization_cache_keys.size() == 1);
       auto key = project->specialization_cache_keys.front();
-      const auto analysis_cache_hit = project->cache_hit;
+      auto design_key = project->cache_key;
       auto captured = capture_simulation(
           std::move(*project),
           fsim::app::SimulationEngine::compiled);
@@ -80,7 +80,7 @@ const auto run_provenance =
       assert(captured.process_count == 1);
       return ProvenanceRun{
           std::move(key),
-          analysis_cache_hit,
+          std::move(design_key),
           std::move(captured)};
     };
 
@@ -88,8 +88,7 @@ const auto provenance_cold =
     run_provenance(provenance_config);
 const auto provenance_warm =
     run_provenance(provenance_config);
-assert(!provenance_cold.analysis_cache_hit);
-assert(provenance_warm.analysis_cache_hit);
+assert(provenance_warm.design_key == provenance_cold.design_key);
 assert(
     provenance_warm.specialization_key
     == provenance_cold.specialization_key);
@@ -106,7 +105,7 @@ assert(provenance_warm.simulation.native_cache.misses == 0);
 write_unused_source("unused revision 2");
 const auto provenance_unrelated =
     run_provenance(provenance_config);
-assert(!provenance_unrelated.analysis_cache_hit);
+assert(provenance_unrelated.design_key != provenance_cold.design_key);
 assert(
     provenance_unrelated.specialization_key
     == provenance_cold.specialization_key);
@@ -119,7 +118,7 @@ assert(provenance_unrelated.simulation.native_cache.misses == 0);
 write_provenance_source("top revision 2");
 const auto provenance_changed_source =
     run_provenance(provenance_config);
-assert(!provenance_changed_source.analysis_cache_hit);
+assert(provenance_changed_source.design_key != provenance_cold.design_key);
 assert(
     provenance_changed_source.specialization_key
     != provenance_cold.specialization_key);
@@ -131,7 +130,7 @@ auto provenance_standard_config = provenance_config;
 provenance_standard_config.source_sets.front().standard = "2012";
 const auto provenance_changed_standard =
     run_provenance(provenance_standard_config);
-assert(!provenance_changed_standard.analysis_cache_hit);
+assert(provenance_changed_standard.design_key != provenance_cold.design_key);
 assert(
     provenance_changed_standard.specialization_key
     != provenance_changed_source.specialization_key);
@@ -341,7 +340,7 @@ defparam_sources.files = { defparam_source };
 defparam_config.source_sets.push_back(std::move(defparam_sources));
 struct DefparamRun {
     std::vector<std::pair<std::string, std::string>> keys;
-    bool analysis_cache_hit { };
+    std::string design_key;
     CapturedSimulation simulation;
 };
 const auto defparam_key_for_instance =
@@ -364,7 +363,7 @@ const auto run_defparam_specializations =
         assert(project->design.specializations().size() == 3);
         assert(project->specialization_cache_keys.size() == 3);
         DefparamRun result;
-        result.analysis_cache_hit = project->cache_hit;
+        result.design_key = project->cache_key;
         for (std::size_t index = 0;
             index < project->design.specializations().size(); ++index) {
             const auto& specialization = project->design.specializations()[index];
@@ -392,9 +391,8 @@ const auto defparam_cold = run_defparam_specializations(
     fsim::app::SimulationEngine::compiled);
 const auto defparam_warm = run_defparam_specializations(
     fsim::app::SimulationEngine::compiled);
-assert(!defparam_reference.analysis_cache_hit);
-assert(defparam_cold.analysis_cache_hit);
-assert(defparam_warm.analysis_cache_hit);
+assert(defparam_cold.design_key == defparam_reference.design_key);
+assert(defparam_warm.design_key == defparam_reference.design_key);
 assert(defparam_reference.keys == defparam_cold.keys);
 assert(defparam_cold.keys == defparam_warm.keys);
 compare_captures(defparam_reference.simulation, defparam_cold.simulation);

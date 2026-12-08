@@ -487,10 +487,9 @@ assert(std::ranges::none_of(
           == fsim::semantic::design::BoundaryKind::systemc_instance;
     }));
 assert(first->systemc_plugins.size() == 1);
-assert(!first->cache_hit);
 auto second = fsim::app::build_project(config, diagnostics);
 assert(second);
-assert(second->cache_hit);
+assert(second->cache_key == first->cache_key);
 assert(first->systemc_hierarchy != second->systemc_hierarchy);
 assert(first->systemc_hierarchy->path()
     == second->systemc_hierarchy->path());
@@ -1565,7 +1564,7 @@ matrix_edited_config.build.cache_path = hdl_systemc_config.build.cache_path;
 fsim::diagnostic::Engine matrix_edit_diagnostics;
 auto matrix_edited_project = fsim::app::build_project(
     matrix_edited_config, matrix_edit_diagnostics);
-assert(matrix_edited_project && !matrix_edited_project->cache_hit);
+assert(matrix_edited_project);
 const auto matrix_edited_capture = run_named_matrix(
     std::move(*matrix_edited_project),
     fsim::app::SimulationEngine::compiled);

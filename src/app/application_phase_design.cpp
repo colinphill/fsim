@@ -1462,7 +1462,7 @@ std::optional<BuiltProject> load_design_artifact(
         metadata->specialization_cache_keys,
         std::move(live_systemc->native_plugins),
         std::move(primary_hierarchy), std::move(live_systemc->roots),
-        metadata->seed, metadata->entropy_seed, false,
+        metadata->seed, metadata->entropy_seed,
         directory.parent_path(), std::move(live_systemc->registries),
         std::move(mapped_libraries), std::move(objects),
         { project::parse_systemverilog_uvm_release(metadata->uvm_release)

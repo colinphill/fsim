@@ -676,11 +676,6 @@ namespace fsim::app::tcl_detail {
             result,
             "processes",
             unsigned_object(context.built->design_ir.processes().size()));
-        dict_put(
-            interpreter,
-            result,
-            "cache_hit",
-            Tcl_NewBooleanObj(context.built->cache_hit));
         Tcl_Obj* mapped_libraries = Tcl_NewListObj(0, nullptr);
         for (const auto& mapped : context.built->mapped_libraries) {
             Tcl_Obj* entry = Tcl_NewDictObj();

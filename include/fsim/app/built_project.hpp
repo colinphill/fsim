@@ -208,7 +208,6 @@ struct BuiltProject {
     std::vector<std::uint64_t> systemc_roots;
     std::uint64_t seed { 1 };
     bool entropy_seed { };
-    bool cache_hit { };
     /// Manifest directory used as the sandbox root for HDL file operations.
     std::filesystem::path file_root;
     /// Every logical-library-specific SystemC plug-in used by this build.

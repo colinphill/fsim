@@ -4051,16 +4051,4 @@ namespace codec_detail {
 
 } // namespace codec_detail
 
-namespace application_detail {
-
-[[nodiscard]] std::optional<std::string>
-serialize_cache_compiled_hir_bundle_with_projected_sources(
-    const semantic::CompiledDesign& design,
-    semantic::Model projected_semantics,
-    std::span<const semantic::CompiledDependency> projected_dependencies,
-    const codec_detail::SystemVerilogConstraintHirView& projected_systemverilog,
-    std::span<const semantic::vhdl::Unit> projected_vhdl_units,
-    diagnostic::Engine& diagnostics);
-
-} // namespace application_detail
 } // namespace fsim::app

@@ -20,7 +20,6 @@ workspace/
       default.fsimdesign
       regression.fsimdesign
     cache/
-      compiled-hir.sqlite3
       static-kernel.sqlite3
       systemc.sqlite3
 ```

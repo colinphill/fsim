@@ -42,7 +42,7 @@ struct Capture {
     std::string debugger_output;
     std::string vcd;
     std::vector<std::string> specialization_keys;
-    bool analysis_cache_hit { };
+    std::string design_key;
     std::size_t compiled_processes { };
     std::size_t compiled_modules { };
     fsim::app::NativeCacheStatistics cache;
@@ -209,7 +209,7 @@ Capture run_once(
     assert(protected_member && protected_wide);
 
     Capture capture;
-    capture.analysis_cache_hit = project->cache_hit;
+    capture.design_key = project->cache_key;
     capture.specialization_keys = project->specialization_cache_keys;
     fsim::app::Simulation simulation {
         std::move(*project), config.run.max_deltas, engine
@@ -1109,8 +1109,8 @@ int main()
         verify_capture(reference, 4);
         verify_capture(cold, 4);
         verify_capture(warm, 4);
-        assert(!reference.analysis_cache_hit);
-        assert(cold.analysis_cache_hit && warm.analysis_cache_hit);
+        assert(cold.design_key == reference.design_key
+            && warm.design_key == reference.design_key);
         assert(reference.result.time == cold.result.time);
         assert(reference.result.delta == cold.result.delta);
         assert(reference.values == cold.values && cold.values == warm.values);
@@ -1126,7 +1126,7 @@ int main()
         const auto edited = run_once(
             config, fsim::app::SimulationEngine::compiled);
         verify_capture(edited, 5);
-        assert(!edited.analysis_cache_hit);
+        assert(edited.design_key != cold.design_key);
         assert(edited.specialization_keys != cold.specialization_keys);
 #if defined(FSIM_HAS_LLVM)
         assert(edited.cache.hits == 0);

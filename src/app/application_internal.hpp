@@ -771,35 +771,6 @@ struct CompilationWorkspace final : CheckedProject {
     std::span<const library::SourceNameMapping> mappings,
     diagnostic::Engine& diagnostics);
 
-/// Project compiled-HIR source names without modifying the source strings.
-[[nodiscard]] std::optional<std::vector<std::string>>
-project_compiled_design_source_names(
-    std::span<const std::string_view> names,
-    std::span<const library::SourceNameMapping> mappings,
-    diagnostic::Engine& diagnostics);
-
-/// Project semantic source-name fields into a serialization-owned record set.
-[[nodiscard]] std::optional<semantic::ModelRecords>
-project_compiled_semantic_source_names(
-    const semantic::Model& semantics,
-    std::span<const library::SourceNameMapping> mappings,
-    diagnostic::Engine& diagnostics);
-
-/// Cache-only semantic serializer; standalone artifact validation is unchanged.
-[[nodiscard]] std::optional<std::string>
-serialize_cache_semantic_state_with_source_projection(
-    const semantic::Model& semantics,
-    std::span<const library::SourceNameMapping> mappings,
-    diagnostic::Engine& diagnostics);
-
-/// Serialize a cache bundle with source-bearing fields projected into the
-/// cache namespace, without mutating the source bundle.
-[[nodiscard]] std::optional<std::string>
-serialize_cache_compiled_hir_bundle_with_source_projection(
-    const semantic::CompiledDesign& design,
-    std::span<const library::SourceNameMapping> mappings,
-    diagnostic::Engine& diagnostics);
-
 [[nodiscard]] bool normalize_compiled_design_source_paths(
     CheckedProject& checked,
     const std::filesystem::path& base_directory,

@@ -2871,8 +2871,6 @@ transactional publication, public control/archive, and clean-room reader
 diagnostics by lifecycle. Reader failures publish no partial trace and retain
 one stable diagnostic from the five-code FST reader family.
 | `FSIM-CACHE-0001` | error | A parsed source could not be hashed or associated with its cache provenance. |
-| `FSIM-CACHE-0002` | warning | An unreadable or incompatible design-cache entry was discarded. |
-| `FSIM-CACHE-0003` | error | A design-cache entry could not be populated. |
 
 ## Non-project artifacts
 

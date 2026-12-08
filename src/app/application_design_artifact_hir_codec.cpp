@@ -807,41 +807,6 @@ std::optional<std::string> serialize_elaborated_compiled_hir_bundle(
         elaboration::detail::TrustedArtifactLoad::verify_requested());
 }
 
-namespace application_detail {
-
-std::optional<std::string>
-serialize_cache_compiled_hir_bundle_with_projected_sources(
-    const semantic::CompiledDesign& design,
-    semantic::Model projected_semantics,
-    const std::span<const semantic::CompiledDependency>
-        projected_dependencies,
-    const codec_detail::SystemVerilogConstraintHirView& projected_systemverilog,
-    const std::span<const semantic::vhdl::Unit> projected_vhdl_units,
-    diagnostic::Engine& diagnostics)
-{
-    if (!design.valid()) {
-        diagnostics.error(
-            std::string { kCode },
-            "compiled HIR bundle is structurally invalid");
-        return std::nullopt;
-    }
-    const VhdlHirView vhdl_view {
-        projected_vhdl_units,
-        design.vhdl_hir.declarations(),
-        design.vhdl_hir.types(),
-        design.vhdl_hir.overload_sets(),
-        design.vhdl_hir.expressions(),
-        design.vhdl_hir.statements(),
-        design.vhdl_hir.processes(),
-        design.vhdl_hir.instances()
-    };
-    return codec_detail::serialize_compiled_hir_bundle_parts(
-        projected_semantics, projected_systemverilog, vhdl_view,
-        projected_dependencies, design.references(), diagnostics);
-}
-
-} // namespace application_detail
-
 std::optional<semantic::CompiledDesign> deserialize_compiled_hir_bundle(
     const std::string_view bytes,
     std::string source_name,

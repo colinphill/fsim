@@ -432,8 +432,8 @@ void run_five_path_compiled_hir_differential(
     fsim::diagnostic::print_text(std::cerr, direct_diagnostics);
   }
   assert(
-      direct_project && !direct_diagnostics.has_error()
-      && !direct_project->cache_hit);
+      direct_project && !direct_diagnostics.has_error());
+  const auto direct_key = direct_project->cache_key;
   const auto direct_diagnostic_capture = capture_diagnostics(
       direct_diagnostics);
   const auto direct = capture_project(
@@ -449,7 +449,7 @@ void run_five_path_compiled_hir_differential(
   }
   assert(
       warm_project && !warm_diagnostics.has_error()
-      && warm_project->cache_hit);
+      && warm_project->cache_key == direct_key);
   const auto warm_diagnostic_capture = capture_diagnostics(
       warm_diagnostics);
   const auto warm = capture_project(
@@ -490,8 +490,7 @@ void run_five_path_compiled_hir_differential(
     fsim::diagnostic::print_text(std::cerr, object_diagnostics);
   }
   assert(
-      object_project && !object_diagnostics.has_error()
-      && !object_project->cache_hit);
+      object_project && !object_diagnostics.has_error());
   const auto object_diagnostic_capture = capture_diagnostics(
       object_diagnostics);
   const auto explicit_object = capture_project(
@@ -526,8 +525,7 @@ void run_five_path_compiled_hir_differential(
     fsim::diagnostic::print_text(std::cerr, mapped_diagnostics);
   }
   assert(
-      mapped_project && !mapped_diagnostics.has_error()
-      && !mapped_project->cache_hit);
+      mapped_project && !mapped_diagnostics.has_error());
   const auto mapped_diagnostic_capture = capture_diagnostics(
       mapped_diagnostics);
   const auto mapped_library = capture_project(

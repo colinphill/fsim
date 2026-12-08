@@ -773,9 +773,7 @@ endmodule
     assert(relocation_second->cache_key == relocation_cache_key);
     assert(relocation_second->specialization_cache_keys
         == relocation_native_keys);
-    assert(relocation_second->cache_hit);
     assert(artifact_snapshot(relocation_moved) == moved_snapshot);
-    assert(std::filesystem::is_directory(relocation_config.build.cache_path));
 
     std::ostringstream mapped_debug_output;
     std::ostringstream mapped_debug_error;
@@ -970,20 +968,19 @@ endmodule
             assert(
                 project->specialization_cache_keys.size() == 1);
             auto key = project->specialization_cache_keys.front();
-            const bool analysis_hit = project->cache_hit;
+            auto design_key = project->cache_key;
             auto capture = capture_simulation(std::move(*project), engine);
             return std::tuple {
                 std::move(key),
-                analysis_hit,
+                std::move(design_key),
                 std::move(capture)
             };
         };
-    auto [preprocessor_key_a, preprocessor_miss_a,
+    auto [preprocessor_key_a, preprocessor_design_a,
         preprocessor_reference_a] = run_preprocessed(fsim::app::SimulationEngine::interpreter);
-    auto [preprocessor_key_a_warm, preprocessor_hit_a,
+    auto [preprocessor_key_a_warm, preprocessor_design_a_warm,
         preprocessor_hybrid_a] = run_preprocessed(fsim::app::SimulationEngine::compiled);
-    assert(!preprocessor_miss_a);
-    assert(preprocessor_hit_a);
+    assert(preprocessor_design_a == preprocessor_design_a_warm);
     assert(preprocessor_key_a == preprocessor_key_a_warm);
     compare_captures(
         preprocessor_reference_a, preprocessor_hybrid_a);
@@ -992,12 +989,12 @@ endmodule
         == std::vector<std::string> { "1010" });
 
     write_preprocessor_header("4'b0101");
-    auto [preprocessor_key_b, preprocessor_miss_b,
+    auto [preprocessor_key_b, preprocessor_design_b,
         preprocessor_reference_b] = run_preprocessed(fsim::app::SimulationEngine::interpreter);
-    auto [preprocessor_key_b_warm, preprocessor_hit_b,
+    auto [preprocessor_key_b_warm, preprocessor_design_b_warm,
         preprocessor_hybrid_b] = run_preprocessed(fsim::app::SimulationEngine::compiled);
-    assert(!preprocessor_miss_b);
-    assert(preprocessor_hit_b);
+    assert(preprocessor_design_b != preprocessor_design_a);
+    assert(preprocessor_design_b == preprocessor_design_b_warm);
     assert(preprocessor_key_b == preprocessor_key_b_warm);
     assert(preprocessor_key_b != preprocessor_key_a);
     compare_captures(

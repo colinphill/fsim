@@ -64,7 +64,7 @@ struct Capture {
     fsim::app::NativeCacheStatistics native_cache;
     std::size_t compiled_processes { };
     std::size_t compiled_modules { };
-    bool project_cache_hit { };
+    std::string project_cache_key;
 };
 
 std::string expected_wide_value()
@@ -575,7 +575,7 @@ Capture run_once(
     verify_boundaries(*project, sources);
 
     Capture capture;
-    capture.project_cache_hit = project->cache_hit;
+    capture.project_cache_key = project->cache_key;
     capture.identity = canonical_identity(
         project->semantics, project->design_ir, false);
     assert(
@@ -943,8 +943,8 @@ int main()
             reference.path_identities.front().find(
                 "typed_boundary_sv_top.timing")
             != std::string::npos);
-        assert(cold.project_cache_hit);
-        assert(warm.project_cache_hit);
+        assert(cold.project_cache_key == reference.project_cache_key);
+        assert(warm.project_cache_key == reference.project_cache_key);
 #if defined(FSIM_HAS_LLVM)
         assert(cold.native_cache.hits == 0);
         assert(cold.native_cache.misses == cold.compiled_modules);

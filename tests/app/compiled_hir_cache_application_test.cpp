@@ -914,64 +914,28 @@ void test_repeated_shared_header_cache_key_relocation(
         != source_key);
 }
 
-// Appends a byte to an entry's stored payload, which its checksum then
-// rejects.
-void corrupt_cache_entry(
-    const std::filesystem::path& database, const std::string_view key)
+// The compiled-HIR bundle of a project's checked design, its sources named
+// as consumers name them (relocated by the project's source mappings).
+std::vector<std::byte> relocated_design_bundle(
+    const fsim::project::Config& config)
 {
-    fsim::support::sqlite::Database cache { "corrupted test cache" };
-    fsim::support::sqlite::Database::Limits limits;
-    limits.value_bytes = std::int64_t { 512 } * 1024 * 1024;
-    std::string error;
-    assert(cache.open(database,
-        fsim::support::sqlite::Database::OpenMode::read_write_existing, limits,
-        error));
-    fsim::support::sqlite::Statement update { cache,
-        "UPDATE entries SET data = data || x'78', size = size + 1 WHERE key = ?1",
-        error };
-    assert(update && update.bind_text(1, key, error) && update.finish(error));
-    assert(cache.changes() == 1);
-}
-
-std::vector<std::byte> raw_cache_payload(
-    const fsim::project::Config& config,
-    const std::string_view key)
-{
-    fsim::compiler::ObjectCache cache { config.build.cache_path / "compiled-hir.sqlite3" };
-    std::error_code error;
-    auto payload = cache.load(key, error);
-    assert(payload && !error);
-    return *payload;
-}
-
-std::vector<std::byte> cache_payload(
-    const fsim::project::Config& config,
-    const std::string_view key)
-{
-    auto payload = raw_cache_payload(config, key);
-    constexpr std::string_view envelope
-        = "FSIM-COMPILED-HIR-CACHE-V2\n";
-    const auto header_size = envelope.size() + key.size() + 1U;
-    assert(payload.size() >= header_size
-        + std::string_view { "FSIMCHIR" }.size());
-    const auto payload_view = std::string_view {
-        reinterpret_cast<const char*>(payload.data()), payload.size()
-    };
-    assert(payload_view.starts_with(envelope));
-    assert(payload_view.substr(envelope.size(), key.size()) == key);
-    assert(payload_view[header_size - 1U] == '\n');
-    const auto bundle = payload_view.substr(header_size);
-    const auto prefix = bundle.substr(
-        0U, std::string_view { "FSIMCHIR" }.size());
-    assert(prefix == "FSIMCHIR");
     fsim::diagnostic::Engine diagnostics;
-    const auto decoded = fsim::app::deserialize_compiled_hir_bundle(
-        bundle, "ordinary cache", diagnostics);
-    assert(decoded && !diagnostics.has_error());
-    return std::vector<std::byte> {
-        payload.begin() + static_cast<std::ptrdiff_t>(header_size),
-        payload.end()
-    };
+    auto checked = fsim::app::check_project(config, diagnostics);
+    if (!checked) {
+        fsim::diagnostic::print_text(std::cerr, diagnostics);
+    }
+    assert(checked && !diagnostics.has_error());
+    const auto mappings
+        = fsim::app::application_detail::compiled_cache_source_mappings(
+            *checked, config.base_directory, diagnostics);
+    assert(mappings);
+    assert(fsim::app::application_detail::relocate_compiled_design_sources(
+        *checked, *mappings, diagnostics));
+    const auto bytes = fsim::app::serialize_compiled_hir_bundle(
+        *checked, diagnostics);
+    assert(bytes && !diagnostics.has_error());
+    const auto view = std::as_bytes(std::span { bytes->data(), bytes->size() });
+    return { view.begin(), view.end() };
 }
 
 bool has_diagnostic(
@@ -994,160 +958,6 @@ bool has_diagnostic_message(
             return diagnostic.code == code
                 && diagnostic.message.find(message) != std::string::npos;
         });
-}
-
-std::vector<std::string_view> compiled_source_name_views(
-    const fsim::semantic::CompiledDesign& design)
-{
-    std::vector<std::string_view> names;
-    for (const auto& file : design.semantics.source_files()) {
-        names.push_back(file.physical_name);
-    }
-    for (const auto& expansion : design.semantics.expansions()) {
-        names.push_back(expansion.description);
-    }
-    for (const auto& span : design.semantics.source_spans()) {
-        names.push_back(span.logical_name);
-    }
-    for (const auto& dependency : design.dependencies()) {
-        names.push_back(dependency.logical_name);
-    }
-    for (const auto& unit : design.systemverilog_hir.units()) {
-        for (const auto& dependency : unit.source_dependencies) {
-            names.push_back(dependency);
-        }
-    }
-    for (const auto& unit : design.vhdl_hir.units()) {
-        for (const auto& dependency : unit.source_dependencies) {
-            names.push_back(dependency);
-        }
-    }
-    return names;
-}
-
-std::vector<std::string_view> semantic_source_name_views(
-    const fsim::semantic::Model& semantics)
-{
-    std::vector<std::string_view> names;
-    for (const auto& file : semantics.source_files()) {
-        names.push_back(file.physical_name);
-    }
-    for (const auto& expansion : semantics.expansions()) {
-        names.push_back(expansion.description);
-    }
-    for (const auto& span : semantics.source_spans()) {
-        names.push_back(span.logical_name);
-    }
-    return names;
-}
-
-std::vector<std::string> copy_source_names(
-    const std::span<const std::string_view> names)
-{
-    std::vector<std::string> result;
-    result.reserve(names.size());
-    for (const auto name : names) {
-        result.emplace_back(name);
-    }
-    return result;
-}
-
-void assert_source_name_projection_matches_copy_relocation(
-    const fsim::semantic::CompiledDesign& design,
-    const std::span<const fsim::library::SourceNameMapping> mappings)
-{
-    const auto input_names = compiled_source_name_views(design);
-    const auto original_names = copy_source_names(input_names);
-    const auto semantic_names = semantic_source_name_views(design.semantics);
-    const auto original_semantic_names = copy_source_names(semantic_names);
-    fsim::diagnostic::Engine projection_diagnostics;
-    const auto projected
-        = fsim::app::application_detail::
-            project_compiled_design_source_names(
-                input_names, mappings, projection_diagnostics);
-    assert(projected && !projection_diagnostics.has_error());
-    assert(copy_source_names(compiled_source_name_views(design))
-        == original_names);
-    assert(design.valid());
-    fsim::diagnostic::Engine semantic_projection_diagnostics;
-    const auto projected_semantic
-        = fsim::app::application_detail::
-            serialize_cache_semantic_state_with_source_projection(
-                design.semantics, mappings,
-                semantic_projection_diagnostics);
-    assert(projected_semantic && !semantic_projection_diagnostics.has_error());
-    assert(copy_source_names(
-        semantic_source_name_views(design.semantics))
-        == original_semantic_names);
-
-    auto source_name_reference = design;
-    fsim::diagnostic::Engine source_name_reference_diagnostics;
-    assert(fsim::app::application_detail::relocate_compiled_design_sources(
-        source_name_reference, mappings,
-        source_name_reference_diagnostics));
-    assert(!source_name_reference_diagnostics.has_error());
-    assert(*projected == copy_source_names(
-        compiled_source_name_views(source_name_reference)));
-
-    assert(!design.dependencies().empty());
-    auto dependency_fixture = design;
-    const auto dependency_source_name
-        = design.dependencies().front().logical_name;
-    for (auto& unit :
-        dependency_fixture.systemverilog_hir.mutable_units()) {
-        if (std::ranges::find(
-                unit.source_dependencies, dependency_source_name)
-            == unit.source_dependencies.end()) {
-            unit.source_dependencies.push_back(dependency_source_name);
-        }
-    }
-    for (auto& unit : dependency_fixture.vhdl_hir.mutable_units()) {
-        if (std::ranges::find(
-                unit.source_dependencies, dependency_source_name)
-            == unit.source_dependencies.end()) {
-            unit.source_dependencies.push_back(dependency_source_name);
-        }
-    }
-    const auto dependency_fixture_names
-        = copy_source_names(compiled_source_name_views(dependency_fixture));
-    auto relocated = dependency_fixture;
-    fsim::diagnostic::Engine relocation_diagnostics;
-    assert(fsim::app::application_detail::relocate_compiled_design_sources(
-        relocated, mappings, relocation_diagnostics));
-    assert(!relocation_diagnostics.has_error());
-    fsim::diagnostic::Engine reference_diagnostics;
-    const auto reference = fsim::app::serialize_semantic_state(
-        relocated.semantics, reference_diagnostics);
-    assert(reference && !reference_diagnostics.has_error());
-    assert(*projected_semantic == *reference);
-
-    // This bounded cache projection covers semantic, direct dependency, and
-    // generated-source fields without modifying the source bundle.
-    fsim::diagnostic::Engine bundle_reference_diagnostics;
-    const auto bundle_reference
-        = fsim::app::serialize_compiled_hir_bundle(
-            relocated, bundle_reference_diagnostics);
-    assert(bundle_reference && !bundle_reference_diagnostics.has_error());
-    fsim::diagnostic::Engine bundle_projection_diagnostics;
-    const auto projected_bundle
-        = fsim::app::application_detail::
-            serialize_cache_compiled_hir_bundle_with_source_projection(
-                dependency_fixture, mappings, bundle_projection_diagnostics);
-    assert(projected_bundle && !bundle_projection_diagnostics.has_error());
-    assert(*projected_bundle == *bundle_reference);
-    assert(copy_source_names(compiled_source_name_views(dependency_fixture))
-        == dependency_fixture_names);
-    assert(dependency_fixture.valid());
-
-    auto unchanged_relocated = dependency_fixture;
-    fsim::diagnostic::Engine unchanged_relocation_diagnostics;
-    assert(fsim::app::application_detail::relocate_compiled_design_sources(
-        unchanged_relocated, mappings, unchanged_relocation_diagnostics));
-    fsim::diagnostic::Engine unchanged_bundle_diagnostics;
-    const auto unchanged_bundle = fsim::app::serialize_compiled_hir_bundle(
-        unchanged_relocated, unchanged_bundle_diagnostics);
-    assert(unchanged_bundle && !unchanged_bundle_diagnostics.has_error());
-    assert(*unchanged_bundle == *bundle_reference);
 }
 
 struct CompiledHirIdentity {
@@ -1239,8 +1049,6 @@ CompiledHirHandoff compile_lifetime_bundle(
         = fsim::app::application_detail::compiled_cache_source_mappings(
             *checked, config.base_directory, diagnostics);
     assert(source_mappings);
-    assert_source_name_projection_matches_copy_relocation(
-        *checked, *source_mappings);
     assert(fsim::app::application_detail::relocate_compiled_design_sources(
         *checked, *source_mappings, diagnostics));
     auto bytes = fsim::app::serialize_compiled_hir_bundle(
@@ -1520,10 +1328,8 @@ void run_artifact_worker_determinism_test(
         fsim::diagnostic::Engine cache_diagnostics;
         const auto cached = fsim::app::build_project(
             cache_config, cache_diagnostics);
-        assert(cached && !cache_diagnostics.has_error()
-            && !cached->cache_hit);
-        auto cache_snapshot = cache_payload(
-            cache_config, cached->cache_key);
+        assert(cached && !cache_diagnostics.has_error());
+        auto cache_snapshot = relocated_design_bundle(cache_config);
 
         auto object_config = systemverilog_config(
             checkout,
@@ -1771,23 +1577,6 @@ void run_systemverilog_child_hierarchy_handoff_test(
         assert(std::ranges::any_of(
             checked->systemverilog_hir.statements(), pending_file_marker));
 
-        fsim::diagnostic::Engine projected_bundle_diagnostics;
-        const auto projected_bundle
-            = fsim::app::application_detail::
-                serialize_cache_compiled_hir_bundle_with_source_projection(
-                    *checked, *source_mappings,
-                    projected_bundle_diagnostics);
-        assert(projected_bundle && !projected_bundle_diagnostics.has_error());
-        fsim::diagnostic::Engine repeated_projection_diagnostics;
-        const auto repeated_projection
-            = fsim::app::application_detail::
-                serialize_cache_compiled_hir_bundle_with_source_projection(
-                    *checked, *source_mappings,
-                    repeated_projection_diagnostics);
-        assert(repeated_projection
-            && !repeated_projection_diagnostics.has_error());
-        assert(*repeated_projection == *projected_bundle);
-
         auto relocated_reference = *checked;
         fsim::diagnostic::Engine reference_relocation_diagnostics;
         assert(fsim::app::application_detail::relocate_compiled_design_sources(
@@ -1799,36 +1588,24 @@ void run_systemverilog_child_hierarchy_handoff_test(
             = fsim::app::serialize_compiled_hir_bundle(
                 relocated_reference, reference_bundle_diagnostics);
         assert(reference_bundle && !reference_bundle_diagnostics.has_error());
-        assert(*projected_bundle == *reference_bundle);
+        fsim::diagnostic::Engine repeated_bundle_diagnostics;
+        const auto repeated_bundle = fsim::app::serialize_compiled_hir_bundle(
+            relocated_reference, repeated_bundle_diagnostics);
+        assert(repeated_bundle && *repeated_bundle == *reference_bundle);
 
-        const auto assert_projection_error_parity = [&](
+        // Relocation refuses a design whose generated source-name text it
+        // cannot relocate.
+        const auto assert_relocation_error = [&](
             const fsim::semantic::CompiledDesign& invalid_design,
             const std::string_view expected_message) {
             auto relocation_reference = invalid_design;
-            fsim::diagnostic::Engine projection_diagnostics;
-            assert(!fsim::app::application_detail::
-                serialize_cache_compiled_hir_bundle_with_source_projection(
-                    invalid_design, *source_mappings,
-                    projection_diagnostics));
             fsim::diagnostic::Engine relocation_diagnostics;
             assert(!fsim::app::application_detail::
                 relocate_compiled_design_sources(
                     relocation_reference, *source_mappings,
                     relocation_diagnostics));
-            assert(projection_diagnostics.diagnostics().size()
-                == relocation_diagnostics.diagnostics().size());
-            assert(has_diagnostic_message(projection_diagnostics,
+            assert(has_diagnostic_message(relocation_diagnostics,
                 "FSIM-ART-HIR-001", expected_message));
-            for (std::size_t index = 0;
-                 index < projection_diagnostics.diagnostics().size();
-                 ++index) {
-                const auto& projected
-                    = projection_diagnostics.diagnostics()[index];
-                const auto& relocated
-                    = relocation_diagnostics.diagnostics()[index];
-                assert(projected.code == relocated.code);
-                assert(projected.message == relocated.message);
-            }
         };
 
         auto derived_fixture = *checked;
@@ -1853,21 +1630,6 @@ void run_systemverilog_child_hierarchy_handoff_test(
         derived_expression->decoded_string
             = producer_source_name + "::derived";
         auto derived_reference = derived_fixture;
-        fsim::diagnostic::Engine derived_projection_diagnostics;
-        const auto derived_projection
-            = fsim::app::application_detail::
-                serialize_cache_compiled_hir_bundle_with_source_projection(
-                    derived_fixture, *source_mappings,
-                    derived_projection_diagnostics);
-        assert(derived_projection && !derived_projection_diagnostics.has_error());
-        fsim::diagnostic::Engine derived_repeat_diagnostics;
-        const auto derived_repeat
-            = fsim::app::application_detail::
-                serialize_cache_compiled_hir_bundle_with_source_projection(
-                    derived_fixture, *source_mappings,
-                    derived_repeat_diagnostics);
-        assert(derived_repeat && !derived_repeat_diagnostics.has_error());
-        assert(*derived_repeat == *derived_projection);
         fsim::diagnostic::Engine derived_relocation_diagnostics;
         assert(fsim::app::application_detail::relocate_compiled_design_sources(
             derived_reference, *source_mappings,
@@ -1878,7 +1640,6 @@ void run_systemverilog_child_hierarchy_handoff_test(
                 derived_reference, derived_reference_diagnostics);
         assert(derived_reference_bundle
             && !derived_reference_diagnostics.has_error());
-        assert(*derived_projection == *derived_reference_bundle);
 
         auto malformed_generated = *checked;
         auto malformed_expression = std::ranges::find_if(
@@ -1898,7 +1659,7 @@ void run_systemverilog_child_hierarchy_handoff_test(
         malformed_expression->text = "\"unterminated";
         const auto malformed_generated_expression_id
             = malformed_expression->id;
-        assert_projection_error_parity(malformed_generated,
+        assert_relocation_error(malformed_generated,
             "compiled-HIR generated source-name text has invalid provenance");
         const auto still_malformed = std::ranges::find(
             malformed_generated.systemverilog_hir.expressions(),
@@ -1923,7 +1684,7 @@ void run_systemverilog_child_hierarchy_handoff_test(
                 action.source = fsim::semantic::SourceSpanId { };
             }
         }
-        assert_projection_error_parity(malformed_marker,
+        assert_relocation_error(malformed_marker,
             "compiled-HIR generated source-name text has invalid provenance");
 
         assert(fsim::app::application_detail::relocate_compiled_design_sources(
@@ -2516,7 +2277,6 @@ void run_decoded_feature_object_library_test(
         fsim::diagnostic::print_text(std::cerr, direct_diagnostics);
     }
     assert(direct_project && !direct_diagnostics.has_error());
-    assert(!direct_project->cache_hit);
     const auto direct_values
         = execute_decoded_feature_corpus(direct_project->design);
 
@@ -2527,7 +2287,6 @@ void run_decoded_feature_object_library_test(
         fsim::diagnostic::print_text(std::cerr, cache_diagnostics);
     }
     assert(cached_project && !cache_diagnostics.has_error());
-    assert(cached_project->cache_hit);
     const auto cached_values
         = execute_decoded_feature_corpus(cached_project->design);
     assert(cached_values == direct_values);
@@ -3217,14 +2976,14 @@ int main()
         first_directory, temporary.path / "direct-cache", 1);
     fsim::diagnostic::Engine cold_diagnostics;
     auto cold = fsim::app::build_project(direct, cold_diagnostics);
-    assert(cold && !cold_diagnostics.has_error() && !cold->cache_hit);
+    assert(cold && !cold_diagnostics.has_error());
     assert(has_specialization_parameter(
         cold->design, "sv_root.child", "width", "7"));
     assert(has_specialization_parameter(
         cold->design, "vhdl_root.child", "width", "9"));
     const auto cold_key = cold->cache_key;
     const auto cold_roots = cold->design.roots();
-    const auto cold_payload = cache_payload(direct, cold_key);
+    const auto cold_payload = relocated_design_bundle(direct);
     const auto cold_payload_view = std::string_view {
         reinterpret_cast<const char*>(cold_payload.data()),
         cold_payload.size()
@@ -3239,7 +2998,7 @@ int main()
         != std::string_view::npos);
     assert_included_header_auxiliary_bundle(
         cold_payload_view,
-        "included-header direct cache payload");
+        "included-header direct design bundle");
     assert_compiled_hir_codec_rejections(cold_payload_view);
 
     fsim::diagnostic::Engine collision_decode_diagnostics;
@@ -3257,47 +3016,18 @@ int main()
             collision_sources[0].physical_name,
             collision_sources[1].physical_name }
     };
-    fsim::diagnostic::Engine semantic_collision_diagnostics;
-    assert(!fsim::app::application_detail::
-        serialize_cache_semantic_state_with_source_projection(
-            collision_design->semantics, collision_mapping,
-            semantic_collision_diagnostics));
-    assert(has_diagnostic_message(
-        semantic_collision_diagnostics, "FSIM-ART-HIR-001",
-        "compiled-HIR source relocation produced colliding source identities"));
-    fsim::diagnostic::Engine bundle_collision_diagnostics;
-    assert(!fsim::app::application_detail::
-        serialize_cache_compiled_hir_bundle_with_source_projection(
-            *collision_design, collision_mapping,
-            bundle_collision_diagnostics));
-    assert(has_diagnostic_message(
-        bundle_collision_diagnostics, "FSIM-ART-HIR-001",
-        "compiled-HIR source relocation produced colliding source identities"));
-
     assert(!collision_design->dependencies().empty());
     auto unmapped_dependency_design = *collision_design;
     unmapped_dependency_design.mutable_dependencies().front().logical_name
         = "/unmapped/direct-dependency.sv";
-    fsim::diagnostic::Engine dependency_projection_diagnostics;
-    assert(!fsim::app::application_detail::
-        serialize_cache_compiled_hir_bundle_with_source_projection(
-            unmapped_dependency_design,
-            std::span<const fsim::library::SourceNameMapping> { },
-            dependency_projection_diagnostics));
     auto unmapped_dependency_relocation = unmapped_dependency_design;
     fsim::diagnostic::Engine dependency_relocation_diagnostics;
     assert(!fsim::app::application_detail::relocate_compiled_design_sources(
         unmapped_dependency_relocation,
         std::span<const fsim::library::SourceNameMapping> { },
         dependency_relocation_diagnostics));
-    assert(dependency_projection_diagnostics.diagnostics().size()
-        == dependency_relocation_diagnostics.diagnostics().size());
-    assert(dependency_projection_diagnostics.diagnostics().front().code
-        == dependency_relocation_diagnostics.diagnostics().front().code);
-    assert(dependency_projection_diagnostics.diagnostics().front().message
-        == dependency_relocation_diagnostics.diagnostics().front().message);
-    assert(unmapped_dependency_design.dependencies().front().logical_name
-        == "/unmapped/direct-dependency.sv");
+    assert(has_diagnostic(
+        dependency_relocation_diagnostics, "FSIM-ART-HIR-001"));
 
     fsim::diagnostic::Engine collision_diagnostics;
     assert(!fsim::app::application_detail::relocate_compiled_design_sources(
@@ -3313,13 +3043,18 @@ int main()
         fsim::library::SourceNameMapping {
             "producer/two.sv", "logical/./shared.sv" }
     };
-    const std::array nonbijective_name { std::string_view {
-        "producer/one.sv" } };
+    fsim::diagnostic::Engine nonbijective_decode_diagnostics;
+    auto nonbijective_design = fsim::app::deserialize_compiled_hir_bundle(
+        std::string_view {
+            reinterpret_cast<const char*>(cold_payload.data()),
+            cold_payload.size() },
+        "non-bijective mapping test", nonbijective_decode_diagnostics);
+    assert(nonbijective_design
+        && !nonbijective_decode_diagnostics.has_error());
     fsim::diagnostic::Engine nonbijective_diagnostics;
-    assert(!fsim::app::application_detail::
-        project_compiled_design_source_names(
-            nonbijective_name, nonbijective_mapping,
-            nonbijective_diagnostics));
+    assert(!fsim::app::application_detail::relocate_compiled_design_sources(
+        *nonbijective_design, nonbijective_mapping,
+        nonbijective_diagnostics));
     assert(has_diagnostic_message(
         nonbijective_diagnostics, "FSIM-ART-HIR-001",
         "compiled-HIR source relocation mapping is not bijective"));
@@ -3340,26 +3075,6 @@ int main()
         std::move(embedded_path_records));
     assert(embedded_path_semantics);
     embedded_path_design->semantics = std::move(*embedded_path_semantics);
-    const auto embedded_source_names
-        = compiled_source_name_views(*embedded_path_design);
-    const auto embedded_source_names_before
-        = copy_source_names(embedded_source_names);
-    fsim::diagnostic::Engine embedded_projection_diagnostics;
-    assert(!fsim::app::application_detail::
-        project_compiled_design_source_names(
-            embedded_source_names,
-            std::span<const fsim::library::SourceNameMapping> { },
-            embedded_projection_diagnostics));
-    fsim::diagnostic::Engine semantic_projection_path_diagnostics;
-    assert(!fsim::app::application_detail::
-        serialize_cache_semantic_state_with_source_projection(
-            embedded_path_design->semantics,
-            std::span<const fsim::library::SourceNameMapping> { },
-            semantic_projection_path_diagnostics));
-    assert(copy_source_names(
-        compiled_source_name_views(*embedded_path_design))
-        == embedded_source_names_before);
-    assert(embedded_projection_diagnostics.diagnostics().size() == 1U);
     fsim::diagnostic::Engine embedded_path_diagnostics;
     assert(!fsim::app::application_detail::relocate_compiled_design_sources(
         *embedded_path_design,
@@ -3367,18 +3082,7 @@ int main()
         embedded_path_diagnostics));
     assert(has_diagnostic(
         embedded_path_diagnostics, "FSIM-ART-HIR-001"));
-    assert(embedded_path_diagnostics.diagnostics().size()
-        == embedded_projection_diagnostics.diagnostics().size());
-    assert(embedded_path_diagnostics.diagnostics().front().code
-        == embedded_projection_diagnostics.diagnostics().front().code);
-    assert(embedded_path_diagnostics.diagnostics().front().message
-        == embedded_projection_diagnostics.diagnostics().front().message);
-    assert(semantic_projection_path_diagnostics.diagnostics().size()
-        == embedded_path_diagnostics.diagnostics().size());
-    assert(semantic_projection_path_diagnostics.diagnostics().front().code
-        == embedded_path_diagnostics.diagnostics().front().code);
-    assert(semantic_projection_path_diagnostics.diagnostics().front().message
-        == embedded_path_diagnostics.diagnostics().front().message);
+    assert(embedded_path_diagnostics.diagnostics().size() == 1U);
 
     const auto equivalent_directory = temporary.path / "equivalent-sources";
     const auto equivalent_producer = equivalent_directory / "producer.sv";
@@ -3459,7 +3163,7 @@ int main()
 
     fsim::diagnostic::Engine warm_diagnostics;
     auto warm = fsim::app::build_project(direct, warm_diagnostics);
-    assert(warm && !warm_diagnostics.has_error() && warm->cache_hit);
+    assert(warm && !warm_diagnostics.has_error());
     assert(has_specialization_parameter(
         warm->design, "sv_root.child", "width", "7"));
     assert(has_specialization_parameter(
@@ -3467,9 +3171,6 @@ int main()
     assert(warm->cache_key == cold_key);
     assert(warm->design.roots() == cold_roots);
     assert_decoded_design_ir_origins(*warm);
-
-    fsim::compiler::ObjectCache storage { direct.build.cache_path / "compiled-hir.sqlite3" };
-    std::error_code cache_error;
 
     const auto relocated_directory = temporary.path / "relocated";
     write_sources(relocated_directory);
@@ -3480,71 +3181,6 @@ int main()
         relocated, relocated_diagnostics);
     assert(relocated_project && !relocated_diagnostics.has_error());
     assert(relocated_project->cache_key == cold_key);
-    assert(relocated_project->cache_hit);
-
-    const auto wrong_directory = temporary.path / "wrong-valid";
-    write_sources(wrong_directory);
-    write_file(wrong_directory / "top.sv", R"(
-`include "include-left/shared.svh"
-`include "include-right/shared.svh"
-module sv_top;
-  logic value;
-  initial value = 1'b0;
-endmodule
-)");
-    auto wrong = mixed_config(
-        wrong_directory, temporary.path / "wrong-cache", 8);
-    fsim::diagnostic::Engine wrong_diagnostics;
-    const auto wrong_project = fsim::app::build_project(
-        wrong, wrong_diagnostics);
-    assert(wrong_project && !wrong_diagnostics.has_error());
-    const auto wrong_payload = raw_cache_payload(
-        wrong, wrong_project->cache_key);
-    assert(storage.store(
-        cold_key,
-        std::span<const std::byte> {
-            wrong_payload.data(), wrong_payload.size() },
-        cache_error));
-    fsim::diagnostic::Engine wrong_key_diagnostics;
-    const auto wrong_key_repaired = fsim::app::build_project(
-        direct, wrong_key_diagnostics);
-    assert(wrong_key_repaired && !wrong_key_repaired->cache_hit);
-    assert(has_diagnostic(wrong_key_diagnostics, "FSIM-CACHE-0002"));
-    assert(cache_payload(direct, cold_key) == cold_payload);
-
-    const std::string old_receipt = "FSIM-DESIGN-CACHE-V3\nobsolete\n";
-    assert(storage.store(
-        cold_key,
-        std::as_bytes(std::span { old_receipt.data(), old_receipt.size() }),
-        cache_error));
-    fsim::diagnostic::Engine old_receipt_diagnostics;
-    auto recovered = fsim::app::build_project(
-        direct, old_receipt_diagnostics);
-    assert(recovered && !recovered->cache_hit);
-    assert(has_diagnostic(old_receipt_diagnostics, "FSIM-CACHE-0002"));
-    assert(cache_payload(direct, cold_key) == cold_payload);
-
-    corrupt_cache_entry(storage.path(), cold_key);
-    fsim::diagnostic::Engine outer_corrupt_diagnostics;
-    auto outer_repaired = fsim::app::build_project(
-        direct, outer_corrupt_diagnostics);
-    assert(outer_repaired && !outer_repaired->cache_hit);
-    assert(has_diagnostic(
-        outer_corrupt_diagnostics, "FSIM-CACHE-0002"));
-    assert(cache_payload(direct, cold_key) == cold_payload);
-
-    const std::string corrupt_bundle = "FSIMCHIR";
-    cache_error.clear();
-    assert(storage.store(
-        cold_key,
-        std::as_bytes(
-            std::span { corrupt_bundle.data(), corrupt_bundle.size() }),
-        cache_error));
-    fsim::diagnostic::Engine corrupt_diagnostics;
-    auto repaired = fsim::app::build_project(direct, corrupt_diagnostics);
-    assert(repaired && !repaired->cache_hit);
-    assert(has_diagnostic(corrupt_diagnostics, "FSIM-CACHE-0002"));
-    assert(cache_payload(direct, cold_key) == cold_payload);
 
     write_file(first_directory / "top.sv", R"(
 module sv_top;
@@ -3556,7 +3192,7 @@ endmodule
     const auto changed = fsim::app::build_project(
         direct, changed_diagnostics);
     assert(changed && !changed_diagnostics.has_error());
-    assert(!changed->cache_hit && changed->cache_key != cold_key);
+    assert(changed->cache_key != cold_key);
 
     const auto object = temporary.path / "work.fsimobj";
     auto object_compile = systemverilog_config(
@@ -3584,14 +3220,11 @@ endmodule
             std::cerr, object_cold_diagnostics);
     }
     assert(object_cold && !object_cold_diagnostics.has_error());
-    assert(!object_cold->cache_hit);
-    (void)cache_payload(object_config, object_cold->cache_key);
     fsim::diagnostic::Engine object_warm_diagnostics;
     const auto object_warm = fsim::app::build_objects(
         object_config, objects, object_warm_diagnostics);
-    assert(
-        object_warm && !object_warm_diagnostics.has_error()
-        && object_warm->cache_hit);
+    assert(object_warm && !object_warm_diagnostics.has_error());
+    assert(object_warm->cache_key == object_cold->cache_key);
 
     for (const auto& corruption_case : compiled_hir_corruption_cases) {
         const auto corrupted_object = temporary.path
@@ -3649,20 +3282,17 @@ endmodule
             std::cerr, mapped_cold_diagnostics);
     }
     assert(mapped_cold && !mapped_cold_diagnostics.has_error());
-    assert(!mapped_cold->cache_hit);
-    const auto mapped_payload = cache_payload(
-        mapped_config, mapped_cold->cache_key);
+    const auto mapped_payload = relocated_design_bundle(mapped_config);
     assert_included_header_auxiliary_bundle(
         std::string_view {
             reinterpret_cast<const char*>(mapped_payload.data()),
             mapped_payload.size() },
-        "included-header mapped cache payload");
+        "included-header mapped design bundle");
     fsim::diagnostic::Engine mapped_warm_diagnostics;
     const auto mapped_warm = fsim::app::build_project(
         mapped_config, mapped_warm_diagnostics);
-    assert(
-        mapped_warm && !mapped_warm_diagnostics.has_error()
-        && mapped_warm->cache_hit);
+    assert(mapped_warm && !mapped_warm_diagnostics.has_error());
+    assert(mapped_warm->cache_key == mapped_cold->cache_key);
 
     for (const auto& corruption_case : compiled_hir_corruption_cases) {
         const auto corrupted_library = temporary.path
@@ -3699,5 +3329,5 @@ endmodule
         }
     }
 
-    std::cout << "compiled HIR cache application tests passed\n";
+    std::cout << "compiled HIR application tests passed\n";
 }
