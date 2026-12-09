@@ -1570,10 +1570,21 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
             || std::is_same_v<T, ContainerStringWrite>
             || std::is_same_v<T, DeleteContainer>) {
             shape_of(op.target);
-        } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
-            shape_of(op.destination);
-        } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
-            shape_of(op.source);
+        } else if constexpr (std::is_same_v<T, ReadContainerObject>
+            || std::is_same_v<T, WriteContainerObject>) {
+            // The design object a whole-object copy reads or writes (the
+            // census groups copies by record).
+            if constexpr (std::is_same_v<T, ReadContainerObject>) {
+                shape_of(op.destination);
+            } else {
+                shape_of(op.source);
+            }
+            if (!op.object.is_slot()
+                && op.object.id() < impl_.container_objects.size()) {
+                detail += " obj=" + impl_.container_objects[op.object.id()].name;
+            } else {
+                detail += " obj=slot";
+            }
         }
         note_generic_profile(body, inst, member_index, typeid(T).name(), reads,
             write, detail);

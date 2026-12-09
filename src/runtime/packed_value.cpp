@@ -2153,6 +2153,29 @@ PackedLogic4 collapse_to_logic4(const PackedLogic4& value)
     if (!value.is_logic9()) {
         return value;
     }
+    if (value.width() != 0U) {
+        // Word-parallel to_logic4 on the four code planes (Logic9 codes
+        // 0..8, bit p of a code in plane p; codes past '-' read as 'X'):
+        // '0'/'L' (p1 set, p0 clear) and '1'/'H' (p1 and p0 set) are known,
+        // 'Z' is code 4, every other code is 'X' (aval and bval set).
+        const auto p0 = value.logic9_plane_words(0U);
+        const auto p1 = value.logic9_plane_words(1U);
+        const auto p2 = value.logic9_plane_words(2U);
+        const auto p3 = value.logic9_plane_words(3U);
+        const auto words = p0.size();
+        std::vector<std::uint64_t> planes(words * 2U);
+        for (std::size_t word = 0U; word < words; ++word) {
+            const auto low = ~p3[word];
+            const auto known = low & p1[word];
+            const auto high_z = low & ~p1[word] & p2[word] & ~p0[word];
+            const auto unknown = ~(known | high_z);
+            planes[word] = (known & p0[word]) | unknown;
+            planes[words + word] = high_z | unknown;
+        }
+        return PackedLogic4::from_word_planes(value.width(),
+            std::span<const std::uint64_t> { planes.data(), words },
+            std::span<const std::uint64_t> { planes.data() + words, words });
+    }
     PackedLogic4 result(value.width(), Logic4::zero);
     for (std::size_t index = 0; index < value.width(); ++index) {
         result.set(index, to_logic4(value.get_logic9(index)));

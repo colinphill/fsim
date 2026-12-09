@@ -5511,7 +5511,19 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         value.elements.push_back(container_element(container, ordinal));
                     }
                 } else {
-                    value = impl_.read_container_object_value(container_object_of(member, op.object));
+                    // The host's object: copied straight into the register
+                    // (its own storage reused when not shared).
+                    const auto& host = impl_.read_container_object_value(
+                        container_object_of(member, op.object));
+                    if (!(host.type == storage->type)) {
+                        fail(member_index, pc, "container register type mismatch");
+                    }
+                    if (storage.use_count() == 1) {
+                        *storage = host;
+                    } else {
+                        storage = std::make_shared<ContainerValue>(host);
+                    }
+                    return;
                 }
                 if (!(value.type == storage->type)) {
                     fail(member_index, pc, "container register type mismatch");

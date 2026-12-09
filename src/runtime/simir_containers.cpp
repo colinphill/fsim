@@ -2240,8 +2240,14 @@ void Interpreter::Impl::write_container_object_value(
         initialize_package_static_container_object(id, value, driver);
         return;
     }
-    validate_container_value(value);
     auto& object = get_container_object(id);
+    // A value equal to the object's (a valid value of its type) needs no
+    // validation; the plain object keeps its storage (R7 S4a: protected
+    // heaps written back unchanged at each method's exit).
+    const bool unchanged = object.initial_value == value;
+    if (!unchanged) {
+        validate_container_value(value);
+    }
     invalidate_container_aggregate_extract(id);
     if (object.initial_value.type != value.type) {
         throw std::invalid_argument {
@@ -2346,7 +2352,7 @@ void Interpreter::Impl::write_container_object_value(
             finish_batches();
             return;
         }
-        const bool changed = object.initial_value != value;
+        const bool changed = !unchanged;
         const auto& alias = container_signal_aliases.at(id);
         if (alias && alias->writable
             && container_value_reference_exposed[id] != 0U) {
@@ -2384,7 +2390,7 @@ void Interpreter::Impl::write_container_object_value(
                 object.initial_value = std::move(next);
             }
             synchronize_container_value_references_from_object(id);
-        } else {
+        } else if (changed) {
             object.initial_value = value;
         }
         // A deposit (no driver) also reaches the signal a read-only alias
