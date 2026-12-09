@@ -378,7 +378,13 @@ void Interpreter::Impl::StaticKernel::note_lazy_work(
     }
     auto& lazy = lazy_templates_[lazy_template];
     const std::uint64_t size = lazy.code.body->code.size();
-    const auto threshold = size * (200U + size / 10U);
+    // FSIM_STATIC_KERNEL_LAZY_RUNS scales the work as it sets the runs of
+    // the other templates (default 1): a large value keeps every lazy
+    // template, behavioral ones included, on the bytecode tier.
+    const std::uint64_t base = size * (200U + size / 10U);
+    const std::uint64_t factor = std::max<std::uint64_t>(1U, lazy_threshold_);
+    const auto threshold = base > std::numeric_limits<std::uint64_t>::max() / factor
+        ? std::numeric_limits<std::uint64_t>::max() : base * factor;
     if (lazy.work < threshold && lazy.work + steps >= threshold) {
         lazy_pending_.push_back(lazy_template);
         request_lazy_templates();
@@ -2039,7 +2045,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     }
     // Cold member templates are compiled when they first run, so members
     // that never run cost nothing (FSIM_STATIC_KERNEL_LAZY_RUNS: the run
-    // that compiles them; 0 compiles everything now).
+    // that compiles them, and the factor on a behavioral template's work
+    // threshold, note_lazy_work; 0 compiles everything now).
     static const std::uint32_t lazy_threshold = [] {
         const char* text = std::getenv("FSIM_STATIC_KERNEL_LAZY_RUNS");
         return text != nullptr
