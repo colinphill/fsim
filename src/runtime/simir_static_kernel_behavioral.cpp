@@ -8712,6 +8712,13 @@ bool Interpreter::Impl::StaticKernel::replay_generic_record(
                 member.strings[id] = text;
             }
         }
+        // (The replay's container registers: the member's, ReferenceContainerScope.)
+        for (const auto& [id, value] : record.containers) {
+            if (member.dynamic_containers.size() <= id) {
+                member.dynamic_containers.resize(id + 1U);
+            }
+            member.dynamic_containers[id] = std::make_shared<ContainerValue>(value);
+        }
         // The operation's signal writes, as it made them
         // (a host signal's is recorded, not made).
         for (const auto& [signal, value] : record.commits) {
@@ -8839,6 +8846,25 @@ void Interpreter::Impl::StaticKernel::shadow_record_generic(
     for (const auto& written : writes) {
         if (written.reg < member.registers.size()) {
             record.results.emplace_back(written.reg, member.registers[written.reg]);
+        }
+    }
+    if (const auto* invoke = operation_get_if<InvokeSubprogram>(&member.operations()[pc])) {
+        // The container registers its out copies wrote (store_activation_
+        // results), as the invocation left them.
+        for (const auto& copy : invoke->copies) {
+            if (!copy.out || copy.kind != SubprogramRegisterKind::container
+                || copy.caller >= member.container_registers.size()) {
+                continue;
+            }
+            const auto id = static_cast<ContainerRegisterId>(copy.caller);
+            if (member.dynamic_container(id)) {
+                record.containers.emplace_back(id, *member.dynamic_containers[id]);
+            } else if (const auto held = native_held_container(member, id);
+                held != no_container) {
+                record.containers.emplace_back(id, static_kernel_detail::dynamic_value(
+                    dynamic_headers_[containers_[held].dynamic_header],
+                    containers_[held].type));
+            }
         }
     }
     if (const auto* binary = operation_get_if<FileBinaryRead>(&member.operations()[pc])) {

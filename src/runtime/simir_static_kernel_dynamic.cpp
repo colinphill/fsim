@@ -1312,11 +1312,14 @@ PackedLogic4 shaped_payload(const StaticKernelDynamicContainer& container)
     const auto words = (bits + 63U) / 64U;
     const std::span<const std::uint64_t> a { container.data, words };
     const std::span<const std::uint64_t> b { container.data + container.capacity, words };
+    // A null array (IEEE 1076-2008 5.3.2.2: a null range) has no planes.
+    if (bits == 0U) {
+        return (container.flags & dynamic_shaped_logic9_flag) == 0U
+            ? PackedLogic4(0U, Logic4::zero)
+            : PackedLogic4::from_logic9_msb_string({ });
+    }
     if ((container.flags & dynamic_shaped_logic9_flag) == 0U) {
         return PackedLogic4::from_word_planes(bits, a, b);
-    }
-    if (bits == 0U) {
-        return PackedLogic4::from_logic9_msb_string({ });
     }
     std::vector<std::uint64_t> planes(4U * words);
     for (std::size_t word = 0U; word < words; ++word) {

@@ -4363,6 +4363,10 @@ private:
         std::vector<Pending> host_updates;
         /// The string registers the operation changed, as it left them.
         std::vector<std::pair<StringRegisterId, std::string>> strings;
+        /// An invocation's out container copies: the container registers
+        /// they wrote, as it left them (the replay takes them, as its
+        /// registers).
+        std::vector<std::pair<ContainerRegisterId, ContainerValue>> containers;
         /// The member's random stream before and after the operation (a
         /// class allocation draws the new object's seed from it, IEEE
         /// 1800-2023 18.14.1); the replay checks the first and takes the
