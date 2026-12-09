@@ -4023,6 +4023,20 @@ bool Interpreter::Impl::StaticKernel::behavioral_step(
     return handled;
 }
 
+bool Interpreter::Impl::StaticKernel::reference_container_step(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    return visit_operation([&](const auto& op) {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (static_kernel_reference_container_operation<T>
+            || std::is_same_v<T, CopyContainerRegister>) {
+            return behavioral_operation(member_index, pc, op);
+        } else {
+            return false;
+        }
+    }, members_[member_index].operations()[pc]);
+}
+
 template <typename Op>
 bool Interpreter::Impl::StaticKernel::behavioral_operation_at(
     const std::uint32_t member_index, const std::uint32_t pc)

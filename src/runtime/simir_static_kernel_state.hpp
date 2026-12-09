@@ -4074,6 +4074,11 @@ private:
     std::optional<std::uint32_t> behavioral_suspended_;
     std::uint32_t deopt_resume_ { };
     [[nodiscard]] bool behavioral_step(std::uint32_t member, std::uint32_t pc);
+    /// A container operation of a delta-mode member's reference run on its
+    /// lent reference-format registers (HeldContainerLoan; REPLAN R7 S1c), as
+    /// behavioral_step runs it, without noting the store (step_generic does);
+    /// false when operation `pc` is no such operation.
+    [[nodiscard]] bool reference_container_step(std::uint32_t member, std::uint32_t pc);
     /// behavioral_step's semantics of one operation kind; false when the
     /// kind is not a behavioral runtime-library operation.
     template <typename Op>
@@ -4246,6 +4251,9 @@ private:
     struct ReferenceContainerScope {
         Member& member;
         bool active { };
+        // The replay's values are the member's loan (HeldContainerLoan stays
+        // inactive inside it, REPLAN R7 S1c); the loan state before.
+        bool lent_before { };
         ReferenceContainerScope(Member& owner, const NativeContainerValues& values);
         ReferenceContainerScope(const ReferenceContainerScope&) = delete;
         ReferenceContainerScope& operator=(const ReferenceContainerScope&) = delete;

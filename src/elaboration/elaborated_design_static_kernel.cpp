@@ -811,6 +811,26 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
         return sensitivity.front().signal;
     };
+    // A VHDL process whose container registers are all kernel rank-1 arrays
+    // with run-time index ranges that only KOp::shaped operations name
+    // (REPLAN R7 S1c, static_kernel_shaped_containers_only): the delta-mode
+    // tiers take it, the kernel holding its arrays as bit planes.
+    const auto shaped_register_type = [](const auto& types) {
+        return [&types](const ContainerRegisterId id) -> const ContainerType* {
+            return id < types.size() && static_kernel_detail::native_shaped_type(types[id])
+                ? &types[id] : nullptr;
+        };
+    };
+    const auto shaped_containers_only = [&](const ProcessProgramView& view) {
+        if (view.container_register_count() == 0U) {
+            return false;
+        }
+        const auto types = process_layout_detail::ProcessLayoutAccess::view(
+            view.container_register_types());
+        return static_kernel_shaped_containers_only(view.operations(),
+            static_cast<std::uint32_t>(view.operations().size()),
+            shaped_register_type(types));
+    };
     // The first property that keeps a process off the kernel whatever its
     // body, or nullptr; `behavioral` applies the behavioral tier's rules.
     // With `all`, every such property is appended to it (the blockers
@@ -928,7 +948,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         if (view.string_register_count() != 0U && hit("string_register")) {
             return first;
         }
-        if (vhdl && view.container_register_count() != 0U
+        if (vhdl && view.container_register_count() != 0U && !shaped_containers_only(view)
             && hit("vhdl_container_register")) {
             return first;
         }
@@ -1496,6 +1516,11 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 rejection[index] = "inlined_operation";
             }
         }
+        // Its kernel arrays' operations (flag_rejection admitted them).
+        const bool shaped_members = vhdl && shaped_containers_only(view);
+        const auto shaped_types = process_layout_detail::ProcessLayoutAccess::view(
+            view.container_register_types());
+        const auto shaped_type = shaped_register_type(shaped_types);
         for (std::size_t op = 0U; op < count && supported && !inlined; ++op) {
             if (op == structural_a || op == structural_b) {
                 continue;
@@ -1505,6 +1530,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             const bool overridden = &operation != operations.data() + op;
             supported = (vhdl ? static_kernel_vhdl_operation_supported(operation)
                                   || unreachable_halt(op)
+                                  || (shaped_members
+                                      && static_kernel_shaped_member_operation(
+                                          operation, shaped_type))
                               : static_kernel_operation_supported(operation)
                                   || (member.kind == 1U
                                       && static_kernel_sequential_operation_supported(

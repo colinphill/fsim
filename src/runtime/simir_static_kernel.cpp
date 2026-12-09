@@ -1169,14 +1169,19 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
     }
     for (std::size_t index = 0U; index < spec.members.size(); ++index) {
         const auto& member_spec = spec.members[index];
-        if (member_spec.kind != StaticKernelMemberKind::behavioral) {
-            continue;
-        }
         // The host stub takes the slot of the process it is shaped from;
         // that member runs the original program.
         const ProcessProgramView program = member_spec.process == spec.host
             ? ProcessProgramView { spec.host_original }
             : impl_.processes.program_view(member_spec.process);
+        // A delta-mode VHDL member's container registers are kernel rank-1
+        // arrays (the planner's static_kernel_shaped_containers_only, REPLAN
+        // R7 S1c), held as a behavioral member's are.
+        if (member_spec.kind != StaticKernelMemberKind::behavioral
+            && (program.scheduling_domain() == ProcessSchedulingDomain::systemverilog
+                || program.container_register_count() == 0U)) {
+            continue;
+        }
         const auto& operations = program.operations();
         std::vector<std::uint8_t> bound(program.container_register_count(), 0U);
         std::vector<std::uint8_t> used(program.container_register_count(), 0U);
@@ -9300,8 +9305,10 @@ Interpreter::Impl::StaticKernel::ReferenceContainerScope::ReferenceContainerScop
     if (!active) {
         return;
     }
-    // A compiled member's VHDL arrays with run-time ranges are already
-    // reference-format registers (commit_dynamic_containers keeps them).
+    // The replay runs on these values: a reference run inside it (a VHDL
+    // member's run_generic_from) borrows nothing from the kernel, whose
+    // containers hold the compiled run's results.
+    lent_before = std::exchange(member.kernel_dynamic_lent, true);
     if (member.dynamic_containers.size() < member.container_registers.size()) {
         member.dynamic_containers.resize(member.container_registers.size());
     }
@@ -9315,6 +9322,7 @@ Interpreter::Impl::StaticKernel::ReferenceContainerScope::~ReferenceContainerSco
     if (!active) {
         return;
     }
+    member.kernel_dynamic_lent = lent_before;
     bool kept = false;
     for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
         if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
@@ -9909,6 +9917,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
         [&] {
             using T = Op;
             if constexpr (std::is_same_v<T, DebugPoint>) {
+            } else if constexpr (static_kernel_reference_container_operation<T>) {
+                // A delta-mode VHDL member's kernel arrays, lent in reference
+                // format for the run (REPLAN R7 S1c).
+                if (!reference_container_step(member_index, pc)) {
+                    fail(member_index, pc,
+                        "static kernel member contains an unsupported operation");
+                }
             } else if constexpr (std::is_same_v<T, SvaOperation>) {
                 if (op.kind != SvaKind::control) {
                     fail(member_index, pc,
@@ -10611,6 +10626,14 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 pending.linear_index = op.linear_index;
                 write_element(pending);
             } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+                if (member.dynamic_container(op.destination)) {
+                    // Lent kernel arrays (REPLAN R7 S1c).
+                    if (!reference_container_step(member_index, pc)) {
+                        fail(member_index, pc,
+                            "static kernel member contains an unsupported operation");
+                    }
+                    return;
+                }
                 // A whole-array copy between private registers of one shape.
                 const auto destination = op.destination
                         < member.container_registers.size()

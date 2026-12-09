@@ -961,6 +961,183 @@ template <typename ShapedType>
     }
 }
 
+/// Calls `note` with each container register `operation` names:
+/// static_kernel_container_operands, and the object, memory and file
+/// operations outside it.
+template <typename Note>
+void static_kernel_for_each_container_register(const Operation& operation, Note&& note)
+{
+    static_kernel_container_operands(operation, note);
+    visit_operation([&](const auto& op) {
+        using T = std::decay_t<decltype(op)>;
+        if constexpr (std::is_same_v<T, ReadContainerObject>) {
+            note(op.destination);
+        } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+            for (const auto& copy : op.copies) {
+                if (copy.kind == SubprogramRegisterKind::container) {
+                    note(copy.caller);
+                }
+            }
+        } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
+            note(op.source);
+        } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
+            if (op.source_kind == ContainerElementSourceKind::container) {
+                note(op.container_source);
+            }
+        } else if constexpr (std::is_same_v<T, LoadMemory>) {
+            note(op.target);
+        } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
+            if (op.target_kind == FileBinaryTargetKind::container_register) {
+                note(op.target);
+            }
+        }
+    }, operation);
+}
+
+/// Whether a call chain among the callables of the first `end` operations
+/// recurses (a function entry reaches itself through the calls its control
+/// flow makes up to its returns): its frames are then real (KOp::frame_push).
+template <typename Operations>
+[[nodiscard]] bool static_kernel_callables_recurse(const Operations& operations,
+    const std::uint32_t end)
+{
+    std::vector<std::vector<std::uint32_t>> callees(end);
+    std::vector<std::uint8_t> is_function(end, 0U);
+    for (std::uint32_t pc = 0U; pc < end; ++pc) {
+        if (const auto* call = operation_get_if<Call>(&operations[pc]);
+            call != nullptr && call->target < end) {
+            is_function[call->target] = 1U;
+        }
+    }
+    // Callees reachable from each function entry, following control
+    // flow up to its returns.
+    for (std::uint32_t entry = 0U; entry < end; ++entry) {
+        if (is_function[entry] == 0U) {
+            continue;
+        }
+        std::vector<std::uint8_t> seen(end, 0U);
+        std::vector<std::uint32_t> work { entry };
+        while (!work.empty()) {
+            const auto pc = work.back();
+            work.pop_back();
+            if (pc >= end || seen[pc] != 0U) {
+                continue;
+            }
+            seen[pc] = 1U;
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, Jump>) {
+                    work.push_back(op.target);
+                } else if constexpr (std::is_same_v<T, Branch>) {
+                    work.push_back(op.when_true);
+                    work.push_back(op.when_false);
+                } else if constexpr (std::is_same_v<T, Call>) {
+                    if (op.target < end) {
+                        callees[entry].push_back(op.target);
+                    }
+                    work.push_back(op.return_target);
+                } else if constexpr (std::is_same_v<T, Fork>) {
+                    for (const auto branch : op.branches) {
+                        work.push_back(branch);
+                    }
+                    work.push_back(pc + 1U);
+                } else if constexpr (std::is_same_v<T, DisableBlock>) {
+                    work.push_back(pc + 1U);
+                    if (op.scopes.empty()) {
+                        work.push_back(op.end);
+                    }
+                } else if constexpr (std::is_same_v<T, Return>
+                    || std::is_same_v<T, WaitSensitivity>
+                    || std::is_same_v<T, Halt>
+                    || std::is_same_v<T, ReturnSubprogram>
+                    || std::is_same_v<T, ForkEnd>
+                    || std::is_same_v<T, Stop>) {
+                } else {
+                    work.push_back(pc + 1U);
+                }
+            }, operations[pc]);
+        }
+    }
+    std::vector<std::uint8_t> state(end, 0U);
+    const auto cyclic = [&](const auto& self, const std::uint32_t node)
+        -> bool {
+        if (state[node] == 1U) {
+            return true;
+        }
+        if (state[node] == 2U) {
+            return false;
+        }
+        state[node] = 1U;
+        for (const auto callee : callees[node]) {
+            if (self(self, callee)) {
+                return true;
+            }
+        }
+        state[node] = 2U;
+        return false;
+    };
+    for (std::uint32_t entry = 0U; entry < end; ++entry) {
+        if (is_function[entry] != 0U && cyclic(cyclic, entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// An operation a delta-mode VHDL member whose container registers are all
+/// kernel rank-1 arrays may run on them (REPLAN R7 S1c):
+/// static_kernel_native_shaped_operation, or an automatic frame's push or
+/// pop listing only such arrays (its callables do not recurse, so the frame
+/// compiles to nothing; static_kernel_shaped_containers_only).
+template <typename ShapedType>
+[[nodiscard]] bool static_kernel_shaped_member_operation(const Operation& operation,
+    ShapedType&& shaped_type)
+{
+    if (const auto* push = operation_get_if<CallableFramePush>(&operation)) {
+        return push->strings.empty()
+            && std::ranges::all_of(push->containers, [&](const ContainerRegisterId id) {
+                   return shaped_type(id) != nullptr;
+               });
+    }
+    if (const auto* pop = operation_get_if<CallableFramePop>(&operation)) {
+        return pop->preserve_strings.empty()
+            && std::ranges::all_of(pop->preserve_containers, [&](const ContainerRegisterId id) {
+                   return shaped_type(id) != nullptr;
+               });
+    }
+    return static_kernel_native_shaped_operation(operation, shaped_type);
+}
+
+/// Whether every container register of a VHDL process (`count` operations)
+/// is a kernel rank-1 array with run-time index ranges (`shaped_type(id)`
+/// non-null, native_shaped_type) that only static_kernel_shaped_member_operation
+/// names, and its callables do not recurse when a frame lists one: the
+/// kernel then holds all of them as bit planes (plan_reference_containers
+/// keeps none in reference format), so the process may be a delta-mode
+/// member (REPLAN R7 S1c).
+template <typename Operations, typename ShapedType>
+[[nodiscard]] bool static_kernel_shaped_containers_only(const Operations& operations,
+    const std::uint32_t count, ShapedType&& shaped_type)
+{
+    bool frames = false;
+    for (std::uint32_t op = 0U; op < count; ++op) {
+        const auto& operation = operations[op];
+        if (static_kernel_shaped_member_operation(operation, shaped_type)) {
+            if (const auto* push = operation_get_if<CallableFramePush>(&operation)) {
+                frames = frames || !push->containers.empty();
+            }
+            continue;
+        }
+        bool names = false;
+        static_kernel_for_each_container_register(operation,
+            [&](const ContainerRegisterId) { names = true; });
+        if (names) {
+            return false;
+        }
+    }
+    return !frames || !static_kernel_callables_recurse(operations, count);
+}
+
 /// The container registers a behavioral member holds in reference format:
 /// those a reference container operation names, those of a type the arena
 /// does not hold, those whose elements are nine-valued
