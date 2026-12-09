@@ -20,13 +20,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <limits>
 #include <optional>
@@ -418,6 +423,10 @@ public:
 
     StaticKernel(Impl& impl, StaticKernelRuntimeSpec spec);
     ~StaticKernel();
+    /// Joins the kernel's own threads (the background lazy compiler): the
+    /// side effect of the destructor an exit without teardown performs
+    /// first (Interpreter::~Interpreter, support::retain_until_exit).
+    void stop_background_work() noexcept { stop_lazy_compiler(); }
     /// Drops every concurrent assertion block base of the kernel's table (a
     /// restore replaced the monitors; the next tick or outcome pop binds
     /// them again, task #186).
@@ -1772,6 +1781,20 @@ private:
         /// until the results are stored.)
         std::vector<std::uint32_t> container_headers;
     };
+    /// By subprogram depth (subprogram_depth_ when the invocation starts):
+    /// the actuals run_activation_body reads before an activation, and the
+    /// results an invoking body takes back (invoke_compiled,
+    /// invoke_subprogram), kept so the vectors' capacity is reused; each
+    /// nesting level has its own (a deque keeps them in place as it grows).
+    std::deque<SubprogramResults> activation_actuals_;
+    std::deque<SubprogramResults> activation_results_;
+    [[nodiscard]] SubprogramResults& depth_vectors(std::deque<SubprogramResults>& pool)
+    {
+        if (pool.size() <= subprogram_depth_) {
+            pool.resize(subprogram_depth_ + 1U);
+        }
+        return pool[subprogram_depth_];
+    }
     /// Register `from_reg` of `from` as register `to_reg` of `to` holds it,
     /// when both are narrow registers of one width and kind and `to` can
     /// hold its unknown and weak elements; else not direct.
@@ -2702,6 +2725,19 @@ private:
     /// that became frequent once enough of them are waiting.
     void note_lazy_run(std::uint32_t lazy_template);
     void compile_lazy_templates();
+    /// The lazy templates waiting in lazy_pending_ go to the background
+    /// compiler (lazy_compiler_), or are compiled now when there is none
+    /// (FSIM_STATIC_KERNEL_SYNC_LAZY, an ahead-of-time build).
+    void request_lazy_templates();
+    /// Code the background compiler finished goes to the units still
+    /// waiting for it (a unit an observer or respecialization recompiled
+    /// meanwhile left the template's list and keeps its own).
+    void install_lazy_templates();
+    /// Ends the background compiler, discarding work not yet installed.
+    void stop_lazy_compiler() noexcept;
+    /// Stops and joins `compiler`'s worker (the process-wide registry's
+    /// exit hook, and stop_lazy_compiler).
+    static void stop_lazy_worker(void* compiler) noexcept;
     /// A behavioral template is compiled once its threads have interpreted
     /// about as many instructions as compiling it costs (200 + size / 10
     /// per template instruction). Testbench code is large and mostly cold;
@@ -4799,6 +4835,24 @@ private:
     /// code at (StaticKernelTemplate::resume_points); sized once.
     std::vector<std::vector<std::uint32_t>> continuations_;
     std::vector<std::uint32_t> lazy_pending_;
+    /// Tiered like nvc (BF, owner 12-05): lazy templates are compiled on a
+    /// thread of their own while the kernel goes on interpreting them, and
+    /// installed when the code is ready (install_lazy_templates). The
+    /// kernel's results do not depend on which tier ran (FSIM_KERNEL_VERIFY
+    /// checks the code against the reference), so neither does the run.
+    struct LazyCompiler {
+        std::mutex mutex;
+        std::condition_variable wake;
+        /// Templates (by lazy_templates_ index) to compile, with their code.
+        std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> requests;
+        /// Compiled: the template and its entry (null: none built).
+        std::vector<std::pair<std::uint32_t, StaticKernelNativeEntry>> done;
+        std::exception_ptr failure;
+        std::atomic<bool> ready { false };
+        bool stop { false };
+        std::thread worker;
+    };
+    std::unique_ptr<LazyCompiler> lazy_compiler_;
     std::uint32_t lazy_threshold_ { };
     /// Instructions the last execute_body run interpreted.
     std::size_t executed_steps_ { };

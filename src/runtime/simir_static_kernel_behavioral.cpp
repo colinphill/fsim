@@ -3036,11 +3036,13 @@ void Interpreter::Impl::StaticKernel::invoke_subprogram(
     const std::uint32_t caller_index, const std::uint32_t pc,
     const InvokeSubprogram& operation)
 {
-    SubprogramResults results;
+    // (This depth's vectors: collect_activation_results clears them.)
+    auto& results = depth_vectors(activation_results_);
     // (A program that may suspend is invoked at a thread boundary,
     // invoke_boundary; this one returns.)
     static_cast<void>(run_activation(caller_index, no_slot, pc, operation, results));
     store_activation_results(caller_index, operation, results);
+    results.containers.clear();
 }
 
 Interpreter::Impl::StaticKernel::CompiledWord
@@ -3087,7 +3089,8 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
     const std::uint32_t member_index, const InvokeSubprogram& operation,
     const bool two_state_code)
 {
-    SubprogramResults results;
+    // (This depth's vectors: collect_activation_results clears them.)
+    auto& results = depth_vectors(activation_results_);
     // (A program that may suspend is invoked at a thread boundary,
     // invoke_boundary; this one returns.)
     static_cast<void>(run_activation(member_index, no_slot, inst.x, operation,
@@ -3126,6 +3129,8 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
             ++next_container;
         }
     }
+    // (No container value stays shared with the pool.)
+    results.containers.clear();
     return stop;
 }
 
@@ -3201,16 +3206,24 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 : "static kernel subprogram copy of a container register");
     };
     // The actuals, read before anything changes (a recursive invocation's
-    // caller is the program's own member).
-    std::vector<PackedLogic4> packed;
+    // caller is the program's own member), in this depth's vectors
+    // (activation_actuals_: the activation's own invocations are one
+    // deeper).
+    auto& actuals = depth_vectors(activation_actuals_);
+    auto& packed = actuals.packed;
+    packed.clear();
     // By packed in copy: the compiled word stored directly (caller_body).
-    std::vector<CompiledWord> words;
-    std::vector<KernelString> strings;
+    auto& words = actuals.words;
+    words.clear();
+    auto& strings = actuals.strings;
+    strings.clear();
     // Container values are shared, copy-on-write (as the reference's frame
     // copy), or (a register the kernel holds natively) the kernel
     // container whose header holds the actual (container_headers).
-    std::vector<Impl::SharedContainerValue> containers;
-    std::vector<std::uint32_t> container_headers;
+    auto& containers = actuals.containers;
+    containers.clear();
+    auto& container_headers = actuals.container_headers;
+    container_headers.clear();
     const auto container_copy = [&](const SubprogramCopy& copy) {
         return copy.kind == SubprogramRegisterKind::container
             && copy.caller < caller.container_registers.size()
@@ -3427,6 +3440,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 ++next_container;
             }
         }
+        // (No container value stays shared with the pool.)
+        containers.clear();
     }
     if (callee.compiled && !callee.generic_mode) {
         // The actuals in the compiled register file; one it cannot hold
@@ -8283,7 +8298,9 @@ void Interpreter::Impl::StaticKernel::run_thread_body(const std::uint32_t index)
     }
     // Mailbox values delivered while the thread waited (15.4), in the
     // order the puts delivered them.
-    for (auto& result : std::exchange(threads_[index].delivered, { })) {
+    for (auto& result : threads_[index].delivered.empty()
+             ? threads_[index].delivered
+             : std::exchange(threads_[index].delivered, { })) {
         if (result.destination) {
             set_thread_register(member_index, threads_[index].pc,
                 *result.destination, result.value);

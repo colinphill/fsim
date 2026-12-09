@@ -106,6 +106,23 @@ if(NOT runtime_count EQUAL 1)
     "bridge resolves ${runtime_count} official SystemC runtimes: ${systemc_runtime_paths}")
 endif()
 list(GET systemc_runtime_paths 0 resolved_runtime)
+# Windows: the build tree keeps a copy of the governed DLL beside the bridge
+# (the on-demand bridge load uses the safe DLL search, never PATH), as
+# installation does; the copy is the governed runtime when it is the same
+# file byte for byte.
+if(WIN32 AND NOT resolved_runtime STREQUAL upstream_real)
+  get_filename_component(resolved_name "${resolved_runtime}" NAME)
+  get_filename_component(resolved_directory "${resolved_runtime}" DIRECTORY)
+  file(REAL_PATH "${bridge_directory}" bridge_directory_real)
+  if(resolved_name STREQUAL upstream_name
+      AND resolved_directory STREQUAL bridge_directory_real)
+    file(SHA256 "${resolved_runtime}" resolved_sha256)
+    file(SHA256 "${upstream_real}" upstream_sha256)
+    if(resolved_sha256 STREQUAL upstream_sha256)
+      set(resolved_runtime "${upstream_real}")
+    endif()
+  endif()
+endif()
 if(NOT resolved_runtime STREQUAL upstream_real)
   message(FATAL_ERROR
     "bridge runtime differs from governed target: ${resolved_runtime}")

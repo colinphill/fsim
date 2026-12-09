@@ -10,6 +10,7 @@
 #include "fsim/support/parallel_for.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <new>
 #include <cctype>
 #include <iostream>
@@ -293,11 +294,69 @@ bool Interpreter::Impl::StaticKernel::registers_known(
     return known;
 }
 
+namespace {
+
+/// Set once the registry below is destroyed: a kernel destroyed later (one
+/// a static object owns) has no registry to leave.
+constinit std::atomic<bool> lazy_registry_destroyed { false };
+
+/// The background compilers running in the process. The interpreter stops
+/// its kernel's before an exit without teardown (stop_background_work);
+/// this registry's destructor is the fallback for an exit that leaves a
+/// kernel alive otherwise. It is destroyed before the statics registered
+/// when the generator module loaded (the first lazy compile on the
+/// kernel's thread loads it, request_lazy_templates), not before those
+/// LLVM creates later on the worker's first use (helgrind, bf418).
+class LazyCompilerRegistry {
+public:
+    using Stop = void (*)(void*) noexcept;
+    static LazyCompilerRegistry& instance()
+    {
+        static LazyCompilerRegistry registry;
+        return registry;
+    }
+    void add(void* const compiler, const Stop stop)
+    {
+        const std::scoped_lock lock { mutex_ };
+        entries_.emplace_back(compiler, stop);
+    }
+    void remove(void* const compiler) noexcept
+    {
+        const std::scoped_lock lock { mutex_ };
+        std::erase_if(entries_, [&](const auto& entry) { return entry.first == compiler; });
+    }
+    ~LazyCompilerRegistry()
+    {
+        lazy_registry_destroyed.store(true);
+        std::vector<std::pair<void*, Stop>> entries;
+        {
+            const std::scoped_lock lock { mutex_ };
+            entries.swap(entries_);
+        }
+        for (const auto& [compiler, stop] : entries) {
+            stop(compiler);
+        }
+    }
+    LazyCompilerRegistry(const LazyCompilerRegistry&) = delete;
+    LazyCompilerRegistry& operator=(const LazyCompilerRegistry&) = delete;
+
+private:
+    LazyCompilerRegistry() = default;
+    std::mutex mutex_;
+    std::vector<std::pair<void*, Stop>> entries_;
+};
+
+} // namespace
+
 void Interpreter::Impl::StaticKernel::note_lazy_run(
     const std::uint32_t lazy_template)
 {
     // A template reaching the threshold is compiled before this run (by
     // default its first: compiled code never waits on the interpreter).
+    // (A unit waiting for its code checks whether it is ready.)
+    if (lazy_compiler_ && lazy_compiler_->ready.load(std::memory_order_acquire)) {
+        install_lazy_templates();
+    }
     auto& lazy = lazy_templates_[lazy_template];
     // A behavioral template (one with resume entries) is compiled by the
     // work interpreted in it instead (note_lazy_work): a thread may run once
@@ -307,21 +366,151 @@ void Interpreter::Impl::StaticKernel::note_lazy_run(
     }
     if (++lazy.runs == lazy_threshold_) {
         lazy_pending_.push_back(lazy_template);
-        compile_lazy_templates();
+        request_lazy_templates();
     }
 }
 
 void Interpreter::Impl::StaticKernel::note_lazy_work(
     const std::uint32_t lazy_template, const std::size_t steps)
 {
+    if (lazy_compiler_ && lazy_compiler_->ready.load(std::memory_order_acquire)) {
+        install_lazy_templates();
+    }
     auto& lazy = lazy_templates_[lazy_template];
     const std::uint64_t size = lazy.code.body->code.size();
     const auto threshold = size * (200U + size / 10U);
     if (lazy.work < threshold && lazy.work + steps >= threshold) {
         lazy_pending_.push_back(lazy_template);
-        compile_lazy_templates();
+        request_lazy_templates();
     }
     lazy.work += steps;
+}
+
+void Interpreter::Impl::StaticKernel::request_lazy_templates()
+{
+    // FSIM_STATIC_KERNEL_SYNC_LAZY (diagnostic): compile on the kernel's
+    // thread when the template is due, as before the background compiler.
+    static const bool synchronous
+        = std::getenv("FSIM_STATIC_KERNEL_SYNC_LAZY") != nullptr;
+    // A worker lane never starts the compiler (the leader installs).
+    if (synchronous || codegen_ == nullptr || codegen_->ahead_of_time()
+        || worker_lane_ != nullptr) {
+        compile_lazy_templates();
+        return;
+    }
+    if (!lazy_compiler_) {
+        // The first batch compiles here: the generator module (and LLVM)
+        // loads on this thread before the worker and its registry exist.
+        compile_lazy_templates();
+        lazy_compiler_ = std::make_unique<LazyCompiler>();
+        // The worker owns copies of what it reads: the generator (shared),
+        // the helper table, and each request's template (its body is a
+        // kernel template program, unchanged while the kernel lives; the
+        // destructor stops the worker first).
+        lazy_compiler_->worker = std::thread {
+            [compiler = lazy_compiler_.get(), codegen = codegen_,
+                helpers = native_helpers_] {
+                for (;;) {
+                    std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> batch;
+                    {
+                        std::unique_lock lock { compiler->mutex };
+                        compiler->wake.wait(lock, [&] {
+                            return compiler->stop || !compiler->requests.empty();
+                        });
+                        if (compiler->stop) {
+                            return;
+                        }
+                        batch.swap(compiler->requests);
+                    }
+                    std::vector<StaticKernelTemplate> code;
+                    code.reserve(batch.size());
+                    for (const auto& request : batch) {
+                        code.push_back(request.second);
+                    }
+                    std::vector<StaticKernelNativeEntry> entries;
+                    std::exception_ptr failure;
+                    try {
+                        entries = codegen->compile(code, helpers);
+                    } catch (...) {
+                        failure = std::current_exception();
+                    }
+                    const std::scoped_lock lock { compiler->mutex };
+                    for (std::size_t at = 0U; at < batch.size(); ++at) {
+                        compiler->done.emplace_back(batch[at].first,
+                            at < entries.size() ? entries[at] : nullptr);
+                    }
+                    if (failure && !compiler->failure) {
+                        compiler->failure = failure;
+                    }
+                    compiler->ready.store(true, std::memory_order_release);
+                }
+            } };
+        LazyCompilerRegistry::instance().add(lazy_compiler_.get(), &stop_lazy_worker);
+        return;
+    }
+    {
+        const std::scoped_lock lock { lazy_compiler_->mutex };
+        for (const auto index : lazy_pending_) {
+            lazy_compiler_->requests.emplace_back(index, lazy_templates_[index].code);
+        }
+    }
+    lazy_pending_.clear();
+    lazy_compiler_->wake.notify_one();
+}
+
+void Interpreter::Impl::StaticKernel::install_lazy_templates()
+{
+    if (worker_lane_ != nullptr) {
+        return;
+    }
+    std::vector<std::pair<std::uint32_t, StaticKernelNativeEntry>> done;
+    std::exception_ptr failure;
+    {
+        const std::scoped_lock lock { lazy_compiler_->mutex };
+        done.swap(lazy_compiler_->done);
+        failure = std::exchange(lazy_compiler_->failure, nullptr);
+        lazy_compiler_->ready.store(false, std::memory_order_relaxed);
+    }
+    if (failure) {
+        // As a compile on the kernel's thread would have thrown.
+        std::rethrow_exception(failure);
+    }
+    for (const auto& [index, entry] : done) {
+        if (entry == nullptr) {
+            continue;
+        }
+        for (auto* unit : lazy_templates_[index].units) {
+            if (unit->entry == nullptr) {
+                unit->entry = entry;
+                ++native_units_;
+            }
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::stop_lazy_worker(void* const compiler) noexcept
+{
+    auto& lazy = *static_cast<LazyCompiler*>(compiler);
+    {
+        const std::scoped_lock lock { lazy.mutex };
+        lazy.stop = true;
+    }
+    lazy.wake.notify_one();
+    if (lazy.worker.joinable()) {
+        lazy.worker.join();
+    }
+}
+
+void Interpreter::Impl::StaticKernel::stop_lazy_compiler() noexcept
+{
+    if (!lazy_compiler_) {
+        return;
+    }
+    if (!lazy_registry_destroyed.load()) {
+        LazyCompilerRegistry::instance().remove(lazy_compiler_.get());
+    }
+    stop_lazy_worker(lazy_compiler_.get());
+    lazy_compiler_.reset();
 }
 
 void Interpreter::Impl::StaticKernel::compile_lazy_templates()

@@ -1528,6 +1528,30 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
                 + std::to_string(type.element_width)
                 + (type.logic9_elements ? "l9" : "")
                 + (type.element_kind == ContainerElementKind::Packed ? "" : "k");
+            // Why the register is reference-format (REPLAN R7 S4 census):
+            // its program's registers all are (recursive or suspending),
+            // an invocation shares it with another type, its type has no
+            // native container, or an operation with such a register made
+            // it so (moved values, a host object binding).
+            const auto program = member.subprogram;
+            const char* why = "prop";
+            if (program != no_slot
+                && (program >= subprogram_native_containers_.size()
+                    || subprogram_native_containers_[program] == 0U)) {
+                why = "prog";
+            } else if (program != no_slot && program < subprogram_shared_containers_.size()
+                && id < subprogram_shared_containers_[program].size()
+                && subprogram_shared_containers_[program][id] != 0U) {
+                why = "shared";
+            } else if (static_kernel_detail::reference_format_container(type)) {
+                why = "fmt";
+            }
+            detail += std::string { "/" } + why + "/k"
+                + std::to_string(static_cast<int>(type.element_kind))
+                + (type.queue ? "q" : "") + (type.associative ? "a" : "")
+                + (type.fixed ? "f" : "") + (type.sparse ? "s" : "")
+                + (type.vhdl_shaped ? "v" : "") + "d"
+                + std::to_string(type.dimensions.size());
         };
         if constexpr (std::is_same_v<T, VhdlShaped>) {
             detail += " op=" + std::to_string(static_cast<int>(op.operation));
@@ -1537,6 +1561,18 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
             }
         } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
             shape_of(op.destination);
+            shape_of(op.source);
+        } else if constexpr (std::is_same_v<T, ContainerRead>
+            || std::is_same_v<T, ContainerStringRead>
+            || std::is_same_v<T, ContainerExists>) {
+            shape_of(op.source);
+        } else if constexpr (std::is_same_v<T, ContainerWrite>
+            || std::is_same_v<T, ContainerStringWrite>
+            || std::is_same_v<T, DeleteContainer>) {
+            shape_of(op.target);
+        } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
+            shape_of(op.destination);
+        } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
             shape_of(op.source);
         }
         note_generic_profile(body, inst, member_index, typeid(T).name(), reads,

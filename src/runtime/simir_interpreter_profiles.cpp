@@ -3,6 +3,7 @@
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/support/teardown.hpp"
 #include "simir_internal.hpp"
+#include "simir_static_kernel_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -686,6 +687,11 @@ Interpreter::~Interpreter()
     impl_->report_update_profile();
     // The kernel reports its diagnostic profile and its multithreading
     // statistics from its destructor.
+    // The kernel's threads join before the exit's handlers destroy what
+    // they use (LLVM's statics; retain_until_exit: joins first).
+    if (impl_ && impl_->static_kernel) {
+        impl_->static_kernel->stop_background_work();
+    }
     if (impl_->retain_state_until_exit && support::exit_without_teardown()
         && std::getenv("FSIM_PROFILE_KERNEL") == nullptr
         && std::getenv("FSIM_KERNEL_MT_STATS") == nullptr

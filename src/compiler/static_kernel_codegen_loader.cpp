@@ -65,6 +65,7 @@ public:
     [[nodiscard]] StaticKernelCodegenCacheStatistics
     cache_statistics() const noexcept override
     {
+        const std::scoped_lock compiling { compile_mutex_ };
         const std::scoped_lock lock { mutex_ };
         return generator_ != nullptr ? generator_->cache_statistics()
                                      : StaticKernelCodegenCacheStatistics { };
@@ -74,6 +75,7 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers) override
     {
+        const std::scoped_lock compiling { compile_mutex_ };
         return generator().compile(templates, helpers);
     }
 
@@ -81,6 +83,7 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers, const std::uint32_t jobs) override
     {
+        const std::scoped_lock compiling { compile_mutex_ };
         return generator().compile_on(templates, helpers, jobs);
     }
 
@@ -98,6 +101,7 @@ public:
             }
             return std::vector<StaticKernelNativeEntry>(templates.size(), nullptr);
         }
+        const std::scoped_lock compiling { compile_mutex_ };
         return generator().available(templates, helpers);
     }
 
@@ -139,6 +143,10 @@ private:
     }
 
     StaticKernelCodegenOptions options_;
+    /// The generator compiles one batch at a time: a kernel's background
+    /// compiler (StaticKernel::LazyCompiler) and any kernel's own compiles
+    /// share it.
+    mutable std::mutex compile_mutex_;
     mutable std::mutex mutex_;
     std::unique_ptr<StaticKernelCodegen> generator_;
 };

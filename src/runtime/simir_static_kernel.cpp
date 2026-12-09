@@ -2932,6 +2932,8 @@ void Interpreter::Impl::StaticKernel::report_unknown_census() const
 
 Interpreter::Impl::StaticKernel::~StaticKernel()
 {
+    // Before the template programs its requests point into go.
+    stop_lazy_compiler();
     if (unknown_census_.stride != 0U) {
         report_unknown_census();
     }
