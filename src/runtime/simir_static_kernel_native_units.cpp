@@ -2868,6 +2868,7 @@ std::size_t Interpreter::Impl::StaticKernel::forward_partition_stores(
         case KOp::vital_memory:
         case KOp::host_attribute:
         case KOp::vhdl_assert:
+        case KOp::shaped:
         case KOp::mem_write:
         case KOp::mem_copy:
         case KOp::mem_read:
@@ -3205,6 +3206,7 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
             case KOp::vital_memory:
             case KOp::host_attribute:
             case KOp::vhdl_assert:
+            case KOp::shaped:
                 inst.y += register_base;
                 break;
             // E2 K2: the operation's registers at the member's base.

@@ -257,7 +257,9 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
             continue;
         }
         const auto* const reason
-            = static_kernel_detail::native_dynamic_type_reason(value->type);
+            = static_kernel_detail::native_shaped_type(value->type)
+            ? nullptr
+            : static_kernel_detail::native_dynamic_type_reason(value->type);
         // A verify replay re-runs the reference operations from the values
         // before the compiled run; a reference-format register both runs
         // change has no such copy.
@@ -368,7 +370,11 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
                 || std::is_same_v<T, ContainerBitstream>
                 // `%p` (IEEE 1800-2023 21.2.1.6): the display's host call,
                 // which reads the kernel's container (execute_generic_kind).
-                || std::is_same_v<T, FormatContainerPattern>;
+                || std::is_same_v<T, FormatContainerPattern>
+                // A VHDL array with run-time index ranges on its bit planes
+                // (KOp::shaped; plan_reference_containers keeps the others
+                // reference-format).
+                || std::is_same_v<T, VhdlShaped>;
         }, operation);
         if (!native) {
             return visit_operation([](const auto& op) {
@@ -377,6 +383,96 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
         }
     }
     return nullptr;
+}
+
+/// Whether a call chain among the callables of the first `end` operations
+/// recurses (a function entry reaches itself through the calls its control
+/// flow makes up to its returns): its frames are then real (KOp::frame_push).
+template <typename Operations>
+[[nodiscard]] bool static_kernel_callables_recurse(const Operations& operations,
+    const std::uint32_t end)
+{
+    std::vector<std::vector<std::uint32_t>> callees(end);
+    std::vector<std::uint8_t> is_function(end, 0U);
+    for (std::uint32_t pc = 0U; pc < end; ++pc) {
+        if (const auto* call = operation_get_if<Call>(&operations[pc]);
+            call != nullptr && call->target < end) {
+            is_function[call->target] = 1U;
+        }
+    }
+    // Callees reachable from each function entry, following control
+    // flow up to its returns.
+    for (std::uint32_t entry = 0U; entry < end; ++entry) {
+        if (is_function[entry] == 0U) {
+            continue;
+        }
+        std::vector<std::uint8_t> seen(end, 0U);
+        std::vector<std::uint32_t> work { entry };
+        while (!work.empty()) {
+            const auto pc = work.back();
+            work.pop_back();
+            if (pc >= end || seen[pc] != 0U) {
+                continue;
+            }
+            seen[pc] = 1U;
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, Jump>) {
+                    work.push_back(op.target);
+                } else if constexpr (std::is_same_v<T, Branch>) {
+                    work.push_back(op.when_true);
+                    work.push_back(op.when_false);
+                } else if constexpr (std::is_same_v<T, Call>) {
+                    if (op.target < end) {
+                        callees[entry].push_back(op.target);
+                    }
+                    work.push_back(op.return_target);
+                } else if constexpr (std::is_same_v<T, Fork>) {
+                    for (const auto branch : op.branches) {
+                        work.push_back(branch);
+                    }
+                    work.push_back(pc + 1U);
+                } else if constexpr (std::is_same_v<T, DisableBlock>) {
+                    work.push_back(pc + 1U);
+                    if (op.scopes.empty()) {
+                        work.push_back(op.end);
+                    }
+                } else if constexpr (std::is_same_v<T, Return>
+                    || std::is_same_v<T, WaitSensitivity>
+                    || std::is_same_v<T, Halt>
+                    || std::is_same_v<T, ReturnSubprogram>
+                    || std::is_same_v<T, ForkEnd>
+                    || std::is_same_v<T, Stop>) {
+                } else {
+                    work.push_back(pc + 1U);
+                }
+            }, operations[pc]);
+        }
+    }
+    std::vector<std::uint8_t> state(end, 0U);
+    const auto cyclic = [&](const auto& self, const std::uint32_t node)
+        -> bool {
+        if (state[node] == 1U) {
+            return true;
+        }
+        if (state[node] == 2U) {
+            return false;
+        }
+        state[node] = 1U;
+        for (const auto callee : callees[node]) {
+            if (self(self, callee)) {
+                return true;
+            }
+        }
+        state[node] = 2U;
+        return false;
+    };
+    for (std::uint32_t entry = 0U; entry < end; ++entry) {
+        if (is_function[entry] != 0U && cyclic(cyclic, entry)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) const
@@ -494,6 +590,51 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         } else if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
             if (member.dynamic_container(write->source) && !kernel_object(planned_object(write->object))) {
                 mark(write->source);
+            }
+        }
+    }
+    // A rank-1 VHDL array with run-time index ranges (native_shaped_type)
+    // stays the kernel's only when every operation naming it is one
+    // KOp::shaped runs (REPLAN R7 S1, native_shaped_operation).
+    const auto shaped_register = [&](const ContainerRegisterId id) {
+        return id < reference.size() && member.dynamic_container(id)
+            && static_kernel_detail::native_shaped_type(member.dynamic_containers[id]->type);
+    };
+    const bool recursive = std::ranges::any_of(operations, [](const Operation& operation) {
+        return operation_holds<CallableFramePush>(operation);
+    }) && static_kernel_callables_recurse(operations,
+        static_cast<std::uint32_t>(operations.size()));
+    for (const auto& operation : operations) {
+        const bool native = static_kernel_native_shaped_operation(operation,
+            [&](const ContainerRegisterId id) -> const ContainerType* {
+                return shaped_register(id) ? &member.dynamic_containers[id]->type : nullptr;
+            });
+        if (native) {
+            continue;
+        }
+        for_each_container_register(operation, [&](const ContainerRegisterId id) {
+            if (shaped_register(id)) {
+                mark(id);
+            }
+        });
+        // A recursive callable's frame saves and restores its containers
+        // as reference values (frame_storage, save_frame_storage): each
+        // activation's own (IEEE 1076-2019 14.6 b)). Other frames compile
+        // to nothing.
+        if (!recursive) {
+            continue;
+        }
+        if (const auto* push = operation_get_if<CallableFramePush>(&operation)) {
+            for (const auto id : push->containers) {
+                if (shaped_register(id)) {
+                    mark(id);
+                }
+            }
+        } else if (const auto* pop = operation_get_if<CallableFramePop>(&operation)) {
+            for (const auto id : pop->preserve_containers) {
+                if (shaped_register(id)) {
+                    mark(id);
+                }
             }
         }
     }
@@ -2517,8 +2658,6 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     if (whole) {
         // Automatic frames compile to nothing when each callable owns its
         // registers (native_isolated) and no call chain recurses.
-        std::vector<std::vector<std::uint32_t>> callees(end);
-        std::vector<std::uint8_t> is_function(end, 0U);
         bool frames = false;
         for (std::uint32_t pc = 0U; pc < end; ++pc) {
             visit_operation([&](const auto& op) {
@@ -2534,82 +2673,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if (op.target >= end || op.return_target >= end) {
                         throw reject("call_target");
                     }
-                    is_function[op.target] = 1U;
                 }
             }, member.operations()[pc]);
         }
         if (frames) {
-            // Callees reachable from each function entry, following control
-            // flow up to its returns.
-            for (std::uint32_t entry = 0U; entry < end; ++entry) {
-                if (is_function[entry] == 0U) {
-                    continue;
-                }
-                std::vector<std::uint8_t> seen(end, 0U);
-                std::vector<std::uint32_t> work { entry };
-                while (!work.empty()) {
-                    const auto pc = work.back();
-                    work.pop_back();
-                    if (pc >= end || seen[pc] != 0U) {
-                        continue;
-                    }
-                    seen[pc] = 1U;
-                    visit_operation([&](const auto& op) {
-                        using T = std::decay_t<decltype(op)>;
-                        if constexpr (std::is_same_v<T, Jump>) {
-                            work.push_back(op.target);
-                        } else if constexpr (std::is_same_v<T, Branch>) {
-                            work.push_back(op.when_true);
-                            work.push_back(op.when_false);
-                        } else if constexpr (std::is_same_v<T, Call>) {
-                            callees[entry].push_back(op.target);
-                            work.push_back(op.return_target);
-                        } else if constexpr (std::is_same_v<T, Fork>) {
-                            for (const auto branch : op.branches) {
-                                work.push_back(branch);
-                            }
-                            work.push_back(pc + 1U);
-                        } else if constexpr (std::is_same_v<T, DisableBlock>) {
-                            work.push_back(pc + 1U);
-                            if (op.scopes.empty()) {
-                                work.push_back(op.end);
-                            }
-                        } else if constexpr (std::is_same_v<T, Return>
-                            || std::is_same_v<T, WaitSensitivity>
-                            || std::is_same_v<T, Halt>
-                            || std::is_same_v<T, ReturnSubprogram>
-                            || std::is_same_v<T, ForkEnd>
-                            || std::is_same_v<T, Stop>) {
-                        } else {
-                            work.push_back(pc + 1U);
-                        }
-                    }, member.operations()[pc]);
-                }
-            }
-            std::vector<std::uint8_t> state(end, 0U);
-            const auto cyclic = [&](const auto& self, const std::uint32_t node)
-                -> bool {
-                if (state[node] == 1U) {
-                    return true;
-                }
-                if (state[node] == 2U) {
-                    return false;
-                }
-                state[node] = 1U;
-                for (const auto callee : callees[node]) {
-                    if (self(self, callee)) {
-                        return true;
-                    }
-                }
-                state[node] = 2U;
-                return false;
-            };
-            for (std::uint32_t entry = 0U; entry < end; ++entry) {
-                if (is_function[entry] != 0U && cyclic(cyclic, entry)) {
-                    recursive_frames = true;
-                    break;
-                }
-            }
+            recursive_frames = static_kernel_callables_recurse(member.operations(), end);
             if (recursive_frames) {
                 // Any other language has no compiled frame yet. Strings,
                 // containers and private arrays in a frame are a behavioral
@@ -2771,6 +2839,32 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     // ReadContainerObject.
     std::vector<std::uint32_t> container_of_register(
         member.container_registers.begin(), member.container_registers.end());
+    // A rank-1 VHDL array the kernel holds as bit planes (KOp::shaped,
+    // REPLAN R7 S1; plan_reference_containers left it the kernel's).
+    const auto shaped_kernel_register = [&](const ContainerRegisterId id) {
+        return id < container_of_register.size()
+            && container_of_register[id] != no_container
+            && containers_[container_of_register[id]].storage
+                == StaticKernelContainerStorage::dynamic
+            && (dynamic_headers_[containers_[container_of_register[id]].dynamic_header].flags
+                   & static_kernel_detail::dynamic_shaped_flag)
+                != 0U;
+    };
+    const auto shaped_kernel_operation = [&](const Operation& operation) {
+        bool all = true;
+        bool any = false;
+        static_kernel_container_operands(operation, [&](const ContainerRegisterId id) {
+            const bool kernel = shaped_kernel_register(id);
+            all = all && kernel;
+            any = any || kernel;
+        });
+        if (any && !all) {
+            // plan_reference_containers marks every register of an
+            // operation it does not run natively.
+            throw reject("shaped_mixed_formats");
+        }
+        return any;
+    };
     // Registers that are the storage of the kernel dynamic object they bind.
     const auto dynamic_alias = dynamic_object_aliases(member);
     // The width of local variable `local` of the plan of the tick at `site`
@@ -7629,9 +7723,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     generic = true;
                 } else if constexpr (std::is_same_v<T, VhdlShaped>) {
                     // A VHDL array with run-time index ranges (IEEE
-                    // 1076-2008 5.3.2.2): the reference's operation on its
-                    // reference-format register (dynamic_containers_reason).
-                    generic = true;
+                    // 1076-2008 5.3.2.2): KOp::shaped on the kernel's bit
+                    // planes (REPLAN R7 S1), else the reference's operation
+                    // on its reference-format register
+                    // (dynamic_containers_reason).
+                    generic = !shaped_kernel_operation(operation);
                 }
             }, operation);
             // A container operation on a reference-format register runs the
@@ -7656,6 +7752,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 }
                 generic = true;
             }
+            if (generic && operation_holds<VhdlShaped>(operation)
+                && shaped_kernel_operation(operation)) {
+                // A kernel array's operation has no generic form (its
+                // registers are not the reference's).
+                if (profile_) {
+                    compile_failure_detail_ = "shaped generic pc=" + std::to_string(pc);
+                }
+                throw reject("shaped_width");
+            }
             if (generic) {
                 inst.op = KOp::generic;
                 inst.x = pc;
@@ -7670,7 +7775,40 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             visit_operation([&](const auto& op) {
                 using T = std::decay_t<decltype(op)>;
                 handled = true;
-                if constexpr (std::is_same_v<T, WaitSensitivity>
+                if constexpr (std::is_same_v<T, VhdlShaped>) {
+                    // KOp::shaped (the generic decision above kept the
+                    // others): every register it reads or writes a narrow
+                    // one.
+                    // (A packed conversion's value may be a wide one.)
+                    std::vector<RegisterId> reads;
+                    std::optional<RegisterId> write;
+                    operation_registers(member.operations()[pc], reads, write);
+                    if (write) {
+                        reads.push_back(*write);
+                    }
+                    const bool packed = op.operation == VhdlShapedOperation::to_packed
+                        || op.operation == VhdlShapedOperation::to_result
+                        || op.operation == VhdlShapedOperation::from_packed;
+                    for (const auto reg : reads) {
+                        if (reg >= register_count || width[reg] == 0U
+                            || width[reg] == polymorphic
+                            || (width[reg] > 64U && !(packed && reg == op.value))) {
+                            if (profile_) {
+                                compile_failure_detail_ = "shaped op="
+                                    + std::to_string(static_cast<unsigned>(op.operation))
+                                    + " reg=" + std::to_string(reg) + " width="
+                                    + std::to_string(reg < register_count ? width[reg] : 0U)
+                                    + " pc=" + std::to_string(pc);
+                            }
+                            throw reject("shaped_width");
+                        }
+                    }
+                    has_wide = has_wide || (packed && width[op.value] > 64U);
+                    inst.op = KOp::shaped;
+                    inst.sub = static_cast<std::uint8_t>(op.operation);
+                    inst.x = pc;
+                    inst.y = 0U;
+                } else if constexpr (std::is_same_v<T, WaitSensitivity>
                     || std::is_same_v<T, Halt>) {
                     // A runtime check's halt never runs: its failure report
                     // ends the simulation (the planner checks no branch
@@ -8702,6 +8840,21 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     (op.linear_index ? flag_linear : 0U)
                     | (op.signed_index ? flag_signed : 0U));
             } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+                if (shaped_kernel_register(op.destination)
+                    || shaped_kernel_register(op.source)) {
+                    // Both rank-1 VHDL arrays on bit planes (REPLAN R7 S1;
+                    // plan_reference_containers keeps a copy between two
+                    // formats reference-format).
+                    if (!shaped_kernel_register(op.destination)
+                        || !shaped_kernel_register(op.source)) {
+                        throw reject("shaped_copy");
+                    }
+                    inst.op = KOp::shaped;
+                    inst.sub = static_kernel_detail::shaped_copy;
+                    inst.x = pc;
+                    inst.y = 0U;
+                    return;
+                }
                 if (emit_dyn(inst, op)) {
                     return;
                 }

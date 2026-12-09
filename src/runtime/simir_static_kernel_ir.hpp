@@ -407,15 +407,30 @@ enum class KOp : std::uint8_t {
     /// a PSL group (VhdlPslSample, gate BD2 F-K-V123): run_vhdl_psl_api,
     /// run_vhdl_psl_sample.
     vhdl_assert,
+    /// A VhdlShaped operation (sub: its VhdlShapedOperation; create,
+    /// query, element_read, element_write, to_packed, to_result or
+    /// from_packed) or a CopyContainerRegister (sub shaped_copy) on kernel
+    /// rank-1 VHDL arrays with run-time index ranges (REPLAN R7 S1,
+    /// native_shaped_type): SimIR operation x of the member, registers at
+    /// base y, aux the container the operation writes or reads (its target,
+    /// else its source), z the copy's source container. Helper
+    /// `fsim_sk_shaped` (StaticKernel::execute_shaped) runs it on the
+    /// container's bit planes; a check the reference reports (an index or
+    /// bound that is unknown or out of range, a length mismatch) or a result
+    /// the register cannot hold deoptimizes to the reference's operation.
+    shaped,
 };
+
+/// KOp::shaped sub of a CopyContainerRegister.
+inline constexpr std::uint8_t shaped_copy = 0xFFU;
 
 /// KOp::string_report sub (E2 K2).
 inline constexpr std::uint8_t string_report_computed = 0U;
 inline constexpr std::uint8_t string_report_constant = 1U;
 
-/// Number of kernel instruction kinds (KOp values 0 .. vhdl_assert).
+/// Number of kernel instruction kinds (KOp values 0 .. shaped).
 inline constexpr std::size_t kernel_op_count
-    = static_cast<std::size_t>(KOp::vhdl_assert) + 1U;
+    = static_cast<std::size_t>(KOp::shaped) + 1U;
 
 // E2 K2
 /// KOp::file operations (KInst::sub), in the order of FileOperationTypes.

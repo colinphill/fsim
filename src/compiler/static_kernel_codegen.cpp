@@ -14328,6 +14328,7 @@ private:
         case KOp::vital_memory:
         case KOp::host_attribute:
         case KOp::vhdl_assert:
+        case KOp::shaped:
         // A format writes a string (u_aware only as StrOp::format).
         case KOp::str:
             break;
@@ -19711,6 +19712,9 @@ private:
         case KOp::vital_check:
         case KOp::vital_memory:
         case KOp::host_attribute:
+        // A VHDL array with run-time index ranges on its bit planes (REPLAN
+        // R7 S1).
+        case KOp::shaped:
         // A STD.ENV assertion control or query (IEEE 1076-2019 16.5.6).
         case KOp::vhdl_assert: {
             // E2 K1: the instruction's own helper (one per kind, no
@@ -19724,6 +19728,7 @@ private:
                 : inst.op == KOp::vital_check              ? "fsim_sk_vital_check"
                 : inst.op == KOp::vital_memory             ? "fsim_sk_vital_memory"
                 : inst.op == KOp::vhdl_assert              ? "fsim_sk_vhdl_assert"
+                : inst.op == KOp::shaped                   ? "fsim_sk_shaped"
                                                            : "fsim_sk_host_attribute";
             builder_.CreateCall(type, helper_symbol(name, type),
                 { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
@@ -23002,6 +23007,7 @@ private:
         add("fsim_sk_vital_check", helpers.vital_check);
         add("fsim_sk_vital_memory", helpers.vital_memory);
         add("fsim_sk_host_attribute", helpers.host_attribute);
+        add("fsim_sk_shaped", helpers.shaped);
         add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);

@@ -1167,7 +1167,8 @@ inline void kinst_flow(const KInst& inst, const std::uint32_t at,
     case KOp::vital_check:
     case KOp::vital_memory:
     case KOp::host_attribute:
-    case KOp::vhdl_assert: {
+    case KOp::vhdl_assert:
+    case KOp::shaped: {
         operation_registers(operations[inst.x], reads, write);
         for (const auto reg : reads) {
             use.push_back(named(inst.y + reg));

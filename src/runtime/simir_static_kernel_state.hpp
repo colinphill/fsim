@@ -2287,6 +2287,18 @@ private:
     template <static_kernel_detail::KOp K>
     static void native_dedicated(StaticKernelNativeFrame* frame,
         Word* registers, std::uint32_t at);
+    /// KOp::shaped (REPLAN R7 S1): VhdlShaped operation x (or a
+    /// CopyContainerRegister) of the member on its kernel rank-1 VHDL arrays
+    /// (Member::container_registers, dynamic_shaped_flag), its registers at
+    /// base y. Throws KernelDeopt where the reference reports a check or a
+    /// result needs a 'U' or weak mask the register does not keep. Returns
+    /// whether a two-state caller got a result with X or U bits.
+    bool execute_shaped(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        bool two_state_code = false);
+    /// fsim_sk_shaped: execute_shaped for instruction `at`.
+    static void native_shaped(StaticKernelNativeFrame* frame, Word* registers,
+        std::uint32_t at);
     /// The memories VitalDeclareMemory made, per member (the handle a
     /// declaration returns counts them, as the process frame's do).
     std::vector<std::vector<VitalMemoryState>> vital_memories_;
@@ -2546,7 +2558,7 @@ private:
     void note_generic_profile(const CompiledBody& body,
         const static_kernel_detail::KInst& inst, std::uint32_t member,
         const char* mangled, const std::vector<RegisterId>& reads,
-        std::optional<RegisterId> write);
+        std::optional<RegisterId> write, std::string_view detail = { });
     /// step_operation and behavioral_operation by operation ordinal
     /// (simir_static_kernel.cpp, simir_static_kernel_behavioral.cpp).
     using OperationStep = std::uint32_t (StaticKernel::*)(std::uint32_t member,

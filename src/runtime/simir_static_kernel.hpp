@@ -916,6 +916,51 @@ inline void static_kernel_container_operands(
     }, operation);
 }
 
+/// Whether KOp::shaped runs `operation` on kernel rank-1 VHDL arrays with
+/// run-time index ranges held as bit planes (REPLAN R7 S1): a VhdlShaped
+/// create, query, element_read or element_write of one index, to_packed,
+/// to_result or from_packed, or a CopyContainerRegister, every container
+/// register it names one the kernel may hold so. `shaped_type(id)` is the
+/// type of container register `id` when it may (native_shaped_type), else
+/// null. Any other operation naming such a register keeps it in the
+/// reference's format (plan_reference_containers).
+template <typename ShapedType>
+[[nodiscard]] bool static_kernel_native_shaped_operation(const Operation& operation,
+    ShapedType&& shaped_type)
+{
+    if (const auto* copy = operation_get_if<CopyContainerRegister>(&operation)) {
+        const ContainerType* const to = shaped_type(copy->destination);
+        const ContainerType* const from = shaped_type(copy->source);
+        return to != nullptr && from != nullptr && *to == *from;
+    }
+    const auto* op = operation_get_if<VhdlShaped>(&operation);
+    if (op == nullptr) {
+        return false;
+    }
+    using Shaped = VhdlShapedOperation;
+    switch (op->operation) {
+    case Shaped::create: {
+        const ContainerType* const type = shaped_type(op->target);
+        return type != nullptr && op->type == *type && op->directions.size() <= 1U;
+    }
+    case Shaped::query:
+        return shaped_type(op->source) != nullptr && op->dimension == 0U;
+    case Shaped::element_read:
+        return shaped_type(op->source) != nullptr && op->target == op->source
+            && op->operands.size() == 1U && op->inner.empty();
+    case Shaped::element_write:
+        return shaped_type(op->target) != nullptr && op->operands.size() == 1U
+            && op->inner.empty();
+    case Shaped::to_packed:
+    case Shaped::to_result:
+        return shaped_type(op->source) != nullptr && op->width != 0U;
+    case Shaped::from_packed:
+        return shaped_type(op->target) != nullptr;
+    default:
+        return false;
+    }
+}
+
 /// The container registers a behavioral member holds in reference format:
 /// those a reference container operation names, those of a type the arena
 /// does not hold, those whose elements are nine-valued

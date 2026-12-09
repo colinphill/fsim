@@ -131,8 +131,19 @@ struct StaticKernelDynamicContainer {
     /// element i at bit i * element_width (ContainerValue::compact_planes).
     /// `maximum` is its element count.
     std::uint64_t threshold { };
+    /// A rank-1 VHDL array with run-time index ranges (bit 11, KOp::shaped;
+    /// IEEE 1076-2008 5.3.2.2): its range's left and right bounds, bit 12
+    /// set for a descending range. `size` is its element count and `data`
+    /// four bit planes of `capacity` words each (value a, value b, 'U' mask,
+    /// weak mask; kernel_word::UWord bit by bit), the element at position p
+    /// from the left bound at bits (size - 1 - p) * element_width, as the
+    /// reference's single payload orders them. Bit 13: the payload is
+    /// nine-valued; bit 14: it has a shape (a register's value before its
+    /// first creation has none).
+    std::int64_t left { };
+    std::int64_t right { };
 };
-static_assert(sizeof(StaticKernelDynamicContainer) == 112U);
+static_assert(sizeof(StaticKernelDynamicContainer) == 128U);
 
 /// The round's assignments in program order; generated code appends while
 /// count < capacity and calls the effect helper otherwise.
@@ -589,6 +600,11 @@ struct StaticKernelNativeHelpers {
         std::uint32_t at) { };
     void (*host_attribute)(StaticKernelNativeFrame*,
         kernel_word::Word* registers, std::uint32_t at) { };
+    /// `fsim_sk_shaped`: KOp::shaped (a VHDL array with run-time index
+    /// ranges held as bit planes, REPLAN R7 S1) of instruction `at` against
+    /// the caller's registers (StaticKernel::execute_shaped).
+    void (*shaped)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
     /// `fsim_sk_vhdl_assert`: KOp::vhdl_assert (a STD.ENV assertion control
     /// or query) of instruction `at` against the caller's registers.
     void (*vhdl_assert)(StaticKernelNativeFrame*, kernel_word::Word* registers,

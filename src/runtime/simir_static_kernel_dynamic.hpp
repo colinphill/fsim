@@ -42,6 +42,16 @@ inline constexpr std::uint32_t dynamic_text_keys_flag = 512U;
 /// A flat aggregate's leaves (flat_aggregate_type): every leaf is held,
 /// its word pair masked to the leaf's width.
 inline constexpr std::uint32_t dynamic_aggregate_flag = 1024U;
+/// A rank-1 VHDL array with run-time index ranges (native_shaped_type,
+/// KOp::shaped): bit planes, see StaticKernelDynamicContainer::left.
+inline constexpr std::uint32_t dynamic_shaped_flag = 2048U;
+/// Its range is descending (downto).
+inline constexpr std::uint32_t dynamic_shaped_descending_flag = 4096U;
+/// Its payload is nine-valued (PackedLogic4::is_logic9), as the reference's
+/// operations leave it.
+inline constexpr std::uint32_t dynamic_shaped_logic9_flag = 8192U;
+/// It has a shape.
+inline constexpr std::uint32_t dynamic_shaped_set_flag = 16384U;
 
 /// A text slot's bytes (DynTextSlot, as the slot's two words).
 [[nodiscard]] inline std::string_view text_of(const kernel_word::Word slot) noexcept
@@ -65,14 +75,22 @@ inline constexpr std::uint32_t dynamic_aggregate_flag = 1024U;
 /// Why `type` is no container the kernel holds: nullptr when it is one.
 [[nodiscard]] const char* native_dynamic_type_reason(
     const ContainerType& type) noexcept;
+/// Whether `type` is a one-dimensional VHDL array with run-time index
+/// ranges (IEEE 1076-2008 5.3.2.2) of packed elements of 1 to 64 bits (a
+/// BIT_VECTOR, STD_LOGIC_VECTOR, a vector of an integer subtype, ...): a
+/// container register the kernel holds in a StaticKernelDynamicContainer
+/// (dynamic_shaped_flag) when every operation naming it is a
+/// VhdlShaped operation KOp::shaped runs or a copy (REPLAN R7 S1). A design
+/// object of the type stays the host's.
+[[nodiscard]] bool native_shaped_type(const ContainerType& type) noexcept;
 /// Whether a compiled member keeps a container register of this type in
 /// the reference's format (Member::dynamic_containers): any type the
-/// kernel holds no native container for, a VHDL array with run-time index
-/// ranges among them. The operations naming only such registers run the
-/// reference's operation (KOp::generic, dynamic_containers_reason).
+/// kernel holds no native container for. The operations naming only such
+/// registers run the reference's operation (KOp::generic,
+/// dynamic_containers_reason).
 [[nodiscard]] inline bool reference_format_container(const ContainerType& type) noexcept
 {
-    return !native_dynamic_type(type);
+    return !native_dynamic_type(type) && !native_shaped_type(type);
 }
 
 /// Whether `type` is a flat unpacked aggregate (dyn_layout_aggregate): a
@@ -165,6 +183,34 @@ void reshape_dynamic(StaticKernelDynamicContainer& target,
 /// Replaces the elements with those of `value` (of the container's type).
 void assign_dynamic_value(StaticKernelDynamicContainer& container,
     const ContainerValue& value);
+
+/// A shaped container's payload (it has a shape): its elements as the
+/// reference's single PackedLogic4 holds them, nine-valued when its payload
+/// is (dynamic_shaped_logic9_flag).
+[[nodiscard]] PackedLogic4 shaped_payload(const StaticKernelDynamicContainer& container);
+/// Its planes = `payload` (as many bits as it holds), the payload kind
+/// taken from `payload`.
+void set_shaped_payload(StaticKernelDynamicContainer& container, const PackedLogic4& payload);
+/// A shaped container's (dynamic_shaped_flag) words per plane for `count`
+/// elements of its element width; none when they do not fit memory.
+[[nodiscard]] std::optional<std::uint64_t> shaped_plane_words(
+    const StaticKernelDynamicContainer& container, std::uint64_t count) noexcept;
+/// Room for `words` words per plane in shaped container `container`, its
+/// planes' contents lost. Throws std::bad_alloc.
+void reserve_shaped(StaticKernelDynamicContainer& container, std::uint64_t words);
+/// Shaped container `target` = `source` (its shape, payload kind and
+/// planes). Throws std::bad_alloc.
+void copy_shaped(StaticKernelDynamicContainer& target,
+    const StaticKernelDynamicContainer& source);
+/// Bits `offset` .. `offset + width - 1` (width 1 to 64) of a shaped
+/// container's planes as a word with its 'U' and weak masks.
+[[nodiscard]] kernel_word::UWord shaped_bits(
+    const StaticKernelDynamicContainer& container, std::uint64_t offset,
+    std::uint32_t width) noexcept;
+/// Stores `value` (width 1 to 64 bits) at bit `offset` of a shaped
+/// container's planes.
+void set_shaped_bits(StaticKernelDynamicContainer& container, std::uint64_t offset,
+    std::uint32_t width, const kernel_word::UWord& value) noexcept;
 
 /// The kernel's headers: stable addresses for StaticKernelContainerInfo,
 /// element blocks freed with the kernel.

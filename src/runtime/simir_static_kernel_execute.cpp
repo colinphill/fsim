@@ -411,6 +411,9 @@ void Interpreter::Impl::StaticKernel::execute_body(
         case KOp::host_attribute:
             execute_dedicated<KOp::host_attribute>(body, registers, inst, member_index);
             break;
+        case KOp::shaped:
+            execute_shaped(body, registers, inst, member_index);
+            break;
         case KOp::sva_tick:
             execute_sva_tick(body, registers, inst, member_index);
             break;
@@ -1046,6 +1049,8 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::vital_memory:
             case KOp::host_attribute:
             case KOp::vhdl_assert:
+            // Writes its result's masks itself.
+            case KOp::shaped:
             // A format writes a string (u_aware only as StrOp::format).
             case KOp::str:
             // Wide registers hold their own 'U' masks.
@@ -1372,7 +1377,7 @@ bool Interpreter::Impl::StaticKernel::generic_store_results(CompiledBody& body,
 void Interpreter::Impl::StaticKernel::note_generic_profile(
     const CompiledBody& body, const KInst& inst, const std::uint32_t member_index,
     const char* mangled, const std::vector<RegisterId>& regs,
-    const std::optional<RegisterId> out)
+    const std::optional<RegisterId> out, const std::string_view detail)
 {
     int status = 0;
     char* name = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
@@ -1386,6 +1391,7 @@ void Interpreter::Impl::StaticKernel::note_generic_profile(
     if (out) {
         key += "->" + std::to_string(body.register_widths[inst.y + *out]);
     }
+    key += detail;
     if (member_index < profile_names_.size()) {
         // The member, instance indices dropped (as for evaluate).
         auto who = " " + profile_names_[member_index];
@@ -1507,8 +1513,34 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     auto& writes = scratch().generic_writes;
     generic_registers_of(op, reads, write, writes);
     if (profile_) {
+        // A container operation's shape (REPLAN R7 S1 census): the VHDL
+        // shaped operation, and each container register's rank, element
+        // width and nine-valued elements (a reference-format register).
+        std::string detail;
+        const auto shape_of = [&](const ContainerRegisterId id) {
+            if (!member.dynamic_container(id)) {
+                detail += " c" + std::to_string(id) + "=kernel";
+                return;
+            }
+            const auto& type = member.dynamic_containers[id]->type;
+            detail += " c" + std::to_string(id) + "=r"
+                + std::to_string(type.vhdl_shaped ? type.vhdl_rank : 0U) + "e"
+                + std::to_string(type.element_width)
+                + (type.logic9_elements ? "l9" : "")
+                + (type.element_kind == ContainerElementKind::Packed ? "" : "k");
+        };
+        if constexpr (std::is_same_v<T, VhdlShaped>) {
+            detail += " op=" + std::to_string(static_cast<int>(op.operation));
+            shape_of(op.target);
+            if (op.source != op.target) {
+                shape_of(op.source);
+            }
+        } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+            shape_of(op.destination);
+            shape_of(op.source);
+        }
         note_generic_profile(body, inst, member_index, typeid(T).name(), reads,
-            write);
+            write, detail);
     }
     if constexpr (std::is_same_v<T, DynamicPartInsert>) {
         if (wide_part_insert(body, registers, op, inst.y,
@@ -2244,6 +2276,303 @@ void Interpreter::Impl::StaticKernel::native_dedicated(
                 *static_cast<CompiledBody*>(frame->instance), registers,
                 program.code[at], frame->member,
                 kernel.scratch().two_state_running)) {
+            // The template's full code continues after the instruction.
+            frame->reserved = at + 1U;
+            frame->status = 4U;
+        }
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
+    Word* registers, const KInst& inst, const std::uint32_t member_index,
+    const bool two_state_code)
+{
+    // A rank-1 VHDL array with run-time index ranges (IEEE 1076-2008
+    // 5.3.2.2) held as bit planes (StaticKernelDynamicContainer, REPLAN R7
+    // S1): the reference's VhdlShaped operation (simir_containers_shaped)
+    // on its planes. Where the reference reports a check (an index or bound
+    // that is not a known integer or lies outside its range, a length
+    // mismatch, a value without a shape) the reference's operation runs
+    // instead (an unexecuted deoptimization: the containers are unchanged),
+    // so its message and position are the reference's.
+    auto& member = members_[member_index];
+    const auto header = [&](const ContainerRegisterId id) -> StaticKernelDynamicContainer& {
+        const auto container = id < member.container_registers.size()
+            ? member.container_registers[id] : no_container;
+        if (container >= containers_.size()
+            || containers_[container].storage != StaticKernelContainerStorage::dynamic) {
+            throw std::logic_error { "static kernel shaped operation names no kernel array" };
+        }
+        auto& found = dynamic_headers_[containers_[container].dynamic_header];
+        if ((found.flags & dynamic_shaped_flag) == 0U) {
+            throw std::logic_error { "static kernel shaped operation names no kernel array" };
+        }
+        return found;
+    };
+    const auto& operation = member.operations()[inst.x];
+    if (inst.sub == shaped_copy) {
+        const auto& copy = operation_get<CopyContainerRegister>(operation);
+        copy_shaped(header(copy.destination), header(copy.source));
+        return false;
+    }
+    const auto& op = operation_get<VhdlShaped>(operation);
+    const auto deoptimize = [&] { throw KernelDeopt { inst.x, false }; };
+    const auto tracked = [&](const std::uint32_t index) {
+        return body.shadow_base != 0U && index < body.tracked.size()
+            && body.tracked[index] != 0U;
+    };
+    const auto width_of = [&](const RegisterId reg) { return body.register_widths[inst.y + reg]; };
+    const auto nine_valued_kind = [&](const RegisterId reg) {
+        return reg < member.register_kinds.size()
+            && member.register_kinds[reg] == ValueKind::logic9;
+    };
+    const auto read = [&](const RegisterId reg) {
+        const auto index = inst.y + reg;
+        const auto m = kw::mask(body.register_widths[index]);
+        const bool shadowed = tracked(index);
+        return kw::UWord { { registers[index].a & m, registers[index].b & m },
+            shadowed ? registers[body.shadow_base + index].a & m : 0U,
+            shadowed && body.weak != 0U ? registers[body.shadow_base + index].b & m : 0U };
+    };
+    // The reference reads a register as a nine-valued value when its kind
+    // is, or when it holds a 'U' or weak element (uword_value).
+    const auto nine_valued = [&](const RegisterId reg, const kw::UWord& value) {
+        return nine_valued_kind(reg) || value.unknown != 0U || value.weak != 0U;
+    };
+    // known_index: a known INTEGER (a nine-valued register never is one).
+    const auto index_of = [&](const RegisterId reg) -> std::int64_t {
+        const auto width = width_of(reg);
+        const auto value = read(reg);
+        if (width == 0U || width > 64U || nine_valued(reg, value) || value.value.b != 0U) {
+            deoptimize();
+        }
+        const auto shift = 64U - width;
+        return static_cast<std::int64_t>(value.value.a << shift) >> shift;
+    };
+    const auto store = [&](const RegisterId reg, const kw::UWord& value) {
+        const auto index = inst.y + reg;
+        const auto width = body.register_widths[index];
+        const auto m = kw::mask(width);
+        const kw::UWord masked { { value.value.a & m, value.value.b & m },
+            value.unknown & m, value.weak & m };
+        if (masked.weak != 0U && body.weak == 0U) {
+            deoptimize();
+        }
+        if ((masked.unknown | masked.weak) != 0U && !tracked(index)) {
+            // The reference register file keeps the value (generic_store_result).
+            member.registers[reg] = uword_value(masked.value, masked.unknown, width,
+                nine_valued_kind(reg) ? ValueKind::logic9 : ValueKind::logic4, masked.weak);
+            throw KernelDeopt { inst.x, true, reg };
+        }
+        registers[index] = masked.value;
+        if (tracked(index)) {
+            registers[body.shadow_base + index] = { masked.unknown,
+                body.weak != 0U ? masked.weak : 0U };
+        }
+        return two_state_code && (masked.value.b != 0U || masked.unknown != 0U);
+    };
+    const auto shaped = [](const StaticKernelDynamicContainer& array) {
+        return (array.flags & dynamic_shaped_set_flag) != 0U;
+    };
+    const auto descending = [](const StaticKernelDynamicContainer& array) {
+        return (array.flags & dynamic_shaped_descending_flag) != 0U;
+    };
+    // The bit offset of the element at index `index` (shaped_ordinal,
+    // element_offset): the leftmost element is the most significant.
+    const auto element_offset = [&](const StaticKernelDynamicContainer& array,
+                                    const std::int64_t index) -> std::uint64_t {
+        const auto low = descending(array) ? array.right : array.left;
+        const auto high = descending(array) ? array.left : array.right;
+        if (index < low || index > high) {
+            deoptimize();
+        }
+        const auto position = descending(array)
+            ? static_cast<std::uint64_t>(array.left - index)
+            : static_cast<std::uint64_t>(index - array.left);
+        return (array.size - 1U - position) * array.element_width;
+    };
+    const auto set_logic9 = [](StaticKernelDynamicContainer& array, const bool logic9) {
+        array.flags = logic9 ? array.flags | dynamic_shaped_logic9_flag
+                             : array.flags & ~dynamic_shaped_logic9_flag;
+    };
+    switch (op.operation) {
+    case VhdlShapedOperation::create: {
+        auto& target = header(op.target);
+        const bool refill = op.operands.empty() && op.directions.empty();
+        if (op.type.element_width != target.element_width
+            || (refill ? !shaped(target)
+                       : op.operands.size() != 2U || op.directions.size() != 1U)) {
+            deoptimize();
+        }
+        const auto left = refill ? target.left : index_of(op.operands[0]);
+        const auto right = refill ? target.right : index_of(op.operands[1]);
+        const bool down = refill ? descending(target) : op.directions[0] != 0U;
+        const auto width = target.element_width;
+        const auto filler = read(op.value);
+        if (width_of(op.value) != width) {
+            deoptimize();
+        }
+        // shape_length.
+        const std::uint64_t count = (down ? left < right : left > right) ? 0U
+            : (down ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
+                    : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left))
+                + 1U;
+        const auto words = shaped_plane_words(target, count);
+        if (!words) {
+            deoptimize();
+        }
+        try {
+            reserve_shaped(target, *words);
+        } catch (const std::bad_alloc&) {
+            deoptimize();
+        }
+        const auto capacity = target.capacity;
+        const std::uint64_t planes[4] = { filler.value.a, filler.value.b, filler.unknown,
+            filler.weak };
+        for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
+            auto* data = target.data + plane * capacity;
+            if (width == 1U) {
+                const auto fill = planes[plane] != 0U ? ~std::uint64_t { 0 } : 0U;
+                std::fill(data, data + *words, fill);
+            } else {
+                std::fill(data, data + *words, std::uint64_t { 0 });
+            }
+        }
+        if (width != 1U) {
+            for (std::uint64_t ordinal = 0U; ordinal < count; ++ordinal) {
+                set_shaped_bits(target, ordinal * width, width, filler);
+            }
+        }
+        const auto bits = count * width;
+        if (bits % 64U != 0U) {
+            const auto m = kw::mask(static_cast<std::uint32_t>(bits % 64U));
+            for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
+                target.data[plane * capacity + bits / 64U] &= m;
+            }
+        }
+        target.size = count;
+        target.left = left;
+        target.right = right;
+        target.flags = (target.flags & ~dynamic_shaped_descending_flag)
+            | dynamic_shaped_set_flag | (down ? dynamic_shaped_descending_flag : 0U);
+        set_logic9(target, nine_valued(op.value, filler));
+        return false;
+    }
+    case VhdlShapedOperation::query: {
+        const auto& source = header(op.source);
+        if (!shaped(source) || op.dimension != 0U) {
+            deoptimize();
+        }
+        std::int64_t result { };
+        switch (op.attribute) {
+        case VhdlShapedAttribute::left:
+            result = source.left;
+            break;
+        case VhdlShapedAttribute::right:
+            result = source.right;
+            break;
+        case VhdlShapedAttribute::low:
+            result = descending(source) ? source.right : source.left;
+            break;
+        case VhdlShapedAttribute::high:
+            result = descending(source) ? source.left : source.right;
+            break;
+        case VhdlShapedAttribute::length:
+            result = static_cast<std::int64_t>(source.size);
+            break;
+        case VhdlShapedAttribute::ascending:
+            result = descending(source) ? 0 : 1;
+            break;
+        }
+        // signed_register_value at the register's width.
+        return store(op.value, kw::UWord { { static_cast<std::uint64_t>(result), 0U }, 0U, 0U });
+    }
+    case VhdlShapedOperation::element_read: {
+        const auto& source = header(op.source);
+        if (!shaped(source) || op.operands.size() != 1U || !op.inner.empty()
+            || op.target != op.source || width_of(op.value) != source.element_width) {
+            deoptimize();
+        }
+        const auto offset = element_offset(source, index_of(op.operands.front()));
+        return store(op.value, shaped_bits(source, offset, source.element_width));
+    }
+    case VhdlShapedOperation::element_write: {
+        auto& target = header(op.target);
+        if (!shaped(target) || op.operands.size() != 1U || !op.inner.empty()
+            || width_of(op.value) != target.element_width) {
+            deoptimize();
+        }
+        const auto offset = element_offset(target, index_of(op.operands.front()));
+        const auto element = read(op.value);
+        set_shaped_bits(target, offset, target.element_width, element);
+        // PackedLogic4::insert_bits: a nine-valued element makes the payload
+        // nine-valued.
+        if (nine_valued(op.value, element)) {
+            set_logic9(target, true);
+        }
+        return false;
+    }
+    case VhdlShapedOperation::to_packed:
+    case VhdlShapedOperation::to_result: {
+        const auto& source = header(op.source);
+        const auto bits = source.size * source.element_width;
+        if (!shaped(source) || bits != op.width || bits == 0U || width_of(op.value) != bits) {
+            deoptimize();
+        }
+        if (bits > 64U) {
+            // A wide register takes the payload (generic_store_result).
+            const auto index = inst.y + op.value;
+            auto payload = shaped_payload(source);
+            if (index < body.wide_base.size() && body.wide_base[index] != 0U) {
+                set_wide_value(body, registers, index, payload);
+            } else {
+                body.wide_registers[index] = std::move(payload);
+            }
+            return false;
+        }
+        return store(op.value, shaped_bits(source, 0U, static_cast<std::uint32_t>(bits)));
+    }
+    case VhdlShapedOperation::from_packed: {
+        auto& target = header(op.target);
+        const auto bits = width_of(op.value);
+        if (!shaped(target) || target.size * target.element_width != bits || bits == 0U) {
+            deoptimize();
+        }
+        if (bits > 64U) {
+            // The wide register's value as the reference reads it
+            // (register_operand).
+            set_shaped_payload(target,
+                register_operand(body, registers, member_index, inst.y, op.value));
+            return false;
+        }
+        const auto value = read(op.value);
+        set_shaped_bits(target, 0U, bits, value);
+        set_logic9(target, nine_valued(op.value, value));
+        return false;
+    }
+    default:
+        throw std::logic_error { "static kernel shaped operation is not a native one" };
+    }
+}
+
+void Interpreter::Impl::StaticKernel::native_shaped(StaticKernelNativeFrame* frame,
+    Word* registers, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    if (kernel.profile_) {
+        ++kernel.profile_native_calls_[1];
+    }
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().running_position = frame->position;
+        if (kernel.execute_shaped(*static_cast<CompiledBody*>(frame->instance), registers,
+                program.code[at], frame->member, kernel.scratch().two_state_running)) {
             // The template's full code continues after the instruction.
             frame->reserved = at + 1U;
             frame->status = 4U;
@@ -3635,6 +3964,7 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.vhdl_assert = &StaticKernel::native_dedicated<KOp::vhdl_assert>;
     helpers.host_attribute
         = &StaticKernel::native_dedicated<KOp::host_attribute>;
+    helpers.shaped = &StaticKernel::native_shaped;
     helpers.sva_tick = &StaticKernel::native_sva_tick;
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;

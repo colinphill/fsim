@@ -657,6 +657,9 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
             // The host's assertion counts and controls (IEEE 1076-2019
             // 16.5.6) belong to the leader.
             case KOp::vhdl_assert:
+            // A deoptimization of a VHDL array operation (REPLAN R7 S1) runs
+            // the reference's operation on the leader.
+            case KOp::shaped:
                 touch_operation(current, inst.x);
                 ok = false;
                 break;

@@ -787,6 +787,15 @@ const char* native_dynamic_type_reason(const ContainerType& type) noexcept
     return nullptr;
 }
 
+bool native_shaped_type(const ContainerType& type) noexcept
+{
+    return type.vhdl_shaped && type.vhdl_rank == 1U
+        && type.element_kind == ContainerElementKind::Packed && !type.aggregate_value
+        && !type.union_aggregate && !type.tagged_union && type.element_types.empty()
+        && !type.associative && !type.queue && !type.sparse && type.element_width != 0U
+        && type.element_width <= 64U;
+}
+
 bool native_dynamic_type(const ContainerType& type) noexcept
 {
     return native_dynamic_type_reason(type) == nullptr;
@@ -830,6 +839,12 @@ Word assign_text(const Word slot, const std::string_view text)
 StaticKernelDynamicContainer make_dynamic_header(const ContainerType& type)
 {
     StaticKernelDynamicContainer header;
+    if (native_shaped_type(type)) {
+        // No shape until its first creation (default_container_value).
+        header.element_width = type.element_width;
+        header.flags = dynamic_shaped_flag;
+        return header;
+    }
     if (type.element_kind == ContainerElementKind::Aggregate) {
         // A flat aggregate holds every leaf from the start, each its
         // initial value (default_container_value).
@@ -1066,6 +1081,17 @@ void write_keys(StaticKernelDynamicContainer& container, const ContainerValue& v
 ContainerValue dynamic_value(const StaticKernelDynamicContainer& container,
     const ContainerType& type)
 {
+    if ((container.flags & dynamic_shaped_flag) != 0U) {
+        ContainerValue value;
+        value.type = type;
+        if ((container.flags & dynamic_shaped_set_flag) == 0U) {
+            return value;
+        }
+        value.shape.push_back(VhdlShapeRange { container.left, container.right,
+            (container.flags & dynamic_shaped_descending_flag) != 0U });
+        value.elements.push_back(shaped_payload(container));
+        return value;
+    }
     if ((container.flags & dynamic_aggregate_flag) != 0U) {
         auto value = default_container_value(type);
         std::uint64_t ordinal = 0U;
@@ -1127,6 +1153,32 @@ ContainerValue dynamic_value(const StaticKernelDynamicContainer& container,
 void assign_dynamic_value(StaticKernelDynamicContainer& container,
     const ContainerValue& value)
 {
+    if ((container.flags & dynamic_shaped_flag) != 0U) {
+        container.flags &= ~(dynamic_shaped_descending_flag | dynamic_shaped_logic9_flag
+            | dynamic_shaped_set_flag);
+        container.size = 0U;
+        container.left = 0;
+        container.right = 0;
+        if (value.shape.empty() || value.elements.empty()) {
+            return;
+        }
+        const auto& range = value.shape.front();
+        const auto& payload = value.elements.front();
+        const auto width = container.element_width;
+        const auto count = payload.width() / width;
+        const auto words = shaped_plane_words(container, count);
+        if (!words) {
+            throw std::bad_alloc { };
+        }
+        reserve_shaped(container, *words);
+        container.size = count;
+        container.left = range.left;
+        container.right = range.right;
+        container.flags |= dynamic_shaped_set_flag
+            | (range.descending ? dynamic_shaped_descending_flag : 0U);
+        set_shaped_payload(container, payload);
+        return;
+    }
     if ((container.flags & dynamic_aggregate_flag) != 0U) {
         std::uint64_t ordinal = 0U;
         auto visit = [&](const ContainerValue& leaf) {
@@ -1252,6 +1304,169 @@ void assign_dynamic_value(StaticKernelDynamicContainer& container,
             container.flags &= ~dynamic_default_flag;
         }
     }
+}
+
+PackedLogic4 shaped_payload(const StaticKernelDynamicContainer& container)
+{
+    const auto bits = static_cast<std::size_t>(container.size * container.element_width);
+    const auto words = (bits + 63U) / 64U;
+    const std::span<const std::uint64_t> a { container.data, words };
+    const std::span<const std::uint64_t> b { container.data + container.capacity, words };
+    if ((container.flags & dynamic_shaped_logic9_flag) == 0U) {
+        return PackedLogic4::from_word_planes(bits, a, b);
+    }
+    if (bits == 0U) {
+        return PackedLogic4::from_logic9_msb_string({ });
+    }
+    std::vector<std::uint64_t> planes(4U * words);
+    for (std::size_t word = 0U; word < words; ++word) {
+        const auto width = word + 1U == words && bits % 64U != 0U
+            ? static_cast<std::uint32_t>(bits % 64U) : 64U;
+        const auto code = kernel_word::logic9_planes(kernel_word::Word { a[word], b[word] },
+            width, container.data[2U * container.capacity + word],
+            container.data[3U * container.capacity + word]);
+        planes[word] = code.p0;
+        planes[words + word] = code.p1;
+        planes[2U * words + word] = code.p2;
+        planes[3U * words + word] = code.p3;
+    }
+    const std::span<const std::uint64_t> all { planes };
+    return PackedLogic4::from_logic9_word_planes(bits, all.subspan(0U, words),
+        all.subspan(words, words), all.subspan(2U * words, words),
+        all.subspan(3U * words, words));
+}
+
+void set_shaped_payload(StaticKernelDynamicContainer& container, const PackedLogic4& payload)
+{
+    const auto bits = static_cast<std::uint64_t>(payload.width());
+    const auto words = (bits + 63U) / 64U;
+    const auto at = [](const std::span<const std::uint64_t> plane, const std::uint64_t index) {
+        return index < plane.size() ? plane[index] : std::uint64_t { 0 };
+    };
+    for (std::uint64_t word = 0U; word < words; ++word) {
+        const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(64U, bits - 64U * word));
+        kernel_word::UWord element;
+        if (payload.is_logic9()) {
+            element = kernel_word::logic9_uword(at(payload.logic9_plane_words(0U), word),
+                at(payload.logic9_plane_words(1U), word), at(payload.logic9_plane_words(2U), word),
+                at(payload.logic9_plane_words(3U), word), chunk);
+        } else {
+            const auto m = kernel_word::mask(chunk);
+            element = { { at(payload.aval_words(), word) & m, at(payload.bval_words(), word) & m },
+                0U, 0U };
+        }
+        container.data[word] = element.value.a;
+        container.data[container.capacity + word] = element.value.b;
+        container.data[2U * container.capacity + word] = element.unknown;
+        container.data[3U * container.capacity + word] = element.weak;
+    }
+    container.flags = payload.is_logic9() ? container.flags | dynamic_shaped_logic9_flag
+                                          : container.flags & ~dynamic_shaped_logic9_flag;
+}
+
+std::optional<std::uint64_t> shaped_plane_words(
+    const StaticKernelDynamicContainer& container, const std::uint64_t count) noexcept
+{
+    const auto width = std::max<std::uint64_t>(container.element_width, 1U);
+    if (count > maximum_container_storage_bytes * 8U / width) {
+        return std::nullopt;
+    }
+    return (count * width + 63U) / 64U;
+}
+
+void reserve_shaped(StaticKernelDynamicContainer& container, const std::uint64_t words)
+{
+    if (words <= container.capacity && container.data != nullptr) {
+        return;
+    }
+    const auto capacity = std::bit_ceil(std::max<std::uint64_t>(words, 1U));
+    if (capacity > std::numeric_limits<std::size_t>::max() / (4U * sizeof(std::uint64_t))) {
+        throw std::bad_alloc { };
+    }
+    auto* data = static_cast<std::uint64_t*>(
+        std::calloc(static_cast<std::size_t>(capacity) * 4U, sizeof(std::uint64_t)));
+    if (data == nullptr) {
+        throw std::bad_alloc { };
+    }
+    std::free(container.data);
+    container.data = data;
+    container.capacity = capacity;
+}
+
+void copy_shaped(StaticKernelDynamicContainer& target,
+    const StaticKernelDynamicContainer& source)
+{
+    if (&target == &source) {
+        return;
+    }
+    const auto words = (source.size * source.element_width + 63U) / 64U;
+    reserve_shaped(target, words);
+    for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
+        if (words != 0U) {
+            std::memcpy(target.data + plane * target.capacity,
+                source.data + plane * source.capacity,
+                static_cast<std::size_t>(words) * sizeof(std::uint64_t));
+        }
+    }
+    target.size = source.size;
+    target.left = source.left;
+    target.right = source.right;
+    constexpr auto shape_flags = dynamic_shaped_descending_flag | dynamic_shaped_logic9_flag
+        | dynamic_shaped_set_flag;
+    target.flags = (target.flags & ~shape_flags) | (source.flags & shape_flags);
+}
+
+namespace {
+
+[[nodiscard]] std::uint64_t plane_bits(const std::uint64_t* plane,
+    const std::uint64_t capacity, const std::uint64_t offset,
+    const std::uint32_t width) noexcept
+{
+    const auto word = offset / 64U;
+    const auto shift = static_cast<std::uint32_t>(offset % 64U);
+    auto bits = plane[word] >> shift;
+    if (shift != 0U && shift + width > 64U && word + 1U < capacity) {
+        bits |= plane[word + 1U] << (64U - shift);
+    }
+    return bits & kernel_word::mask(width);
+}
+
+void set_plane_field(std::uint64_t* plane, const std::uint64_t capacity,
+    const std::uint64_t offset, const std::uint32_t width, const std::uint64_t value) noexcept
+{
+    const auto word = offset / 64U;
+    const auto shift = static_cast<std::uint32_t>(offset % 64U);
+    const auto m = kernel_word::mask(width);
+    plane[word] = (plane[word] & ~(m << shift)) | ((value & m) << shift);
+    if (shift != 0U && shift + width > 64U && word + 1U < capacity) {
+        const auto high = 64U - shift;
+        const auto rest = kernel_word::mask(width - high);
+        plane[word + 1U] = (plane[word + 1U] & ~rest) | ((value >> high) & rest);
+    }
+}
+
+} // namespace
+
+kernel_word::UWord shaped_bits(const StaticKernelDynamicContainer& container,
+    const std::uint64_t offset, const std::uint32_t width) noexcept
+{
+    const auto capacity = container.capacity;
+    const auto* data = container.data;
+    return { { plane_bits(data, capacity, offset, width),
+                 plane_bits(data + capacity, capacity, offset, width) },
+        plane_bits(data + 2U * capacity, capacity, offset, width),
+        plane_bits(data + 3U * capacity, capacity, offset, width) };
+}
+
+void set_shaped_bits(StaticKernelDynamicContainer& container, const std::uint64_t offset,
+    const std::uint32_t width, const kernel_word::UWord& value) noexcept
+{
+    const auto capacity = container.capacity;
+    auto* data = container.data;
+    set_plane_field(data, capacity, offset, width, value.value.a);
+    set_plane_field(data + capacity, capacity, offset, width, value.value.b);
+    set_plane_field(data + 2U * capacity, capacity, offset, width, value.unknown);
+    set_plane_field(data + 3U * capacity, capacity, offset, width, value.weak);
 }
 
 DynamicHeaders::~DynamicHeaders()

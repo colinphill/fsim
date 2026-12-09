@@ -649,6 +649,9 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             case KOp::vital_memory:
             case KOp::host_attribute:
             case KOp::vhdl_assert:
+            // An element or packed value of a nine-valued array (REPLAN R7
+            // S1).
+            case KOp::shaped:
                 source = true;
                 break;
             // E2 F7: the nine-valued reduction gives 'U' for an element of
@@ -746,6 +749,7 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
         case KOp::vital_memory:
         case KOp::host_attribute:
         case KOp::vhdl_assert:
+        case KOp::shaped:
         // E2 K2: the helper reads and writes registers with their masks, as
         // a generic instruction does.
         case KOp::file:
