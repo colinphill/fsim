@@ -11,7 +11,7 @@ endforeach()
 set(FSIM_ROOT_NAME fsim-v3-required-set-fixture)
 set(FSIM_ARCHIVE_ROOT "${FSIM_FIXTURE_DIR}/archive/${FSIM_ROOT_NAME}")
 foreach(FSIM_DIRECTORY IN ITEMS
-    bin include/fsim include/fsim/diagnostic include/fsim/semantic
+    bin include/fsim include/fsim/runtime
     lib/pkgconfig share/doc/fsim/third-party/sqlite-3.53.4 extra)
   file(MAKE_DIRECTORY "${FSIM_ARCHIVE_ROOT}/${FSIM_DIRECTORY}")
 endforeach()
@@ -61,12 +61,10 @@ file(CHMOD "${FSIM_PATH}" PERMISSIONS
   OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
   WORLD_READ WORLD_EXECUTE)
 file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/api.h" "fixture\n")
-file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/diagnostic/diagnostic.hpp"
+file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/runtime/simir_driver_inventory.hpp"
   "fixture\n")
-file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/semantic/hierarchy_path.hpp"
-  "fixture\n")
-file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/semantic/model.hpp"
-  "fixture\n")
+file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/systemc.hpp" "fixture\n")
+file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/systemc_abi.h" "fixture\n")
 file(WRITE "${FSIM_ARCHIVE_ROOT}/include/fsim/version.hpp" "fixture\n")
 file(WRITE "${FSIM_ARCHIVE_ROOT}/lib/pkgconfig/fsim.pc"
   "Version: 2026.0\nLibs: -L\${libdir} -lfsim_api\n")
