@@ -3381,8 +3381,20 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                     callee.dynamic_containers[id] = defaults[id];
                     continue;
                 }
-                static_kernel_detail::assign_dynamic_value(
-                    dynamic_headers_[container.dynamic_header], *defaults[id]);
+                auto& header = dynamic_headers_[container.dynamic_header];
+                if ((header.flags & dynamic_shaped_flag) != 0U) {
+                    static_kernel_detail::copy_shaped(header,
+                        default_header(held, *defaults[id]));
+                    continue;
+                }
+                // (Other layouts hold part of their type in the header:
+                // an aggregate's leaf count, a sparse array's planes.)
+                if (static_kernel_detail::element_layout(header)) {
+                    static_kernel_detail::copy_elements(header,
+                        default_header(held, *defaults[id]));
+                    continue;
+                }
+                static_kernel_detail::assign_dynamic_value(header, *defaults[id]);
             }
         }
     }
@@ -3625,6 +3637,59 @@ void Interpreter::Impl::StaticKernel::store_activation_results(
     }
 }
 
+void Interpreter::Impl::StaticKernel::verify_container_copy(const Member& member,
+    const ContainerRegisterId id, const std::uint32_t target,
+    const ContainerValue& expected)
+{
+    // Shape and elements: the value may carry the actual's type, the
+    // register its formal's (store_container_result).
+    const auto held = static_kernel_detail::dynamic_value(
+        dynamic_headers_[containers_[target].dynamic_header], containers_[target].type);
+    ++verified_container_copies_;
+    if (held.shape == expected.shape && held.elements == expected.elements
+        && held.string_elements == expected.string_elements && held.keys == expected.keys) {
+        return;
+    }
+    std::string difference = std::to_string(held.elements.size()) + " elements held, "
+        + std::to_string(expected.elements.size()) + " expected";
+    for (std::size_t element = 0U;
+         element < held.elements.size() && element < expected.elements.size(); ++element) {
+        if (!(held.elements[element] == expected.elements[element])) {
+            difference += "; element " + std::to_string(element) + " held "
+                + held.elements[element].to_msb_string() + " expected "
+                + expected.elements[element].to_msb_string();
+            break;
+        }
+    }
+    throw std::runtime_error("FSIM_KERNEL_VERIFY: the kernel's copy into container register "
+        + std::to_string(id) + " of member " + std::to_string(&member - members_.data())
+        + " differs from the reference's (" + difference + ")");
+}
+
+const StaticKernelDynamicContainer& Interpreter::Impl::StaticKernel::default_header(
+    const std::uint32_t container, const ContainerValue& value)
+{
+    // (A program register's default never changes: built once, from a
+    // copy of the container's header without its storage; a shaped or
+    // element-layout header, whose size is content.)
+    if (container_default_header_.size() <= container) {
+        container_default_header_.resize(containers_.size() > container
+                ? containers_.size() : container + 1U, no_container);
+    }
+    auto& index = container_default_header_[container];
+    if (index == no_container) {
+        auto header = dynamic_headers_[containers_[container].dynamic_header];
+        header.data = nullptr;
+        header.keys = nullptr;
+        header.capacity = 0U;
+        header.size = 0U;
+        header.head = 0U;
+        index = default_headers_.add(header);
+        static_kernel_detail::assign_dynamic_value(default_headers_[index], value);
+    }
+    return default_headers_[index];
+}
+
 std::uint32_t Interpreter::Impl::StaticKernel::native_held_container(
     const Member& member, const ContainerRegisterId id) const
 {
@@ -3651,18 +3716,35 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
         // (Registers of one type: subprogram_shared_containers_.)
         if (target != no_container
             && (source.flags & dynamic_shaped_flag) != 0U) {
+            // FSIM_KERNEL_VERIFY: the copy holds what the reference's copy
+            // of the source's value would (the replay takes the stored
+            // results as recorded, so the copy itself is checked here).
+            std::optional<ContainerValue> expected;
+            if (verify_) {
+                expected = static_kernel_detail::dynamic_value(source, containers_[header].type);
+            }
             static_kernel_detail::copy_shaped(
                 dynamic_headers_[containers_[target].dynamic_header], source);
+            profile_container_stores_[0] += profile_ ? 1U : 0U;
+            if (expected) {
+                verify_container_copy(member, id, target, *expected);
+            }
             return;
         }
         value = std::make_shared<ContainerValue>(
             static_kernel_detail::dynamic_value(source, containers_[header].type));
+        profile_container_stores_[1] += profile_ ? 1U : 0U;
     }
     if (target != no_container) {
         static_kernel_detail::assign_dynamic_value(
             dynamic_headers_[containers_[target].dynamic_header], *value);
+        profile_container_stores_[2] += profile_ ? 1U : 0U;
+        if (verify_) {
+            verify_container_copy(member, id, target, *value);
+        }
         return;
     }
+    profile_container_stores_[3] += profile_ && header == no_container ? 1U : 0U;
     if (member.dynamic_containers.size() <= id) {
         member.dynamic_containers.resize(id + 1U);
     }

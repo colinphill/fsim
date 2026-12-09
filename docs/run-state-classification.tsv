@@ -972,7 +972,11 @@ kernel.impl	profile_container_slot_activations_	Prof	profile counters
 kernel.impl	profile_window_activations_	Prof	profile counters
 kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
+kernel.impl	profile_container_loans_	Prof	FSIM_PROFILE_KERNEL counter (HeldContainerLoan)
+kernel.impl	profile_loaned_containers_	Prof	FSIM_PROFILE_KERNEL counter (HeldContainerLoan)
+kernel.impl	profile_container_stores_	Prof	FSIM_PROFILE_KERNEL counter (store_container_result paths)
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
+kernel.impl	verified_container_copies_	Prof	FSIM_KERNEL_VERIFY counter (verify_container_copy)
 kernel.impl	verify_sample_	Cfg	FSIM_KERNEL_VERIFY_SAMPLE: configuration read at construction
 kernel.impl	verify_activation_counts_	Prof	FSIM_KERNEL_VERIFY_SAMPLE: per-member thread activation counter (sampling decision only)
 kernel.impl	verify_sampled_out_	Prof	FSIM_KERNEL_VERIFY_SAMPLE counter
@@ -1009,6 +1013,8 @@ kernel.impl	mirror_of_signal_	D	derived from the artifact or rebuilt after resto
 kernel.impl	containers_	P	kernel dynamic state (S5)
 kernel.impl	container_info_	D	derived from the artifact or rebuilt after restore
 kernel.impl	dynamic_headers_	P	kernel dynamic state: the elements of the members' queues and dynamic arrays (KOp::dyn), saved as reference values
+kernel.impl	default_headers_	D	a kernel container's default value as a header (default_header): a function of the program's defaults, built on first use
+kernel.impl	container_default_header_	D	index of default_headers_ per kernel container (default_header)
 kernel.impl	sva_blocks_	D	block bases the monitors publish; rebound lazily after a restore (reset_sva_blocks)
 kernel.impl	sva_member_base_	D	derived from the artifact or rebuilt after restore
 kernel.impl	sva_control_base_	D	derived from the artifact or rebuilt after restore (plan_sva_table)

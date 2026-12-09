@@ -176,6 +176,16 @@ void reshape_dynamic(StaticKernelDynamicContainer& target,
 void assign_dynamic_value(StaticKernelDynamicContainer& container,
     const ContainerValue& value);
 
+/// A plain element layout: an array or a queue (no associative, sparse,
+/// dense, text, aggregate or shaped layout), whose size is its content.
+[[nodiscard]] bool element_layout(const StaticKernelDynamicContainer& container) noexcept;
+/// Copies a plain element-layout container's elements (an array or a
+/// queue: no associative, sparse, dense, text, aggregate or shaped layout)
+/// and size from `source`, a header of the same element width, into
+/// `target`; false (nothing changed) for another layout.
+bool copy_elements(StaticKernelDynamicContainer& target,
+    const StaticKernelDynamicContainer& source);
+
 /// A shaped container's payload (it has a shape): its elements as the
 /// reference's single PackedLogic4 holds them, nine-valued when its payload
 /// is (dynamic_shaped_logic9_flag).

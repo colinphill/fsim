@@ -1150,6 +1150,7 @@ ContainerValue dynamic_value(const StaticKernelDynamicContainer& container,
     return value;
 }
 
+
 void assign_dynamic_value(StaticKernelDynamicContainer& container,
     const ContainerValue& value)
 {
@@ -1398,6 +1399,42 @@ void reserve_shaped(StaticKernelDynamicContainer& container, const std::uint64_t
     std::free(container.data);
     container.data = data;
     container.capacity = capacity;
+}
+
+bool element_layout(const StaticKernelDynamicContainer& container) noexcept
+{
+    constexpr auto layout_flags = dynamic_associative_flag | dynamic_sparse_flag
+        | dynamic_dense_flag | dynamic_text_flag | dynamic_text_keys_flag
+        | dynamic_aggregate_flag | dynamic_shaped_flag;
+    return (container.flags & layout_flags) == 0U;
+}
+
+bool copy_elements(StaticKernelDynamicContainer& target,
+    const StaticKernelDynamicContainer& source)
+{
+    if (!element_layout(target) || !element_layout(source)
+        || target.element_width != source.element_width) {
+        return false;
+    }
+    if (&target == &source) {
+        return true;
+    }
+    target.head = 0U;
+    target.size = 0U;
+    ensure_capacity(target, source.size);
+    // The source's ring in at most two runs (dynamic_element).
+    const auto first = source.size == 0U ? 0U
+        : std::min(source.size, source.capacity - (source.head & (source.capacity - 1U)));
+    if (first != 0U) {
+        std::memcpy(target.data, source.data + 2U * (source.head & (source.capacity - 1U)),
+            static_cast<std::size_t>(2U * first) * sizeof(std::uint64_t));
+    }
+    if (source.size > first) {
+        std::memcpy(target.data + 2U * first, source.data,
+            static_cast<std::size_t>(2U * (source.size - first)) * sizeof(std::uint64_t));
+    }
+    target.size = source.size;
+    return true;
 }
 
 void copy_shaped(StaticKernelDynamicContainer& target,

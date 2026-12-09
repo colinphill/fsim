@@ -2958,11 +2958,17 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << " window_activations=" << profile_window_activations_ << '\n';
     std::cerr << "fsim-kernel: deopts=" << profile_deopts_
               << " generic_runs=" << profile_generic_runs_
+              << " container_loans=" << profile_container_loans_
+              << " loaned_containers=" << profile_loaned_containers_
+              << " container_stores=" << profile_container_stores_[0] << '/'
+              << profile_container_stores_[1] << '/' << profile_container_stores_[2] << '/'
+              << profile_container_stores_[3]
               << " fused_group_runs=" << profile_fused_runs_ << '\n';
     if (verify_) {
         std::cerr << "fsim-kernel: verified_thread_runs=" << verified_thread_runs_
                   << " verified_member_runs=" << verified_member_runs_
-                  << " sampled_out_thread_runs=" << verify_sampled_out_ << '\n';
+                  << " sampled_out_thread_runs=" << verify_sampled_out_
+                  << " verified_container_copies=" << verified_container_copies_ << '\n';
         for (const auto& [reason, count] : verify_skipped_members_) {
             std::cerr << "fsim-kernel: verify_skipped reason=" << reason
                       << " members=" << count << '\n';

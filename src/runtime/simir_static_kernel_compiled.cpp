@@ -916,7 +916,12 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
     if (state.dynamic_containers.size() < state.container_registers.size()) {
         state.dynamic_containers.resize(state.container_registers.size());
     }
-    for (auto& [id, value] : kernel.native_container_values(state)) {
+    auto values = kernel.native_container_values(state);
+    if (kernel.profile_) {
+        ++kernel.profile_container_loans_;
+        kernel.profile_loaned_containers_ += values.size();
+    }
+    for (auto& [id, value] : values) {
         state.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
     }
 }

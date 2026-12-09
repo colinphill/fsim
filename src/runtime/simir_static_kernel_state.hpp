@@ -5162,10 +5162,25 @@ private:
     std::uint64_t profile_operation_tier_runs_ { };
     std::uint64_t profile_operation_tier_steps_ { };
     std::uint64_t profile_generic_runs_ { };
+    /// HeldContainerLoan: loans made and the held containers they lent (each
+    /// converted to the reference format and back).
+    std::uint64_t profile_container_loans_ { };
+    std::uint64_t profile_loaned_containers_ { };
+    /// store_container_result by path: kernel header into a kernel header
+    /// (copy_shaped), kernel header into a reference value (dynamic_value),
+    /// reference value into a kernel header (assign_dynamic_value), value
+    /// into value.
+    std::array<std::uint64_t, 4U> profile_container_stores_ { };
     /// FSIM_KERNEL_VERIFY: thread activations replayed on the reference.
     std::uint64_t verified_thread_runs_ { };
     /// FSIM_KERNEL_VERIFY: member activations replayed on the reference.
     std::uint64_t verified_member_runs_ { };
+    /// FSIM_KERNEL_VERIFY: container copies between subprogram activations
+    /// (store_container_result) checked against the reference's conversion
+    /// (verify_container_copy).
+    std::uint64_t verified_container_copies_ { };
+    void verify_container_copy(const Member& member, ContainerRegisterId id,
+        std::uint32_t target, const ContainerValue& expected);
     /// FSIM_KERNEL_VERIFY_SAMPLE=N (with FSIM_KERNEL_VERIFY): a member's
     /// first N thread activations are replayed, then every
     /// verify_sample_period th; 0 replays all (verify_thread_sampled).
@@ -5410,6 +5425,15 @@ private:
     std::vector<std::uint32_t> container_elements_;
     /// The headers of the containers of storage dynamic (KOp::dyn).
     static_kernel_detail::DynamicHeaders dynamic_headers_;
+    /// A kernel container's default as a header of its own (per containers_
+    /// index, default_header): a subprogram activation starts its local
+    /// containers by copying it (copy_shaped, copy_elements) instead of
+    /// converting the default value on every call (IEEE 1076-2008 14.6:
+    /// the variables are initialized by each call).
+    static_kernel_detail::DynamicHeaders default_headers_;
+    std::vector<std::uint32_t> container_default_header_;
+    [[nodiscard]] const StaticKernelDynamicContainer& default_header(
+        std::uint32_t container, const ContainerValue& value);
     /// The concurrent assertion tables (StaticKernelSvaTable), null in a
     /// kernel without a compiled directive. The monitors publish their
     /// block bases into *sva_blocks_ while it lives (sva::BlockSlot).
