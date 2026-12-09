@@ -8507,9 +8507,17 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         VerifyShadow* const saved;
         ~ShadowReset() { pointer = saved; }
     } const shadow_reset { shadow_, shadow_ };
-    if (verify_ && !member.generic_mode
-        && verify_thread_skip_reason(member_index) == nullptr
-        && verify_thread_sampled(member_index)) {
+    const bool verify_candidate = verify_ && !member.generic_mode
+        && verify_thread_skip_reason(member_index) == nullptr;
+    const bool verify_this = verify_candidate && verify_thread_sampled(member_index);
+    if (verify_candidate && !verify_this) {
+        // A sampled-out activation runs unrecorded: inside another member's
+        // verified run (a subprogram activation it invokes) its operations
+        // are its own, never the outer run's records (shadow_ comes back at
+        // shadow_reset), as a verified one records into its own shadow.
+        shadow_ = nullptr;
+    }
+    if (verify_this) {
         verify_before.emplace();
         verify_before->registers = body.registers;
         verify_before->containers = native_container_values(member);
