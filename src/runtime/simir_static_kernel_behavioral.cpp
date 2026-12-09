@@ -3415,6 +3415,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 if (id < copied_in.size() && copied_in[id] != 0U) {
                     continue;
                 }
+                // (A register that only binds a design object has no
+                // default: its binding gives it its value.)
+                if (!defaults[id]) {
+                    continue;
+                }
                 if (callee.generic_container(reg)
                     || id >= callee.container_registers.size()
                     || callee.container_registers[id] == no_container) {
