@@ -1294,7 +1294,13 @@ void Interpreter::Impl::StaticKernel::compile_members()
             const auto specialize_start = std::chrono::steady_clock::now();
             auto& member = members_[index];
             const auto original_size = static_cast<std::uint32_t>(member.operations().size());
+            // (A specialized program's member shares its invoking
+            // process's id and is specialized here every time.)
+            const bool program_copy = member.program_specialization != no_slot;
             auto* restored = [&]() -> StaticKernelSpecialization* {
+                if (program_copy) {
+                    return nullptr;
+                }
                 const auto found = restored_by_process.find(member.process);
                 return found != restored_by_process.end()
                         && found->second->original_size == original_size
@@ -1328,7 +1334,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 specialized_size_[index] = original_size;
                 member.body_identity = nullptr;
             }
-            if (recorded_specializations_) {
+            if (recorded_specializations_ && !program_copy) {
                 auto& entry = recorded_specializations_->members.emplace_back();
                 entry.process = member.process;
                 entry.original_size = original_size;

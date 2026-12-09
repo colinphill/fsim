@@ -14,6 +14,7 @@
 #include "simir_static_kernel_state.hpp"
 
 #include "fsim/runtime/output_format.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/runtime/scheduler.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/string_methods.hpp"
@@ -29,6 +30,8 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <map>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -2623,6 +2626,291 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         }
         widths.resize(kept);
     }
+    add_program_specializations(keep_names);
+}
+
+void Interpreter::Impl::StaticKernel::add_program_specializations(const bool keep_names)
+{
+    // REPLAN R7 S7: a shared VHDL function program runs one generic body,
+    // so a loop bounded by a constant argument (rs_thru_tb's gf_mult_school
+    // of M = 8, POLY = 16#11D#, from 540 instances) neither unrolls nor
+    // folds as an instance's own process body does (specialize_member).
+    // The invocations whose packed in copies are constants in the invoking
+    // body are grouped by those constants; each group activates a copy of
+    // the program's member that specialize_member specializes on them (the
+    // program itself stays one generic body: Q-BF-05/06). The others, and
+    // every reference-evaluated invocation, run the program's own member.
+    // FSIM_STATIC_KERNEL_PROGRAM_SPECIALIZE=0: none.
+    static const bool enabled = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_SPECIALIZE");
+        return text == nullptr || std::string_view { text } != "0";
+    }();
+    const auto count = subprogram_members_.size();
+    if (!enabled || count == 0U) {
+        return;
+    }
+    // A program that loops (a backward edge: something to unroll), never
+    // suspends, invokes nothing, drives nothing and binds no signals per
+    // activation; its first operation calls its body, which returns to its
+    // ReturnSubprogram (the activation's end).
+    std::vector<std::uint32_t> stop_of(count, no_slot);
+    for (SubprogramId id = 0U; id < count; ++id) {
+        const auto base = subprogram_members_[id];
+        if (base == no_slot || subprogram_drives_[id] != 0U
+            || subprogram_suspends_[id] != 0U) {
+            continue;
+        }
+        const auto& member = members_[base];
+        const auto& operations = member.operations();
+        if (!member.vhdl || !member.contextual_representatives.empty()
+            || member.binds_windows || operations.empty()) {
+            continue;
+        }
+        const auto* call = operation_get_if<Call>(&operations[0]);
+        if (call == nullptr || call->return_target >= operations.size()
+            || !operation_holds<ReturnSubprogram>(operations[call->return_target])) {
+            continue;
+        }
+        bool loops = false;
+        bool leaf = true;
+        for (std::uint32_t at = 0U; at < operations.size() && leaf; ++at) {
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, Jump>) {
+                    loops = loops || op.target <= at;
+                } else if constexpr (std::is_same_v<T, Branch>) {
+                    loops = loops || op.when_true <= at || op.when_false <= at;
+                } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                    leaf = false;
+                }
+            }, operations[at]);
+        }
+        if (loops && leaf) {
+            stop_of[id] = call->return_target;
+        }
+    }
+    const auto kind_of = [](const Member& member, const RegisterId reg) {
+        return reg < member.register_kinds.size() ? member.register_kinds[reg]
+                                                  : ValueKind::logic4;
+    };
+    // The value register `reg` holds at operation `at` of `member`, when the
+    // straight-line operations before it in its block load a constant into
+    // it (through copies).
+    std::vector<std::uint8_t> leader;
+    std::vector<WrittenRegister> written;
+    const auto constant_at = [&](const Member& member, std::uint32_t at,
+                                 RegisterId reg) -> std::optional<PackedLogic4> {
+        const auto& operations = member.operations();
+        while (at > 0U && leader[at] == 0U) {
+            --at;
+            const auto& operation = operations[at];
+            // (Its block's operations reach `at` in order; one that runs
+            // other code, which may write the register, ends the search.)
+            const bool runs_other = visit_operation([](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                return std::is_same_v<T, Call> || std::is_same_v<T, Return>
+                    || std::is_same_v<T, InvokeSubprogram>
+                    || std::is_same_v<T, ReturnSubprogram> || std::is_same_v<T, Fork>
+                    || std::is_same_v<T, ForkEnd>;
+            }, operation);
+            if (runs_other) {
+                return std::nullopt;
+            }
+            static_kernel_compiled_detail::operation_written_registers(operation, written);
+            if (std::ranges::none_of(written, [&](const WrittenRegister& entry) {
+                    return entry.reg == reg;
+                })) {
+                continue;
+            }
+            if (const auto* load = operation_get_if<LoadConstant>(&operation);
+                load != nullptr && load->destination == reg) {
+                return load->value;
+            }
+            const auto* copy = operation_get_if<CopyRegister>(&operation);
+            if (copy == nullptr || copy->destination != reg
+                || kind_of(member, copy->source) != kind_of(member, reg)) {
+                return std::nullopt;
+            }
+            reg = copy->source;
+        }
+        return std::nullopt;
+    };
+    // Kernel-plan trace: why invocations of an eligible program were not
+    // grouped.
+    std::size_t eligible_sites = 0U;
+    std::size_t no_constant = 0U;
+    std::size_t kind_differs = 0U;
+    std::size_t contextual = 0U;
+    struct Group {
+        SubprogramId id { };
+        ProgramSpecialization specialization;
+        std::vector<std::uint64_t> sites;
+    };
+    std::map<std::string, Group> groups;
+    const auto members = static_cast<std::uint32_t>(members_.size());
+    for (std::uint32_t index = 0U; index < members; ++index) {
+        const auto& caller = members_[index];
+        if (caller.subprogram != no_slot) {
+            continue;
+        }
+        const auto& operations = caller.operations();
+        bool invokes = false;
+        for (const auto& operation : operations) {
+            if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                invoke != nullptr && invoke->callee < count
+                && stop_of[invoke->callee] != no_slot) {
+                invokes = true;
+                break;
+            }
+        }
+        if (!invokes) {
+            continue;
+        }
+        // Block leaders: jump, branch and call targets, the activation's
+        // entries.
+        leader.assign(operations.size() + 1U, 0U);
+        leader[0] = 1U;
+        for (const auto entry : { caller.body_begin, caller.prologue_end }) {
+            if (entry < leader.size()) {
+                leader[entry] = 1U;
+            }
+        }
+        for (std::uint32_t at = 0U; at < operations.size(); ++at) {
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                const auto mark = [&](const std::uint32_t target) {
+                    if (target < leader.size()) {
+                        leader[target] = 1U;
+                    }
+                };
+                if constexpr (std::is_same_v<T, Jump>) {
+                    mark(op.target);
+                } else if constexpr (std::is_same_v<T, Branch>) {
+                    mark(op.when_true);
+                    mark(op.when_false);
+                } else if constexpr (std::is_same_v<T, Call>) {
+                    mark(op.target);
+                    mark(op.return_target);
+                }
+            }, operations[at]);
+        }
+        for (std::uint32_t at = 0U; at < operations.size(); ++at) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operations[at]);
+            if (invoke == nullptr || invoke->callee >= count
+                || stop_of[invoke->callee] == no_slot) {
+                continue;
+            }
+            ++eligible_sites;
+            if (!invoke->signals.empty()) {
+                ++contextual;
+                continue;
+            }
+            const auto& callee = members_[subprogram_members_[invoke->callee]];
+            std::vector<std::pair<RegisterId, PackedLogic4>> constants;
+            std::vector<RegisterId> outs;
+            bool clean = true;
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind != SubprogramRegisterKind::packed) {
+                    continue;
+                }
+                if (copy.out) {
+                    outs.push_back(copy.callee);
+                    continue;
+                }
+                if (std::ranges::any_of(constants, [&](const auto& known) {
+                        return known.first == copy.callee;
+                    })) {
+                    // (Two copies into one register: not specialized.)
+                    clean = false;
+                    break;
+                }
+                if (copy.callee >= callee.registers.size()
+                    || kind_of(caller, copy.caller) != kind_of(callee, copy.callee)) {
+                    ++kind_differs;
+                    continue;
+                }
+                auto value = constant_at(caller, at, copy.caller);
+                if (value && (copy.width == 0U || value->width() == copy.width)) {
+                    constants.emplace_back(copy.callee, std::move(*value));
+                }
+            }
+            if (!clean || constants.empty()) {
+                no_constant += constants.empty() ? 1U : 0U;
+                continue;
+            }
+            std::ranges::sort(constants, { },
+                &std::pair<RegisterId, PackedLogic4>::first);
+            std::string key = std::to_string(invoke->callee);
+            for (const auto& [reg, value] : constants) {
+                key += ' ' + std::to_string(reg) + '=' + value.to_msb_string();
+            }
+            auto& group = groups[key];
+            if (group.sites.empty()) {
+                group.id = invoke->callee;
+                group.specialization.stop = stop_of[invoke->callee];
+                group.specialization.constants = std::move(constants);
+                group.specialization.live_at_stop.assign(
+                    (callee.registers.size() + 63U) / 64U, 0U);
+            }
+            for (const auto reg : outs) {
+                if (reg < callee.registers.size()) {
+                    group.specialization.live_at_stop[reg / 64U]
+                        |= std::uint64_t { 1 } << (reg % 64U);
+                }
+            }
+            group.sites.push_back((std::uint64_t { index } << 32U) | at);
+        }
+    }
+    // At most this many specialized members per program, the groups with
+    // the most invocations first.
+    constexpr std::size_t per_program = 4U;
+    std::vector<Group*> ordered;
+    for (auto& [key, group] : groups) {
+        ordered.push_back(&group);
+    }
+    std::ranges::stable_sort(ordered, [](const Group* left, const Group* right) {
+        return left->id != right->id ? left->id < right->id
+                                     : left->sites.size() > right->sites.size();
+    });
+    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+        std::size_t programs = 0U;
+        for (const auto stop : stop_of) {
+            programs += stop != no_slot ? 1U : 0U;
+        }
+        std::ostringstream record;
+        record << "program-specialize: eligible_programs=" << programs
+               << " sites=" << eligible_sites << " groups=" << groups.size()
+               << " no_constant=" << no_constant << " kind_differs=" << kind_differs
+               << " contextual=" << contextual;
+        for (const auto* group : ordered) {
+            record << " [" << group->id << ": sites=" << group->sites.size()
+                   << " constants=" << group->specialization.constants.size() << ']';
+        }
+        support::trace(support::TraceChannel::kernel_plan, record.str());
+    }
+    std::size_t made = 0U;
+    for (std::size_t at = 0U; at < ordered.size(); ++at) {
+        made = at > 0U && ordered[at - 1U]->id == ordered[at]->id ? made + 1U : 0U;
+        if (made >= per_program) {
+            continue;
+        }
+        auto& group = *ordered[at];
+        const auto base = subprogram_members_[group.id];
+        Member clone = members_[base];
+        clone.program_specialization
+            = static_cast<std::uint32_t>(program_specializations_.size());
+        program_specializations_.push_back(std::move(group.specialization));
+        const auto index = static_cast<std::uint32_t>(members_.size());
+        if (keep_names) {
+            profile_names_.push_back(base < profile_names_.size()
+                    ? profile_names_[base] + " specialized"
+                    : std::string { "specialized program" });
+        }
+        members_.push_back(std::move(clone));
+        for (const auto site : group.sites) {
+            specialized_callees_[site] = index;
+        }
+    }
 }
 
 void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
@@ -3236,6 +3524,17 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 "invoked subprogram program has no member for the invoking process");
         }
         callee_index = found->second;
+    }
+    if (!specialized_callees_.empty()) {
+        // An invocation with constant arguments activates the program's
+        // member specialized on them (add_program_specializations), by its
+        // operation before the caller's own specialization.
+        const auto site = pc < caller.origin.size() ? caller.origin[pc] : pc;
+        if (const auto found = specialized_callees_.find(
+                (std::uint64_t { caller_index } << 32U) | site);
+            found != specialized_callees_.end()) {
+            callee_index = found->second;
+        }
     }
     auto& callee = members_[callee_index];
     const auto copy_failure = [&](const SubprogramCopy& copy) {

@@ -1312,9 +1312,21 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
 {
     auto& member = members_[member_index];
     const auto size = static_cast<std::uint32_t>(member.operations().size());
-    const auto entry = member.body_begin;
-    const auto stop = member.body_end;
-    if (!member.vhdl || member.kind == StaticKernelMemberKind::behavioral
+    // A shared program's member specialized on constant arguments
+    // (add_program_specializations, REPLAN R7 S7): an activation runs from
+    // operation 0 to the ReturnSubprogram, starting with the constants its
+    // in copies gave, and its out copies read their registers there.
+    const ProgramSpecialization* function_spec
+        = member.program_specialization < program_specializations_.size()
+        ? &program_specializations_[member.program_specialization] : nullptr;
+    const auto entry = function_spec != nullptr ? 0U : member.body_begin;
+    const auto stop = function_spec != nullptr ? function_spec->stop : member.body_end;
+    if (function_spec != nullptr) {
+        if (!member.vhdl || member.body_begin != 0U || stop >= size
+            || !operation_holds<ReturnSubprogram>(member.operations()[stop])) {
+            return false;
+        }
+    } else if (!member.vhdl || member.kind == StaticKernelMemberKind::behavioral
         || entry >= size || stop >= size
         || member.exit_alt != std::numeric_limits<std::uint32_t>::max()
         || !operation_holds<WaitSensitivity>(member.operations()[stop])) {
@@ -1377,6 +1389,13 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
                 apply_renames(member.operations().back(), recipe.renames[index]);
             }
         }
+        if (function_spec != nullptr) {
+            // Every activation of a specialized program enters the
+            // specialized body: its first operation (the call of the
+            // original body) jumps there. (It still starts at operation 0.)
+            member.operations()[0] = Jump { size };
+            return true;
+        }
         member.body_begin = size;
         return true;
     };
@@ -1405,8 +1424,10 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
             }
         }
     }
-    // A pinned member's recipe is its own.
-    if (member_index < member_pinned_.size() && member_pinned_[member_index] != 0U) {
+    // A pinned member's recipe is its own; so is a specialized program's
+    // (its constants are not the body's).
+    if ((member_index < member_pinned_.size() && member_pinned_[member_index] != 0U)
+        || function_spec != nullptr) {
         identity = nullptr;
     }
     if (!specialize_cache_) {
@@ -1517,7 +1538,14 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
     // Registers live across activations: only these must hold their values
     // when the activation ends.
     std::vector<std::uint64_t> live_at_entry;
-    {
+    if (function_spec != nullptr) {
+        // (Its registers are fresh at each activation: at its end only the
+        // out copies read any.)
+        live_at_entry = function_spec->live_at_stop;
+        if (live_at_entry.empty()) {
+            live_at_entry.assign(1U, 0U);
+        }
+    } else {
         std::vector<std::uint8_t> unreached(size, 0U);
         prune_operations(member_index, unreached, live_at_entry);
     }
@@ -1988,7 +2016,17 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
         }
     };
 
-    run_path(entry, SpecializeState { });
+    {
+        SpecializeState start;
+        if (function_spec != nullptr) {
+            // The in copies hold the constants in the registers.
+            for (const auto& [reg, value] : function_spec->constants) {
+                const auto hash = value_hash(value);
+                start.known.push_back(KnownRegister { reg, true, value, hash });
+            }
+        }
+        run_path(entry, std::move(start));
+    }
     while (!pending.empty() && !abandoned) {
         auto next = std::move(pending.back());
         pending.pop_back();

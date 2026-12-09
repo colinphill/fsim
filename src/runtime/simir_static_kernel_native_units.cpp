@@ -1884,6 +1884,12 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 is_program[program] = 1U;
             }
         }
+        // (A program specialized on constant arguments, R7 S7.)
+        for (const auto& [site, program] : specialized_callees_) {
+            if (program < members_.size()) {
+                is_program[program] = 1U;
+            }
+        }
         std::vector<std::vector<std::uint32_t>> callees(members_.size());
         Operation scratch;
         for (std::uint32_t index = 0U; index < members_.size(); ++index) {
@@ -1892,12 +1898,23 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 continue;
             }
             auto& list = callees[index];
-            const auto add = [&](const Operation& operation) {
+            const auto add = [&](const Operation& operation, const std::size_t at) {
                 const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
-                if (invoke != nullptr && invoke->callee < subprogram_members_.size()
-                    && subprogram_members_[invoke->callee] < members_.size()
-                    && subprogram_members_[invoke->callee] != index) {
-                    list.push_back(subprogram_members_[invoke->callee]);
+                if (invoke == nullptr || invoke->callee >= subprogram_members_.size()) {
+                    return;
+                }
+                auto callee = subprogram_members_[invoke->callee];
+                if (!specialized_callees_.empty()) {
+                    // (The member specialized on this invocation's constants.)
+                    const auto site = at < member.origin.size() ? member.origin[at] : at;
+                    if (const auto found = specialized_callees_.find(
+                            (std::uint64_t { index } << 32U) | site);
+                        found != specialized_callees_.end()) {
+                        callee = found->second;
+                    }
+                }
+                if (callee < members_.size() && callee != index) {
+                    list.push_back(callee);
                 }
             };
             if (member.operations_source != nullptr) {
@@ -1908,12 +1925,13 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                     = impl_.processes.program_view(member.process).operations();
                 for (std::size_t at = 0U; at < operations.size(); ++at) {
                     if (operation_holds<InvokeSubprogram>(operations[at])) {
-                        add(operations.expanded_ref(at, scratch));
+                        add(operations.expanded_ref(at, scratch), at);
                     }
                 }
             } else {
-                for (const auto& operation : member.operations()) {
-                    add(operation);
+                const auto& operations = member.operations();
+                for (std::size_t at = 0U; at < operations.size(); ++at) {
+                    add(operations[at], at);
                 }
             }
             std::ranges::sort(list);

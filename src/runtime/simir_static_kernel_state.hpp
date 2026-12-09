@@ -824,6 +824,9 @@ private:
         /// `process` names the invoking process meanwhile, whose reports
         /// and failures the program's are.
         std::uint32_t subprogram { static_kernel_detail::no_slot };
+        /// A program member specialized on constant arguments (REPLAN R7
+        /// S7): its program_specializations_ entry, else no_slot.
+        std::uint32_t program_specialization { static_kernel_detail::no_slot };
         /// Its program runs an activation (a recursive invocation keeps
         /// that activation's state aside).
         bool subprogram_active { };
@@ -1657,6 +1660,21 @@ private:
     {
         return id < subprogram_suspends_.size() && subprogram_suspends_[id] != 0U;
     }
+    /// A shared program's member specialized on the constant arguments of
+    /// some of its invocations (REPLAN R7 S7, machine code only: the
+    /// program stays one generic body): the operation its activation ends
+    /// at (the ReturnSubprogram), the constants its in copies give it
+    /// (sorted by register), and the registers its out copies read there.
+    struct ProgramSpecialization {
+        std::uint32_t stop { };
+        std::vector<std::pair<RegisterId, PackedLogic4>> constants;
+        std::vector<std::uint64_t> live_at_stop;
+    };
+    std::vector<ProgramSpecialization> program_specializations_;
+    /// The specialized member an invocation activates: by (invoking member
+    /// << 32 | the invocation's operation before specialization).
+    std::unordered_map<std::uint64_t, std::uint32_t> specialized_callees_;
+    void add_program_specializations(bool keep_names);
     /// A program member's activation state: its compiled register file and
     /// call stack, its reference registers, strings and containers.
     struct SubprogramActivationState {
