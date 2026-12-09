@@ -1504,6 +1504,18 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
         // operation's reads and writes below).
         if (shadow_ == nullptr && inst.y == 0U
             && member.kind == StaticKernelMemberKind::behavioral) {
+            if (profile_) {
+                // By the program invoked (instance indices dropped).
+                const auto callee = op.callee < subprogram_members_.size()
+                    ? subprogram_members_[op.callee] : no_slot;
+                std::string key = "invoke_compiled "
+                    + (callee < profile_names_.size() ? profile_names_[callee]
+                                                      : std::string { "(per process)" });
+                std::erase_if(key, [](const char c) {
+                    return std::isdigit(static_cast<unsigned char>(c)) != 0;
+                });
+                ++profile_generic_ops_[key];
+            }
             return invoke_compiled(body, registers, inst, member_index, op,
                 two_state_code);
         }
@@ -1511,6 +1523,15 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     if constexpr (std::is_same_v<T, VhdlShaped>) {
         if (const auto stop = shaped_element_read_in_place(
                 body, registers, inst, member_index, op, two_state_code)) {
+            if (profile_) {
+                std::string key = "shaped_in_place "
+                    + (member_index < profile_names_.size() ? profile_names_[member_index]
+                                                            : std::string { });
+                std::erase_if(key, [](const char c) {
+                    return std::isdigit(static_cast<unsigned char>(c)) != 0;
+                });
+                ++profile_generic_ops_[key];
+            }
             return *stop;
         }
     }

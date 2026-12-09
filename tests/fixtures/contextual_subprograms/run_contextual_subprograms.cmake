@@ -272,6 +272,13 @@ foreach(entry IN LISTS cases)
         ERROR_VARIABLE stderr)
       unset(ENV{FSIM_PROFILE_KERNEL})
       foreach(count IN LISTS kernel_counts)
+        # FSIM_TEST_BYTECODE_ONLY=1: the gate's bytecode lane holds every
+        # template on the bytecode tier (FSIM_STATIC_KERNEL_LAZY_RUNS), so
+        # no native unit compiles; every other check still runs.
+        if("$ENV{FSIM_TEST_BYTECODE_ONLY}" STREQUAL "1"
+           AND count MATCHES "^native_units=")
+          continue()
+        endif()
         string(FIND "${stdout}\n${stderr}" "${count}" found)
         if(NOT result EQUAL 0 OR found EQUAL -1)
           message(FATAL_ERROR

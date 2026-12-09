@@ -1605,6 +1605,9 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         const CompiledBody* body;
         /// VHDL bodies keep their constants (Logic9 and 'U' metadata).
         bool vhdl { };
+        /// The member a member unit runs (no_slot: a partition or fused
+        /// group).
+        std::uint32_t member { no_slot };
     };
     std::vector<Unit> units;
     for (auto& partition_state : partitions_) {
@@ -1612,7 +1615,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     }
     for (auto& member : members_) {
         if (member.compiled && member.partition == no_slot) {
-            units.push_back({ &member.native, &*member.compiled, member.vhdl });
+            units.push_back({ &member.native, &*member.compiled, member.vhdl,
+                static_cast<std::uint32_t>(&member - members_.data()) });
         }
     }
     const auto fused_begin = units.size();
@@ -1865,6 +1869,84 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         template_vhdl[template_of_unit[unit]] |= units[unit].vhdl ? 1U : 0U;
         if (unit < partitions_.size() || unit >= fused_begin) {
             template_partition[template_of_unit[unit]] = 1U;
+        }
+    }
+    // A shared subprogram program (gate BF P1) is one member that every
+    // process invoking it runs: its template weighs one unit per process
+    // reaching it (directly or through the programs between), as the
+    // per-process copies it replaces did, not its one member's. REPLAN R7
+    // S5 (12-09): rs mixed P1+b0 ran its gf_mult_school program, 540
+    // callers' work, on the fast tier, 48% of the simulation.
+    {
+        std::vector<std::uint8_t> is_program(members_.size(), 0U);
+        for (const auto program : subprogram_members_) {
+            if (program < members_.size()) {
+                is_program[program] = 1U;
+            }
+        }
+        std::vector<std::vector<std::uint32_t>> callees(members_.size());
+        Operation scratch;
+        for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+            const auto& member = members_[index];
+            if (!member.compiled) {
+                continue;
+            }
+            auto& list = callees[index];
+            const auto add = [&](const Operation& operation) {
+                const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                if (invoke != nullptr && invoke->callee < subprogram_members_.size()
+                    && subprogram_members_[invoke->callee] < members_.size()
+                    && subprogram_members_[invoke->callee] != index) {
+                    list.push_back(subprogram_members_[invoke->callee]);
+                }
+            };
+            if (member.operations_source != nullptr) {
+                // Not materialized (R6: a restored member reads them on first
+                // use): the process table's, an instance's invocation
+                // expanded only where its shared body invokes.
+                const auto& operations
+                    = impl_.processes.program_view(member.process).operations();
+                for (std::size_t at = 0U; at < operations.size(); ++at) {
+                    if (operation_holds<InvokeSubprogram>(operations[at])) {
+                        add(operations.expanded_ref(at, scratch));
+                    }
+                }
+            } else {
+                for (const auto& operation : member.operations()) {
+                    add(operation);
+                }
+            }
+            std::ranges::sort(list);
+            const auto duplicates = std::ranges::unique(list);
+            list.erase(duplicates.begin(), duplicates.end());
+        }
+        std::vector<std::size_t> invokers(members_.size(), 0U);
+        std::vector<std::uint32_t> reached(members_.size(), no_slot);
+        std::vector<std::uint32_t> pending;
+        for (std::uint32_t root = 0U; root < members_.size(); ++root) {
+            if (is_program[root] != 0U || callees[root].empty()) {
+                continue;
+            }
+            // Each program this process reaches counts it once (a
+            // recursive program's cycle ends at a reached one).
+            pending.assign(callees[root].begin(), callees[root].end());
+            while (!pending.empty()) {
+                const auto program = pending.back();
+                pending.pop_back();
+                if (reached[program] == root) {
+                    continue;
+                }
+                reached[program] = root;
+                ++invokers[program];
+                pending.insert(pending.end(), callees[program].begin(),
+                    callees[program].end());
+            }
+        }
+        for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
+            const auto member = units[unit].member;
+            if (member != no_slot && is_program[member] != 0U && invokers[member] > 1U) {
+                template_units[template_of_unit[unit]] += invokers[member] - 1U;
+            }
         }
     }
     std::vector<StaticKernelTemplate> templates;

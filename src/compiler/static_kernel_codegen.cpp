@@ -20,6 +20,8 @@
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/SectionMemoryManager.h>
+#include <llvm/Object/ObjectFile.h>
+#include <llvm/Object/SymbolSize.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/TargetParser/Host.h>
@@ -22957,10 +22959,10 @@ public:
     /// FSIM_STATIC_KERNEL_PERF_MAP (diagnostic): a perf map for the
     /// templates. Sizes are distances to the next template (capped), so perf
     /// can attribute samples.
-    static void write_perf_map(std::span<const StaticKernelTemplate> templates,
-        std::span<const StaticKernelNativeEntry> entries)
+    void write_perf_map(std::span<const StaticKernelTemplate> templates,
+        std::span<const StaticKernelNativeEntry> entries) const
     {
-        if (std::getenv("FSIM_STATIC_KERNEL_PERF_MAP") == nullptr) {
+        if (!perf_map_enabled()) {
             return;
         }
         std::vector<std::pair<std::uintptr_t, std::size_t>> ordered;
@@ -22976,7 +22978,14 @@ public:
                 + ".map" },
             std::ios::app);
         for (std::size_t index = 0U; index < ordered.size(); ++index) {
-            const auto size = index + 1U < ordered.size()
+            // The function's size in its object (REPLAN R7 S5, 12-09: a
+            // guessed 4096 for the last function of a module charged the next
+            // module's samples to it), else the distance to the next.
+            const auto exact = perf_entry_sizes_.find(
+                reinterpret_cast<const void*>(ordered[index].first));
+            const auto size = exact != perf_entry_sizes_.end() && exact->second != 0U
+                ? static_cast<std::uintptr_t>(exact->second)
+                : index + 1U < ordered.size()
                 ? std::min<std::uintptr_t>(
                       ordered[index + 1U].first - ordered[index].first, 65536U)
                 : 4096U;
@@ -23719,6 +23728,13 @@ private:
                 throw std::runtime_error(error_text(symbol.takeError()));
             }
             entries[index] = symbol->toPtr<StaticKernelNativeEntry>();
+            if (perf_map_enabled()) {
+                const auto size = perf_symbol_sizes_.find(symbol_name(keys[index]));
+                if (size != perf_symbol_sizes_.end()) {
+                    perf_entry_sizes_[reinterpret_cast<const void*>(entries[index])]
+                        = size->second;
+                }
+            }
             auto& known = known_[keys[index]];
             known.entry = entries[index];
             if (templates[index].two_state && templates[index].resume_points != nullptr) {
@@ -23801,8 +23817,21 @@ private:
                     std::move(built.module), std::move(built.context)))) {
                 throw std::runtime_error(error_text(std::move(error)));
             }
-            capture_.enabled = store;
+            capture_.enabled = store || perf_map_enabled();
             capture_.bytes.clear();
+            if (perf_map_enabled()) {
+                // The object compiles on the first lookup: its sizes are
+                // needed before bind_entries reads them.
+                if (auto compiled = jit.lookup(symbol_name(keys[group.front()]));
+                    !compiled) {
+                    // (bind_entries reports it.)
+                    llvm::consumeError(compiled.takeError());
+                }
+                if (!capture_.bytes.empty()) {
+                    note_symbol_sizes(llvm::MemoryBufferRef {
+                        capture_.bytes, "static-kernel" });
+                }
+            }
             bind_entries(jit, templates, keys, group, entries);
             capture_.enabled = false;
             if (store && !capture_.bytes.empty()) {
@@ -23860,6 +23889,9 @@ private:
                 if (store) {
                     bytes = std::string { objects[chunk]->getBuffer() };
                 }
+                if (perf_map_enabled()) {
+                    note_symbol_sizes(objects[chunk]->getMemBufferRef());
+                }
                 if (auto error = jit.addObjectFile(std::move(objects[chunk]))) {
                     throw std::runtime_error(error_text(std::move(error)));
                 }
@@ -23891,6 +23923,37 @@ private:
     [[nodiscard]] static std::string symbol_name(const std::string& key)
     {
         return "fsim_sk_" + key;
+    }
+
+    /// FSIM_STATIC_KERNEL_PERF_MAP (diagnostic).
+    [[nodiscard]] static bool perf_map_enabled()
+    {
+        static const bool enabled = std::getenv("FSIM_STATIC_KERNEL_PERF_MAP") != nullptr;
+        return enabled;
+    }
+
+    /// The perf map's function sizes: each symbol's size in a compiled
+    /// object, by name (bind_entries moves them to the entries).
+    void note_symbol_sizes(const llvm::MemoryBufferRef object)
+    {
+        auto file = llvm::object::ObjectFile::createObjectFile(object);
+        if (!file) {
+            llvm::consumeError(file.takeError());
+            return;
+        }
+        for (const auto& [symbol, size] : llvm::object::computeSymbolSizes(**file)) {
+            auto name = symbol.getName();
+            if (!name) {
+                llvm::consumeError(name.takeError());
+                continue;
+            }
+            // (A Mach-O symbol carries the C prefix.)
+            auto text = name->str();
+            if (!text.empty() && text.front() == '_' && text.rfind("_fsim_sk_", 0U) == 0U) {
+                text.erase(0U, 1U);
+            }
+            perf_symbol_sizes_[text] = size;
+        }
     }
 
     static void restore_resume_points(
@@ -24258,6 +24321,10 @@ private:
     std::string index_key_;
     std::unordered_set<std::string> loaded_objects_;
     ObjectCapture capture_;
+    /// FSIM_STATIC_KERNEL_PERF_MAP: compiled function sizes by symbol, and
+    /// by entry once bound.
+    std::unordered_map<std::string, std::uint64_t> perf_symbol_sizes_;
+    std::unordered_map<const void*, std::uint64_t> perf_entry_sizes_;
     std::vector<const llvm::orc::LLJIT*> helpers_defined_;
     std::unique_ptr<llvm::orc::LLJIT> jit_;
     std::unique_ptr<llvm::orc::LLJIT> hot_jit_;
