@@ -3849,20 +3849,29 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     const auto invoking_thread = caller_thread != no_slot ? caller_thread
         : running_thread_ != no_slot && threads_[running_thread_].member == caller_index
         ? running_thread_ : no_slot;
-    const auto thread = spawn_thread(callee_index, 0U, no_slot, no_slot);
-    // The activation is part of the invoking thread's step: no thread
-    // events of its own for the debugger.
-    threads_[thread].entered = true;
-    run_thread(thread);
+    // A program that ends only at its return runs in this frame (REPLAN R7
+    // S5b); another on a thread of its own.
+    auto thread = no_slot;
+    if (callee.compiled && direct_activation(callee_index)) {
+        thread = run_program_direct(callee_index);
+    } else {
+        thread = spawn_thread(callee_index, 0U, no_slot, no_slot);
+        // The activation is part of the invoking thread's step: no thread
+        // events of its own for the debugger.
+        threads_[thread].entered = true;
+        run_thread(thread);
+    }
     // The invoking thread's last statement is the program's last (the
     // reference runs it in the invoking process's state).
-    if (invoking_thread != no_slot && threads_[thread].last_point != no_slot) {
+    if (thread != no_slot && invoking_thread != no_slot
+        && threads_[thread].last_point != no_slot) {
         threads_[invoking_thread].last_point = threads_[thread].last_point;
         threads_[invoking_thread].last_point_member
             = threads_[thread].last_point_member != no_slot
             ? threads_[thread].last_point_member : callee_index;
     }
-    if (threads_[thread].alive && threads_[thread].member == callee_index) {
+    if (thread != no_slot && threads_[thread].alive
+        && threads_[thread].member == callee_index) {
         // The program suspended the invoking process (a wait, STOP: IEEE
         // 1076-2008 10.2, 16.5): its activation is parked on its thread
         // until the thread resumes (resume_parked_activation), and the
@@ -8843,7 +8852,8 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
     // FSIM_KERNEL_VERIFY: the activation's start, for its replay below, and
     // the shadow that records the compiled run's effects outside the slots.
     std::optional<VerifyThreadState> verify_before;
-    VerifyShadow verify_shadow;
+    // (Constructed for a verified run only.)
+    std::optional<VerifyShadow> verify_shadow;
     // A member that runs inside another member's verified run (a call
     // the replay makes) gives the outer run its shadow back.
     struct ShadowReset {
@@ -8902,42 +8912,9 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         verify_before->saved_arrays = member.saved_arrays;
         verify_before->saved_array_marks = member.saved_array_marks;
         verify_before->runtime_frames = member.frames;
-        shadow_ = &verify_shadow;
+        shadow_ = &verify_shadow.emplace();
     }
-    behavioral_entry_ = start;
-    behavioral_suspended_.reset();
-    behavioral_boundary_helper_ = nullptr;
-    if (member.native.entry == nullptr && member.native.lazy_template != no_slot) {
-        note_lazy_run(member.native.lazy_template);
-    }
-    try {
-        if (member.native.entry != nullptr) {
-            run_native(member.native, body, member_index);
-        } else {
-            executed_steps_ = 0U;
-            // The operation tier reads the time step and the arena through
-            // sva_table_ as generated code does (bind_write_marks refreshes
-            // it for a native frame): a thread resuming outside a batch
-            // step (a later region's hosted list) would read the step it
-            // was last refreshed at. Worker lanes only read it.
-            if (sva_table_used_ && worker_lane_ == nullptr) {
-                refresh_sva_table();
-            }
-            try {
-                execute_body(body, member_index);
-            } catch (const KernelDeopt&) {
-                if (member.native.lazy_template != no_slot) {
-                    note_lazy_work(member.native.lazy_template, executed_steps_);
-                }
-                throw;
-            }
-            if (member.native.lazy_template != no_slot) {
-                note_lazy_work(member.native.lazy_template, executed_steps_);
-            }
-        }
-    } catch (const KernelDeopt& deopt) {
-        scratch().pending_deopt = deopt;
-    }
+    run_behavioral_code(member_index, start);
     if (scratch().pending_deopt) {
         const auto deopt = *scratch().pending_deopt;
         scratch().pending_deopt.reset();
@@ -9011,6 +8988,119 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         members_[member_index].resident_thread = index;
     }
     return behavioral_suspended_;
+}
+
+void Interpreter::Impl::StaticKernel::run_behavioral_code(
+    const std::uint32_t member_index, const std::uint32_t start)
+{
+    auto& member = members_[member_index];
+    auto& body = *member.compiled;
+    behavioral_entry_ = start;
+    behavioral_suspended_.reset();
+    behavioral_boundary_helper_ = nullptr;
+    if (member.native.entry == nullptr && member.native.lazy_template != no_slot) {
+        note_lazy_run(member.native.lazy_template);
+    }
+    try {
+        if (member.native.entry != nullptr) {
+            run_native(member.native, body, member_index);
+        } else {
+            executed_steps_ = 0U;
+            // The operation tier reads the time step and the arena through
+            // sva_table_ as generated code does (bind_write_marks refreshes
+            // it for a native frame): a thread resuming outside a batch
+            // step (a later region's hosted list) would read the step it
+            // was last refreshed at. Worker lanes only read it.
+            if (sva_table_used_ && worker_lane_ == nullptr) {
+                refresh_sva_table();
+            }
+            try {
+                execute_body(body, member_index);
+            } catch (const KernelDeopt&) {
+                if (member.native.lazy_template != no_slot) {
+                    note_lazy_work(member.native.lazy_template, executed_steps_);
+                }
+                throw;
+            }
+            if (member.native.lazy_template != no_slot) {
+                note_lazy_work(member.native.lazy_template, executed_steps_);
+            }
+        }
+    } catch (const KernelDeopt& deopt) {
+        scratch().pending_deopt = deopt;
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t member_index)
+{
+    auto& member = members_[member_index];
+    if (member.direct_activation == 0U) {
+        // A VHDL program whose compiled code ends only at its return: no
+        // wait, halt or thread step returns to a thread runner (a failed
+        // run-time check deoptimizes), and it keeps no call stack or
+        // frames, which a thread would own (run_thread_body).
+        static const bool enabled = [] {
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_DIRECT_ACTIVATIONS");
+            return text == nullptr || std::string_view { text } != "0";
+        }();
+        bool direct = enabled && member.vhdl && member.subprogram != no_slot
+            && member.compiled && member.contextual_representatives.empty()
+            && !member.thread_contexts && member.compiled->call_stack_base == 0U
+            && member.compiled->frame_stack_base == 0U;
+        if (direct) {
+            const auto& operations = member.operations();
+            for (const auto& inst : member.compiled->code) {
+                if (inst.op == KOp::call || inst.op == KOp::ret || inst.op == KOp::step
+                    || inst.op == KOp::frame_push || inst.op == KOp::frame_pop
+                    || (inst.op == KOp::suspend
+                        && (inst.x >= operations.size()
+                            || !operation_holds<ReturnSubprogram>(operations[inst.x])))) {
+                    direct = false;
+                    break;
+                }
+            }
+        }
+        member.direct_activation = direct ? 1U : 2U;
+    }
+    // (Verification replays, debugger plans, traces and observers being
+    // attached take the thread runner.)
+    return member.direct_activation == 1U && !member.generic_mode && !verify_
+        && !debug_points_ && !trace_ && !observe_pending_;
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
+    const std::uint32_t member_index)
+{
+    auto& member = members_[member_index];
+    run_behavioral_code(member_index, 0U);
+    if (scratch().pending_deopt) {
+        // The activation continues on the reference evaluator, on a thread
+        // from the deoptimizing operation (as run_behavioral_compiled hands
+        // it to run_thread_body).
+        const auto deopt = *scratch().pending_deopt;
+        scratch().pending_deopt.reset();
+        ++interpreted_deopts_;
+        if (profile_) {
+            ++profile_deopts_;
+        }
+        sync_behavioral_registers(member_index, deopt.executed ? deopt.keep : no_slot);
+        member.generic_mode = true;
+        const auto thread = spawn_thread(member_index,
+            deopt.executed ? deopt.resume + 1U : deopt.resume, no_slot, no_slot);
+        threads_[thread].entered = true;
+        run_thread(thread);
+        return thread;
+    }
+    behavioral_boundary_helper_ = nullptr;
+    if (!behavioral_suspended_
+        || *behavioral_suspended_ >= member.operations().size()
+        || !operation_holds<ReturnSubprogram>(member.operations()[*behavioral_suspended_])) {
+        fail(member_index, behavioral_suspended_.value_or(0U),
+            "a directly run subprogram program stopped before its return");
+    }
+    // Its return (behavioral_boundary's ReturnSubprogram).
+    subprogram_returned_ = true;
+    return no_slot;
 }
 
 void Interpreter::Impl::StaticKernel::spill_resident_stack(

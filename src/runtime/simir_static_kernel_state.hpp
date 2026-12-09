@@ -830,6 +830,9 @@ private:
         /// Its program runs an activation (a recursive invocation keeps
         /// that activation's state aside).
         bool subprogram_active { };
+        /// A program member whose activations may run without a thread
+        /// (direct_activation): 0 not decided yet, 1 yes, 2 no.
+        std::uint8_t direct_activation { };
         /// A contextual program's member (REPLAN R3 step 4): its signal
         /// slots, each named in its operations by a representative design
         /// signal (contextual_representatives[k], the actual of one
@@ -4249,6 +4252,17 @@ private:
         std::uint32_t pc);
     [[nodiscard]] std::optional<std::uint32_t> run_behavioral_compiled(
         std::uint32_t thread, std::uint32_t start);
+    /// The compiled code (native, else kernel bytecode) of a behavioral
+    /// member from `start` to its next suspension; a deoptimization is left
+    /// in scratch().pending_deopt.
+    void run_behavioral_code(std::uint32_t member_index, std::uint32_t start);
+    /// Whether a program member's activations may run in the invoking
+    /// frame without a thread (run_program_direct, REPLAN R7 S5b).
+    [[nodiscard]] bool direct_activation(std::uint32_t member_index);
+    /// Runs an activation of program member `member_index` in this frame;
+    /// no_slot when it returned, else the thread that continues it on the
+    /// reference evaluator after a deoptimization.
+    [[nodiscard]] std::uint32_t run_program_direct(std::uint32_t member_index);
     /// FSIM_KERNEL_VERIFY for threads: the state a compiled activation (from
     /// a resume entry to the next suspension) starts from, so that the same
     /// activation can be replayed on the reference evaluator.
