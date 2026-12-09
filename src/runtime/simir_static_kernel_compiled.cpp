@@ -2591,22 +2591,29 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         }
     }
     std::vector<std::uint64_t> live_at_entry;
+    // The creates that take their filler from the skipped constant load
+    // before them (KOp::shaped shaped_fill_constant).
+    std::vector<std::uint8_t> constant_fills;
     if (vhdl && !behavioral) {
         if (member.body_identity != nullptr) {
             const std::tuple key { member.body_identity, member.body_begin,
                 member.body_end };
             if (const auto found = prune_cache_.find(key);
                 found != prune_cache_.end()) {
-                skip = found->second.first;
-                live_at_entry = found->second.second;
+                skip = found->second.skip;
+                live_at_entry = found->second.live_at_entry;
+                constant_fills = found->second.constant_fills;
             } else {
-                prune_operations(member_index, skip, live_at_entry);
-                prune_cache_.emplace(key, std::pair { skip, live_at_entry });
+                prune_operations(member_index, skip, live_at_entry, &constant_fills);
+                prune_cache_.emplace(key, PruneResult { skip, live_at_entry, constant_fills });
             }
         } else {
-            prune_operations(member_index, skip, live_at_entry);
+            prune_operations(member_index, skip, live_at_entry, &constant_fills);
         }
     }
+    const auto constant_fill = [&](const std::uint32_t pc) {
+        return pc < constant_fills.size() && constant_fills[pc] != 0U;
+    };
 
     // 1. Flow-insensitive register widths.
     constexpr auto polymorphic = std::numeric_limits<std::uint32_t>::max();
@@ -7354,6 +7361,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         {
             const auto& operation = member.operations()[pc];
             operation_registers(operation, operand_reads, operand_write);
+            if (constant_fill(pc)) {
+                // Its filler is the skipped load's constant (constant_fills).
+                std::erase(operand_reads, operation_get<VhdlShaped>(operation).value);
+            }
             bool generic = false;
             // Narrow selections may read a wide register directly.
             std::optional<RegisterId> wide_source;
@@ -7663,6 +7674,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if (write) {
                         reads.push_back(*write);
                     }
+                    // A create filled by the skipped constant load before it
+                    // reads no register for its filler (constant_fills).
+                    const bool fill = op.operation == VhdlShapedOperation::create
+                        && constant_fill(pc);
+                    if (fill) {
+                        std::erase(reads, op.value);
+                    }
                     const bool packed = op.operation == VhdlShapedOperation::to_packed
                         || op.operation == VhdlShapedOperation::to_result
                         || op.operation == VhdlShapedOperation::from_packed;
@@ -7720,7 +7738,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         } else {
                             fast = false;
                         }
-                        fast = fast && op.type.element_width == element && value_width == element;
+                        fast = fast && op.type.element_width == element
+                            && (fill || value_width == element);
                         break;
                     case VhdlShapedOperation::query:
                         fast = fast && op.dimension == 0U && value_width <= 64U;
@@ -7751,7 +7770,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         break;
                     }
                     if (fast) {
-                        inst.d = narrow(op.value);
+                        // A constant filler names no register (its load is
+                        // skipped; shaped_fill_constant).
+                        inst.d = fill ? 0U : narrow(op.value);
                         inst.width = static_cast<std::uint32_t>(element);
                         inst.flags |= static_kernel_detail::shaped_inline
                             | (nine_valued_kind(op.value) ? static_kernel_detail::shaped_value_logic9
@@ -7762,6 +7783,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.offset = 0U;
                         inst.imm_a = 0U;
                         inst.aux = 0U;
+                    }
+                    if (fill) {
+                        // The filler's planes (shaped_fill_plane); its load
+                        // is the deoptimization's resumption (shaped_resume).
+                        const auto& load = operation_get<LoadConstant>(
+                            member.operations()[pc - 1U]);
+                        const auto word = exact_uword(load.value);
+                        if (!word) {
+                            throw std::logic_error(
+                                "static kernel constant filler is not exact");
+                        }
+                        inst.flags |= static_kernel_detail::shaped_fill_constant;
+                        inst.imm_b = (word->value.a & 0xFFFFU)
+                            | (word->value.b & 0xFFFFU) << 16U
+                            | (word->unknown & 0xFFFFU) << 32U
+                            | (word->weak & 0xFFFFU) << 48U;
                     }
                 } else if constexpr (std::is_same_v<T, WaitSensitivity>
                     || std::is_same_v<T, Halt>) {
@@ -9504,7 +9541,11 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
     //    Extract.
     // Resolution, the logic operators, TO_X01 and TO_UX01 (outputs 0, 1, X,
     // U), copies, selects and shifts only derive weak elements from weak
-    // inputs, which are one of these sources.
+    // inputs, which are one of these sources. So do the operations on VHDL
+    // arrays with run-time index ranges (VhdlShaped): their elements come
+    // from registers, container values and other arrays, and their
+    // IEEE.NUMERIC_STD functions output 0, 1 or X from integer operands
+    // (TO_01's XMAP is itself a Logic9 operand).
     bool weak = weak_sources_;
     for (const auto& slot : slots_) {
         const auto rows = slot.planes == 4U ? 4U : 0U;
@@ -9587,6 +9628,7 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                 || std::is_same_v<T, ContainerRead>
                 || std::is_same_v<T, ContainerElementRead>
                 || std::is_same_v<T, ContainerAggregateRead>
+                || std::is_same_v<T, VhdlShaped>
                 // Integer and status results of string and file operations
                 // (a length, a character code, a comparison, an end-of-file
                 // flag, a handle) hold no weak element.

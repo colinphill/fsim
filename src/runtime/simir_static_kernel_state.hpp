@@ -2975,12 +2975,20 @@ private:
     /// flow and enters it from then on; false when not applicable.
     bool specialize_member(std::uint32_t member);
     void track_unknowns(CompiledBody& body, std::uint32_t member) const;
+    /// With `constant_fills`, also marks each VhdlShaped create that takes
+    /// its filler from the constant loaded just before it (that load is
+    /// then skipped; KOp::shaped shaped_fill_constant).
     void prune_operations(std::uint32_t member,
         std::vector<std::uint8_t>& skip,
-        std::vector<std::uint64_t>& live_at_entry) const;
+        std::vector<std::uint64_t>& live_at_entry,
+        std::vector<std::uint8_t>* constant_fills = nullptr) const;
+    struct PruneResult {
+        std::vector<std::uint8_t> skip;
+        std::vector<std::uint64_t> live_at_entry;
+        std::vector<std::uint8_t> constant_fills;
+    };
     /// prune_operations results by (body identity, body begin, body end).
-    std::map<std::tuple<const void*, std::uint32_t, std::uint32_t>,
-        std::pair<std::vector<std::uint8_t>, std::vector<std::uint64_t>>>
+    std::map<std::tuple<const void*, std::uint32_t, std::uint32_t>, PruneResult>
         prune_cache_;
     [[nodiscard]] std::optional<CompiledBody> compile(std::uint32_t member);
     [[nodiscard]] std::optional<CompiledBody> compile_family(std::uint32_t member);

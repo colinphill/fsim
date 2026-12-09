@@ -1735,11 +1735,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                         && templates_[index]->weak == 0U)
                     || (two_state_sv && template_vhdl[index] == 0U))
                 && templates_[index]->resume_entries.empty()
-                && !unknown_constant(*templates_[index])
-                // Kernel arrays hold 'U' and weak planes (KOp::shaped, full
-                // code only).
-                && std::ranges::none_of(templates_[index]->code,
-                    [](const KInst& inst) { return inst.op == KOp::shaped; }) });
+                && !unknown_constant(*templates_[index]) });
     }
     continuations_.assign(templates.size(), { });
     for (std::size_t index = 0U; index < templates.size(); ++index) {

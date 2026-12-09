@@ -365,7 +365,8 @@ bool Interpreter::Impl::StaticKernel::debug_register_defined(
 
 void Interpreter::Impl::StaticKernel::prune_operations(
     const std::uint32_t member_index, std::vector<std::uint8_t>& skip,
-    std::vector<std::uint64_t>& live_at_entry) const
+    std::vector<std::uint64_t>& live_at_entry,
+    std::vector<std::uint8_t>* const constant_fills) const
 {
     const auto& member = members_[member_index];
     const auto& operations = member.operations();
@@ -534,6 +535,47 @@ void Interpreter::Impl::StaticKernel::prune_operations(
             for (std::size_t word = 0U; word < words; ++word) {
                 live_at_entry[word] |= live_in[word];
             }
+        }
+    }
+    const auto live_after = [&](const std::uint32_t pc, const RegisterId reg) {
+        return std::ranges::any_of(succ[pc], [&](const std::uint32_t successor) {
+            return (live_in[successor * words + reg / 64U] >> (reg % 64U) & 1U) != 0U;
+        });
+    };
+    if (constant_fills != nullptr) {
+        // A variable without an initial value starts with its element
+        // type's leftmost value in every element (IEEE 1076-2019 6.4.2.4):
+        // a create filled by a constant ('U' for STD_ULOGIC) loaded just
+        // before it into a register no later operation reads takes the
+        // constant itself, and the load is left out (REPLAN R7 S1d). The
+        // body then holds no literal with X or 'U' bits (two-state code).
+        // The create is reached only from the load (a deoptimization
+        // resumes there).
+        constant_fills->assign(size, 0U);
+        std::vector<std::uint8_t> joined(size, 0U);
+        for (std::uint32_t pc = 0U; pc < size; ++pc) {
+            for (const auto successor : succ[pc]) {
+                if (successor != pc + 1U) {
+                    joined[successor] = 1U;
+                }
+            }
+        }
+        for (std::uint32_t pc = 1U; pc < size; ++pc) {
+            const auto* create = operation_get_if<VhdlShaped>(&operations[pc]);
+            const auto* load = operation_get_if<LoadConstant>(&operations[pc - 1U]);
+            if (create == nullptr || load == nullptr
+                || create->operation != VhdlShapedOperation::create
+                || reachable[pc] == 0U || reachable[pc - 1U] == 0U || joined[pc] != 0U
+                || pc == entry || pc - 1U == prologue_exit || pc == stop
+                || load->destination != create->value || load->destination >= registers
+                || std::ranges::find(create->operands, create->value) != create->operands.end()
+                || create->type.element_width == 0U || create->type.element_width > 16U
+                || load->value.width() != create->type.element_width
+                || !exact_uword(load->value) || live_after(pc, create->value)) {
+                continue;
+            }
+            (*constant_fills)[pc] = 1U;
+            skip[pc - 1U] = 1U;
         }
     }
     for (std::uint32_t pc = 0U; pc < size; ++pc) {

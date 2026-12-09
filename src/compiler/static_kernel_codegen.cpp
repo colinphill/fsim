@@ -10224,6 +10224,10 @@ private:
                             constant(0U)),
                 at);
         }
+        // Two-state code hands a result with X or 'U' bits over to the full
+        // code with its 'U' mask (store_register reads last_unknown_), so an
+        // element holding 'U' stays 'U' there, not X.
+        last_unknown_ = masked.unknown;
         store_register(reg, { masked.a, masked.b });
         set_unknown(reg, masked.unknown, masked.weak);
     }
@@ -10325,9 +10329,12 @@ private:
     {
         using runtime::simir::VhdlShapedAttribute;
         using runtime::simir::VhdlShapedOperation;
-        if (two_state_) {
-            throw std::logic_error("static kernel shaped operation in two-state code");
-        }
+        // Two-state code (REPLAN R7 S1d): registers are known, so a value
+        // written has no X, 'U' or weak bits; an element or payload read
+        // that has any hands the instruction to the full code
+        // (shaped_store's guards), and every check precedes the
+        // instruction's first container write, so the full code repeats
+        // it from the start.
         auto* header = dyn_header(inst.aux);
         if (inst.sub == detail::shaped_copy) {
             auto* type = llvm::FunctionType::get(i32_, { ptr_, i32_, ptr_, ptr_ }, false);
@@ -10448,21 +10455,30 @@ private:
             return;
         }
         case VhdlShapedOperation::create: {
+            // A constant filler (shaped_fill_constant): its load was left
+            // out, so a deoptimization resumes there (shaped_resume).
+            const bool constant_fill = (inst.flags & detail::shaped_fill_constant) != 0U;
+            const auto resume = constant_fill ? at - 1U : at;
             llvm::Value* l = nullptr;
             llvm::Value* r = nullptr;
             llvm::Value* down = nullptr;
             if ((inst.flags & detail::shaped_refill) != 0U) {
-                fail_unless(has_shape, at);
+                fail_unless(has_shape, resume);
                 l = left();
                 r = right();
                 down = descending;
             } else {
-                l = shaped_index(inst.offset, at);
-                r = shaped_index(static_cast<std::uint32_t>(inst.imm_a), at);
+                l = shaped_index(inst.offset, resume);
+                r = shaped_index(static_cast<std::uint32_t>(inst.imm_a), resume);
                 down = llvm::ConstantInt::getBool(context_,
                     (inst.flags & detail::shaped_down) != 0U);
             }
-            const auto filler = shaped_read(inst.d);
+            const auto filler = constant_fill
+                ? ShapedWord { constant(detail::shaped_fill_plane(inst, 0U)),
+                      constant(detail::shaped_fill_plane(inst, 1U)),
+                      constant(detail::shaped_fill_plane(inst, 2U)),
+                      constant(detail::shaped_fill_plane(inst, 3U)) }
+                : shaped_read(inst.d);
             auto* mode = builder_.CreateOr(builder_.CreateZExt(down, i64_),
                 builder_.CreateShl(builder_.CreateZExt(nine_valued(filler), i64_), constant(1U)));
             auto* type = llvm::FunctionType::get(i32_,

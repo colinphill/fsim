@@ -2357,7 +2357,7 @@ bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
         return false;
     }
     const auto& op = operation_get<VhdlShaped>(operation);
-    const auto deoptimize = [&] { throw KernelDeopt { inst.x, false }; };
+    const auto deoptimize = [&] { throw KernelDeopt { shaped_resume(inst), false }; };
     const auto tracked = [&](const std::uint32_t index) {
         return body.shadow_base != 0U && index < body.tracked.size()
             && body.tracked[index] != 0U;
@@ -2449,8 +2449,13 @@ bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
         const auto right = refill ? target.right : index_of(op.operands[1]);
         const bool down = refill ? descending(target) : op.directions[0] != 0U;
         const auto width = target.element_width;
-        const auto filler = read(op.value);
-        if (width_of(op.value) != width) {
+        // A constant filler's load was left out (shaped_fill_constant).
+        const bool constant = (inst.flags & shaped_fill_constant) != 0U;
+        const auto filler = constant
+            ? kw::UWord { { shaped_fill_plane(inst, 0U), shaped_fill_plane(inst, 1U) },
+                  shaped_fill_plane(inst, 2U), shaped_fill_plane(inst, 3U) }
+            : read(op.value);
+        if (!constant && width_of(op.value) != width) {
             deoptimize();
         }
         // shape_length.
@@ -2609,7 +2614,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_shaped_create(
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
     const auto& program = *static_cast<const CompiledBody*>(frame->program);
     const auto deoptimize = [&] {
-        kernel.scratch().pending_deopt = KernelDeopt { program.code[at].x, false };
+        kernel.scratch().pending_deopt = KernelDeopt { shaped_resume(program.code[at]), false };
         frame->status = 2U;
         return 1U;
     };

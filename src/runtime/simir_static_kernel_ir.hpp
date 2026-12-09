@@ -440,6 +440,12 @@ inline constexpr std::uint8_t shaped_value_logic9 = 2U;
 inline constexpr std::uint8_t shaped_refill = 4U;
 /// A create of a descending range.
 inline constexpr std::uint8_t shaped_down = 8U;
+/// A create whose filler is the constant the operation before it loads
+/// into a register dead after it (prune_operations' constant_fills; REPLAN
+/// R7 S1d): imm_b holds the filler's planes, 16 bits each (value a, value
+/// b, 'U' mask, weak mask; shaped_fill_plane), the load is left out, and a
+/// deoptimization resumes at the load (shaped_resume).
+inline constexpr std::uint8_t shaped_fill_constant = 16U;
 
 /// KOp::string_report sub (E2 K2).
 inline constexpr std::uint8_t string_report_computed = 0U;
@@ -1254,7 +1260,24 @@ struct KInst {
     return (inst.flags & shaped_inline) != 0U
         && (shaped_operation_is(inst, VhdlShapedOperation::element_write)
             || shaped_operation_is(inst, VhdlShapedOperation::from_packed)
-            || shaped_operation_is(inst, VhdlShapedOperation::create));
+            || (shaped_operation_is(inst, VhdlShapedOperation::create)
+                && (inst.flags & shaped_fill_constant) == 0U));
+}
+
+/// Plane `plane` (0 value a, 1 value b, 2 'U' mask, 3 weak mask) of a
+/// shaped_fill_constant create's filler.
+[[nodiscard]] inline std::uint64_t shaped_fill_plane(const KInst& inst,
+    const std::uint32_t plane) noexcept
+{
+    return (inst.imm_b >> (16U * plane)) & 0xFFFFU;
+}
+
+/// The SimIR operation a KOp::shaped deoptimization resumes at: the
+/// operation, or a shaped_fill_constant create's constant load before it
+/// (the reference loads the filler again).
+[[nodiscard]] inline std::uint32_t shaped_resume(const KInst& inst) noexcept
+{
+    return inst.x - ((inst.flags & shaped_fill_constant) != 0U ? 1U : 0U);
 }
 
 [[nodiscard]] inline bool shaped_writes_value(const KInst& inst) noexcept
