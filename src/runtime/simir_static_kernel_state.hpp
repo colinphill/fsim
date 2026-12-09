@@ -1608,11 +1608,26 @@ private:
     std::vector<std::vector<std::uint32_t>> subprogram_projected_slots_;
     std::vector<std::vector<std::pair<RegisterId, std::uint32_t>>>
         subprogram_interface_widths_;
-    /// Per program, the container registers invocations copy in or out
-    /// (SubprogramCopy::callee), which stay reference-format values.
-    std::vector<std::vector<ContainerRegisterId>> subprogram_copied_containers_;
-    /// Per program, 1 when the kernel may hold its other container
-    /// registers natively as a process's (plan_reference_containers): no
+    /// Per program and container register, 1 when an invocation copies it
+    /// in or out with a caller register of another type (or one of no
+    /// known type): both registers stay reference-format and share the
+    /// value, as the reference's invoke_subprogram does. Every other copy
+    /// converts between the two registers' formats (REPLAN R7 S3b,
+    /// invocation_copy_in, store_container_result).
+    std::vector<std::vector<std::uint8_t>> subprogram_shared_containers_;
+    /// Per program and container register, 1 when every invocation of the
+    /// program copies a value in (SubprogramCopy, not out): an activation
+    /// starts from that value, not its type's default (run_activation_body).
+    std::vector<std::vector<std::uint8_t>> subprogram_copied_in_;
+    [[nodiscard]] bool shared_subprogram_container(const SubprogramId program,
+        const std::uint32_t reg) const
+    {
+        return program >= subprogram_shared_containers_.size()
+            || (reg < subprogram_shared_containers_[program].size()
+                && subprogram_shared_containers_[program][reg] != 0U);
+    }
+    /// Per program, 1 when the kernel may hold its container registers
+    /// natively as a process's (plan_reference_containers): no
     /// activation of it is ever set aside, as a recursive or suspending
     /// program's is (capture_activation keeps only reference values).
     std::vector<std::uint8_t> subprogram_native_containers_;
@@ -1750,6 +1765,12 @@ private:
         std::vector<CompiledWord> words;
         std::vector<KernelString> strings;
         std::vector<Impl::SharedContainerValue> containers;
+        /// By container out copy: the kernel container whose header holds
+        /// the program's value (native_held_container), with no value in
+        /// `containers`; else no_container. (A program whose registers the
+        /// kernel holds natively never parks, so the header is unchanged
+        /// until the results are stored.)
+        std::vector<std::uint32_t> container_headers;
     };
     /// Register `from_reg` of `from` as register `to_reg` of `to` holds it,
     /// when both are narrow registers of one width and kind and `to` can
@@ -1815,6 +1836,16 @@ private:
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
         const CompiledBody* caller_body, const Word* caller_registers);
     /// The out values of the program member's finished activation.
+    /// The kernel container whose dynamic header holds container register
+    /// `id` of `member` now (held natively, not lent to a reference run),
+    /// or no_container (its value is dynamic_containers[id]).
+    [[nodiscard]] std::uint32_t native_held_container(const Member& member,
+        ContainerRegisterId id) const;
+    /// Stores an out copy's result in register `id` of `member`: a value
+    /// (`value`), or the header of kernel container `header`, converted to
+    /// the register's format.
+    void store_container_result(Member& member, ContainerRegisterId id,
+        Impl::SharedContainerValue&& value, std::uint32_t header);
     void collect_activation_results(std::uint32_t callee_index, std::uint32_t caller,
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
         const CompiledBody* caller_body = nullptr);

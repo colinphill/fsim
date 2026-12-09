@@ -188,8 +188,11 @@ std::string static_kernel_compiler_identity()
 const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
     const Member& member) const
 {
-    // An invocation's container copies share reference-format values only
-    // (plan_reference_containers marks them; a kernel array is not one).
+    // An invocation's container copies move values between registers of
+    // either format (invocation copies, store_container_result): a value
+    // register or one the kernel holds in a dynamic header, never a static
+    // array; a copy of a register of another type shares a reference-format
+    // value (plan_reference_containers marks it).
     for (const auto& operation : member.operations()) {
         const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
         if (invoke == nullptr) {
@@ -197,8 +200,9 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
         }
         for (const auto& copy : invoke->copies) {
             if (copy.kind == SubprogramRegisterKind::container
-                && (!member.reference_container(copy.caller)
-                    || !member.dynamic_container(copy.caller))) {
+                && (!member.dynamic_container(copy.caller)
+                    || (shared_subprogram_container(invoke->callee, copy.callee)
+                        && !member.reference_container(copy.caller)))) {
                 return "invoked_subprogram:container_copy";
             }
         }
@@ -259,6 +263,11 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
         return member.dynamic_container(id) && !is_reference(id);
     };
     for (const auto& operation : member.operations()) {
+        // An invocation's container copies convert between the formats
+        // (checked above, store_container_result).
+        if (operation_holds<InvokeSubprogram>(operation)) {
+            continue;
+        }
         bool names = false;
         bool names_reference = false;
         // An automatic callable's frame push and pop only save and restore
@@ -368,16 +377,19 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     // A shared subprogram program's registers are its activation's: a
     // recursive or suspending program's stay reference-format all (an
     // activation set aside keeps reference values, capture_activation), and
-    // so do the registers invocations copy (invoke_subprogram). The others
-    // the kernel holds as a process's, fresh at each activation.
+    // so do those an invocation shares with a register of another type
+    // (subprogram_shared_containers_). The others the kernel holds as a
+    // process's, fresh at each activation; an invocation's copies convert
+    // between formats (REPLAN R7 S3b).
     if (member.subprogram != no_slot) {
         if (member.subprogram >= subprogram_native_containers_.size()
             || subprogram_native_containers_[member.subprogram] == 0U) {
             reference.assign(reference.size(), 1U);
             return;
         }
-        for (const auto id : subprogram_copied_containers_[member.subprogram]) {
-            if (id < reference.size()) {
+        const auto& shared = subprogram_shared_containers_[member.subprogram];
+        for (std::size_t id = 0U; id < shared.size() && id < reference.size(); ++id) {
+            if (shared[id] != 0U) {
                 reference[id] = 1U;
             }
         }
@@ -419,10 +431,12 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     }
     for (const auto& operation : operations) {
         if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
-            // A container copy shares the value with the program's
-            // reference-format register (invoke_subprogram).
+            // A container copy with a program register of another type
+            // shares the value (subprogram_shared_containers_); the others
+            // convert (invoke_subprogram).
             for (const auto& copy : invoke->copies) {
-                if (copy.kind == SubprogramRegisterKind::container) {
+                if (copy.kind == SubprogramRegisterKind::container
+                    && shared_subprogram_container(invoke->callee, copy.callee)) {
                     mark(copy.caller);
                 }
             }
@@ -470,6 +484,10 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     }) && static_kernel_callables_recurse(operations,
         static_cast<std::uint32_t>(operations.size()));
     for (const auto& operation : operations) {
+        // (An invocation's copies convert between formats.)
+        if (operation_holds<InvokeSubprogram>(operation)) {
+            continue;
+        }
         const bool native = static_kernel_native_shaped_operation(operation,
             [&](const ContainerRegisterId id) -> const ContainerType* {
                 return shaped_register(id) ? &member.dynamic_containers[id]->type : nullptr;
@@ -507,6 +525,9 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     for (bool grew = true; grew;) {
         grew = false;
         for (const auto& operation : operations) {
+            if (operation_holds<InvokeSubprogram>(operation)) {
+                continue;
+            }
             named.clear();
             static_kernel_for_each_container_register(operation, [&](const ContainerRegisterId id) {
                 named.push_back(id);

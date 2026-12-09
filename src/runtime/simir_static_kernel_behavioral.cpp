@@ -2072,7 +2072,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     subprogram_members_.assign(count, no_slot);
     subprogram_interface_widths_.assign(count, { });
-    subprogram_copied_containers_.assign(count, { });
+    subprogram_shared_containers_.assign(count, { });
     // The programs that drive signals (REPLAN R3 step 4d): a signal
     // assignment, or an invocation of such a program, to a fixed point.
     // Each runs as one member per invoking process, whose drivers its
@@ -2256,9 +2256,6 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             for (const auto& copy : invoke->copies) {
                 if (copy.kind == SubprogramRegisterKind::packed && !copy.out) {
                     widths.emplace_back(copy.callee, copy.width);
-                } else if (copy.kind == SubprogramRegisterKind::container) {
-                    subprogram_copied_containers_[invoke->callee].push_back(
-                        static_cast<ContainerRegisterId>(copy.callee));
                 }
             }
             if (subprogram_drives_[invoke->callee] != 0U) {
@@ -2354,6 +2351,69 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         }
         members_.push_back(std::move(member));
         note(index);
+    }
+    // A container copy between registers of one type converts between
+    // their formats (REPLAN R7 S3b): each side's planning chooses its own
+    // (plan_reference_containers). A copy with a register of another type,
+    // or of no known one, keeps both reference-format, sharing the value
+    // (the reference's copy keeps the actual's type: IEEE 1076-2008
+    // 4.2.2.1 lets array parameters pass by copy or by reference).
+    // Also the registers every invocation of a program copies in.
+    std::vector<std::uint32_t> invocations(count, 0U);
+    std::vector<std::vector<std::uint32_t>> copied_in(count);
+    std::vector<std::vector<std::uint32_t>> copied_by(count);
+    for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+        const auto& caller = members_[index];
+        for (const auto& operation : caller.operations()) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+            if (invoke == nullptr || invoke->callee >= count) {
+                continue;
+            }
+            const auto serial = ++invocations[invoke->callee];
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind != SubprogramRegisterKind::container || copy.out) {
+                    continue;
+                }
+                auto& counts = copied_in[invoke->callee];
+                auto& last = copied_by[invoke->callee];
+                if (counts.size() <= copy.callee) {
+                    counts.resize(copy.callee + 1U, 0U);
+                    last.resize(copy.callee + 1U, 0U);
+                }
+                if (last[copy.callee] != serial) {
+                    last[copy.callee] = serial;
+                    ++counts[copy.callee];
+                }
+            }
+            const auto& defaults = invoke->callee < subprogram_container_defaults_.size()
+                ? subprogram_container_defaults_[invoke->callee]
+                : std::vector<Impl::SharedContainerValue> { };
+            auto& shared = subprogram_shared_containers_[invoke->callee];
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind != SubprogramRegisterKind::container) {
+                    continue;
+                }
+                const auto from = static_cast<ContainerRegisterId>(copy.caller);
+                const bool same = caller.dynamic_container(from)
+                    && copy.callee < defaults.size() && defaults[copy.callee]
+                    && caller.dynamic_containers[from]->type
+                        == defaults[copy.callee]->type;
+                if (!same) {
+                    if (shared.size() <= copy.callee) {
+                        shared.resize(copy.callee + 1U, 0U);
+                    }
+                    shared[copy.callee] = 1U;
+                }
+            }
+        }
+    }
+    subprogram_copied_in_.assign(count, { });
+    for (SubprogramId id = 0U; id < count; ++id) {
+        auto& flags = subprogram_copied_in_[id];
+        flags.assign(copied_in[id].size(), 0U);
+        for (std::size_t reg = 0U; reg < flags.size(); ++reg) {
+            flags[reg] = copied_in[id][reg] == invocations[id] ? 1U : 0U;
+        }
     }
     // Every actual each contextual program's slots may bind (a contextual
     // caller passes on its own slots' actuals), to a fixed point.
@@ -3060,8 +3120,10 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
         } else if (copy.kind == SubprogramRegisterKind::string) {
             member.strings[copy.caller] = std::move(results.strings[next_string++]);
         } else {
-            member.dynamic_containers[copy.caller]
-                = std::move(results.containers[next_container++]);
+            store_container_result(member, static_cast<ContainerRegisterId>(copy.caller),
+                std::move(results.containers[next_container]),
+                results.container_headers[next_container]);
+            ++next_container;
         }
     }
     return stop;
@@ -3145,11 +3207,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     std::vector<CompiledWord> words;
     std::vector<KernelString> strings;
     // Container values are shared, copy-on-write (as the reference's frame
-    // copy): both members keep them reference-format.
+    // copy), or (a register the kernel holds natively) the kernel
+    // container whose header holds the actual (container_headers).
     std::vector<Impl::SharedContainerValue> containers;
+    std::vector<std::uint32_t> container_headers;
     const auto container_copy = [&](const SubprogramCopy& copy) {
         return copy.kind == SubprogramRegisterKind::container
-            && copy.caller < caller.dynamic_containers.size()
+            && copy.caller < caller.container_registers.size()
             && copy.callee < callee.container_registers.size();
     };
     const auto& copies = operation.copies;
@@ -3186,6 +3250,12 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
             containers.push_back(subprogram_copy_moves(copies, index)
                     ? std::move(caller.dynamic_containers[copy.caller])
                     : caller.dynamic_containers[copy.caller]);
+            container_headers.push_back(no_container);
+        } else if (const auto held = container_copy(copy)
+                ? native_held_container(caller, copy.caller) : no_container;
+            held != no_container) {
+            containers.emplace_back();
+            container_headers.push_back(held);
         } else {
             copy_failure(copy);
         }
@@ -3285,8 +3355,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
             if (callee.dynamic_containers.size() < defaults.size()) {
                 callee.dynamic_containers.resize(defaults.size());
             }
+            const auto& copied_in = subprogram_copied_in_[operation.callee];
             for (std::size_t id = 0U; id < defaults.size(); ++id) {
                 const auto reg = static_cast<ContainerRegisterId>(id);
+                // (An in copy below gives it its value whole.)
+                if (id < copied_in.size() && copied_in[id] != 0U) {
+                    continue;
+                }
                 if (callee.generic_container(reg)
                     || id >= callee.container_registers.size()
                     || callee.container_registers[id] == no_container) {
@@ -3333,8 +3408,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
             } else if (copy.kind == SubprogramRegisterKind::string) {
                 callee.strings[copy.callee] = std::move(strings[next_string++]);
             } else {
-                callee.dynamic_containers[copy.callee]
-                    = std::move(containers[next_container++]);
+                const auto id = static_cast<ContainerRegisterId>(copy.callee);
+                const auto source = container_headers[next_container];
+                store_container_result(callee, id, std::move(containers[next_container]),
+                    source);
+                ++next_container;
             }
         }
     }
@@ -3467,6 +3545,7 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
     results.words.clear();
     strings.clear();
     containers.clear();
+    results.container_headers.clear();
     const auto copy_failure = [&](const SubprogramCopy& copy) {
         fail(caller_index, pc, copy.kind == SubprogramRegisterKind::string
                 ? "subprogram copy names an invalid string register"
@@ -3476,7 +3555,7 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
     };
     const auto container_copy = [&](const SubprogramCopy& copy) {
         return copy.kind == SubprogramRegisterKind::container
-            && copy.caller < caller.dynamic_containers.size()
+            && copy.caller < caller.container_registers.size()
             && copy.callee < callee.container_registers.size();
     };
     const bool compiled = callee.compiled && !callee.generic_mode;
@@ -3507,6 +3586,12 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
             strings.push_back(callee.strings[copy.callee]);
         } else if (container_copy(copy) && callee.dynamic_container(copy.callee)) {
             containers.push_back(callee.dynamic_containers[copy.callee]);
+            results.container_headers.push_back(no_container);
+        } else if (const auto held = container_copy(copy)
+                ? native_held_container(callee, copy.callee) : no_container;
+            held != no_container) {
+            containers.emplace_back();
+            results.container_headers.push_back(held);
         } else {
             copy_failure(copy);
         }
@@ -3532,10 +3617,56 @@ void Interpreter::Impl::StaticKernel::store_activation_results(
         } else if (copy.kind == SubprogramRegisterKind::string) {
             caller.strings[copy.caller] = std::move(results.strings[next_string++]);
         } else {
-            caller.dynamic_containers[copy.caller]
-                = std::move(results.containers[next_container++]);
+            store_container_result(caller, static_cast<ContainerRegisterId>(copy.caller),
+                std::move(results.containers[next_container]),
+                results.container_headers[next_container]);
+            ++next_container;
         }
     }
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::native_held_container(
+    const Member& member, const ContainerRegisterId id) const
+{
+    if (!member.holds_kernel_dynamic || member.dynamic_container(id)
+        || member.generic_container(id) || id >= member.container_registers.size()) {
+        return no_container;
+    }
+    const auto held = member.container_registers[id];
+    return held != no_container
+            && containers_[held].storage == StaticKernelContainerStorage::dynamic
+        ? held : no_container;
+}
+
+void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
+    const ContainerRegisterId id, Impl::SharedContainerValue&& value,
+    const std::uint32_t header)
+{
+    // A register the kernel holds natively takes the value in its header;
+    // the others a value (one of the source header's type: the reference's
+    // copy keeps the actual's).
+    const auto target = native_held_container(member, id);
+    if (header != no_container) {
+        const auto& source = dynamic_headers_[containers_[header].dynamic_header];
+        // (Registers of one type: subprogram_shared_containers_.)
+        if (target != no_container
+            && (source.flags & dynamic_shaped_flag) != 0U) {
+            static_kernel_detail::copy_shaped(
+                dynamic_headers_[containers_[target].dynamic_header], source);
+            return;
+        }
+        value = std::make_shared<ContainerValue>(
+            static_kernel_detail::dynamic_value(source, containers_[header].type));
+    }
+    if (target != no_container) {
+        static_kernel_detail::assign_dynamic_value(
+            dynamic_headers_[containers_[target].dynamic_header], *value);
+        return;
+    }
+    if (member.dynamic_containers.size() <= id) {
+        member.dynamic_containers.resize(id + 1U);
+    }
+    member.dynamic_containers[id] = std::move(value);
 }
 
 void Interpreter::Impl::StaticKernel::resume_parked_activation(

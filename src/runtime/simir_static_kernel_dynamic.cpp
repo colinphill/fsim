@@ -1343,24 +1343,28 @@ void set_shaped_payload(StaticKernelDynamicContainer& container, const PackedLog
     const auto at = [](const std::span<const std::uint64_t> plane, const std::uint64_t index) {
         return index < plane.size() ? plane[index] : std::uint64_t { 0 };
     };
+    // The planes once (out-of-line accessors), not per word.
+    const bool logic9 = payload.is_logic9();
+    const auto p0 = logic9 ? payload.logic9_plane_words(0U) : payload.aval_words();
+    const auto p1 = logic9 ? payload.logic9_plane_words(1U) : payload.bval_words();
+    const auto p2 = logic9 ? payload.logic9_plane_words(2U) : std::span<const std::uint64_t> { };
+    const auto p3 = logic9 ? payload.logic9_plane_words(3U) : std::span<const std::uint64_t> { };
     for (std::uint64_t word = 0U; word < words; ++word) {
         const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(64U, bits - 64U * word));
         kernel_word::UWord element;
-        if (payload.is_logic9()) {
-            element = kernel_word::logic9_uword(at(payload.logic9_plane_words(0U), word),
-                at(payload.logic9_plane_words(1U), word), at(payload.logic9_plane_words(2U), word),
-                at(payload.logic9_plane_words(3U), word), chunk);
+        if (logic9) {
+            element = kernel_word::logic9_uword(at(p0, word), at(p1, word), at(p2, word),
+                at(p3, word), chunk);
         } else {
             const auto m = kernel_word::mask(chunk);
-            element = { { at(payload.aval_words(), word) & m, at(payload.bval_words(), word) & m },
-                0U, 0U };
+            element = { { at(p0, word) & m, at(p1, word) & m }, 0U, 0U };
         }
         container.data[word] = element.value.a;
         container.data[container.capacity + word] = element.value.b;
         container.data[2U * container.capacity + word] = element.unknown;
         container.data[3U * container.capacity + word] = element.weak;
     }
-    container.flags = payload.is_logic9() ? container.flags | dynamic_shaped_logic9_flag
+    container.flags = logic9 ? container.flags | dynamic_shaped_logic9_flag
                                           : container.flags & ~dynamic_shaped_logic9_flag;
 }
 

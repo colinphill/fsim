@@ -1216,7 +1216,8 @@ kernel.impl	subprogram_container_defaults_	D	static: default container values of
 kernel.impl	subprogram_returned_	W	set on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included (Activation::restore): false at rest
 kernel.impl	subprogram_depth_	W	incremented on entry to invoke_subprogram/resume_parked_activation and restored on every exit, a suspension included: 0 at rest
 kernel.impl	subprogram_suspends_	D	static: whether each shared program may suspend its invoker, from the plan
-kernel.impl	subprogram_copied_containers_	D	static: the container registers each shared program's invocations copy, from the plan
+kernel.impl	subprogram_shared_containers_	D	static: per shared program, the container registers an invocation copies with a register of another type, from the plan
+kernel.impl	subprogram_copied_in_	D	static: per shared program, the container registers every invocation copies in, from the plan
 kernel.impl	subprogram_native_containers_	D	static: whether each shared program holds its other containers natively (neither suspending nor on an invocation cycle), from the plan
 kernel.impl	live_activations_	W	pushed on entry to run_activation/resume_parked_activation and popped on every exit, a suspension included: empty at rest
 kernel.impl	parked_activations_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not (no parked subprogram activation; gate BF P1)
