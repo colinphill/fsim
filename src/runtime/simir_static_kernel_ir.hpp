@@ -423,6 +423,23 @@ enum class KOp : std::uint8_t {
 
 /// KOp::shaped sub of a CopyContainerRegister.
 inline constexpr std::uint8_t shaped_copy = 0xFFU;
+/// KOp::shaped flags. shaped_inline: the operation's static conditions
+/// hold (element and register widths, register kinds, operand counts), so
+/// generated code runs it on the planes and its other fields name its
+/// operands: d the value register, offset the index register (create: the
+/// left bound's), imm_a bits 0..31 create's right bound register and bits
+/// 32..39 query's VhdlShapedAttribute, width the element width. Without
+/// it the instruction calls fsim_sk_shaped (which deoptimizes where the
+/// reference reports) and its body keeps every register in the register
+/// file.
+inline constexpr std::uint8_t shaped_inline = 1U;
+/// The value register's kind is nine-valued (the reference reads it as a
+/// nine-valued value).
+inline constexpr std::uint8_t shaped_value_logic9 = 2U;
+/// A create without bounds (refills the array's own range).
+inline constexpr std::uint8_t shaped_refill = 4U;
+/// A create of a descending range.
+inline constexpr std::uint8_t shaped_down = 8U;
 
 /// KOp::string_report sub (E2 K2).
 inline constexpr std::uint8_t string_report_computed = 0U;
@@ -1205,6 +1222,50 @@ struct KInst {
 
 /// A KOp::wide_alu reduce that is the nine-valued reduction: and, or or xor
 /// (not a count) of a Logic9 operand into a Logic9 result.
+/// An inline KOp::shaped's (shaped_inline) register operands: the index
+/// register `offset` (an element access, a create with bounds), the right
+/// bound register imm_a bits 0..31 (a create with bounds), the value
+/// register `d` read (an element write, from_packed, create's filler) or
+/// written (query, element_read, to_packed, to_result).
+[[nodiscard]] inline bool shaped_operation_is(const KInst& inst,
+    const VhdlShapedOperation operation) noexcept
+{
+    return inst.sub != shaped_copy && static_cast<VhdlShapedOperation>(inst.sub) == operation;
+}
+
+[[nodiscard]] inline bool shaped_reads_index(const KInst& inst) noexcept
+{
+    return (inst.flags & shaped_inline) != 0U
+        && (shaped_operation_is(inst, VhdlShapedOperation::element_read)
+            || shaped_operation_is(inst, VhdlShapedOperation::element_write)
+            || (shaped_operation_is(inst, VhdlShapedOperation::create)
+                && (inst.flags & shaped_refill) == 0U));
+}
+
+[[nodiscard]] inline bool shaped_reads_right(const KInst& inst) noexcept
+{
+    return (inst.flags & shaped_inline) != 0U
+        && shaped_operation_is(inst, VhdlShapedOperation::create)
+        && (inst.flags & shaped_refill) == 0U;
+}
+
+[[nodiscard]] inline bool shaped_reads_value(const KInst& inst) noexcept
+{
+    return (inst.flags & shaped_inline) != 0U
+        && (shaped_operation_is(inst, VhdlShapedOperation::element_write)
+            || shaped_operation_is(inst, VhdlShapedOperation::from_packed)
+            || shaped_operation_is(inst, VhdlShapedOperation::create));
+}
+
+[[nodiscard]] inline bool shaped_writes_value(const KInst& inst) noexcept
+{
+    return (inst.flags & shaped_inline) != 0U
+        && (shaped_operation_is(inst, VhdlShapedOperation::query)
+            || shaped_operation_is(inst, VhdlShapedOperation::element_read)
+            || shaped_operation_is(inst, VhdlShapedOperation::to_packed)
+            || shaped_operation_is(inst, VhdlShapedOperation::to_result));
+}
+
 [[nodiscard]] inline bool wide_reduce_nine_valued(const KInst& inst) noexcept
 {
     return static_cast<WideFamily>(inst.offset) == WideFamily::reduce

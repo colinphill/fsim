@@ -2299,6 +2299,13 @@ private:
     /// fsim_sk_shaped: execute_shaped for instruction `at`.
     static void native_shaped(StaticKernelNativeFrame* frame, Word* registers,
         std::uint32_t at);
+    /// fsim_sk_shaped_create and fsim_sk_shaped_copy (StaticKernelNativeHelpers).
+    static std::uint32_t native_shaped_create(StaticKernelNativeFrame* frame, std::uint32_t at,
+        StaticKernelDynamicContainer* array, std::int64_t left, std::int64_t right,
+        std::uint64_t mode, std::uint64_t a, std::uint64_t b, std::uint64_t unknown,
+        std::uint64_t weak);
+    static std::uint32_t native_shaped_copy(StaticKernelNativeFrame* frame, std::uint32_t at,
+        StaticKernelDynamicContainer* target, const StaticKernelDynamicContainer* source);
     /// The memories VitalDeclareMemory made, per member (the handle a
     /// declaration returns counts them, as the process frame's do).
     std::vector<std::vector<VitalMemoryState>> vital_memories_;

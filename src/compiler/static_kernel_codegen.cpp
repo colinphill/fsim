@@ -5765,6 +5765,23 @@ private:
                 writes = detail::dyn_writes_destination(op);
                 return true;
             }
+            case KOp::shaped:
+                // An inline one names its registers (the helper reaches
+                // the register file through its pointer).
+                if ((inst.flags & detail::shaped_inline) == 0U) {
+                    return false;
+                }
+                if (detail::shaped_reads_index(inst)) {
+                    reads.push_back(inst.offset);
+                }
+                if (detail::shaped_reads_right(inst)) {
+                    reads.push_back(static_cast<std::uint32_t>(inst.imm_a));
+                }
+                if (detail::shaped_reads_value(inst)) {
+                    reads.push_back(inst.d);
+                }
+                writes = detail::shaped_writes_value(inst);
+                return true;
             case KOp::scalar:
                 reads.push_back(inst.x);
                 if (detail::scalar_fields(inst.imm_a).has_second) {
@@ -10146,6 +10163,319 @@ private:
             builder_.CreateICmpUGT(builder_.CreateAdd(size, constant(1U)), limit),
             builder_.CreateICmpUGT(dyn_load(header, dyn_maximum), limit));
         dyn_check(builder_.CreateNot(over), at, detail::DynFailure::queue_budget);
+    }
+
+    // A rank-1 VHDL array with run-time index ranges on its bit planes
+    // (KOp::shaped with shaped_inline; REPLAN R7 S1b): the header's fields
+    // (StaticKernelDynamicContainer).
+    static constexpr std::uint64_t shaped_flags_offset = 84U;
+    static constexpr std::uint64_t shaped_left_offset = 112U;
+    static constexpr std::uint64_t shaped_right_offset = 120U;
+
+    /// A value with its 'U' and weak masks, as StaticKernel::execute_shaped
+    /// reads and stores registers (kernel_word::UWord).
+    struct ShapedWord {
+        llvm::Value* a;
+        llvm::Value* b;
+        llvm::Value* unknown;
+        llvm::Value* weak;
+    };
+
+    [[nodiscard]] std::uint32_t register_width(const std::uint32_t reg) const
+    {
+        return reg < body_.register_widths.size() ? body_.register_widths[reg] : 0U;
+    }
+
+    /// Register `reg` at its width with its masks.
+    [[nodiscard]] ShapedWord shaped_read(const std::uint32_t reg)
+    {
+        auto* m = constant(mask_of(register_width(reg)));
+        const auto value = load_register(reg);
+        return { builder_.CreateAnd(value.a, m), builder_.CreateAnd(value.b, m),
+            builder_.CreateAnd(unknown_of(reg), m), builder_.CreateAnd(weak_of(reg), m) };
+    }
+
+    /// known_index of register `reg` (a known INTEGER, sign extended); the
+    /// reference runs the operation (and reports) otherwise.
+    [[nodiscard]] llvm::Value* shaped_index(const std::uint32_t reg, const std::uint32_t at)
+    {
+        const auto width = register_width(reg);
+        const auto value = shaped_read(reg);
+        fail_unless(builder_.CreateICmpEQ(builder_.CreateOr(value.b,
+                                              builder_.CreateOr(value.unknown, value.weak)),
+                        constant(0U)),
+            at);
+        return sign_extend(value.a, width);
+    }
+
+    /// The store of a result: a register that does not track masks, or code
+    /// without weak masks, cannot hold one the result has, so the reference
+    /// runs the (pure) operation instead.
+    void shaped_store(const std::uint32_t reg, const ShapedWord& value, const std::uint32_t at)
+    {
+        auto* m = constant(mask_of(register_width(reg)));
+        const ShapedWord masked { builder_.CreateAnd(value.a, m), builder_.CreateAnd(value.b, m),
+            builder_.CreateAnd(value.unknown, m), builder_.CreateAnd(value.weak, m) };
+        if (!weak_mode()) {
+            fail_unless(builder_.CreateICmpEQ(masked.weak, constant(0U)), at);
+        }
+        if (!tracked(reg)) {
+            fail_unless(builder_.CreateICmpEQ(builder_.CreateOr(masked.unknown, masked.weak),
+                            constant(0U)),
+                at);
+        }
+        store_register(reg, { masked.a, masked.b });
+        set_unknown(reg, masked.unknown, masked.weak);
+    }
+
+    /// Word `word` of plane `plane` (value a, value b, 'U' mask, weak mask).
+    [[nodiscard]] llvm::Value* shaped_plane_address(llvm::Value* header, const std::uint32_t plane,
+        llvm::Value* word)
+    {
+        auto* data = builder_.CreateLoad(ptr_, dyn_address(header, dyn_data));
+        auto* index = plane == 0U ? word
+            : builder_.CreateAdd(builder_.CreateMul(dyn_load(header, dyn_capacity),
+                                     constant(plane)),
+                word);
+        return builder_.CreateInBoundsGEP(i64_, data, index);
+    }
+
+    /// The `width` bits at bit `offset` of each plane (shaped_bits).
+    [[nodiscard]] ShapedWord shaped_bits(llvm::Value* header, llvm::Value* offset,
+        const std::uint32_t width)
+    {
+        auto* word = builder_.CreateLShr(offset, constant(6U));
+        auto* shift = builder_.CreateAnd(offset, constant(63U));
+        auto* m = constant(mask_of(width));
+        llvm::Value* straddle = nullptr;
+        llvm::Value* next = nullptr;
+        llvm::Value* back = nullptr;
+        if (width > 1U) {
+            // An element across a word boundary takes its high bits from
+            // the next word, which then exists.
+            straddle = builder_.CreateICmpUGT(builder_.CreateAdd(shift, constant(width)),
+                constant(64U));
+            next = builder_.CreateSelect(straddle, builder_.CreateAdd(word, constant(1U)), word);
+            back = builder_.CreateAnd(builder_.CreateSub(constant(64U), shift), constant(63U));
+        }
+        llvm::Value* planes[4] { };
+        for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
+            auto* low = builder_.CreateLShr(
+                builder_.CreateLoad(i64_, shaped_plane_address(header, plane, word)), shift);
+            if (straddle != nullptr) {
+                auto* high = builder_.CreateShl(
+                    builder_.CreateLoad(i64_, shaped_plane_address(header, plane, next)), back);
+                low = builder_.CreateOr(low, builder_.CreateSelect(straddle, high, constant(0U)));
+            }
+            planes[plane] = builder_.CreateAnd(low, m);
+        }
+        return { planes[0], planes[1], planes[2], planes[3] };
+    }
+
+    /// Writes `value`'s `width` bits at bit `offset` of each plane
+    /// (set_shaped_bits).
+    void shaped_set_bits(llvm::Value* header, llvm::Value* offset, const std::uint32_t width,
+        const ShapedWord& value)
+    {
+        auto* word = builder_.CreateLShr(offset, constant(6U));
+        auto* shift = builder_.CreateAnd(offset, constant(63U));
+        auto* m = constant(mask_of(width));
+        llvm::Value* straddle = nullptr;
+        llvm::Value* next = nullptr;
+        llvm::Value* back = nullptr;
+        if (width > 1U) {
+            straddle = builder_.CreateICmpUGT(builder_.CreateAdd(shift, constant(width)),
+                constant(64U));
+            next = builder_.CreateSelect(straddle, builder_.CreateAdd(word, constant(1U)), word);
+            back = builder_.CreateAnd(builder_.CreateSub(constant(64U), shift), constant(63U));
+        }
+        llvm::Value* const values[4] { value.a, value.b, value.unknown, value.weak };
+        for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
+            auto* bits = builder_.CreateAnd(values[plane], m);
+            auto* address = shaped_plane_address(header, plane, word);
+            auto* old = builder_.CreateLoad(i64_, address);
+            builder_.CreateStore(
+                builder_.CreateOr(builder_.CreateAnd(old,
+                                      builder_.CreateNot(builder_.CreateShl(m, shift))),
+                    builder_.CreateShl(bits, shift)),
+                address);
+            if (straddle != nullptr) {
+                // The next word's low bits; without a straddle it is the
+                // word just written, stored back unchanged.
+                auto* high_address = shaped_plane_address(header, plane, next);
+                auto* high = builder_.CreateLoad(i64_, high_address);
+                auto* merged = builder_.CreateOr(
+                    builder_.CreateAnd(high, builder_.CreateNot(builder_.CreateLShr(m, back))),
+                    builder_.CreateLShr(bits, back));
+                builder_.CreateStore(builder_.CreateSelect(straddle, merged, high), high_address);
+            }
+        }
+    }
+
+    /// Sets or clears the header's nine-valued payload flag.
+    void shaped_set_logic9(llvm::Value* header, llvm::Value* flags, llvm::Value* nine)
+    {
+        auto* flag = llvm::ConstantInt::get(i32_, runtime::simir::dynamic_shaped_logic9_flag);
+        builder_.CreateStore(builder_.CreateSelect(nine, builder_.CreateOr(flags, flag),
+                                 builder_.CreateAnd(flags, builder_.CreateNot(flag))),
+            dyn_address(header, shaped_flags_offset));
+    }
+
+    void emit_shaped(const KInst& inst, const std::uint32_t at)
+    {
+        using runtime::simir::VhdlShapedAttribute;
+        using runtime::simir::VhdlShapedOperation;
+        if (two_state_) {
+            throw std::logic_error("static kernel shaped operation in two-state code");
+        }
+        auto* header = dyn_header(inst.aux);
+        if (inst.sub == detail::shaped_copy) {
+            auto* type = llvm::FunctionType::get(i32_, { ptr_, i32_, ptr_, ptr_ }, false);
+            builder_.CreateCall(type, helper_symbol("fsim_sk_shaped_copy", type),
+                { frame_, llvm::ConstantInt::get(i32_, at), header, dyn_header(inst.z) });
+            check_status();
+            return;
+        }
+        const auto operation = static_cast<VhdlShapedOperation>(inst.sub);
+        const auto element = inst.width;
+        auto* flags = builder_.CreateLoad(i32_, dyn_address(header, shaped_flags_offset));
+        const auto flag_set = [&](const std::uint32_t flag) {
+            return builder_.CreateICmpNE(
+                builder_.CreateAnd(flags, llvm::ConstantInt::get(i32_, flag)),
+                llvm::ConstantInt::get(i32_, 0U));
+        };
+        auto* has_shape = flag_set(runtime::simir::dynamic_shaped_set_flag);
+        auto* descending = flag_set(runtime::simir::dynamic_shaped_descending_flag);
+        auto* size = dyn_load(header, dyn_size);
+        const auto left = [&] { return dyn_load(header, shaped_left_offset); };
+        const auto right = [&] { return dyn_load(header, shaped_right_offset); };
+        // A value the reference reads as nine-valued (uword_value).
+        const auto nine_valued = [&](const ShapedWord& value) -> llvm::Value* {
+            if ((inst.flags & detail::shaped_value_logic9) != 0U) {
+                return llvm::ConstantInt::getTrue(context_);
+            }
+            return nonzero(builder_.CreateOr(value.unknown, value.weak));
+        };
+        // The bit offset of the element at `index` (element_offset), with
+        // the range check the reference reports.
+        const auto element_offset = [&](llvm::Value* index) {
+            auto* l = left();
+            auto* r = right();
+            auto* low = builder_.CreateSelect(descending, r, l);
+            auto* high = builder_.CreateSelect(descending, l, r);
+            fail_unless(builder_.CreateAnd(has_shape,
+                            builder_.CreateAnd(builder_.CreateICmpSGE(index, low),
+                                builder_.CreateICmpSLE(index, high))),
+                at);
+            auto* position = builder_.CreateSelect(descending, builder_.CreateSub(l, index),
+                builder_.CreateSub(index, l));
+            return builder_.CreateMul(
+                builder_.CreateSub(builder_.CreateSub(size, constant(1U)), position),
+                constant(element));
+        };
+        switch (operation) {
+        case VhdlShapedOperation::query: {
+            fail_unless(has_shape, at);
+            llvm::Value* result = nullptr;
+            switch (static_cast<VhdlShapedAttribute>(static_cast<std::uint8_t>(inst.imm_a >> 32U))) {
+            case VhdlShapedAttribute::left:
+                result = left();
+                break;
+            case VhdlShapedAttribute::right:
+                result = right();
+                break;
+            case VhdlShapedAttribute::low:
+                result = builder_.CreateSelect(descending, right(), left());
+                break;
+            case VhdlShapedAttribute::high:
+                result = builder_.CreateSelect(descending, left(), right());
+                break;
+            case VhdlShapedAttribute::length:
+                result = size;
+                break;
+            case VhdlShapedAttribute::ascending:
+                result = builder_.CreateSelect(descending, constant(0U), constant(1U));
+                break;
+            }
+            if (result == nullptr) {
+                throw std::logic_error("static kernel shaped query has no attribute");
+            }
+            shaped_store(inst.d, { result, constant(0U), constant(0U), constant(0U) }, at);
+            return;
+        }
+        case VhdlShapedOperation::element_read: {
+            fail_unless(has_shape, at);
+            auto* offset = element_offset(shaped_index(inst.offset, at));
+            shaped_store(inst.d, shaped_bits(header, offset, element), at);
+            return;
+        }
+        case VhdlShapedOperation::element_write: {
+            fail_unless(has_shape, at);
+            auto* offset = element_offset(shaped_index(inst.offset, at));
+            const auto value = shaped_read(inst.d);
+            shaped_set_bits(header, offset, element, value);
+            // PackedLogic4::insert_bits: a nine-valued element makes the
+            // payload nine-valued.
+            auto* nine = nine_valued(value);
+            auto* flag = llvm::ConstantInt::get(i32_, runtime::simir::dynamic_shaped_logic9_flag);
+            builder_.CreateStore(builder_.CreateSelect(nine, builder_.CreateOr(flags, flag), flags),
+                dyn_address(header, shaped_flags_offset));
+            return;
+        }
+        case VhdlShapedOperation::to_packed:
+        case VhdlShapedOperation::to_result: {
+            const auto bits = register_width(inst.d);
+            fail_unless(builder_.CreateAnd(has_shape,
+                            builder_.CreateICmpEQ(size, constant(bits / element))),
+                at);
+            shaped_store(inst.d, shaped_bits(header, constant(0U), bits), at);
+            return;
+        }
+        case VhdlShapedOperation::from_packed: {
+            const auto bits = register_width(inst.d);
+            fail_unless(builder_.CreateAnd(has_shape,
+                            builder_.CreateICmpEQ(size, constant(bits / element))),
+                at);
+            const auto value = shaped_read(inst.d);
+            // The payload is the value's bits; the word's bits above it
+            // stay zero.
+            llvm::Value* const values[4] { value.a, value.b, value.unknown, value.weak };
+            for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
+                builder_.CreateStore(values[plane],
+                    shaped_plane_address(header, plane, constant(0U)));
+            }
+            shaped_set_logic9(header, flags, nine_valued(value));
+            return;
+        }
+        case VhdlShapedOperation::create: {
+            llvm::Value* l = nullptr;
+            llvm::Value* r = nullptr;
+            llvm::Value* down = nullptr;
+            if ((inst.flags & detail::shaped_refill) != 0U) {
+                fail_unless(has_shape, at);
+                l = left();
+                r = right();
+                down = descending;
+            } else {
+                l = shaped_index(inst.offset, at);
+                r = shaped_index(static_cast<std::uint32_t>(inst.imm_a), at);
+                down = llvm::ConstantInt::getBool(context_,
+                    (inst.flags & detail::shaped_down) != 0U);
+            }
+            const auto filler = shaped_read(inst.d);
+            auto* mode = builder_.CreateOr(builder_.CreateZExt(down, i64_),
+                builder_.CreateShl(builder_.CreateZExt(nine_valued(filler), i64_), constant(1U)));
+            auto* type = llvm::FunctionType::get(i32_,
+                { ptr_, i32_, ptr_, i64_, i64_, i64_, i64_, i64_, i64_, i64_ }, false);
+            builder_.CreateCall(type, helper_symbol("fsim_sk_shaped_create", type),
+                { frame_, llvm::ConstantInt::get(i32_, at), header, l, r, mode, filler.a,
+                    filler.b, filler.unknown, filler.weak });
+            check_status();
+            return;
+        }
+        default:
+            throw std::logic_error("static kernel shaped operation has no inline form");
+        }
     }
 
     void emit_dyn(const KInst& inst, const std::uint32_t at)
@@ -19717,6 +20047,10 @@ private:
         case KOp::shaped:
         // A STD.ENV assertion control or query (IEEE 1076-2019 16.5.6).
         case KOp::vhdl_assert: {
+            if (inst.op == KOp::shaped && (inst.flags & detail::shaped_inline) != 0U) {
+                emit_shaped(inst, at);
+                break;
+            }
             // E2 K1: the instruction's own helper (one per kind, no
             // dispatch over operation kinds): it reads the operation's
             // registers and writes its result through the register file (an
@@ -23008,6 +23342,8 @@ private:
         add("fsim_sk_vital_memory", helpers.vital_memory);
         add("fsim_sk_host_attribute", helpers.host_attribute);
         add("fsim_sk_shaped", helpers.shaped);
+        add("fsim_sk_shaped_create", helpers.shaped_create);
+        add("fsim_sk_shaped_copy", helpers.shaped_copy);
         add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);

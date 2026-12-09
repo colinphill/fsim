@@ -1735,7 +1735,11 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                         && templates_[index]->weak == 0U)
                     || (two_state_sv && template_vhdl[index] == 0U))
                 && templates_[index]->resume_entries.empty()
-                && !unknown_constant(*templates_[index]) });
+                && !unknown_constant(*templates_[index])
+                // Kernel arrays hold 'U' and weak planes (KOp::shaped, full
+                // code only).
+                && std::ranges::none_of(templates_[index]->code,
+                    [](const KInst& inst) { return inst.op == KOp::shaped; }) });
     }
     continuations_.assign(templates.size(), { });
     for (std::size_t index = 0U; index < templates.size(); ++index) {
@@ -2154,6 +2158,16 @@ void Interpreter::Impl::StaticKernel::canonicalize_unit(const CompiledBody& inst
             break;
         case KOp::str:
             inst.aux = bind(3U, inst.aux, inst.aux, 0U);
+            break;
+        case KOp::shaped:
+            // Its arrays (aux; a copy's source z), whose headers generated
+            // code reads (dyn_header).
+            if ((inst.flags & shaped_inline) != 0U) {
+                inst.aux = bind(3U, inst.aux, inst.aux, 0U);
+                if (inst.z != no_container) {
+                    inst.z = bind(3U, inst.z, inst.z, 0U);
+                }
+            }
             break;
         case KOp::mark:
             inst.x = bind(4U, inst.x, inst.x, 0U);
@@ -3206,8 +3220,19 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
             case KOp::vital_memory:
             case KOp::host_attribute:
             case KOp::vhdl_assert:
+                inst.y += register_base;
+                break;
             case KOp::shaped:
                 inst.y += register_base;
+                if (shaped_reads_value(inst) || shaped_writes_value(inst)) {
+                    reg(inst.d);
+                }
+                if (shaped_reads_index(inst)) {
+                    reg(inst.offset);
+                }
+                if (shaped_reads_right(inst)) {
+                    inst.imm_a += register_base;
+                }
                 break;
             // E2 K2: the operation's registers at the member's base.
             case KOp::file:
@@ -3861,6 +3886,14 @@ void Interpreter::Impl::StaticKernel::build_partitions(
                     break;
                 case KOp::str:
                     inst.aux = bind((std::uint64_t { 4 } << 40U) | inst.aux);
+                    break;
+                case KOp::shaped:
+                    if ((inst.flags & shaped_inline) != 0U) {
+                        inst.aux = bind((std::uint64_t { 4 } << 40U) | inst.aux);
+                        if (inst.z != no_container) {
+                            inst.z = bind((std::uint64_t { 4 } << 40U) | inst.z);
+                        }
+                    }
                     break;
                 case KOp::mark:
                     inst.x = 0U;

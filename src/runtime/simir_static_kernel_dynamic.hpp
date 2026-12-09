@@ -42,16 +42,8 @@ inline constexpr std::uint32_t dynamic_text_keys_flag = 512U;
 /// A flat aggregate's leaves (flat_aggregate_type): every leaf is held,
 /// its word pair masked to the leaf's width.
 inline constexpr std::uint32_t dynamic_aggregate_flag = 1024U;
-/// A rank-1 VHDL array with run-time index ranges (native_shaped_type,
-/// KOp::shaped): bit planes, see StaticKernelDynamicContainer::left.
-inline constexpr std::uint32_t dynamic_shaped_flag = 2048U;
-/// Its range is descending (downto).
-inline constexpr std::uint32_t dynamic_shaped_descending_flag = 4096U;
-/// Its payload is nine-valued (PackedLogic4::is_logic9), as the reference's
-/// operations leave it.
-inline constexpr std::uint32_t dynamic_shaped_logic9_flag = 8192U;
-/// It has a shape.
-inline constexpr std::uint32_t dynamic_shaped_set_flag = 16384U;
+/// (The shaped flags, dynamic_shaped_flag and the others, are generated
+/// code's too: simir_static_kernel_native.hpp.)
 
 /// A text slot's bytes (DynTextSlot, as the slot's two words).
 [[nodiscard]] inline std::string_view text_of(const kernel_word::Word slot) noexcept

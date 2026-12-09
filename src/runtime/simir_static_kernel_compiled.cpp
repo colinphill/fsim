@@ -2847,7 +2847,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             && containers_[container_of_register[id]].storage
                 == StaticKernelContainerStorage::dynamic
             && (dynamic_headers_[containers_[container_of_register[id]].dynamic_header].flags
-                   & static_kernel_detail::dynamic_shaped_flag)
+                   & dynamic_shaped_flag)
                 != 0U;
     };
     const auto shaped_kernel_operation = [&](const Operation& operation) {
@@ -7808,6 +7808,84 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.sub = static_cast<std::uint8_t>(op.operation);
                     inst.x = pc;
                     inst.y = 0U;
+                    // Generated code's operands (shaped_inline) when the
+                    // reference's static conditions hold; the helper (and
+                    // its deoptimization) runs the others.
+                    const bool writes_target = op.operation == VhdlShapedOperation::create
+                        || op.operation == VhdlShapedOperation::element_write
+                        || op.operation == VhdlShapedOperation::from_packed;
+                    inst.aux = container_of_register[writes_target ? op.target : op.source];
+                    inst.z = no_container;
+                    const auto element = containers_[inst.aux].type.element_width;
+                    const auto nine_valued_kind = [&](const RegisterId reg) {
+                        return reg < member.register_kinds.size()
+                            && member.register_kinds[reg] == ValueKind::logic9;
+                    };
+                    // known_index's operand: a narrow register that is not
+                    // nine-valued by kind.
+                    const auto index_register = [&](const RegisterId reg) {
+                        return reg < register_count && width[reg] != 0U && width[reg] <= 64U
+                            && !nine_valued_kind(reg);
+                    };
+                    const auto value_width = width[op.value];
+                    bool fast = element != 0U && element <= 64U;
+                    switch (op.operation) {
+                    case VhdlShapedOperation::create:
+                        if (op.operands.empty() && op.directions.empty()) {
+                            inst.flags |= static_kernel_detail::shaped_refill;
+                        } else if (op.operands.size() == 2U && op.directions.size() == 1U
+                            && index_register(op.operands[0])
+                            && index_register(op.operands[1])) {
+                            inst.offset = narrow(op.operands[0]);
+                            inst.imm_a = narrow(op.operands[1]);
+                            inst.flags |= op.directions[0] != 0U
+                                ? static_kernel_detail::shaped_down : 0U;
+                        } else {
+                            fast = false;
+                        }
+                        fast = fast && op.type.element_width == element && value_width == element;
+                        break;
+                    case VhdlShapedOperation::query:
+                        fast = fast && op.dimension == 0U && value_width <= 64U;
+                        inst.imm_a = std::uint64_t { static_cast<std::uint8_t>(op.attribute) }
+                            << 32U;
+                        break;
+                    case VhdlShapedOperation::element_read:
+                    case VhdlShapedOperation::element_write:
+                        fast = fast && op.operands.size() == 1U && op.inner.empty()
+                            && (op.operation == VhdlShapedOperation::element_write
+                                || op.target == op.source)
+                            && value_width == element && index_register(op.operands.front());
+                        if (fast) {
+                            inst.offset = narrow(op.operands.front());
+                        }
+                        break;
+                    case VhdlShapedOperation::to_packed:
+                    case VhdlShapedOperation::to_result:
+                        fast = fast && op.width == value_width && value_width != 0U
+                            && value_width <= 64U && value_width % element == 0U;
+                        break;
+                    case VhdlShapedOperation::from_packed:
+                        fast = fast && value_width != 0U && value_width <= 64U
+                            && value_width % element == 0U;
+                        break;
+                    default:
+                        fast = false;
+                        break;
+                    }
+                    if (fast) {
+                        inst.d = narrow(op.value);
+                        inst.width = static_cast<std::uint32_t>(element);
+                        inst.flags |= static_kernel_detail::shaped_inline
+                            | (nine_valued_kind(op.value) ? static_kernel_detail::shaped_value_logic9
+                                                          : 0U);
+                    } else {
+                        // The helper reads the operation (x, y).
+                        inst.flags = 0U;
+                        inst.offset = 0U;
+                        inst.imm_a = 0U;
+                        inst.aux = 0U;
+                    }
                 } else if constexpr (std::is_same_v<T, WaitSensitivity>
                     || std::is_same_v<T, Halt>) {
                     // A runtime check's halt never runs: its failure report
@@ -8853,6 +8931,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.sub = static_kernel_detail::shaped_copy;
                     inst.x = pc;
                     inst.y = 0U;
+                    inst.aux = container_of_register[op.destination];
+                    inst.z = container_of_register[op.source];
+                    inst.flags = static_kernel_detail::shaped_inline;
                     return;
                 }
                 if (emit_dyn(inst, op)) {

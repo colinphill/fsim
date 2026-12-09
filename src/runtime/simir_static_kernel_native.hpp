@@ -145,6 +145,19 @@ struct StaticKernelDynamicContainer {
 };
 static_assert(sizeof(StaticKernelDynamicContainer) == 128U);
 
+// StaticKernelDynamicContainer::flags of a shaped array, which generated
+// code reads and writes (KOp::shaped).
+/// A rank-1 VHDL array with run-time index ranges (native_shaped_type,
+/// KOp::shaped): bit planes, see StaticKernelDynamicContainer::left.
+inline constexpr std::uint32_t dynamic_shaped_flag = 2048U;
+/// Its range is descending (downto).
+inline constexpr std::uint32_t dynamic_shaped_descending_flag = 4096U;
+/// Its payload is nine-valued (PackedLogic4::is_logic9), as the reference's
+/// operations leave it.
+inline constexpr std::uint32_t dynamic_shaped_logic9_flag = 8192U;
+/// It has a shape.
+inline constexpr std::uint32_t dynamic_shaped_set_flag = 16384U;
+
 /// The round's assignments in program order; generated code appends while
 /// count < capacity and calls the effect helper otherwise.
 struct StaticKernelWriteQueue {
@@ -605,6 +618,20 @@ struct StaticKernelNativeHelpers {
     /// the caller's registers (StaticKernel::execute_shaped).
     void (*shaped)(StaticKernelNativeFrame*, kernel_word::Word* registers,
         std::uint32_t at) { };
+    /// `fsim_sk_shaped_create`: an inline KOp::shaped create of instruction
+    /// `at` (its registers read by generated code): `array` takes the range
+    /// `left` to/downto `right` (mode bit 0: descending), every element the
+    /// filler's planes (a, b, 'U' mask, weak mask; mode bit 1: nine-valued).
+    /// Nonzero when the frame's status now holds a deoptimization (the
+    /// reference runs the operation).
+    std::uint32_t (*shaped_create)(StaticKernelNativeFrame*, std::uint32_t at,
+        StaticKernelDynamicContainer* array, std::int64_t left, std::int64_t right,
+        std::uint64_t mode, std::uint64_t a, std::uint64_t b, std::uint64_t unknown,
+        std::uint64_t weak) { };
+    /// `fsim_sk_shaped_copy`: an inline KOp::shaped copy of `source` into
+    /// `target`; nonzero as shaped_create.
+    std::uint32_t (*shaped_copy)(StaticKernelNativeFrame*, std::uint32_t at,
+        StaticKernelDynamicContainer* target, const StaticKernelDynamicContainer* source) { };
     /// `fsim_sk_vhdl_assert`: KOp::vhdl_assert (a STD.ENV assertion control
     /// or query) of instruction `at` against the caller's registers.
     void (*vhdl_assert)(StaticKernelNativeFrame*, kernel_word::Word* registers,

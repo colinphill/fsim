@@ -2289,6 +2289,41 @@ void Interpreter::Impl::StaticKernel::native_dedicated(
     }
 }
 
+namespace {
+
+/// Fills `array` with `count` elements of `filler` (execute_shaped's
+/// create on reserved planes).
+void fill_shaped(StaticKernelDynamicContainer& array, const std::uint64_t count,
+    const std::uint64_t words, const kernel_word::UWord& filler)
+{
+    const auto width = array.element_width;
+    const auto capacity = array.capacity;
+    const std::uint64_t planes[4] = { filler.value.a, filler.value.b, filler.unknown,
+        filler.weak };
+    for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
+        auto* data = array.data + plane * capacity;
+        if (width == 1U) {
+            std::fill(data, data + words, planes[plane] != 0U ? ~std::uint64_t { 0 } : 0U);
+        } else {
+            std::fill(data, data + words, std::uint64_t { 0 });
+        }
+    }
+    if (width != 1U) {
+        for (std::uint64_t ordinal = 0U; ordinal < count; ++ordinal) {
+            set_shaped_bits(array, ordinal * width, width, filler);
+        }
+    }
+    const auto bits = count * width;
+    if (bits % 64U != 0U) {
+        const auto m = kw::mask(static_cast<std::uint32_t>(bits % 64U));
+        for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
+            array.data[plane * capacity + bits / 64U] &= m;
+        }
+    }
+}
+
+} // namespace
+
 bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
     Word* registers, const KInst& inst, const std::uint32_t member_index,
     const bool two_state_code)
@@ -2432,30 +2467,7 @@ bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
         } catch (const std::bad_alloc&) {
             deoptimize();
         }
-        const auto capacity = target.capacity;
-        const std::uint64_t planes[4] = { filler.value.a, filler.value.b, filler.unknown,
-            filler.weak };
-        for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
-            auto* data = target.data + plane * capacity;
-            if (width == 1U) {
-                const auto fill = planes[plane] != 0U ? ~std::uint64_t { 0 } : 0U;
-                std::fill(data, data + *words, fill);
-            } else {
-                std::fill(data, data + *words, std::uint64_t { 0 });
-            }
-        }
-        if (width != 1U) {
-            for (std::uint64_t ordinal = 0U; ordinal < count; ++ordinal) {
-                set_shaped_bits(target, ordinal * width, width, filler);
-            }
-        }
-        const auto bits = count * width;
-        if (bits % 64U != 0U) {
-            const auto m = kw::mask(static_cast<std::uint32_t>(bits % 64U));
-            for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
-                target.data[plane * capacity + bits / 64U] &= m;
-            }
-        }
+        fill_shaped(target, count, *words, filler);
         target.size = count;
         target.left = left;
         target.right = right;
@@ -2583,6 +2595,61 @@ void Interpreter::Impl::StaticKernel::native_shaped(StaticKernelNativeFrame* fra
     } catch (...) {
         kernel.scratch().native_exception = std::current_exception();
         frame->status = 1U;
+    }
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::native_shaped_create(
+    StaticKernelNativeFrame* frame, const std::uint32_t at,
+    StaticKernelDynamicContainer* array, const std::int64_t left, const std::int64_t right,
+    const std::uint64_t mode, const std::uint64_t a, const std::uint64_t b,
+    const std::uint64_t unknown, const std::uint64_t weak)
+{
+    // execute_shaped's create (its checks done by generated code): the
+    // count a budget or the memory does not allow is the reference's.
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    const auto& program = *static_cast<const CompiledBody*>(frame->program);
+    const auto deoptimize = [&] {
+        kernel.scratch().pending_deopt = KernelDeopt { program.code[at].x, false };
+        frame->status = 2U;
+        return 1U;
+    };
+    const bool down = (mode & 1U) != 0U;
+    const std::uint64_t count = (down ? left < right : left > right) ? 0U
+        : (down ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
+                : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left))
+            + 1U;
+    const auto words = shaped_plane_words(*array, count);
+    if (!words) {
+        return deoptimize();
+    }
+    try {
+        reserve_shaped(*array, *words);
+    } catch (const std::bad_alloc&) {
+        return deoptimize();
+    }
+    fill_shaped(*array, count, *words, kw::UWord { { a, b }, unknown, weak });
+    array->size = count;
+    array->left = left;
+    array->right = right;
+    array->flags = (array->flags & ~(dynamic_shaped_descending_flag | dynamic_shaped_logic9_flag))
+        | dynamic_shaped_set_flag | (down ? dynamic_shaped_descending_flag : 0U)
+        | ((mode & 2U) != 0U ? dynamic_shaped_logic9_flag : 0U);
+    return 0U;
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::native_shaped_copy(
+    StaticKernelNativeFrame* frame, const std::uint32_t at,
+    StaticKernelDynamicContainer* target, const StaticKernelDynamicContainer* source)
+{
+    try {
+        copy_shaped(*target, *source);
+        return 0U;
+    } catch (const std::bad_alloc&) {
+        auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().pending_deopt = KernelDeopt { program.code[at].x, false };
+        frame->status = 2U;
+        return 1U;
     }
 }
 
@@ -3965,6 +4032,8 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.host_attribute
         = &StaticKernel::native_dedicated<KOp::host_attribute>;
     helpers.shaped = &StaticKernel::native_shaped;
+    helpers.shaped_create = &StaticKernel::native_shaped_create;
+    helpers.shaped_copy = &StaticKernel::native_shaped_copy;
     helpers.sva_tick = &StaticKernel::native_sva_tick;
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;
