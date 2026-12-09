@@ -4859,6 +4859,13 @@ private:
         std::atomic<bool> ready { false };
         bool stop { false };
         std::thread worker;
+        LazyCompiler() = default;
+        LazyCompiler(const LazyCompiler&) = delete;
+        LazyCompiler& operator=(const LazyCompiler&) = delete;
+        /// Leaves the registry and joins the worker, whatever destroys it:
+        /// the kernel's destructor, or a constructor that throws after the
+        /// first lazy batch started the worker.
+        ~LazyCompiler();
     };
     std::unique_ptr<LazyCompiler> lazy_compiler_;
     std::uint32_t lazy_threshold_ { };

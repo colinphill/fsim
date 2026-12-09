@@ -1061,6 +1061,12 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::wide_store:
             case KOp::wide_part_insert:
             case KOp::wide_alu:
+            // Define no register: `d` is no destination (a coverage
+            // instruction's is 0, a slot store's names the slot), so the
+            // masks of the register it numbers stay as they are.
+            case KOp::coverage:
+            case KOp::store_slot_part:
+            case KOp::store_slot_dynamic:
                 break;
             default:
                 set_unknown(inst.d, result_unknown, result_weak);

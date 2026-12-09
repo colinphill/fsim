@@ -1206,6 +1206,16 @@ foreach(workspace_case IN ITEMS application configuration controls long_paths sy
   target_link_libraries(
     fsim_workspace_${workspace_case}_tests PRIVATE ${FSIM_CLI_LIBRARY})
 endforeach()
+# The application cases with every lazy kernel template left on the bytecode
+# tier: which tier runs a member otherwise depends on when the background
+# compiler finishes (a coverage hit there once cleared a register's 'H').
+fsim_register_simple_test(
+  fsim.application.workspace-application-bytecode
+  fsim_workspace_application_tests
+  "fast;application;workspace;kernel;bytecode"
+)
+set_tests_properties(fsim.application.workspace-application-bytecode
+  PROPERTIES ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=100000000")
 target_link_libraries(fsim_workspace_store_tests PRIVATE fsim_sqlite)
 target_link_libraries(fsim_workspace_selection_tests PRIVATE fsim_sqlite)
 

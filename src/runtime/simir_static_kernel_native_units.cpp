@@ -501,15 +501,16 @@ void Interpreter::Impl::StaticKernel::stop_lazy_worker(void* const compiler) noe
     }
 }
 
+Interpreter::Impl::StaticKernel::LazyCompiler::~LazyCompiler()
+{
+    if (!lazy_registry_destroyed.load()) {
+        LazyCompilerRegistry::instance().remove(this);
+    }
+    stop_lazy_worker(this);
+}
+
 void Interpreter::Impl::StaticKernel::stop_lazy_compiler() noexcept
 {
-    if (!lazy_compiler_) {
-        return;
-    }
-    if (!lazy_registry_destroyed.load()) {
-        LazyCompilerRegistry::instance().remove(lazy_compiler_.get());
-    }
-    stop_lazy_worker(lazy_compiler_.get());
     lazy_compiler_.reset();
 }
 
