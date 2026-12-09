@@ -1709,6 +1709,18 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE");
         return text != nullptr && std::string_view { text } == "2";
     }();
+    // A template of at least 64 instructions gets a two-state variant (a
+    // second compilation) only when its instances times its estimated run
+    // size reach this weight (FSIM_STATIC_KERNEL_TWO_STATE_MIN_WEIGHT, 0:
+    // every eligible template). REPLAN R7 S1f: rs_thru_tb's large process
+    // bodies (one to three instances, about 1000 instructions per run)
+    // compiled twice for no gain; 4096 and 16384 measured alike, mixed b0
+    // 3.33 -> 3.24 s, default budget 2.68 -> 2.63 s.
+    static const std::size_t two_state_min_weight = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE_MIN_WEIGHT");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                               : std::size_t { 4096 };
+    }();
     for (std::size_t index = 0U; index < templates_.size(); ++index) {
         // Instances times size estimates how much run time a template
         // carries; only the heaviest get the slower optimizing backend.
@@ -1735,7 +1747,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                         && templates_[index]->weak == 0U)
                     || (two_state_sv && template_vhdl[index] == 0U))
                 && templates_[index]->resume_entries.empty()
-                && !unknown_constant(*templates_[index]) });
+                && !unknown_constant(*templates_[index])
+                && (size < 64U || template_units[index] * run_size >= two_state_min_weight) });
     }
     continuations_.assign(templates.size(), { });
     for (std::size_t index = 0U; index < templates.size(); ++index) {
