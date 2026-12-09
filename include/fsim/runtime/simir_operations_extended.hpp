@@ -265,9 +265,12 @@ struct SubprogramCopy {
 /// 4.3, 12.1). The invocation names that register (InvokeSubprogram::
 /// windows); no copy is made, so the enclosing activation sees every write
 /// at once and a debugger reading either frame sees one object.
+/// `width` is a packed window's width when the lowering knows it (the
+/// enclosing register's), else 0, as SubprogramCopy::width.
 struct SubprogramWindow {
     SubprogramRegisterKind kind { SubprogramRegisterKind::packed };
     std::uint32_t reg { };
+    std::uint32_t width { };
     friend bool operator==(const SubprogramWindow&, const SubprogramWindow&)
         = default;
 };

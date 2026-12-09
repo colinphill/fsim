@@ -47,7 +47,8 @@
 # the variables and formals of the activations enclosing them through
 # window registers (REPLAN R4 static link; key part 40 names each enclosing
 # frame's key, budget 0; values: nvc 1.23.1 and Vivado xsim 2025.2.1;
-# the kernel binds a window per invocation of a nested program, 38 in all),
+# the kernel passes the windows of each invocation of a nested program as
+# copies in and out, 38 in all),
 # one for the nested string function of a procedure, called from its
 # declarations' initializers before and after a later string variable and
 # from its statements (windows: the enclosing declarations preceding the

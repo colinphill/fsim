@@ -874,31 +874,9 @@ private:
         /// containers), which its container operations name
         /// (container_object_of).
         std::vector<ContainerObjectId> bound_containers;
-        /// A program with window registers (REPLAN R4 static link): per
-        /// register file, each register's window index (no_slot: its own),
-        /// sized to the file; each window's register file; and what each
-        /// window of the running activation denotes: register `reg` of
-        /// member `member`, the live activation of the subprogram enclosing
-        /// it (VHDL has no closures: while a program that does not suspend
-        /// runs, no later activation of its enclosing subprogram is between
-        /// them on the call stack, so the enclosing one is its member's
-        /// live state, or the invoking process's member's). Its operations
-        /// resolve a window at every access (window_register): the
-        /// enclosing activation sees each write at once. It runs on the
-        /// reference registers (not compiled).
-        bool windowed { };
-        std::vector<std::uint32_t> packed_windows;
-        std::vector<std::uint32_t> string_windows;
-        std::vector<std::uint32_t> container_windows;
-        std::vector<SubprogramRegisterKind> window_kinds;
-        struct WindowTarget {
-            std::uint32_t member { static_kernel_detail::no_slot };
-            std::uint32_t reg { };
-        };
-        std::vector<WindowTarget> window_targets;
-        /// Its operations bind registers of its own to a windowed program's
-        /// windows: it runs on the reference registers too, which the
-        /// windows denote.
+        /// Its operations invoke a program with window registers (REPLAN R4
+        /// static link), which the kernel passes as copies
+        /// (add_subprogram_members): its operations are not its program's.
         bool binds_windows { };
         /// A VHDL process (delta rounds); otherwise SystemVerilog.
         bool vhdl { };
@@ -1672,58 +1650,13 @@ private:
         /// A protected method program's container binding
         /// (Member::bound_containers).
         std::vector<ContainerObjectId> bound_containers;
-        /// A windowed program's binding (Member::window_targets).
-        std::vector<Member::WindowTarget> window_targets;
     };
     void capture_activation(const Member& member, SubprogramActivationState& state) const;
-    /// The register a windowed member's register `id` denotes (REPLAN R4
-    /// static link), or null for one of its own (Member::windowed).
-    [[nodiscard]] PackedLogic4* window_register(Member& member,
-        const RegisterId id)
-    {
-        if (!member.windowed || id >= member.packed_windows.size()
-            || member.packed_windows[id] == static_kernel_detail::no_slot) {
-            return nullptr;
-        }
-        const auto& target = member.window_targets[member.packed_windows[id]];
-        return &members_[target.member].registers[target.reg];
-    }
-    [[nodiscard]] const PackedLogic4* window_register(const Member& member,
-        const RegisterId id) const
-    {
-        return const_cast<StaticKernel*>(this)->window_register(
-            const_cast<Member&>(member), id);
-    }
-    [[nodiscard]] KernelString* window_string(Member& member,
-        const StringRegisterId id)
-    {
-        if (!member.windowed || id >= member.string_windows.size()
-            || member.string_windows[id] == static_kernel_detail::no_slot) {
-            return nullptr;
-        }
-        const auto& target = member.window_targets[member.string_windows[id]];
-        return &members_[target.member].strings[target.reg];
-    }
-    [[nodiscard]] Impl::SharedContainerValue* window_container(Member& member,
-        const ContainerRegisterId id)
-    {
-        if (!member.windowed || id >= member.container_windows.size()
-            || member.container_windows[id] == static_kernel_detail::no_slot) {
-            return nullptr;
-        }
-        const auto& target
-            = member.window_targets[member.container_windows[id]];
-        return &members_[target.member].dynamic_containers[target.reg];
-    }
-    /// A member's register as its operations name it: a window's target
-    /// (window_register), else its own (REPLAN R4 static link).
+    /// A member's reference register.
     [[nodiscard]] PackedLogic4& member_packed(const std::uint32_t member_index,
         const std::uint32_t pc, const RegisterId id)
     {
         auto& member = members_[member_index];
-        if (auto* window = window_register(member, id)) [[unlikely]] {
-            return *window;
-        }
         if (id >= member.registers.size()) {
             fail(member_index, pc, "invalid register ID");
         }
@@ -1733,9 +1666,6 @@ private:
         const std::uint32_t pc, const StringRegisterId id)
     {
         auto& member = members_[member_index];
-        if (auto* window = window_string(member, id)) [[unlikely]] {
-            return *window;
-        }
         if (id >= member.strings.size()) {
             fail(member_index, pc, "invalid string register ID");
         }
@@ -1747,16 +1677,9 @@ private:
         const std::uint32_t member_index, const ContainerRegisterId id)
     {
         auto& member = members_[member_index];
-        if (auto* window = window_container(member, id)) [[unlikely]] {
-            return *window ? window : nullptr;
-        }
         return member.dynamic_container(id) ? &member.dynamic_containers[id]
                                             : nullptr;
     }
-    /// What window `kind`/`reg` of the invoking member `caller` names for
-    /// an invocation: its own register, or what its window denotes.
-    [[nodiscard]] Member::WindowTarget window_binding(std::uint32_t caller,
-        SubprogramRegisterKind kind, std::uint32_t reg) const;
     /// The program activations of the running thread, outermost first: a
     /// debug frame of depth d (DebugFrameProgram::activation_depth) is entry
     /// d - 1 (gate BF P1, kernel debug half). `state` holds an activation
@@ -5178,6 +5101,7 @@ private:
     std::uint64_t profile_contextual_generic_ { };
     /// Activations binding container slots (REPLAN R4).
     std::uint64_t profile_container_slot_activations_ { };
+    /// Activations of programs with window registers (passed as copies).
     std::uint64_t profile_window_activations_ { };
     std::uint64_t profile_contextual_activations_ { };
     /// Runs of members' operation tiers (a member the compiled tier does not

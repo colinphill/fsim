@@ -2238,10 +2238,15 @@ Lowerer::lower_hir_shared_subprogram(
         window_registers.reserve(plan->windows.size());
         for (const auto& window : plan->windows) {
             std::uint32_t own { };
+            std::uint32_t width { };
             switch (window.kind) {
             case SubprogramRegisterKind::packed:
                 own = child.allocate_register(
                     register_width(window.reg), register_domain(window.reg));
+                width = register_width(window.reg)
+                        <= std::numeric_limits<std::uint32_t>::max()
+                    ? static_cast<std::uint32_t>(register_width(window.reg))
+                    : 0U;
                 break;
             case SubprogramRegisterKind::string:
                 own = child.allocate_string_register();
@@ -2252,7 +2257,7 @@ Lowerer::lower_hir_shared_subprogram(
                 break;
             }
             window_registers.push_back(own);
-            child.process_.windows.push_back({ window.kind, own });
+            child.process_.windows.push_back({ window.kind, own, width });
         }
         const auto mapped = [&](const SubprogramRegisterKind kind,
                                 const std::uint32_t reg) {

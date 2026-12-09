@@ -1029,38 +1029,6 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // values (StaticKernel::plan_reference_containers).
     // (By program and invoking language: [2 * id + vhdl].)
     std::vector<std::uint8_t> subprogram_state(2U * subprograms_.size(), 0U);
-    // The programs that may suspend the invoking thread: a wait or a
-    // STOP/FINISH, directly or in a program they invoke (as the kernel's
-    // StaticKernel::subprogram_suspends; 0: unknown, 1: being checked,
-    // 2: may suspend, 3: does not).
-    std::vector<std::uint8_t> suspend_state(subprograms_.size(), 0U);
-    const auto may_suspend = [&](const auto& self, const SubprogramId id) -> bool {
-        if (id >= subprograms_.size()) {
-            return false;
-        }
-        auto& state = suspend_state[id];
-        if (state != 0U) {
-            return state == 2U;
-        }
-        state = 1U;
-        bool suspends = false;
-        const auto& listed = subprograms_[id].operations;
-        Operation expanded_scratch;
-        for (std::size_t at = 0U; at < listed.size() && !suspends; ++at) {
-            suspends = visit_operation([&](const auto& op) -> bool {
-                using T = std::decay_t<decltype(op)>;
-                if constexpr (std::is_same_v<T, InvokeSubprogram>) {
-                    return self(self, op.callee);
-                } else {
-                    return std::is_same_v<T, WaitFor> || std::is_same_v<T, WaitForever>
-                        || std::is_same_v<T, WaitOn> || std::is_same_v<T, Pause>
-                        || std::is_same_v<T, Stop>;
-                }
-            }, listed.expanded_ref(at, expanded_scratch));
-        }
-        suspend_state[id] = suspends ? 2U : 3U;
-        return suspends;
-    };
     const auto subprogram_check = [&](const auto& self,
                                       const SubprogramId id,
                                       const bool vhdl) -> bool {
@@ -1077,16 +1045,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         const auto& program = subprograms_[id];
         // Its container registers stay reference-format, fresh at each
         // activation (StaticKernel::add_subprogram_members).
-        // A program with window registers (REPLAN R4 static link) reads
-        // and writes its enclosing activation in place, the live state of
-        // that subprogram's member (StaticKernel::Member::windowed); one
-        // that may suspend would leave it parked (the enclosing activation
-        // is set aside while the invoking thread waits), so it runs in the
-        // reference interpreter until the kernel keeps window targets
-        // across a parked activation.
-        const char* refused
-            = !program.windows.empty() && may_suspend(may_suspend, id)
-            ? "windows_suspend" : nullptr;
+        // (A program with window registers, REPLAN R4 static link, takes
+        // them as copies in the kernel: StaticKernel::add_subprogram_members.)
+        const char* refused = nullptr;
         const auto count = program.operations.size();
         std::size_t at = 0U;
         for (; at < count && refused == nullptr; ++at) {

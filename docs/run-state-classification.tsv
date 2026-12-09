@@ -1321,13 +1321,7 @@ kernel.member	contextual_compilable	D	static member structure from the artifact 
 kernel.member	bound_signals	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
 kernel.member	bound_slots	W	assigned at every activation entry (bind_activation), kept with a suspended activation's state (capture_activation): dead at rest
 kernel.member	bound_containers	W	a protected method program's container binding (REPLAN R4), assigned at every activation entry (invoke_subprogram), kept with a suspended activation's state (capture_activation): dead at rest
-kernel.member	windowed	D	a program with window registers (REPLAN R4 static link): from the artifact's program (add_subprogram_members)
-kernel.member	packed_windows	D	each register's window index of a windowed program: from the artifact's program (add_subprogram_members)
-kernel.member	string_windows	D	each string register's window index of a windowed program: from the artifact's program (add_subprogram_members)
-kernel.member	container_windows	D	each container register's window index of a windowed program: from the artifact's program (add_subprogram_members)
-kernel.member	window_kinds	D	each window's register file: from the artifact's program (add_subprogram_members)
-kernel.member	window_targets	W	a windowed program's binding (REPLAN R4 static link), assigned at every activation entry (run_activation), kept with a set-aside activation's state (capture_activation): dead at rest
-kernel.member	binds_windows	D	its operations bind windows of an invoked program: from the artifact's operations (add_subprogram_members)
+kernel.member	binds_windows	D	its operations invoke a program with window registers, which the kernel passes as copies (its operations are its own): from the artifact's operations (add_subprogram_members)
 kernel.member	kernel_dynamic_lent	W	set for one run of reference operations (HeldContainerLoan) and cleared at its end: false at rest
 kernel.member	reference_containers	D	static: the plan's reference-format registers
 kernel.member	resident_thread	D	run_state_io spills every resident stack first (spill_resident_stack): no_slot in the saved and the restored state

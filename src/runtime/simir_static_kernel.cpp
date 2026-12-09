@@ -9821,11 +9821,6 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
     auto& registers = member.registers;
     const auto reg = [&](const RegisterId id,
                          const InstructionIndex at) -> PackedLogic4& {
-        // A window register denotes the enclosing activation's (REPLAN R4
-        // static link).
-        if (auto* window = window_register(member, id)) [[unlikely]] {
-            return *window;
-        }
         if (id >= registers.size()) {
             fail(member_index, at, "invalid register ID");
         }

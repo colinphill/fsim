@@ -426,18 +426,6 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                     mark(copy.caller);
                 }
             }
-            // So does a container a windowed program's window denotes
-            // (REPLAN R4 static link: Member::windowed).
-            if (!invoke->windows.empty() && invoke->callee < impl_.subprograms.size()
-                && impl_.subprograms[invoke->callee]) {
-                const auto& windows = impl_.subprograms[invoke->callee]->windows;
-                for (std::size_t window = 0U;
-                     window < windows.size() && window < invoke->windows.size(); ++window) {
-                    if (windows[window].kind == SubprogramRegisterKind::container) {
-                        mark(static_cast<ContainerRegisterId>(invoke->windows[window]));
-                    }
-                }
-            }
         } else if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
             const auto id = bind->destination;
             if (member.dynamic_container(id)) {
@@ -1471,10 +1459,11 @@ void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t i
     const bool shareable, std::map<BodyShareKey, BodyTemplate>& templates)
 {
     auto& member = members_[index];
-    // Members whose body binds per activation, windows, threads, containers
-    // or programs of their own compile it themselves.
+    // Members whose body binds per activation, copies windows (operations
+    // of its own), threads, containers or programs of their own compile it
+    // themselves.
     const bool keyed = shareable && member.contextual_representatives.empty()
-        && !member.windowed && !member.binds_windows && !member.thread_contexts
+        && !member.binds_windows && !member.thread_contexts
         && !member.isolated_forks && !member.program_owner && !member.resolver
         && !member.conversion && member.driver == no_slot
         && member.subprogram == no_slot && member.string_file == no_slot
@@ -1896,13 +1885,6 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
 std::optional<Interpreter::Impl::StaticKernel::CompiledBody>
 Interpreter::Impl::StaticKernel::compile(const std::uint32_t member_index)
 {
-    // A windowed program's operations, and those binding a windowed
-    // program's windows, run on the reference registers the windows
-    // denote (REPLAN R4 static link; compiled windows are R7's).
-    if (const auto& member = members_[member_index];
-        member.windowed || member.binds_windows) {
-        return std::nullopt;
-    }
     if (const auto& member = members_[member_index];
         !member.contextual_representatives.empty()) {
         // A contextual program (REPLAN R3 step 4a): one body for every
