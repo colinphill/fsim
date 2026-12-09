@@ -2836,6 +2836,14 @@ private:
     [[nodiscard]] const char* execute_wide_alu(
         const static_kernel_detail::CompiledBody& body, Word* registers,
         const static_kernel_detail::KInst& inst);
+    /// execute_wide_alu's extract, insert and dynamic part select into a
+    /// wide register, a word at a time over the value words and masks
+    /// (REPLAN R7 S4b). False, with nothing written, where the reference
+    /// value functions decide (a 'U' or weak bit bound for a register
+    /// without masks, an insert of such bits into a Logic4 value).
+    [[nodiscard]] bool wide_field_alu(
+        const static_kernel_detail::CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst);
     static void native_fail(StaticKernelNativeFrame* frame, std::uint32_t at,
         std::uint32_t reason);
     void compile_members();
@@ -4881,6 +4889,9 @@ private:
         std::optional<static_kernel_detail::KernelDeopt> pending_deopt;
         /// KOp::wide_move value planes.
         std::vector<std::uint64_t> wide_move;
+        /// wide_field_alu result planes (value a, value b, 'U' mask, weak
+        /// mask).
+        std::vector<std::uint64_t> wide_field;
         /// KOp::wide_concat result (aval, bval and 'U' words).
         std::vector<std::uint64_t> wide_concat;
         /// The operand registers of the generic instruction running.

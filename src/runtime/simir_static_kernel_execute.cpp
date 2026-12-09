@@ -4357,10 +4357,244 @@ void Interpreter::Impl::StaticKernel::set_wide_value_at(const CompiledBody& body
     }
 }
 
+bool Interpreter::Impl::StaticKernel::wide_field_alu(const CompiledBody& body,
+    Word* registers, const KInst& inst)
+{
+    const auto family = static_cast<WideFamily>(inst.offset);
+    const auto has = [&](const std::uint32_t group, const std::uint32_t slot) {
+        return (inst.aux & (group << slot)) != 0U;
+    };
+    // Operand `slot` (register `reg`, `width` bits): its four planes, the
+    // value word's a and b, the 'U' mask and the weak mask (each element's
+    // encoding is its own bits', kernel_word::logic9_uword).
+    struct Planes {
+        std::uint64_t a { };
+        std::uint64_t b { };
+        std::uint64_t unknown { };
+        std::uint64_t weak { };
+    };
+    struct Operand {
+        const Word* words { };
+        const Word* masks { };
+        std::uint32_t chunks { };
+        Word narrow { };
+        std::uint64_t narrow_unknown { };
+        std::uint64_t narrow_weak { };
+        bool wide { };
+    };
+    const auto operand = [&](const std::uint32_t slot, const std::uint32_t reg,
+                             const std::uint32_t width) {
+        Operand result;
+        if (has(wide_alu_wide, slot)) {
+            result.wide = true;
+            result.chunks = wide_chunks(width);
+            result.words = registers + reg;
+            result.masks = has(wide_alu_masks, slot) ? registers + reg + result.chunks
+                                                     : nullptr;
+            return result;
+        }
+        result.chunks = 1U;
+        result.narrow = registers[reg];
+        if (body.shadow_base != 0U && reg < body.tracked.size() && body.tracked[reg] != 0U) {
+            result.narrow_unknown = registers[body.shadow_base + reg].a;
+            result.narrow_weak = body.weak != 0U ? registers[body.shadow_base + reg].b : 0U;
+        }
+        return result;
+    };
+    const auto word_of = [](const Operand& from, const std::uint32_t chunk) {
+        if (!from.wide) {
+            return Planes { from.narrow.a, from.narrow.b, from.narrow_unknown,
+                from.narrow_weak };
+        }
+        const auto value = from.words[chunk];
+        const auto masks = from.masks != nullptr ? from.masks[chunk] : Word { };
+        return Planes { value.a, value.b, masks.a, masks.b };
+    };
+    // `count` (1..64) bits of `from` at bit `bit`.
+    const auto read = [&](const Operand& from, const std::uint64_t bit,
+                          const std::uint32_t count) {
+        const auto chunk = static_cast<std::uint32_t>(bit / 64U);
+        const auto shift = static_cast<std::uint32_t>(bit % 64U);
+        auto low = word_of(from, chunk);
+        Planes result { low.a >> shift, low.b >> shift, low.unknown >> shift,
+            low.weak >> shift };
+        if (shift != 0U && shift + count > 64U && chunk + 1U < from.chunks) {
+            const auto high = word_of(from, chunk + 1U);
+            result.a |= high.a << (64U - shift);
+            result.b |= high.b << (64U - shift);
+            result.unknown |= high.unknown << (64U - shift);
+            result.weak |= high.weak << (64U - shift);
+        }
+        const auto m = kw::mask(count);
+        return Planes { result.a & m, result.b & m, result.unknown & m, result.weak & m };
+    };
+    const auto width = inst.width;
+    const auto chunks = wide_chunks(width);
+    auto& planes = scratch().wide_field;
+    planes.assign(4U * chunks, 0U);
+    auto* plane_a = planes.data();
+    auto* plane_b = plane_a + chunks;
+    auto* plane_u = plane_b + chunks;
+    auto* plane_w = plane_u + chunks;
+    const auto write = [&](const std::uint64_t bit, const std::uint32_t count,
+                           const Planes& value) {
+        const auto chunk = bit / 64U;
+        const auto shift = bit % 64U;
+        const auto m = kw::mask(count);
+        const auto put = [&](std::uint64_t* plane, const std::uint64_t field) {
+            plane[chunk] = (plane[chunk] & ~(m << shift)) | ((field & m) << shift);
+            if (shift != 0U && shift + count > 64U) {
+                const auto spill = 64U - shift;
+                plane[chunk + 1U] = (plane[chunk + 1U] & ~(m >> spill))
+                    | ((field & m) >> spill);
+            }
+        };
+        put(plane_a, value.a);
+        put(plane_b, value.b);
+        put(plane_u, value.unknown);
+        put(plane_w, value.weak);
+    };
+    // `count` bits of `from` at `from_bit` to the result's bit `to_bit`.
+    const auto copy = [&](const Operand& from, const std::uint64_t from_bit,
+                          const std::uint64_t to_bit, const std::uint64_t count) {
+        for (std::uint64_t done = 0U; done < count; done += 64U) {
+            const auto chunk = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(64U, count - done));
+            write(to_bit + done, chunk, read(from, from_bit + done, chunk));
+        }
+    };
+    // Whether `from` (`width` bits) has a 'U' or weak bit.
+    const auto any_masked = [&](const Operand& from, const std::uint32_t bits) {
+        for (std::uint32_t chunk = 0U; chunk < from.chunks; ++chunk) {
+            const auto m = kw::mask(std::min(64U, bits - 64U * chunk));
+            const auto planes_of = word_of(from, chunk);
+            if (((planes_of.unknown | planes_of.weak) & m) != 0U) {
+                return true;
+            }
+        }
+        return false;
+    };
+    switch (family) {
+    case WideFamily::extract: {
+        // imm_a the offset, imm_b the source's width.
+        const auto source = operand(1U, inst.x, static_cast<std::uint32_t>(inst.imm_b));
+        copy(source, inst.imm_a, 0U, width);
+        break;
+    }
+    case WideFamily::insert: {
+        // imm_a the inserted value's width, imm_b the offset; the target
+        // (slot 1) has the result's width.
+        const auto target = operand(1U, inst.x, width);
+        const auto value_width = static_cast<std::uint32_t>(inst.imm_a);
+        const auto value = operand(2U, inst.y, value_width);
+        // PackedLogic4::insert_bits of nine-valued bits into a Logic4 value:
+        // the reference decides.
+        if (!has(wide_alu_logic9, 1U) && !any_masked(target, width)
+            && any_masked(value, value_width)) {
+            return false;
+        }
+        copy(target, 0U, 0U, width);
+        copy(value, 0U, inst.imm_b, value_width);
+        break;
+    }
+    case WideFamily::dynamic_part_select: {
+        // imm_a the source's width, imm_b the part, y the 32 bit base
+        // (dynamic_part_select_value): bits outside the source are X (0 for
+        // two-state, X for a Logic9 source), an unknown base selects
+        // nothing.
+        const auto source_width = static_cast<std::uint32_t>(inst.imm_a);
+        const auto source = operand(1U, inst.x, source_width);
+        const auto base = operand(2U, inst.y, 32U);
+        const bool logic9_source = has(wide_alu_logic9, 1U) || any_masked(source, source_width);
+        if ((inst.flags & flag_two_state) == 0U || logic9_source) {
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                const auto m = kw::mask(std::min(64U, width - 64U * chunk));
+                plane_a[chunk] = m;
+                plane_b[chunk] = m;
+            }
+        }
+        const auto base_word = word_of(base, 0U);
+        if ((base_word.b & kw::mask(32U)) != 0U) {
+            break;
+        }
+        const auto& part = body.parts[inst.imm_b];
+        const auto signed_base = static_cast<std::int64_t>(
+            static_cast<std::int32_t>(static_cast<std::uint32_t>(base_word.a)));
+        const auto lower = std::min(part.left, part.right);
+        const auto upper = std::max(part.left, part.right);
+        const auto edge = static_cast<std::int64_t>(width - 1U);
+        const bool increasing = (inst.flags & flag_increasing) != 0U;
+        const bool descending = (inst.flags & flag_descending) != 0U;
+        const auto selected_right = increasing
+            ? signed_base + (descending ? 0 : edge)
+            : signed_base - (descending ? edge : 0);
+        const auto source_bits = static_cast<std::int64_t>(source_width);
+        if ((descending && part.right == lower) || (!descending && part.right == upper)) {
+            // Result bit i reads source bit first + i.
+            const auto first = static_cast<std::int64_t>(part.base_offset)
+                + (descending ? selected_right - part.right : part.right - selected_right);
+            auto low = descending ? lower - selected_right : selected_right - upper;
+            auto high = descending ? upper - selected_right : selected_right - lower;
+            low = std::max<std::int64_t>(low, 0);
+            high = std::min<std::int64_t>(high, edge);
+            high = std::min<std::int64_t>(high, source_bits - 1 - first);
+            low = std::max<std::int64_t>(low, -first);
+            if (low <= high) {
+                copy(source, static_cast<std::uint64_t>(first + low),
+                    static_cast<std::uint64_t>(low), static_cast<std::uint64_t>(high - low + 1));
+            }
+        } else {
+            for (std::uint32_t bit = 0U; bit < width; ++bit) {
+                const auto selected = descending
+                    ? selected_right + static_cast<std::int64_t>(bit)
+                    : selected_right - static_cast<std::int64_t>(bit);
+                if (selected < lower || selected > upper) {
+                    continue;
+                }
+                const auto offset = support::index_distance(selected, part.right);
+                if (offset > std::numeric_limits<std::uint32_t>::max() - part.base_offset
+                    || part.base_offset + offset >= source_width) {
+                    continue;
+                }
+                copy(source, part.base_offset + offset, bit, 1U);
+            }
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+    const bool masked = has(wide_alu_masks, 0U);
+    if (!masked) {
+        // set_wide_value_at coerces nine-valued bits: the reference's.
+        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+            if ((plane_u[chunk] | plane_w[chunk]) != 0U) {
+                return false;
+            }
+        }
+    }
+    const auto base = inst.d;
+    for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+        const auto m = kw::mask(std::min(64U, width - 64U * chunk));
+        registers[base + chunk] = { plane_a[chunk] & m, plane_b[chunk] & m };
+        if (masked) {
+            registers[base + chunks + chunk]
+                = { plane_u[chunk] & m, body.weak != 0U ? plane_w[chunk] & m : 0U };
+        }
+    }
+    return true;
+}
+
 const char* Interpreter::Impl::StaticKernel::execute_wide_alu(const CompiledBody& body,
     Word* registers, const KInst& inst)
 {
     const auto family = static_cast<WideFamily>(inst.offset);
+    if ((family == WideFamily::extract || family == WideFamily::insert
+            || family == WideFamily::dynamic_part_select)
+        && (inst.aux & (wide_alu_wide << 0U)) != 0U
+        && wide_field_alu(body, registers, inst)) {
+        return nullptr;
+    }
     const auto has = [&](const std::uint32_t group, const std::uint32_t slot) {
         return (inst.aux & (group << slot)) != 0U;
     };
