@@ -1395,6 +1395,15 @@ target_link_libraries(
     fsim_semantic
     scv
 )
+if(WIN32)
+  # The bridge is loaded on demand with the safe DLL search (its own
+  # directory and the system's, never PATH; dynamic_library.cpp), and the
+  # upstream SystemC runtime DLL is built into its own directory, so the
+  # build tree keeps a copy beside the bridge as installation does
+  # (fsim_install_windows_runtime).
+  fsim_copy_library_beside(
+    "${FSIM_SYSTEMC_UPSTREAM_RUNTIME_TARGET}" fsim_systemc)
+endif()
 add_library(fsim_api SHARED src/api/api.cpp src/api/api_session.cpp)
 add_library(fsim::api ALIAS fsim_api)
 fsim_configure_library(fsim_api)
@@ -2253,6 +2262,11 @@ if(FSIM_EXPORT_LIST_LIBRARIES)
         "$<TARGET_FILE:LLVM>" "$<TARGET_FILE_DIR:fsim_compiler_shipped>"
       VERBATIM
     )
+  endif()
+  if(WIN32 AND TARGET fsim_systemc_shipped)
+    # The shipped bridge loads as the build tree's does.
+    fsim_copy_library_beside(
+      "${FSIM_SYSTEMC_UPSTREAM_RUNTIME_TARGET}" fsim_systemc_shipped)
   endif()
   if(FSIM_BUILD_TESTS)
     # The shipped copies must serve every shipped binary (CI: fsim on them).
