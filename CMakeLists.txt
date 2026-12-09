@@ -1460,6 +1460,20 @@ if(FSIM_WITH_LLVM)
   if(TARGET LLVM)
     target_link_libraries(fsim_compiler PRIVATE LLVM)
     target_link_libraries(fsim_llvm INTERFACE LLVM)
+    get_target_property(FSIM_LLVM_TYPE LLVM TYPE)
+    if(WIN32 AND FSIM_LLVM_TYPE STREQUAL "SHARED_LIBRARY")
+      # Windows loads the generator module with the safe DLL search (its
+      # own directory and the system's, never PATH; dynamic_library.cpp),
+      # so its LLVM DLL sits beside it in the build tree as it does
+      # installed (fsim_install_windows_runtime).
+      add_custom_command(
+        TARGET fsim_compiler
+        POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "$<TARGET_FILE:LLVM>" "$<TARGET_FILE_DIR:fsim_compiler>"
+        VERBATIM
+      )
+    endif()
   else()
     llvm_map_components_to_libnames(
       FSIM_LLVM_LIBRARIES
@@ -2230,6 +2244,16 @@ if(FSIM_EXPORT_LIST_LIBRARIES)
       set_target_properties(${shipped} PROPERTIES INSTALL_RPATH "${install_rpath}")
     endif()
   endforeach()
+  if(WIN32 AND TARGET fsim_compiler_shipped AND FSIM_LLVM_TYPE STREQUAL "SHARED_LIBRARY")
+    # The shipped generator module loads as the build tree's does.
+    add_custom_command(
+      TARGET fsim_compiler_shipped
+      POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:LLVM>" "$<TARGET_FILE_DIR:fsim_compiler_shipped>"
+      VERBATIM
+    )
+  endif()
   if(FSIM_BUILD_TESTS)
     # The shipped copies must serve every shipped binary (CI: fsim on them).
     add_test(
