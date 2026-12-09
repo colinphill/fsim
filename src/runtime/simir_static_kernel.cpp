@@ -330,6 +330,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
     , trace_(std::getenv("FSIM_KERNEL_TRACE") != nullptr)
 {
     verify_ = std::getenv("FSIM_KERNEL_VERIFY") != nullptr;
+    if (const char* sample = std::getenv("FSIM_KERNEL_VERIFY_SAMPLE")) {
+        verify_sample_ = std::strtoull(sample, nullptr, 10);
+    }
     batch_profile_.enabled = profile_
         && std::getenv("FSIM_PROFILE_KERNEL_BATCHES") != nullptr;
     if (const char* barrier = std::getenv("FSIM_PROFILE_KERNEL_BARRIER_NS")) {
@@ -2958,7 +2961,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << " fused_group_runs=" << profile_fused_runs_ << '\n';
     if (verify_) {
         std::cerr << "fsim-kernel: verified_thread_runs=" << verified_thread_runs_
-                  << " verified_member_runs=" << verified_member_runs_ << '\n';
+                  << " verified_member_runs=" << verified_member_runs_
+                  << " sampled_out_thread_runs=" << verify_sampled_out_ << '\n';
         for (const auto& [reason, count] : verify_skipped_members_) {
             std::cerr << "fsim-kernel: verify_skipped reason=" << reason
                       << " members=" << count << '\n';

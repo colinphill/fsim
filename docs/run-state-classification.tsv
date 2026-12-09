@@ -973,11 +973,16 @@ kernel.impl	profile_window_activations_	Prof	profile counters
 kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
+kernel.impl	verify_sample_	Cfg	FSIM_KERNEL_VERIFY_SAMPLE: configuration read at construction
+kernel.impl	verify_activation_counts_	Prof	FSIM_KERNEL_VERIFY_SAMPLE: per-member thread activation counter (sampling decision only)
+kernel.impl	verify_sampled_out_	Prof	FSIM_KERNEL_VERIFY_SAMPLE counter
 kernel.impl	verify_skipped_members_	Prof	FSIM_KERNEL_VERIFY profile rows
 kernel.impl	verify_skipped_deopted_activations_	Prof	FSIM_KERNEL_VERIFY profile rows
 kernel.impl	verify_thread_reason_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
 kernel.impl	verify_thread_decided_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
 kernel.impl	verify_live_registers_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
+kernel.impl	verify_roles_	D	FSIM_KERNEL_VERIFY: a function of the member's compiled body (rebuilt when its code changes)
+kernel.impl	verify_arena_pool_	W	FSIM_KERNEL_VERIFY: reusable arena copy buffers, borrowed and given back within a verified activation
 kernel.impl	verify_operation_live_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
 kernel.impl	verify_objects_	W	FSIM_KERNEL_VERIFY: set by the replay's object scope guard (verify_thread_activation) and cleared when it ends
 kernel.impl	shadow_	W	FSIM_KERNEL_VERIFY: set before a thread activation and cleared after it (run_behavioral_compiled)

@@ -4295,7 +4295,7 @@ private:
     /// FSIM_PROFILE_KERNEL), or null when they are.
     [[nodiscard]] const char* verify_thread_skip_reason(std::uint32_t member);
     void verify_thread_activation(std::uint32_t member, std::uint32_t start,
-        std::uint32_t stopped, const VerifyThreadState& before);
+        std::uint32_t stopped, VerifyThreadState& before);
     /// Per member: the decided skip reason (null: replayed) and whether it
     /// is decided.
     std::vector<const char*> verify_thread_reason_;
@@ -4307,6 +4307,23 @@ private:
     std::vector<std::vector<std::uint64_t>> verify_live_registers_;
     [[nodiscard]] const std::vector<std::uint64_t>& verify_live_registers(
         std::uint32_t member);
+    /// Per member: the role of each operation in its compiled body's
+    /// replay (verify_thread_activation: 1 a suspension, 2 or 3 a generic
+    /// operation, 4..6 an assertion's), for the body `code` names.
+    struct VerifyRoles {
+        const void* code { };
+        std::size_t size { };
+        std::vector<std::uint8_t> role;
+    };
+    std::vector<VerifyRoles> verify_roles_;
+    [[nodiscard]] const std::vector<std::uint8_t>& verify_roles(std::uint32_t member);
+    /// Arena copies a verified activation borrows (the state before it,
+    /// the compiled run's after it) and gives back: verified runs nest (a
+    /// call a replay makes), so a pool, not one buffer; each keeps its
+    /// capacity across activations.
+    std::vector<std::vector<std::uint64_t>> verify_arena_pool_;
+    [[nodiscard]] std::vector<std::uint64_t> verify_arena_copy();
+    void verify_arena_release(std::vector<std::uint64_t>&& copy);
     /// Members skipped per reason, for the profile.
     std::map<std::string, std::uint32_t> verify_skipped_members_;
     /// Compiled thread activations that deoptimized: their compiled prefix
@@ -5145,6 +5162,16 @@ private:
     std::uint64_t verified_thread_runs_ { };
     /// FSIM_KERNEL_VERIFY: member activations replayed on the reference.
     std::uint64_t verified_member_runs_ { };
+    /// FSIM_KERNEL_VERIFY_SAMPLE=N (with FSIM_KERNEL_VERIFY): a member's
+    /// first N thread activations are replayed, then every
+    /// verify_sample_period th; 0 replays all (verify_thread_sampled).
+    std::uint64_t verify_sample_ { };
+    static constexpr std::uint64_t verify_sample_period { 256U };
+    /// Per member: its thread activations so far (verify_sample_).
+    std::vector<std::uint64_t> verify_activation_counts_;
+    /// Thread activations the sample left out, for the profile.
+    std::uint64_t verify_sampled_out_ { };
+    [[nodiscard]] bool verify_thread_sampled(std::uint32_t member);
     /// Interpretive work, always counted (engine v4 gate: all zero in a
     /// compiled simulation): bytecode member runs, operations stepped by the
     /// reference evaluator, and deoptimizations.

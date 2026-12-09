@@ -8397,7 +8397,8 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         ~ShadowReset() { pointer = saved; }
     } const shadow_reset { shadow_, shadow_ };
     if (verify_ && !member.generic_mode
-        && verify_thread_skip_reason(member_index) == nullptr) {
+        && verify_thread_skip_reason(member_index) == nullptr
+        && verify_thread_sampled(member_index)) {
         verify_before.emplace();
         verify_before->registers = body.registers;
         verify_before->containers = native_container_values(member);
@@ -8429,7 +8430,7 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
             }
         }
         verify_before->wide = body.wide_registers;
-        verify_before->arena = arena_;
+        verify_before->arena = verify_arena_copy();
         verify_before->marks = write_marks_;
         verify_before->writes = writes_.count;
         verify_before->generic = pending_generic_.size();
@@ -8989,9 +8990,89 @@ Interpreter::Impl::StaticKernel::verify_live_registers(const std::uint32_t membe
     return live;
 }
 
+bool Interpreter::Impl::StaticKernel::verify_thread_sampled(const std::uint32_t member)
+{
+    // Every code path of a member runs in its first activations; the
+    // periodic ones keep sampling its later data across the run.
+    if (verify_sample_ == 0U) {
+        return true;
+    }
+    if (verify_activation_counts_.size() <= member) {
+        verify_activation_counts_.resize(members_.size() > member ? members_.size()
+                                                                  : member + 1U);
+    }
+    const auto count = verify_activation_counts_[member]++;
+    if (count < verify_sample_ || count % verify_sample_period == 0U) {
+        return true;
+    }
+    ++verify_sampled_out_;
+    return false;
+}
+
+const std::vector<std::uint8_t>& Interpreter::Impl::StaticKernel::verify_roles(
+    const std::uint32_t member_index)
+{
+    if (verify_roles_.size() < members_.size()) {
+        verify_roles_.resize(members_.size());
+    }
+    const auto& member = members_[member_index];
+    const auto& body = *member.compiled;
+    auto& cached = verify_roles_[member_index];
+    const auto size = static_cast<std::uint32_t>(member.operations().size());
+    if (cached.code == body.code.data() && cached.size == body.code.size()
+        && cached.role.size() == size) {
+        return cached.role;
+    }
+    // Per operation: 1 a suspension, 2 an operation the compiled body runs
+    // through the generic bridge, 3 the same, run only when a library has
+    // bound the attempt-start callback; 4..6 an assertion's tick, outcome
+    // and report.
+    auto& role = cached.role;
+    role.assign(size, 0U);
+    for (const auto& inst : body.code) {
+        if (inst.op == KOp::suspend && inst.x < size) {
+            role[inst.x] = 1U;
+        } else if (inst.op == KOp::generic && inst.x < size) {
+            role[inst.x] = inst.aux == 2U ? 3U : 2U;
+        } else if ((inst.op == KOp::file || inst.op == KOp::string_report)
+            && inst.x < size) {
+            // E2 K2: recorded as a generic instruction's operation.
+            role[inst.x] = 2U;
+        } else if (inst.op == KOp::sva_tick && inst.x < size) {
+            role[inst.x] = 4U;
+        } else if (inst.op == KOp::sva_outcome && inst.x < size) {
+            role[inst.x] = 5U;
+        } else if (inst.op == KOp::sva_report && inst.x < size) {
+            role[inst.x] = 6U;
+        }
+    }
+    cached.code = body.code.data();
+    cached.size = body.code.size();
+    return role;
+}
+
+std::vector<std::uint64_t> Interpreter::Impl::StaticKernel::verify_arena_copy()
+{
+    std::vector<std::uint64_t> copy;
+    if (!verify_arena_pool_.empty()) {
+        copy = std::move(verify_arena_pool_.back());
+        verify_arena_pool_.pop_back();
+    }
+    copy.assign(arena_.begin(), arena_.end());
+    return copy;
+}
+
+void Interpreter::Impl::StaticKernel::verify_arena_release(
+    std::vector<std::uint64_t>&& copy)
+{
+    if (copy.capacity() != 0U) {
+        verify_arena_pool_.push_back(std::move(copy));
+    }
+}
+
 void Interpreter::Impl::StaticKernel::verify_thread_activation(
     const std::uint32_t member_index, const std::uint32_t start,
-    const std::uint32_t stopped, const VerifyThreadState& before)
+    const std::uint32_t stopped, VerifyThreadState& before)
 {
     auto& member = members_[member_index];
     auto& body = *member.compiled;
@@ -9004,7 +9085,18 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
     const auto compiled_registers = verify_register_images(body);
     const auto after_registers = body.registers;
     const auto after_wide = body.wide_registers;
-    const auto compiled_arena = arena_;
+    // (Pooled copies, given back however the replay ends.)
+    auto compiled_arena = verify_arena_copy();
+    struct ArenaCopies {
+        StaticKernel& kernel;
+        std::vector<std::uint64_t>& compiled;
+        std::vector<std::uint64_t>& before;
+        ~ArenaCopies()
+        {
+            kernel.verify_arena_release(std::move(compiled));
+            kernel.verify_arena_release(std::move(before));
+        }
+    } const arena_copies { *this, compiled_arena, before.arena };
     const auto compiled_frames = body.frame_stack_base == 0U
         ? 0U
         : compiled_frame_count(body, body.frame_entries.entries,
@@ -9038,28 +9130,9 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
             member.registers[reg] = std::move(*value);
         }
     }
-    // Per operation: 1 a suspension, 2 an operation the compiled body runs
-    // through the generic bridge, 3 the same, run only when a library has
-    // bound the attempt-start callback.
     const auto size = static_cast<std::uint32_t>(member.operations().size());
-    std::vector<std::uint8_t> role(size, 0U);
-    for (const auto& inst : body.code) {
-        if (inst.op == KOp::suspend && inst.x < size) {
-            role[inst.x] = 1U;
-        } else if (inst.op == KOp::generic && inst.x < size) {
-            role[inst.x] = inst.aux == 2U ? 3U : 2U;
-        } else if ((inst.op == KOp::file || inst.op == KOp::string_report)
-            && inst.x < size) {
-            // E2 K2: recorded as a generic instruction's operation.
-            role[inst.x] = 2U;
-        } else if (inst.op == KOp::sva_tick && inst.x < size) {
-            role[inst.x] = 4U;
-        } else if (inst.op == KOp::sva_outcome && inst.x < size) {
-            role[inst.x] = 5U;
-        } else if (inst.op == KOp::sva_report && inst.x < size) {
-            role[inst.x] = 6U;
-        }
-    }
+    // (A copy: a nested verified run may grow verify_roles_.)
+    const auto role = verify_roles(member_index);
     // The call stack and frames are the replay's own; the private arrays
     // saved by open private frames are the thread's at the start.
     auto saved_stack = std::exchange(member.call_stack,
@@ -9293,6 +9366,12 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
     // Immediate writes: the slots' words (and with them every notification
     // they cause) and the elements of private arrays.
     const auto arena_mismatch = [&]() -> std::string {
+        // One comparison of the whole arena; the slots and arrays below
+        // only name a difference.
+        if (compiled_arena.size() == arena_.size()
+            && std::equal(compiled_arena.begin(), compiled_arena.end(), arena_.begin())) {
+            return { };
+        }
         // The first differing word, as "word W compiled C reference R".
         const auto differs = [&](const std::size_t offset, const std::size_t count) {
             const auto first = compiled_arena.begin() + static_cast<std::ptrdiff_t>(offset);
