@@ -175,7 +175,12 @@ inline constexpr bool specialize_effect = std::is_same_v<T, ReadSignal>
     || std::is_same_v<T, FormatDisplay> || std::is_same_v<T, TimeDisplay>
     || std::is_same_v<T, HostRequest>
     || std::is_same_v<T, SystemVerilogMath>
-    || std::is_same_v<T, SystemVerilogScalarBinary>;
+    || std::is_same_v<T, SystemVerilogScalarBinary>
+    // A VHDL array with run-time index ranges (REPLAN R7 S1d): its
+    // operations act on the array in order on every path, so a loop over
+    // its elements with constant bounds unrolls like one over a packed
+    // value.
+    || std::is_same_v<T, VhdlShaped> || std::is_same_v<T, CopyContainerRegister>;
 
 /// The specialized body of one operation list. Operations flagged verbatim
 /// are copies of original operation origin[i] (signals, report texts and
@@ -263,6 +268,17 @@ void map_reads(Operation& operation, F&& f)
             op.selection.base = f(op.selection.base);
         } else if constexpr (std::is_same_v<T, ContainerRead>) {
             op.index = f(op.index);
+        } else if constexpr (std::is_same_v<T, VhdlShaped>) {
+            // operation_registers' reads: the operands, then the value the
+            // operation reads (not the one it writes).
+            for (auto& operand : op.operands) {
+                operand = f(operand);
+            }
+            using Shaped = VhdlShapedOperation;
+            if (op.operation == Shaped::create || op.operation == Shaped::element_write
+                || op.operation == Shaped::from_packed || op.operation == Shaped::slice_write) {
+                op.value = f(op.value);
+            }
         } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
             op.index = f(op.index);
             op.source = f(op.source);
@@ -1737,10 +1753,15 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
         }
     };
 
+    // The specialized body may grow to size_factor times the reachable
+    // operations (codegen time). 3 (REPLAN R7 S1e): a loop over a
+    // run-time-ranged array's elements with constant bounds unrolls to about
+    // 2.3 times its body (rs_thru_tb gf_mult_school under budget 0: 224 ->
+    // 579; mixed b0 4.95 -> 3.5 s).
     static const char* const factor_text
         = std::getenv("FSIM_STATIC_KERNEL_SPECIALIZE_FACTOR");
     const std::size_t size_factor = factor_text != nullptr
-        ? static_cast<std::size_t>(std::strtoull(factor_text, nullptr, 10)) : 2U;
+        ? static_cast<std::size_t>(std::strtoull(factor_text, nullptr, 10)) : 3U;
     const auto size_limit = std::min(specialize_size_budget, size_factor * reachable + 64U);
     bool split = false;
     const auto run_path = [&](InstructionIndex pc, SpecializeState state) {
