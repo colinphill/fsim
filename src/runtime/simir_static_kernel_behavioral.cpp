@@ -1433,8 +1433,13 @@ struct Interpreter::Impl::StaticKernel::MemberSynchronizationClient final
         ContainerValue value) override
     {
         auto& state = kernel.members_[member];
-        if (!state.dynamic_container(id)) {
+        // (A register with no value yet, a program's bound one, takes it:
+        // its default is none, subprogram_container_defaults_.)
+        if (id >= state.container_registers.size()) {
             kernel.fail(member, pc, "invalid container register ID");
+        }
+        if (state.dynamic_containers.size() <= id) {
+            state.dynamic_containers.resize(state.container_registers.size());
         }
         state.dynamic_containers[id]
             = std::make_shared<ContainerValue>(std::move(value));
@@ -2330,9 +2335,44 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             if (defaults.empty()) {
                 const auto types = process_layout_detail::ProcessLayoutAccess::view(
                     program.container_register_types());
+                // A register that only binds a design object and is read
+                // holds no value of its own, as a process's (a bound register
+                // never written has no container, build): its reads take the
+                // object's storage (a packed memory's slot, mem_read) instead
+                // of a copy of the whole object at each binding. REPLAN R7 S5
+                // (12-09): rs_thru_tb's shared gmul copied gexp/glog, 1000
+                // elements, for each product.
+                std::vector<std::uint8_t> binds(types.size(), 0U);
+                std::vector<std::uint8_t> other(types.size(), 0U);
+                const auto note_other = [&](const ContainerRegisterId reg) {
+                    if (reg < other.size()) {
+                        other[reg] = 1U;
+                    }
+                };
+                for (const auto& operation : member.operations()) {
+                    if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
+                        if (bind->destination >= binds.size()) {
+                            continue;
+                        }
+                        if (bind->object.is_slot()) {
+                            // (A contextual program's per-activation object.)
+                            other[bind->destination] = 1U;
+                        } else {
+                            binds[bind->destination] = 1U;
+                        }
+                        continue;
+                    }
+                    if (const auto* read = operation_get_if<ContainerRead>(&operation);
+                        read != nullptr && !read->allocating) {
+                        continue;
+                    }
+                    static_kernel_for_each_container_register(operation, note_other);
+                }
                 defaults.reserve(types.size());
-                for (const auto& type : types) {
-                    defaults.push_back(impl_.default_container_register(type));
+                for (std::size_t reg = 0U; reg < types.size(); ++reg) {
+                    defaults.push_back(binds[reg] != 0U && other[reg] == 0U
+                            ? nullptr
+                            : impl_.default_container_register(types[reg]));
                 }
             }
             member.dynamic_containers = defaults;
