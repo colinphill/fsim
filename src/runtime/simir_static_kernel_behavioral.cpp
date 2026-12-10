@@ -2871,6 +2871,10 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                         return std::nullopt;
                     }
                     found.width = static_cast<std::uint32_t>(span + 1) * element;
+                    found.left = *low;
+                    found.right = *high;
+                    found.descending = down;
+                    found.element_width = element;
                     for (const auto& other : operations) {
                         static_kernel_compiled_detail::operation_written_registers(
                             other, written);
@@ -3023,8 +3027,25 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     constants.emplace_back(copy.callee, std::move(*value));
                 }
             }
-            if (!clean || constants.empty()) {
-                no_constant += constants.empty() ? 1U : 0U;
+            if (!clean) {
+                continue;
+            }
+            // Container actuals built from packed registers of constant
+            // shape: the copy holds each formal as a packed register of
+            // that shape (apply_packed_actuals), so the shapes are among
+            // the constants the group shares.
+            std::vector<ProgramSpecialization::PackedActual> actuals;
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind != SubprogramRegisterKind::container || copy.out) {
+                    continue;
+                }
+                if (auto actual = packed_actual(caller, at, copy.caller)) {
+                    actual->formal = copy.callee;
+                    actuals.push_back(std::move(*actual));
+                }
+            }
+            if (constants.empty() && actuals.empty()) {
+                ++no_constant;
                 continue;
             }
             std::ranges::sort(constants, { },
@@ -3032,6 +3053,11 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
             std::string key = std::to_string(invoke->callee);
             for (const auto& [reg, value] : constants) {
                 key += ' ' + std::to_string(reg) + '=' + value.to_msb_string();
+            }
+            for (const auto& actual : actuals) {
+                key += " f" + std::to_string(actual.formal) + '=' + std::to_string(actual.left)
+                    + (actual.descending ? "d" : "t") + std::to_string(actual.right) + 'e'
+                    + std::to_string(actual.element_width);
             }
             auto& group = groups[key];
             if (group.sites.empty()) {
@@ -3054,14 +3080,8 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     group.specialization.copied_in.push_back(reg);
                 }
             }
-            for (const auto& copy : invoke->copies) {
-                if (copy.kind != SubprogramRegisterKind::container || copy.out) {
-                    continue;
-                }
-                if (auto actual = packed_actual(caller, at, copy.caller)) {
-                    actual->formal = copy.callee;
-                    group.specialization.packed_actuals.push_back(std::move(*actual));
-                }
+            for (auto& actual : actuals) {
+                group.specialization.packed_actuals.push_back(std::move(actual));
             }
             group.sites.push_back((std::uint64_t { index } << 32U) | at);
         }
@@ -3146,12 +3166,270 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
     if (!enabled) {
         return;
     }
+    // FSIM_STATIC_KERNEL_SHAPED_FORMALS=0: formals of constant shape stay
+    // containers unless read once whole (A/B).
+    static const bool shapes = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_SHAPED_FORMALS");
+        return text == nullptr || std::string_view { text } != "0";
+    }();
     const auto kind_of = [](const Member& member, const RegisterId reg) {
         return reg < member.register_kinds.size() ? member.register_kinds[reg]
                                                   : ValueKind::logic4;
     };
     std::vector<WrittenRegister> written;
     std::size_t passed = 0U;
+    std::size_t shaped = 0U;
+    // Each site copies packed register `value` of the copy in from the one
+    // its actual was built from; the building operations go when nothing
+    // else names their containers.
+    const auto edit_sites = [&](ProgramSpecialization& spec, const ContainerRegisterId formal,
+                                const RegisterId value, const std::uint32_t width,
+                                const std::vector<const ProgramSpecialization::PackedActual*>&
+                                    actuals) {
+        spec.copied_in.push_back(value);
+        for (const auto* actual : actuals) {
+            auto& caller_operations = members_[actual->caller].operations();
+            auto* invoke = operation_get_if<InvokeSubprogram>(
+                &caller_operations[actual->at]);
+            if (invoke == nullptr) {
+                fail(actual->caller, actual->at, "a packed actual's invocation moved");
+            }
+            for (auto& entry : invoke->copies) {
+                if (entry.kind == SubprogramRegisterKind::container && !entry.out
+                    && entry.caller == actual->actual && entry.callee == formal) {
+                    entry = SubprogramCopy { SubprogramRegisterKind::packed, false,
+                        actual->value, value, width };
+                    break;
+                }
+            }
+            bool named = false;
+            for (std::uint32_t at = 0U; at < caller_operations.size() && !named; ++at) {
+                if (std::ranges::find(actual->builds, at) != actual->builds.end()) {
+                    continue;
+                }
+                static_kernel_for_each_container_register(caller_operations[at],
+                    [&](const ContainerRegisterId id) {
+                        named = named
+                            || std::ranges::find(actual->containers, id)
+                                != actual->containers.end();
+                    });
+            }
+            if (!named) {
+                for (const auto at : actual->builds) {
+                    caller_operations[at] = Jump { at + 1U };
+                }
+            }
+        }
+    };
+    // The program's interface widths name a copied-in register (one
+    // program's copies may not give one register two widths).
+    const auto note_interface = [&](const Member& copy, const RegisterId value,
+                                    const std::uint32_t width) {
+        if (copy.subprogram >= subprogram_interface_widths_.size()) {
+            return false;
+        }
+        auto& interface = subprogram_interface_widths_[copy.subprogram];
+        const auto slot = std::ranges::lower_bound(interface,
+            std::pair<RegisterId, std::uint32_t> { value, 0U });
+        if (slot != interface.end() && slot->first == value) {
+            return slot->second == width;
+        }
+        interface.insert(slot, { value, width });
+        return true;
+    };
+    // A formal of one constant shape at every site that the copy only
+    // queries, reads by element or reads whole (owner 12-10, gate BF C1):
+    // the copy holds it as a packed register of the actuals' width, its
+    // attributes are constants (IEEE 1076-2008 16.2.3) and an element read
+    // is the checked select the lowering makes of a constrained object
+    // (8.4: DynamicExtract with a strict index). Made before the copy's
+    // specialization, which folds the constants. Returns a refusal.
+    // The width of a program copy's register, from the operations writing
+    // it (its registers hold no values before an activation): a constant,
+    // an attribute query, a copy, an integer operation's left operand, or
+    // the width its sites copy it in with. A cycle (a loop step) adds
+    // nothing; writers of other or unknown widths give none.
+    const auto width_of = [&](const Member& copy,
+                              const std::vector<const ProgramSpecialization::PackedActual*>&
+                                  actuals,
+                              const RegisterId start) -> std::optional<std::uint32_t> {
+        const auto& operations = copy.operations();
+        std::vector<std::uint8_t> state(copy.registers.size(), 0U);
+        std::vector<WrittenRegister> writes;
+        const auto visit = [&](const auto& self, const RegisterId reg,
+                               const unsigned depth) -> std::optional<std::uint32_t> {
+            if (reg >= state.size() || depth > 32U) {
+                return std::nullopt;
+            }
+            if (state[reg] != 0U) {
+                return 0U;
+            }
+            state[reg] = 1U;
+            std::uint32_t width = 0U;
+            const auto meet = [&](const std::optional<std::uint32_t> other) {
+                if (!other) {
+                    return false;
+                }
+                if (*other != 0U) {
+                    if (width != 0U && width != *other) {
+                        return false;
+                    }
+                    width = *other;
+                }
+                return true;
+            };
+            for (const auto* actual : actuals) {
+                const auto* invoke = operation_get_if<InvokeSubprogram>(
+                    &members_[actual->caller].operations()[actual->at]);
+                if (invoke == nullptr) {
+                    return std::nullopt;
+                }
+                for (const auto& entry : invoke->copies) {
+                    if (entry.kind == SubprogramRegisterKind::packed && !entry.out
+                        && entry.callee == reg
+                        && !meet(entry.width != 0U ? std::optional { entry.width }
+                                                   : std::nullopt)) {
+                        return std::nullopt;
+                    }
+                }
+            }
+            for (const auto& operation : operations) {
+                static_kernel_compiled_detail::operation_written_registers(operation, writes);
+                if (std::ranges::none_of(writes,
+                        [&](const WrittenRegister& entry) { return entry.reg == reg; })) {
+                    continue;
+                }
+                const auto found = visit_operation([&](const auto& op)
+                    -> std::optional<std::uint32_t> {
+                    using T = std::decay_t<decltype(op)>;
+                    if constexpr (std::is_same_v<T, LoadConstant>) {
+                        return static_cast<std::uint32_t>(op.value.width());
+                    } else if constexpr (std::is_same_v<T, CopyRegister>) {
+                        return self(self, op.source, depth + 1U);
+                    } else if constexpr (std::is_same_v<T, IntegerBinary>) {
+                        return self(self, op.lhs, depth + 1U);
+                    } else if constexpr (std::is_same_v<T, Binary>) {
+                        // Arithmetic and bitwise results take their
+                        // operands' width; a relation's is one bit.
+                        if (op.operation > BinaryOperator::modulo_signed) {
+                            return 1U;
+                        }
+                        return self(self, op.lhs, depth + 1U);
+                    } else if constexpr (std::is_same_v<T, VhdlShaped>) {
+                        if (op.operation == VhdlShapedOperation::query) {
+                            return op.width;
+                        }
+                        return std::nullopt;
+                    } else {
+                        return std::nullopt;
+                    }
+                }, operation);
+                if (!meet(found)) {
+                    return std::nullopt;
+                }
+            }
+            return width;
+        };
+        const auto found = visit(visit, start, 0U);
+        return found && *found != 0U ? found : std::nullopt;
+    };
+    const auto shape_formal = [&](Member& copy, ProgramSpecialization& spec,
+                                  const ContainerRegisterId formal,
+                                  const std::vector<const ProgramSpecialization::PackedActual*>&
+                                      actuals) -> const char* {
+        if (actuals.size() != spec.sites) {
+            return "sites";
+        }
+        const auto& first = *actuals.front();
+        const auto kind = kind_of(members_[first.caller], first.value);
+        for (const auto* actual : actuals) {
+            const auto& caller = members_[actual->caller];
+            if (actual->width != first.width || actual->left != first.left
+                || actual->right != first.right || actual->descending != first.descending
+                || actual->element_width != first.element_width
+                || actual->value >= caller.registers.size()
+                || kind_of(caller, actual->value) != kind) {
+                return "shapes";
+            }
+        }
+        if (first.element_width != 1U || first.width == 0U) {
+            return "element_width";
+        }
+        auto& operations = copy.operations();
+        std::vector<std::uint32_t> uses;
+        bool other = false;
+        bool index_width = false;
+        for (std::uint32_t at = 0U; at < operations.size() && !other; ++at) {
+            bool names = false;
+            static_kernel_for_each_container_register(operations[at],
+                [&](const ContainerRegisterId id) { names = names || id == formal; });
+            if (!names) {
+                continue;
+            }
+            const auto* op = operation_get_if<VhdlShaped>(&operations[at]);
+            const auto index_ok = [&](const RegisterId reg) {
+                const auto found = width_of(copy, actuals, reg);
+                index_width = !found || *found != 32U;
+                return !index_width;
+            };
+            other = op == nullptr || op->source != formal
+                || !(op->operation == VhdlShapedOperation::query
+                        ? op->dimension == 0U && op->width != 0U && op->width <= 64U
+                        : op->operation == VhdlShapedOperation::element_read
+                        ? op->operands.size() == 1U && op->inner.empty()
+                            && op->target == formal && op->width == 1U
+                            && index_ok(op->operands[0])
+                        : op->operation == VhdlShapedOperation::to_packed
+                        ? op->inner.empty() && op->width == first.width
+                        : false);
+            uses.push_back(at);
+        }
+        if (other) {
+            return index_width ? "index_width" : "shape_use";
+        }
+        const auto value = static_cast<RegisterId>(copy.registers.size());
+        if (!note_interface(copy, value, first.width)) {
+            return "interface_width";
+        }
+        copy.registers.push_back(members_[first.caller].registers[first.value]);
+        if (kind != ValueKind::logic4 && copy.register_kinds.empty()) {
+            copy.register_kinds.assign(copy.registers.size() - 1U, ValueKind::logic4);
+        }
+        if (!copy.register_kinds.empty()) {
+            copy.register_kinds.resize(copy.registers.size() - 1U, ValueKind::logic4);
+            copy.register_kinds.push_back(kind);
+        }
+        const auto low = std::min(first.left, first.right);
+        const auto high = std::max(first.left, first.right);
+        for (const auto at : uses) {
+            const auto op = operation_get<VhdlShaped>(operations[at]);
+            if (op.operation == VhdlShapedOperation::query) {
+                std::int64_t number = 0;
+                switch (op.attribute) {
+                case VhdlShapedAttribute::left: number = first.left; break;
+                case VhdlShapedAttribute::right: number = first.right; break;
+                case VhdlShapedAttribute::low: number = low; break;
+                case VhdlShapedAttribute::high: number = high; break;
+                case VhdlShapedAttribute::length: number = high - low + 1; break;
+                case VhdlShapedAttribute::ascending: number = first.descending ? 0 : 1; break;
+                }
+                auto bits = static_cast<std::uint64_t>(number);
+                if (op.width < 64U) {
+                    bits &= (std::uint64_t { 1 } << op.width) - 1U;
+                }
+                operations[at] = LoadConstant { op.value,
+                    PackedLogic4::from_aval_bval(op.width, bits, 0U) };
+            } else if (op.operation == VhdlShapedOperation::element_read) {
+                operations[at] = DynamicExtract { op.value, value,
+                    DynamicIndex { op.operands[0], first.left, first.right, 0U, true } };
+            } else {
+                operations[at] = CopyRegister { op.value, value };
+            }
+        }
+        edit_sites(spec, formal, value, first.width, actuals);
+        return nullptr;
+    };
+    std::vector<ContainerRegisterId> shaped_formals;
     for (std::uint32_t index = 0U; index < members_.size(); ++index) {
         auto& copy = members_[index];
         if (copy.program_specialization >= program_specializations_.size()
@@ -3167,6 +3445,48 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
             continue;
         }
         original_size[index] = static_cast<std::uint32_t>(copy.operations().size());
+        shaped_formals.clear();
+        if (shapes) {
+            std::vector<ContainerRegisterId> candidates;
+            for (const auto& actual : spec.packed_actuals) {
+                if (std::ranges::find(candidates, actual.formal) == candidates.end()) {
+                    candidates.push_back(actual.formal);
+                }
+            }
+            for (const auto formal : candidates) {
+                // (A formal the copy reads once, whole, takes the path below.)
+                std::uint32_t names = 0U;
+                bool whole = false;
+                for (const auto& operation : copy.operations()) {
+                    bool here = false;
+                    static_kernel_for_each_container_register(operation,
+                        [&](const ContainerRegisterId id) { here = here || id == formal; });
+                    if (here) {
+                        ++names;
+                        const auto* op = operation_get_if<VhdlShaped>(&operation);
+                        whole = op != nullptr
+                            && op->operation == VhdlShapedOperation::to_packed;
+                    }
+                }
+                if (names == 1U && whole) {
+                    continue;
+                }
+                std::vector<const ProgramSpecialization::PackedActual*> actuals;
+                for (const auto& actual : spec.packed_actuals) {
+                    if (actual.formal == formal) {
+                        actuals.push_back(&actual);
+                    }
+                }
+                if (const auto* refusal = shape_formal(copy, spec, formal, actuals)) {
+                    if (profile_) {
+                        ++profile_counts_[std::string { "shaped formal refused " } + refusal];
+                    }
+                    continue;
+                }
+                shaped_formals.push_back(formal);
+                ++shaped;
+            }
+        }
         const bool specialized = specialize_member(index);
         done[index] = specialized ? 2U : 1U;
         if (!specialized) {
@@ -3183,6 +3503,9 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
             }
         }
         for (const auto formal : formals) {
+            if (std::ranges::find(shaped_formals, formal) != shaped_formals.end()) {
+                continue;
+            }
             // Every site builds its actual from a packed register of one
             // width.
             std::vector<const ProgramSpecialization::PackedActual*> actuals;
@@ -3257,67 +3580,23 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 refuse("caller_register");
                 continue;
             }
-            // The program's interface widths name the register (copied in
-            // here; written by the same-width to_packed in its other
-            // members).
-            if (copy.subprogram >= subprogram_interface_widths_.size()) {
-                refuse("no_interface");
+            // (Written by the same-width to_packed in the program's other
+            // members.)
+            if (!note_interface(copy, value, width)) {
+                refuse("interface_width");
                 continue;
-            }
-            auto& interface = subprogram_interface_widths_[copy.subprogram];
-            const auto slot = std::ranges::lower_bound(interface,
-                std::pair<RegisterId, std::uint32_t> { value, 0U });
-            if (slot != interface.end() && slot->first == value) {
-                if (slot->second != width) {
-                    refuse("interface_width");
-                    continue;
-                }
-            } else {
-                interface.insert(slot, { value, width });
             }
             // The copy's read goes; each site copies the packed register in.
             operations[use_at] = Jump { use_at + 1U };
-            spec.copied_in.push_back(value);
-            for (const auto* actual : actuals) {
-                auto& caller_operations = members_[actual->caller].operations();
-                auto* invoke = operation_get_if<InvokeSubprogram>(
-                    &caller_operations[actual->at]);
-                if (invoke == nullptr) {
-                    fail(actual->caller, actual->at, "a packed actual's invocation moved");
-                }
-                for (auto& entry : invoke->copies) {
-                    if (entry.kind == SubprogramRegisterKind::container && !entry.out
-                        && entry.caller == actual->actual && entry.callee == formal) {
-                        entry = SubprogramCopy { SubprogramRegisterKind::packed, false,
-                            actual->value, value, width };
-                        break;
-                    }
-                }
-                // Its building operations go when no other operation names
-                // their containers.
-                bool named = false;
-                for (std::uint32_t at = 0U; at < caller_operations.size() && !named; ++at) {
-                    if (std::ranges::find(actual->builds, at) != actual->builds.end()) {
-                        continue;
-                    }
-                    static_kernel_for_each_container_register(caller_operations[at],
-                        [&](const ContainerRegisterId id) {
-                            named = named
-                                || std::ranges::find(actual->containers, id)
-                                    != actual->containers.end();
-                        });
-                }
-                if (!named) {
-                    for (const auto at : actual->builds) {
-                        caller_operations[at] = Jump { at + 1U };
-                    }
-                }
-            }
+            edit_sites(spec, formal, value, width, actuals);
             ++passed;
         }
     }
     if (profile_ && passed != 0U) {
         profile_counts_["packed actual formals"] += passed;
+    }
+    if (profile_ && shaped != 0U) {
+        profile_counts_["shaped formals"] += shaped;
     }
 }
 

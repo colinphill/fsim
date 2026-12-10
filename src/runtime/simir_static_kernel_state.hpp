@@ -1698,6 +1698,12 @@ private:
             /// The actual's width in bits (its elements' whole width, which
             /// every operation writing `value` writes).
             std::uint32_t width { };
+            /// Its index range and element width (the create's constant
+            /// bounds): a copy's formal of this shape holds `width` bits.
+            std::int64_t left { };
+            std::int64_t right { };
+            bool descending { };
+            std::uint32_t element_width { };
             /// The operations that build the actual, and their containers.
             std::vector<std::uint32_t> builds;
             std::vector<ContainerRegisterId> containers;
