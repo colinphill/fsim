@@ -3429,7 +3429,17 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     }
     // 2. Translate.
     CompiledBody body;
-    body.weak = design_may_hold_weak() ? 1U : 0U;
+    // A body that loads a constant with weak elements carries weak masks
+    // even where the design holds none: its own compares and logic read the
+    // constant exactly (design_may_hold_weak counts only the constants that
+    // leave such operations; a weak literal also keeps the body off two-state
+    // code, unknown_constant).
+    body.weak = design_may_hold_weak()
+            || std::ranges::any_of(member.operations(), [](const Operation& operation) {
+                   const auto* load = operation_get_if<LoadConstant>(&operation);
+                   return load != nullptr && has_weak_codes(load->value);
+               })
+        ? 1U : 0U;
     // VHDL calls on the runtime-owned stack use a growable stack in the
     // body (NativeCallStack); the register file holds its depth word.
     if (whole && std::ranges::any_of(member.operations(), [](const Operation& op) {
@@ -9650,13 +9660,23 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
     }
     std::vector<RegisterId> reads;
     std::optional<RegisterId> written;
+    // The registers a program loads constants with weak elements into, and
+    // the first such constant (kernel-plan trace).
+    std::vector<RegisterId> weak_constants;
+    std::string weak_constant;
     // One operation of a program whose Logic9 registers are those `logic9`
     // names.
     const auto scan_operation = [&](const Operation& operation, const auto& logic9) {
         visit_operation([&](const auto& o) {
             using T = std::decay_t<decltype(o)>;
             if constexpr (std::is_same_v<T, LoadConstant>) {
-                weak = weak || has_weak_codes(o.value);
+                if (has_weak_codes(o.value)) {
+                    if (weak_constants.empty()) {
+                        weak_constant = "r" + std::to_string(o.destination) + " = \""
+                            + o.value.to_msb_string().substr(0U, 64U) + "\"";
+                    }
+                    weak_constants.push_back(o.destination);
+                }
             } else if constexpr (std::is_same_v<T, FileReadLine>
                 || std::is_same_v<T, FileScan>
                 || std::is_same_v<T, FileBinaryRead>) {
@@ -9725,6 +9745,46 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
         }, operation);
         weak = weak || !derived;
     };
+    // A constant's weak elements reach the design only through an operation
+    // that can pass them on. A Binary's results (IEEE 1076-2008 16.7 tables:
+    // logical operators yield 'U', 'X', '0' or '1'; relational ones a
+    // boolean; arithmetic '0', '1' or 'X') and a UnaryNot's hold none, so a
+    // constant only they read is no weak source (rising_edge's 'H' compare:
+    // rs_thru_vh_tb.main). Any other reader of a register a weak constant
+    // was loaded into, anywhere in the program, counts as a source.
+    const auto constants_escape = [&](const std::size_t count, const auto& operation_at,
+                                      const auto& describe) {
+        if (weak_constants.empty() || weak) {
+            weak_constants.clear();
+            return;
+        }
+        std::ranges::sort(weak_constants);
+        for (std::size_t at = 0U; at < count && !weak; ++at) {
+            const auto& operation = operation_at(at);
+            if (operation_holds<Binary>(operation) || operation_holds<UnaryNot>(operation)) {
+                continue;
+            }
+            reads.clear();
+            written.reset();
+            operation_registers(operation, reads, written);
+            for (const auto reg : reads) {
+                if (std::ranges::binary_search(weak_constants, reg)) {
+                    weak = true;
+                    noted([&] {
+                        return describe() + " constant " + weak_constant
+                            + " read by operation " + std::to_string(at) + " ("
+                            + visit_operation([](const auto& o) {
+                                  return std::string { unsupported_operation_reason<
+                                      std::decay_t<decltype(o)>>() };
+                              }, operation)
+                            + ")";
+                    });
+                    break;
+                }
+            }
+        }
+        weak_constants.clear();
+    };
     // The processes still in the process table (the host's) ...
     const auto process_count = impl_.processes.size();
     for (std::size_t id = 0U; id < process_count && !weak; ++id) {
@@ -9747,6 +9807,11 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                     + ")";
             });
         }
+        constants_escape(operations.size(),
+            [&](const std::size_t at) -> const Operation& {
+                return operations.expanded_ref(at, scratch);
+            },
+            [&] { return "process " + std::string { program.name() }; });
     }
     // ... and the kernel's members, whose programs the kernel took over
     // (the table holds a stub for them).
@@ -9769,6 +9834,15 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                     + ")";
             });
         }
+        // (A member that loads a weak constant compiles with weak masks
+        // itself: body_holds_weak_constant.)
+        constants_escape(operations.size(),
+            [&](const std::size_t at) -> const Operation& { return operations[at]; },
+            [&] {
+                return "member " + std::to_string(&member - members_.data()) + " ("
+                    + std::string { impl_.processes.program_view(member.process).name() }
+                    + ")";
+            });
         if (weak) {
             break;
         }
