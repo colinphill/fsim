@@ -6366,7 +6366,8 @@ private:
     std::uint64_t profile_activations_ { };
     std::uint64_t profile_activation_ns_ { };
     std::uint64_t profile_native_calls_[6] { };
-    /// Program calls from generated code (native_program_call).
+    /// Program calls from generated code (native_program_call; also
+    /// counted as generic helper calls).
     std::uint64_t profile_program_calls_ { };
     std::unordered_map<const void*, std::uint64_t> profile_template_runs_;
     std::uint64_t profile_slot_changes_ { };

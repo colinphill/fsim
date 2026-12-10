@@ -1902,10 +1902,10 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
                                   const std::uint32_t member) {
         for (const auto& inst : code.code) {
             // aux 2: an attempt-start report, which calls its helper only
-            // once a library has bound cbAssertionStart; a program call
-            // runs the program's compiled code.
+            // once a library has bound cbAssertionStart. (A program call
+            // is listed: its helper, not the caller's code, runs the
+            // invocation.)
             if (inst.op != KOp::generic || inst.aux == 2U
-                || inst.aux == generic_program_call
                 || inst.x >= members_[member].operations().size()) {
                 continue;
             }

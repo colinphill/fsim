@@ -2462,15 +2462,15 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         const char* vhdl_text = std::getenv("FSIM_STATIC_KERNEL_VHDL_BEHAVIORAL");
         const bool vhdl_enabled
             = vhdl_text == nullptr || std::string_view { vhdl_text } != "0";
-        // By the refused operation kinds and the delta stage's reason: the
-        // count, an example process and the kinds' names.
+        // By the refused operation types: the count, an example process with
+        // its delta-stage reason, and the types' names.
         struct ThreadReason {
             std::size_t count { };
             std::string example;
+            std::string example_reason;
             std::string kinds;
         };
-        std::map<std::pair<std::vector<std::type_index>, std::string>, ThreadReason>
-            thread_reasons;
+        std::map<std::vector<std::type_index>, ThreadReason> thread_reasons;
         for (std::size_t index = 0U; vhdl_enabled && index < process_count;
              ++index) {
             const auto& view = views[index];
@@ -2616,11 +2616,11 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         kinds.push_back(kind);
                         names += name + ",";
                     }
-                    // The delta stage's own reason (FSIM_PROFILE_PHASES).
-                    std::string reason = census ? rejection[index] : std::string { };
-                    auto& entry = thread_reasons[{ std::move(kinds), std::move(reason) }];
+                    auto& entry = thread_reasons[std::move(kinds)];
                     if (entry.count++ == 0U) {
                         entry.example = view.name();
+                        // The delta stage's own reason (FSIM_PROFILE_PHASES).
+                        entry.example_reason = census ? rejection[index] : std::string { };
                         entry.kinds = names.empty() ? "waits" : names;
                     }
                 }
@@ -2639,11 +2639,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 std::cerr << '\n';
             }
         }
-        for (const auto& [key, entry] : thread_reasons) {
-            std::cerr << "fsim-kernel-plan: vhdl thread refused="
-                      << (key.second.empty() ? std::string { } : key.second + " | ")
-                      << entry.kinds << " count=" << entry.count
-                      << " example=" << entry.example << '\n';
+        for (const auto& [kinds, entry] : thread_reasons) {
+            std::cerr << "fsim-kernel-plan: vhdl thread refused=" << entry.kinds
+                      << " count=" << entry.count << " example=" << entry.example;
+            if (!entry.example_reason.empty()) {
+                std::cerr << " example_reason=" << entry.example_reason;
+            }
+            std::cerr << '\n';
         }
     }
     // The placeholder process of a foreign architecture runs no statement:

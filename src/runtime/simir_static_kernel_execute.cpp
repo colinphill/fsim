@@ -1717,6 +1717,8 @@ void Interpreter::Impl::StaticKernel::native_program_call(
         const auto& op = operation_get<InvokeSubprogram>(
             kernel.members_[member_index].operations()[inst.x]);
         if (kernel.profile_) {
+            // A helper call like any generic instruction's.
+            ++kernel.profile_native_calls_[3];
             ++kernel.profile_program_calls_;
         }
         if (kernel.invoke_compiled(*static_cast<CompiledBody*>(frame->instance), registers,
