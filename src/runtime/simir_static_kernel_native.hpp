@@ -505,6 +505,9 @@ struct StaticKernelProgramSite {
     /// 1: the site passed every check but its callee has no code yet
     /// (planned at its first call; generated code ignores it).
     std::uint32_t reserved { };
+    /// Calls generated code made directly (the kernel profile's
+    /// `program_calls_direct`).
+    std::uint64_t direct_calls { };
 };
 
 /// Per member (fewer than `members`), its program-call sites by the call's

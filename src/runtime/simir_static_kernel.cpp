@@ -3048,6 +3048,25 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
     }
     std::cerr << "fsim-kernel: operation-tier runs=" << profile_operation_tier_runs_
               << " helper_steps=" << profile_operation_tier_steps_ << '\n';
+    {
+        // Shared-program calls by how they ran (REPLAN C1 B1): direct from
+        // generated code, through the native helper (fsim_sk_program_call;
+        // `finished` of the direct ones ended through
+        // fsim_sk_program_finish), or from the kernel's bytecode.
+        std::uint64_t direct = 0U;
+        for (const auto& row : program_site_storage_) {
+            for (const auto& site : row) {
+                direct += site.direct_calls;
+            }
+        }
+        const auto finished = profile_counts_.find("native program call finished by the helper");
+        std::cerr << "fsim-kernel: program_calls_direct=" << direct
+                  << " program_calls_helper=" << profile_program_calls_
+                  << " program_calls_bytecode=" << profile_program_calls_bytecode_
+                  << " program_calls_finished=" << (finished != profile_counts_.end()
+                         ? finished->second : 0U)
+                  << '\n';
+    }
     std::cerr << "fsim-kernel: activation_ms="
               << static_cast<double>(profile_activation_ns_) / 1e6
               << " native_runs=" << profile_native_calls_[4]

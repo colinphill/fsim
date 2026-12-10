@@ -6503,6 +6503,8 @@ private:
     /// Program calls from generated code (native_program_call; also
     /// counted as generic helper calls).
     std::uint64_t profile_program_calls_ { };
+    /// Program calls the kernel's bytecode made (execute_generic_kind).
+    std::uint64_t profile_program_calls_bytecode_ { };
     std::unordered_map<const void*, std::uint64_t> profile_template_runs_;
     std::uint64_t profile_slot_changes_ { };
     /// FSIM_PROFILE_KERNEL_SLOTS: changes per slot.

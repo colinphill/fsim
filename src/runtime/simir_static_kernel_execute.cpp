@@ -1520,6 +1520,7 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
                     return std::isdigit(static_cast<unsigned char>(c)) != 0;
                 });
                 ++profile_generic_ops_[key];
+                ++profile_program_calls_bytecode_;
             }
             return invoke_compiled(body, registers, inst, member_index, op,
                 two_state_code);

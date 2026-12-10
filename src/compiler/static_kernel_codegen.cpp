@@ -337,7 +337,8 @@ static_assert(offsetof(runtime::simir::StaticKernelProgramSite, planned) == 112U
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, generation) == 120U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, caller_instance) == 128U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, prepare) == 136U);
-static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 144U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, direct_calls) == 144U);
+static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 152U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, generation) == 16U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, rows) == 0U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, members) == 8U);
@@ -6455,7 +6456,7 @@ private:
         auto* member = builder_.CreateZExt(member32, i64_);
         auto* row = builder_.CreateLoad(ptr_, builder_.CreateInBoundsGEP(ptr_, rows, member));
         require(builder_.CreateIsNotNull(row), "pcall_row");
-        auto* site = field(row, static_cast<std::uint64_t>(inst.z) * 144U);
+        auto* site = field(row, static_cast<std::uint64_t>(inst.z) * 152U);
         require(builder_.CreateAnd(
                     builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(site, 0U)),
                         llvm::ConstantInt::get(i32_, 1U)),
@@ -6567,6 +6568,11 @@ private:
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_), field(frame, 72U));
         builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 56U)), field(frame, 128U));
         builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 64U)), field(frame, 136U));
+        {
+            auto* calls = field(site, 144U);
+            builder_.CreateStore(
+                builder_.CreateAdd(builder_.CreateLoad(i64_, calls), constant(1U)), calls);
+        }
         auto* status = builder_.CreateCall(entry_type, entry, { frame, callee_registers });
         builder_.CreateStore(llvm::ConstantInt::get(i8_, 0U), active);
         builder_.CreateStore(invoking, process);
@@ -24253,7 +24259,7 @@ private:
             }
             return text;
         }();
-        std::string identity = "fsim-static-kernel-object-v4;";
+        std::string identity = "fsim-static-kernel-object-v5;";
         identity += __DATE__ " " __TIME__ ";";
         identity += FSIM_BUILD_CONFIGURATION ";";
         identity += LLVM_VERSION_STRING ";";
