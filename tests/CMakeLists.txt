@@ -7971,6 +7971,21 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# Weak values ('H', 'L', 'W') of a constant assigned with a delay, by
+# transport, to a resolved signal (IEEE 1076-2019 10.5.2.2, 14.7.3.2): the
+# projected transaction carries the nine values into the resolution
+# (values checked with nvc 1.23.1).
+add_test(
+  NAME fsim.application.inline-ops-weak-projected
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=weak_projected
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 add_test(
   NAME fsim.application.inline-ops-shared-variable
   COMMAND "${CMAKE_COMMAND}"
@@ -10165,6 +10180,7 @@ add_test(
 set_tests_properties(
   fsim.application.inline-ops-vhdl
   fsim.application.inline-ops-shared-variable
+  fsim.application.inline-ops-weak-projected
   fsim.application.inline-ops-wide-host
   fsim.application.inline-ops-wide-host-unmirrored
   fsim.application.inline-ops-shared-part

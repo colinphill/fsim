@@ -61,7 +61,7 @@ namespace {
 
 namespace {
 
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v17" };
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v18" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.
@@ -5452,6 +5452,19 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 if (!slot || !slots_[*slot].resolved || pc == begin
                     || skip[pc - 1U] != 0U) {
                     return;
+                }
+                if constexpr (std::is_same_v<T, WriteProjected>
+                    || std::is_same_v<T, WriteProjectedSlice>
+                    || std::is_same_v<T, WriteProjectedDynamicSlice>) {
+                    // A delayed, transport, reject or projecting driver's
+                    // assignment is the projected-waveform instruction
+                    // (KOp::net_delay sub 1), not a store: it reads the
+                    // constant's register with its nine values.
+                    if (op.delay != 0U || op.rejection != 0U
+                        || op.mode != ProjectedDelayMode::inertial
+                        || member_projects(member_index, op.signal.id())) {
+                        return;
+                    }
                 }
                 const auto* load = operation_get_if<LoadConstant>(
                     &member.operations()[pc - 1U]);

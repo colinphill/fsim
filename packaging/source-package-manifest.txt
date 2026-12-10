@@ -5470,6 +5470,9 @@ tests/fixtures/vhdl/inline_ops/user_resolved_kernel.vhd
 tests/fixtures/vhdl/inline_ops/user_resolved_nine.expected
 tests/fixtures/vhdl/inline_ops/user_resolved_nine.expected.license
 tests/fixtures/vhdl/inline_ops/user_resolved_nine.vhd
+tests/fixtures/vhdl/inline_ops/weak_projected.expected
+tests/fixtures/vhdl/inline_ops/weak_projected.expected.license
+tests/fixtures/vhdl/inline_ops/weak_projected.vhd
 tests/fixtures/vhdl/inline_ops/whole_array_writes.expected
 tests/fixtures/vhdl/inline_ops/whole_array_writes.expected.license
 tests/fixtures/vhdl/inline_ops/whole_array_writes.sv
