@@ -921,6 +921,17 @@ public:
     {
         return false;
     }
+    /// compile, appending the generator's profile lines (FSIM_PROFILE_PHASES)
+    /// to `report` instead of writing them: the background compiler hands
+    /// them to the kernel's thread, which writes them whole between its own
+    /// lines (a line written from two threads at once splits).
+    [[nodiscard]] virtual std::vector<StaticKernelNativeEntry> compile_reporting(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers, std::string& report)
+    {
+        (void)report;
+        return compile(templates, helpers);
+    }
 };
 
 } // namespace fsim::runtime::simir

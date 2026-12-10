@@ -231,6 +231,23 @@ constexpr std::array<const char*, 57> kop_names {
     "wide_copy", "wide_const", "wide_concat", "wide_store", "wide_part_insert",
     "net_delay", "wide_alu", "sva_tick", "sva_outcome", "sva_sampled_load" };
 
+/// The report of the compile_reporting call running on this thread (null:
+/// profile lines are written to stderr). The loader serializes compiles.
+thread_local std::string* profile_report = nullptr;
+
+/// Writes one complete profile line in one write, or appends it to this
+/// thread's compile_reporting report: a line is never written in pieces
+/// that another thread's output could split.
+void profile_line(const std::string& line)
+{
+    if (profile_report != nullptr) {
+        profile_report->append(line);
+        return;
+    }
+    std::cerr.write(line.data(), static_cast<std::streamsize>(line.size()));
+    std::cerr.flush();
+}
+
 /// category 0: an instruction run by its helper (effect), 1: a full deferred
 /// queue's growth (capacity), 2: a failing check's error report (failure),
 /// 3: a host signal's access (host); 4: a report that goes on (library).
@@ -257,13 +274,15 @@ void report_helper_sites()
         for (std::size_t kind = 0U; kind < helper_site_kinds; ++kind) {
             const auto count = sites[kind].exchange(0U);
             if (count != 0U) {
-                std::cerr << "fsim-profile: static-kernel-helper reason="
-                          << (category == 1U ? "capacity:"
-                                  : category == 2U ? "failure:"
-                                  : category == 3U ? "host:"
-                                  : category == 4U ? "library:" : "effect:")
-                          << (kind < kop_names.size() ? kop_names[kind] : "?")
-                          << " count=" << count << '\n';
+                std::ostringstream line;
+                line << "fsim-profile: static-kernel-helper reason="
+                     << (category == 1U ? "capacity:"
+                             : category == 2U ? "failure:"
+                             : category == 3U ? "host:"
+                             : category == 4U ? "library:" : "effect:")
+                     << (kind < kop_names.size() ? kop_names[kind] : "?")
+                     << " count=" << count << '\n';
+                profile_line(line.str());
             }
         }
     }
@@ -23034,8 +23053,10 @@ public:
         write_perf_map(templates, entries);
         if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
             // The templates whose code was built ahead of time.
-            std::cerr << "fsim-profile: static-kernel-codegen restored=" << restored
-                      << " of=" << templates.size() << '\n';
+            std::ostringstream line;
+            line << "fsim-profile: static-kernel-codegen restored=" << restored
+                 << " of=" << templates.size() << '\n';
+            profile_line(line.str());
         }
         return entries;
     }
@@ -23053,6 +23074,19 @@ public:
     {
         return compile_with(templates, helpers,
             jobs != 0U ? jobs : std::max(1U, std::thread::hardware_concurrency()));
+    }
+
+    std::vector<StaticKernelNativeEntry> compile_reporting(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers, std::string& report) override
+    {
+        struct Reporting {
+            explicit Reporting(std::string& to) { profile_report = &to; }
+            ~Reporting() { profile_report = nullptr; }
+            Reporting(const Reporting&) = delete;
+            Reporting& operator=(const Reporting&) = delete;
+        } reporting { report };
+        return compile_with(templates, helpers, jobs_);
     }
 
     std::vector<StaticKernelNativeEntry> compile_with(
@@ -23125,21 +23159,23 @@ public:
             const auto ms = [](auto from, auto to) {
                 return std::chrono::duration<double, std::milli>(to - from).count();
             };
-            std::cerr << "fsim-profile: static-kernel-codegen templates="
-                      << templates.size() << " hot="
-                      << std::ranges::count_if(templates,
-                             [](const StaticKernelTemplate& entry) {
-                                 return entry.tier == 2U;
-                             })
-                      << " warm="
-                      << std::ranges::count_if(templates,
-                             [](const StaticKernelTemplate& entry) {
-                                 return entry.tier == 1U;
-                             })
-                      << " instructions=" << instructions
-                      << " cold_ms=" << tier_ms[0] << " warm_ms=" << tier_ms[1]
-                      << " hot_ms=" << tier_ms[2]
-                      << " total_ms=" << ms(started, finished) << '\n';
+            std::ostringstream line;
+            line << "fsim-profile: static-kernel-codegen templates="
+                 << templates.size() << " hot="
+                 << std::ranges::count_if(templates,
+                        [](const StaticKernelTemplate& entry) {
+                            return entry.tier == 2U;
+                        })
+                 << " warm="
+                 << std::ranges::count_if(templates,
+                        [](const StaticKernelTemplate& entry) {
+                            return entry.tier == 1U;
+                        })
+                 << " instructions=" << instructions
+                 << " cold_ms=" << tier_ms[0] << " warm_ms=" << tier_ms[1]
+                 << " hot_ms=" << tier_ms[2]
+                 << " total_ms=" << ms(started, finished) << '\n';
+            profile_line(line.str());
             report_helper_sites();
         }
         return entries;
@@ -23327,11 +23363,13 @@ private:
             }
         }
         if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
-            std::cerr << "fsim-profile: static-kernel-sva-automata plans=" << missing.size()
-                      << " loaded=" << loaded << " compiled=" << build.size() << " ms="
-                      << std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - started).count()
-                      << '\n';
+            std::ostringstream line;
+            line << "fsim-profile: static-kernel-sva-automata plans=" << missing.size()
+                 << " loaded=" << loaded << " compiled=" << build.size() << " ms="
+                 << std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - started).count()
+                 << '\n';
+            profile_line(line.str());
         }
     }
 

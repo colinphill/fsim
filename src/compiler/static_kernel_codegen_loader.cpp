@@ -87,6 +87,14 @@ public:
         return generator().compile_on(templates, helpers, jobs);
     }
 
+    [[nodiscard]] std::vector<StaticKernelNativeEntry> compile_reporting(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers, std::string& report) override
+    {
+        const std::scoped_lock compiling { compile_mutex_ };
+        return generator().compile_reporting(templates, helpers, report);
+    }
+
     [[nodiscard]] std::vector<StaticKernelNativeEntry> available(
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers) override

@@ -4898,6 +4898,9 @@ private:
         /// Compiled: the template and its entry (null: none built).
         std::vector<std::pair<std::uint32_t, StaticKernelNativeEntry>> done;
         std::exception_ptr failure;
+        /// The generator's profile lines from compiled batches
+        /// (compile_reporting), written by the kernel's thread.
+        std::string report;
         std::atomic<bool> ready { false };
         bool stop { false };
         std::thread worker;

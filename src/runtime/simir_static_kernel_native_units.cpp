@@ -435,12 +435,16 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
                     }
                     std::vector<StaticKernelNativeEntry> entries;
                     std::exception_ptr failure;
+                    // Its profile lines go to the kernel's thread: written
+                    // here they could split one of that thread's lines.
+                    std::string report;
                     try {
-                        entries = codegen->compile(code, helpers);
+                        entries = codegen->compile_reporting(code, helpers, report);
                     } catch (...) {
                         failure = std::current_exception();
                     }
                     const std::scoped_lock lock { compiler->mutex };
+                    compiler->report += report;
                     for (std::size_t at = 0U; at < batch.size(); ++at) {
                         compiler->done.emplace_back(batch[at].first,
                             at < entries.size() ? entries[at] : nullptr);
@@ -471,11 +475,17 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
     }
     std::vector<std::pair<std::uint32_t, StaticKernelNativeEntry>> done;
     std::exception_ptr failure;
+    std::string report;
     {
         const std::scoped_lock lock { lazy_compiler_->mutex };
         done.swap(lazy_compiler_->done);
         failure = std::exchange(lazy_compiler_->failure, nullptr);
+        report.swap(lazy_compiler_->report);
         lazy_compiler_->ready.store(false, std::memory_order_relaxed);
+    }
+    if (!report.empty()) {
+        std::cerr.write(report.data(), static_cast<std::streamsize>(report.size()));
+        std::cerr.flush();
     }
     if (failure) {
         // As a compile on the kernel's thread would have thrown.
@@ -513,6 +523,11 @@ Interpreter::Impl::StaticKernel::LazyCompiler::~LazyCompiler()
         LazyCompilerRegistry::instance().remove(this);
     }
     stop_lazy_worker(this);
+    // The batches compiled after the last install.
+    if (!report.empty()) {
+        std::cerr.write(report.data(), static_cast<std::streamsize>(report.size()));
+        std::cerr.flush();
+    }
 }
 
 void Interpreter::Impl::StaticKernel::stop_lazy_compiler() noexcept
