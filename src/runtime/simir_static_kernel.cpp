@@ -5647,7 +5647,7 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
             const bool last_value = operation_holds<SignalLastValue>(operation);
             const auto selection = attribute_selection(operation);
             const auto same = [&](const Member::ContextualDerived& entry) {
-                return entry.slot == slot && entry.last_value == last_value
+                return !entry.net && entry.slot == slot && entry.last_value == last_value
                     && entry.selection.has_value() == selection.has_value()
                     && (!selection
                         || (entry.selection->offset == selection->offset

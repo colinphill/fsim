@@ -1387,9 +1387,18 @@ inline constexpr std::uint32_t net_nine_bit = 0x80000000U;
 /// assignment stores its source only, and the update phase runs the
 /// function over the sources (StaticKernel::resolve_user_slot).
 inline constexpr std::uint32_t net_user_bit = 0x40000000U;
+/// The source count carries net_bound_bit when the slot is a contextual
+/// program's bound slot (REPLAN C1, owner 12-10: the driver is bound per
+/// activation): the count has no other bits, and the member's source field
+/// is the binding entry whose word 0 is the activation's source of the
+/// actual and word 1 the actual's source count (StaticKernel::
+/// bind_activation).
+inline constexpr std::uint32_t net_bound_bit = 0x20000000U;
 
 struct NetShape {
+    /// (0 when `bound`: the binding entry's word 1.)
     std::uint32_t sources { };
+    /// The member's source; when `bound`, the binding entry holding it.
     std::uint32_t own { };
     std::uint32_t width { };
     /// The resolved value has nine states (four code planes), resolved by
@@ -1398,6 +1407,8 @@ struct NetShape {
     /// The slot is resolved by a resolution function of the design's own
     /// (net_user_bit): generated code never resolves it.
     bool user { };
+    /// net_bound_bit: the source and the source count are the activation's.
+    bool bound { };
 
     /// The planes of the slot's value, before its sources' planes.
     [[nodiscard]] std::uint32_t rows() const noexcept
@@ -1412,8 +1423,9 @@ struct NetShape {
 [[nodiscard]] constexpr NetShape make_net_shape(const std::uint32_t counted,
     const std::uint32_t own, const std::uint32_t width) noexcept
 {
-    return NetShape { counted & ~(net_nine_bit | net_user_bit), own, width,
-        (counted & net_nine_bit) != 0U, (counted & net_user_bit) != 0U };
+    return NetShape { counted & ~(net_nine_bit | net_user_bit | net_bound_bit), own, width,
+        (counted & net_nine_bit) != 0U, (counted & net_user_bit) != 0U,
+        (counted & net_bound_bit) != 0U };
 }
 
 [[nodiscard]] inline std::optional<NetShape> net_shape(const KInst& inst) noexcept

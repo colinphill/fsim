@@ -61,7 +61,7 @@ namespace {
 
 namespace {
 
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v16" };
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v17" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.

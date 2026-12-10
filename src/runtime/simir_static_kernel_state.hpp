@@ -865,6 +865,17 @@ private:
             std::uint32_t slot { };
             std::optional<SignalSelection> selection;
             bool last_value { };
+            /// The driver of a resolved slot the program assigns (owner
+            /// 12-10, driver bound per activation): binding word 0 the
+            /// activation's source of the actual, word 1 the actual's
+            /// source count (detail::net_bound_bit); 0 and 0 for an actual
+            /// that is not resolved.
+            bool net { };
+            /// (A net entry.) Every store to the slot is one generated code
+            /// makes plain or resolved by the activation's source count, so
+            /// the actual may be resolved or not whichever the
+            /// representative is (bind_net_store).
+            bool flexible { true };
         };
         std::vector<ContextualDerived> contextual_derived;
         /// The derived entry of each attribute query, by position.
@@ -2038,7 +2049,11 @@ private:
     /// A contextual member's compiled body: slot fields naming a
     /// representative's slot become bound fields (CompiledBody::bound_fields);
     /// false when some other field names one (the body is not used).
-    bool bind_contextual_fields(const Member& member, CompiledBody& body) const;
+    bool bind_contextual_fields(Member& member, CompiledBody& body) const;
+    /// bind_contextual_fields for a store to a bound slot: a resolved
+    /// slot's source and source count become the activation's (false: a
+    /// store generated code cannot bind so).
+    bool bind_net_store(Member& member, static_kernel_detail::KInst& inst) const;
     /// One activation of `operation`'s program for the caller member; an
     /// error leaving it records the invocation (InterpreterError::
     /// add_invocation: the failing statement is found through it).

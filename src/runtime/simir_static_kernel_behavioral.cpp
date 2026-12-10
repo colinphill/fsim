@@ -4102,6 +4102,26 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
         }, operation);
     }
     std::ranges::sort(member.written_slots);
+    // A resolved slot the program assigns: its driver is the activation's
+    // (owner 12-10): a derived entry carries the invoking process's source
+    // of the actual and the actual's source count (bind_activation).
+    for (const auto slot : member.written_slots) {
+        if (slot >= chosen.size()) {
+            continue;
+        }
+        const auto kernel_slot = slot_of_signal_[chosen[slot]];
+        // (A slot of nine values that is not resolved: an actual may be,
+        // bind_net_store.)
+        if (kernel_slot == no_slot
+            || (!slots_[kernel_slot].resolved && slots_[kernel_slot].planes != 4U)
+            || std::ranges::any_of(member.contextual_derived,
+                [&](const Member::ContextualDerived& entry) {
+                    return entry.net && entry.slot == slot;
+                })) {
+            continue;
+        }
+        member.contextual_derived.push_back({ slot, std::nullopt, false, true });
+    }
     member.bound_signals = chosen;
     member.bound_slots.assign(2U * chosen.size(), no_slot);
     for (std::size_t slot = 0U; slot < chosen.size(); ++slot) {
@@ -4112,7 +4132,94 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
     }
 }
 
-bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& member,
+bool Interpreter::Impl::StaticKernel::bind_net_store(Member& member, KInst& inst) const
+{
+    // A store to a resolved slot carries the slot's shape (net_store,
+    // detail::net_shape): sources and the member's source. A bound slot's
+    // are the activation's (owner 12-10): the source field names the
+    // slot's net entry instead (detail::net_bound_bit). A deferred
+    // store_vhdl of sub 0 or 1 stays plain at run time when the actual is
+    // not resolved (its entry's source count 0), so its slot's actual may
+    // be resolved or not; any other store to the slot keeps the
+    // representative's kind (the entry is not flexible).
+    const auto found = std::ranges::find_if(member.contextual_derived,
+        [&](const Member::ContextualDerived& entry) {
+            return entry.net && entry.slot == inst.d;
+        });
+    const bool shaped = net_shape(inst).has_value();
+    if (found == member.contextual_derived.end()) {
+        // (A slot that is not resolved and has no nine values.)
+        return !shaped;
+    }
+    const auto entry = static_cast<std::uint64_t>(member.contextual_representatives.size())
+        + static_cast<std::uint64_t>(found - member.contextual_derived.begin());
+    const bool deferred = (inst.flags & flag_blocking) == 0U;
+    const std::uint64_t kept = net_nine_bit | net_user_bit;
+    switch (inst.op) {
+    case KOp::store_vhdl:
+        if (!deferred) {
+            // (A shared variable's store: no signal.)
+            return true;
+        }
+        if (!shaped) {
+            if (inst.sub != 0U || inst.aux != 0U) {
+                found->flexible = false;
+                return true;
+            }
+            // A plain store to a slot of nine values (the representative
+            // is not resolved): the slot's width and nine values, the
+            // activation's sources.
+            const auto kernel_slot = slot_of_signal_[member.contextual_representatives[inst.d]];
+            inst.aux = slots_[kernel_slot].width;
+            inst.imm_b = std::uint64_t { net_nine_bit | net_bound_bit } | entry << 32U;
+            return true;
+        }
+        if (inst.sub == 3U) {
+            // Sub 3: the count above the constants' index in imm_b, the
+            // member's source above the width in imm_a.
+            inst.imm_b = (inst.imm_b & 0xffffffffU)
+                | (((inst.imm_b >> 32U) & kept) | net_bound_bit) << 32U;
+            inst.imm_a = (inst.imm_a & 0xffffffffU) | entry << 32U;
+        } else {
+            inst.imm_b = ((inst.imm_b & kept) | net_bound_bit) | entry << 32U;
+        }
+        if (inst.sub >= 2U || (inst.imm_b & net_user_bit) != 0U) {
+            found->flexible = false;
+        }
+        return true;
+    case KOp::wide_store:
+        found->flexible = false;
+        if (!shaped) {
+            return true;
+        }
+        // (Sub 0: a SystemVerilog store to a net, immediate.)
+        if (inst.sub == 0U) {
+            return false;
+        }
+        inst.imm_b = ((inst.imm_b & kept) | net_bound_bit) | entry << 32U;
+        return true;
+    case KOp::store_slot_part:
+    case KOp::store_slot_dynamic:
+        found->flexible = false;
+        if (inst.sub != 2U) {
+            return true;
+        }
+        if ((inst.flags & flag_nba) == 0U) {
+            return false;
+        }
+        inst.imm_b = ((inst.imm_b & kept) | net_bound_bit) | entry << 32U;
+        return true;
+    case KOp::store_slot:
+        found->flexible = false;
+        return inst.sub != 2U && inst.sub != 3U;
+    default:
+        // (Any other operation naming the slot as its destination.)
+        found->flexible = false;
+        return true;
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::bind_contextual_fields(Member& member,
     CompiledBody& body) const
 {
     std::unordered_map<std::uint32_t, std::uint32_t> slot_of_kernel_slot;
@@ -4129,6 +4236,9 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
     std::unordered_map<std::uint32_t, std::uint32_t> entry_of_word;
     for (std::uint32_t derived = 0U; derived < member.contextual_derived.size(); ++derived) {
         const auto& entry = member.contextual_derived[derived];
+        if (entry.net) {
+            continue;
+        }
         const auto history = history_index(
             member.contextual_representatives[entry.slot], entry.selection);
         if (history == no_slot) {
@@ -4141,6 +4251,9 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
         } else {
             entry_of_word.emplace(2U + 8U * history, slot_count + derived);
         }
+    }
+    for (auto& entry : member.contextual_derived) {
+        entry.flexible = true;
     }
     body.bound_fields.assign(body.code.size(), 0U);
     bool any = false;
@@ -4164,6 +4277,9 @@ bool Interpreter::Impl::StaticKernel::bind_contextual_fields(const Member& membe
                 any = true;
             }
         });
+        if ((body.bound_fields[at] & bound_field_d) != 0U && !bind_net_store(member, inst)) {
+            return false;
+        }
     }
     if (!any) {
         // (Its slots only reach generic operations and invocations.)
@@ -4186,6 +4302,13 @@ void Interpreter::Impl::StaticKernel::install_native_binding(Member& member)
         return;
     }
     for (std::size_t entry = 0U; entry < entries; ++entry) {
+        if (entry >= slots && member.contextual_derived[entry - slots].net) {
+            // The activation's source of a resolved actual and its source
+            // count (detail::net_bound_bit).
+            bindings[2U * entry] = member.bound_slots[2U * entry];
+            bindings[2U * entry + 1U] = member.bound_slots[2U * entry + 1U];
+            continue;
+        }
         if (entry >= slots && !member.contextual_derived[entry - slots].last_value) {
             // A history record word (KOp::sva_sampled_load, sva_history_bound).
             bindings[2U * entry] = member.bound_slots[2U * entry];
@@ -4220,6 +4343,16 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     }
     const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
     bool compiled = callee.contextual_compilable;
+    // (Profiled runs: why an activation runs generically.)
+    const auto refuse = [&](const char* why) {
+        if (compiled && profile_) {
+            ++profile_counts_[std::string { "contextual generic " } + why];
+        }
+        compiled = false;
+    };
+    if (!compiled && profile_) {
+        ++profile_counts_["contextual generic program not compilable"];
+    }
     callee.bound_signals.assign(slots, no_signal_binding);
     callee.bound_slots.assign(2U * slots, no_slot);
     for (std::size_t slot = 0U; slot < slots; ++slot) {
@@ -4233,16 +4366,34 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
         const auto representative = slot_of_signal_[callee.contextual_representatives[slot]];
         if (kernel_slot == no_slot || family_of_signal_[actual] != no_slot
             || representative == no_slot) {
-            compiled = false;
+            refuse("actual not a kernel slot");
             continue;
         }
         const auto& bound = slots_[kernel_slot];
         const auto& shape = slots_[representative];
+        // A slot of nine values whose actual is resolved where the
+        // representative is not, or the other way: the same value planes;
+        // the program's stores to it, if any, are plain or resolved by the
+        // activation's net entry (bind_net_store).
+        const bool either_kind = bound.planes == 4U && shape.planes == 4U
+            && !bound.user && !shape.user
+            && (std::ranges::find(callee.written_slots, slot) == callee.written_slots.end()
+                || std::ranges::any_of(callee.contextual_derived,
+                    [&](const Member::ContextualDerived& entry) {
+                        return entry.net && entry.slot == slot && entry.flexible;
+                    }));
         if (bound.width != shape.width || bound.words != shape.words
-            || bound.planes != shape.planes || bound.nine() != shape.nine()
-            || bound.resolved != shape.resolved || bound.user != shape.user
-            || bound.silent != shape.silent) {
-            compiled = false;
+            || bound.planes != shape.planes
+            || ((bound.nine() != shape.nine() || bound.resolved != shape.resolved)
+                && !either_kind)
+            || bound.user != shape.user || bound.silent != shape.silent) {
+            refuse(bound.width != shape.width || bound.words != shape.words
+                    ? "actual shape: width"
+                    : bound.planes != shape.planes || bound.nine() != shape.nine()
+                    ? "actual shape: planes"
+                    : bound.resolved != shape.resolved ? "actual shape: resolved"
+                    : bound.user != shape.user         ? "actual shape: user resolution"
+                                                       : "actual shape: silent");
             continue;
         }
         callee.bound_slots[2U * slot] = bound.offset;
@@ -4253,20 +4404,23 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     // it must have no projected transactions (member_projects), unless the
     // body assigns the slot through the driver's waveform (the program
     // member projects the representative: its own assignments, or its
-    // driver's, step 4d-2); a resolved
-    // actual takes the representative's source in generated code, so it is
-    // the representative (the invoking process's own first site).
+    // driver's, step 4d-2). A resolved actual takes the invoking process's
+    // source of it, from the slot's net entry (owner 12-10: the driver is
+    // bound per activation), so the process must be one of its sources.
+    const auto process = member_process_[callee_index];
     for (const auto slot : callee.written_slots) {
         if (!compiled || slot >= slots) {
             break;
         }
         const auto actual = callee.bound_signals[slot];
         const auto kernel_slot = slot_of_signal_[actual];
-        if ((slots_[kernel_slot].resolved
-                && kernel_slot != slot_of_signal_[callee.contextual_representatives[slot]])
-            || (callee.driver != no_slot && member_projects(callee.driver, actual)
-                && !member_projects(callee_index, callee.contextual_representatives[slot]))) {
-            compiled = false;
+        if (slots_[kernel_slot].resolved
+            && std::ranges::find(slots_[kernel_slot].net_processes, process)
+                == slots_[kernel_slot].net_processes.end()) {
+            refuse("process not a source of the actual");
+        } else if (callee.driver != no_slot && member_projects(callee.driver, actual)
+            && !member_projects(callee_index, callee.contextual_representatives[slot])) {
+            refuse("driver projects the actual");
         }
     }
     // The derived entries (step 4b): the actual's history for each query.
@@ -4276,10 +4430,31 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     for (std::size_t derived = 0U; derived < derived_count; ++derived) {
         const auto& entry = callee.contextual_derived[derived];
         const auto at = slots + derived;
+        if (entry.net) {
+            // The invoking process's source of the actual and its source
+            // count (checked above when the activation compiles).
+            const auto actual = callee.bound_signals[entry.slot];
+            callee.bound_signals[at] = actual;
+            const auto kernel_slot = actual < signal_count ? slot_of_signal_[actual] : no_slot;
+            if (!compiled || kernel_slot == no_slot) {
+                continue;
+            }
+            if (!slots_[kernel_slot].resolved) {
+                // (Plain stores: bind_net_store.)
+                callee.bound_slots[2U * at] = 0U;
+                callee.bound_slots[2U * at + 1U] = 0U;
+                continue;
+            }
+            const auto& sources = slots_[kernel_slot].net_processes;
+            callee.bound_slots[2U * at] = static_cast<std::uint32_t>(
+                std::ranges::find(sources, process) - sources.begin());
+            callee.bound_slots[2U * at + 1U] = static_cast<std::uint32_t>(sources.size());
+            continue;
+        }
         const auto history = history_index(callee.bound_signals[entry.slot], entry.selection);
         if (history == no_slot) {
             // (A host signal's attribute: the generic query asks the host.)
-            compiled = false;
+            refuse("actual has no history");
             callee.bound_signals[at] = no_signal_binding;
             continue;
         }
@@ -5154,8 +5329,11 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     // A contextual program's slots: this invocation's actuals (an actual
     // the compiled body cannot take runs the activation generically).
     if (!callee.contextual_representatives.empty()) {
-        const bool compiled = bind_activation(caller, pc, operation, callee_index)
-            && callee.compiled.has_value();
+        const bool bound = bind_activation(caller, pc, operation, callee_index);
+        const bool compiled = bound && callee.compiled.has_value();
+        if (bound && !compiled && profile_) {
+            ++profile_counts_["contextual generic program has no compiled body"];
+        }
         if (!compiled) {
             callee.generic_mode = true;
         } else {

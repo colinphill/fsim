@@ -28,7 +28,7 @@ using namespace static_kernel_compiled_detail;
 namespace kw = kernel_word;
 
 namespace {
-constexpr std::string_view native_magic { "fsim-static-kernel-templates-v9" };
+constexpr std::string_view native_magic { "fsim-static-kernel-templates-v10" };
 
 /// Whether two instructions of canonical bodies are the same; `shape` leaves
 /// open what units of one shape differ in (constants, field offsets).

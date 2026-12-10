@@ -14393,7 +14393,16 @@ private:
         builder_.CreateStore(value.a, field(16U));
         builder_.CreateStore(value.b, field(24U));
         builder_.CreateStore(unknown, field(32U));
-        builder_.CreateStore(llvm::ConstantInt::get(i32_, shape ? 4U : 0U), field(40U));
+        // A bound slot (detail::net_bound_bit) is resolved when the
+        // activation's actual is (a source count other than 0), else the
+        // write is plain (StaticKernel::bind_net_store).
+        llvm::Value* resolved_now = shape && shape->bound
+            ? builder_.CreateICmpNE(net_sources(*shape), constant(0U)) : nullptr;
+        builder_.CreateStore(resolved_now != nullptr
+                ? builder_.CreateSelect(resolved_now, llvm::ConstantInt::get(i32_, 4U),
+                      llvm::ConstantInt::get(i32_, 0U))
+                : llvm::ConstantInt::get(i32_, shape ? 4U : 0U),
+            field(40U));
         builder_.CreateStore(llvm::ConstantInt::get(i32_, recorded), field(44U));
         if (body_.weak != 0U) {
             builder_.CreateStore(weak != nullptr ? weak : constant(0U), field(48U));
@@ -14401,14 +14410,21 @@ private:
         builder_.CreateStore(builder_.CreateAdd(count, llvm::ConstantInt::get(i32_, 1U)),
             builder_.CreateConstInBoundsGEP1_64(i8_, queue, 8U));
         if (shape) {
-            emit_net_begin_pending(inst, *shape, (shape->width + 63U) / 64U);
-            if (inst.op == KOp::store_slot_part) {
-                emit_net_vhdl_field_counted(inst, *shape, offset, field_mask,
-                    builder_.CreateZExt(width_value, i64_),
-                    net_codes_masked(value, unknown, field_mask, weak));
+            const auto resolve = [&] {
+                emit_net_begin_pending(inst, *shape, (shape->width + 63U) / 64U);
+                if (inst.op == KOp::store_slot_part) {
+                    emit_net_vhdl_field_counted(inst, *shape, offset, field_mask,
+                        builder_.CreateZExt(width_value, i64_),
+                        net_codes_masked(value, unknown, field_mask, weak));
+                } else {
+                    emit_net_vhdl_field(inst, *shape, offset, inst.offset, inst.width,
+                        net_codes(value, unknown, inst.width, weak));
+                }
+            };
+            if (resolved_now != nullptr) {
+                emit_net_when(resolved_now, "net_bound", resolve);
             } else {
-                emit_net_vhdl_field(inst, *shape, offset, inst.offset, inst.width,
-                    net_codes(value, unknown, inst.width, weak));
+                resolve();
             }
         }
         emit_write_mark(slot, done);
@@ -22214,9 +22230,10 @@ private:
         auto* info = binding(inst.d, 1U);
         const auto shape = detail::make_net_shape(static_cast<std::uint32_t>(inst.imm_b),
             static_cast<std::uint32_t>(inst.imm_b >> 32U), slot_width);
-        if (shape.user) {
-            throw std::logic_error(
-                "static kernel user-resolved slot has an immediate store");
+        if (shape.user || shape.bound) {
+            throw std::logic_error(shape.user
+                    ? "static kernel user-resolved slot has an immediate store"
+                    : "static kernel bound resolved slot has an immediate store");
         }
         const auto sources = shape.sources;
         const auto own = shape.own;
@@ -22353,6 +22370,10 @@ private:
         const std::uint64_t words = inst.imm_a;
         const auto shape = detail::make_net_shape(static_cast<std::uint32_t>(inst.imm_b),
             static_cast<std::uint32_t>(inst.imm_b >> 32U), inst.offset);
+        if (shape.bound) {
+            throw std::logic_error(
+                "static kernel bound resolved slot has an immediate store");
+        }
         auto* info = binding(inst.d, 1U);
         const auto field = net_field_counted(words, offset, mask, count);
         auto* a = builder_.CreateAnd(value.a, mask);
@@ -22512,11 +22533,98 @@ private:
         const std::uint64_t words, const bool next, const std::uint64_t row,
         llvm::Value* word)
     {
-        const auto base
-            = ((next ? shape.rows() + 4U * std::uint64_t { shape.sources } : 0U) + row)
-            * words;
+        return net_word_at(inst, shape, words, next, constant(row), word);
+    }
+
+    /// net_word at the i64 row `row`.
+    [[nodiscard]] llvm::Value* net_word_at(const KInst& inst, const detail::NetShape& shape,
+        const std::uint64_t words, const bool next, llvm::Value* row, llvm::Value* word)
+    {
+        auto* first = next ? net_block_rows(shape) : constant(0U);
+        auto* base = builder_.CreateMul(builder_.CreateAdd(first, row), constant(words));
         return builder_.CreateInBoundsGEP(i64_, slot_pointer(inst.d),
-            builder_.CreateAdd(constant(base), word));
+            builder_.CreateAdd(base, word));
+    }
+
+    /// The member's source of a resolved slot (i64): the immediate, or a
+    /// bound slot's, the activation's (its binding entry's word 0,
+    /// detail::net_bound_bit; owner 12-10).
+    [[nodiscard]] llvm::Value* net_own(const detail::NetShape& shape)
+    {
+        return shape.bound ? builder_.CreateZExt(binding(shape.own, 0U), i64_)
+                           : constant(shape.own);
+    }
+
+    /// The slot's source count (i64), as net_own.
+    [[nodiscard]] llvm::Value* net_sources(const detail::NetShape& shape)
+    {
+        return shape.bound ? builder_.CreateZExt(binding(shape.own, 1U), i64_)
+                           : constant(shape.sources);
+    }
+
+    /// The rows of a block of the slot (its value's planes and its sources'
+    /// code planes), i64.
+    [[nodiscard]] llvm::Value* net_block_rows(const detail::NetShape& shape)
+    {
+        if (!shape.bound) {
+            return constant(shape.rows() + 4U * std::uint64_t { shape.sources });
+        }
+        return builder_.CreateAdd(constant(shape.rows()),
+            builder_.CreateShl(net_sources(shape), constant(2U)));
+    }
+
+    /// `body(index)` for index 0 .. count - 1 (i64; none when count is 0).
+    /// (The index is a stack slot: the folding builder would take a PHI
+    /// whose back edge is not added yet for its first value.)
+    template <typename Body>
+    void emit_net_count_loop(llvm::Value* count, const char* name, Body&& body)
+    {
+        auto* index = entry_builder().CreateAlloca(i64_, nullptr, "net_index");
+        builder_.CreateStore(constant(0U), index);
+        auto* loop = llvm::BasicBlock::Create(context_, name, &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "net_loop_done", &function_);
+        builder_.CreateCondBr(builder_.CreateICmpEQ(count, constant(0U)), done, loop);
+        builder_.SetInsertPoint(loop);
+        auto* at = builder_.CreateLoad(i64_, index);
+        body(at);
+        auto* next = builder_.CreateAdd(at, constant(1U));
+        builder_.CreateStore(next, index);
+        builder_.CreateCondBr(builder_.CreateICmpULT(next, count), loop, done);
+        builder_.SetInsertPoint(done);
+    }
+
+    /// `step(source, values)` over the slot's sources (an i64 source): one
+    /// step per source of the immediate count, or a loop over a bound
+    /// slot's (the values in stack slots).
+    template <std::size_t N, typename Step>
+    [[nodiscard]] std::array<llvm::Value*, N> fold_net_sources(const detail::NetShape& shape,
+        std::array<llvm::Value*, N> values, Step&& step)
+    {
+        if (!shape.bound) {
+            for (std::uint64_t source = 0U; source < shape.sources; ++source) {
+                step(constant(source), values);
+            }
+            return values;
+        }
+        std::array<llvm::Value*, N> cells { };
+        for (std::size_t index = 0U; index < N; ++index) {
+            cells[index] = entry_builder().CreateAlloca(i64_, nullptr, "net_fold");
+            builder_.CreateStore(values[index], cells[index]);
+        }
+        emit_net_count_loop(net_sources(shape), "net_sources", [&](llvm::Value* source) {
+            std::array<llvm::Value*, N> current { };
+            for (std::size_t index = 0U; index < N; ++index) {
+                current[index] = builder_.CreateLoad(i64_, cells[index]);
+            }
+            step(source, current);
+            for (std::size_t index = 0U; index < N; ++index) {
+                builder_.CreateStore(current[index], cells[index]);
+            }
+        });
+        for (std::size_t index = 0U; index < N; ++index) {
+            values[index] = builder_.CreateLoad(i64_, cells[index]);
+        }
+        return values;
     }
 
     /// The first VHDL assignment of an update phase to a resolved slot: the
@@ -22525,6 +22633,25 @@ private:
     void emit_net_begin_pending(const KInst& inst, const detail::NetShape& shape,
         const std::uint64_t words)
     {
+        if (shape.bound) {
+            // A bound slot's block size is the activation's actual's.
+            auto* block = builder_.CreateMul(net_block_rows(shape), constant(words));
+            auto* base = slot_pointer(inst.d);
+            auto* flag = builder_.CreateInBoundsGEP(i64_, base,
+                builder_.CreateShl(block, constant(1U)));
+            emit_net_when(builder_.CreateICmpEQ(builder_.CreateLoad(i64_, flag), constant(0U)),
+                "net_start", [&] {
+                    emit_net_count_loop(block, "net_copy", [&](llvm::Value* index) {
+                        builder_.CreateStore(
+                            builder_.CreateLoad(i64_,
+                                builder_.CreateInBoundsGEP(i64_, base, index)),
+                            builder_.CreateInBoundsGEP(i64_, base,
+                                builder_.CreateAdd(index, block)));
+                    });
+                    builder_.CreateStore(constant(1U), flag);
+                });
+            return;
+        }
         const auto block = (shape.rows() + 4U * std::uint64_t { shape.sources }) * words;
         auto* flag = slot_word(inst.d, 2U * block);
         emit_net_when(builder_.CreateICmpEQ(builder_.CreateLoad(i64_, flag), constant(0U)),
@@ -22568,8 +22695,10 @@ private:
         const auto put = [&](const bool high) {
             auto* word = high ? builder_.CreateAdd(field.word, constant(1U)) : field.word;
             for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
-                auto* address = net_word(inst, shape, words, next,
-                    shape.rows() + 4U * std::uint64_t { shape.own } + plane, word);
+                auto* address = net_word_at(inst, shape, words, next,
+                    builder_.CreateAdd(constant(shape.rows() + plane),
+                        builder_.CreateShl(net_own(shape), constant(2U))),
+                    word);
                 auto* old = builder_.CreateLoad(i64_, address);
                 if (!high) {
                     builder_.CreateStore(
@@ -22623,34 +22752,40 @@ private:
             emit_nine_resolve_word(inst, shape, words, next, word);
             return;
         }
-        llvm::Value* strong0 = constant(0U);
-        llvm::Value* strong1 = constant(0U);
-        llvm::Value* weak0 = constant(0U);
-        llvm::Value* weak1 = constant(0U);
-        for (std::uint64_t source = 0U; source < shape.sources; ++source) {
-            const auto plane = [&](const std::uint64_t index) {
-                return builder_.CreateLoad(i64_,
-                    net_word(inst, shape, words, next, 2U + 4U * source + index, word));
-            };
-            auto* p0 = plane(0U);
-            auto* p1 = plane(1U);
-            auto* p2 = plane(2U);
-            auto* p3 = plane(3U);
-            auto* not2 = builder_.CreateNot(p2);
-            auto* not3 = builder_.CreateNot(p3);
-            auto* unknown = builder_.CreateOr(p3,
-                builder_.CreateAnd(not2, builder_.CreateNot(p1)));
-            auto* known = builder_.CreateAnd(builder_.CreateAnd(not3, not2), p1);
-            auto* weak = builder_.CreateAnd(builder_.CreateAnd(not3, p2),
-                builder_.CreateOr(p1, p0));
-            strong0 = builder_.CreateOr(strong0, builder_.CreateOr(unknown,
-                builder_.CreateAnd(known, builder_.CreateNot(p0))));
-            strong1 = builder_.CreateOr(strong1, builder_.CreateOr(unknown,
-                builder_.CreateAnd(known, p0)));
-            weak0 = builder_.CreateOr(weak0, builder_.CreateAnd(weak,
-                builder_.CreateNot(builder_.CreateAnd(p1, p0))));
-            weak1 = builder_.CreateOr(weak1, builder_.CreateAnd(weak, p0));
-        }
+        const auto folded = fold_net_sources<4U>(shape,
+            { constant(0U), constant(0U), constant(0U), constant(0U) },
+            [&](llvm::Value* source, std::array<llvm::Value*, 4>& values) {
+                auto& [strong0, strong1, weak0, weak1] = values;
+                const auto plane = [&](const std::uint64_t index) {
+                    return builder_.CreateLoad(i64_,
+                        net_word_at(inst, shape, words, next,
+                            builder_.CreateAdd(constant(2U + index),
+                                builder_.CreateShl(source, constant(2U))),
+                            word));
+                };
+                auto* p0 = plane(0U);
+                auto* p1 = plane(1U);
+                auto* p2 = plane(2U);
+                auto* p3 = plane(3U);
+                auto* not2 = builder_.CreateNot(p2);
+                auto* not3 = builder_.CreateNot(p3);
+                auto* unknown = builder_.CreateOr(p3,
+                    builder_.CreateAnd(not2, builder_.CreateNot(p1)));
+                auto* known = builder_.CreateAnd(builder_.CreateAnd(not3, not2), p1);
+                auto* weak = builder_.CreateAnd(builder_.CreateAnd(not3, p2),
+                    builder_.CreateOr(p1, p0));
+                strong0 = builder_.CreateOr(strong0, builder_.CreateOr(unknown,
+                    builder_.CreateAnd(known, builder_.CreateNot(p0))));
+                strong1 = builder_.CreateOr(strong1, builder_.CreateOr(unknown,
+                    builder_.CreateAnd(known, p0)));
+                weak0 = builder_.CreateOr(weak0, builder_.CreateAnd(weak,
+                    builder_.CreateNot(builder_.CreateAnd(p1, p0))));
+                weak1 = builder_.CreateOr(weak1, builder_.CreateAnd(weak, p0));
+            });
+        auto* strong0 = folded[0];
+        auto* strong1 = folded[1];
+        auto* weak0 = folded[2];
+        auto* weak1 = folded[3];
         auto* unforced = builder_.CreateNot(builder_.CreateOr(strong0, strong1));
         auto* zero = builder_.CreateOr(strong0, builder_.CreateAnd(unforced, weak0));
         auto* one = builder_.CreateOr(strong1, builder_.CreateAnd(unforced, weak1));
@@ -22680,24 +22815,30 @@ private:
         const auto either = [&](llvm::Value* left, llvm::Value* right) {
             return builder_.CreateOr(left, right);
         };
-        llvm::Value* seen = constant(0U);
-        llvm::Value* bus_null = constant(0U);
-        llvm::Value* many = constant(0U);
-        llvm::Value* any_u = constant(0U);
-        llvm::Value* any_x = constant(0U);
-        llvm::Value* has_0 = constant(0U);
-        llvm::Value* has_1 = constant(0U);
-        llvm::Value* has_w = constant(0U);
-        llvm::Value* has_l = constant(0U);
-        llvm::Value* has_h = constant(0U);
-        std::array<llvm::Value*, 4> single { constant(0U), constant(0U), constant(0U),
-            constant(0U) };
-        for (std::uint64_t source = 0U; source < shape.sources; ++source) {
+        // seen, bus_null, many, any_u, any_x, has_0, has_1, has_w, has_l,
+        // has_h and the four planes of `single`.
+        std::array<llvm::Value*, 14> initial { };
+        initial.fill(constant(0U));
+        const auto folded = fold_net_sources<14U>(shape, initial,
+            [&](llvm::Value* source, std::array<llvm::Value*, 14>& values) {
+            auto& seen = values[0];
+            auto& bus_null = values[1];
+            auto& many = values[2];
+            auto& any_u = values[3];
+            auto& any_x = values[4];
+            auto& has_0 = values[5];
+            auto& has_1 = values[6];
+            auto& has_w = values[7];
+            auto& has_l = values[8];
+            auto& has_h = values[9];
+            auto* const single = &values[10];
             std::array<llvm::Value*, 4> p { };
             for (std::uint64_t plane = 0U; plane < 4U; ++plane) {
                 p[plane] = builder_.CreateLoad(i64_,
-                    net_word(inst, shape, words, next,
-                        shape.rows() + 4U * source + plane, word));
+                    net_word_at(inst, shape, words, next,
+                        builder_.CreateAdd(constant(shape.rows() + plane),
+                            builder_.CreateShl(source, constant(2U))),
+                        word));
             }
             // 1111 (no driver), 1110 and 1101 (a bus or register driver a
             // null transaction disconnected) are no source.
@@ -22720,7 +22861,19 @@ private:
             has_w = either(has_w, both(weak_row, both(no(p[1]), p[0])));
             has_l = either(has_l, both(weak_row, both(p[1], no(p[0]))));
             has_h = either(has_h, both(weak_row, both(p[1], p[0])));
-        }
+            });
+        auto* seen = folded[0];
+        auto* bus_null = folded[1];
+        auto* many = folded[2];
+        auto* any_u = folded[3];
+        auto* any_x = folded[4];
+        auto* has_0 = folded[5];
+        auto* has_1 = folded[6];
+        auto* has_w = folded[7];
+        auto* has_l = folded[8];
+        auto* has_h = folded[9];
+        const std::array<llvm::Value*, 4> single { folded[10], folded[11], folded[12],
+            folded[13] };
         auto* unknown = both(no(any_u), either(any_x, both(has_0, has_1)));
         auto* strong = both(no(any_u), no(unknown));
         auto* zero_out = both(strong, has_0);
@@ -22788,6 +22941,10 @@ private:
         const std::uint64_t words, const NetField& field,
         const std::array<llvm::Value*, 4>& bits)
     {
+        if (shape.bound) {
+            throw std::logic_error(
+                "static kernel bound resolved slot has an immediate store");
+        }
         const auto block = (shape.rows() + 4U * std::uint64_t { shape.sources }) * words;
         emit_net_when(builder_.CreateICmpNE(
                           builder_.CreateLoad(i64_, slot_word(inst.d, 2U * block)),
@@ -24259,7 +24416,7 @@ private:
             }
             return text;
         }();
-        std::string identity = "fsim-static-kernel-object-v5;";
+        std::string identity = "fsim-static-kernel-object-v6;";
         identity += __DATE__ " " __TIME__ ";";
         identity += FSIM_BUILD_CONFIGURATION ";";
         identity += LLVM_VERSION_STRING ";";
