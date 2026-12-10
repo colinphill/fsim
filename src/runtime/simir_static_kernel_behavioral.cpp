@@ -9022,6 +9022,12 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
     // before: the invocation reads that run's results).
     bool full = false;
     if (member.native.entry != nullptr && member.native.two_state) {
+        // Two-state code that went off on X or 'U' values (initialization's
+        // 'U' arguments: rs's gf multiplier copy after its first 16 runs, at
+        // 0 ns) comes back once its registers are known, as in run().
+        if (member.two_state_off) {
+            retry_two_state(member_index);
+        }
         if (!member.registers_known && !member.two_state_off) {
             member.registers_known = registers_known(body);
         }
@@ -9044,6 +9050,11 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
             return true;
         };
         full = !member.registers_known || member.two_state_off || !inputs_known();
+        if (profile_) {
+            ++(member.two_state_off ? profile_full_two_state_off_
+                    : !member.registers_known ? profile_full_registers_unknown_
+                    : full ? profile_full_inputs_unknown_ : profile_two_state_runs_);
+        }
         if (!full && member.program_specialization < program_specializations_.size()) {
             for (const auto reg : program_specializations_[member.program_specialization].unread) {
                 body.registers[reg].b = 0U;

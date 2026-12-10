@@ -2958,6 +2958,10 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << " container_slot_activations="
               << profile_container_slot_activations_
               << " window_activations=" << profile_window_activations_ << '\n';
+    std::cerr << "fsim-kernel: two_state_runs=" << profile_two_state_runs_
+              << " full_registers_unknown=" << profile_full_registers_unknown_
+              << " full_two_state_off=" << profile_full_two_state_off_
+              << " full_inputs_unknown=" << profile_full_inputs_unknown_ << '\n';
     std::cerr << "fsim-kernel: deopts=" << profile_deopts_
               << " generic_runs=" << profile_generic_runs_
               << " container_loans=" << profile_container_loans_

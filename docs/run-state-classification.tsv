@@ -970,6 +970,10 @@ kernel.impl	write_storage_	W	backing store of a write queue, kept for its capaci
 kernel.impl	writes_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	profile_deopts_	Prof	profile counters
 kernel.impl	profile_contextual_activations_	Prof	profile counters
+kernel.impl	profile_two_state_runs_	Prof	profile counters
+kernel.impl	profile_full_registers_unknown_	Prof	profile counters
+kernel.impl	profile_full_two_state_off_	Prof	profile counters
+kernel.impl	profile_full_inputs_unknown_	Prof	profile counters
 kernel.impl	profile_contextual_generic_	Prof	profile counters
 kernel.impl	profile_container_slot_activations_	Prof	profile counters
 kernel.impl	profile_window_activations_	Prof	profile counters

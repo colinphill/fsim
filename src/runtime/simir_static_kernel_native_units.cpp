@@ -213,18 +213,27 @@ void Interpreter::Impl::StaticKernel::run_compiled(const std::uint32_t member_in
     }
     if (!member.two_state_off) {
         member.registers_known = registers_known(*member.compiled);
-    } else if (++member.off_runs >= member.off_retry) {
-        member.off_runs = 0U;
-        member.off_retry = member.off_retry < (1U << 20U)
-            ? member.off_retry * 2U : member.off_retry;
-        member.registers_known = registers_known(*member.compiled);
-        if (member.registers_known) {
-            // Known values again: two-state code gets a fresh start.
-            member.two_state_off = false;
-            member.two_state_deopts = 0U;
-            fast_runs_[member_index].two_state_runs = 0U;
-            refresh_fast_run(member_index);
-        }
+    } else {
+        retry_two_state(member_index);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::retry_two_state(const std::uint32_t member_index)
+{
+    auto& member = members_[member_index];
+    if (++member.off_runs < member.off_retry) {
+        return;
+    }
+    member.off_runs = 0U;
+    member.off_retry = member.off_retry < (1U << 20U)
+        ? member.off_retry * 2U : member.off_retry;
+    member.registers_known = registers_known(*member.compiled);
+    if (member.registers_known) {
+        // Known values again: two-state code gets a fresh start.
+        member.two_state_off = false;
+        member.two_state_deopts = 0U;
+        fast_runs_[member_index].two_state_runs = 0U;
+        refresh_fast_run(member_index);
     }
 }
 

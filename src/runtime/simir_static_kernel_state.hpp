@@ -2803,6 +2803,10 @@ private:
     };
     std::vector<FastRun> fast_runs_;
     void refresh_fast_run(std::uint32_t member);
+    /// A member whose two-state code is off (two_state_off) counts a full
+    /// run; at off_retry runs (doubling) it checks its registers, and
+    /// known values turn two-state code back on.
+    void retry_two_state(std::uint32_t member);
     template <static_kernel_detail::KOp Op>
     static void native_evaluate(StaticKernelNativeFrame* frame,
         std::uint32_t at, std::uint64_t xa, std::uint64_t xb, std::uint64_t ya,
@@ -5273,6 +5277,14 @@ private:
     /// Activations of programs with window registers (passed as copies).
     std::uint64_t profile_window_activations_ { };
     std::uint64_t profile_contextual_activations_ { };
+    /// Behavioral runs of members with two-state code (a specialized program
+    /// copy, R7 S7c): in that code, and in the full code because the
+    /// registers were not known, two-state was off, or an input register
+    /// held an X or 'U'.
+    std::uint64_t profile_two_state_runs_ { };
+    std::uint64_t profile_full_registers_unknown_ { };
+    std::uint64_t profile_full_two_state_off_ { };
+    std::uint64_t profile_full_inputs_unknown_ { };
     /// Runs of members' operation tiers (a member the compiled tier does not
     /// take, e.g. dynamic_containers:type:vhdl_shaped) and the steps they ran
     /// through a per-operation helper (inline steps are not counted).

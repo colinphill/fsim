@@ -23689,6 +23689,13 @@ private:
             builder.crossRegisterProxies(loop_analyses, function_analyses,
                 cgscc_analyses, module_analyses);
             llvm::ModulePassManager pipeline;
+            // Hot and warm templates also drop register-file stores that a
+            // later store overwrites before anything reads them (dse): the
+            // emitter stores every operation's result, and rs's specialized
+            // gf multiplier copy kept 1834 stores to 76 registers (one 66
+            // times, never read): 27130 -> 10360 bytes, its two-state code
+            // 6483 -> 2255; rs mixed P1+b0 -O3 50.7 -> 48.1 G instructions,
+            // 3.84 -> 3.26 s, compile time not higher (R7 S7, 12-09).
             // Cold templates compiled while simulating only need registers
             // promoted for the fast instruction selector. Ahead of time they
             // also get their control flow simplified: the unoptimized backend
@@ -23700,7 +23707,7 @@ private:
                 ? "FSIM_STATIC_KERNEL_HOT_PIPELINE" : "FSIM_STATIC_KERNEL_PIPELINE");
             if (auto error = builder.parsePassPipeline(pipeline,
                     custom != nullptr  ? custom
-                        : tier != 0U   ? "function(sroa,early-cse,simplifycfg)"
+                        : tier != 0U   ? "function(sroa,early-cse,dse,simplifycfg)"
                         : ahead_of_time_ ? "function(sroa,simplifycfg)"
                                          : "function(sroa)")) {
                 throw std::runtime_error(error_text(std::move(error)));
