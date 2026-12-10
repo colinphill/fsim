@@ -1719,6 +1719,17 @@ private:
     /// actual was built from, whose building operations go when nothing
     /// else reads them. Per member: 0 not done, else 1 + specialized, and
     /// the operation count before specialization.
+    /// A specialized program copy's local arrays of one constant shape
+    /// (owner 12-10, gate BF C1) become packed registers: a create of
+    /// constant bounds and element is a constant, an element access at a
+    /// constant index in range an insert or extract, an attribute a
+    /// constant, a whole read a copy. A local any other operation names
+    /// stays a container.
+    void pack_constant_locals(std::uint32_t member_index);
+    /// Per program, the container registers any invocation copies in or
+    /// out (pack_constant_locals; filled on first use).
+    std::vector<std::vector<ContainerRegisterId>> program_bound_containers_;
+    bool program_bound_containers_ready_ { };
     void apply_packed_actuals(std::vector<std::uint8_t>& done,
         std::vector<std::uint32_t>& original_size);
     std::vector<ProgramSpecialization> program_specializations_;
@@ -2062,9 +2073,17 @@ private:
     /// register any invocation of the program copies in, which a run may
     /// read before it writes only when it is one of `formals` (the member's
     /// registers are shared by all invocations).
+    /// `result` is the register its one 32- or 64-bit result is copied
+    /// out of (none otherwise); a run that proves its ranges
+    /// (prove_collapse_ranges) records the integers that register holds at
+    /// the return in every run (`ranged`, `low`, `high`).
     struct CollapseProgram {
         std::vector<std::uint32_t> formals;
         std::vector<std::uint32_t> interface;
+        std::uint32_t result { std::numeric_limits<std::uint32_t>::max() };
+        mutable bool ranged { };
+        mutable std::int64_t low { };
+        mutable std::int64_t high { };
     };
     [[nodiscard]] const char* collapse_impurity(const Member& member,
         static_kernel_detail::KOp& rejected_op,
@@ -2079,14 +2098,21 @@ private:
     /// program's own reason (and rejected_op, the operation it cannot run),
     /// as the same code inline in the member would give, or why the
     /// invocation's bindings make it impure.
-    [[nodiscard]] const char* program_call_impurity(const Member& caller,
-        std::uint32_t pc, static_kernel_detail::KOp& rejected_op) const;
     /// program_call_impurity's verdicts by (program member, formals); a
-    /// program being checked holds "recursion".
+    /// program being checked holds "recursion". A pure program's result of
+    /// `width` (32 or 64) bits is an integer in [low, high] when `ranged`.
     struct ProgramCallPurity {
         const char* reason { };
         static_kernel_detail::KOp rejected_op { };
+        bool ranged { };
+        std::uint32_t width { };
+        std::int64_t low { };
+        std::int64_t high { };
     };
+    /// `summary`, when given, is set to the invocation's verdict.
+    [[nodiscard]] const char* program_call_impurity(const Member& caller,
+        std::uint32_t pc, static_kernel_detail::KOp& rejected_op,
+        const ProgramCallPurity** summary = nullptr) const;
     mutable std::map<std::pair<std::uint32_t, std::vector<std::uint32_t>>, ProgramCallPurity>
         program_call_purity_;
     /// The program member an invocation at operation `pc` of member

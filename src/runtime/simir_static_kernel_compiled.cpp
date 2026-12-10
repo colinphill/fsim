@@ -1381,6 +1381,9 @@ void Interpreter::Impl::StaticKernel::compile_members()
                                     : specialize_member(index);
             }
             specialized_here = specialized;
+            if (specialized && program_copy) {
+                pack_constant_locals(index);
+            }
             if (specialized) {
                 ++specialized_members_;
                 specialized_size_.resize(members_.size(), 0U);

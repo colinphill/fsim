@@ -3149,6 +3149,259 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
     }
 }
 
+void Interpreter::Impl::StaticKernel::pack_constant_locals(const std::uint32_t member_index)
+{
+    static const bool enabled = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_SHAPED_FORMALS");
+        return text == nullptr || std::string_view { text } != "0";
+    }();
+    auto& copy = members_[member_index];
+    if (!enabled || !copy.vhdl || copy.program_specialization >= program_specializations_.size()) {
+        return;
+    }
+    auto& operations = copy.operations();
+    const auto size = static_cast<std::uint32_t>(operations.size());
+    const auto kind_of = [&](const RegisterId reg) {
+        return reg < copy.register_kinds.size() ? copy.register_kinds[reg] : ValueKind::logic4;
+    };
+    // Block leaders: a constant is found only in the operations of its
+    // block before the use.
+    std::vector<std::uint8_t> leader(size + 1U, 0U);
+    leader[0] = 1U;
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            const auto mark = [&](const InstructionIndex target) {
+                if (target <= size) {
+                    leader[target] = 1U;
+                }
+            };
+            if constexpr (std::is_same_v<T, Jump>) {
+                mark(op.target);
+                mark(at + 1U);
+            } else if constexpr (std::is_same_v<T, Branch>) {
+                mark(op.when_true);
+                mark(op.when_false);
+                mark(at + 1U);
+            } else if constexpr (std::is_same_v<T, Call>) {
+                mark(op.target);
+                mark(op.return_target);
+                mark(at + 1U);
+            } else if constexpr (std::is_same_v<T, Return> || std::is_same_v<T, ReturnSubprogram>
+                || std::is_same_v<T, InvokeSubprogram>) {
+                mark(at + 1U);
+            }
+        }, operations[at]);
+    }
+    std::vector<WrittenRegister> written;
+    const auto constant_before = [&](std::uint32_t at,
+                                     RegisterId reg) -> std::optional<PackedLogic4> {
+        while (at > 0U && leader[at] == 0U) {
+            --at;
+            static_kernel_compiled_detail::operation_written_registers(operations[at], written);
+            if (std::ranges::none_of(written,
+                    [&](const WrittenRegister& entry) { return entry.reg == reg; })) {
+                continue;
+            }
+            if (const auto* load = operation_get_if<LoadConstant>(&operations[at]);
+                load != nullptr && load->destination == reg) {
+                return load->value;
+            }
+            const auto* move = operation_get_if<CopyRegister>(&operations[at]);
+            if (move == nullptr || move->destination != reg
+                || kind_of(move->source) != kind_of(reg)) {
+                return std::nullopt;
+            }
+            reg = move->source;
+        }
+        return std::nullopt;
+    };
+    const auto integer_of = [](const PackedLogic4& value) -> std::optional<std::int64_t> {
+        if (value.width() != 32U && value.width() != 64U) {
+            return std::nullopt;
+        }
+        std::uint64_t bits = 0U;
+        for (std::size_t bit = 0U; bit < value.width(); ++bit) {
+            const auto logic = value.get(bit);
+            if (logic != Logic4::zero && logic != Logic4::one) {
+                return std::nullopt;
+            }
+            bits |= logic == Logic4::one ? std::uint64_t { 1 } << bit : 0U;
+        }
+        return value.width() == 32U
+            ? static_cast<std::int64_t>(static_cast<std::int32_t>(bits))
+            : static_cast<std::int64_t>(bits);
+    };
+    // The containers any invocation of the program copies in or out stay
+    // containers.
+    if (!program_bound_containers_ready_) {
+        program_bound_containers_ready_ = true;
+        program_bound_containers_.assign(impl_.subprograms.size(), { });
+        for (const auto& member : members_) {
+            for (const auto& operation : member.operations()) {
+                const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                if (invoke == nullptr || invoke->callee >= program_bound_containers_.size()) {
+                    continue;
+                }
+                auto& bound = program_bound_containers_[invoke->callee];
+                for (const auto& entry : invoke->copies) {
+                    if (entry.kind == SubprogramRegisterKind::container
+                        && std::ranges::find(bound, entry.callee) == bound.end()) {
+                        bound.push_back(entry.callee);
+                    }
+                }
+            }
+        }
+    }
+    if (copy.subprogram >= program_bound_containers_.size()) {
+        return;
+    }
+    const auto& bound = program_bound_containers_[copy.subprogram];
+    std::size_t packed = 0U;
+    for (ContainerRegisterId local = 0U; local < copy.container_registers.size(); ++local) {
+        if (std::ranges::find(bound, local) != bound.end()) {
+            continue;
+        }
+        std::vector<std::uint32_t> uses;
+        bool other = false;
+        for (std::uint32_t at = 0U; at < size && !other; ++at) {
+            bool names = false;
+            static_kernel_for_each_container_register(operations[at],
+                [&](const ContainerRegisterId id) { names = names || id == local; });
+            if (names) {
+                uses.push_back(at);
+            }
+        }
+        if (uses.empty()) {
+            continue;
+        }
+        // One create of constant bounds and element, before every other use.
+        const auto* create = operation_get_if<VhdlShaped>(&operations[uses.front()]);
+        if (create == nullptr || create->operation != VhdlShapedOperation::create
+            || create->target != local || create->operands.size() != 2U
+            || create->directions.size() != 1U || !create->inner.empty()
+            || create->type.element_kind != ContainerElementKind::Packed
+            || create->type.element_width != 1U) {
+            continue;
+        }
+        const auto left_value = constant_before(uses.front(), create->operands[0]);
+        const auto right_value = constant_before(uses.front(), create->operands[1]);
+        const auto element = constant_before(uses.front(), create->value);
+        const auto left = left_value ? integer_of(*left_value) : std::nullopt;
+        const auto right = right_value ? integer_of(*right_value) : std::nullopt;
+        const bool descending = create->directions[0] != 0U;
+        if (!left || !right || !element || element->width() != 1U
+            || (descending ? *left < *right : *left > *right)
+            || (descending ? *left - *right : *right - *left) >= 4096) {
+            continue;
+        }
+        const auto low = std::min(*left, *right);
+        const auto high = std::max(*left, *right);
+        const auto width = static_cast<std::uint32_t>(high - low + 1);
+        // The element's offset (the right bound's is zero), when in range.
+        const auto offset_of = [&](const std::uint32_t at,
+                                   const RegisterId reg) -> std::optional<std::uint32_t> {
+            const auto value = constant_before(at, reg);
+            const auto index = value ? integer_of(*value) : std::nullopt;
+            if (!index || *index < low || *index > high) {
+                return std::nullopt;
+            }
+            return static_cast<std::uint32_t>(descending ? *index - *right : *right - *index);
+        };
+        for (std::size_t use = 1U; use < uses.size() && !other; ++use) {
+            const auto at = uses[use];
+            const auto* op = operation_get_if<VhdlShaped>(&operations[at]);
+            other = op == nullptr
+                || !(op->operation == VhdlShapedOperation::query
+                        ? op->source == local && op->dimension == 0U && op->width != 0U
+                            && op->width <= 64U
+                        : op->operation == VhdlShapedOperation::element_write
+                        ? op->target == local && op->operands.size() == 1U && op->inner.empty()
+                            && offset_of(at, op->operands[0]).has_value()
+                        : op->operation == VhdlShapedOperation::element_read
+                        ? op->target == local && op->source == local
+                            && op->operands.size() == 1U && op->inner.empty() && op->width == 1U
+                            && offset_of(at, op->operands[0]).has_value()
+                        : op->operation == VhdlShapedOperation::to_packed
+                            || op->operation == VhdlShapedOperation::to_result
+                        ? op->source == local && op->inner.empty() && op->width == width
+                        : false);
+        }
+        if (other) {
+            continue;
+        }
+        const auto kind = kind_of(create->value);
+        const auto reg = static_cast<RegisterId>(copy.registers.size());
+        PackedLogic4 initial(width, Logic4::x);
+        if (element->is_logic9()) {
+            initial = initial.promoted_to_logic9();
+            for (std::uint32_t bit = 0U; bit < width; ++bit) {
+                initial.set_logic9(bit, element->get_logic9(0U));
+            }
+        } else {
+            for (std::uint32_t bit = 0U; bit < width; ++bit) {
+                initial.set(bit, element->get(0U));
+            }
+        }
+        // Element writes and reads: offsets before the rewrite (it changes
+        // the operations constant_before reads).
+        std::vector<std::uint32_t> offsets(uses.size(), 0U);
+        for (std::size_t use = 1U; use < uses.size(); ++use) {
+            const auto& op = operation_get<VhdlShaped>(operations[uses[use]]);
+            if (op.operation == VhdlShapedOperation::element_write
+                || op.operation == VhdlShapedOperation::element_read) {
+                offsets[use] = *offset_of(uses[use], op.operands[0]);
+            }
+        }
+        copy.registers.push_back(initial);
+        if (kind != ValueKind::logic4 && copy.register_kinds.empty()) {
+            copy.register_kinds.assign(copy.registers.size() - 1U, ValueKind::logic4);
+        }
+        if (!copy.register_kinds.empty()) {
+            copy.register_kinds.resize(copy.registers.size() - 1U, ValueKind::logic4);
+            copy.register_kinds.push_back(kind);
+        }
+        operations[uses.front()] = LoadConstant { reg, initial };
+        for (std::size_t use = 1U; use < uses.size(); ++use) {
+            const auto at = uses[use];
+            const auto op = operation_get<VhdlShaped>(operations[at]);
+            switch (op.operation) {
+            case VhdlShapedOperation::query: {
+                std::int64_t number = 0;
+                switch (op.attribute) {
+                case VhdlShapedAttribute::left: number = *left; break;
+                case VhdlShapedAttribute::right: number = *right; break;
+                case VhdlShapedAttribute::low: number = low; break;
+                case VhdlShapedAttribute::high: number = high; break;
+                case VhdlShapedAttribute::length: number = width; break;
+                case VhdlShapedAttribute::ascending: number = descending ? 0 : 1; break;
+                }
+                auto bits = static_cast<std::uint64_t>(number);
+                if (op.width < 64U) {
+                    bits &= (std::uint64_t { 1 } << op.width) - 1U;
+                }
+                operations[at] = LoadConstant { op.value,
+                    PackedLogic4::from_aval_bval(op.width, bits, 0U) };
+                break;
+            }
+            case VhdlShapedOperation::element_write:
+                operations[at] = Insert { reg, reg, op.value, offsets[use] };
+                break;
+            case VhdlShapedOperation::element_read:
+                operations[at] = Extract { op.value, reg, offsets[use], 1U };
+                break;
+            default:
+                operations[at] = CopyRegister { op.value, reg };
+                break;
+            }
+        }
+        ++packed;
+    }
+    if (profile_ && packed != 0U) {
+        profile_counts_["packed locals"] += packed;
+    }
+}
+
 void Interpreter::Impl::StaticKernel::apply_packed_actuals(
     std::vector<std::uint8_t>& done, std::vector<std::uint32_t>& original_size)
 {

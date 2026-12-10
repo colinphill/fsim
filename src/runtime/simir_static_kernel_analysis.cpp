@@ -1769,10 +1769,19 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
     // A guarded member, and a member upstream of one, must also map known
     // inputs to known values.
     const bool known = guard == CollapseGuard::preserve || assertions;
-    if (pending_reason != nullptr || known) {
+    // A program with an integer result is also run for its result's range
+    // (its invokers' checks of it); a run that fails only then refuses
+    // nothing.
+    const bool result_range = program != nullptr
+        && program->result != std::numeric_limits<std::uint32_t>::max();
+    if (pending_reason != nullptr || known || result_range) {
         int failed = -1;
-        if (const auto* range = prove_collapse_ranges(member, pending, nodes, node_at,
-                successor, ipdom, controlled, data, known, &failed, program)) {
+        const auto* range = prove_collapse_ranges(member, pending, nodes, node_at,
+            successor, ipdom, controlled, data, known, &failed, program);
+        if (range != nullptr && pending_reason == nullptr && !known) {
+            range = nullptr;
+        }
+        if (range != nullptr) {
             if (rejected_at != nullptr && pending_at != no_slot) {
                 // Census: the prover's reason, after the check's own (an
                 // assignment's when that failed).
@@ -1825,7 +1834,7 @@ struct AbstractValue {
 } // namespace
 
 const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member& caller,
-    const std::uint32_t pc, KOp& rejected_op) const
+    const std::uint32_t pc, KOp& rejected_op, const ProgramCallPurity** summary) const
 {
     const auto& operations = caller.operations();
     const auto* invoke = pc < operations.size()
@@ -1853,21 +1862,44 @@ const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member&
     const auto& callee = members_[callee_index];
     const auto& from = *caller.compiled;
     const auto& to = *callee.compiled;
-    // Narrow packed copies of one width (the invoking member's analysis
-    // takes the result as one definition).
+    // Packed copies of one width (the invoking member's analysis takes the
+    // result as one definition). A value over 64 bits is its storage's
+    // first register in the analysis (kinst_flow's naming), whose every
+    // chunk the invocation writes.
+    const auto named = [&](const std::uint32_t reg) {
+        return reg < to.wide_base.size() && to.wide_base[reg] != 0U
+            ? to.wide_base[reg] & ~wide_unknown_flag : reg;
+    };
+    const auto chunks = [&](const std::uint32_t reg, std::vector<std::uint32_t>& into) {
+        if (reg < to.wide_base.size() && to.wide_base[reg] != 0U
+            && reg < to.register_widths.size()) {
+            const auto base = to.wide_base[reg] & ~wide_unknown_flag;
+            const auto words = (to.register_widths[reg] + 63U) / 64U;
+            const auto count = (to.wide_base[reg] & wide_unknown_flag) != 0U ? 2U * words : words;
+            for (std::uint32_t chunk = 0U; chunk < count; ++chunk) {
+                into.push_back(base + chunk);
+            }
+        }
+    };
     CollapseProgram program;
+    std::vector<std::uint32_t> wide_interface;
     std::size_t results = 0U;
     for (const auto& copy : invoke->copies) {
         if (copy.kind != SubprogramRegisterKind::packed || copy.caller >= from.register_widths.size()
             || copy.callee >= to.register_widths.size()
-            || from.register_widths[copy.caller] == 0U || from.register_widths[copy.caller] > 64U
+            || from.register_widths[copy.caller] == 0U
             || from.register_widths[copy.caller] != to.register_widths[copy.callee]) {
             return "program_copy";
         }
         if (copy.out) {
             ++results;
+            const auto width = to.register_widths[copy.callee];
+            if (width == 32U || width == 64U) {
+                program.result = copy.callee;
+            }
         } else {
-            program.formals.push_back(copy.callee);
+            program.formals.push_back(named(copy.callee));
+            chunks(copy.callee, wide_interface);
         }
     }
     if (results > 1U) {
@@ -1876,9 +1908,12 @@ const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member&
     std::ranges::sort(program.formals);
     program.formals.erase(std::ranges::unique(program.formals).begin(), program.formals.end());
     program.interface = program.formals;
+    program.interface.insert(program.interface.end(), wide_interface.begin(),
+        wide_interface.end());
     if (invoke->callee < subprogram_interface_widths_.size()) {
         for (const auto& [reg, width] : subprogram_interface_widths_[invoke->callee]) {
-            program.interface.push_back(reg);
+            program.interface.push_back(named(reg));
+            chunks(reg, program.interface);
         }
     }
     std::ranges::sort(program.interface);
@@ -1889,14 +1924,27 @@ const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member&
         ProgramCallPurity { "recursion", KOp::generic });
     if (inserted) {
         KOp op { KOp::generic };
-        found->second.reason = collapse_impurity(callee, op, nullptr, CollapseGuard::none,
+        const auto* reason = collapse_impurity(callee, op, nullptr, CollapseGuard::none,
             nullptr, &program);
-        found->second.rejected_op = op;
+        // (The entry is looked up again: the check may have added others.)
+        auto& entry = program_call_purity_[std::pair { callee_index, program.formals }];
+        entry.reason = reason;
+        entry.rejected_op = op;
+        if (reason == nullptr && program.ranged) {
+            entry.ranged = true;
+            entry.width = to.register_widths[program.result];
+            entry.low = program.low;
+            entry.high = program.high;
+        }
     }
-    if (found->second.reason != nullptr) {
-        rejected_op = found->second.rejected_op;
+    const auto& verdict = program_call_purity_.at(std::pair { callee_index, program.formals });
+    if (summary != nullptr) {
+        *summary = &verdict;
     }
-    return found->second.reason;
+    if (verdict.reason != nullptr) {
+        rejected_op = verdict.rejected_op;
+    }
+    return verdict.reason;
 }
 
 const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member& member,
@@ -2405,6 +2453,42 @@ const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member&
         case KOp::wide_concat:
             clear(inst.d, chunks(inst.width));
             return true;
+        case KOp::generic:
+            kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+            if (def) {
+                // (A result over 64 bits: every chunk of its storage.)
+                const auto* invoke = inst.aux == generic_program_call
+                        && inst.x < operations.size()
+                    ? operation_get_if<InvokeSubprogram>(&operations[inst.x]) : nullptr;
+                std::uint32_t result_width = 0U;
+                if (invoke != nullptr) {
+                    for (const auto& copy : invoke->copies) {
+                        if (copy.kind == SubprogramRegisterKind::packed && copy.out) {
+                            result_width = std::max(result_width, copy.width);
+                        }
+                    }
+                }
+                clear(*def, result_width > 64U ? chunks(result_width) : 1U);
+            }
+            if (also) {
+                clear(*also, 1U);
+            }
+            // A pure program's integer result: the range its own run
+            // proves (program_call_impurity).
+            if (inst.aux == generic_program_call && def && *def < registers
+                && *def < body.register_widths.size()) {
+                KOp op { };
+                const ProgramCallPurity* summary = nullptr;
+                if (program_call_impurity(member, inst.x, op, &summary) == nullptr
+                    && summary != nullptr && summary->ranged
+                    && summary->width == body.register_widths[*def]) {
+                    if (auto ranged = integer_value(summary->width, summary->low,
+                            summary->high)) {
+                        values[*def] = *ranged;
+                    }
+                }
+            }
+            return !checked;
         default:
             kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
             if (def) {
@@ -2895,6 +2979,17 @@ const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member&
     const auto* reason = run(run, 0U, nodes, values, 0U);
     if (failed != nullptr) {
         *failed = failed_op;
+    }
+    // The integers a program's result register holds at its return (every
+    // run ends at the exit, the paths joined).
+    if (reason == nullptr && program != nullptr && program->result < registers
+        && program->result < body.register_widths.size()) {
+        const auto width = body.register_widths[program->result];
+        if (const auto range = interval(values[program->result], width)) {
+            program->ranged = true;
+            program->low = range->first;
+            program->high = range->second;
+        }
     }
     return reason;
 }
