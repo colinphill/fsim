@@ -459,6 +459,62 @@ static_assert(sizeof(KernelString) == sizeof(StaticKernelString));
 
 /// Generated code's view of one unit activation. Field offsets are part of
 /// the ABI and are checked by static_asserts in the code generator.
+/// A shared program's invocation that generated code makes by calling the
+/// program member's own compiled code (REPLAN C1 B1, owner OQ-C1-3 "B"):
+/// it copies the actuals into the callee's registers, marks the callee
+/// active, names the invoking process, and calls the callee's entry on a
+/// frame of the callee's own (the caller's environment fields); after a
+/// return at `return_at` it copies the results back. Any other end calls
+/// `fsim_sk_program_finish`. `state` 0: not planned (the helper plans it),
+/// 1: generated code calls the callee, 2: the helper runs every call.
+struct StaticKernelProgramSite {
+    std::uint32_t state { };
+    std::uint32_t member { };
+    std::uint32_t return_at { };
+    std::uint32_t caller_process { };
+    /// The callee unit's entry (read at each call: null until compiled).
+    const void* const* entry { };
+    kernel_word::Word* registers { };
+    const std::uint32_t* bindings { };
+    const void* program { };
+    void* instance { };
+    void* call_stack { };
+    void* frame_stack { };
+    /// The callee member's subprogram_active and generic_mode flags and its
+    /// process (bool and ProcessId fields).
+    std::uint8_t* active { };
+    const std::uint8_t* generic_mode { };
+    std::uint32_t* process { };
+    /// `in` (caller, callee) register pairs, then `out` (callee, caller).
+    const std::uint32_t* copies { };
+    std::uint32_t in { };
+    std::uint32_t out { };
+    /// The entry the site was planned with: another one in `entry` (the
+    /// unit was rebound or compiled again) sends the call to the helper,
+    /// which plans the site again.
+    const void* planned { };
+    /// The table's generation the site was planned in: native units
+    /// rebound since send the call to the helper.
+    std::uint64_t generation { };
+    /// The caller's body the copies' registers are in (a partition's or
+    /// fused group's code, another body, takes the helper).
+    const void* caller_instance { };
+    /// Nonzero: `fsim_sk_program_prepare` sets up the activation's
+    /// containers and strings before the actuals are copied.
+    std::uint32_t prepare { };
+    /// 1: the site passed every check but its callee has no code yet
+    /// (planned at its first call; generated code ignores it).
+    std::uint32_t reserved { };
+};
+
+/// Per member (fewer than `members`), its program-call sites by the call's
+/// ordinal KInst::z, or null. The kernel owns it at a fixed address.
+struct StaticKernelProgramSiteTable {
+    StaticKernelProgramSite* const* rows { };
+    std::uint32_t members { };
+    std::uint64_t generation { };
+};
+
 struct StaticKernelNativeFrame {
     /// Kernel word arena (aval words at a slot's offset, bval after them).
     std::uint64_t* arena { };
@@ -544,6 +600,10 @@ struct StaticKernelNativeFrame {
     const std::int32_t* reset_value { };
     /// The code coverage counters (StaticKernel::coverage_table_).
     const StaticKernelCoverageTable* coverage { };
+    /// The kernel's program-call sites (REPLAN C1 B1), or null where every
+    /// invocation takes `fsim_sk_program_call` (worker lanes,
+    /// verification, debug and trace).
+    const StaticKernelProgramSiteTable* program_sites { };
 };
 inline constexpr std::uint32_t static_kernel_no_fast_notify = static_kernel_no_fast_notify_value;
 
@@ -602,6 +662,16 @@ struct StaticKernelNativeHelpers {
     /// program's compiled code with the caller's actuals.
     void (*program_call)(StaticKernelNativeFrame*, kernel_word::Word* registers,
         std::uint32_t at) { };
+    /// `fsim_sk_program_finish`: the invocation at `at` whose callee code
+    /// (StaticKernelProgramSite) ended other than at its return, with
+    /// `status` and the callee's frame: finishes it as the helper's
+    /// activation would (a deoptimization, an error, a halt).
+    /// `fsim_sk_program_prepare`: the activation set-up of the planned site
+    /// of instruction `at` (its containers and strings); nonzero when it
+    /// failed (the frame's status says how).
+    std::uint32_t (*program_prepare)(StaticKernelNativeFrame*, std::uint32_t at) { };
+    void (*program_finish)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at, StaticKernelNativeFrame* callee, std::uint32_t status) { };
     /// An interconnect delay write (`fsim_sk_net_delay`, KOp::net_delay):
     /// instruction `at` against the caller's registers.
     void (*net_delay)(StaticKernelNativeFrame*, kernel_word::Word* registers,

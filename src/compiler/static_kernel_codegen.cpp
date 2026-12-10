@@ -314,6 +314,33 @@ static_assert(offsetof(StaticKernelNativeFrame, system_random_seed) == 168U);
 static_assert(offsetof(StaticKernelNativeFrame, reset_count) == 176U);
 static_assert(offsetof(StaticKernelNativeFrame, reset_value) == 184U);
 static_assert(offsetof(StaticKernelNativeFrame, coverage) == 192U);
+static_assert(offsetof(StaticKernelNativeFrame, program_sites) == 200U);
+static_assert(sizeof(StaticKernelNativeFrame) == 208U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, state) == 0U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, member) == 4U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, return_at) == 8U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, caller_process) == 12U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, entry) == 16U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, registers) == 24U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, bindings) == 32U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, program) == 40U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, instance) == 48U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, call_stack) == 56U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, frame_stack) == 64U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, active) == 72U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, generic_mode) == 80U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, process) == 88U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, copies) == 96U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, in) == 104U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, out) == 108U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, planned) == 112U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, generation) == 120U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, caller_instance) == 128U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, prepare) == 136U);
+static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 144U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, generation) == 16U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, rows) == 0U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, members) == 8U);
 static_assert(offsetof(runtime::simir::StaticKernelCoverageTable, values) == 0U);
 static_assert(offsetof(runtime::simir::StaticKernelCoverageTable, enabled) == 8U);
 static_assert(offsetof(runtime::simir::StaticKernelCoverageTable, count) == 16U);
@@ -6393,6 +6420,181 @@ private:
         builder_.CreateStore(llvm::ConstantInt::get(i32_, 4U),
             frame_field(40U));
         builder_.CreateBr(failure_block_);
+    }
+
+    /// A shared program's invocation (REPLAN C1 B1): with a planned site
+    /// (StaticKernelProgramSite, by ordinal inst.z) whose callee has code
+    /// and is idle, the callee's code is called here on a frame of its own;
+    /// otherwise, and before the site is planned, `fsim_sk_program_call`
+    /// runs the invocation. The actuals and results are in the register
+    /// file, as the helper reads and writes them.
+    void emit_program_call(const KInst& inst, const std::uint32_t at)
+    {
+        auto* helper_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+            { ptr_, ptr_, i32_ }, false);
+        auto* finish_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+            { ptr_, ptr_, i32_, ptr_, i32_ }, false);
+        auto* entry_type = llvm::FunctionType::get(i32_, { ptr_, ptr_ }, false);
+        auto* slow = llvm::BasicBlock::Create(context_, "pcall_slow", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "pcall_done", &function_);
+        const auto field = [&](llvm::Value* base, const std::uint64_t offset) {
+            return builder_.CreateConstInBoundsGEP1_64(i8_, base, offset);
+        };
+        // Continues in a new block when `condition` holds, else the helper.
+        const auto require = [&](llvm::Value* condition, const char* name) {
+            auto* next = llvm::BasicBlock::Create(context_, name, &function_);
+            builder_.CreateCondBr(condition, next, slow);
+            builder_.SetInsertPoint(next);
+        };
+        auto* table = builder_.CreateLoad(ptr_, frame_field(200U));
+        require(builder_.CreateIsNotNull(table), "pcall_table");
+        auto* member32 = builder_.CreateLoad(i32_, frame_field(32U));
+        require(builder_.CreateICmpULT(member32, builder_.CreateLoad(i32_, field(table, 8U))),
+            "pcall_member");
+        auto* rows = builder_.CreateLoad(ptr_, table);
+        auto* member = builder_.CreateZExt(member32, i64_);
+        auto* row = builder_.CreateLoad(ptr_, builder_.CreateInBoundsGEP(ptr_, rows, member));
+        require(builder_.CreateIsNotNull(row), "pcall_row");
+        auto* site = field(row, static_cast<std::uint64_t>(inst.z) * 144U);
+        require(builder_.CreateAnd(
+                    builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(site, 0U)),
+                        llvm::ConstantInt::get(i32_, 1U)),
+                    builder_.CreateAnd(
+                        builder_.CreateICmpEQ(builder_.CreateLoad(i64_, field(site, 120U)),
+                            builder_.CreateLoad(i64_, field(table, 16U))),
+                        builder_.CreateICmpEQ(builder_.CreateLoad(ptr_, field(site, 128U)),
+                            builder_.CreateLoad(ptr_, frame_field(48U))))),
+            "pcall_planned");
+        auto* entry = builder_.CreateLoad(ptr_, builder_.CreateLoad(ptr_, field(site, 16U)));
+        require(builder_.CreateAnd(builder_.CreateIsNotNull(entry),
+                    builder_.CreateICmpEQ(entry, builder_.CreateLoad(ptr_, field(site, 112U)))),
+            "pcall_compiled");
+        auto* active = builder_.CreateLoad(ptr_, field(site, 72U));
+        auto* generic_mode = builder_.CreateLoad(ptr_, field(site, 80U));
+        require(builder_.CreateAnd(
+                    builder_.CreateICmpEQ(builder_.CreateLoad(i8_, active),
+                        llvm::ConstantInt::get(i8_, 0U)),
+                    builder_.CreateICmpEQ(builder_.CreateLoad(i8_, generic_mode),
+                        llvm::ConstantInt::get(i8_, 0U))),
+            "pcall_idle");
+        {
+            // The activation's containers and strings (a failure ends the
+            // call: the frame's status says how).
+            auto* prepare = llvm::BasicBlock::Create(context_, "pcall_prepare", &function_);
+            auto* prepared = llvm::BasicBlock::Create(context_, "pcall_prepared", &function_);
+            builder_.CreateCondBr(builder_.CreateICmpNE(builder_.CreateLoad(i32_, field(site, 136U)),
+                                      llvm::ConstantInt::get(i32_, 0U)),
+                prepare, prepared);
+            builder_.SetInsertPoint(prepare);
+            auto* prepare_type = llvm::FunctionType::get(i32_, { ptr_, i32_ }, false);
+            auto* failed = builder_.CreateCall(prepare_type,
+                helper_symbol("fsim_sk_program_prepare", prepare_type),
+                { frame_, llvm::ConstantInt::get(i32_, at) });
+            builder_.CreateCondBr(builder_.CreateICmpNE(failed, llvm::ConstantInt::get(i32_, 0U)),
+                done, prepared);
+            builder_.SetInsertPoint(prepared);
+        }
+        auto* callee_registers = builder_.CreateLoad(ptr_, field(site, 24U));
+        auto* copies = builder_.CreateLoad(ptr_, field(site, 96U));
+        auto* in = builder_.CreateLoad(i32_, field(site, 104U));
+        auto* out = builder_.CreateLoad(i32_, field(site, 108U));
+        // Register pairs [first, first + count) of `copies`: to[b] = from[a]
+        // (both words). (The counter is a stack slot: the folding builder
+        // would take a PHI whose back edge is not added yet for its first
+        // value.)
+        if (program_call_counter_ == nullptr) {
+            program_call_counter_ = entry_builder().CreateAlloca(i32_, nullptr, "pcall_index");
+        }
+        auto* counter = program_call_counter_;
+        const auto copy_words = [&](llvm::Value* first, llvm::Value* count, llvm::Value* from,
+                                    llvm::Value* to, const char* name) {
+            auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head",
+                &function_);
+            auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body",
+                &function_);
+            auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end",
+                &function_);
+            builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
+            builder_.CreateBr(head);
+            builder_.SetInsertPoint(head);
+            auto* index = builder_.CreateLoad(i32_, counter);
+            builder_.CreateCondBr(builder_.CreateICmpULT(index, count), body, after);
+            builder_.SetInsertPoint(body);
+            auto* pair = builder_.CreateZExt(
+                builder_.CreateShl(builder_.CreateAdd(first, index), 1U), i64_);
+            auto* a = builder_.CreateZExt(
+                builder_.CreateLoad(i32_, builder_.CreateInBoundsGEP(i32_, copies, pair)), i64_);
+            auto* b = builder_.CreateZExt(builder_.CreateLoad(i32_,
+                    builder_.CreateInBoundsGEP(i32_, copies,
+                        builder_.CreateAdd(pair, constant(1U)))),
+                i64_);
+            for (std::uint64_t word = 0U; word < 2U; ++word) {
+                auto* value = builder_.CreateLoad(i64_,
+                    builder_.CreateInBoundsGEP(i64_, from,
+                        builder_.CreateAdd(builder_.CreateShl(a, 1U), constant(word))));
+                builder_.CreateStore(value,
+                    builder_.CreateInBoundsGEP(i64_, to,
+                        builder_.CreateAdd(builder_.CreateShl(b, 1U), constant(word))));
+            }
+            builder_.CreateStore(
+                builder_.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
+            builder_.CreateBr(head);
+            builder_.SetInsertPoint(after);
+        };
+        copy_words(llvm::ConstantInt::get(i32_, 0U), in, registers_, callee_registers,
+            "pcall_in");
+        builder_.CreateStore(llvm::ConstantInt::get(i8_, 1U), active);
+        auto* process = builder_.CreateLoad(ptr_, field(site, 88U));
+        auto* invoking = builder_.CreateLoad(i32_, process);
+        builder_.CreateStore(builder_.CreateLoad(i32_, field(site, 12U)), process);
+        if (callee_frame_ == nullptr) {
+            auto* slot = entry_builder().CreateAlloca(
+                llvm::ArrayType::get(i8_, sizeof(StaticKernelNativeFrame)), nullptr,
+                "callee_frame");
+            slot->setAlignment(llvm::Align(alignof(StaticKernelNativeFrame)));
+            callee_frame_ = slot;
+        }
+        auto* frame = callee_frame_;
+        builder_.CreateMemCpy(frame, llvm::Align(alignof(StaticKernelNativeFrame)), frame_,
+            llvm::Align(alignof(StaticKernelNativeFrame)), sizeof(StaticKernelNativeFrame));
+        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 32U)), field(frame, 8U));
+        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 40U)), field(frame, 24U));
+        builder_.CreateStore(builder_.CreateLoad(i32_, field(site, 4U)), field(frame, 32U));
+        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 36U));
+        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 40U));
+        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 44U));
+        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 48U)), field(frame, 48U));
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_), field(frame, 72U));
+        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 56U)), field(frame, 128U));
+        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 64U)), field(frame, 136U));
+        auto* status = builder_.CreateCall(entry_type, entry, { frame, callee_registers });
+        builder_.CreateStore(llvm::ConstantInt::get(i8_, 0U), active);
+        builder_.CreateStore(invoking, process);
+        auto* returned = builder_.CreateAnd(
+            builder_.CreateICmpEQ(status, llvm::ConstantInt::get(i32_, 3U)),
+            builder_.CreateAnd(
+                builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(frame, 40U)),
+                    llvm::ConstantInt::get(i32_, 0U)),
+                builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(frame, 44U)),
+                    builder_.CreateLoad(i32_, field(site, 8U)))));
+        auto* results = llvm::BasicBlock::Create(context_, "pcall_results", &function_);
+        auto* finish = llvm::BasicBlock::Create(context_, "pcall_finish", &function_);
+        builder_.CreateCondBr(returned, results, finish);
+        builder_.SetInsertPoint(results);
+        copy_words(in, out, callee_registers, registers_, "pcall_out");
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(finish);
+        builder_.CreateCall(finish_type, helper_symbol("fsim_sk_program_finish", finish_type),
+            { frame_, registers_, llvm::ConstantInt::get(i32_, at), frame, status });
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(slow);
+        builder_.CreateCall(helper_type, helper_symbol("fsim_sk_program_call", helper_type),
+            { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+        // Both paths read and write registers through the pointer.
+        cache_.clear();
+        check_status();
     }
 
     /// Builds in the entry block (which dominates every use) once the
@@ -20067,6 +20269,10 @@ private:
                 builder_.CreateCondBr(bound, report, report_skip);
                 builder_.SetInsertPoint(report);
             }
+            if (inst.aux == detail::generic_program_call && !two_state_) {
+                emit_program_call(inst, at);
+                break;
+            }
             // The helper of the instruction's operation kind (`sub`), or
             // a shared program's call (REPLAN R7 S5).
             auto* callee = inst.aux == detail::generic_program_call
@@ -22905,6 +23111,10 @@ private:
     std::unordered_map<std::uint32_t, llvm::Value*> slot_pointers_;
     llvm::BasicBlock* return_block_ { };
     llvm::BasicBlock* failure_block_ { };
+    /// The frame a called program's code runs on (emit_program_call).
+    llvm::Value* callee_frame_ { };
+    /// emit_program_call's copy-loop counter.
+    llvm::Value* program_call_counter_ { };
     /// Step code: the one switch over the return targets every Return step
     /// branches to (its position in `return_next_`).
     llvm::BasicBlock* return_dispatch_ { };
@@ -23422,6 +23632,8 @@ private:
         add("fsim_sk_shaped_create", helpers.shaped_create);
         add("fsim_sk_shaped_copy", helpers.shaped_copy);
         add("fsim_sk_program_call", helpers.program_call);
+        add("fsim_sk_program_finish", helpers.program_finish);
+        add("fsim_sk_program_prepare", helpers.program_prepare);
         add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);
@@ -24047,7 +24259,7 @@ private:
             }
             return text;
         }();
-        std::string identity = "fsim-static-kernel-object-v3;";
+        std::string identity = "fsim-static-kernel-object-v4;";
         identity += __DATE__ " " __TIME__ ";";
         identity += FSIM_BUILD_CONFIGURATION ";";
         identity += LLVM_VERSION_STRING ";";

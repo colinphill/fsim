@@ -28,7 +28,7 @@ using namespace static_kernel_compiled_detail;
 namespace kw = kernel_word;
 
 namespace {
-constexpr std::string_view native_magic { "fsim-static-kernel-templates-v8" };
+constexpr std::string_view native_magic { "fsim-static-kernel-templates-v9" };
 
 /// Whether two instructions of canonical bodies are the same; `shape` leaves
 /// open what units of one shape differ in (constants, field offsets).
@@ -375,8 +375,28 @@ void Interpreter::Impl::StaticKernel::note_lazy_run(
         return;
     }
     if (++lazy.runs == lazy_threshold_) {
-        lazy_pending_.push_back(lazy_template);
+        queue_lazy_template(lazy_template);
         request_lazy_templates();
+    }
+}
+
+void Interpreter::Impl::StaticKernel::queue_lazy_template(const std::uint32_t lazy_template)
+{
+    // (With the lazy templates of the programs its code calls: build_native.)
+    std::vector<std::uint32_t> work { lazy_template };
+    while (!work.empty()) {
+        const auto index = work.back();
+        work.pop_back();
+        if (index < lazy_due_.size()) {
+            if (lazy_due_[index] != 0U) {
+                continue;
+            }
+            lazy_due_[index] = 1U;
+        }
+        lazy_pending_.push_back(index);
+        if (index < lazy_callees_.size()) {
+            work.insert(work.end(), lazy_callees_[index].begin(), lazy_callees_[index].end());
+        }
     }
 }
 
@@ -396,7 +416,7 @@ void Interpreter::Impl::StaticKernel::note_lazy_work(
     const auto threshold = base > std::numeric_limits<std::uint64_t>::max() / factor
         ? std::numeric_limits<std::uint64_t>::max() : base * factor;
     if (lazy.work < threshold && lazy.work + steps >= threshold) {
-        lazy_pending_.push_back(lazy_template);
+        queue_lazy_template(lazy_template);
         request_lazy_templates();
     }
     lazy.work += steps;
@@ -2244,9 +2264,82 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     const auto built = ahead_of_time
         ? std::vector<StaticKernelNativeEntry>(templates.size(), nullptr)
         : codegen.available(templates, helpers);
+    // Per template, the templates of the programs its members' code calls
+    // (lean invocations, which generated code calls directly: REPLAN C1
+    // B1). A template is compiled with its callers' code (eager with an
+    // eager caller, in a lazy caller's batch), so caller code finds its
+    // callees' code from its first call.
+    std::vector<std::vector<std::uint32_t>> callees_of(templates.size());
+    {
+        std::vector<std::uint32_t> unit_of_member(members_.size(), no_slot);
+        for (std::size_t unit = 0U; unit < units.size(); ++unit) {
+            if (units[unit].member != no_slot) {
+                unit_of_member[units[unit].member] = static_cast<std::uint32_t>(unit);
+            }
+        }
+        for (std::size_t unit = 0U; unit < units.size(); ++unit) {
+            const auto caller = units[unit].member;
+            const auto from = template_of_unit[unit];
+            if (caller == no_slot || from == no_slot || from >= templates.size()) {
+                continue;
+            }
+            const auto& operations = members_[caller].operations();
+            for (const auto& inst : units[unit].body->code) {
+                if (inst.op != KOp::generic || inst.aux != generic_program_call
+                    || inst.x >= operations.size()) {
+                    continue;
+                }
+                const auto* op = operation_get_if<InvokeSubprogram>(&operations[inst.x]);
+                if (op == nullptr) {
+                    continue;
+                }
+                const auto& site = lean_invocation(caller, inst.x, *op);
+                if (!site.lean || site.callee >= members_.size()
+                    || unit_of_member[site.callee] == no_slot) {
+                    continue;
+                }
+                const auto to = template_of_unit[unit_of_member[site.callee]];
+                if (to != no_slot && to != from
+                    && std::ranges::find(callees_of[from], to) == callees_of[from].end()) {
+                    callees_of[from].push_back(to);
+                }
+            }
+        }
+    }
     std::vector<StaticKernelTemplate> eager;
     std::vector<std::size_t> eager_of;
     std::vector<std::uint32_t> lazy_of(templates.size(), no_slot);
+    std::vector<std::uint8_t> must_compile(templates.size(), 0U);
+    {
+        // Eager callers' callees, transitively (decided below as the
+        // other templates: built ahead of time, partitions and tiers).
+        std::vector<std::uint32_t> work;
+        const auto eager_now = [&](const std::size_t index) {
+            const bool behavioral = !templates_[index]->resume_entries.empty();
+            static const bool lazy_behavioral_now = [] {
+                const char* text = std::getenv("FSIM_STATIC_KERNEL_LAZY_BEHAVIORAL");
+                return text == nullptr || std::string_view { text } != "0";
+            }();
+            return built[index] == nullptr
+                && !(lazy_threshold_ != 0U && template_partition[index] == 0U
+                    && (behavioral ? lazy_behavioral_now : templates[index].tier == 0U));
+        };
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            if (eager_now(index) || built[index] != nullptr) {
+                work.push_back(static_cast<std::uint32_t>(index));
+            }
+        }
+        while (!work.empty()) {
+            const auto from = work.back();
+            work.pop_back();
+            for (const auto to : callees_of[from]) {
+                if (built[to] == nullptr && must_compile[to] == 0U && !eager_now(to)) {
+                    must_compile[to] = 1U;
+                    work.push_back(to);
+                }
+            }
+        }
+    }
     for (std::size_t index = 0U; index < templates.size(); ++index) {
         if (built[index] != nullptr) {
             continue;
@@ -2261,7 +2354,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             return text == nullptr || std::string_view { text } != "0";
         }();
         const bool behavioral = !templates_[index]->resume_entries.empty();
-        if (lazy_threshold_ != 0U && template_partition[index] == 0U
+        if (lazy_threshold_ != 0U && template_partition[index] == 0U && must_compile[index] == 0U
             && (behavioral ? lazy_behavioral : templates[index].tier == 0U)) {
             lazy_of[index] = static_cast<std::uint32_t>(lazy_templates_.size());
             lazy_templates_.push_back({ templates[index], { }, 0U });
@@ -2269,6 +2362,18 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         }
         eager_of.push_back(index);
         eager.push_back(templates[index]);
+    }
+    lazy_callees_.assign(lazy_templates_.size(), { });
+    lazy_due_.assign(lazy_templates_.size(), 0U);
+    for (std::size_t index = 0U; index < templates.size(); ++index) {
+        if (lazy_of[index] == no_slot) {
+            continue;
+        }
+        for (const auto to : callees_of[index]) {
+            if (lazy_of[to] != no_slot) {
+                lazy_callees_[lazy_of[index]].push_back(lazy_of[to]);
+            }
+        }
     }
     std::vector<StaticKernelNativeEntry> entries = built;
     if (!eager.empty()) {
@@ -2357,7 +2462,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 && members_[units[unit].member].program_specialization != no_slot
                 && due[lazy] == 0U) {
                 due[lazy] = 1U;
-                lazy_pending_.push_back(lazy);
+                queue_lazy_template(lazy);
             }
         }
         if (!lazy_pending_.empty()) {
@@ -2470,6 +2575,7 @@ void Interpreter::Impl::StaticKernel::respecialize_silent(
             unit->two_state = false;
             unit->full_entry = nullptr;
             unit->entry = entries[index];
+            invalidate_program_sites();
         }
     }
     // A member's fast run holds its unit's entry and program.
@@ -2592,6 +2698,7 @@ void Interpreter::Impl::StaticKernel::canonicalize_unit(const CompiledBody& inst
 
 void Interpreter::Impl::StaticKernel::detach_native_unit(NativeUnit& unit)
 {
+    invalidate_program_sites();
     if (unit.lazy_template != no_slot) {
         std::erase(lazy_templates_[unit.lazy_template].units, &unit);
         unit.lazy_template = no_slot;

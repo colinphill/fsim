@@ -417,6 +417,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         }
         // Only build_native reads the restored image.
         restored_native_.reset();
+        // Calls of programs with code run it from the caller's code from the
+        // first call (REPLAN C1 B1).
+        plan_program_sites();
         stage("native");
     }
     bind_sampled_state(std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr
@@ -13559,6 +13562,7 @@ void Interpreter::Impl::StaticKernel::dissolve_member(const std::uint32_t member
         native.entry = entries.front();
         native.two_state = false;
         native.full_entry = nullptr;
+        invalidate_program_sites();
     }
     // The instance program last: gate() reads its stores.
     gate(state.program, true);
@@ -15291,6 +15295,8 @@ ReplanResult Interpreter::Impl::StaticKernel::graft_net_delay(const NetDelayGraf
         try {
             spill_resident_stack(static_cast<std::uint32_t>(member_index));
             members_[member_index].compiled = compile(member_index);
+            // (Members moved: every program-call site is planned again.)
+            reset_program_sites();
         } catch (...) {
             throw std::logic_error("static kernel graft: a driver does not compile");
         }
@@ -15514,6 +15520,7 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
     }
     spill_resident_stack(static_cast<std::uint32_t>(found));
     member.compiled = std::move(compiled);
+    reset_program_sites();
     // The member's own native unit over the new body.
     detach_native_unit(member.native);
     member.native = NativeUnit { };

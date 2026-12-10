@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <set>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1944,10 +1945,56 @@ private:
     /// program member that runs directly with every actual a direct word):
     /// false when this activation cannot (nothing changed), the general path
     /// then runs it; `stop` as invoke_compiled returns it.
+    /// A lean invocation whose callee code generated code already ran
+    /// (StaticKernelProgramSite) and that ended other than at its return:
+    /// the callee's frame and the code's status.
+    struct NativeResume {
+        StaticKernelNativeFrame* frame { };
+        std::uint32_t status { };
+    };
+    /// With `resume`, the activation's code has run: its end is finished
+    /// as run_program_direct would (native_program_finish).
     bool invoke_lean(CompiledBody& body, Word* registers,
         const static_kernel_detail::KInst& inst, std::uint32_t member,
         const InvokeSubprogram& operation, const LeanInvocation& site, bool two_state_code,
-        bool& stop);
+        bool& stop, const NativeResume* resume = nullptr);
+    /// Program-call sites generated code calls through (REPLAN C1 B1;
+    /// StaticKernelNativeFrame::program_sites): rows by member, sized once
+    /// per member from its program calls.
+    StaticKernelProgramSiteTable program_site_table_ { };
+    std::vector<StaticKernelProgramSite*> program_site_rows_;
+    std::vector<std::vector<StaticKernelProgramSite>> program_site_storage_;
+    std::deque<std::vector<std::uint32_t>> program_site_copies_;
+    /// Every site is planned again (bodies or members changed).
+    void reset_program_sites();
+    /// Plans every site whose callee has code (after build_native): a call
+    /// made once runs natively too.
+    void plan_program_sites();
+    /// Native units were rebound: planned sites go back to the helper,
+    /// which plans them again.
+    void invalidate_program_sites() noexcept
+    {
+        ++program_site_table_.generation;
+    }
+    /// (member, ordinal) of program-call sites whose helper ran the call
+    /// (profiled runs: report_interpreted_sites lists them).
+    std::set<std::pair<std::uint32_t, std::uint32_t>> program_site_helper_runs_;
+    /// Plans the site of the invocation `inst` of member `caller` running
+    /// on `instance` (native_program_call): native when the invocation is
+    /// lean, copies narrow registers without unknown or weak marks, and the
+    /// callee runs its full code directly without the activation's other
+    /// bookkeeping.
+    void plan_program_site(std::uint32_t caller, const static_kernel_detail::KInst& inst,
+        const InvokeSubprogram& operation, const CompiledBody* instance);
+    [[nodiscard]] bool program_sites_enabled() const noexcept
+    {
+        static const bool enabled = [] {
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_NATIVE_PROGRAM_CALLS");
+            return text == nullptr || std::string_view { text } != "0";
+        }();
+        return enabled && shadow_ == nullptr && !verify_ && !debug_points_ && !trace_
+            && !observe_pending_ && program_site_table_.rows != nullptr;
+    }
     /// A program member's container registers at an activation's start: its
     /// program's defaults (subprogram_container_defaults_).
     void reset_program_containers(Member& callee, SubprogramId program);
@@ -2413,6 +2460,11 @@ private:
     /// which records the reads and writes).
     static void native_program_call(StaticKernelNativeFrame* frame,
         Word* registers, std::uint32_t at);
+    static std::uint32_t native_program_prepare(StaticKernelNativeFrame* frame,
+        std::uint32_t at);
+    static void native_program_finish(StaticKernelNativeFrame* frame,
+        Word* registers, std::uint32_t at, StaticKernelNativeFrame* callee,
+        std::uint32_t status);
     /// Register `reg` of the member's body at storage index base + reg, as
     /// the reference holds its value: narrow with its 'U' mask, chunked
     /// wide, or a wide register of the reference store.
@@ -3407,6 +3459,8 @@ private:
         frame.assertion_filter = environment_frame_.assertion_filter;
         std::memcpy(&frame.variable_hooks, &environment_frame_.variable_hooks,
             environment_bytes);
+        frame.program_sites
+            = leader && program_sites_enabled() ? &program_site_table_ : nullptr;
         if (sva_table_used_) {
             refresh_sva_table();
             frame.sva = &sva_table_;
@@ -4451,7 +4505,8 @@ private:
     /// Runs an activation of program member `member_index` in this frame;
     /// no_slot when it returned, else the thread that continues it on the
     /// reference evaluator after a deoptimization.
-    [[nodiscard]] std::uint32_t run_program_direct(std::uint32_t member_index);
+    [[nodiscard]] std::uint32_t run_program_direct(std::uint32_t member_index,
+        const NativeResume* resume = nullptr);
     /// FSIM_KERNEL_VERIFY for threads: the state a compiled activation (from
     /// a resume entry to the next suspension) starts from, so that the same
     /// activation can be replayed on the reference evaluator.
@@ -5055,6 +5110,11 @@ private:
         std::uint64_t work { };
     };
     std::vector<LazyTemplate> lazy_templates_;
+    /// Per lazy template: the lazy templates of the programs its code calls,
+    /// queued with it (queue_lazy_template), and whether it was queued.
+    std::vector<std::vector<std::uint32_t>> lazy_callees_;
+    std::vector<std::uint8_t> lazy_due_;
+    void queue_lazy_template(std::uint32_t lazy_template);
     /// Two-state templates' full-semantics code, compiled on demand.
     std::vector<LazyTemplate> full_templates_;
     /// Per template: how build_native compiled it (tier, VHDL), for the

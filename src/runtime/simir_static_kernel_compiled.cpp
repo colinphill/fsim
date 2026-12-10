@@ -61,7 +61,7 @@ namespace {
 
 namespace {
 
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v15" };
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v16" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.
@@ -1580,6 +1580,8 @@ void Interpreter::Impl::StaticKernel::compile_members()
             note_program_copy_reads(member, *member.compiled);
         }
     }
+    // Program-call sites are planned at their first calls (REPLAN C1 B1).
+    reset_program_sites();
     if (profile_) {
         std::cerr << "fsim-kernel: wide members=" << wide_members_
                   << " wide_ops=" << wide_member_ops_
@@ -1957,6 +1959,21 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
             // invocation.)
             if (inst.op != KOp::generic || inst.aux == 2U
                 || inst.x >= members_[member].operations().size()) {
+                continue;
+            }
+            // A program call that generated code makes as a direct call of
+            // the callee's code (REPLAN C1 B1: its site planned, or passing
+            // every check while the callee's code, compiled with the
+            // caller's, is not there yet), and whose helper never ran the
+            // call (program_site_helper_runs_). A two-state caller's code
+            // always calls the helper.
+            if (inst.aux == generic_program_call && member < program_site_storage_.size()
+                && inst.z < program_site_storage_[member].size()
+                && (program_site_storage_[member][inst.z].state == 1U
+                    || (program_site_storage_[member][inst.z].state == 0U
+                        && program_site_storage_[member][inst.z].reserved == 1U))
+                && !members_[member].native.two_state
+                && !program_site_helper_runs_.contains({ member, inst.z })) {
                 continue;
             }
             visit_operation([&](const auto& op) {
@@ -6008,6 +6025,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             fused_move[write_pc - begin] = move;
         }
     }
+    // Program calls in order: each one's site (KInst::z, REPLAN C1 B1).
+    std::uint32_t program_calls = 0U;
     for (std::uint32_t pc = begin; pc < end; ++pc) {
         translating = pc;
         KInst inst;
@@ -6721,6 +6740,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.op = KOp::generic;
                         inst.x = pc;
                         inst.y = 0U;
+                        inst.z = program_calls++;
                         inst.aux = generic_program_call;
                     }
                 } else {

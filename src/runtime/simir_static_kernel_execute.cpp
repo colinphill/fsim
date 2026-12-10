@@ -1721,12 +1721,91 @@ void Interpreter::Impl::StaticKernel::native_program_call(
             ++kernel.profile_native_calls_[3];
             ++kernel.profile_program_calls_;
         }
+        // Generated code calls the callee's code from now on where it can
+        // (REPLAN C1 B1).
+        if (frame->program_sites != nullptr) {
+            kernel.plan_program_site(member_index, inst, op,
+                static_cast<const CompiledBody*>(frame->instance));
+        } else if (kernel.profile_) {
+            ++kernel.profile_counts_["native program call: no site table"];
+        }
+        if (kernel.profile_) {
+            kernel.program_site_helper_runs_.emplace(member_index, inst.z);
+        }
         if (kernel.invoke_compiled(*static_cast<CompiledBody*>(frame->instance), registers,
                 inst, member_index, op, scratch.two_state_running)) {
             // The template's full code continues after the instruction.
             frame->reserved = at + 1U;
             frame->status = 4U;
         }
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
+    StaticKernelNativeFrame* frame, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        const auto& inst = program.code[at];
+        const auto member_index = frame->member;
+        const auto& op = operation_get<InvokeSubprogram>(
+            kernel.members_[member_index].operations()[inst.x]);
+        const auto& site = kernel.lean_invocation(member_index, inst.x, op);
+        auto& callee = kernel.members_[site.callee];
+        if (!callee.bound_containers.empty()) {
+            callee.bound_containers.clear();
+        }
+        if (site.defaults) {
+            kernel.reset_program_containers(callee, op.callee);
+        }
+        if (site.strings) {
+            for (auto& value : callee.strings) {
+                value = KernelString { };
+            }
+        }
+        if (auto& body = *callee.compiled; body.call_stack_base != 0U) {
+            // As run_program_direct: the calls start on an empty stack.
+            kernel.spill_resident_stack(site.callee);
+            body.registers[body.call_stack_base] = { };
+        }
+        return 0U;
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+    return 1U;
+}
+
+void Interpreter::Impl::StaticKernel::native_program_finish(
+    StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at,
+    StaticKernelNativeFrame* callee, const std::uint32_t status)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        const auto& inst = program.code[at];
+        const auto member_index = frame->member;
+        kernel.scratch().running_position = frame->position;
+        const auto& op = operation_get<InvokeSubprogram>(
+            kernel.members_[member_index].operations()[inst.x]);
+        const auto& site = kernel.lean_invocation(member_index, inst.x, op);
+        if (kernel.profile_) {
+            ++kernel.profile_counts_["native program call finished by the helper"];
+        }
+        bool stop = false;
+        const NativeResume resume { callee, status };
+        static_cast<void>(kernel.invoke_lean(*static_cast<CompiledBody*>(frame->instance),
+            registers, inst, member_index, op, site, false, stop, &resume));
     } catch (const KernelDeopt& deopt) {
         kernel.scratch().pending_deopt = deopt;
         frame->status = 2U;
@@ -4156,6 +4235,8 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.shaped_create = &StaticKernel::native_shaped_create;
     helpers.shaped_copy = &StaticKernel::native_shaped_copy;
     helpers.program_call = &StaticKernel::native_program_call;
+    helpers.program_finish = &StaticKernel::native_program_finish;
+    helpers.program_prepare = &StaticKernel::native_program_prepare;
     helpers.sva_tick = &StaticKernel::native_sva_tick;
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;
