@@ -57,6 +57,11 @@ function(read_transcript STEP_NAME OUTPUT)
   set(${OUTPUT} "${text}" PARENT_SCOPE)
 endfunction()
 
+# kernel_image_programs: shared VHDL programs and their specialized copies
+# recorded by --aot (F-BF-P1B0-AOT-WRONG): a copy whose body is restored
+# from the recorded bodies must take the reads compile_once notes
+# (note_program_copy_reads). With that call disabled (probe build 12-10)
+# the FSIM_VERIFY_ARTIFACT run fails with FSIM-ART-0014 (the image differs).
 set(cases
   kernel_image_lanes
   kernel_image_vhdl
