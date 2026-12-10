@@ -519,10 +519,15 @@ endmodule
     // The top-level time-zero initializer is an ordinary process occurrence
     // lowered once; initial procedures are remembered as templates too
     // (REPLAN R5 S7), so it is a cached program no other instance replays.
+    // Every other process calls a function declared in its module, one
+    // program per instance (its body may name the instance's objects): no
+    // instance replays another's process (owner 12-10, C1 gate; the
+    // per-specialization program for bodies naming no instance object, which
+    // brings replay back, is a C2 item).
     assert(profile_metric(row, "occurrences") == 7U);
-    assert(profile_metric(row, "lowerer_calls") == 5U);
-    assert(profile_metric(row, "cached_programs") == 5U);
-    assert(profile_metric(row, "replays") == 2U);
+    assert(profile_metric(row, "lowerer_calls") == 7U);
+    assert(profile_metric(row, "cached_programs") == 1U);
+    assert(profile_metric(row, "replays") == 0U);
 
     const auto generated_marker = std::string_view {
         "fsim-profile: systemverilog-generated-process-template " };
@@ -534,12 +539,11 @@ endmodule
         generated_end == std::string::npos
             ? profile.size() - generated_start
             : generated_end - generated_start);
-    // This single generated instance establishes one reusable entry for each
-    // callable process at each lane; the repeated-instance witness separately
-    // proves those exact entries replay across an instance boundary.
+    // Each callable process of the single generated instance calls the
+    // module's function (its instance's program), so none is a template.
     assert(profile_metric(generated_row, "occurrences") == 4U);
     assert(profile_metric(generated_row, "lowerer_calls") == 4U);
-    assert(profile_metric(generated_row, "cached_programs") == 4U);
+    assert(profile_metric(generated_row, "cached_programs") == 0U);
     assert(profile_metric(generated_row, "replays") == 0U);
 
     const auto concurrent_marker = std::string_view {
@@ -615,9 +619,11 @@ endmodule
     assert(reads_signal(*secondary_assembly0, secondary_lane0_signal));
     assert(reads_signal(*secondary_assembly1, secondary_lane1_signal));
 
-    assert(left_primary->operations.shares_body_with(
+    // Each instance's processes call its own program of `transform` (owner
+    // 12-10, C1 gate): left and right share no body.
+    assert(!left_primary->operations.shares_body_with(
         right_primary->operations));
-    assert(left_secondary->operations.shares_body_with(
+    assert(!left_secondary->operations.shares_body_with(
         right_secondary->operations));
     assert(!left_primary->operations.shares_body_with(
         other_primary->operations));
@@ -626,16 +632,17 @@ endmodule
 
     const auto& subprograms = elaborated.design->subprograms();
     const auto primary_identity = callable_frame(subprograms, *left_primary);
-    const auto replayed_primary_identity
+    const auto right_primary_identity
         = callable_frame(subprograms, *right_primary);
     const auto secondary_identity
         = callable_frame(subprograms, *left_secondary);
-    const auto replayed_secondary_identity
+    const auto right_secondary_identity
         = callable_frame(subprograms, *right_secondary);
-    assert(primary_identity && replayed_primary_identity
-        && secondary_identity && replayed_secondary_identity);
-    assert(*primary_identity == *replayed_primary_identity);
-    assert(*secondary_identity == *replayed_secondary_identity);
+    assert(primary_identity && right_primary_identity
+        && secondary_identity && right_secondary_identity);
+    // Right's frames are its own program's, not left's.
+    assert(!(*primary_identity == *right_primary_identity));
+    assert(!(*secondary_identity == *right_secondary_identity));
     if (!primary_identity->program) {
         // Inline lowering: each call site's lowering has a frame of its own.
         assert(!(*primary_identity == *secondary_identity));
@@ -676,9 +683,9 @@ endmodule
             *encoded, "sv-callable-process-template-replay", nullptr,
             artifact_diagnostics);
     assert(decoded);
-    assert(decoded->processes.at(left_primary->id).operations.shares_body_with(
+    assert(!decoded->processes.at(left_primary->id).operations.shares_body_with(
         decoded->processes.at(right_primary->id).operations));
-    assert(decoded->processes.at(left_secondary->id).operations.shares_body_with(
+    assert(!decoded->processes.at(left_secondary->id).operations.shares_body_with(
         decoded->processes.at(right_secondary->id).operations));
     assert(!decoded->processes.at(left_primary->id)
                 .operations.shares_body_with(

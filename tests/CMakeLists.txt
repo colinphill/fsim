@@ -9777,9 +9777,26 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# Two instances of one module specialization whose functions read the
+# instance's own port and variable: each instance's processes call its own
+# function's program, never the other instance's (a process template
+# replayed across the instances did: F-BF-SV-TEMPLATE-OCCURRENCE). Values
+# from Vivado xsim 2025.2.1.
+add_test(
+  NAME fsim.application.inline-ops-module-function-instances
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=module_function_instances
+    -DFSIM_LANGUAGE=sv
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 # A package function's two-state program copy called 100000 times in a
 # default (lazy) run: once the caller's code compiles, every call runs the
-# copy's code directly, none through the helper (REPLAN C1 B1, R7 S7).
+# copy's code directly, none through the helper (REPLAN C1 B1, R7 S7). The
+# kernel run sets the default lazy threshold (FSIM_STATIC_KERNEL_LAZY_RUNS=1),
+# also in the gate's bytecode lane, which holds other runs on the bytecode.
 add_test(
   NAME fsim.application.inline-ops-program-calls-hot
   COMMAND "${CMAKE_COMMAND}"
@@ -9788,7 +9805,7 @@ add_test(
     -DFSIM_CASE=program_calls_hot
     -DFSIM_LANGUAGE=vhdl
     -DFSIM_STANDARD=2008
-    "-DFSIM_KERNEL_ENV=FSIM_PROFILE_KERNEL=1"
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=1\;FSIM_PROFILE_KERNEL=1"
     -DFSIM_REQUIRE_DIRECT_PROGRAM_CALLS=warm
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
@@ -10220,6 +10237,7 @@ set_tests_properties(
   fsim.application.inline-ops-wide-container
   fsim.application.inline-ops-design-containers
   fsim.application.inline-ops-fixed-containers
+  fsim.application.inline-ops-module-function-instances
   fsim.application.inline-ops-program-calls-hot
   fsim.application.inline-ops-program-calls-marks
   fsim.application.inline-ops-sparse-containers

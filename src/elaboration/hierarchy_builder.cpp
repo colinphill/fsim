@@ -3,6 +3,7 @@
 #include "fsim/support/rare_vector.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/trace.hpp"
+#include "../runtime/simir_operation_kinds.hpp"
 #include "../runtime/simir_operation_list_sharing.hpp"
 #include "specialization_cache.hpp"
 #include "lowerer_internal.hpp"
@@ -3494,6 +3495,8 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
         return list;
     };
     const char* difference = nullptr;
+    // (For "operations": the first instruction that differs.)
+    std::string where;
     if (!fresh) {
         difference = "the instance's own lowering failed";
     } else if (!same_invocations) {
@@ -3510,13 +3513,50 @@ void HierarchyBuilder::verify_systemverilog_process_replay(
             && ShareAccess::comparable(lowered)
             && !ShareAccess::same_operations(replayed, lowered)) {
             difference = "operations";
+            where = " (replayed " + std::to_string(replayed.size()) + ", lowered "
+                + std::to_string(lowered.size()) + " operations";
+            for (std::size_t index = 0U;
+                 index < std::min(replayed.size(), lowered.size()); ++index) {
+                OperationList one_replayed;
+                OperationList one_lowered;
+                one_replayed.push_back(replayed.expanded(index));
+                one_lowered.push_back(lowered.expanded(index));
+                if (!ShareAccess::same_operations(one_replayed, one_lowered)) {
+                    where += "; first differing at " + std::to_string(index)
+                        + ", kinds "
+                        + std::to_string(runtime::simir::static_kernel_detail::
+                                operation_kind_ordinal(one_replayed.expanded(0U)))
+                        + " / "
+                        + std::to_string(runtime::simir::static_kernel_detail::
+                                operation_kind_ordinal(one_lowered.expanded(0U)));
+                    const auto replayed_op = one_replayed.expanded(0U);
+                    const auto lowered_op = one_lowered.expanded(0U);
+                    const auto* left = runtime::simir::operation_get_if<
+                        runtime::simir::InvokeSubprogram>(&replayed_op);
+                    const auto* right = runtime::simir::operation_get_if<
+                        runtime::simir::InvokeSubprogram>(&lowered_op);
+                    if (left != nullptr && right != nullptr) {
+                        where += ", invocation callee " + std::to_string(left->callee)
+                            + " / " + std::to_string(right->callee)
+                            + (left->copies == right->copies ? "" : ", copies differ")
+                            + (left->containers == right->containers ? ""
+                                                                     : ", containers differ")
+                            + (left->windows == right->windows ? "" : ", windows differ")
+                            + (left->result_conversion == right->result_conversion
+                                    ? "" : ", result conversion differs")
+                            + (left->signals == right->signals ? "" : ", signals differ");
+                    }
+                    break;
+                }
+            }
+            where += ")";
         }
     }
     if (difference != nullptr) {
         std::fprintf(stderr,
             "FSIM_VERIFY_LOOKUP_INDEXES: systemverilog process template "
-            "replay of '%s' differs from its own lowering: %s\n",
-            replay.name.c_str(), difference);
+            "replay of '%s' differs from its own lowering: %s%s\n",
+            replay.name.c_str(), difference, where.c_str());
         semantic::lookup_mismatch("systemverilog process template replay");
     }
 }
@@ -3794,6 +3834,25 @@ bool HierarchyBuilder::remember_systemverilog_process_template(
     }
     std::ranges::reverse(hierarchical_reads);
     std::ranges::reverse(hierarchical_read_roles);
+
+    // As the VHDL template store: a program whose key names an occurrence
+    // (a function or task declared in the module, whose body names that
+    // instance's objects: IEEE 1800-2023 13.4, 23.8) is that instance's
+    // alone, and the objects an invocation's container slots bind are the
+    // instance's own; a replay renames neither, so such a process is not a
+    // template (another instance lowers its own, invoking its own program).
+    for (std::size_t index = 0; index < process.operations.size(); ++index) {
+        const auto operation = process.operations.expanded(index);
+        if (const auto* const invoke
+            = runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(
+                &operation)) {
+            if (invoke->callee >= design_.subprogram_records_.size()
+                || !design_.subprogram_records_[invoke->callee].instance_independent
+                || !invoke->containers.empty()) {
+                return false;
+            }
+        }
+    }
 
     const SystemVerilogProcessTemplateKey key {
         unit.id, source.id, source_language, generated_occurrence,
