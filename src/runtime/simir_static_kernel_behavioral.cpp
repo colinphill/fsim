@@ -3367,7 +3367,7 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
             into = std::move(from);
         }
     };
-    if (member.compiled) {
+    if (member.compiled && !state.reference_only) {
         auto& body = *member.compiled;
         std::ranges::copy(state.registers, body.registers.begin());
         load(body.wide_registers, state.wide);
@@ -3383,6 +3383,19 @@ void Interpreter::Impl::StaticKernel::load_activation(Member& member,
         load(member.bound_signals, state.bound_signals);
         load(member.bound_slots, state.bound_slots);
         install_native_binding(member);
+    }
+    // A restored parked activation (run state) holds exact reference values
+    // only: the compiled register file is built from them, every register
+    // live (the activation resumes mid-body), or the activation runs on the
+    // reference evaluator. Its compiled call stack and frames are its
+    // thread's (Thread::stack, saved with the thread): the thread is not
+    // resident, so its run puts them back into the body
+    // (run_behavioral_compiled).
+    if (std::exchange(state.reference_only, false) && member.compiled) {
+        if (!member.generic_mode) {
+            sync_compiled_registers(
+                static_cast<std::uint32_t>(&member - members_.data()), true);
+        }
     }
 }
 

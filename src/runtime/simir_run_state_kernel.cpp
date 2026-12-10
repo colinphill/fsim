@@ -295,20 +295,16 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
         "hosted batch resume");
     // An activation of a shared subprogram program whose thread suspended
     // inside it (a VHDL procedure's wait: IEEE 1076-2008 10.2; gate BF P1)
-    // keeps its registers in the parked record, which the image does not
-    // describe yet: the save is refused rather than resuming the invoking
-    // process elsewhere (IEEE 1076-2019 20.7: the whole state).
-    // One message for the activation and the threads that name it.
-    FSIM_RS_IDLE("kernel.impl", parked_activations_);
-    FSIM_RS_IDLE("kernel.thread", parked_activation);
-    FSIM_RS_IDLE("kernel.thread", awaited_activation);
-    busy(std::ranges::any_of(parked_activations_,
-             [](const auto& parked) { return parked != nullptr; })
-            || std::ranges::any_of(threads_, [](const auto& thread) {
-                   return thread.parked_activation != static_kernel_detail::no_slot
-                       || thread.awaited_activation != static_kernel_detail::no_slot;
-               }),
-        "parked subprogram activation list");
+    // is saved as its exact reference registers (run_state_io). One whose
+    // program already returned or ended waits for its invoking thread to
+    // take the results, which happens before the run reaches a save point:
+    // it refuses the save. (A parked activation's compiled call stack and
+    // frame entries are its thread's, saved with the thread: Thread::stack,
+    // spilled at the start of run_state_io.)
+    busy(std::ranges::any_of(parked_activations_, [](const auto& parked) {
+             return parked != nullptr && (parked->returned || parked->ended);
+         }),
+        "parked subprogram activation list (an activation whose program returned)");
     for (const auto& slot : slots_) {
         FSIM_RS_IDLE("kernel.slot", trigger_pending);
         FSIM_RS_IDLE("kernel.slot", output_pending);
@@ -527,9 +523,89 @@ void Kernel::run_state_io(RunStateArchive& ar)
         FSIM_RS_IO("kernel.thread", last_point_member, ar, thread);
         FSIM_RS_IO("kernel.thread", debug_process, ar, thread);
         FSIM_RS_IO("kernel.thread", order, ar, thread);
+        FSIM_RS_IO("kernel.thread", parked_activation, ar, thread);
+        FSIM_RS_IO("kernel.thread", awaited_activation, ar, thread);
     }
     FSIM_RS_IO("kernel.impl", free_threads_, ar, *this);
     FSIM_RS_IO("kernel.impl", child_threads_, ar, *this);
+    // The parked activations of shared subprogram programs (gate BF P1;
+    // IEEE 1076-2019 20.7): each as its exact reference registers, read
+    // from its compiled register file by loading it into its member for a
+    // moment (the member's own state comes back after), its strings,
+    // containers and slot bindings, and the threads and invocation it
+    // belongs to. A restored record is reference_only (load_activation).
+    FSIM_RS_CUSTOM("kernel.impl", parked_activations_);
+    const auto parked_count = ar.count(parked_activations_.size());
+    if (ar.loading()) {
+        parked_activations_.clear();
+        parked_activations_.resize(static_cast<std::size_t>(parked_count));
+    }
+    for (auto& record : parked_activations_) {
+        if (!ar.ok()) {
+            return;
+        }
+        std::uint8_t present = record ? 1U : 0U;
+        ar.io(present);
+        if (present == 0U) {
+            continue;
+        }
+        SubprogramActivationState state;
+        if (ar.saving()) {
+            state = record->state;
+            auto& member = members_[record->callee_member];
+            if (member.compiled && !state.generic_mode) {
+                SubprogramActivationState own;
+                capture_activation(member, own);
+                auto loaded = state;
+                load_activation(member, loaded);
+                for (std::size_t reg = 0U; reg < member.registers.size(); ++reg) {
+                    if (auto value = exact_register(*member.compiled,
+                            record->callee_member, static_cast<RegisterId>(reg))) {
+                        state.reference[reg] = std::move(*value);
+                    }
+                }
+                load_activation(member, own);
+            }
+        } else {
+            record = std::make_unique<ParkedActivation>();
+        }
+        ar.io(state.reference);
+        const auto strings = ar.count(state.strings.size());
+        if (ar.loading()) {
+            state.strings.resize(static_cast<std::size_t>(strings));
+        }
+        for (auto& text : state.strings) {
+            ar.io(text);
+        }
+        ar.io(state.containers);
+        ar.io(state.generic_mode);
+        ar.io(state.bound_signals);
+        ar.io(state.bound_slots);
+        ar.io(state.bound_containers);
+        ar.io(record->process);
+        ar.io(record->callee_member);
+        ar.io(record->caller_member);
+        ar.io(record->caller_pc);
+        ar.io(record->caller_thread);
+        if (ar.loading()) {
+            if (record->callee_member >= members_.size()
+                || record->caller_member >= members_.size()
+                || record->caller_thread >= threads_.size()) {
+                ar.fail("a parked subprogram activation names no member or thread");
+                return;
+            }
+            state.reference_only = true;
+            record->state = std::move(state);
+        }
+    }
+    if (ar.loading() && ar.ok()) {
+        free_parked_activations_.clear();
+        for (std::size_t id = parked_activations_.size(); id-- > 0U;) {
+            if (!parked_activations_[id]) {
+                free_parked_activations_.push_back(static_cast<std::uint32_t>(id));
+            }
+        }
+    }
     FSIM_RS_CUSTOM("kernel.impl", fork_groups_);
     const auto groups = ar.count(fork_groups_.size());
     if (ar.loading()) {

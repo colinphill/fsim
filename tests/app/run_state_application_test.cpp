@@ -773,10 +773,10 @@ end architecture;
   }
   // The same calls through a package procedure with a variable formal, which
   // FSIM_SHARED_SUBPROGRAMS=1 lowers as a shared subprogram program (gate BF
-  // P1). A process suspended inside the program is not described by the
-  // image yet (F-BF-P1-SAVE): the save at 4 ns is refused (FSIM-SAVE-0011)
-  // on both engines, and a save after the call (12 ns) round-trips. Without
-  // shared programs the 4 ns save round-trips. acc = 10111213 (nvc 1.23.1).
+  // P1): the save at 4 ns, with the process suspended inside the program
+  // three activations deep, round-trips on both engines with or without
+  // shared programs (the image holds the activations, F-BF-P1-SAVE).
+  // acc = 10111213 (nvc 1.23.1).
   const auto shared_source = directory.path / "run_state_shared_wait.vhd";
   {
     std::ofstream output(shared_source, std::ios::binary);
@@ -816,27 +816,13 @@ end architecture;
   }
   const auto shared_config = make_config(directory.path, shared_source,
       fsim::project::Language::vhdl, "vhdl:work.run_state_shared_wait(rtl)");
-  const char* const shared_programs = std::getenv("FSIM_SHARED_SUBPROGRAMS");
-  const bool shared = shared_programs != nullptr
-      && std::string_view { shared_programs } == "1";
   for (const auto engine : { fsim::app::SimulationEngine::interpreter,
            fsim::app::SimulationEngine::v4 }) {
-    if (shared) {
-      auto suspended = make_simulation(shared_config, engine);
-      static_cast<void>(suspended->run(4'000'000));
-      fsim::runtime::RunStateImage image { "run-state-application-test" };
-      fsim::runtime::simir::RunStateReport report;
-      assert(!RunStateTestAccess::interpreter(*suspended)
-                  .record_run_state(image, report));
-      assert(std::ranges::any_of(report.messages, [](const std::string& message) {
-        return message.find("FSIM-SAVE-0011") != std::string::npos;
-      }));
-      round_trip(shared_config, engine, "run_state_shared_wait.acc",
-          12'000'000, 20'000'000, 10111213);
-    } else {
-      round_trip(shared_config, engine, "run_state_shared_wait.acc",
-          4'000'000, 20'000'000, 0);
-    }
+    round_trip(shared_config, engine, "run_state_shared_wait.acc",
+        4'000'000, 20'000'000, 0);
+    // And after the call (12 ns), with no activation left.
+    round_trip(shared_config, engine, "run_state_shared_wait.acc",
+        12'000'000, 20'000'000, 10111213);
     auto finished = make_simulation(shared_config, engine);
     static_cast<void>(finished->run(20'000'000));
     assert(value_of(*finished, "run_state_shared_wait.acc") == 10111213U);

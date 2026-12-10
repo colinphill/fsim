@@ -1737,6 +1737,10 @@ private:
         /// A protected method program's container binding
         /// (Member::bound_containers).
         std::vector<ContainerObjectId> bound_containers;
+        /// A restored parked activation (run state): `reference` holds the
+        /// exact register values and `registers`/`wide` nothing; loading it
+        /// builds the compiled register file from them (load_activation).
+        bool reference_only { };
     };
     void capture_activation(const Member& member, SubprogramActivationState& state) const;
     /// A member's reference register.
@@ -2129,8 +2133,10 @@ private:
         const VerifyWrites& compiled_writes, const VerifyWrites& reference_writes,
         const std::vector<std::uint32_t>& marks);
     /// Copies the reference registers into the compiled register file, or
-    /// keeps the member on the reference evaluator.
-    void sync_compiled_registers(std::uint32_t member);
+    /// keeps the member on the reference evaluator. `all_live`: every
+    /// register may be read next (an activation resumed mid-body), not only
+    /// those live at the body's entry.
+    void sync_compiled_registers(std::uint32_t member, bool all_live = false);
     /// A behavioral member's register, from its compiled body when it runs
     /// compiled; and its write, kept coherent with that body.
     [[nodiscard]] PackedLogic4 member_register(std::uint32_t member, RegisterId reg);

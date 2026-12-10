@@ -9711,7 +9711,7 @@ void Interpreter::Impl::StaticKernel::verify_run(const std::uint32_t member_inde
 }
 
 void Interpreter::Impl::StaticKernel::sync_compiled_registers(
-    const std::uint32_t member_index)
+    const std::uint32_t member_index, const bool all_live)
 {
     auto& member = members_[member_index];
     auto& body = *member.compiled;
@@ -9724,7 +9724,7 @@ void Interpreter::Impl::StaticKernel::sync_compiled_registers(
         // Only registers read before written in the next activation need
         // exact values.
         const auto live = [&] {
-            return body.live_at_entry.empty()
+            return all_live || body.live_at_entry.empty()
                 || (reg / 64U < body.live_at_entry.size()
                     && (body.live_at_entry[reg / 64U] >> (reg % 64U) & 1U) != 0U);
         };
