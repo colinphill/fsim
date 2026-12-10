@@ -2276,11 +2276,29 @@ private:
         semantic::ExpressionId first;
         semantic::ExpressionId last;
         bool descending { };
+        // `x(r'RANGE)` or `x(r'REVERSE_RANGE)` (8.5): the attribute name
+        // whose range the slice has (first and last are not bounds then).
+        std::optional<semantic::ExpressionId> range;
     };
     [[nodiscard]] std::optional<HirVhdlShapedSlice> hir_vhdl_shaped_slice(
         semantic::ExpressionId expression) const;
+    // The slice operation, its bounds in operands[0..1]. A slice whose
+    // direction is known only at run time (the range of a shaped r) holds
+    // the one-bit descending register in operands[2]: it is emitted by
+    // emplace_hir_vhdl_shaped_slice only (the runtime rejects three
+    // operands).
     [[nodiscard]] std::optional<VhdlShaped> lower_hir_vhdl_shaped_slice(
         const HirVhdlShapedSlice& slice, VhdlShapedOperation operation);
+    void emplace_hir_vhdl_shaped_slice(VhdlShaped operation);
+    // `v(i) := s`, a one-dimensional row of run-time length of a shaped
+    // array (an array of open arrays, or of elements whose index range is
+    // known only at run time) from a shaped one-dimensional value: the
+    // lengths are checked, then the elements are assigned by position
+    // (10.6.2.1). `row` is the row's element_write, its operands the row's
+    // indexes.
+    void lower_hir_vhdl_shaped_row_copy(const VhdlShaped& row,
+        const HirVhdlShapedProfile& profile, ContainerRegisterId source,
+        const frontend::SourceSpan& span);
     [[nodiscard]] std::optional<HirVhdlShapedAccess> hir_vhdl_shaped_access(
         semantic::ExpressionId expression) const;
     // `v(i)` of an array of open arrays: a row of run-time length.
