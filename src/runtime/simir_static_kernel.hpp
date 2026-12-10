@@ -251,6 +251,13 @@ struct StaticKernelRuntimeSpec {
     /// without hosted processes or debug points have one.
     std::shared_ptr<const std::string_view> kernel_image;
     std::shared_ptr<std::string> record_kernel_image;
+    /// The operations a kernel image holds whole (gate BF C1): those of the
+    /// shared subprogram programs' members and of the members that invoke
+    /// them, which the plan edits (window and packed-actual copies). The
+    /// design artifact's operation encoding; without both, a kernel with
+    /// shared programs records and restores no image.
+    std::function<bool(const std::vector<Operation>&, std::string&)> encode_operations;
+    std::function<bool(std::string_view, std::vector<Operation>&)> decode_operations;
 };
 
 /// A change of the running kernel's plan at a scheduler safe point (no member

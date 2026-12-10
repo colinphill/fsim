@@ -70,7 +70,7 @@ using namespace static_kernel_compiled_detail;
 
 namespace {
 
-constexpr std::string_view image_magic { "fsim-static-kernel-image-v16" };
+constexpr std::string_view image_magic { "fsim-static-kernel-image-v17" };
 
 template <typename T>
 struct is_vector : std::false_type { };
@@ -108,6 +108,34 @@ struct is_map<std::unordered_map<K, V, H, E, A>> : std::true_type { };
 {
     static const auto marker = std::make_shared<ContainerValue>();
     return marker;
+}
+
+/// A member's operations as the image holds them whole (record_image): the
+/// member, whether its body identity is its program's, and the operations
+/// in the design artifact's encoding.
+struct WholeOperations {
+    std::uint32_t member { };
+    bool program_identity { };
+    std::string operations;
+};
+
+/// The program a member's operations come from: its process's, or for a
+/// shared program's member that program over the invoking process's.
+template <typename Impl, typename Member>
+[[nodiscard]] std::optional<ProcessProgramView> image_program_view(
+    const Impl& impl, const Member& member)
+{
+    if (member.process >= impl.processes.size()) {
+        return std::nullopt;
+    }
+    const ProcessProgramView base = impl.processes.program_view(member.process);
+    if (member.subprogram == static_kernel_detail::no_slot) {
+        return base;
+    }
+    if (member.subprogram >= impl.subprograms.size() || !impl.subprograms[member.subprogram]) {
+        return std::nullopt;
+    }
+    return ProcessProgramView { base, *impl.subprograms[member.subprogram] };
 }
 
 /// Settings that change only how the kernel runs, not what it builds.
@@ -414,6 +442,20 @@ void Interpreter::Impl::StaticKernel::visit_image_fields(Self& self, Visit&& vis
     visit(self.specialized_members_);
     visit(self.forwarded_loads_);
     visit(self.dpi_sites_);
+    // Shared subprogram programs (gate BF P1): their members, appended after
+    // the specification's, hold their operations whole (record_image).
+    visit(self.subprogram_members_);
+    visit(self.subprogram_drives_);
+    visit(self.driving_members_);
+    visit(self.subprogram_projected_slots_);
+    visit(self.subprogram_interface_widths_);
+    visit(self.subprogram_shared_containers_);
+    visit(self.subprogram_copied_in_);
+    visit(self.subprogram_native_containers_);
+    visit(self.subprogram_container_defaults_);
+    visit(self.subprogram_suspends_);
+    visit(self.program_specializations_);
+    visit(self.specialized_callees_);
 }
 
 std::uint64_t Interpreter::Impl::StaticKernel::image_spec_digest(
@@ -478,10 +520,12 @@ bool Interpreter::Impl::StaticKernel::image_scope(
     const StaticKernelRuntimeSpec& spec) const
 {
     // Hosted processes and debug points are planned with the host; the
-    // keep-names diagnostics name every member.
-    // Nor do the members of shared subprogram programs (gate BF P1).
+    // keep-names diagnostics name every member. Shared subprogram programs
+    // (gate BF P1) need the operation encoding (record_image).
     return spec.hosted.empty() && !spec.debug_points && !debug_points_
-        && !profile_ && !trace_ && impl_.subprograms.empty()
+        && !profile_ && !trace_
+        && (impl_.subprograms.empty()
+            || (spec.encode_operations && spec.decode_operations))
         && std::getenv("FSIM_KERNEL_DUMP") == nullptr
         && std::getenv("FSIM_KERNEL_VERIFY_BODIES") == nullptr
         && std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr;
@@ -528,6 +572,41 @@ bool Interpreter::Impl::StaticKernel::record_image(
             writer.write(std::string { reason });
         }
     }
+    // The operations restore_image cannot rebuild from the process table:
+    // a shared program member's (and its specialized copies'), and those of
+    // the members that invoke programs, which the plan edits (window and
+    // packed-actual copies, add_subprogram_members, apply_packed_actuals).
+    // Each with whether its body identity is its program's.
+    std::vector<WholeOperations> whole;
+    if (!impl_.subprograms.empty()) {
+        for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+            const auto& member = members_[index];
+            const bool invokes = member.subprogram != no_slot
+                || std::ranges::any_of(member.operations(), [](const Operation& operation) {
+                       return operation_holds<InvokeSubprogram>(operation);
+                   });
+            if (!invokes) {
+                continue;
+            }
+            const auto view = image_program_view(impl_, member);
+            const auto* identity = view ? view->operations().body_identity() : nullptr;
+            if (!view || member.process == spec.host
+                || (member.body_identity != nullptr && member.body_identity != identity)) {
+                out.clear();
+                note_image("record", "whole_operations", 0U);
+                return false;
+            }
+            auto& entry = whole.emplace_back();
+            entry.member = index;
+            entry.program_identity = member.body_identity != nullptr;
+            if (!spec.encode_operations(member.operations(), entry.operations)) {
+                out.clear();
+                note_image("record", "operation_encoding", 0U);
+                return false;
+            }
+        }
+    }
+    writer.write(whole);
     if (!writer.ok()) {
         out.clear();
         note_image("record", "frames", 0U);
@@ -630,17 +709,19 @@ bool Interpreter::Impl::StaticKernel::restore_image(
         visit_image_fields(*this, [&](auto& field) { ok = ok && reader.read(field); });
     }
     std::vector<std::optional<std::string>> reasons;
+    std::vector<WholeOperations> whole;
     HostScan host_scan;
     std::vector<std::uint32_t> update_writers;
     CollapsePlan collapse;
-    ok = ok && reader.read(reasons) && reader.read(host_scan)
+    ok = ok && reader.read(reasons) && reader.read(whole) && reader.read(host_scan)
         && reader.read(update_writers) && reader.read(collapse) && reader.done();
     if (!ok && failure == nullptr) {
         failure = "fields";
     }
     // The histories' hidden signals (build_histories) follow the design's.
     const auto signal_count = impl_.signals.size() + histories_.size();
-    ok = ok && members_.size() == spec.members.size()
+    // (A shared program's members follow the specification's.)
+    ok = ok && members_.size() >= spec.members.size()
         && member_process_.size() == members_.size()
         && slot_of_signal_.size() == signal_count
         && family_of_signal_.size() == signal_count
@@ -682,8 +763,97 @@ bool Interpreter::Impl::StaticKernel::restore_image(
     }
     std::vector<StaticKernelSpecialization*> moved;
     Operation expand_scratch;
+    // The operations held whole (record_image), by member; every shared
+    // program's member is one.
+    std::unordered_map<std::uint32_t, const WholeOperations*> whole_at;
+    for (const auto& entry : whole) {
+        if (entry.member >= members_.size() || !whole_at.emplace(entry.member, &entry).second) {
+            failure = "operations:whole";
+            ok = false;
+        }
+    }
+    // A program's container register defaults, as add_subprogram_members
+    // creates them (its members start with the same values).
+    for (std::size_t id = 0U; ok && id < subprogram_container_defaults_.size(); ++id) {
+        auto& defaults = subprogram_container_defaults_[id];
+        if (std::ranges::find(defaults, dynamic_marker()) == defaults.end()) {
+            continue;
+        }
+        const auto base = id < subprogram_members_.size() ? subprogram_members_[id] : no_slot;
+        const auto view = base < members_.size()
+            ? image_program_view(impl_, members_[base]) : std::nullopt;
+        if (!view) {
+            failure = "operations:defaults";
+            ok = false;
+            break;
+        }
+        const auto types = process_layout_detail::ProcessLayoutAccess::view(
+            view->container_register_types());
+        for (std::size_t reg = 0U; reg < defaults.size(); ++reg) {
+            if (defaults[reg] != dynamic_marker()) {
+                continue;
+            }
+            if (reg >= types.size()) {
+                failure = "operations:defaults";
+                ok = false;
+                break;
+            }
+            defaults[reg] = impl_.default_container_register(types[reg]);
+        }
+    }
     for (std::size_t index = 0U; ok && index < members_.size(); ++index) {
         auto& member = members_[index];
+        if (const auto found = whole_at.find(static_cast<std::uint32_t>(index));
+            found != whole_at.end()) {
+            const auto view = image_program_view(impl_, member);
+            std::vector<Operation> decoded;
+            if (!view
+                || (index < spec.members.size()
+                    ? member.process != spec.members[index].process
+                        || member.process == spec.host
+                    : member.subprogram == no_slot)
+                || !spec.decode_operations(found->second->operations, decoded)
+                || (!member.dpi_site_at.empty()
+                    && (member.dpi_site_at.size() != decoded.size()
+                        || std::ranges::any_of(member.dpi_site_at,
+                            [&](const std::uint32_t site) {
+                                return site != no_slot && site >= dpi_sites_.size();
+                            })))) {
+                failure = "operations:whole";
+                ok = false;
+                break;
+            }
+            member.operations_source = nullptr;
+            member.operations() = std::move(decoded);
+            member.body_identity = found->second->program_identity
+                ? view->operations().body_identity() : nullptr;
+            // Its reference-format registers' initial values: a program
+            // member's are its program's defaults.
+            const auto* defaults = member.subprogram < subprogram_container_defaults_.size()
+                ? &subprogram_container_defaults_[member.subprogram] : nullptr;
+            const auto types = process_layout_detail::ProcessLayoutAccess::view(
+                view->container_register_types());
+            for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
+                if (member.dynamic_containers[id] != dynamic_marker()) {
+                    continue;
+                }
+                if (defaults != nullptr && id < defaults->size() && (*defaults)[id]) {
+                    member.dynamic_containers[id] = (*defaults)[id];
+                } else if (id < types.size()) {
+                    member.dynamic_containers[id] = impl_.default_container_register(types[id]);
+                } else {
+                    failure = "operations:dynamic";
+                    ok = false;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (index >= spec.members.size()) {
+            failure = "operations:program";
+            ok = false;
+            break;
+        }
         const auto& member_spec = spec.members[index];
         if (member.process != member_spec.process) {
             failure = "operations:process";

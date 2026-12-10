@@ -303,6 +303,28 @@ PersistedPlanSlot persisted_plan_slot(const BuiltProject& built,
     return std::move(writer).finish();
 }
 
+/// The operations a kernel image holds whole
+/// (StaticKernelRuntimeSpec::encode_operations), in the design artifact's
+/// operation encoding.
+[[nodiscard]] bool encode_kernel_operations(
+    const std::vector<runtime::simir::Operation>& operations, std::string& out)
+{
+    codec_detail::Writer writer;
+    writer.write(operations);
+    if (!writer.complete()) {
+        return false;
+    }
+    out = std::move(writer).finish();
+    return true;
+}
+
+[[nodiscard]] bool decode_kernel_operations(
+    const std::string_view bytes, std::vector<runtime::simir::Operation>& operations)
+{
+    codec_detail::Reader reader { bytes };
+    return reader.read(operations) && reader.remaining() == 0U;
+}
+
 [[nodiscard]] std::shared_ptr<runtime::simir::StaticKernelSpecializations>
 restore_specializations(const std::string_view bytes)
 {
@@ -634,6 +656,8 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
             std::shared_ptr<std::string> recorded_image;
             std::optional<std::string> stored_image;
             if (kernel_image.cache) {
+                plan.spec->encode_operations = encode_kernel_operations;
+                plan.spec->decode_operations = decode_kernel_operations;
                 const bool verify
                     = elaboration::detail::TrustedArtifactLoad::verify_requested();
                 if (compiler::StaticKernelAheadOfTimeScope::active()) {

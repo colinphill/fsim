@@ -1089,6 +1089,46 @@ std::string compiled_body_difference(
 
 } // namespace
 
+void Interpreter::Impl::StaticKernel::note_program_copy_reads(const Member& member,
+    CompiledBody& body)
+{
+    if (member.program_specialization >= program_specializations_.size()) {
+        return;
+    }
+    auto& specialization = program_specializations_[member.program_specialization];
+    // 1: read by an operation, 2: written by one (and not read).
+    std::vector<std::uint8_t> use(body.registers.size(), 0U);
+    std::vector<RegisterId> reads;
+    std::optional<RegisterId> write;
+    for (const auto& operation : member.operations()) {
+        reads.clear();
+        write.reset();
+        operation_registers(operation, reads, write);
+        for (const auto reg : reads) {
+            if (reg < use.size()) {
+                use[reg] = 1U;
+            }
+        }
+        if (write && *write < use.size() && use[*write] == 0U) {
+            use[*write] = 2U;
+        }
+    }
+    body.live_at_entry.assign((body.registers.size() + 63U) / 64U, 0U);
+    specialization.unread.clear();
+    for (const auto reg : specialization.copied_in) {
+        if (reg >= use.size()) {
+            continue;
+        }
+        if (use[reg] == 1U) {
+            body.live_at_entry[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
+        } else if (use[reg] == 2U) {
+            // (One no operation touches keeps what its in copy
+            // wrote, for its out copy.)
+            specialization.unread.push_back(reg);
+        }
+    }
+}
+
 void Interpreter::Impl::StaticKernel::compile_members()
 {
     std::map<std::string, std::size_t> failures;
@@ -1529,6 +1569,13 @@ void Interpreter::Impl::StaticKernel::compile_members()
         BodyWriter writer { *recorded_bodies_ };
         writer.put(recorded_count);
         recorded_bodies_->append(recorded_bodies);
+    }
+    // A program copy's reads (compile_once) whatever gave it its body: a
+    // restored or copied body did not compile here.
+    for (auto& member : members_) {
+        if (member.compiled && member.vhdl && !member.compiled->resume_entries.empty()) {
+            note_program_copy_reads(member, *member.compiled);
+        }
     }
     if (profile_) {
         std::cerr << "fsim-kernel: wide members=" << wide_members_
@@ -9268,40 +9315,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         // are checked before two-state code runs; the others' marks, and
         // those left from an earlier activation in registers no in copy
         // writes, are cleared (run_behavioral_code, registers_known).
-        if (member.program_specialization < program_specializations_.size()) {
-            auto& specialization = program_specializations_[member.program_specialization];
-            // 1: read by an operation, 2: written by one (and not read).
-            std::vector<std::uint8_t> use(body.registers.size(), 0U);
-            std::vector<RegisterId> reads;
-            std::optional<RegisterId> write;
-            for (const auto& operation : member.operations()) {
-                reads.clear();
-                write.reset();
-                operation_registers(operation, reads, write);
-                for (const auto reg : reads) {
-                    if (reg < use.size()) {
-                        use[reg] = 1U;
-                    }
-                }
-                if (write && *write < use.size() && use[*write] == 0U) {
-                    use[*write] = 2U;
-                }
-            }
-            body.live_at_entry.assign((body.registers.size() + 63U) / 64U, 0U);
-            specialization.unread.clear();
-            for (const auto reg : specialization.copied_in) {
-                if (reg >= use.size()) {
-                    continue;
-                }
-                if (use[reg] == 1U) {
-                    body.live_at_entry[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
-                } else if (use[reg] == 2U) {
-                    // (One no operation touches keeps what its in copy
-                    // wrote, for its out copy.)
-                    specialization.unread.push_back(reg);
-                }
-            }
-        }
+        note_program_copy_reads(member, body);
         std::ranges::sort(body.return_targets);
         body.return_targets.erase(std::unique(body.return_targets.begin(),
                                       body.return_targets.end()),

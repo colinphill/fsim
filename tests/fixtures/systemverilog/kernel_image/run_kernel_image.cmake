@@ -60,6 +60,7 @@ endfunction()
 set(cases
   kernel_image_lanes
   kernel_image_vhdl
+  kernel_image_programs
   mixed_domain_boundary
   a2_native_chain
   a2_chain_fork_merge

@@ -1050,9 +1050,9 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
             // A shared program's invocation that computes its result from
             // its actuals and does nothing else.
             if (inst.aux == generic_program_call) {
-                if (program_call_impurity(member, inst.x) != nullptr) {
-                    rejected_op = inst.op;
-                    return "program_call";
+                rejected_op = inst.op;
+                if (const auto* reason = program_call_impurity(member, inst.x, rejected_op)) {
+                    return reason;
                 }
                 allowed = true;
             }
@@ -1825,7 +1825,7 @@ struct AbstractValue {
 } // namespace
 
 const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member& caller,
-    const std::uint32_t pc) const
+    const std::uint32_t pc, KOp& rejected_op) const
 {
     const auto& operations = caller.operations();
     const auto* invoke = pc < operations.size()
@@ -1885,14 +1885,18 @@ const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member&
     program.interface.erase(std::ranges::unique(program.interface).begin(),
         program.interface.end());
     const auto [found, inserted] = program_call_purity_.try_emplace(
-        std::pair { callee_index, program.formals }, "recursion");
-    if (!inserted) {
-        return found->second;
+        std::pair { callee_index, program.formals },
+        ProgramCallPurity { "recursion", KOp::generic });
+    if (inserted) {
+        KOp op { KOp::generic };
+        found->second.reason = collapse_impurity(callee, op, nullptr, CollapseGuard::none,
+            nullptr, &program);
+        found->second.rejected_op = op;
     }
-    KOp op { };
-    found->second = collapse_impurity(callee, op, nullptr, CollapseGuard::none, nullptr,
-        &program);
-    return found->second;
+    if (found->second.reason != nullptr) {
+        rejected_op = found->second.rejected_op;
+    }
+    return found->second.reason;
 }
 
 const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member& member,

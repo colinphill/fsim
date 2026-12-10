@@ -1716,6 +1716,11 @@ private:
     void apply_packed_actuals(std::vector<std::uint8_t>& done,
         std::vector<std::uint32_t>& original_size);
     std::vector<ProgramSpecialization> program_specializations_;
+    /// A program copy's (Member::program_specialization) in copied
+    /// registers: those an operation reads are live at the body's entry
+    /// (CompiledBody::live_at_entry), those it only writes unread
+    /// (ProgramSpecialization::unread, run_behavioral_code).
+    void note_program_copy_reads(const Member& member, CompiledBody& body);
     /// The specialized member an invocation activates: by (invoking member
     /// << 32 | the invocation's operation before specialization).
     std::unordered_map<std::uint64_t, std::uint32_t> specialized_callees_;
@@ -2064,12 +2069,19 @@ private:
     /// `caller` (a KOp::generic program call) computes its one result from
     /// its actuals and does nothing else, so a collapsed member may make it:
     /// its program member is collapse-pure as that invocation runs it
-    /// (collapse_impurity with a CollapseProgram). Otherwise why not.
+    /// (collapse_impurity with a CollapseProgram). Otherwise why not: the
+    /// program's own reason (and rejected_op, the operation it cannot run),
+    /// as the same code inline in the member would give, or why the
+    /// invocation's bindings make it impure.
     [[nodiscard]] const char* program_call_impurity(const Member& caller,
-        std::uint32_t pc) const;
+        std::uint32_t pc, static_kernel_detail::KOp& rejected_op) const;
     /// program_call_impurity's verdicts by (program member, formals); a
     /// program being checked holds "recursion".
-    mutable std::map<std::pair<std::uint32_t, std::vector<std::uint32_t>>, const char*>
+    struct ProgramCallPurity {
+        const char* reason { };
+        static_kernel_detail::KOp rejected_op { };
+    };
+    mutable std::map<std::pair<std::uint32_t, std::vector<std::uint32_t>>, ProgramCallPurity>
         program_call_purity_;
     /// The program member an invocation at operation `pc` of member
     /// `caller` activates (its program's, or the site's specialized copy;
