@@ -3427,13 +3427,24 @@ end architecture;
                 "reuse_top.first_leaf.")) {
             continue;
         }
-        for (const auto& operation : process.operations) {
-            const auto* values = fsim::runtime::simir::operation_group_if<
-                fsim::runtime::simir::ValueOperationGroup>(&operation);
-            dynamic_part_insert |= values != nullptr
-                && std::holds_alternative<
-                    fsim::runtime::simir::DynamicPartInsert>(
-                    values->storage);
+        // In the process body or a shared program its calls invoke (gate
+        // BF P1).
+        dynamic_part_insert |= count_lowered_operations(*elaborated.design,
+            process, [](const fsim::runtime::simir::Operation& operation) {
+                const auto* values = fsim::runtime::simir::operation_group_if<
+                    fsim::runtime::simir::ValueOperationGroup>(&operation);
+                return values != nullptr
+                    && std::holds_alternative<
+                        fsim::runtime::simir::DynamicPartInsert>(
+                        values->storage);
+            }) > 0U;
+    }
+    if (!dynamic_part_insert) {
+        for (const auto& process : elaborated.design->processes()) {
+            if (std::string_view { process.name }.starts_with(
+                    "reuse_top.first_leaf.")) {
+                print_lowered_operations(*elaborated.design, process, std::cerr);
+            }
         }
     }
     assert(dynamic_part_insert);
@@ -3450,17 +3461,28 @@ end architecture;
         "reuse_top.second_leaf.concurrent_1");
     assert(first_secondary != elaborated.design->processes().end());
     assert(second_secondary != elaborated.design->processes().end());
-    assert(!first_secondary->debug_locals.empty());
-    assert(first_secondary->debug_locals.size()
-           == second_secondary->debug_locals.size());
-    for (std::size_t index { };
-         index < first_secondary->debug_locals.size(); ++index) {
-        const auto& original = first_secondary->debug_locals[index];
-        const auto& replayed = second_secondary->debug_locals[index];
-        assert(original.name == replayed.name);
-        assert(original.register_id == replayed.register_id);
-        assert(original.type_name == replayed.type_name);
+    // The debug locals the calls lower: in the process body, and in the
+    // shared programs its calls invoke (gate BF P1), in the same order.
+    const auto first_programs
+        = lowered_programs(*elaborated.design, *first_secondary);
+    const auto second_programs
+        = lowered_programs(*elaborated.design, *second_secondary);
+    assert(first_programs.size() == second_programs.size());
+    std::size_t first_locals { };
+    for (std::size_t program = 0U; program < first_programs.size(); ++program) {
+        const auto& original_locals = first_programs[program]->debug_locals;
+        const auto& replayed_locals = second_programs[program]->debug_locals;
+        assert(original_locals.size() == replayed_locals.size());
+        first_locals += original_locals.size();
+        for (std::size_t index { }; index < original_locals.size(); ++index) {
+            const auto& original = original_locals[index];
+            const auto& replayed = replayed_locals[index];
+            assert(original.name == replayed.name);
+            assert(original.register_id == replayed.register_id);
+            assert(original.type_name == replayed.type_name);
+        }
     }
+    assert(first_locals > 0U);
     auto interpreter = elaborated.design->create_interpreter();
     assert(interpreter->run().status
            == fsim::runtime::RunStatus::completed);

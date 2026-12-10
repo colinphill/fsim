@@ -64,21 +64,24 @@ endmodule
     const auto result = elaborated.design->find_signal("result");
     const auto accumulator = elaborated.design->find_signal("accumulator");
     assert(result && accumulator);
-    const auto& operations = elaborated.design->processes().front().operations;
-    assert(std::ranges::count_if(
-               operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::Call>(operation);
-               })
-        >= 3);
-    assert(std::ranges::count_if(
-               operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::Return>(operation);
-               })
-        >= 3);
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site.
+    const auto& task_process = elaborated.design->processes().front();
+    const auto lowered_calls = count_lowered_operations(*elaborated.design,
+        task_process, [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::Call>(operation);
+        });
+    const auto lowered_returns = count_lowered_operations(*elaborated.design,
+        task_process, [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::Return>(operation);
+        });
+    if (lowered_calls < 3U || lowered_returns < 3U) {
+        print_lowered_operations(*elaborated.design, task_process, std::cerr);
+    }
+    assert(lowered_calls >= 3U);
+    assert(lowered_returns >= 3U);
 
     auto interpreter = elaborated.design->create_interpreter();
     assert(
@@ -510,9 +513,10 @@ endmodule
     const auto recursive_result = compile_and_elaborate(
         recursive.design, "sv:work.recursive_task");
     assert(recursive_result.ok());
-    const auto& recursive_operations = recursive_result.design->processes().front().operations;
-    assert(std::ranges::any_of(
-        recursive_operations,
+    // Checked over the process body and the shared programs its calls
+    // invoke (gate BF P1).
+    assert(0U < count_lowered_operations(*recursive_result.design,
+        recursive_result.design->processes().front(),
         [](const auto& operation) {
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::CallableFramePush>(operation);

@@ -61,19 +61,24 @@ endmodule
     const auto value = elaborated.design->find_signal("value");
     const auto result = elaborated.design->find_signal("result");
     assert(select && value && result);
-    const auto& operations = elaborated.design->processes().front().operations;
-    assert(std::ranges::any_of(
-        operations,
-        [](const auto& operation) {
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1).
+    const auto& process = elaborated.design->processes().front();
+    const auto lowered_calls = count_lowered_operations(*elaborated.design,
+        process, [](const auto& operation) {
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::Call>(operation);
-        }));
-    assert(std::ranges::any_of(
-        operations,
-        [](const auto& operation) {
+        });
+    const auto lowered_returns = count_lowered_operations(*elaborated.design,
+        process, [](const auto& operation) {
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::Return>(operation);
-        }));
+        });
+    if (lowered_calls == 0U || lowered_returns == 0U) {
+        print_lowered_operations(*elaborated.design, process, std::cerr);
+    }
+    assert(lowered_calls > 0U);
+    assert(lowered_returns > 0U);
 
     auto interpreter = elaborated.design->create_interpreter();
     interpreter->deposit_signal(
@@ -469,15 +474,16 @@ endmodule
     const auto recursive_result = compile_and_elaborate(
         recursive.design, "sv:work.recursive_function");
     assert(recursive_result.ok());
-    const auto& recursive_operations = recursive_result.design->processes().front().operations;
-    assert(std::ranges::any_of(
-        recursive_operations,
+    // Checked over the process body and the shared programs its calls
+    // invoke (gate BF P1).
+    assert(0U < count_lowered_operations(*recursive_result.design,
+        recursive_result.design->processes().front(),
         [](const auto& operation) {
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::CallableFramePush>(operation);
         }));
-    assert(std::ranges::any_of(
-        recursive_operations,
+    assert(0U < count_lowered_operations(*recursive_result.design,
+        recursive_result.design->processes().front(),
         [](const auto& operation) {
             const auto* call = fsim::runtime::simir::operation_get_if<
                 fsim::runtime::simir::Call>(&operation);
@@ -722,28 +728,36 @@ endmodule
     }
     assert(fixed_elaborated.ok());
     const auto& fixed_process = fixed_elaborated.design->processes().front();
-    assert(std::ranges::count_if(
-               fixed_process.operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::Call>(operation);
-               })
-        == 17);
-    assert(std::ranges::count_if(
-               fixed_process.operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::ConditionalContainerSelect>(
-                       operation);
-               })
-        == 2);
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site.
+    const auto fixed_calls = count_lowered_operations(*fixed_elaborated.design,
+        fixed_process, [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::Call>(operation);
+        });
+    const auto fixed_selects = count_lowered_operations(
+        *fixed_elaborated.design, fixed_process, [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::ConditionalContainerSelect>(operation);
+        });
+    if (fixed_calls != 17 || fixed_selects != 2) {
+        std::cerr << "fixed returns: calls " << fixed_calls << " selects "
+                  << fixed_selects << '\n';
+        print_lowered_operations(*fixed_elaborated.design, fixed_process,
+            std::cerr);
+    }
+    assert(fixed_calls == 17);
+    assert(fixed_selects == 2);
     assert(std::ranges::any_of(
-        fixed_process.debug_container_locals,
-        [](const auto& local) {
-            return local.name == "from_slice.from_slice"
-                && local.type.fixed
-                && local.type.index_left == 10
-                && local.type.index_right == 7;
+        lowered_programs(*fixed_elaborated.design, fixed_process),
+        [](const auto* program) {
+            return std::ranges::any_of(program->debug_container_locals,
+                [](const auto& local) {
+                    return local.name == "from_slice.from_slice"
+                        && local.type.fixed
+                        && local.type.index_left == 10
+                        && local.type.index_right == 7;
+                });
         }));
     auto fixed_interpreter = fixed_elaborated.design->create_interpreter();
     assert(
@@ -941,23 +955,33 @@ endmodule
     }
     assert(nonstatic_elaborated.ok());
     const auto& nonstatic_process = nonstatic_elaborated.design->processes().front();
-    assert(std::ranges::count_if(
-               nonstatic_process.operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::Call>(operation);
-               })
-        == 30);
-    assert(std::ranges::count_if(
-               nonstatic_process.operations,
-               [](const auto& operation) {
-                   return fsim::runtime::simir::operation_holds<
-                       fsim::runtime::simir::ConditionalContainerSelect>(
-                       operation);
-               })
-        == 3);
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site; the container locals of
+    // the same programs.
+    const auto nonstatic_calls = count_lowered_operations(
+        *nonstatic_elaborated.design, nonstatic_process,
+        [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::Call>(operation);
+        });
+    const auto nonstatic_selects = count_lowered_operations(
+        *nonstatic_elaborated.design, nonstatic_process,
+        [](const auto& operation) {
+            return fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::ConditionalContainerSelect>(operation);
+        });
+    if (nonstatic_calls != 30 || nonstatic_selects != 3) {
+        std::cerr << "nonstatic returns: calls " << nonstatic_calls
+                  << " selects " << nonstatic_selects << '\n';
+        print_lowered_operations(*nonstatic_elaborated.design,
+            nonstatic_process, std::cerr);
+    }
+    assert(nonstatic_calls == 30);
+    assert(nonstatic_selects == 3);
+    const auto nonstatic_container_locals = lowered_container_locals(
+        *nonstatic_elaborated.design, nonstatic_process);
     assert(std::ranges::any_of(
-        nonstatic_process.debug_container_locals,
+        nonstatic_container_locals,
         [](const auto& local) {
             return local.name == "copy_dynamic.copy_dynamic"
                 && !local.type.fixed
@@ -965,14 +989,14 @@ endmodule
                 && !local.type.associative;
         }));
     assert(std::ranges::any_of(
-        nonstatic_process.debug_container_locals,
+        nonstatic_container_locals,
         [](const auto& local) {
             return local.type.queue
                 && local.type.maximum_elements
                 == std::optional<std::uint32_t> { 4 };
         }));
     assert(std::ranges::any_of(
-        nonstatic_process.debug_container_locals,
+        nonstatic_container_locals,
         [](const auto& local) {
             return local.type.associative
                 && local.type.index_width == 32

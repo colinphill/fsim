@@ -1769,8 +1769,10 @@ endmodule
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::Branch>(operation);
         }));
-    const auto membership_calls = std::ranges::count_if(
-        process.operations,
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site.
+    const auto membership_calls = count_lowered_operations(*elaborated.design,
+        process,
         [](const fsim::runtime::simir::Operation& operation) {
             return fsim::runtime::simir::operation_holds<
                 fsim::runtime::simir::Call>(operation);
@@ -1780,6 +1782,7 @@ endmodule
     // expression does (IEEE 1800-2023 13.4.3), so elaboration keeps it.
     if (membership_calls != 4) {
         std::cerr << "membership call count: " << membership_calls << '\n';
+        print_lowered_operations(*elaborated.design, process, std::cerr);
     }
     assert(membership_calls == 4);
     auto interpreter = elaborated.design->create_interpreter();
@@ -1967,8 +1970,10 @@ endmodule
                 && binary->operation
                 == fsim::runtime::simir::BinaryOperator::wildcard_equal;
         }));
-    const auto case_calls = std::ranges::count_if(
-        process.operations,
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site.
+    const auto case_calls = count_lowered_operations(*elaborated.design,
+        process,
         [](const fsim::runtime::simir::Operation& operation) {
             return fsim::runtime::simir::operation_holds<fsim::runtime::simir::Call>(
                 operation);
@@ -1976,6 +1981,9 @@ endmodule
     // The three `observed` calls and `failing(8'h00)`: a user function
     // call in procedural code is no constant expression context and runs
     // when the expression does (IEEE 1800-2023 13.4.3).
+    if (case_calls != 4) {
+        print_lowered_operations(*elaborated.design, process, std::cerr);
+    }
     assert(case_calls == 4);
     auto interpreter = elaborated.design->create_interpreter();
     (void)interpreter->run();

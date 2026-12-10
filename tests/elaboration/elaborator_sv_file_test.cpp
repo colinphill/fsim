@@ -113,16 +113,22 @@ endmodule
     }
     assert(elaborated.ok());
     assert(elaborated.design->processes().size() == 1);
-    const auto& operations = elaborated.design->processes().front().operations;
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1), once per invocation site.
+    const auto& process = elaborated.design->processes().front();
+    const auto& operations = process.operations;
     const auto count =
         [&](const auto& example) {
             using Type = std::decay_t<decltype(example)>;
-            return std::ranges::count_if(
-                operations,
+            return count_lowered_operations(*elaborated.design, process,
                 [](const auto& operation) {
                     return fsim::runtime::simir::operation_holds<Type>(operation);
                 });
         };
+    if (count(FileReadLine { }) != 3) {
+        print_lowered_operations(*elaborated.design,
+            elaborated.design->processes().front(), std::cerr);
+    }
     assert(count(FileOpen { }) == 1);
     assert(count(FileWriteFormatted { }) == 9);
     assert(count(FileWriteString { }) == 3);

@@ -9,6 +9,10 @@
 #include <algorithm>
 #include <cassert>
 #include <optional>
+#include <type_traits>
+#include <typeinfo>
+#include <ostream>
+#include <map>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -263,5 +267,116 @@ void test_vhdl_configurations();
 void test_vhdl_matching_statements();
 void test_vhdl_discrete_case_choices();
 void test_vhdl_concurrent_assignments();
+
+// The operations a process's calls lower (gate BF P1): its body and, for
+// each InvokeSubprogram, the invoked shared program's operations, counted
+// once per invocation site as an inline lowering copies a callee's body per
+// call site; a recursive invocation (its program already on the path) adds
+// its site only. `predicate` selects the operations counted.
+template <typename Predicate>
+[[nodiscard]] std::size_t count_lowered_operations(
+    const fsim::elaboration::ElaboratedDesign& design,
+    const runtime::simir::Process& process, const Predicate& predicate)
+{
+    const auto& programs = design.subprograms();
+    std::vector<runtime::simir::SubprogramId> path;
+    const auto count = [&](const auto& self,
+                           const runtime::simir::Process& program) -> std::size_t {
+        std::size_t total { };
+        for (std::size_t index = 0U; index < program.operations.size(); ++index) {
+            const auto operation = program.operations.expanded(index);
+            total += predicate(operation) ? 1U : 0U;
+            const auto* invoke = runtime::simir::operation_get_if<
+                runtime::simir::InvokeSubprogram>(&operation);
+            if (invoke == nullptr || invoke->callee >= programs.size()
+                || std::ranges::find(path, invoke->callee) != path.end()) {
+                continue;
+            }
+            path.push_back(invoke->callee);
+            total += self(self, programs[invoke->callee]);
+            path.pop_back();
+        }
+        return total;
+    };
+    return count(count, process);
+}
+
+// A process body followed by each shared program its calls reach (gate BF
+// P1), depth first in invocation order, each once: the holders of the debug
+// locals its calls lower.
+[[nodiscard]] inline std::vector<const runtime::simir::Process*>
+lowered_programs(const fsim::elaboration::ElaboratedDesign& design,
+    const runtime::simir::Process& process)
+{
+    const auto& programs = design.subprograms();
+    std::vector<std::uint8_t> seen(programs.size(), 0U);
+    std::vector<const runtime::simir::Process*> result;
+    const auto visit = [&](const auto& self,
+                           const runtime::simir::Process& program) -> void {
+        result.push_back(&program);
+        for (std::size_t index = 0U; index < program.operations.size(); ++index) {
+            const auto operation = program.operations.expanded(index);
+            if (const auto* invoke = runtime::simir::operation_get_if<
+                    runtime::simir::InvokeSubprogram>(&operation);
+                invoke != nullptr && invoke->callee < programs.size()
+                && seen[invoke->callee] == 0U) {
+                seen[invoke->callee] = 1U;
+                self(self, programs[invoke->callee]);
+            }
+        }
+    };
+    visit(visit, process);
+    return result;
+}
+
+// The debug container locals of a process body and of the shared programs
+// its calls reach (gate BF P1), in lowered_programs() order.
+[[nodiscard]] inline auto lowered_container_locals(
+    const fsim::elaboration::ElaboratedDesign& design,
+    const runtime::simir::Process& process)
+{
+    std::vector<std::remove_cvref_t<
+        decltype(process.debug_container_locals.front())>> result;
+    for (const auto* program : lowered_programs(design, process)) {
+        result.insert(result.end(), program->debug_container_locals.begin(),
+            program->debug_container_locals.end());
+    }
+    return result;
+}
+
+// The operation kinds of a process body and of each shared program its
+// calls reach (gate BF P1), one line each, for a test's mismatch report.
+inline void print_lowered_operations(
+    const fsim::elaboration::ElaboratedDesign& design,
+    const runtime::simir::Process& process, std::ostream& output)
+{
+    const auto& programs = design.subprograms();
+    std::vector<std::uint8_t> seen(programs.size(), 0U);
+    std::vector<const runtime::simir::Process*> work { &process };
+    while (!work.empty()) {
+        const auto* program = work.back();
+        work.pop_back();
+        std::map<std::string, std::size_t> kinds;
+        for (std::size_t index = 0U; index < program->operations.size(); ++index) {
+            const auto operation = program->operations.expanded(index);
+            runtime::simir::visit_operation([&](const auto& value) {
+                using T = std::decay_t<decltype(value)>;
+                ++kinds[typeid(T).name()];
+            }, operation);
+            if (const auto* invoke = runtime::simir::operation_get_if<
+                    runtime::simir::InvokeSubprogram>(&operation);
+                invoke != nullptr && invoke->callee < programs.size()
+                && seen[invoke->callee] == 0U) {
+                seen[invoke->callee] = 1U;
+                work.push_back(&programs[invoke->callee]);
+            }
+        }
+        output << "  " << program->name << ':';
+        for (const auto& [kind, number] : kinds) {
+            output << ' ' << kind << '=' << number;
+        }
+        output << '\n';
+    }
+}
 
 } // namespace fsim::tests::elaboration

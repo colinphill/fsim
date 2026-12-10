@@ -1342,22 +1342,32 @@ void run_systemverilog_hir_recursive_function_test()
         "sv:work.hir_direct",
         "hir_direct");
     assert(result.ok() && result.design);
-    const auto& operations = result.design->processes().front().operations;
+    // Counted over the process body and the shared programs its calls
+    // invoke (gate BF P1). Each of the two activations has a frame: a frame
+    // push, or the activation of an invoked program (whose return ends it).
+    const auto& recursive_process = result.design->processes().front();
     const auto operation_count = [&]<typename Operation>() {
-        return std::ranges::count_if(
-            operations,
+        return count_lowered_operations(*result.design, recursive_process,
             [](const runtime::simir::Operation& operation) {
                 return runtime::simir::operation_get_if<Operation>(
                            &operation)
                     != nullptr;
             });
     };
+    const auto frames_opened
+        = operation_count.operator()<runtime::simir::CallableFramePush>()
+        + operation_count.operator()<runtime::simir::InvokeSubprogram>();
+    const auto frames_closed
+        = operation_count.operator()<runtime::simir::CallableFramePop>()
+        + operation_count.operator()<runtime::simir::ReturnSubprogram>();
+    if (operation_count.operator()<runtime::simir::Call>() != 2
+        || frames_opened != 2 || frames_closed != 2) {
+        print_lowered_operations(*result.design, recursive_process, std::cerr);
+    }
     assert(operation_count.operator()<runtime::simir::Call>() == 2);
     assert(operation_count.operator()<runtime::simir::Return>() == 1);
-    assert(operation_count.operator()<runtime::simir::CallableFramePush>()
-        == 2);
-    assert(operation_count.operator()<runtime::simir::CallableFramePop>()
-        == 2);
+    assert(frames_opened == 2);
+    assert(frames_closed == 2);
     const auto q = result.design->find_signal("q");
     assert(q);
     auto interpreter = result.design->create_interpreter();
@@ -2748,27 +2758,32 @@ end architecture;
         "vhdl:work.hir_direct_vhdl(rtl)",
         "hir_direct_vhdl");
     assert(callable_result.ok() && callable_result.design);
-    const auto& callable_operations
-        = callable_result.design->processes().front().operations;
-    assert(std::ranges::any_of(
-        callable_operations,
+    // Checked over the process body and the shared programs its calls
+    // invoke (gate BF P1).
+    assert(0U < count_lowered_operations(*callable_result.design,
+        callable_result.design->processes().front(),
         [](const runtime::simir::Operation& operation) {
             return runtime::simir::operation_get_if<runtime::simir::Call>(
                        &operation)
                 != nullptr;
         }));
-    assert(std::ranges::any_of(
-        callable_operations,
+    assert(0U < count_lowered_operations(*callable_result.design,
+        callable_result.design->processes().front(),
         [](const runtime::simir::Operation& operation) {
             return runtime::simir::operation_get_if<runtime::simir::Return>(
                        &operation)
                 != nullptr;
         }));
-    assert(std::ranges::any_of(
-        callable_operations,
+    assert(0U < count_lowered_operations(*callable_result.design,
+        callable_result.design->processes().front(),
         [](const runtime::simir::Operation& operation) {
+            // The call's frame: a frame push, or the activation of the
+            // shared program the call invokes.
             return runtime::simir::operation_get_if<
                        runtime::simir::CallableFramePush>(&operation)
+                != nullptr
+                || runtime::simir::operation_get_if<
+                       runtime::simir::InvokeSubprogram>(&operation)
                 != nullptr;
         }));
     const auto callable_a = callable_result.design->find_signal("a");
