@@ -508,6 +508,35 @@ struct StaticKernelProgramSite {
     /// Calls generated code made directly (the kernel profile's
     /// `program_calls_direct`).
     std::uint64_t direct_calls { };
+    /// A callee whose code is two-state (a program copy specialized on
+    /// constant arguments, R7 S7): `live` (register, shadow register or 0)
+    /// pairs that must hold known values once the actuals are copied (its
+    /// live_at_entry), then `unread` pairs whose marks are cleared before
+    /// it runs (ProgramSpecialization::unread), as run_behavioral_code.
+    const std::uint32_t* checks { };
+    std::uint32_t live { };
+    std::uint32_t unread { };
+    /// The callee member's registers_known and two_state_off flags (bool
+    /// fields); null `registers_known`: the callee's code is not two-state.
+    std::uint8_t* registers_known { };
+    const std::uint8_t* two_state_off { };
+    /// The callee's two-state run count (FastRun::two_state_runs) and the
+    /// kernel's two_state_running flag (RunScratch), set while the callee's
+    /// two-state code runs.
+    std::uint32_t* two_state_runs { };
+    std::uint8_t* two_state_running { };
+    /// After `checks`' live and unread pairs, the shadow words the copies
+    /// cannot carry (as invoke_lean's read_word and write_word), each pair
+    /// (shadow register, words: 1 the unknown word, 2 the weak word):
+    /// `in_check` caller words that must hold no marks (else the helper
+    /// runs the call), `in_zero` callee words cleared with the actuals,
+    /// `out_check` callee words that must hold no marks for the results to
+    /// copy here (else `fsim_sk_program_finish` takes them), `out_zero`
+    /// caller words cleared with the results.
+    std::uint32_t in_check { };
+    std::uint32_t in_zero { };
+    std::uint32_t out_check { };
+    std::uint32_t out_zero { };
 };
 
 /// Per member (fewer than `members`), its program-call sites by the call's

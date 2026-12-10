@@ -93,6 +93,8 @@ if("${FSIM_LANGUAGE}" STREQUAL "vhdl")
     set(report_regex "shared [^;\n]*")
   elseif("${FSIM_CASE}" STREQUAL "weak_projected")
     set(report_regex "weak [^;\n]*")
+  elseif("${FSIM_CASE}" MATCHES "^program_calls_")
+    set(report_regex "calls [^;\n]*")
   else()
     set(report_regex "wide [^;\n]*")
   endif()
@@ -252,8 +254,11 @@ endforeach()
 
 # FSIM_REQUIRE_DIRECT_PROGRAM_CALLS: the kernel run (with FSIM_PROFILE_KERNEL
 # in FSIM_KERNEL_ENV) made at least one shared-program call directly from
-# generated code and none through the helper or the bytecode (the profile's
-# program_calls_* counts, REPLAN C1 B1).
+# generated code (the profile's program_calls_* counts, REPLAN C1 B1) and,
+# with 1, none through the helper or the bytecode; with `warm`, none through
+# the helper (the bytecode runs callers until their code compiles); with
+# `fallback`, at least one through the helper (calls whose actuals or
+# callee registers hold marks the callee's code cannot).
 if(FSIM_REQUIRE_DIRECT_PROGRAM_CALLS)
   if(NOT "${kernel_stderr}" MATCHES
       "program_calls_direct=([0-9]+) program_calls_helper=([0-9]+) program_calls_bytecode=([0-9]+)")
@@ -261,9 +266,26 @@ if(FSIM_REQUIRE_DIRECT_PROGRAM_CALLS)
       "${FSIM_CASE}: the kernel run printed no program call counts\n"
       "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
   endif()
-  if(CMAKE_MATCH_1 LESS 1 OR NOT CMAKE_MATCH_2 EQUAL 0 OR NOT CMAKE_MATCH_3 EQUAL 0)
+  if("${FSIM_REQUIRE_DIRECT_PROGRAM_CALLS}" STREQUAL "warm")
+    set(calls_ok OFF)
+    if(CMAKE_MATCH_1 GREATER 0 AND CMAKE_MATCH_2 EQUAL 0)
+      set(calls_ok ON)
+    endif()
+  elseif("${FSIM_REQUIRE_DIRECT_PROGRAM_CALLS}" STREQUAL "fallback")
+    set(calls_ok OFF)
+    if(CMAKE_MATCH_1 GREATER 0 AND CMAKE_MATCH_2 GREATER 0)
+      set(calls_ok ON)
+    endif()
+  else()
+    set(calls_ok OFF)
+    if(CMAKE_MATCH_1 GREATER 0 AND CMAKE_MATCH_2 EQUAL 0 AND CMAKE_MATCH_3 EQUAL 0)
+      set(calls_ok ON)
+    endif()
+  endif()
+  if(NOT calls_ok)
     message(FATAL_ERROR
-      "${FSIM_CASE}: shared-program calls did not all run directly (direct="
+      "${FSIM_CASE}: shared-program calls not as FSIM_REQUIRE_DIRECT_PROGRAM_CALLS="
+      "${FSIM_REQUIRE_DIRECT_PROGRAM_CALLS} requires (direct="
       "${CMAKE_MATCH_1} helper=${CMAKE_MATCH_2} bytecode=${CMAKE_MATCH_3})\n"
       "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
   endif()

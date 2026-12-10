@@ -4829,10 +4829,9 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // invocation that copies narrow registers only.
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !lean.containers_in.empty() || !lean.containers_out.empty()
-        || callee.native.two_state || callee.subprogram == no_slot) {
+        || callee.subprogram == no_slot) {
         refuse(!caller.compiled || instance != &*caller.compiled ? "caller_body"
                 : !callee.compiled ? "callee_body"
-                : callee.native.two_state ? "callee_two_state"
                 : callee.subprogram == no_slot ? "callee_kind"
                 : "container_actuals");
         return;
@@ -4871,32 +4870,43 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
         refuse("no_return");
         return;
     }
-    // A register pair copies as two words: no unknown or weak marks, or
-    // both bodies keep both.
+    // A register pair copies as two words, its shadow pair too where both
+    // bodies keep one. As read_word and write_word: marks the target cannot
+    // hold must be clear when the call runs (check lists: shadow register,
+    // words), and those the source does not give are cleared (zero lists).
     std::vector<std::uint32_t> copies;
-    const auto add = [&](const LeanWord& word) {
+    std::array<std::vector<std::uint32_t>, 4> marks; // in check/zero, out check/zero
+    const auto add = [&](const LeanWord& word, const std::size_t side) {
         if (word.from_shadow == 0U && word.to_shadow == 0U) {
             copies.insert(copies.end(), { word.from, word.to });
-            return true;
-        }
-        if (word.from_shadow != 0U && word.to_shadow != 0U && word.from_weak && word.to_weak) {
-            copies.insert(copies.end(), { word.from, word.to, word.from_shadow, word.to_shadow });
-            return true;
-        }
-        return false;
-    };
-    for (const auto& word : lean.packed_in) {
-        if (!add(word)) {
-            refuse("marks");
             return;
         }
+        // (Second words: 1 the unknown word, 2 the weak word.)
+        if (word.from_shadow != 0U && word.to_shadow != 0U) {
+            copies.insert(copies.end(), { word.from, word.to, word.from_shadow, word.to_shadow });
+            if (!word.from_weak) {
+                // read_word drops its weak word: none reaches the target.
+                marks[side + 1U].insert(marks[side + 1U].end(), { word.to_shadow, 2U });
+            } else if (!word.to_weak) {
+                // The target cannot hold weak values.
+                marks[side].insert(marks[side].end(), { word.from_shadow, 2U });
+            }
+            return;
+        }
+        copies.insert(copies.end(), { word.from, word.to });
+        if (word.from_shadow != 0U) {
+            marks[side].insert(marks[side].end(),
+                { word.from_shadow, word.from_weak ? 3U : 1U });
+        } else if (word.to_shadow != 0U) {
+            marks[side + 1U].insert(marks[side + 1U].end(), { word.to_shadow, 3U });
+        }
+    };
+    for (const auto& word : lean.packed_in) {
+        add(word, 0U);
     }
     const auto in = static_cast<std::uint32_t>(copies.size() / 2U);
     for (const auto& word : lean.packed_out) {
-        if (!add(word)) {
-            refuse("marks");
-            return;
-        }
+        add(word, 2U);
     }
     const auto out = static_cast<std::uint32_t>(copies.size() / 2U) - in;
     // (Planned once the callee has code, which is compiled with its
@@ -4910,7 +4920,54 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
         refuse("callee_not_compiled_yet");
         return;
     }
+    // A two-state callee: the registers run_behavioral_code checks and
+    // clears before its two-state code runs (generated code takes the
+    // helper when one is not known).
+    std::vector<std::uint32_t> checks;
+    std::uint32_t live = 0U;
+    if (callee.native.two_state) {
+        const auto& body = *callee.compiled;
+        const auto shadow_of = [&](const std::uint32_t reg) {
+            return body.shadow_base != 0U && reg < body.tracked.size() && body.tracked[reg] != 0U
+                ? static_cast<std::uint32_t>(body.shadow_base + reg) : 0U;
+        };
+        for (std::size_t word = 0U; word < body.live_at_entry.size(); ++word) {
+            for (auto bits = body.live_at_entry[word]; bits != 0U; bits &= bits - 1U) {
+                const auto reg = static_cast<std::uint32_t>(
+                    word * 64U + static_cast<std::size_t>(std::countr_zero(bits)));
+                if (reg >= body.registers.size()) {
+                    // (inputs_known: never known.)
+                    refuse("callee_live_register");
+                    return;
+                }
+                checks.insert(checks.end(), { reg, shadow_of(reg) });
+            }
+        }
+        live = static_cast<std::uint32_t>(checks.size() / 2U);
+        if (callee.program_specialization < program_specializations_.size()) {
+            for (const auto reg : program_specializations_[callee.program_specialization].unread) {
+                checks.insert(checks.end(), { static_cast<std::uint32_t>(reg), shadow_of(reg) });
+            }
+        }
+    }
+    const auto unread = static_cast<std::uint32_t>(checks.size() / 2U) - live;
+    for (const auto& list : marks) {
+        checks.insert(checks.end(), list.begin(), list.end());
+    }
+    site.in_check = static_cast<std::uint32_t>(marks[0].size() / 2U);
+    site.in_zero = static_cast<std::uint32_t>(marks[1].size() / 2U);
+    site.out_check = static_cast<std::uint32_t>(marks[2].size() / 2U);
+    site.out_zero = static_cast<std::uint32_t>(marks[3].size() / 2U);
     program_site_copies_.push_back(std::move(copies));
+    program_site_copies_.push_back(std::move(checks));
+    site.checks = program_site_copies_.back().data();
+    site.live = live;
+    site.unread = unread;
+    site.registers_known = callee.native.two_state
+        ? reinterpret_cast<std::uint8_t*>(&callee.registers_known) : nullptr;
+    site.two_state_off = reinterpret_cast<const std::uint8_t*>(&callee.two_state_off);
+    site.two_state_runs = &fast_runs_[lean.callee].two_state_runs;
+    site.two_state_running = reinterpret_cast<std::uint8_t*>(&scratch_.two_state_running);
     site.member = lean.callee;
     site.return_at = *return_at;
     site.caller_process = caller.process;
@@ -4925,7 +4982,7 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     site.active = reinterpret_cast<std::uint8_t*>(&callee.subprogram_active);
     site.generic_mode = reinterpret_cast<const std::uint8_t*>(&callee.generic_mode);
     site.process = &callee.process;
-    site.copies = program_site_copies_.back().data();
+    site.copies = program_site_copies_[program_site_copies_.size() - 2U].data();
     site.in = in;
     site.out = out;
     site.generation = program_site_table_.generation;
@@ -10832,14 +10889,15 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
     auto& body = *member.compiled;
     if (resume != nullptr) {
         // Generated code ran the activation's code (REPLAN C1 B1): its end,
-        // as run_behavioral_code's run of the full code would take it.
+        // as run_native would take it (a two-state callee ran its two-state
+        // code, which may hand over to the full code).
         behavioral_entry_ = 0U;
         behavioral_suspended_.reset();
         behavioral_boundary_helper_ = nullptr;
         try {
             if (resume->status != 0U || resume->frame->status != 0U) {
                 finish_native(member.native, body, member_index, *resume->frame,
-                    resume->status, true);
+                    resume->status, !member.native.two_state);
             }
         } catch (const KernelDeopt& deopt) {
             scratch().pending_deopt = deopt;

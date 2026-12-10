@@ -5381,6 +5381,12 @@ tests/fixtures/vhdl/inline_ops/poly_call.vhd
 tests/fixtures/vhdl/inline_ops/process_services.expected
 tests/fixtures/vhdl/inline_ops/process_services.expected.license
 tests/fixtures/vhdl/inline_ops/process_services.sv
+tests/fixtures/vhdl/inline_ops/program_calls_hot.expected
+tests/fixtures/vhdl/inline_ops/program_calls_hot.expected.license
+tests/fixtures/vhdl/inline_ops/program_calls_hot.vhd
+tests/fixtures/vhdl/inline_ops/program_calls_marks.expected
+tests/fixtures/vhdl/inline_ops/program_calls_marks.expected.license
+tests/fixtures/vhdl/inline_ops/program_calls_marks.vhd
 tests/fixtures/vhdl/inline_ops/recursive_storage.expected
 tests/fixtures/vhdl/inline_ops/recursive_storage.expected.license
 tests/fixtures/vhdl/inline_ops/recursive_storage.vhd
