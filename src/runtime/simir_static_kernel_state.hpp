@@ -27,7 +27,6 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <set>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1976,9 +1975,11 @@ private:
     {
         ++program_site_table_.generation;
     }
-    /// (member, ordinal) of program-call sites whose helper ran the call
-    /// (profiled runs: report_interpreted_sites lists them).
-    std::set<std::pair<std::uint32_t, std::uint32_t>> program_site_helper_runs_;
+    /// Profiled runs: per (member, ordinal) program-call site, the calls
+    /// that ran through the helper and through the bytecode (the kernel
+    /// profile's "program call not direct" lines).
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<std::uint64_t, std::uint64_t>>
+        program_site_indirect_;
     /// Plans the site of the invocation `inst` of member `caller` running
     /// on `instance` (native_program_call): native when the invocation is
     /// lean, copies narrow registers without unknown or weak marks, and the

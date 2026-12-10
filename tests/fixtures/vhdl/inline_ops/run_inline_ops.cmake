@@ -248,6 +248,25 @@ foreach(run IN ITEMS interpreter kernel verified scheduler)
   endif()
 endforeach()
 
+# FSIM_REQUIRE_DIRECT_PROGRAM_CALLS: the kernel run (with FSIM_PROFILE_KERNEL
+# in FSIM_KERNEL_ENV) made at least one shared-program call directly from
+# generated code and none through the helper or the bytecode (the profile's
+# program_calls_* counts, REPLAN C1 B1).
+if(FSIM_REQUIRE_DIRECT_PROGRAM_CALLS)
+  if(NOT "${kernel_stderr}" MATCHES
+      "program_calls_direct=([0-9]+) program_calls_helper=([0-9]+) program_calls_bytecode=([0-9]+)")
+    message(FATAL_ERROR
+      "${FSIM_CASE}: the kernel run printed no program call counts\n"
+      "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
+  endif()
+  if(CMAKE_MATCH_1 LESS 1 OR NOT CMAKE_MATCH_2 EQUAL 0 OR NOT CMAKE_MATCH_3 EQUAL 0)
+    message(FATAL_ERROR
+      "${FSIM_CASE}: shared-program calls did not all run directly (direct="
+      "${CMAKE_MATCH_1} helper=${CMAKE_MATCH_2} bytecode=${CMAKE_MATCH_3})\n"
+      "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
+  endif()
+endif()
+
 if(DEFINED FSIM_MIN_OWNED)
   set(owned_signals -1)
   if("${kernel_stderr}" MATCHES "static-kernel disabled=0 [^\n]*owned_signals=([0-9]+)")

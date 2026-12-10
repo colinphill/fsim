@@ -9743,7 +9743,11 @@ add_test(
 # Fixed-size arrays of an automatic task that the array manipulation
 # methods reach as whole values (IEEE 1800-2023 7.4, 7.12): the kernel holds
 # them as its own containers, indexed by their declared ranges; every
-# member compiles, and only the displays reach a helper.
+# member compiles, and only the displays reach a helper. The task is a
+# shared program: with every template compiled before the run
+# (FSIM_STATIC_KERNEL_LAZY_RUNS=0), the initial process's code calls it
+# directly (owner 12-10: counted at run time, none through the helper or
+# the bytecode).
 add_test(
   NAME fsim.application.inline-ops-fixed-containers
   COMMAND "${CMAKE_COMMAND}"
@@ -9753,6 +9757,8 @@ add_test(
     -DFSIM_LANGUAGE=sv
     -DFSIM_LIBRARY_ONLY=1
     "-DFSIM_FORBID_REASON=tier:not_compiled:[a-z_0-9:]+"
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0\;FSIM_PROFILE_KERNEL=1"
+    -DFSIM_REQUIRE_DIRECT_PROGRAM_CALLS=1
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )

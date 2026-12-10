@@ -1521,6 +1521,7 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
                 });
                 ++profile_generic_ops_[key];
                 ++profile_program_calls_bytecode_;
+                ++program_site_indirect_[{ member_index, inst.z }].second;
             }
             return invoke_compiled(body, registers, inst, member_index, op,
                 two_state_code);
@@ -1731,7 +1732,7 @@ void Interpreter::Impl::StaticKernel::native_program_call(
             ++kernel.profile_counts_["native program call: no site table"];
         }
         if (kernel.profile_) {
-            kernel.program_site_helper_runs_.emplace(member_index, inst.z);
+            ++kernel.program_site_indirect_[{ member_index, inst.z }].first;
         }
         if (kernel.invoke_compiled(*static_cast<CompiledBody*>(frame->instance), registers,
                 inst, member_index, op, scratch.two_state_running)) {

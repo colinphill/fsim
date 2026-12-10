@@ -1166,6 +1166,7 @@ kernel.impl	profile_activations_	Prof	profile counters
 kernel.impl	profile_activation_ns_	Prof	profile counters
 kernel.impl	profile_native_calls_	Prof	profile counters
 kernel.impl	profile_program_calls_	Prof	profile counters
+kernel.impl	profile_program_calls_bytecode_	Prof	profile counters
 kernel.impl	profile_template_runs_	Prof	profile counters
 kernel.impl	profile_slot_changes_	Prof	profile counters
 kernel.impl	profile_slot_change_counts_	Prof	profile counters
@@ -1237,7 +1238,7 @@ kernel.impl	program_site_table_	D	rebuilt after restore: native program-call sit
 kernel.impl	program_site_rows_	D	rebuilt after restore: per member, its program-call sites (C1 B1)
 kernel.impl	program_site_storage_	D	rebuilt after restore: program-call site rows (C1 B1), planned again from the bodies
 kernel.impl	program_site_copies_	D	rebuilt after restore: the sites' register copy pairs (C1 B1)
-kernel.impl	program_site_helper_runs_	Prof	profile: program-call sites whose helper ran the call (report_interpreted_sites)
+kernel.impl	program_site_indirect_	Prof	profile: per program-call site, calls run through the helper and the bytecode (C1 B1)
 kernel.impl	lazy_callees_	D	derived from the artifact or rebuilt after restore: per lazy template, the lazy templates of the programs it calls (C1 B1)
 kernel.impl	lazy_due_	D	rebuilt after restore from lazy_pending_ (simir_run_state_kernel.cpp): lazy templates already queued (C1 B1)
 kernel.impl	specialized_callees_	D	static: the plan's invocation sites that activate a program copy (R7 S7)

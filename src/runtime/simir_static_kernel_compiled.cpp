@@ -1961,19 +1961,16 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
                 || inst.x >= members_[member].operations().size()) {
                 continue;
             }
-            // A program call that generated code makes as a direct call of
-            // the callee's code (REPLAN C1 B1: its site planned, or passing
-            // every check while the callee's code, compiled with the
-            // caller's, is not there yet), and whose helper never ran the
-            // call (program_site_helper_runs_). A two-state caller's code
-            // always calls the helper.
+            // A program call whose site is planned (REPLAN C1 B1): generated
+            // code calls the callee's code directly (a two-state caller's
+            // code always calls the helper). This listing is made before the
+            // run; the calls that ran otherwise (helper or bytecode) are in
+            // the kernel profile (program_calls_*, "program call not
+            // direct" lines).
             if (inst.aux == generic_program_call && member < program_site_storage_.size()
                 && inst.z < program_site_storage_[member].size()
-                && (program_site_storage_[member][inst.z].state == 1U
-                    || (program_site_storage_[member][inst.z].state == 0U
-                        && program_site_storage_[member][inst.z].reserved == 1U))
-                && !members_[member].native.two_state
-                && !program_site_helper_runs_.contains({ member, inst.z })) {
+                && program_site_storage_[member][inst.z].state == 1U
+                && !members_[member].native.two_state) {
                 continue;
             }
             visit_operation([&](const auto& op) {

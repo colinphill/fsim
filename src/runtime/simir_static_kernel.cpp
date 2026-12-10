@@ -3066,6 +3066,13 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   << " program_calls_finished=" << (finished != profile_counts_.end()
                          ? finished->second : 0U)
                   << '\n';
+        for (const auto& [site, counts] : program_site_indirect_) {
+            std::cerr << "fsim-kernel: program call not direct member=" << site.first << " ("
+                      << (site.first < profile_names_.size() ? profile_names_[site.first]
+                                                             : std::string { })
+                      << ") call=" << site.second << " helper=" << counts.first
+                      << " bytecode=" << counts.second << '\n';
+        }
     }
     std::cerr << "fsim-kernel: activation_ms="
               << static_cast<double>(profile_activation_ns_) / 1e6
