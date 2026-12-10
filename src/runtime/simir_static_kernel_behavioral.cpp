@@ -90,7 +90,6 @@ template <typename T>
     }
 }
 
-/// An operation's type name without its namespaces, for verify messages.
 /// A halt that ends a program's activation and its invoking thread (a run-time
 /// check's, after its failure report); $exit ends threads of its own
 /// (behavioral_boundary) and keeps the thread path.
@@ -100,6 +99,7 @@ template <typename T>
     return halt != nullptr && !halt->program_exit;
 }
 
+/// An operation's type name without its namespaces, for verify messages.
 std::string operation_type_name(const Operation& operation)
 {
     return visit_operation([](const auto& op) {
@@ -3447,7 +3447,7 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
             return stop;
         }
     } else if (profile_) {
-        ++profile_generic_ops_[std::string { "invoke_general " } + site.refused];
+        ++profile_counts_[std::string { "invoke_general " } + site.refused];
     }
     // (This depth's vectors: collect_activation_results clears them.)
     auto& results = depth_vectors(activation_results_);
@@ -3608,6 +3608,16 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     site.callee = callee_index;
     site.lean = lean;
     site.refused = refused;
+    if (profile_) {
+        std::cerr << "fsim-kernel: lean site caller=" << member_index << " ("
+                  << (member_index < profile_names_.size() ? profile_names_[member_index]
+                                                           : std::string { })
+                  << ") pc=" << pc << " callee=" << callee_index << " lean=" << lean
+                  << " packed_in=" << site.packed_in.size()
+                  << " packed_out=" << site.packed_out.size()
+                  << " containers_in=" << site.containers_in.size()
+                  << " containers_out=" << site.containers_out.size() << '\n';
+    }
     const auto index = static_cast<std::uint32_t>(lean_sites_.size());
     lean_sites_.push_back(std::move(site));
     auto& sites = members_[member_index].lean_site_at;
@@ -3629,7 +3639,7 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
     if (callee.subprogram_active || subprogram_depth_ >= maximum_depth
         || !direct_activation(site.callee)) {
         if (profile_) {
-            ++profile_generic_ops_[callee.subprogram_active ? "invoke_general active"
+            ++profile_counts_[callee.subprogram_active ? "invoke_general active"
                     : subprogram_depth_ >= maximum_depth ? "invoke_general depth"
                     : callee.generic_mode ? "invoke_general generic_mode"
                     : callee.direct_activation != 1U ? "invoke_general not_direct"
@@ -3666,7 +3676,7 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
     for (std::size_t index = 0U; index < site.packed_in.size(); ++index) {
         if (!read_word(site.packed_in[index], registers, values[index], shadows[index])) {
             if (profile_) {
-                ++profile_generic_ops_["invoke_general actual_not_direct"];
+                ++profile_counts_["invoke_general actual_not_direct"];
             }
             return false;
         }
@@ -9388,6 +9398,10 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
             if (member.native.two_state) {
                 member.registers_known = false;
             }
+            if (profile_) {
+                note_bytecode_run(member_index,
+                    member.native.entry == nullptr ? "behavioral" : "behavioral_full");
+            }
             executed_steps_ = 0U;
             // The operation tier reads the time step and the arena through
             // sva_table_ as generated code does (bind_write_marks refreshes
@@ -9545,6 +9559,22 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
     // Its return (behavioral_boundary's ReturnSubprogram).
     subprogram_returned_ = true;
     return no_slot;
+}
+
+void Interpreter::Impl::StaticKernel::note_bytecode_run(const std::uint32_t member_index,
+    const char* path)
+{
+    // Named as the generic counts are (digits folded), with the reason the
+    // member has no native code.
+    std::string name = member_index < profile_names_.size() ? profile_names_[member_index]
+                                                            : std::string { };
+    std::erase_if(name, [](const char c) { return c >= '0' && c <= '9'; });
+    const auto& member = members_[member_index];
+    const char* why = member_index < not_compiled_reason_.size()
+            && not_compiled_reason_[member_index] != nullptr
+        ? not_compiled_reason_[member_index]
+        : member.native.lazy_template != no_slot ? "lazy" : "";
+    ++profile_counts_[std::string { "bytecode " } + path + " " + why + " " + name];
 }
 
 void Interpreter::Impl::StaticKernel::spill_resident_stack(

@@ -912,6 +912,7 @@ kernel.impl	lazy_pending_	P	kernel dynamic state (S5)
 kernel.impl	activation_actuals_	W	per-depth vectors cleared before every activation (run_activation_body)
 kernel.impl	activation_results_	W	per-depth vectors cleared before every use (collect_activation_results)
 kernel.impl	lazy_compiler_	W	background code cache: a restored kernel compiles its lazy templates afresh as they run again (request_lazy_templates)
+kernel.impl	generator_loaded_	W	whether this process's code generator compiled on the kernel thread (module loaded); a restored kernel starts its background compiler with a first batch again
 kernel.impl	lazy_threshold_	Cfg	kernel mode from the artifact or command line
 kernel.impl	executed_steps_	Prof	profile counters
 kernel.impl	native_helpers_	D	derived from the artifact or rebuilt after restore
@@ -1176,6 +1177,7 @@ kernel.impl	profile_cone_phase_	Prof	profile counters
 kernel.impl	profile_cones_	Prof	profile counters
 kernel.impl	profile_guards_	Prof	profile counters
 kernel.impl	profile_generic_ops_	Prof	profile counters
+kernel.impl	profile_counts_	Prof	profile counters
 kernel.impl	profile_runs_	Prof	profile counters
 kernel.impl	profile_compiled_runs_	Prof	profile counters
 kernel.impl	profile_partition_runs_	Prof	profile counters

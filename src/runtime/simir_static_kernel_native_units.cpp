@@ -415,8 +415,12 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
     }
     if (!lazy_compiler_) {
         // The first batch compiles here: the generator module (and LLVM)
-        // loads on this thread before the worker and its registry exist.
-        compile_lazy_templates();
+        // loads on this thread before the worker and its registry exist
+        // (unless this thread compiled already: generator_loaded_).
+        const bool loaded = generator_loaded_;
+        if (!loaded) {
+            compile_lazy_templates();
+        }
         lazy_compiler_ = std::make_unique<LazyCompiler>();
         // The worker owns copies of what it reads: the generator (shared),
         // the helper table, and each request's template (its body is a
@@ -465,7 +469,9 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
                 }
             } };
         LazyCompilerRegistry::instance().add(lazy_compiler_.get(), &stop_lazy_worker);
-        return;
+        if (!loaded) {
+            return;
+        }
     }
     {
         const std::scoped_lock lock { lazy_compiler_->mutex };
@@ -2234,6 +2240,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     std::vector<StaticKernelNativeEntry> entries = built;
     if (!eager.empty()) {
         const auto compiled = codegen.compile(eager, helpers);
+        generator_loaded_ = true;
         for (std::size_t at = 0U; at < compiled.size(); ++at) {
             entries[eager_of[at]] = compiled[at];
         }
@@ -2298,6 +2305,30 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         } else if (lazy_of[index] != no_slot) {
             units[unit].native->lazy_template = lazy_of[index];
             lazy_templates_[lazy_of[index]].units.push_back(units[unit].native);
+        }
+    }
+    // A program member specialized on constant arguments (REPLAN R7 S7) is
+    // made for its invocations' weight (add_program_specializations): its
+    // template is due now, compiled on the background compiler while the
+    // rest starts, instead of after its interpreted work
+    // (FSIM_STATIC_KERNEL_EARLY_PROGRAM_COPIES=0: by its work).
+    static const bool early_copies = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_EARLY_PROGRAM_COPIES");
+        return text == nullptr || std::string_view { text } != "0";
+    }();
+    if (early_copies && !ahead_of_time) {
+        std::vector<std::uint8_t> due(lazy_templates_.size(), 0U);
+        for (std::size_t unit = 0U; unit < units.size(); ++unit) {
+            const auto lazy = units[unit].native->lazy_template;
+            if (lazy != no_slot && lazy < due.size() && units[unit].member != no_slot
+                && members_[units[unit].member].program_specialization != no_slot
+                && due[lazy] == 0U) {
+                due[lazy] = 1U;
+                lazy_pending_.push_back(lazy);
+            }
+        }
+        if (!lazy_pending_.empty()) {
+            request_lazy_templates();
         }
     }
     // The writers of objects observed before the build report each write.

@@ -2243,6 +2243,8 @@ private:
     void run_compiled(std::uint32_t member, std::uint32_t start = 0U);
     void execute(CompiledBody& body, std::uint32_t member);
     void execute_body(CompiledBody& body, std::uint32_t member);
+    /// FSIM_PROFILE_KERNEL: a bytecode run of `member` (by path and reason).
+    void note_bytecode_run(std::uint32_t member, const char* path);
     /// build_partitions: forwards slot stores to later loads in a partition
     /// pass; returns the loads forwarded.
     [[nodiscard]] std::size_t forward_partition_stores(CompiledBody& program,
@@ -4977,6 +4979,10 @@ private:
         ~LazyCompiler();
     };
     std::unique_ptr<LazyCompiler> lazy_compiler_;
+    /// The generator compiled on the kernel's thread (its module and LLVM
+    /// are loaded): the background compiler may start without a first
+    /// batch here (request_lazy_templates).
+    bool generator_loaded_ { };
     std::uint32_t lazy_threshold_ { };
     /// Instructions the last execute_body run interpreted.
     std::size_t executed_steps_ { };
@@ -6348,6 +6354,9 @@ private:
     /// Guard group activations decided open and closed.
     std::array<std::uint64_t, 2> profile_guards_ { };
     std::map<std::string, std::uint64_t> profile_generic_ops_;
+    /// Other named FSIM_PROFILE_KERNEL counts ("fsim-kernel: count N key"):
+    /// bytecode runs, invocations on the general path.
+    std::map<std::string, std::uint64_t> profile_counts_;
     std::uint64_t profile_runs_[3] { };
     std::uint64_t profile_compiled_runs_ { };
     std::uint64_t profile_partition_runs_ { };

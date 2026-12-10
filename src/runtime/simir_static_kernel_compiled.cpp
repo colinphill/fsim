@@ -1451,8 +1451,14 @@ void Interpreter::Impl::StaticKernel::compile_members()
                                   << " d=" << inst.d << " x=" << inst.x
                                   << " y=" << inst.y << " z=" << inst.z
                                   << " off=" << inst.offset << " w=" << inst.width
-                                  << " imm=" << inst.imm_a << '/' << inst.imm_b
-                                  << '\n';
+                                  << " imm=" << inst.imm_a << '/' << inst.imm_b;
+                        // The operation it came from (mangled type name).
+                        if (inst.x < members_[index].operations().size()) {
+                            std::cerr << " operation=" << visit_operation(
+                                [](const auto& op) { return typeid(op).name(); },
+                                members_[index].operations()[inst.x]);
+                        }
+                        std::cerr << '\n';
                     }
                 }
             }

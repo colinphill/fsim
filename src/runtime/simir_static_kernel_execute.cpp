@@ -87,6 +87,9 @@ void Interpreter::Impl::StaticKernel::execute(
     CompiledBody& body, std::uint32_t member_index)
 {
     ++interpreted_bytecode_runs_;
+    if (profile_) {
+        note_bytecode_run(member_index, "execute");
+    }
     const InterpretingScope scope { *this, InterpretedCause::bytecode };
     if (members_[member_index].vhdl) {
         try {
