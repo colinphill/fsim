@@ -91,6 +91,15 @@ template <typename T>
 }
 
 /// An operation's type name without its namespaces, for verify messages.
+/// A halt that ends a program's activation and its invoking thread (a run-time
+/// check's, after its failure report); $exit ends threads of its own
+/// (behavioral_boundary) and keeps the thread path.
+[[nodiscard]] bool halt_ends_activation(const Operation& operation)
+{
+    const auto* halt = operation_get_if<Halt>(&operation);
+    return halt != nullptr && !halt->program_exit;
+}
+
 std::string operation_type_name(const Operation& operation)
 {
     return visit_operation([](const auto& op) {
@@ -3437,6 +3446,8 @@ bool Interpreter::Impl::StaticKernel::invoke_compiled(CompiledBody& body,
                 stop)) {
             return stop;
         }
+    } else if (profile_) {
+        ++profile_generic_ops_[std::string { "invoke_general " } + site.refused];
     }
     // (This depth's vectors: collect_activation_results clears them.)
     auto& results = depth_vectors(activation_results_);
@@ -3496,9 +3507,9 @@ const Interpreter::Impl::StaticKernel::LeanInvocation&
 Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_index,
     const std::uint32_t pc, const InvokeSubprogram& operation)
 {
-    const auto key = (std::uint64_t { member_index } << 32U) | pc;
-    if (const auto found = lean_site_of_.find(key); found != lean_site_of_.end()) {
-        return lean_sites_[found->second];
+    auto& at = members_[member_index].lean_site_at;
+    if (pc < at.size() && at[pc] != 0U) {
+        return lean_sites_[at[pc] - 1U];
     }
     LeanInvocation site;
     static const bool enabled = [] {
@@ -3522,33 +3533,55 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     // a narrow packed register pair of one width and kind (direct_word) or a
     // container both members hold natively; the rest of run_activation_body
     // is then the activation's bookkeeping.
-    bool lean = enabled && callee_index != no_slot && callee_index != member_index
-        && callee_index < members_.size() && operation.containers.empty()
-        && operation.signals.empty()
-        && (operation.callee >= subprogram_drives_.size()
-            || subprogram_drives_[operation.callee] == 0U)
-        && impl_.subprograms[operation.callee]
-        && impl_.subprograms[operation.callee]->windows.empty();
+    const char* refused = !enabled ? "disabled"
+        : callee_index == no_slot || callee_index >= members_.size() ? "no_member"
+        : callee_index == member_index ? "recursive"
+        : !operation.containers.empty() || !operation.signals.empty() ? "slots"
+        : operation.callee < subprogram_drives_.size()
+                && subprogram_drives_[operation.callee] != 0U
+            ? "driving"
+        : !impl_.subprograms[operation.callee]
+                || !impl_.subprograms[operation.callee]->windows.empty()
+            ? "windows"
+        : nullptr;
+    bool lean = refused == nullptr;
     if (lean) {
         const auto& callee = members_[callee_index];
         lean = callee.compiled.has_value() && callee.contextual_representatives.empty()
             && caller.compiled.has_value();
-        const auto narrow_pair = [&](const RegisterId from, const RegisterId to) {
-            const auto& a = *caller.compiled;
-            const auto& b = *callee.compiled;
-            return from < a.register_widths.size() && to < b.register_widths.size()
-                && a.register_widths[from] != 0U && a.register_widths[from] <= 64U
-                && a.register_widths[from] == b.register_widths[to]
-                && register_kind(caller, from) == register_kind(callee, to);
+        refused = lean ? nullptr : "compiled_or_contextual";
+        // As direct_word and store_direct_word read the two bodies.
+        const auto word_of = [&](const Member& from_member, const RegisterId from,
+                                 const Member& to_member, const RegisterId to)
+            -> std::optional<LeanWord> {
+            const auto& a = *from_member.compiled;
+            const auto& b = *to_member.compiled;
+            if (from >= a.register_widths.size() || to >= b.register_widths.size()
+                || a.register_widths[from] == 0U || a.register_widths[from] > 64U
+                || a.register_widths[from] != b.register_widths[to]
+                || register_kind(from_member, from) != register_kind(to_member, to)) {
+                return std::nullopt;
+            }
+            const auto shadow = [](const CompiledBody& body, const RegisterId reg) {
+                return body.shadow_base != 0U && reg < body.tracked.size()
+                        && body.tracked[reg] != 0U
+                    ? static_cast<std::uint32_t>(body.shadow_base + reg) : 0U;
+            };
+            return LeanWord { from, to, shadow(a, from), shadow(b, to), a.weak != 0U,
+                b.weak != 0U };
         };
         for (const auto& copy : operation.copies) {
             if (!lean) {
                 break;
             }
             if (copy.kind == SubprogramRegisterKind::packed) {
-                lean = narrow_pair(copy.caller, copy.callee);
-                (copy.out ? site.packed_out : site.packed_in)
-                    .emplace_back(copy.caller, copy.callee);
+                const auto word = copy.out ? word_of(callee, copy.callee, caller, copy.caller)
+                                           : word_of(caller, copy.caller, callee, copy.callee);
+                lean = word.has_value();
+                refused = lean ? nullptr : "packed_copy";
+                if (word) {
+                    (copy.out ? site.packed_out : site.packed_in).push_back(*word);
+                }
             } else if (copy.kind == SubprogramRegisterKind::container) {
                 const auto from = static_cast<ContainerRegisterId>(copy.caller);
                 const auto to = static_cast<ContainerRegisterId>(copy.callee);
@@ -3557,18 +3590,32 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
                     && !caller.dynamic_container(from) && !callee.dynamic_container(to)
                     && native_held_container(caller, from) != no_container
                     && native_held_container(callee, to) != no_container;
+                refused = lean ? nullptr : "container_copy";
                 (copy.out ? site.containers_out : site.containers_in).emplace_back(from, to);
             } else {
                 lean = false;
+                refused = "string_copy";
             }
         }
-        lean = lean && site.packed_in.size() <= 16U;
+        if (lean && site.packed_in.size() > 16U) {
+            lean = false;
+            refused = "many_actuals";
+        }
+        site.defaults = operation.callee < subprogram_container_defaults_.size()
+            && !subprogram_container_defaults_[operation.callee].empty();
+        site.strings = !callee.strings.empty();
     }
     site.callee = callee_index;
     site.lean = lean;
+    site.refused = refused;
     const auto index = static_cast<std::uint32_t>(lean_sites_.size());
     lean_sites_.push_back(std::move(site));
-    lean_site_of_.emplace(key, index);
+    auto& sites = members_[member_index].lean_site_at;
+    if (sites.size() <= pc) {
+        sites.resize(members_[member_index].operations().size() > pc
+                ? members_[member_index].operations().size() : pc + 1U, 0U);
+    }
+    sites[pc] = index + 1U;
     return lean_sites_[index];
 }
 
@@ -3581,18 +3628,46 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
     constexpr std::uint32_t maximum_depth { 2000U };
     if (callee.subprogram_active || subprogram_depth_ >= maximum_depth
         || !direct_activation(site.callee)) {
+        if (profile_) {
+            ++profile_generic_ops_[callee.subprogram_active ? "invoke_general active"
+                    : subprogram_depth_ >= maximum_depth ? "invoke_general depth"
+                    : callee.generic_mode ? "invoke_general generic_mode"
+                    : callee.direct_activation != 1U ? "invoke_general not_direct"
+                    : "invoke_general mode"];
+        }
         return false;
     }
     auto& caller = members_[member_index];
     auto& to = *callee.compiled;
+    // A register's word as `word.to` holds it (direct_word): its shadow word
+    // when tracked, weak masks only where the body keeps them; false when
+    // the receiving register cannot hold its unknown or weak elements.
+    const auto read_word = [](const LeanWord& word, const Word* from_registers,
+                               Word& value, Word& shadow) {
+        value = from_registers[word.from];
+        shadow = word.from_shadow != 0U ? from_registers[word.from_shadow] : Word { };
+        if (!word.from_weak) {
+            shadow.b = 0U;
+        }
+        return !(((shadow.a | shadow.b) != 0U && word.to_shadow == 0U)
+            || (shadow.b != 0U && !word.to_weak));
+    };
+    const auto write_word = [](const LeanWord& word, Word* to_registers, const Word value,
+                                const Word shadow) {
+        to_registers[word.to] = value;
+        if (word.to_shadow != 0U) {
+            to_registers[word.to_shadow] = { shadow.a, word.to_weak ? shadow.b : 0U };
+        }
+    };
     // The actuals, read before anything changes: each a direct word, or the
     // general path runs the activation.
-    std::array<CompiledWord, 16> words;
+    std::array<Word, 16> values;
+    std::array<Word, 16> shadows;
     for (std::size_t index = 0U; index < site.packed_in.size(); ++index) {
-        const auto [from_reg, to_reg] = site.packed_in[index];
-        words[index] = direct_word(body, registers, from_reg, register_kind(caller, from_reg), to,
-            to_reg, register_kind(callee, to_reg));
-        if (!words[index].direct) {
+        if (!read_word(site.packed_in[index], registers, values[index], shadows[index])) {
+            if (profile_) {
+                ++profile_generic_ops_["invoke_general actual_not_direct"];
+            }
             return false;
         }
     }
@@ -3626,17 +3701,23 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
         random_states_[site.callee] = random_states_[member_index];
         callee.subprogram_active = true;
         callee.generic_mode = false;
-        callee.bound_containers.clear();
-        reset_program_containers(callee, operation.callee);
-        for (auto& value : callee.strings) {
-            value = KernelString { };
+        if (!callee.bound_containers.empty()) {
+            callee.bound_containers.clear();
+        }
+        if (site.defaults) {
+            reset_program_containers(callee, operation.callee);
+        }
+        if (site.strings) {
+            for (auto& value : callee.strings) {
+                value = KernelString { };
+            }
         }
         for (const auto [from, to_reg] : site.containers_in) {
             store_container_result(callee, to_reg, { }, native_held_container(caller, from));
         }
+        auto* const callee_registers = to.registers.data();
         for (std::size_t index = 0U; index < site.packed_in.size(); ++index) {
-            store_direct_word(to, to.registers.data(), site.packed_in[index].second,
-                words[index]);
+            write_word(site.packed_in[index], callee_registers, values[index], shadows[index]);
         }
         subprogram_returned_ = false;
         const auto thread = run_program_direct(site.callee);
@@ -3663,19 +3744,17 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             collect_activation_results(site.callee, member_index, inst.x, operation, results,
                 &body);
         } else {
-            for (const auto [to_reg, from_reg] : site.packed_out) {
-                const auto word = direct_word(to, to.registers.data(), from_reg,
-                    register_kind(callee, from_reg), body, to_reg,
-                    register_kind(caller, to_reg));
-                if (word.direct) {
-                    store_direct_word(body, registers, to_reg, word);
-                    stop = stop
-                        || (two_state_code && (word.value.b != 0U || word.shadow.a != 0U));
+            for (const auto& word : site.packed_out) {
+                Word value;
+                Word shadow;
+                if (read_word(word, callee_registers, value, shadow)) {
+                    write_word(word, registers, value, shadow);
+                    stop = stop || (two_state_code && (value.b != 0U || shadow.a != 0U));
                 } else {
-                    caller.registers[to_reg] = register_operand(to, to.registers.data(),
-                        site.callee, 0U, from_reg);
+                    caller.registers[word.to] = register_operand(to, callee_registers,
+                        site.callee, 0U, word.from);
                     stop = generic_store_result(body, registers, inst, member_index,
-                               std::optional<RegisterId> { to_reg }, two_state_code)
+                               std::optional<RegisterId> { word.to }, two_state_code)
                         || stop;
                 }
             }
@@ -9347,22 +9426,58 @@ bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t memb
             const char* text = std::getenv("FSIM_STATIC_KERNEL_DIRECT_ACTIVATIONS");
             return text == nullptr || std::string_view { text } != "0";
         }();
-        bool direct = enabled && member.vhdl && member.subprogram != no_slot
-            && member.compiled && member.contextual_representatives.empty()
-            && !member.thread_contexts && member.compiled->call_stack_base == 0U
-            && member.compiled->frame_stack_base == 0U;
+        // A SystemVerilog function runs in the invoking process too (IEEE
+        // 1800-2023 13.4: it executes in zero time, in its caller's thread):
+        // one whose compiled code takes no generic operation (whose
+        // reference operations may consult the running thread) runs
+        // directly as a VHDL program's does.
+        const char* why = !enabled ? "disabled"
+            : member.subprogram == no_slot || !member.compiled ? "kind"
+            : !member.vhdl
+                && std::ranges::any_of(member.compiled->code,
+                    [](const KInst& inst) { return inst.op == KOp::generic; })
+            ? "sv_generic"
+            : !member.contextual_representatives.empty() ? "contextual"
+            : member.thread_contexts ? "thread_contexts"
+            // (A call stack is the activation's own: it starts empty and is
+            // empty again at the return; run_program_direct.)
+            : member.compiled->frame_stack_base != 0U ? "frame_stack"
+            : nullptr;
+        bool direct = why == nullptr;
         if (direct) {
             const auto& operations = member.operations();
             for (const auto& inst : member.compiled->code) {
-                if (inst.op == KOp::call || inst.op == KOp::ret || inst.op == KOp::step
-                    || inst.op == KOp::frame_push || inst.op == KOp::frame_pop
+                if (inst.op == KOp::step || inst.op == KOp::frame_push
+                    || inst.op == KOp::frame_pop
                     || (inst.op == KOp::suspend
                         && (inst.x >= operations.size()
-                            || !operation_holds<ReturnSubprogram>(operations[inst.x])))) {
+                            || !(operation_holds<ReturnSubprogram>(operations[inst.x])
+                                || halt_ends_activation(operations[inst.x]))))) {
                     direct = false;
+                    why = inst.op == KOp::step ? "step"
+                        : inst.op == KOp::suspend ? "suspend" : "frame";
+                    if (profile_ && inst.x < operations.size()) {
+                        std::cerr << "fsim-kernel: indirect activation member=" << member_index
+                                  << " (" << (member_index < profile_names_.size()
+                                                 ? profile_names_[member_index] : std::string { })
+                                  << ") " << why << " at operation " << inst.x << " ("
+                                  << operation_type_name(operations[inst.x]) << ")\n";
+                    }
                     break;
                 }
             }
+        }
+        if (!direct && profile_) {
+            std::cerr << "fsim-kernel: indirect activation member=" << member_index << " ("
+                      << (member_index < profile_names_.size() ? profile_names_[member_index]
+                                                               : std::string { })
+                      << ") reason=" << why << " vhdl=" << member.vhdl
+                      << " program=" << (member.subprogram != no_slot)
+                      << " compiled=" << member.compiled.has_value()
+                      << " not_compiled=" << (member_index < not_compiled_reason_.size()
+                                                     && not_compiled_reason_[member_index]
+                                                 ? not_compiled_reason_[member_index] : "")
+                      << '\n';
         }
         member.direct_activation = direct ? 1U : 2U;
     }
@@ -9376,11 +9491,19 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
     const std::uint32_t member_index)
 {
     auto& member = members_[member_index];
+    auto& body = *member.compiled;
+    if (body.call_stack_base != 0U) {
+        // The activation's calls start on an empty stack (a thread that ran
+        // the body last keeps its return targets: run_behavioral_compiled).
+        spill_resident_stack(member_index);
+        body.registers[body.call_stack_base] = { };
+    }
     run_behavioral_code(member_index, 0U);
     if (scratch().pending_deopt) {
         // The activation continues on the reference evaluator, on a thread
         // from the deoptimizing operation (as run_behavioral_compiled hands
-        // it to run_thread_body).
+        // it to run_thread_body), with the return targets of the calls it
+        // is in.
         const auto deopt = *scratch().pending_deopt;
         scratch().pending_deopt.reset();
         ++interpreted_deopts_;
@@ -9388,14 +9511,31 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
             ++profile_deopts_;
         }
         sync_behavioral_registers(member_index, deopt.executed ? deopt.keep : no_slot);
+        std::vector<InstructionIndex> call_stack;
+        if (body.call_stack_base != 0U) {
+            const auto depth = body.registers[body.call_stack_base].a;
+            for (std::uint64_t entry = 0U; entry < depth; ++entry) {
+                call_stack.push_back(
+                    static_cast<InstructionIndex>(body.call_entries.entries[entry]));
+            }
+            body.registers[body.call_stack_base] = { };
+        }
         member.generic_mode = true;
         const auto thread = spawn_thread(member_index,
             deopt.executed ? deopt.resume + 1U : deopt.resume, no_slot, no_slot);
+        threads_[thread].call_stack = std::move(call_stack);
         threads_[thread].entered = true;
         run_thread(thread);
         return thread;
     }
     behavioral_boundary_helper_ = nullptr;
+    if (behavioral_suspended_ && *behavioral_suspended_ < member.operations().size()
+        && halt_ends_activation(member.operations()[*behavioral_suspended_])) {
+        // A halt ends the activation as on its thread (behavioral_boundary):
+        // nothing returns (subprogram_returned_ stays false) and the
+        // invoking thread ends (SubprogramHalted).
+        return no_slot;
+    }
     if (!behavioral_suspended_
         || *behavioral_suspended_ >= member.operations().size()
         || !operation_holds<ReturnSubprogram>(member.operations()[*behavioral_suspended_])) {

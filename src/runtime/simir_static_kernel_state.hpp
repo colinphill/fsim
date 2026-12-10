@@ -833,6 +833,9 @@ private:
         /// A program member whose activations may run without a thread
         /// (direct_activation): 0 not decided yet, 1 yes, 2 no.
         std::uint8_t direct_activation { };
+        /// By operation: the invocation's lean_sites_ index plus one (0 not
+        /// planned yet; lean_invocation).
+        std::vector<std::uint32_t> lean_site_at;
         /// A contextual program's member (REPLAN R3 step 4): its signal
         /// slots, each named in its operations by a representative design
         /// signal (contextual_representatives[k], the actual of one
@@ -1851,18 +1854,34 @@ private:
     /// planned at its first run. Packed copies are (caller, callee) register
     /// pairs, container copies (caller, callee) registers the kernel holds
     /// natively on both sides.
+    /// A packed copy's registers in the two register files: the value word,
+    /// and the shadow word (shadow_base + register) of a tracked register
+    /// (0: untracked), whether that body keeps weak masks (direct_word's
+    /// inputs, fixed once both are compiled).
+    struct LeanWord {
+        RegisterId from { };
+        RegisterId to { };
+        std::uint32_t from_shadow { };
+        std::uint32_t to_shadow { };
+        bool from_weak { };
+        bool to_weak { };
+    };
     struct LeanInvocation {
         std::uint32_t callee { static_kernel_detail::no_slot };
         bool lean { };
-        std::vector<std::pair<RegisterId, RegisterId>> packed_in;
-        std::vector<std::pair<RegisterId, RegisterId>> packed_out;
+        /// Why not (FSIM_PROFILE_KERNEL).
+        const char* refused { };
+        /// The program has container defaults / string registers to reset.
+        bool defaults { };
+        bool strings { };
+        /// In: caller -> callee; out: callee -> caller (`from` -> `to`).
+        std::vector<LeanWord> packed_in;
+        std::vector<LeanWord> packed_out;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_in;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_out;
     };
-    /// By (invoking member << 32 | its operation): the site's index in
-    /// lean_sites_ (a deque: a site stays in place while the activation it
-    /// runs plans nested ones).
-    std::unordered_map<std::uint64_t, std::uint32_t> lean_site_of_;
+    /// The planned sites (a deque: a site stays in place while the
+    /// activation it runs plans nested ones; Member::lean_site_at).
     std::deque<LeanInvocation> lean_sites_;
     [[nodiscard]] const LeanInvocation& lean_invocation(std::uint32_t member,
         std::uint32_t pc, const InvokeSubprogram& operation);

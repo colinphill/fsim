@@ -1228,7 +1228,6 @@ kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue again
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
 kernel.impl	program_specializations_	D	static: the plan's program copies specialized on constant arguments (R7 S7), their constants and copied-in registers
 kernel.impl	specialized_callees_	D	static: the plan's invocation sites that activate a program copy (R7 S7)
-kernel.impl	lean_site_of_	D	derived: invocation sites planned at their first run from the plan (R7 S5b lean invocations); a restored kernel plans them again
 kernel.impl	lean_sites_	D	derived: the planned lean invocation sites (R7 S5b), from the plan and static member structure
 kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)
 kernel.impl	driving_members_	D	static: the member of each driving program per invoking process, from the plan (REPLAN R3 step 4d)
@@ -1330,6 +1329,7 @@ kernel.member	retired_partition	D	plan structure: set when a member leaves its p
 kernel.member	subprogram	D	static member structure from the artifact (the shared program it runs)
 kernel.member	program_specialization	D	static member structure from the plan (the program copy's specialization, R7 S7)
 kernel.member	direct_activation	D	decided at the first activation from static member structure and run-time modes (R7 S5b); a restored kernel decides it again
+kernel.member	lean_site_at	D	derived: by operation, the lean invocation site planned at its first run (R7 S5b); a restored kernel plans them again
 kernel.member	subprogram_active	W	set on entry to an activation and restored on every exit, a suspension included (Activation::restore): false at rest
 kernel.member	contextual_representatives	D	static member structure from the artifact (contextual_member: a contextual program's representative actuals, REPLAN R3)
 kernel.member	read_slots	D	static member structure from the artifact (contextual_member)
