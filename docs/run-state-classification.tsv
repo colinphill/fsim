@@ -1228,7 +1228,7 @@ kernel.impl	nettype_pending_	S	empty or false at every save point: the save audi
 kernel.impl	nettype_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue against a parallel batch
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
-kernel.impl	program_specializations_	D	static: the plan's program copies specialized on constant arguments (R7 S7), their constants and copied-in registers
+kernel.impl	program_specializations_	D	static: the plan's program copies specialized on constant arguments (R7 S7), their constants and copied-in registers, and the sites' packed actuals (R7 S5)
 kernel.impl	specialized_callees_	D	static: the plan's invocation sites that activate a program copy (R7 S7)
 kernel.impl	lean_sites_	D	derived: the planned lean invocation sites (R7 S5b), from the plan and static member structure
 kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)

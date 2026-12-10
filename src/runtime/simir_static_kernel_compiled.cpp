@@ -1218,6 +1218,13 @@ void Interpreter::Impl::StaticKernel::compile_members()
             restored_by_process.emplace(entry.process, &entry);
         }
     }
+    // Program copies first: their packed in formals change their invoking
+    // members' operations, specialized and compiled below (REPLAN R7 S5).
+    std::vector<std::uint8_t> early_specialized;
+    std::vector<std::uint32_t> early_size;
+    if (specialize) {
+        apply_packed_actuals(early_specialized, early_size);
+    }
     for (std::uint32_t index = 0U; index < members_.size(); ++index) {
         if (!compile_once && members_[index].kind == StaticKernelMemberKind::once) {
             not_compiled_reason_[index] = "once";
@@ -1294,7 +1301,11 @@ void Interpreter::Impl::StaticKernel::compile_members()
         if (specialize && members_[index].vhdl) {
             const auto specialize_start = std::chrono::steady_clock::now();
             auto& member = members_[index];
-            const auto original_size = static_cast<std::uint32_t>(member.operations().size());
+            const bool early = index < early_specialized.size()
+                && early_specialized[index] != 0U;
+            const auto original_size = early
+                ? early_size[index]
+                : static_cast<std::uint32_t>(member.operations().size());
             // (A specialized program's member shares its invoking
             // process's id and is specialized here every time.)
             const bool program_copy = member.program_specialization != no_slot;
@@ -1326,7 +1337,8 @@ void Interpreter::Impl::StaticKernel::compile_members()
                     member.body_begin = original_size;
                 }
             } else {
-                specialized = specialize_member(index);
+                specialized = early ? early_specialized[index] == 2U
+                                    : specialize_member(index);
             }
             specialized_here = specialized;
             if (specialized) {
@@ -1445,6 +1457,45 @@ void Interpreter::Impl::StaticKernel::compile_members()
                     std::cerr << "fsim-kernel-dump: " << profile_names_[index]
                               << " kind=" << static_cast<int>(members_[index].kind)
                               << '\n';
+                    // Its operations, with the fields packed actuals read.
+                    const auto& listed = members_[index].operations();
+                    for (std::size_t at = 0U; at < listed.size(); ++at) {
+                        std::cerr << "  simir " << at << ' ';
+                        visit_operation([&](const auto& op) {
+                            using T = std::decay_t<decltype(op)>;
+                            std::cerr << typeid(op).name();
+                            if constexpr (std::is_same_v<T, VhdlShaped>) {
+                                std::cerr << " shaped=" << static_cast<int>(op.operation)
+                                          << " target=" << op.target << " source=" << op.source
+                                          << " value=" << op.value << " width=" << op.width
+                                          << " operands=";
+                                for (const auto reg : op.operands) {
+                                    std::cerr << reg << ',';
+                                }
+                                std::cerr << " directions=";
+                                for (const auto direction : op.directions) {
+                                    std::cerr << int(direction) << ',';
+                                }
+                            } else if constexpr (std::is_same_v<T, LoadConstant>) {
+                                std::cerr << " destination=" << op.destination
+                                          << " value=" << op.value.to_msb_string();
+                            } else if constexpr (std::is_same_v<T, CopyRegister>) {
+                                std::cerr << " destination=" << op.destination
+                                          << " source=" << op.source;
+                            } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+                                std::cerr << " destination=" << op.destination
+                                          << " source=" << op.source;
+                            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                                std::cerr << " callee=" << op.callee << " copies=";
+                                for (const auto& copy : op.copies) {
+                                    std::cerr << int(copy.kind) << (copy.out ? "o" : "i")
+                                              << copy.caller << ">" << copy.callee << "w"
+                                              << copy.width << ',';
+                                }
+                            }
+                        }, listed[at]);
+                        std::cerr << '\n';
+                    }
                     for (const auto& inst : members_[index].compiled->code) {
                         std::cerr << "  op=" << static_cast<int>(inst.op)
                                   << " sub=" << static_cast<int>(inst.sub)

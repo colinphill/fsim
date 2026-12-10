@@ -632,6 +632,17 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             || operation == BinaryOperator::bit_xor
             || operation == BinaryOperator::vhdl_match_equal;
     };
+    // A shared program's nine-valued formals copied in hold the actual's
+    // value, 'U' and weak elements included (IEEE 1076-2008 4.2.2.2), as an
+    // exact Logic9 load does.
+    if (member.vhdl && member.subprogram != no_slot
+        && member.subprogram < subprogram_interface_widths_.size()) {
+        for (const auto& [copied, width] : subprogram_interface_widths_[member.subprogram]) {
+            if (width != 0U && narrow(copied) && logic9_register(copied)) {
+                tracked[copied] = 1U;
+            }
+        }
+    }
     // Registers that may hold 'U' or a weak element ('H', 'L', 'W', '-'):
     // exact Logic9 loads, constants with either, reference-evaluated
     // results, and moves, shifts or logic of tracked values.

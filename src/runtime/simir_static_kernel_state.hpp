@@ -1685,7 +1685,36 @@ private:
         /// (an argument passed to be written, as a function result's
         /// default), which two-state code does not write.
         std::vector<RegisterId> unread;
+        /// REPLAN R7 S5 packed actuals: a container in copy of one of its
+        /// sites whose actual the invoking operations build in the site's
+        /// block from a packed register (a create of constant bounds, a
+        /// from_packed of that register, copies of the container).
+        struct PackedActual {
+            std::uint32_t caller { };
+            std::uint32_t at { };
+            ContainerRegisterId actual { };
+            ContainerRegisterId formal { };
+            RegisterId value { };
+            /// The actual's width in bits (its elements' whole width, which
+            /// every operation writing `value` writes).
+            std::uint32_t width { };
+            /// The operations that build the actual, and their containers.
+            std::vector<std::uint32_t> builds;
+            std::vector<ContainerRegisterId> containers;
+        };
+        std::vector<PackedActual> packed_actuals;
+        /// Its sites (every one needs a packed actual for a formal to be
+        /// passed packed: apply_packed_actuals).
+        std::size_t sites { };
     };
+    /// REPLAN R7 S5: specializes the program copies before the members are
+    /// compiled, and passes packed the in formals a copy only reads whole
+    /// (one to_packed): their sites' invocations copy the packed register the
+    /// actual was built from, whose building operations go when nothing
+    /// else reads them. Per member: 0 not done, else 1 + specialized, and
+    /// the operation count before specialization.
+    void apply_packed_actuals(std::vector<std::uint8_t>& done,
+        std::vector<std::uint32_t>& original_size);
     std::vector<ProgramSpecialization> program_specializations_;
     /// The specialized member an invocation activates: by (invoking member
     /// << 32 | the invocation's operation before specialization).

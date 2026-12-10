@@ -3389,9 +3389,14 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
             counts.emplace_back(count, key);
         }
         std::ranges::sort(counts, std::greater<> { });
-        for (std::size_t rank = 0U; rank < counts.size() && rank < 40U; ++rank) {
-            std::cerr << "fsim-kernel: count " << counts[rank].first << ' '
-                      << counts[rank].second << '\n';
+        // The 40 most frequent bytecode runs (one key per member name), every
+        // other count.
+        std::size_t bytecode = 0U;
+        for (const auto& [count, key] : counts) {
+            if (key.starts_with("bytecode ") && ++bytecode > 40U) {
+                continue;
+            }
+            std::cerr << "fsim-kernel: count " << count << ' ' << key << '\n';
         }
     }
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> groups;
