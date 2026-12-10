@@ -711,14 +711,14 @@ process.cold	interpreter_operations	Prof	profile counters
 process.cold	dynamic_call_stack	P	process cold state
 process.cold	hosted_tier	Cfg	program binding from the artifact
 process.cold	hosted_tier_list	Cfg	program binding from the artifact
-process.cold	invoked_program	S	the subprogram program a suspended process continues in (gate BF P1): null at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
+process.cold	invoked_program	P+ids	the subprogram program a process suspended inside an invocation continues in (gate BF P1): saved as 1 + its Impl::subprograms id (cold_io)
 process.cold	hosted_tier_body	Cfg	program binding from the artifact
 process.cold	hosted_tier_size	Cfg	program binding from the artifact
-process.cold	subprogram_activations	S	the invoking activations of a process suspended inside an invoked subprogram program (gate BF P1): empty at every save point, the save audit (audit_processes) refuses with FSIM-SAVE-0011 when it is not
-process.cold	signal_bindings	S	the signals the slots of the contextual programs a suspended process runs denote (REPLAN R3): empty at every save point, since invoked_program is null there (the save audit refuses with FSIM-SAVE-0011 when it is not)
-process.cold	signal_binding_base	S	the running contextual program's first binding (REPLAN R3): 0 at every save point, as signal_bindings
-process.cold	container_bindings	S	the container objects the container slots of the contextual programs a suspended process runs denote (REPLAN R4): empty at every save point, since invoked_program is null there (the save audit refuses with FSIM-SAVE-0011 when it is not)
-process.cold	container_binding_base	S	the running contextual program's first container binding (REPLAN R4): 0 at every save point, as container_bindings
+process.cold	subprogram_activations	P+ids	the invoking activations of a process suspended inside invoked subprogram programs (gate BF P1), innermost last: frame (frame table), program id, pc, binding bases, callable frames (cold_io)
+process.cold	signal_bindings	P	the signals the slots of the contextual programs a suspended process runs denote (REPLAN R3): saved by id (cold_io)
+process.cold	signal_binding_base	P	the running contextual program's first binding (REPLAN R3): saved (cold_io)
+process.cold	container_bindings	P	the container objects the container slots of the contextual programs a suspended process runs denote (REPLAN R4): saved by id (cold_io)
+process.cold	container_binding_base	P	the running program's first container binding (REPLAN R4): saved (cold_io)
 process.dynamic_wait	waiting_process	P	dynamic wait registration
 process.dynamic_wait	process_waiters	P	dynamic wait registration
 process.dynamic_wait	dynamic_sensitivity	P	dynamic wait registration

@@ -38,17 +38,11 @@
 
 namespace fsim::runtime::simir {
 
-// A process frame's saved state: its registers. A frame with window
-// registers (REPLAN R4 static link) is an invoked program's, and a process
-// with a live activation is never saved (FSIM_RS_IDLE subprogram_activations
-// below), so no saved frame has a window binding.
+// A process frame's saved registers. The window binding of an invoked
+// program's frame (REPLAN R4 static link) names other frames and a program:
+// shared_io writes it beside these (frame_windows_io).
 inline auto archive_fields(run_state::Impl::ProcessFrame& frame)
 {
-    if (frame.windowed != nullptr || !frame.windows.empty()) {
-        throw std::logic_error {
-            "a SimIR frame with window registers is saved"
-        };
-    }
     return std::tie(frame.registers, frame.string_registers,
         frame.container_registers, frame.vital_memories);
 }
@@ -73,7 +67,43 @@ struct Tables {
     SharedTable<CallableFrame> contexts;
     /// Load: the frame table entry took over an existing process frame.
     std::vector<bool> frame_adopted;
+    /// The shared subprogram programs (Impl::subprograms) by address: a
+    /// suspended process's invoked program and its activations' programs,
+    /// and a frame's window binding, are saved as 1 + the program's id (0:
+    /// none, the process's own program).
+    std::unordered_map<const ProcessProgramOverlay*, std::uint64_t> programs;
+    const Impl* impl { };
 };
+
+/// 1 + the id of a shared subprogram program, 0 for none.
+[[nodiscard]] std::uint64_t program_index(const Tables& tables,
+    const ProcessProgramOverlay* program)
+{
+    if (program == nullptr) {
+        return 0U;
+    }
+    const auto found = tables.programs.find(program);
+    if (found == tables.programs.end()) {
+        throw std::logic_error {
+            "a saved SimIR activation runs a program that is not a shared "
+            "subprogram program"
+        };
+    }
+    return found->second;
+}
+
+[[nodiscard]] const ProcessProgramOverlay* program_at(
+    RunStateArchive& ar, const Tables& tables, const std::uint64_t index)
+{
+    if (index == 0U) {
+        return nullptr;
+    }
+    if (index > tables.impl->subprograms.size()) {
+        ar.fail("subprogram program index out of range");
+        return nullptr;
+    }
+    return tables.impl->subprograms[static_cast<std::size_t>(index - 1U)].get();
+}
 
 [[nodiscard]] std::string chunk_name(const std::size_t chunk)
 {
@@ -109,6 +139,14 @@ void discover(Impl& impl, Tables& tables)
         }
         static_cast<void>(tables.frames.index_of(state->frame));
         auto& cold = state->cold();
+        // The frames the invoking activations set aside, which an invoked
+        // program's window binding may name.
+        for (auto& activation : cold.subprogram_activations) {
+            static_cast<void>(tables.frames.index_of(activation.frame));
+            for (auto& frame : activation.callable_frames) {
+                discover_context(tables, frame.escaping_context);
+            }
+        }
         for (auto& frame : cold.callable_frames) {
             discover_context(tables, frame.escaping_context);
         }
@@ -154,11 +192,53 @@ void shared_io(RunStateArchive& ar, Impl& impl, Tables& tables,
         }
         tables.frame_adopted.assign(static_cast<std::size_t>(frames), false);
     }
+    // A frame's position by address, for the window bindings.
+    std::unordered_map<const ProcessFrame*, std::uint64_t> frame_positions;
+    if (ar.saving()) {
+        for (std::size_t index = 0U; index < tables.frames.objects().size(); ++index) {
+            frame_positions.emplace(tables.frames.objects()[index].get(), index + 1U);
+        }
+    }
     for (auto& frame : tables.frames.objects()) {
         if (!ar.ok()) {
             return;
         }
         ar.io(*frame);
+        // The window binding (REPLAN R4 static link): the program and, per
+        // window, the frame (an invoking activation's, in this table) and
+        // register it denotes.
+        std::uint64_t windowed = ar.saving() ? program_index(tables, frame->windowed) : 0U;
+        ar.io(windowed);
+        const auto windows = ar.count(frame->windows.size());
+        if (ar.loading()) {
+            frame->windowed = program_at(ar, tables, windowed);
+            frame->windows.assign(static_cast<std::size_t>(windows), { });
+        }
+        for (auto& window : frame->windows) {
+            if (!ar.ok()) {
+                return;
+            }
+            std::uint64_t target = 0U;
+            if (ar.saving()) {
+                const auto found = frame_positions.find(window.frame);
+                if (found == frame_positions.end()) {
+                    throw std::logic_error {
+                        "a saved SimIR window names a frame the process does not hold"
+                    };
+                }
+                target = found->second;
+            }
+            ar.io(target);
+            ar.io(window.reg);
+            if (ar.loading()) {
+                if (target == 0U || target > tables.frames.objects().size()) {
+                    ar.fail("window frame index out of range");
+                    return;
+                }
+                window.frame = tables.frames.objects()[
+                    static_cast<std::size_t>(target - 1U)].get();
+            }
+        }
     }
     const auto contexts = ar.count(tables.contexts.objects().size());
     if (ar.loading()) {
@@ -286,6 +366,57 @@ void cold_io(RunStateArchive& ar, Impl::ProcessColdState& cold, Tables& tables)
     FSIM_RS_IO("process.cold", waiting_for_children, ar, cold);
     FSIM_RS_IO("process.cold", waiting_fork_group, ar, cold);
     FSIM_RS_IO("process.cold", dynamic_call_stack, ar, cold);
+    // A process suspended inside subprogram programs it invoked (a VHDL
+    // procedure's wait, IEEE 1076-2008 10.2; gate BF P1): the program it
+    // continues in, its invoking activations, innermost last, and the
+    // bindings of their slots (IEEE 1076-2019 20.7: the whole state).
+    FSIM_RS_CUSTOM("process.cold", invoked_program);
+    std::uint64_t invoked = ar.saving() ? program_index(tables, cold.invoked_program) : 0U;
+    ar.io(invoked);
+    if (ar.loading()) {
+        cold.invoked_program = program_at(ar, tables, invoked);
+    }
+    FSIM_RS_CUSTOM("process.cold", subprogram_activations);
+    const auto activations = ar.count(cold.subprogram_activations.size());
+    if (ar.loading()) {
+        cold.subprogram_activations.clear();
+        cold.subprogram_activations.resize(static_cast<std::size_t>(activations));
+    }
+    for (auto& activation : cold.subprogram_activations) {
+        if (!ar.ok()) {
+            return;
+        }
+        std::uint64_t frame = ar.saving() ? tables.frames.index_of(activation.frame) : 0U;
+        ar.io(frame);
+        std::uint64_t program = ar.saving() ? program_index(tables, activation.program) : 0U;
+        ar.io(program);
+        ar.io(activation.pc);
+        ar.io(activation.signal_binding_base);
+        ar.io(activation.container_binding_base);
+        const auto contexts = ar.count(activation.callable_frames.size());
+        if (ar.loading()) {
+            activation.frame = tables.frames.at(frame);
+            if (!activation.frame) {
+                ar.fail("subprogram activation without a frame");
+                return;
+            }
+            activation.program = program_at(ar, tables, program);
+            activation.callable_frames.clear();
+            activation.callable_frames.resize(static_cast<std::size_t>(contexts));
+        }
+        for (auto& context : activation.callable_frames) {
+            if (!ar.ok()) {
+                return;
+            }
+            callable_io(ar, context, tables);
+        }
+        ar.io(activation.callable_frame_storage_bytes);
+        ar.io(activation.call_depth);
+    }
+    FSIM_RS_IO("process.cold", signal_bindings, ar, cold);
+    FSIM_RS_IO("process.cold", signal_binding_base, ar, cold);
+    FSIM_RS_IO("process.cold", container_bindings, ar, cold);
+    FSIM_RS_IO("process.cold", container_binding_base, ar, cold);
 }
 
 void state_io(RunStateArchive& ar, ProcessState& state, Tables& tables)
@@ -550,30 +681,8 @@ void audit_processes(const Impl& impl, const Findings& findings)
         if (state == nullptr || state->halted || state->killed) {
             continue;
         }
-        // A process suspended inside a subprogram program it invoked (a
-        // VHDL procedure's wait: IEEE 1076-2008 10.2; gate BF P1) continues
-        // in the invoked program, which the image does not name yet: the
-        // save is refused rather than resuming the process elsewhere. The
-        // reference interpreter runs it (no alternate executor).
-        // The signals a contextual program's slots denote (REPLAN R3) live
-        // only while it runs.
-        FSIM_RS_IDLE("process.cold", subprogram_activations);
-        FSIM_RS_IDLE("process.cold", invoked_program);
-        FSIM_RS_IDLE("process.cold", signal_bindings);
-        FSIM_RS_IDLE("process.cold", signal_binding_base);
-        FSIM_RS_IDLE("process.cold", container_bindings);
-        FSIM_RS_IDLE("process.cold", container_binding_base);
-        if (!state->cold().subprogram_activations.empty()
-            || state->cold().invoked_program != nullptr
-            || !state->cold().signal_bindings.empty()
-            || state->cold().signal_binding_base != 0U
-            || !state->cold().container_bindings.empty()
-            || state->cold().container_binding_base != 0U) {
-            findings.add("FSIM-SAVE-0011: process " + std::to_string(id)
-                + " is suspended inside an invoked subprogram program, which "
-                  "the run-state image does not describe");
-            return;
-        }
+        // A process suspended inside a subprogram program it invoked (gate
+        // BF P1) is saved with its activations (cold_io).
         if (!state->executor) {
             continue;
         }
@@ -602,9 +711,19 @@ void audit_processes(const Impl& impl, const Findings& findings)
     }
 }
 
+void index_programs(Impl& impl, Tables& tables)
+{
+    tables.impl = &impl;
+    tables.programs.reserve(impl.subprograms.size());
+    for (std::size_t id = 0U; id < impl.subprograms.size(); ++id) {
+        tables.programs.emplace(impl.subprograms[id].get(), id + 1U);
+    }
+}
+
 bool save_processes(Impl& impl, RunStateImage& image, std::vector<std::string>& errors)
 {
     Tables tables;
+    index_programs(impl, tables);
     discover(impl, tables);
     std::uint64_t count = impl.processes.size();
     bool ok = save_section(image, "host.processes.shared", process_version,
@@ -625,6 +744,7 @@ bool restore_processes(
     Impl& impl, const RunStateImage& image, std::vector<std::string>& errors)
 {
     Tables tables;
+    index_programs(impl, tables);
     std::uint64_t count { };
     if (!load_section(image, "host.processes.shared", process_version,
             [&](RunStateArchive& ar) { shared_io(ar, impl, tables, count); }, errors)) {

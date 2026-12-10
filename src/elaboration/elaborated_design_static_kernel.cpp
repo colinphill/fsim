@@ -1265,6 +1265,68 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             returning_programs[id] = returns(returns, id) ? 1U : 0U;
         }
     }
+    // The shared programs a port association's conversion function or type
+    // conversion (IEEE 1076-2019 6.5.7.1) may invoke in the kernel: it
+    // returns to the conversion in the same pass (returning_programs) and
+    // neither it nor a program it invokes reads or writes a signal, so the
+    // conversion's result is a function of its source's value alone, as the
+    // inline conversion's is (static_kernel_conversion_operation; the
+    // kernel's pass refreshes only the mirrors its own body reads,
+    // StaticKernel::run_resolver).
+    std::vector<std::uint8_t> conversion_programs(subprograms_.size(), 0U);
+    {
+        // 0 unvisited, 1 being checked (recursion: refused), 2 pure, 3 not.
+        std::vector<std::uint8_t> state(subprograms_.size(), 0U);
+        const auto pure = [&](const auto& self, const SubprogramId id) -> bool {
+            if (id >= state.size() || state[id] == 1U) {
+                return false;
+            }
+            if (state[id] != 0U) {
+                return state[id] == 2U;
+            }
+            state[id] = 1U;
+            bool ok = returning_programs[id] != 0U;
+            const auto& operations = subprograms_[id].operations;
+            for (std::size_t at = 0U; at < operations.size() && ok; ++at) {
+                Operation scratch;
+                const auto& operation = operations.expanded_ref(at, scratch);
+                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+                    ok = invoke->signals.empty() && invoke->containers.empty()
+                        && self(self, invoke->callee);
+                } else {
+                    // No signal operation at all: a conversion's callee reads
+                    // no signal (and a contextual program's slots, REPLAN R3,
+                    // have no signal id to test).
+                    ok = !visit_operation([](const auto& value) {
+                             using T = std::decay_t<decltype(value)>;
+                             return operation_group_contains_v<T,
+                                 SignalOperationGroup>;
+                         }, operation)
+                        && (operation_holds<ReturnSubprogram>(operation)
+                            || static_kernel_conversion_operation(
+                                operation, std::span<const SignalId> { }));
+                }
+            }
+            state[id] = ok ? 2U : 3U;
+            return ok;
+        };
+        for (SubprogramId id = 0U; id < conversion_programs.size(); ++id) {
+            conversion_programs[id] = pure(pure, id) ? 1U : 0U;
+        }
+    }
+    // An operation of a conversion program: static_kernel_conversion_operation,
+    // or an invocation of a conversion_programs program with no signal or
+    // container slots.
+    const auto conversion_operation = [&](const Operation& operation,
+                                          std::span<const SignalId> sources,
+                                          const std::optional<SignalId> target) {
+        if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            return invoke->signals.empty() && invoke->containers.empty()
+                && invoke->callee < conversion_programs.size()
+                && conversion_programs[invoke->callee] != 0U;
+        }
+        return static_kernel_conversion_operation(operation, sources, target);
+    };
     const auto delta_invocation = [&](const Operation& operation) {
         const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
         return invoke != nullptr && invoke->signals.empty() && invoke->containers.empty()
@@ -3663,9 +3725,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         Operation scratch;
         for (std::size_t op = 0U; op < operations.size(); ++op) {
             // A conversion function's history queries stay on the host.
-            if (!static_kernel_conversion_operation(
+            if (!conversion_operation(
                     operations.expanded_ref(op, scratch),
-                    std::span<const SignalId> { &source, 1U })
+                    std::span<const SignalId> { &source, 1U }, std::nullopt)
                 || operation_holds<SignalEvent>(operations.expanded_ref(op, scratch))
                 || operation_holds<SignalActive>(operations.expanded_ref(op, scratch))) {
                 return false;
@@ -3911,7 +3973,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         Operation expanded_scratch;
         for (std::size_t op = 0U; op < operations.size() && pure; ++op) {
             const auto& operation = operations.expanded_ref(op, expanded_scratch);
-            pure = static_kernel_conversion_operation(
+            pure = conversion_operation(
                 operation, resolver->sources, target);
             // S'STABLE and S'QUIET read the history of a source, which the
             // kernel keeps when the source qualifies (history_blocker).

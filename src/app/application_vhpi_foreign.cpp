@@ -17589,12 +17589,11 @@ private:
             (void)activation_value(object);
             const auto identity = frame_identity(*object.activation);
             // The frame-local table has no write access: a local of a
-            // function is read through it only.
-            // (A shared subprogram program's frame takes no deposit yet:
-            // gate BF P1.)
+            // function is read through it only. A shared subprogram
+            // program's frame (gate BF P1) holds the local in its own
+            // registers: a deposit names that program (local_frame_program).
             if (!object.local || !identity || identity->newer != 0U
-                || object.local_in_frame_table
-                || identity->program.subprogram) {
+                || object.local_in_frame_table) {
                 return std::nullopt;
             }
             return object.local;
@@ -17658,18 +17657,38 @@ private:
         (void)activation_value(*root);
         const auto identity = frame_identity(*root->activation);
         if (!root->local || !identity || identity->newer == 0U
-            || root->local_in_frame_table || identity->program.subprogram) {
+            || root->local_in_frame_table) {
             return std::nullopt;
         }
         return std::pair { *root->local, identity->newer };
     }
 
+    // The program whose registers hold the debug local variable_local or
+    // outer_activation_local found for `object`: the shared subprogram
+    // program of the running call's frame (gate BF P1), or the process's
+    // own program (the default).
+    [[nodiscard]] runtime::simir::DebugFrameProgram local_frame_program(
+        const Object& object) const
+    {
+        const Object* root = &object;
+        while ((root->kind == vhpiIndexedNameK || root->kind == vhpiSelectedNameK
+                   || root->kind == vhpiSliceNameK)
+            && root->parent != nullptr) {
+            root = root->parent;
+        }
+        return root->activation != nullptr && root->local
+            ? root->local_program
+            : runtime::simir::DebugFrameProgram { };
+    }
+
     [[nodiscard]] std::optional<PackedLogic4> read_local(
         const std::pair<runtime::simir::ProcessId, std::size_t>& local,
-        const std::size_t newer = 0U) const
+        const std::size_t newer = 0U,
+        const runtime::simir::DebugFrameProgram& program = { }) const
     {
         try {
-            return simulation_.read_process_local(local.first, local.second, newer);
+            return simulation_.read_process_local(local.first, local.second,
+                newer, program);
         } catch (const std::exception&) {
             return std::nullopt;
         }
@@ -18973,6 +18992,17 @@ private:
             error(vhpiError, object->full_name + " cannot be updated");
             return 1;
         }
+        // The program whose registers hold the local: a deposit reaches a
+        // shared subprogram program's frame (gate BF P1); a force or
+        // release of a local applies to the process's own registers only.
+        const auto local_program = local
+            ? local_frame_program(*object)
+            : runtime::simir::DebugFrameProgram { };
+        if (local && local_program.subprogram
+            && (force_local || mode == vhpiRelease)) {
+            error(vhpiError, object->full_name + " cannot be updated");
+            return 1;
+        }
         if (local && mode == vhpiRelease) {
             try {
                 const auto bits = width_of(*object->type);
@@ -19037,7 +19067,7 @@ private:
             : pending_updates_.end();
         PackedLogic4 whole;
         if (local) {
-            auto current = read_local(*local, newer);
+            auto current = read_local(*local, newer, local_program);
             if (!current) {
                 error(vhpiError, object->full_name + " has no value yet");
                 return 1;
@@ -19072,8 +19102,8 @@ private:
                         bits == 0U ? whole.width() : bits);
                     local_force_event(*object, *local, false);
                 } else {
-                    simulation_.write_process_local(
-                        local->first, local->second, whole, newer);
+                    simulation_.write_process_local(local->first,
+                        local->second, whole, newer, local_program);
                 }
             } catch (const std::exception& failure) {
                 error(vhpiError, object->full_name + " cannot be updated: "
