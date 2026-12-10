@@ -1394,6 +1394,14 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
             // specialized body: its first operation (the call of the
             // original body) jumps there. (It still starts at operation 0.)
             member.operations()[0] = Jump { size };
+            // The original operations no activation reaches go too (their
+            // unknown defaults would keep the copy's code four-state), all
+            // but the return the specialized body ends at.
+            for (std::uint32_t index = 1U; index < size; ++index) {
+                if (index != stop) {
+                    member.operations()[index] = Jump { stop };
+                }
+            }
             return true;
         }
         member.body_begin = size;

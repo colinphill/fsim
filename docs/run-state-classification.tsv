@@ -1222,6 +1222,8 @@ kernel.impl	nettype_pending_	S	empty or false at every save point: the save audi
 kernel.impl	nettype_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue against a parallel batch
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
+kernel.impl	program_specializations_	D	static: the plan's program copies specialized on constant arguments (R7 S7), their constants and copied-in registers
+kernel.impl	specialized_callees_	D	static: the plan's invocation sites that activate a program copy (R7 S7)
 kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)
 kernel.impl	driving_members_	D	static: the member of each driving program per invoking process, from the plan (REPLAN R3 step 4d)
 kernel.impl	subprogram_projected_slots_	D	static: the slots each program makes later transactions on, from the plan (REPLAN R3 step 4d-2)
@@ -1320,6 +1322,8 @@ kernel.member	debug_defined	W	debugger scratch of the member being stepped
 kernel.member	debug_defined_pc	W	debugger scratch of the member being stepped
 kernel.member	retired_partition	D	plan structure: set when a member leaves its partition, rebuilt with the plan
 kernel.member	subprogram	D	static member structure from the artifact (the shared program it runs)
+kernel.member	program_specialization	D	static member structure from the plan (the program copy's specialization, R7 S7)
+kernel.member	direct_activation	D	decided at the first activation from static member structure and run-time modes (R7 S5b); a restored kernel decides it again
 kernel.member	subprogram_active	W	set on entry to an activation and restored on every exit, a suspension included (Activation::restore): false at rest
 kernel.member	contextual_representatives	D	static member structure from the artifact (contextual_member: a contextual program's representative actuals, REPLAN R3)
 kernel.member	read_slots	D	static member structure from the artifact (contextual_member)

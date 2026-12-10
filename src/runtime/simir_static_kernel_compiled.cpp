@@ -16,6 +16,7 @@
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/sva_storage.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9186,6 +9187,45 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         // Entry and resume points are the thread's (above); the 'U' and weak
         // tracking is the VHDL member's.
         track_unknowns(body, member_index);
+        // A program copy specialized on constant arguments (R7 S7) starts
+        // with what its in copies wrote: those registers an operation reads
+        // are checked before two-state code runs; the others' marks, and
+        // those left from an earlier activation in registers no in copy
+        // writes, are cleared (run_behavioral_code, registers_known).
+        if (member.program_specialization < program_specializations_.size()) {
+            auto& specialization = program_specializations_[member.program_specialization];
+            // 1: read by an operation, 2: written by one (and not read).
+            std::vector<std::uint8_t> use(body.registers.size(), 0U);
+            std::vector<RegisterId> reads;
+            std::optional<RegisterId> write;
+            for (const auto& operation : member.operations()) {
+                reads.clear();
+                write.reset();
+                operation_registers(operation, reads, write);
+                for (const auto reg : reads) {
+                    if (reg < use.size()) {
+                        use[reg] = 1U;
+                    }
+                }
+                if (write && *write < use.size() && use[*write] == 0U) {
+                    use[*write] = 2U;
+                }
+            }
+            body.live_at_entry.assign((body.registers.size() + 63U) / 64U, 0U);
+            specialization.unread.clear();
+            for (const auto reg : specialization.copied_in) {
+                if (reg >= use.size()) {
+                    continue;
+                }
+                if (use[reg] == 1U) {
+                    body.live_at_entry[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
+                } else if (use[reg] == 2U) {
+                    // (One no operation touches keeps what its in copy
+                    // wrote, for its out copy.)
+                    specialization.unread.push_back(reg);
+                }
+            }
+        }
         std::ranges::sort(body.return_targets);
         body.return_targets.erase(std::unique(body.return_targets.begin(),
                                       body.return_targets.end()),
@@ -9561,6 +9601,13 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
     // IEEE.NUMERIC_STD functions output 0, 1 or X from integer operands
     // (TO_01's XMAP is itself a Logic9 operand).
     bool weak = weak_sources_;
+    // Kernel-plan trace: the first source found.
+    std::string reason = weak ? "a foreign, Tcl or debugger client" : "";
+    const auto noted = [&](const auto& describe) {
+        if (weak && reason.empty()) {
+            reason = describe();
+        }
+    };
     for (const auto& slot : slots_) {
         const auto rows = slot.planes == 4U ? 4U : 0U;
         for (std::uint32_t word = 0U; word < slot.words && !weak && rows != 0U;
@@ -9572,6 +9619,7 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
             const auto p3 = planes[3U * slot.words + word];
             weak = (p3 | (p2 & (p1 | p0))) != 0U;
         }
+        noted([&] { return std::string { "a Logic9 slot's value" }; });
     }
     const auto signal_count = impl_.signals.size();
     for (std::size_t id = 0U; id < signal_count && !weak; ++id) {
@@ -9585,6 +9633,10 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                         || record.strength.one != StrengthRank::strong;
                 });
         }
+        noted([&] {
+            return "signal " + std::to_string(id)
+                + "'s initial value, a driver's value or strength";
+        });
     }
     const auto container_weak = [](const auto& self, const ContainerValue& value) -> bool {
         return std::ranges::any_of(value.elements,
@@ -9594,6 +9646,7 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
     };
     for (std::size_t id = 0U; id < impl_.container_objects.size() && !weak; ++id) {
         weak = container_weak(container_weak, impl_.container_objects[id].initial_value);
+        noted([&] { return "container object " + std::to_string(id) + "'s initial value"; });
     }
     std::vector<RegisterId> reads;
     std::optional<RegisterId> written;
@@ -9638,6 +9691,9 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                 || std::is_same_v<T, DynamicInsert>
                 || std::is_same_v<T, DynamicPartInsert>
                 || std::is_same_v<T, ReadSignal>
+                // A value the signal held ('LAST_VALUE, as rising_edge
+                // reads it): its sources are scanned.
+                || std::is_same_v<T, SignalLastValue>
                 || std::is_same_v<T, ReadContainerObject>
                 || std::is_same_v<T, ContainerRead>
                 || std::is_same_v<T, ContainerElementRead>
@@ -9660,6 +9716,11 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                 || std::is_same_v<T, DynamicExtract>
                 || std::is_same_v<T, DynamicPartSelect>) {
                 derived = logic9(o.source);
+            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                // A shared program's results (gate BF P1): its member's
+                // operations are scanned below.
+                derived = o.callee < subprogram_members_.size()
+                    && subprogram_members_[o.callee] != no_slot;
             }
         }, operation);
         weak = weak || !derived;
@@ -9676,6 +9737,15 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
         Operation scratch;
         for (std::size_t op = 0U; op < operations.size() && !weak; ++op) {
             scan_operation(operations.expanded_ref(op, scratch), logic9);
+            noted([&] {
+                return "process " + std::string { program.name() } + " operation "
+                    + std::to_string(op) + " ("
+                    + visit_operation([](const auto& o) {
+                          return std::string { unsupported_operation_reason<
+                              std::decay_t<decltype(o)>>() };
+                      }, operations.expanded_ref(op, scratch))
+                    + ")";
+            });
         }
     }
     // ... and the kernel's members, whose programs the kernel took over
@@ -9688,10 +9758,24 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
         const auto& operations = member.operations();
         for (std::size_t op = 0U; op < operations.size() && !weak; ++op) {
             scan_operation(operations[op], logic9);
+            noted([&] {
+                return "member " + std::to_string(&member - members_.data()) + " ("
+                    + std::string { impl_.processes.program_view(member.process).name() }
+                    + ") operation " + std::to_string(op) + " ("
+                    + visit_operation([](const auto& o) {
+                          return std::string { unsupported_operation_reason<
+                              std::decay_t<decltype(o)>>() };
+                      }, operations[op])
+                    + ")";
+            });
         }
         if (weak) {
             break;
         }
+    }
+    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+        support::trace(support::TraceChannel::kernel_plan,
+            weak ? "weak elements possible: " + reason : std::string { "weak elements: none" });
     }
     weak_possible_ = weak;
     return weak;

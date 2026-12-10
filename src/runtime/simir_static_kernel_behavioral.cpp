@@ -30,6 +30,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <bit>
 #include <map>
 #include <sstream>
 #include <string>
@@ -2646,7 +2647,11 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
         return text == nullptr || std::string_view { text } != "0";
     }();
     const auto count = subprogram_members_.size();
-    if (!enabled || count == 0U) {
+    // A run with execution points (the debugger, --foreign-probes) keeps
+    // every statement, call and frame: specialize_member drops DebugPoint
+    // and CallableFramePush/Pop operations (as a process member, every one
+    // a thread there, is never specialized).
+    if (!enabled || count == 0U || debug_points_) {
         return;
     }
     // A program that loops (a backward edge: something to unroll), never
@@ -2808,6 +2813,7 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
             const auto& callee = members_[subprogram_members_[invoke->callee]];
             std::vector<std::pair<RegisterId, PackedLogic4>> constants;
             std::vector<RegisterId> outs;
+            std::vector<RegisterId> ins;
             bool clean = true;
             for (const auto& copy : invoke->copies) {
                 if (copy.kind != SubprogramRegisterKind::packed) {
@@ -2817,6 +2823,7 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     outs.push_back(copy.callee);
                     continue;
                 }
+                ins.push_back(copy.callee);
                 if (std::ranges::any_of(constants, [&](const auto& known) {
                         return known.first == copy.callee;
                     })) {
@@ -2856,6 +2863,13 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                 if (reg < callee.registers.size()) {
                     group.specialization.live_at_stop[reg / 64U]
                         |= std::uint64_t { 1 } << (reg % 64U);
+                }
+            }
+            for (const auto reg : ins) {
+                if (reg < callee.registers.size()
+                    && std::ranges::find(group.specialization.copied_in, reg)
+                        == group.specialization.copied_in.end()) {
+                    group.specialization.copied_in.push_back(reg);
                 }
             }
             group.sites.push_back((std::uint64_t { index } << 32U) | at);
@@ -9001,10 +9015,59 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
     if (member.native.entry == nullptr && member.native.lazy_template != no_slot) {
         note_lazy_run(member.native.lazy_template);
     }
+    // Two-state code (a program copy specialized on constant arguments, R7
+    // S7) runs while the registers hold known values: those an activation
+    // reads first (its arguments, live_at_entry) checked now, the others'
+    // marks cleared by registers_known after a run of the full code (not
+    // before: the invocation reads that run's results).
+    bool full = false;
+    if (member.native.entry != nullptr && member.native.two_state) {
+        if (!member.registers_known && !member.two_state_off) {
+            member.registers_known = registers_known(body);
+        }
+        const auto inputs_known = [&] {
+            for (std::size_t word = 0U; word < body.live_at_entry.size(); ++word) {
+                for (auto bits = body.live_at_entry[word]; bits != 0U; bits &= bits - 1U) {
+                    const auto reg = word * 64U
+                        + static_cast<std::size_t>(std::countr_zero(bits));
+                    if (reg >= body.registers.size() || body.registers[reg].b != 0U) {
+                        return false;
+                    }
+                    if (body.shadow_base != 0U && reg < body.tracked.size()
+                        && body.tracked[reg] != 0U
+                        && (body.registers[body.shadow_base + reg].a != 0U
+                            || body.registers[body.shadow_base + reg].b != 0U)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        full = !member.registers_known || member.two_state_off || !inputs_known();
+        if (!full && member.program_specialization < program_specializations_.size()) {
+            for (const auto reg : program_specializations_[member.program_specialization].unread) {
+                body.registers[reg].b = 0U;
+                if (body.shadow_base != 0U && reg < body.tracked.size()
+                    && body.tracked[reg] != 0U) {
+                    body.registers[body.shadow_base + reg] = { };
+                }
+            }
+        }
+        if (full) {
+            member.registers_known = false;
+            if (member.native.full_entry == nullptr) {
+                compile_full_template(member.native.full_template);
+            }
+        }
+    }
     try {
-        if (member.native.entry != nullptr) {
-            run_native(member.native, body, member_index);
+        if (member.native.entry != nullptr
+            && (!full || member.native.full_entry != nullptr)) {
+            run_native(member.native, body, member_index, full, 0U);
         } else {
+            if (member.native.two_state) {
+                member.registers_known = false;
+            }
             executed_steps_ = 0U;
             // The operation tier reads the time step and the arena through
             // sva_table_ as generated code does (bind_write_marks refreshes

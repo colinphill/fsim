@@ -1672,6 +1672,16 @@ private:
         std::uint32_t stop { };
         std::vector<std::pair<RegisterId, PackedLogic4>> constants;
         std::vector<std::uint64_t> live_at_stop;
+        /// The registers its packed in copies write (an activation's only
+        /// writes into its register file: container defaults are its
+        /// containers'), constant arguments included.
+        std::vector<RegisterId> copied_in;
+        /// Those of them the copy writes and no operation reads (its
+        /// compiled body reads the others first, live_at_entry): a
+        /// two-state run clears the X and 'U' marks the in copy left in them
+        /// (an argument passed to be written, as a function result's
+        /// default), which two-state code does not write.
+        std::vector<RegisterId> unread;
     };
     std::vector<ProgramSpecialization> program_specializations_;
     /// The specialized member an invocation activates: by (invoking member

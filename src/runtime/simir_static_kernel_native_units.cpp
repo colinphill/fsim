@@ -1180,7 +1180,9 @@ void Interpreter::Impl::StaticKernel::finish_native(NativeUnit& unit,
         return;
     }
     if (continued) {
-        members_[member].registers_known = registers_known(body);
+        // (A behavioral body, a program copy, is checked when it next runs:
+        // its invocation reads the results first.)
+        members_[member].registers_known = !behavioral && registers_known(body);
     }
     if (behavioral && status == 3U && frame.status == 0U) {
         behavioral_suspended_ = frame.reserved;
@@ -1193,7 +1195,10 @@ void Interpreter::Impl::StaticKernel::finish_native(NativeUnit& unit,
             std::rethrow_exception(error);
         }
         fail(frame.member, members_[frame.member].body_begin,
-            "static kernel native code failed");
+            "static kernel native code failed (status " + std::to_string(status)
+                + ", frame status " + std::to_string(frame.status) + ", at "
+                + std::to_string(frame.reserved) + (two_state ? ", two-state" : "")
+                + (continued ? ", continued in the full code" : "") + ")");
     }
 }
 
@@ -1864,9 +1869,20 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     // cheaper warm tier.
     std::vector<std::uint8_t> template_partition(templates_.size(), 0U);
     std::vector<std::uint8_t> template_vhdl(templates_.size(), 0U);
+    // Templates whose every unit is a program member specialized on
+    // constant arguments (R7 S7): 1 such, 2 another unit seen.
+    std::vector<std::uint8_t> template_copy(templates_.size(), 0U);
     for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
         ++template_units[template_of_unit[unit]];
         template_vhdl[template_of_unit[unit]] |= units[unit].vhdl ? 1U : 0U;
+        {
+            const auto member = units[unit].member;
+            const bool copy = unit >= partitions_.size() && unit < fused_begin
+                && member != no_slot && member < members_.size()
+                && members_[member].program_specialization != no_slot;
+            auto& kind = template_copy[template_of_unit[unit]];
+            kind = copy && kind != 2U ? 1U : 2U;
+        }
         if (unit < partitions_.size() || unit >= fused_begin) {
             template_partition[template_of_unit[unit]] = 1U;
         }
@@ -2040,7 +2056,11 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                         // their masks in two-state code).
                         && templates_[index]->weak == 0U)
                     || (two_state_sv && template_vhdl[index] == 0U))
-                && templates_[index]->resume_entries.empty()
+                // A specialized program copy (R7 S7) resumes only at its
+                // start, each activation with its arguments in place
+                // (run_behavioral_code checks they are known).
+                && (templates_[index]->resume_entries.empty()
+                    || template_copy[index] == 1U)
                 && !unknown_constant(*templates_[index])
                 && (size < 64U || template_units[index] * run_size >= two_state_min_weight) });
     }

@@ -5489,14 +5489,25 @@ public:
         } else if (body_.resume_entries.empty()) {
             builder_.CreateBr(blocks_[std::min(body_.entry, size)]);
         } else {
-            // A behavioral thread resumes at the instruction in `reserved`.
+            // A behavioral thread resumes at the instruction in `reserved`,
+            // and its full code also where its two-state code stopped (a
+            // program copy, R7 S7).
             auto* start = builder_.CreateLoad(i32_, frame_field(44U), "resume");
             auto* targets = builder_.CreateSwitch(start, failure_block_,
-                static_cast<unsigned>(body_.resume_entries.size()));
+                static_cast<unsigned>(body_.resume_entries.size() + continuations.size()));
+            std::unordered_set<std::uint32_t> cases;
+            const auto add_case = [&](const std::uint32_t resume) {
+                if (cases.insert(resume).second) {
+                    targets->addCase(llvm::ConstantInt::get(
+                                         llvm::cast<llvm::IntegerType>(i32_), resume),
+                        blocks_[std::min(resume, size)]);
+                }
+            };
             for (const auto resume : body_.resume_entries) {
-                targets->addCase(llvm::ConstantInt::get(
-                                     llvm::cast<llvm::IntegerType>(i32_), resume),
-                    blocks_[std::min(resume, size)]);
+                add_case(resume);
+            }
+            for (const auto resume : continuations) {
+                add_case(resume);
             }
         }
         for (std::uint32_t at = 0U; at < size; ++at) {
@@ -6073,7 +6084,7 @@ private:
         for (std::uint32_t reg = 0U; reg < count; ++reg) {
             if (test(written, reg) && !test(live_in, reg) && !test(pinned, reg)
                 && reg < body_.register_widths.size()
-                && body_.register_widths[reg] <= 64U && !tracked(reg)
+                && body_.register_widths[reg] <= 64U && (two_state_ || !tracked(reg))
                 && (body_.shadow_base == 0U || reg < body_.shadow_base)) {
                 // Placeholder; emit() creates the slot.
                 local_[reg] = registers_;
@@ -23590,8 +23601,18 @@ private:
                 const char* text = std::getenv("FSIM_STATIC_KERNEL_VHDL_LOCALS");
                 return text != nullptr && std::string_view { text } == "1";
             }();
+            // Two-state code keeps no 'U' marks, so its tracked registers
+            // may be locals too (FSIM_STATIC_KERNEL_TWO_STATE_LOCALS=1). Off
+            // by default: on rs mixed P1+b0 (-O3) its compilation keeps
+            // 55-65 MB more at peak with no measured run-time gain (R7 S7c).
+            static const bool two_state_locals = [] {
+                const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE_LOCALS");
+                return text != nullptr && std::string_view { text } == "1";
+            }();
             FunctionEmitter emitter(*module, *function, *templates[index].body,
-                vhdl_locals || !templates[index].vhdl, tier == 2U,
+                vhdl_locals || !templates[index].vhdl
+                    || (two_state_locals && templates[index].two_state),
+                tier == 2U,
                 templates[index].vhdl,
                 templates[index].two_state,
                 templates[index].resume_points, templates[index].vhdl,
@@ -23983,7 +24004,8 @@ private:
         identity += LLVM_VERSION_STRING ";";
         identity += host;
         for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
-                 "FSIM_STATIC_KERNEL_VHDL_LOCALS", "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
+                 "FSIM_STATIC_KERNEL_VHDL_LOCALS", "FSIM_STATIC_KERNEL_TWO_STATE_LOCALS",
+                 "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
                  "FSIM_STATIC_KERNEL_OPT_MIN_SIZE", "FSIM_STATIC_KERNEL_OPT_FULL",
                  "FSIM_STATIC_KERNEL_OPT_LEVEL",
                  "FSIM_STATIC_KERNEL_CODEGEN_LEVEL", "FSIM_STATIC_KERNEL_NO_FAST_ISEL",
