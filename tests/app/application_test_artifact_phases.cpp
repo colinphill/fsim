@@ -41,7 +41,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     const ScopedCurrentDirectory source_root { directory / "work" };
     static_assert(app::kRuntimeStateSchema == 150);
     static_assert(app::kSemanticStateSchema == 9);
-    static_assert(app::kDesignIrStateSchema == 29);
+    static_assert(app::kDesignIrStateSchema == 30);
     static_assert(app::kCompiledHirBundleSchema == 15);
     static_assert(app::kSystemVerilogConstraintHirStateSchema == 56);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
@@ -592,7 +592,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 28; required schema 29")
+                       "found schema 29; required schema 30")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -607,7 +607,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 29")
+                       "found schema 3; required schema 30")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -946,9 +946,9 @@ end architecture;
                 && process.compatibility_profile
                 == "fsim-synopsys-ieee-compat-v2";
         }));
-    assert(!coverage_checkpoint->vhdl_hir.units().empty());
+    assert(!coverage_checkpoint->vhdl_hir.get().units().empty());
     assert(std::ranges::any_of(
-        coverage_checkpoint->vhdl_hir.units(), [](const auto& unit) {
+        coverage_checkpoint->vhdl_hir.get().units(), [](const auto& unit) {
             return std::ranges::any_of(
                 unit.psl_directives, [](const auto& directive) {
                     return directive.label == "artifact_clock";
@@ -956,7 +956,7 @@ end architecture;
         }));
     diagnostic::Engine vhdl_hir_codec_diagnostics;
     const auto vhdl_hir_bytes = app::serialize_vhdl_hir_state(
-        coverage_checkpoint->vhdl_hir, coverage_checkpoint->semantics,
+        coverage_checkpoint->vhdl_hir.get(), coverage_checkpoint->semantics,
         vhdl_hir_codec_diagnostics);
     assert(vhdl_hir_bytes && !vhdl_hir_codec_diagnostics.has_error());
     auto restored_vhdl_hir = app::deserialize_vhdl_hir_state(
@@ -964,11 +964,11 @@ end architecture;
         vhdl_hir_codec_diagnostics);
     assert(restored_vhdl_hir && !vhdl_hir_codec_diagnostics.has_error());
     assert(restored_vhdl_hir->units().size()
-        == coverage_checkpoint->vhdl_hir.units().size());
+        == coverage_checkpoint->vhdl_hir.get().units().size());
     assert(restored_vhdl_hir->declarations().size()
-        == coverage_checkpoint->vhdl_hir.declarations().size());
+        == coverage_checkpoint->vhdl_hir.get().declarations().size());
     assert(restored_vhdl_hir->processes().size()
-        == coverage_checkpoint->vhdl_hir.processes().size());
+        == coverage_checkpoint->vhdl_hir.get().processes().size());
     const auto repeated_vhdl_hir = app::serialize_vhdl_hir_state(
         *restored_vhdl_hir, coverage_checkpoint->semantics,
         vhdl_hir_codec_diagnostics);
@@ -976,7 +976,7 @@ end architecture;
 
     // Exercise the schema-8 provenance fields independently of whatever the
     // frontend happens to infer for this broader artifact fixture.
-    auto vhdl_hir_with_builtin_identities = coverage_checkpoint->vhdl_hir;
+    auto vhdl_hir_with_builtin_identities = coverage_checkpoint->vhdl_hir.get();
     assert(!vhdl_hir_with_builtin_identities.types().empty());
     assert(!vhdl_hir_with_builtin_identities.expressions().empty());
     constexpr auto builtin_type_identity
@@ -1023,7 +1023,7 @@ end architecture;
         semantic::vhdl::BuiltinTypeIdentity::std_standard_time_vector
     };
     for (const auto identity : standard_array_builtin_type_identities) {
-        auto candidate_hir = coverage_checkpoint->vhdl_hir;
+        auto candidate_hir = coverage_checkpoint->vhdl_hir.get();
         candidate_hir.mutable_types().front().base.builtin_type = identity;
         diagnostic::Engine identity_diagnostics;
         const auto identity_bytes = app::serialize_vhdl_hir_state(
@@ -1761,7 +1761,7 @@ end architecture;
                 == expected.package_dependencies);
         }
         assert(std::ranges::any_of(
-            built->vhdl_hir.units(), [](const auto& unit) {
+            built->vhdl_hir.get().units(), [](const auto& unit) {
                 return std::ranges::any_of(
                     unit.psl_directives, [](const auto& directive) {
                         return directive.label == "artifact_clock";
@@ -1794,7 +1794,7 @@ end architecture;
         semantic::CompiledDesign nonportable_compiled_design {
             *nonportable_semantics,
             built->systemverilog_hir,
-            built->vhdl_hir };
+            built->vhdl_hir.get() };
         assert(nonportable_compiled_design.valid());
         diagnostic::Engine nonportable_bundle_diagnostics;
         assert(!app::serialize_compiled_hir_bundle(

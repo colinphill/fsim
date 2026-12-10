@@ -22,12 +22,14 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -182,6 +184,78 @@ struct VerilogScopeProvenance {
     std::string compatibility_profile;
 };
 
+/// The design's VHDL HIR. A simulation from a trusted design artifact
+/// decodes it on first use (REPLAN C2: cr_fc's is 144 MB, and an ordinary run
+/// reads none of it: the DesignIR's VhdlRunFacts answer what every run
+/// asks); everything else holds it decoded. get() decodes at most once, from
+/// any thread.
+class LazyVhdlHir {
+public:
+    /// Decodes the HIR; called once, on first use. It does not return on
+    /// failure (the payload's checksum was verified when the design loaded).
+    using Loader = std::function<semantic::vhdl::Hir()>;
+
+    LazyVhdlHir() : state_(std::make_unique<State>()) { }
+    // NOLINTNEXTLINE(google-explicit-constructor): a decoded HIR.
+    LazyVhdlHir(semantic::vhdl::Hir hir) : LazyVhdlHir()
+    {
+        state_->hir = std::move(hir);
+    }
+    [[nodiscard]] static LazyVhdlHir deferred(Loader loader)
+    {
+        LazyVhdlHir lazy;
+        lazy.state_->loader = std::move(loader);
+        return lazy;
+    }
+    LazyVhdlHir(const LazyVhdlHir& other) : LazyVhdlHir(other.get()) { }
+    LazyVhdlHir& operator=(const LazyVhdlHir& other)
+    {
+        if (this != &other) {
+            *this = LazyVhdlHir { other.get() };
+        }
+        return *this;
+    }
+    LazyVhdlHir(LazyVhdlHir&&) noexcept = default;
+    LazyVhdlHir& operator=(LazyVhdlHir&&) noexcept = default;
+    ~LazyVhdlHir() = default;
+
+    [[nodiscard]] const semantic::vhdl::Hir& get() const
+    {
+        ensure();
+        return state_->hir;
+    }
+    [[nodiscard]] semantic::vhdl::Hir& get_mutable()
+    {
+        ensure();
+        return state_->hir;
+    }
+    /// Whether the HIR is still undecoded (diagnostics and tests).
+    [[nodiscard]] bool pending() const noexcept
+    {
+        return state_->loader && !state_->decoded.load(std::memory_order_acquire);
+    }
+
+private:
+    struct State {
+        std::once_flag once;
+        std::atomic<bool> decoded { };
+        Loader loader;
+        semantic::vhdl::Hir hir;
+    };
+    void ensure() const
+    {
+        // The loader is set only at construction, so reading it races with
+        // nothing.
+        if (state_->loader) {
+            std::call_once(state_->once, [&] {
+                state_->hir = state_->loader();
+                state_->decoded.store(true, std::memory_order_release);
+            });
+        }
+    }
+    std::unique_ptr<State> state_;
+};
+
 struct BuiltProject {
     elaboration::ElaboratedDesign design;
     /// Stable-ID elaborated hierarchy and executable metadata. The legacy
@@ -192,9 +266,9 @@ struct BuiltProject {
     /// Owning SystemVerilog class/constraint HIR used by live source
     /// randomization and restored from the durable constraint-HIR payload.
     semantic::sv::Hir systemverilog_hir;
-    /// Owning VHDL declaration/PSL HIR used by live temporal execution. Durable
-    /// artifact restoration is added with the other VHDL/PSL schemas in Change 16.
-    semantic::vhdl::Hir vhdl_hir;
+    /// Owning VHDL declaration/PSL HIR (decoded on first use when the design
+    /// came from a trusted artifact: LazyVhdlHir).
+    LazyVhdlHir vhdl_hir;
     std::string cache_key;
     std::string time_resolution;
     std::filesystem::path cache_path;

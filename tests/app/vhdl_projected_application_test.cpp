@@ -557,10 +557,10 @@ end architecture;
     for (const std::string_view label : {
              "delayed", "returned", "repeated"}) {
       const auto block = std::ranges::find(
-          project->vhdl_hir.statements(), label,
+          project->vhdl_hir.get().statements(), label,
           &fsim::semantic::vhdl::Statement::label);
       assert(
-          block != project->vhdl_hir.statements().end()
+          block != project->vhdl_hir.get().statements().end()
           && block->kind == fsim::semantic::vhdl::StatementKind::block
           && block->nested_scope);
     }

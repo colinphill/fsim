@@ -516,11 +516,11 @@ namespace application_detail {
         std::map<std::string, ScopeProvenance, std::less<>> provenance_by_path;
         const auto provenance_ids
             = provenance_index(project.vhdl_unit_provenance);
-        const auto unit_ids = unit_index(project.vhdl_hir);
+        const auto unit_ids = unit_index(project.vhdl_hir.get());
         std::map<std::pair<std::string_view, std::string_view>,
             const semantic::vhdl::Unit*>
             entities;
-        for (const auto& candidate : project.vhdl_hir.units()) {
+        for (const auto& candidate : project.vhdl_hir.get().units()) {
             if (candidate.kind == semantic::vhdl::UnitKind::entity) {
                 entities.try_emplace(
                     std::pair<std::string_view, std::string_view> {
@@ -644,7 +644,7 @@ namespace application_detail {
                 = [&](const semantic::vhdl::Unit& declaration_unit) {
                 for (const auto declaration_id : declaration_unit.declarations) {
                     const auto* declaration = declaration_for(
-                        project.vhdl_hir, declaration_id);
+                        project.vhdl_hir.get(), declaration_id);
                     if (!declaration || declaration->name.empty()) {
                         continue;
                     }
@@ -754,7 +754,7 @@ namespace application_detail {
             }
             handles.emplace(path, created.value);
         }
-        const auto process_names = process_name_index(project.vhdl_hir);
+        const auto process_names = process_name_index(project.vhdl_hir.get());
         for (const auto& process : project.design_ir.processes()) {
             if (!vhdl_specializations.contains(process.specialization.value())) {
                 continue;
@@ -776,7 +776,7 @@ namespace application_detail {
             const auto name = vhpi_name(leaf_path_name(path));
             descriptor.name = name;
             const auto* source_process
-                = vhdl_process_for(project.vhdl_hir, process_names, process);
+                = vhdl_process_for(project.vhdl_hir.get(), process_names, process);
             descriptor.source = source_location(project.semantics,
                 source_process
                     ? std::optional { source_process->source }

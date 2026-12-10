@@ -1002,7 +1002,7 @@ end architecture;
             relocated_design, diagnostics);
         assert(built && !diagnostics.has_error());
         assert(std::ranges::any_of(
-            built->vhdl_hir.units(), [](const auto& unit) {
+            built->vhdl_hir.get().units(), [](const auto& unit) {
                 return !unit.psl_directives.empty();
             }));
         built->cache_path = directory.path / "design-replay-cache";

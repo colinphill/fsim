@@ -820,6 +820,54 @@ std::optional<semantic::CompiledDesign> deserialize_compiled_hir_bundle(
         });
 }
 
+std::optional<semantic::CompiledDesign>
+deserialize_compiled_hir_bundle_without_vhdl(
+    const std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics)
+{
+    return translate_decode_allocation_failure<semantic::CompiledDesign>(
+        source_name, diagnostics, [&] {
+            auto budget = DecodeBudget::for_payload(bytes.size());
+            return deserialize_compiled_hir_bundle_with_budget(
+                bytes, source_name, diagnostics, budget, false);
+        });
+}
+
+std::optional<semantic::vhdl::Hir> deserialize_compiled_hir_bundle_vhdl(
+    const std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics)
+{
+    return translate_decode_allocation_failure<semantic::vhdl::Hir>(
+        source_name, diagnostics, [&]() -> std::optional<semantic::vhdl::Hir> {
+            using codec_detail::Reader;
+            auto budget = DecodeBudget::for_payload(bytes.size());
+            Reader reader { bytes, &budget };
+            std::uint32_t schema { };
+            std::string_view semantic_state;
+            std::string_view systemverilog_hir_state;
+            std::string_view vhdl_hir_state;
+            if (!reader.raw("FSIMCHIR") || !reader.read(schema)
+                || schema != kCompiledHirBundleSchema
+                || !reader.string_slice(semantic_state)
+                || !reader.string_slice(systemverilog_hir_state)
+                || !reader.string_slice(vhdl_hir_state)) {
+                diagnostics.error(std::string { codec_detail::kCode },
+                    "compiled HIR bundle has no readable VHDL HIR state",
+                    { source_name, { 1, 1, 0 }, { 1, 1, 0 } });
+                return std::nullopt;
+            }
+            // Trusted: the semantic model is only read by the structural
+            // checks, which a trusted load skips.
+            const elaboration::detail::TrustedArtifactLoad trusted;
+            const semantic::Model unread;
+            return codec_detail::deserialize_vhdl_hir_state_with_budget(
+                vhdl_hir_state, source_name + ":vhdl-hir", unread,
+                diagnostics, budget);
+        });
+}
+
 std::optional<std::string> compiled_hir_bundle_outdated(
     const std::string_view bytes)
 {
@@ -868,7 +916,8 @@ deserialize_compiled_hir_bundle_with_budget(
     const std::string_view bytes,
     const std::string& source_name,
     diagnostic::Engine& diagnostics,
-    DecodeBudget& budget)
+    DecodeBudget& budget,
+    const bool decode_vhdl)
 {
     // Layout written by serialize_compiled_hir_bundle_parts; the three inner
     // states are read as views of the input instead of copies.
@@ -909,9 +958,11 @@ deserialize_compiled_hir_bundle_with_budget(
         = deserialize_systemverilog_constraint_hir_state_with_budget(
         systemverilog_hir_state,
         source_name + ":systemverilog-hir", *semantics, diagnostics, budget);
-    auto vhdl = deserialize_vhdl_hir_state_with_budget(
-        vhdl_hir_state,
-        source_name + ":vhdl-hir", *semantics, diagnostics, budget);
+    auto vhdl = decode_vhdl
+        ? deserialize_vhdl_hir_state_with_budget(
+              vhdl_hir_state,
+              source_name + ":vhdl-hir", *semantics, diagnostics, budget)
+        : std::optional<semantic::vhdl::Hir> { semantic::vhdl::Hir { } };
     if (!systemverilog || !vhdl) {
         return std::nullopt;
     }
@@ -922,7 +973,7 @@ deserialize_compiled_hir_bundle_with_budget(
         std::move(state.dependencies),
         std::move(state.references),
     };
-    if (!elaboration::detail::TrustedArtifactLoad::active()
+    if (decode_vhdl && !elaboration::detail::TrustedArtifactLoad::active()
         && !design.valid()) {
         diagnostics.error(
             std::string { kCode },

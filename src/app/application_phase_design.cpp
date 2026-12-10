@@ -30,6 +30,7 @@
 #include "fsim/version.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <array>
@@ -608,9 +609,9 @@ static bool publish_design_artifact_impl(
         ? semantic::CompiledDesign {
               std::move(consumable_project->semantics),
               std::move(consumable_project->systemverilog_hir),
-              std::move(consumable_project->vhdl_hir) }
+              std::move(consumable_project->vhdl_hir.get_mutable()) }
         : semantic::CompiledDesign { project.semantics,
-              project.systemverilog_hir, project.vhdl_hir };
+              project.systemverilog_hir, project.vhdl_hir.get() };
     semantic::refresh_compiled_design_metadata(compiled_design);
     std::optional<application_detail::ScopedPhaseProfile> payload_phase;
     payload_phase.emplace("artifact_paths_encode");
@@ -1147,20 +1148,65 @@ std::optional<BuiltProject> load_design_artifact(
         compiled_hir_index->artifact,
         compiled_hir_index->checksum,
         diagnostics, kCompiledHirDecodeBudgetBytes);
-    auto compiled_hir = compiled_hir_bytes
-        ? deserialize_compiled_hir_bundle(*compiled_hir_bytes,
+    // A trusted load leaves the VHDL HIR undecoded until something asks for
+    // it (REPLAN C2: an ordinary run reads none of it; the DesignIR's
+    // VhdlRunFacts answer what every run asks). The payload is read again
+    // then, and must still match the checksum verified now.
+    const bool defer_vhdl_hir
+        = elaboration::detail::TrustedArtifactLoad::active()
+        && !elaboration::detail::TrustedArtifactLoad::verify_requested();
+    auto compiled_hir = !compiled_hir_bytes
+        ? std::optional<semantic::CompiledDesign> { }
+        : defer_vhdl_hir
+        ? deserialize_compiled_hir_bundle_without_vhdl(*compiled_hir_bytes,
               support::path_to_utf8(compiled_hir_index->artifact),
               diagnostics)
-        : std::optional<semantic::CompiledDesign> { };
+        : deserialize_compiled_hir_bundle(*compiled_hir_bytes,
+              support::path_to_utf8(compiled_hir_index->artifact),
+              diagnostics);
     compiled_hir_bytes.reset();
 
     std::optional<semantic::Model> semantics;
     std::optional<semantic::sv::Hir> constraint_hir;
-    std::optional<semantic::vhdl::Hir> vhdl_hir;
+    std::optional<LazyVhdlHir> vhdl_hir;
     if (compiled_hir) {
         semantics.emplace(std::move(compiled_hir->semantics));
         constraint_hir.emplace(std::move(compiled_hir->systemverilog_hir));
-        vhdl_hir.emplace(std::move(compiled_hir->vhdl_hir));
+        if (!defer_vhdl_hir) {
+            vhdl_hir.emplace(std::move(compiled_hir->vhdl_hir));
+        } else {
+            vhdl_hir.emplace(LazyVhdlHir::deferred(
+                [directory, artifact = compiled_hir_index->artifact,
+                    checksum = std::string { compiled_hir_index->checksum }] {
+                    application_detail::ScopedPhaseProfile decode_phase {
+                        "vhdl_hir_decode"
+                    };
+                    diagnostic::Engine engine;
+                    auto reopened = artifact::open_design(directory, engine);
+                    auto bytes = reopened
+                        ? read_design_payload(*reopened, artifact, checksum,
+                              engine, kCompiledHirDecodeBudgetBytes)
+                        : std::nullopt;
+                    auto hir = bytes
+                        ? deserialize_compiled_hir_bundle_vhdl(*bytes,
+                              support::path_to_utf8(artifact), engine)
+                        : std::nullopt;
+                    if (!hir) {
+                        // The payload verified when the design loaded; it
+                        // was replaced or damaged since.
+                        std::fprintf(stderr,
+                            "fsim: fatal: the design's VHDL HIR cannot be "
+                            "decoded on demand\n");
+                        for (const auto& item : engine.diagnostics()) {
+                            std::fprintf(stderr, "fsim: %s: %s\n",
+                                item.code.c_str(), item.message.c_str());
+                        }
+                        std::fflush(stderr);
+                        std::abort();
+                    }
+                    return std::move(*hir);
+                }));
+        }
     }
 
     auto design_ir_bytes = read_design_payload(*design,

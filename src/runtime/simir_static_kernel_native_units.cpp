@@ -52,7 +52,7 @@ bool same_inst(const KInst& left, const KInst& right, const bool shape)
 bool same_body(const CompiledBody& left, const CompiledBody& right, const bool shape)
 {
     if (left.code.size() != right.code.size()
-        || left.registers.size() != right.registers.size()
+        || left.register_count() != right.register_count()
         || left.entry != right.entry || left.shadow_base != right.shadow_base
         || left.weak != right.weak || left.tracked != right.tracked || left.u_mode != right.u_mode
         || left.u_operands != right.u_operands
@@ -132,7 +132,7 @@ std::uint64_t hash_body(const CompiledBody& body, const bool shape)
             mix(inst.imm_b);
         }
     }
-    mix(body.registers.size());
+    mix(body.register_count());
     mix(body.entry | static_cast<std::uint64_t>(body.shadow_base) << 32U);
     mix(body.u_operands.size() | body.indices.size() << 20U
         | body.parts.size() << 40U);
@@ -2494,6 +2494,18 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             lazy_templates_[lazy_of[index]].units.push_back(units[unit].native);
         }
     }
+    // The canonical templates' register values are never read: generated
+    // code runs on each unit's own register file and the generator takes
+    // only their count (REPLAN C2: one copy per body). canonicalize_unit
+    // copies none; a template restored with values (an older canonical
+    // image) drops them here, before the background compiler sees it.
+    for (auto& body : templates_) {
+        if (!body->registers.empty()) {
+            body->template_register_count = static_cast<std::uint32_t>(body->registers.size());
+            std::vector<kernel_word::Word> {}.swap(body->registers);
+        }
+        std::vector<PackedLogic4> {}.swap(body->wide_registers);
+    }
     // A program member specialized on constant arguments (REPLAN R7 S7) is
     // made for its invocations' weight (add_program_specializations): its
     // template is due now, compiled on the background compiler while the
@@ -2637,7 +2649,32 @@ void Interpreter::Impl::StaticKernel::canonicalize_unit(const CompiledBody& inst
     std::unique_ptr<CompiledBody>& body, std::vector<std::uint32_t>& bindings,
     std::unordered_map<std::uint64_t, std::uint32_t>& binding_of) const
 {
-    body = std::make_unique<CompiledBody>(instance);
+    {
+        // A canonical body is compared and compiled by its shape, never run
+        // on its own registers: it is copied without the register values
+        // (REPLAN C2: one copy per body; at their peak, cr_fc's template
+        // copies held 97 MB of them), keeping their count. The values move
+        // out of the instance for the copy and back (no allocation); every
+        // instance is a kernel-owned, non-const body.
+        auto& source = const_cast<CompiledBody&>(instance);
+        auto registers = std::move(source.registers);
+        auto wide_registers = std::move(source.wide_registers);
+        struct Restore {
+            CompiledBody& source;
+            std::vector<kernel_word::Word>& registers;
+            std::vector<PackedLogic4>& wide_registers;
+            ~Restore()
+            {
+                source.registers = std::move(registers);
+                source.wide_registers = std::move(wide_registers);
+            }
+        } restore { source, registers, wide_registers };
+        source.registers.clear();
+        source.wide_registers.clear();
+        body = std::make_unique<CompiledBody>(source);
+        body->template_register_count = static_cast<std::uint32_t>(
+            registers.empty() ? instance.template_register_count : registers.size());
+    }
     const auto bind = [&](const std::uint64_t kind, const std::uint32_t value,
                           const std::uint32_t first, const std::uint32_t second) {
         const auto key = (kind << 40U) | value;

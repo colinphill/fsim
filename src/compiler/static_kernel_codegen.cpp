@@ -5694,7 +5694,7 @@ private:
             return;
         }
         const auto size = static_cast<std::uint32_t>(body_.code.size());
-        const auto count = static_cast<std::uint32_t>(body_.registers.size());
+        const auto count = static_cast<std::uint32_t>(body_.register_count());
         const auto words = (static_cast<std::size_t>(count) + 63U) / 64U;
         using Bits = std::vector<std::uint64_t>;
         const auto test = [](const Bits& bits, const std::uint32_t reg) {
@@ -5963,9 +5963,9 @@ private:
             }
         };
         // Registers generated code addresses dynamically.
-        Bits pinned((static_cast<std::size_t>(body_.registers.size()) + 63U) / 64U, 0U);
+        Bits pinned((static_cast<std::size_t>(body_.register_count()) + 63U) / 64U, 0U);
         const auto pin = [&](const std::uint32_t reg) {
-            if (reg < body_.registers.size()) {
+            if (reg < body_.register_count()) {
                 pinned[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
             }
         };
@@ -24668,7 +24668,7 @@ private:
             append(inst.imm_a);
             append(inst.imm_b);
         }
-        append(body.registers.size());
+        append(body.register_count());
         append_all(body.register_widths);
         append(body.indices.size());
         for (const auto& index : body.indices) {

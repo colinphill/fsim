@@ -768,7 +768,7 @@ end architecture;
             }
             assert(project);
             assert(std::ranges::any_of(
-                project->vhdl_hir.types(),
+                project->vhdl_hir.get().types(),
                 [](const auto& type) {
                     return type.name == "bit_pointer"
                         && !type.deallocate_releases_storage

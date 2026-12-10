@@ -101,6 +101,12 @@ std::vector<ProcessAssertionControls>&
 DesignIr::mutable_assertion_controls() noexcept {
     return assertion_controls_;
 }
+const VhdlRunFacts& DesignIr::vhdl_run_facts() const noexcept {
+    return vhdl_run_facts_;
+}
+VhdlRunFacts& DesignIr::mutable_vhdl_run_facts() noexcept {
+    return vhdl_run_facts_;
+}
 const std::vector<HierarchyPathId>& DesignIr::roots() const noexcept {
     return roots_;
 }

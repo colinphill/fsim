@@ -285,6 +285,19 @@ struct ProcessOccurrence {
 /// the process's scope, by the site number its control reads carry, and the
 /// lists of its assertion control task calls, by the number their requests
 /// carry, resolved to scopes.
+/// What a run needs to know about the design's VHDL without decoding the
+/// VHDL HIR, which a simulation from an artifact decodes only on demand
+/// (REPLAN C2): recorded when the design is elaborated.
+struct VhdlRunFacts {
+    /// A synthesized PSL sampling process of a unit (VhdlPslExecution).
+    std::uint8_t psl_sampling { };
+    /// A subprogram declared FOREIGN (IEEE 1076-2019 20.2.4: VHPI).
+    std::uint8_t foreign_subprograms { };
+    /// The facts were recorded (a design elaborated before they existed
+    /// has none: its run decodes the HIR to decide).
+    std::uint8_t recorded { };
+};
+
 struct ProcessAssertionControls {
     struct Site {
         // Its assertion type (Table 20-6) and directive type (Table 20-7).
@@ -374,6 +387,7 @@ public:
     [[nodiscard]] const std::vector<HierarchyScope>& scopes() const noexcept;
     [[nodiscard]] const std::vector<ProcessAssertionControls>&
     assertion_controls() const noexcept;
+    [[nodiscard]] const VhdlRunFacts& vhdl_run_facts() const noexcept;
 
     HierarchyPathId& mutable_top() noexcept;
     std::vector<HierarchyPathId>& mutable_roots() noexcept;
@@ -389,6 +403,7 @@ public:
     std::vector<Boundary>& mutable_boundaries() noexcept;
     std::vector<HierarchyScope>& mutable_scopes() noexcept;
     std::vector<ProcessAssertionControls>& mutable_assertion_controls() noexcept;
+    VhdlRunFacts& mutable_vhdl_run_facts() noexcept;
 
     /// Validate dense IDs and every internal DesignIR relationship.
     [[nodiscard]] bool valid() const noexcept;
@@ -413,6 +428,7 @@ private:
     std::vector<Boundary> boundaries_;
     std::vector<HierarchyScope> scopes_;
     std::vector<ProcessAssertionControls> assertion_controls_;
+    VhdlRunFacts vhdl_run_facts_;
 };
 
 /// The paths of a design's scopes, each composed once from its parent's

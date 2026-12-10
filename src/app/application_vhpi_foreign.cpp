@@ -20789,6 +20789,12 @@ bool design_has_vhdl_foreign_architecture(const Simulation& simulation)
 
 bool design_has_vhdl_foreign_subprogram(const Simulation& simulation)
 {
+    // Recorded at elaboration, so an ordinary run leaves the VHDL HIR
+    // undecoded (REPLAN C2).
+    const auto& facts = simulation.design_ir().vhdl_run_facts();
+    if (facts.recorded != 0U) {
+        return facts.foreign_subprograms != 0U;
+    }
     return std::ranges::any_of(simulation.vhdl_hir().declarations(),
         [](const auto& declaration) {
             return declaration.callable && declaration.callable->foreign;

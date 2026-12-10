@@ -2617,7 +2617,26 @@ semantic::design::DesignIr build_design_ir(
     CheckedProject& checked,
     const elaboration::ElaboratedDesign& elaborated,
     const RuntimePathViews& runtime_paths) {
-  return DesignIrBuilder{checked, elaborated, runtime_paths}.build();
+  auto design = DesignIrBuilder{checked, elaborated, runtime_paths}.build();
+  // What a run asks of the VHDL HIR on every start, so a simulation from the
+  // artifact decodes the HIR only on demand (REPLAN C2). The PSL test is the
+  // one VhdlPslExecution applies to find its sampling processes.
+  const auto& hir = checked.vhdl_hir;
+  auto& facts = design.mutable_vhdl_run_facts();
+  facts.recorded = 1U;
+  facts.foreign_subprograms = std::ranges::any_of(hir.declarations(),
+      [](const auto& declaration) {
+        return declaration.callable && declaration.callable->foreign;
+      }) ? 1U : 0U;
+  facts.psl_sampling = std::ranges::any_of(hir.processes(),
+      [&](const auto& process) {
+        if (!process.synthesized || process.statements.size() != 1U) {
+          return false;
+        }
+        const auto* statement = hir.find_statement(process.statements.front());
+        return statement != nullptr && statement->psl_sample.has_value();
+      }) ? 1U : 0U;
+  return design;
 }
 
 UnnamedScopeDeclarations::UnnamedScopeDeclarations(

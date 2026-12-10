@@ -1412,10 +1412,15 @@ public:
     void body(const static_kernel_detail::CompiledBody& body)
     {
         grouped(body.code);
-        const bool zero = std::ranges::all_of(body.registers,
+        // 2: a canonical template's register count, without values
+        // (canonicalize_unit); 1: all-zero values, by count; 0: the values.
+        const bool count_only = body.registers.empty() && body.template_register_count != 0U;
+        const bool zero = !count_only && std::ranges::all_of(body.registers,
             [](const kernel_word::Word& word) { return word.a == 0U && word.b == 0U; });
-        put(zero ? 1U : 0U);
-        if (zero) {
+        put(count_only ? 2U : zero ? 1U : 0U);
+        if (count_only) {
+            put(body.template_register_count);
+        } else if (zero) {
             put(body.registers.size());
         } else {
             grouped(body.registers);
@@ -1795,16 +1800,20 @@ public:
     }
     bool body(static_kernel_detail::CompiledBody& body)
     {
-        bool zero { };
-        if (!grouped(body.code) || !get(zero)) {
+        std::uint64_t form { };
+        if (!grouped(body.code) || !get(form) || form > 2U) {
             return false;
         }
-        if (zero) {
+        if (form != 0U) {
             std::uint64_t registers { };
-            if (!get(registers) || registers > (std::uint64_t { 1 } << 32U)) {
+            if (!get(registers) || registers >= (std::uint64_t { 1 } << 32U)) {
                 return false;
             }
-            body.registers.assign(static_cast<std::size_t>(registers), { });
+            if (form == 2U) {
+                body.template_register_count = static_cast<std::uint32_t>(registers);
+            } else {
+                body.registers.assign(static_cast<std::size_t>(registers), { });
+            }
         } else if (!grouped(body.registers)) {
             return false;
         }

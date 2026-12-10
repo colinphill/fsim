@@ -101,6 +101,20 @@ deserialize_compiled_hir_bundle(
     std::string_view bytes,
     std::string source_name,
     diagnostic::Engine& diagnostics);
+/// The bundle without its VHDL HIR (left empty), for a trusted load that
+/// decodes that HIR on demand with deserialize_compiled_hir_bundle_vhdl.
+[[nodiscard]] std::optional<semantic::CompiledDesign>
+deserialize_compiled_hir_bundle_without_vhdl(
+    std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics);
+/// Only the bundle's VHDL HIR, trusted (no structural checks against the
+/// semantic state, which the bundle's trusted load skipped as well).
+[[nodiscard]] std::optional<semantic::vhdl::Hir>
+deserialize_compiled_hir_bundle_vhdl(
+    std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics);
 
 /// Reads only the identity headers of a compiled-HIR bundle: a description
 /// of the first schema (bundle or inner state) that differs from this

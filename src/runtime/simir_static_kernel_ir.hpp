@@ -1589,6 +1589,13 @@ struct CompiledBody {
     /// canonicalize_unit).
     std::uint32_t bound_slot_count { };
     std::vector<kernel_word::Word> registers;
+    /// A canonical template keeps no register values (build_native, REPLAN
+    /// C2: one copy per body): how many registers it has.
+    std::uint32_t template_register_count { };
+    [[nodiscard]] std::size_t register_count() const noexcept
+    {
+        return registers.empty() ? template_register_count : registers.size();
+    }
     std::vector<std::uint32_t> register_widths;
     std::vector<DynamicIndex> indices;
     std::vector<DynamicPartIndex> parts;

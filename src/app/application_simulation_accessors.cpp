@@ -433,7 +433,7 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
 
 const semantic::vhdl::Hir& Simulation::vhdl_hir() const noexcept
 {
-    return impl_->built.vhdl_hir;
+    return impl_->built.vhdl_hir.get();
 }
 
 const semantic::sv::Hir& Simulation::systemverilog_hir() const noexcept

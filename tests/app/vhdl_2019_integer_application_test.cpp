@@ -212,14 +212,14 @@ void verify_sequential_block_hir(const fsim::project::Config& config)
     }
     assert(project);
     const auto outer = std::ranges::find(
-        project->vhdl_hir.statements(), "outer",
+        project->vhdl_hir.get().statements(), "outer",
         &fsim::semantic::vhdl::Statement::label);
     const auto inner = std::ranges::find(
-        project->vhdl_hir.statements(), "inner",
+        project->vhdl_hir.get().statements(), "inner",
         &fsim::semantic::vhdl::Statement::label);
     assert(
-        outer != project->vhdl_hir.statements().end()
-        && inner != project->vhdl_hir.statements().end()
+        outer != project->vhdl_hir.get().statements().end()
+        && inner != project->vhdl_hir.get().statements().end()
         && outer->kind == fsim::semantic::vhdl::StatementKind::block
         && inner->kind == fsim::semantic::vhdl::StatementKind::block
         && outer->nested_scope

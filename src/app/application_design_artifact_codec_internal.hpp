@@ -3877,6 +3877,7 @@ namespace codec_detail {
         std::vector<semantic::design::HierarchyScope> scopes;
         std::vector<semantic::design::ProcessAssertionControls>
             assertion_controls;
+        semantic::design::VhdlRunFacts vhdl_run_facts;
     };
 #endif
 
@@ -4047,7 +4048,8 @@ namespace codec_detail {
         std::string_view bytes,
         const std::string& source_name,
         diagnostic::Engine& diagnostics,
-        DecodeBudget& budget);
+        DecodeBudget& budget,
+        bool decode_vhdl = true);
 
 } // namespace codec_detail
 

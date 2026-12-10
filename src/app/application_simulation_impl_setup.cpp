@@ -2824,7 +2824,14 @@ Simulation::Impl::Impl(
             };
         }
     }
-    vhdl_psl = std::make_unique<VhdlPslExecution>(built.vhdl_hir,
+    // A design whose DesignIR records no PSL sampling process has nothing
+    // for VhdlPslExecution to find in its HIR, which then stays undecoded
+    // (REPLAN C2: VhdlRunFacts).
+    static const semantic::vhdl::Hir no_psl_hir;
+    const auto& facts = built.design_ir.vhdl_run_facts();
+    vhdl_psl = std::make_unique<VhdlPslExecution>(
+        facts.recorded != 0U && facts.psl_sampling == 0U
+            ? no_psl_hir : built.vhdl_hir.get(),
         built.semantics, built.design_ir);
     vhdl_psl->set_completion_hook(
         [this](const runtime::VhdlPslAttemptSnapshot& attempt) {

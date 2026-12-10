@@ -134,7 +134,7 @@ SimulatorApiCapture run_simulator_api(
         project->design = std::move(*runtime);
 
         const auto hir_bytes = fsim::app::serialize_vhdl_hir_state(
-            project->vhdl_hir, project->semantics, diagnostics);
+            project->vhdl_hir.get(), project->semantics, diagnostics);
         auto hir = hir_bytes
             ? fsim::app::deserialize_vhdl_hir_state(
                   *hir_bytes, "simulator-api-vhdl-hir",
