@@ -896,9 +896,13 @@ end architecture;
     assert(interpreter.waveform == debug.waveform);
     assert(interpreter.waveform == cold.waveform);
     assert(cold.waveform == warm.waveform);
+    // An ordinary run keeps its compiled code for the next (REPLAN C2,
+    // owner 12-10 "warm reuses cold"): the cold run stores what it
+    // compiles, and the identical warm run restores it and compiles nothing
+    // new; the equalities above hold for the restored PSL code.
     assert(cold.cache.hits == 0U && cold.cache.misses == 0U);
-    assert(cold.cache.stores == 0U);
-    assert(warm.cache.hits == 0U && warm.cache.misses == 0U);
+    assert(cold.cache.stores > 0U);
+    assert(warm.cache.hits > 0U && warm.cache.misses == 0U);
     assert(warm.cache.stores == 0U);
 
     auto breakpoint_config = make_config(
@@ -986,9 +990,10 @@ end architecture;
     assert(mapped_cold.debug_signature == cold.debug_signature);
     assert(mapped_cold.waveform == cold.waveform);
     assert(mapped_cold.attempts == mapped_warm.attempts);
+    // As the cold and warm runs above (owner 12-10 "warm reuses cold").
     assert(mapped_cold.cache.hits == 0U && mapped_cold.cache.misses == 0U);
-    assert(mapped_cold.cache.stores == 0U);
-    assert(mapped_warm.cache.hits == 0U && mapped_warm.cache.misses == 0U);
+    assert(mapped_cold.cache.stores > 0U);
+    assert(mapped_warm.cache.hits > 0U && mapped_warm.cache.misses == 0U);
     assert(mapped_warm.cache.stores == 0U);
 
     const auto run_design_artifact = [&] {
@@ -1012,9 +1017,10 @@ end architecture;
     assert(design_cold.debug_signature == cold.debug_signature);
     assert(design_cold.waveform == cold.waveform);
     assert(design_cold.attempts == design_warm.attempts);
+    // As the cold and warm runs above (owner 12-10 "warm reuses cold").
     assert(design_cold.cache.hits == 0U && design_cold.cache.misses == 0U);
-    assert(design_cold.cache.stores == 0U);
-    assert(design_warm.cache.hits == 0U && design_warm.cache.misses == 0U);
+    assert(design_cold.cache.stores > 0U);
+    assert(design_warm.cache.hits > 0U && design_warm.cache.misses == 0U);
     assert(design_warm.cache.stores == 0U);
 
     fsim::diagnostic::Engine checkpoint_diagnostics;

@@ -205,8 +205,7 @@ workspace's mapping. Existing snapshots remain usable after library deletion.
 Use `library unmap NAME` when only the mapping should be removed.
 
 `FSIM-CACHE-0002` warns that a corrupt static-kernel cache entry was
-discarded (the run builds the kernel without it; the next
-`elaborate --aot` stores it again). `FSIM-SC-I001` through `FSIM-SC-I003` identify invalid incremental
+discarded (the run builds the kernel without it and stores it again). `FSIM-SC-I001` through `FSIM-SC-I003` identify invalid incremental
 metadata or publication. `FSIM-SC-I004` is the translation-unit compile and
 dependency-scan boundary; its message distinguishes an invalid compiler/input
 from a cache database failure. Concurrent fsim processes share a cache file

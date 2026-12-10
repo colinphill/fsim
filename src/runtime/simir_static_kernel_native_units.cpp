@@ -14,6 +14,7 @@
 #include <atomic>
 #include <new>
 #include <cctype>
+#include <array>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -1930,6 +1931,59 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             units[unit].native->bindings = std::move(state.bindings);
             units[unit].native->program = templates_[index].get();
         }
+    }
+    if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+        // Heap bytes (capacity) of the member bodies and of the canonical
+        // templates by field (REPLAN C2: one copy per body).
+        const auto report = [](const char* what, const auto& bodies) {
+            std::array<std::uint64_t, 8> bytes { };
+            std::uint64_t count { };
+            const auto of = [](const auto& values) {
+                return static_cast<std::uint64_t>(values.capacity())
+                    * sizeof(typename std::decay_t<decltype(values)>::value_type);
+            };
+            for (const CompiledBody* body : bodies) {
+                if (body == nullptr) {
+                    continue;
+                }
+                ++count;
+                bytes[0] += of(body->code);
+                bytes[1] += of(body->registers);
+                bytes[2] += of(body->register_widths);
+                bytes[3] += of(body->wide_registers) + of(body->wide_constants)
+                    + of(body->wide_base);
+                bytes[4] += of(body->tracked) + of(body->u_mode)
+                    + of(body->u_operand_begin) + of(body->u_operands);
+                bytes[5] += of(body->live_at_entry) + of(body->statement_starts)
+                    + of(body->variable_stores) + of(body->container_publishes);
+                bytes[6] += of(body->string_bytes) + of(body->string_operands)
+                    + of(body->string_formats) + of(body->predicate_words)
+                    + of(body->coverage_counters);
+                bytes[7] += of(body->indices) + of(body->parts) + of(body->concat)
+                    + of(body->containers) + of(body->return_targets)
+                    + of(body->frame_saves) + of(body->frame_items)
+                    + of(body->frame_registers) + of(body->frame_wide)
+                    + of(body->resume_entries) + of(body->bound_fields);
+            }
+            std::cerr << "fsim-profile: static-kernel-body-bytes " << what
+                      << " bodies=" << count << " code=" << bytes[0]
+                      << " registers=" << bytes[1] << " widths=" << bytes[2]
+                      << " wide=" << bytes[3] << " unknown_modes=" << bytes[4]
+                      << " liveness=" << bytes[5] << " strings=" << bytes[6]
+                      << " other=" << bytes[7] << '\n';
+        };
+        std::vector<const CompiledBody*> member_bodies;
+        member_bodies.reserve(members_.size());
+        for (const auto& member : members_) {
+            member_bodies.push_back(member.compiled ? &*member.compiled : nullptr);
+        }
+        report("members", member_bodies);
+        std::vector<const CompiledBody*> template_bodies;
+        template_bodies.reserve(templates_.size());
+        for (const auto& body : templates_) {
+            template_bodies.push_back(body.get());
+        }
+        report("templates", template_bodies);
     }
     if (recorded_native_ && !restored) {
         recorded_native_->assign(native_magic);

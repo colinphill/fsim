@@ -68,10 +68,15 @@ legacy JIT was removed, so the loop compares the reference evaluator with v4.
     deleted (engine-v4 migration, Stage D).
   - `--compiled-processes` and `--aot-scope` are accepted for command-line
     compatibility and ignored.
-  - `elaborate --aot` populates the v4 kernel cache. A later compiled run
-    takes its kernel templates from it; with `FSIM_PROFILE_PHASES=1` it
+  - A compiled run stores the kernel code it compiles, and the kernel's
+    plan, specializations, compiled bodies, canonical templates and image
+    (each kind it did not restore), in the v4 kernel cache; `elaborate
+    --aot` stores all of the kernel's code. A later compiled run takes its
+    kernel templates and state from it; with `FSIM_PROFILE_PHASES=1` it
     reports `static-kernel-codegen restored=N of=M` (templates found in the
-    cache of those the run needs).
+    cache of those the run needs). Entries are keyed by the design and by
+    every kernel setting (`FSIM_KERNEL_*`, `FSIM_STATIC_KERNEL_*` but the
+    run-only ones).
 
   | `--engine` | Runs | Native code |
   |---|---|---|

@@ -386,6 +386,13 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         for (std::size_t index = 0U; index < members_.size(); ++index) {
             note_sva_code(index);
         }
+        // Nor whether the design can hold weak elements, which build_fresh
+        // decides while its members compile and the run reads as decided
+        // (weak_possible_): without it a restored kernel dropped 'H', 'L',
+        // 'W' and '-' to their strong values (found 12-10 when normal runs
+        // started restoring images, REPLAN C2; elaborate --aot did since the
+        // image existed).
+        static_cast<void>(design_may_hold_weak());
         stage("image");
     } else {
         build_fresh(spec, stage);
@@ -2179,7 +2186,11 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         if (!restored_bodies_ && spec.load_compiled_bodies) {
             restored_bodies_ = spec.load_compiled_bodies();
         }
-        recorded_bodies_ = std::move(spec.record_compiled_bodies);
+        // Recorded only when none were restored (a normal run records what
+        // it builds: REPLAN C2).
+        if (!restored_bodies_) {
+            recorded_bodies_ = std::move(spec.record_compiled_bodies);
+        }
         compile_members();
         // Members now hold their queues and dynamic arrays as kernel
         // containers (storage dynamic).

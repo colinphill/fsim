@@ -23883,7 +23883,7 @@ private:
                 std::rethrow_exception(failure);
             }
         }
-        const bool store = ahead_of_time_ && cache_;
+        const bool store = cache_.has_value();
         for (std::size_t slot = 0U; slot < build.size(); ++slot) {
             if (store) {
                 const std::string bytes { objects[slot]->getBuffer() };
@@ -24429,7 +24429,7 @@ private:
                 group.push_back(index);
             }
         }
-        const bool store = ahead_of_time_ && cache_;
+        const bool store = cache_.has_value();
         if (image_ && !ahead_of_time_) {
             // The index of an ahead-of-time build has no code for these.
             cache_misses_.fetch_add(group.size(), std::memory_order_relaxed);
@@ -24758,9 +24758,14 @@ private:
         if (!cache_ || ahead_of_time_) {
             return nullptr;
         }
-        const auto record = records_.find(key);
+        auto record = records_.find(key);
         if (record == records_.end()) {
-            return nullptr;
+            // Stored by an earlier run's compilation (store_group).
+            auto stored = load_record(key);
+            if (!stored) {
+                return nullptr;
+            }
+            record = records_.emplace(key, std::move(*stored)).first;
         }
         const auto& object_key = record->second.object;
         Known known;
@@ -24795,6 +24800,11 @@ private:
         return known_.emplace(key, std::move(known)).first->second.entry;
     }
 
+    struct Record {
+        std::string object;
+        std::vector<std::uint32_t> resume_points;
+    };
+
     void store_group(const std::vector<std::string>& keys,
         const std::vector<std::size_t>& group, const std::string& bytes)
     {
@@ -24813,15 +24823,66 @@ private:
         }
         cache_stores_.fetch_add(group.size(), std::memory_order_relaxed);
         for (const auto index : group) {
-            index_.push_back({ keys[index], object,
-                known_.at(keys[index]).resume_points });
+            const auto& resume_points = known_.at(keys[index]).resume_points;
+            // Each template's own record, so a later run restores any
+            // subset (a run compiles only the templates that run: REPLAN C2,
+            // the code cache on the normal path).
+            std::string text = object + " " + std::to_string(resume_points.size());
+            for (const auto point : resume_points) {
+                text += " " + std::to_string(point);
+            }
+            if (!cache_->store(record_key(keys[index]),
+                    std::as_bytes(std::span { text.data(), text.size() }), error)) {
+                cache_store_failures_.fetch_add(1U, std::memory_order_relaxed);
+            }
+            if (ahead_of_time_) {
+                index_.push_back({ keys[index], object, resume_points });
+            }
+        }
+        if (!ahead_of_time_ && !marker_stored_) {
+            // Tells a later run there is code to restore
+            // (make_static_kernel_codegen).
+            static constexpr char marker[] = "1";
+            marker_stored_ = cache_->store(static_kernel_index_marker_key(),
+                std::as_bytes(std::span { marker, 1U }), error);
         }
     }
 
-    struct Record {
-        std::string object;
-        std::vector<std::uint32_t> resume_points;
-    };
+    [[nodiscard]] std::string record_key(const std::string& template_key) const
+    {
+        CacheKeyBuilder key;
+        key.add("codegen", identity_);
+        key.add("template-record", template_key);
+        return key.finish();
+    }
+
+    /// A template's record (store_group): "<object key> <count> <resume point>...".
+    [[nodiscard]] std::optional<Record> load_record(const std::string& template_key)
+    {
+        const auto key = record_key(template_key);
+        std::error_code error;
+        const auto payload = cache_->load(key, error);
+        if (!payload) {
+            note_load_error(key, error);
+            return std::nullopt;
+        }
+        std::istringstream fields { std::string {
+            reinterpret_cast<const char*>(payload->data()), payload->size() } };
+        Record record;
+        std::size_t count { };
+        if (!(fields >> record.object >> count) || count > (std::size_t { 1 } << 24U)) {
+            cache_rejected_.fetch_add(1U, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        record.resume_points.resize(count);
+        for (auto& point : record.resume_points) {
+            if (!(fields >> point)) {
+                cache_rejected_.fetch_add(1U, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+        }
+        return record;
+    }
 
     struct IndexEntry {
         std::string key;
@@ -24944,6 +25005,8 @@ private:
     std::atomic<std::uint64_t> cache_store_failures_ { };
     std::vector<IndexEntry> index_;
     std::string index_key_;
+    /// static_kernel_index_marker_key stored by this run's own compilation.
+    bool marker_stored_ { };
     std::unordered_set<std::string> loaded_objects_;
     ObjectCapture capture_;
     /// FSIM_STATIC_KERNEL_PERF_MAP: compiled function sizes by symbol, and

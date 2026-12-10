@@ -83,11 +83,12 @@ foreach(optimization IN ITEMS o0 o2)
     continue()
   endif()
   set(kernel_cache "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.sqlite3")
-  # Only an ahead-of-time elaboration stores v4 kernel code in the
-  # optimization's cache (make_config: <work>/<optimization>/cache;
-  # `elaborate --aot`, docs/engine-v4-semantics.md). An ordinary
-  # elaboration and a simulation compile the kernel in memory and publish
-  # nothing, so the cold run starts, and ends, without a cache file.
+  # The optimization's cache (make_config: <work>/<optimization>/cache):
+  # an ordinary elaboration publishes no kernel code; a simulation stores
+  # the code it compiles for later runs, and `elaborate --aot` all of it
+  # (docs/engine-v4-semantics.md; REPLAN C2, owner 12-10 "hits 0,
+  # stores > 0"). So the cold run starts without a cache file and ends
+  # with one.
   file(REMOVE "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.sqlite3")
   run_stage(elaborate ${common} ${optimization})
   if(EXISTS "${kernel_cache}")
@@ -95,9 +96,9 @@ foreach(optimization IN ITEMS o0 o2)
       "UVM phase/TLM elaboration without --aot published ${kernel_cache}")
   endif()
   run_stage(simulate ${common} ${optimization} compiled cold.fst)
-  if(EXISTS "${kernel_cache}")
+  if(NOT EXISTS "${kernel_cache}")
     message(FATAL_ERROR
-      "UVM phase/TLM compiled simulation published ${kernel_cache}")
+      "UVM phase/TLM compiled simulation did not store its code in ${kernel_cache}")
   endif()
   # The ahead-of-time elaboration stores the kernel code; the warm run
   # starts from it. Its profile (FSIM_PROFILE_PHASES) reports every kernel

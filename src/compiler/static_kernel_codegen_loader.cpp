@@ -99,9 +99,9 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers) override
     {
-        // Code built ahead of time is restored by the generator; a cache
-        // without an ahead-of-time index (its marker) has none, as the
-        // generator would find.
+        // Code stored by an earlier compilation (ahead of time or a run's)
+        // is restored by the generator; a cache without the marker such a
+        // compilation stores has none, as the generator would find.
         if (!loaded() && !holds_native_code()) {
             if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
                 std::cerr << "fsim-profile: static-kernel-codegen restored=0 of="

@@ -822,7 +822,10 @@ endmodule
     assert(changed.keys.size() == 1);
     assert(changed.keys.front() != baseline_o2_keys.front());
 #if defined(FSIM_HAS_LLVM)
-    assert(changed.cache.hits == 0);
+    // The edit changes the kernel's bindings (constants), not its template
+    // code, so the earlier runs' code is reused; the verify above proves
+    // the edit took effect (REPLAN C2, owner 12-10 "hits > 0").
+    assert(changed.cache.hits > 0);
 #endif
     return 0;
 }

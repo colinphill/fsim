@@ -275,6 +275,12 @@ PersistedPlanSlot persisted_plan_slot(const BuiltProject& built,
         key.add("image", runtime::simir::static_kernel_image_identity());
     }
     key.add("kind", kind);
+    // Every kernel setting the image's identity covers (FSIM_KERNEL_*,
+    // FSIM_STATIC_KERNEL_* but the run-only ones), for every kind: a normal
+    // run records them under whatever settings it has (REPLAN C2), and
+    // e.g. FSIM_KERNEL_VERIFY=1 compiles bodies a plain run's do not match
+    // (found 12-10: a verify run restoring a plain run's bodies crashed).
+    key.add("settings", runtime::simir::static_kernel_image_identity());
     // A plan made for foreign or observing clients differs from the default.
     if (const auto access = built.kernel_access.identity(); !access.empty()) {
         key.add("access", access);
@@ -493,7 +499,9 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                 }
             }
             auto planned = built.design.plan_static_kernel(built.kernel_access);
-            if (slot.cache && ahead_of_time) {
+            // Planned here (ahead of time, or no plan stored yet): a later
+            // run restores it (REPLAN C2, normal runs persist too).
+            if (slot.cache) {
                 const auto bytes
                     = elaboration::detail::serialize_static_kernel_plan(planned);
                 if (!bytes.empty()) {
@@ -584,24 +592,48 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                     *codegen = plan.spec->codegen;
                 }
             }
-            // VHDL specializations: recorded ahead of time, restored after.
+            // The constructor's state (kernel image), specializations,
+            // bodies and canonical templates: an ahead-of-time build records
+            // each; a normal run restores each that is stored and records
+            // the others, which a later run restores (REPLAN C2: normal runs
+            // persist as elaborate --aot does). Each kind on its own: a
+            // design whose kernel has no image (record_image refuses it)
+            // still restores the rest.
+            const auto kernel_image = persisted_plan_slot(built, "image");
+            const bool ahead_of_time_build
+                = compiler::StaticKernelAheadOfTimeScope::active();
+            decltype(kernel_image.cache->load_payload(kernel_image.key,
+                std::declval<std::error_code&>())) image_bytes;
+            if (kernel_image.cache && !ahead_of_time_build) {
+                std::error_code error;
+                image_bytes = kernel_image.cache->load_payload(
+                    kernel_image.key, error);
+                discard_corrupt_entry(kernel_image, "image", error,
+                    cache_warnings);
+            }
+            const bool record_image_state = ahead_of_time_build
+                || (kernel_image.cache && !image_bytes);
+            // VHDL specializations: recorded, or restored.
             const auto specializations = persisted_plan_slot(built, "specializations");
             std::shared_ptr<runtime::simir::StaticKernelSpecializations> recorded;
             if (specializations.cache) {
-                if (compiler::StaticKernelAheadOfTimeScope::active()) {
-                    recorded = std::make_shared<
-                        runtime::simir::StaticKernelSpecializations>();
-                    plan.spec->record_specializations = recorded;
-                } else {
+                std::optional<compiler::ObjectCachePayload> bytes;
+                if (!ahead_of_time_build) {
                     std::error_code error;
-                    const auto bytes = specializations.cache->load_payload(
+                    bytes = specializations.cache->load_payload(
                         specializations.key, error);
                     discard_corrupt_entry(specializations, "specializations",
                         error, cache_warnings);
-                    if (bytes) {
-                        plan.spec->specializations = restore_specializations(
-                            bytes->text());
-                    }
+                }
+                if (bytes) {
+                    plan.spec->specializations = restore_specializations(
+                        bytes->text());
+                } else if (!image_bytes) {
+                    // (A restored kernel image runs no specializer: its
+                    // empty record must not be stored.)
+                    recorded = std::make_shared<
+                        runtime::simir::StaticKernelSpecializations>();
+                    plan.spec->record_specializations = recorded;
                 }
             }
             // Compiled member bodies, likewise.
@@ -612,10 +644,10 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                 = std::make_shared<std::vector<diagnostic::Diagnostic>>();
             std::shared_ptr<std::string> recorded_bodies;
             if (bodies.cache) {
-                if (compiler::StaticKernelAheadOfTimeScope::active()) {
-                    recorded_bodies = std::make_shared<std::string>();
-                    plan.spec->record_compiled_bodies = recorded_bodies;
-                } else {
+                // Recorded by the kernel when none load (a normal run).
+                recorded_bodies = std::make_shared<std::string>();
+                plan.spec->record_compiled_bodies = recorded_bodies;
+                if (!ahead_of_time_build) {
                     // Read only when the kernel builds afresh: a restored
                     // kernel image holds the bodies.
                     plan.spec->load_compiled_bodies = [bodies, bodies_warnings]()
@@ -635,24 +667,24 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
             const auto native_image = persisted_plan_slot(built, "native");
             std::shared_ptr<std::string> recorded_native;
             if (native_image.cache) {
-                if (compiler::StaticKernelAheadOfTimeScope::active()) {
-                    recorded_native = std::make_shared<std::string>();
-                    plan.spec->record_native_image = recorded_native;
-                } else {
+                std::optional<compiler::ObjectCachePayload> bytes;
+                if (!ahead_of_time_build) {
                     std::error_code error;
-                    auto bytes = native_image.cache->load_payload(
+                    bytes = native_image.cache->load_payload(
                         native_image.key, error);
                     discard_corrupt_entry(native_image, "native", error,
                         cache_warnings);
-                    if (bytes) {
-                        plan.spec->native_image = std::move(*bytes).share();
-                    }
+                }
+                if (bytes) {
+                    plan.spec->native_image = std::move(*bytes).share();
+                } else {
+                    recorded_native = std::make_shared<std::string>();
+                    plan.spec->record_native_image = recorded_native;
                 }
             }
-            // The constructor's state (kernel image), likewise. Under
-            // FSIM_VERIFY_ARTIFACT=1 the kernel is built afresh and its image
-            // must equal the stored one.
-            const auto kernel_image = persisted_plan_slot(built, "image");
+            // The kernel image (loaded above). Under FSIM_VERIFY_ARTIFACT=1
+            // the kernel is built afresh and its image must equal the stored
+            // one.
             std::shared_ptr<std::string> recorded_image;
             std::optional<std::string> stored_image;
             if (kernel_image.cache) {
@@ -660,24 +692,15 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                 plan.spec->decode_operations = decode_kernel_operations;
                 const bool verify
                     = elaboration::detail::TrustedArtifactLoad::verify_requested();
-                if (compiler::StaticKernelAheadOfTimeScope::active()) {
+                if (record_image_state) {
+                    recorded_image = std::make_shared<std::string>();
+                    plan.spec->record_kernel_image = recorded_image;
+                } else if (verify) {
+                    stored_image.emplace(image_bytes->text());
                     recorded_image = std::make_shared<std::string>();
                     plan.spec->record_kernel_image = recorded_image;
                 } else {
-                    std::error_code error;
-                    auto bytes = kernel_image.cache->load_payload(
-                        kernel_image.key, error);
-                    discard_corrupt_entry(kernel_image, "image", error,
-                        cache_warnings);
-                    if (bytes) {
-                        if (verify) {
-                            stored_image.emplace(bytes->text());
-                            recorded_image = std::make_shared<std::string>();
-                            plan.spec->record_kernel_image = recorded_image;
-                        } else {
-                            plan.spec->kernel_image = std::move(*bytes).share();
-                        }
-                    }
+                    plan.spec->kernel_image = std::move(*image_bytes).share();
                 }
             }
             plan.spec->debug_points = built.kernel_access.debug;

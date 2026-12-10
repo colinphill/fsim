@@ -1306,13 +1306,14 @@ int main(int argc, char **argv) {
                                  release);
     assert(result.transcript == kExpectedTranscript);
     // The cold run has no ahead-of-time build to restore code from: it
-    // compiles its kernel in memory and stores nothing. The warm run, after
+    // compiles its kernel and stores that code for later runs (REPLAN C2,
+    // owner 12-10 "hits 0, stores > 0"). The warm run, after
     // `elaborate --aot`, loads every template and automaton from the build's
     // index and compiles none (Simulation::native_cache_statistics).
     if (engine == fsim::app::SimulationEngine::compiled &&
         std::string_view{argv[6]} == "cold.fst") {
       assert(result.cache.hits == 0);
-      assert(result.cache.stores == 0);
+      assert(result.cache.stores > 0);
     }
     if (engine == fsim::app::SimulationEngine::compiled &&
         std::string_view{argv[6]} == "warm.fst") {
