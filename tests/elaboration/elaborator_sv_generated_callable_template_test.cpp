@@ -241,6 +241,60 @@ std::optional<std::uint32_t> callable_frame_identity(
     return result;
 }
 
+// The callable frame a process template's call runs in: pushed in the
+// process body itself when the call is lowered inline (one Call), or in the
+// shared subprogram program the body invokes once (gate BF P1), whose body is
+// the callable's. Two frames are the same callable's when both the program
+// (none for inline lowering) and the frame identity agree.
+struct CallableFrame {
+    std::optional<fsim::runtime::simir::SubprogramId> program;
+    std::uint32_t identity { };
+    const fsim::runtime::simir::Process* holder { };
+    bool operator==(const CallableFrame& other) const
+    {
+        return program == other.program && identity == other.identity;
+    }
+};
+
+std::optional<CallableFrame> callable_frame(
+    const std::vector<fsim::runtime::simir::Process>& subprograms,
+    const fsim::runtime::simir::Process& process)
+{
+    if (const auto identity = callable_frame_identity(process)) {
+        return CallableFrame { std::nullopt, *identity, &process };
+    }
+    std::optional<fsim::runtime::simir::SubprogramId> callee;
+    std::size_t invocations { };
+    for (std::size_t index = 0U; index < process.operations.size(); ++index) {
+        const auto operation = process.operations.expanded(index);
+        if (const auto* invoke = fsim::runtime::simir::operation_get_if<
+                fsim::runtime::simir::InvokeSubprogram>(&operation)) {
+            ++invocations;
+            callee = invoke->callee;
+        }
+    }
+    if (invocations != 1U || !callee || *callee >= subprograms.size()) {
+        std::cerr << "callable frame of " << process.name << ": "
+                  << invocations << " invocations, no frame in the body\n";
+        return std::nullopt;
+    }
+    // The program's activation is the callable's frame (its locals are the
+    // program's debug locals): no frame push of its own.
+    const auto& program = subprograms[*callee];
+    for (std::size_t index = 0U; index < program.operations.size(); ++index) {
+        const auto operation = program.operations.expanded(index);
+        if (fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::CallableFramePush>(operation)
+            || fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::CallableFramePop>(operation)) {
+            std::cerr << "callable frame of " << process.name << ": program "
+                      << program.name << " pushes a frame of its own\n";
+            return std::nullopt;
+        }
+    }
+    return CallableFrame { callee, 0U, &program };
+}
+
 bool same_debug_layout(
     const fsim::runtime::simir::Process& left,
     const fsim::runtime::simir::Process& right)
@@ -578,25 +632,30 @@ void test_systemverilog_generated_callable_process_template_replay()
     assert(!left_secondary_lane1->operations.shares_body_with(
         other_secondary_lane1->operations));
 
+    // The callable's frame: in the process body (inline lowering) or the
+    // shared program the body invokes (gate BF P1); its locals in its holder.
+    const auto& subprograms = elaborated.design->subprograms();
     for (const auto* process : { left_primary_lane0, left_primary_lane1,
              right_primary_lane0, right_primary_lane1 }) {
-        assert(callable_frame_identity(*process));
-        assert(process->debug_locals.size() >= 2U);
-        assert(std::ranges::any_of(process->debug_locals,
+        const auto frame = callable_frame(subprograms, *process);
+        assert(frame);
+        const auto& holder = *frame->holder;
+        assert(holder.debug_locals.size() >= 2U);
+        assert(std::ranges::any_of(holder.debug_locals,
             [](const auto& local) {
                 return local.name.find("transform.argument")
                     != std::string::npos;
             }));
-        assert(std::ranges::any_of(process->debug_locals,
+        assert(std::ranges::any_of(holder.debug_locals,
             [](const auto& local) {
                 return local.name.find("transform.temporary")
                     != std::string::npos;
             }));
     }
-    assert(callable_frame_identity(*left_primary_lane0)
-        == callable_frame_identity(*right_primary_lane0));
-    assert(callable_frame_identity(*left_primary_lane1)
-        == callable_frame_identity(*right_primary_lane1));
+    assert(callable_frame(subprograms, *left_primary_lane0)
+        == callable_frame(subprograms, *right_primary_lane0));
+    assert(callable_frame(subprograms, *left_primary_lane1)
+        == callable_frame(subprograms, *right_primary_lane1));
     assert(same_debug_layout(
         *left_primary_lane0, *right_primary_lane0));
     assert(same_debug_layout(

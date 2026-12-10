@@ -171,6 +171,60 @@ std::optional<std::uint32_t> callable_frame_identity(
     return result;
 }
 
+// The callable frame a process template's call runs in: pushed in the
+// process body itself when the call is lowered inline (one Call), or in the
+// shared subprogram program the body invokes once (gate BF P1), whose body is
+// the callable's. Two frames are the same callable's when both the program
+// (none for inline lowering) and the frame identity agree.
+struct CallableFrame {
+    std::optional<fsim::runtime::simir::SubprogramId> program;
+    std::uint32_t identity { };
+    const fsim::runtime::simir::Process* holder { };
+    bool operator==(const CallableFrame& other) const
+    {
+        return program == other.program && identity == other.identity;
+    }
+};
+
+std::optional<CallableFrame> callable_frame(
+    const std::vector<fsim::runtime::simir::Process>& subprograms,
+    const fsim::runtime::simir::Process& process)
+{
+    if (const auto identity = callable_frame_identity(process)) {
+        return CallableFrame { std::nullopt, *identity, &process };
+    }
+    std::optional<fsim::runtime::simir::SubprogramId> callee;
+    std::size_t invocations { };
+    for (std::size_t index = 0U; index < process.operations.size(); ++index) {
+        const auto operation = process.operations.expanded(index);
+        if (const auto* invoke = fsim::runtime::simir::operation_get_if<
+                fsim::runtime::simir::InvokeSubprogram>(&operation)) {
+            ++invocations;
+            callee = invoke->callee;
+        }
+    }
+    if (invocations != 1U || !callee || *callee >= subprograms.size()) {
+        std::cerr << "callable frame of " << process.name << ": "
+                  << invocations << " invocations, no frame in the body\n";
+        return std::nullopt;
+    }
+    // The program's activation is the callable's frame (its locals are the
+    // program's debug locals): no frame push of its own.
+    const auto& program = subprograms[*callee];
+    for (std::size_t index = 0U; index < program.operations.size(); ++index) {
+        const auto operation = program.operations.expanded(index);
+        if (fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::CallableFramePush>(operation)
+            || fsim::runtime::simir::operation_holds<
+                fsim::runtime::simir::CallableFramePop>(operation)) {
+            std::cerr << "callable frame of " << process.name << ": program "
+                      << program.name << " pushes a frame of its own\n";
+            return std::nullopt;
+        }
+    }
+    return CallableFrame { callee, 0U, &program };
+}
+
 bool same_debug_layout(
     const fsim::runtime::simir::Process& left,
     const fsim::runtime::simir::Process& right)
@@ -570,27 +624,41 @@ endmodule
     assert(!left_secondary->operations.shares_body_with(
         other_secondary->operations));
 
-    const auto primary_identity = callable_frame_identity(*left_primary);
+    const auto& subprograms = elaborated.design->subprograms();
+    const auto primary_identity = callable_frame(subprograms, *left_primary);
     const auto replayed_primary_identity
-        = callable_frame_identity(*right_primary);
-    const auto secondary_identity = callable_frame_identity(*left_secondary);
+        = callable_frame(subprograms, *right_primary);
+    const auto secondary_identity
+        = callable_frame(subprograms, *left_secondary);
     const auto replayed_secondary_identity
-        = callable_frame_identity(*right_secondary);
+        = callable_frame(subprograms, *right_secondary);
     assert(primary_identity && replayed_primary_identity
         && secondary_identity && replayed_secondary_identity);
     assert(*primary_identity == *replayed_primary_identity);
     assert(*secondary_identity == *replayed_secondary_identity);
-    assert(*primary_identity != *secondary_identity);
+    if (!primary_identity->program) {
+        // Inline lowering: each call site's lowering has a frame of its own.
+        assert(!(*primary_identity == *secondary_identity));
+    } else {
+        // Shared programs: both call sites run the one program of
+        // `transform`, and the instance specialized by MASK runs another.
+        assert(*primary_identity == *secondary_identity);
+        const auto other_frame = callable_frame(subprograms, *other_primary);
+        assert(other_frame && other_frame->program
+            && *other_frame->program != *primary_identity->program);
+    }
 
-    assert(left_primary->debug_locals.size() >= 2U);
+    // The callable's formals and locals, in the frame's holder.
+    const auto& primary_frame = *primary_identity->holder;
+    assert(primary_frame.debug_locals.size() >= 2U);
     assert(std::ranges::any_of(
-        left_primary->debug_locals,
+        primary_frame.debug_locals,
         [](const auto& local) {
             return local.name.find("transform.argument")
                 != std::string::npos;
         }));
     assert(std::ranges::any_of(
-        left_primary->debug_locals,
+        primary_frame.debug_locals,
         [](const auto& local) {
             return local.name.find("transform.temporary")
                 != std::string::npos;

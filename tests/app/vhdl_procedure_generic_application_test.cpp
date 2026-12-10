@@ -101,19 +101,63 @@ Capture run_once(
   assert(fsim::test::has_source_dependency(
       package_specialization->source_dependencies,
       config.source_sets.front().files[1]));
-  std::size_t source_formals = 0;
-  std::size_t destination_formals = 0;
-  std::size_t accumulator_formals = 0;
-  std::size_t procedure_locals = 0;
-  for (const auto& process : project->design.processes()) {
-    for (const auto& local : process.debug_locals) {
-      source_formals += local.name == "selected.source" ? 1U : 0U;
-      destination_formals +=
-          local.name == "selected.destination" ? 1U : 0U;
-      accumulator_formals +=
-          local.name == "selected.accumulator" ? 1U : 0U;
-      procedure_locals +=
-          local.name == "selected.temporary" ? 1U : 0U;
+  // The debugger sees the generic procedure's formals and local from each
+  // of the five calling processes (IEEE 1076-2019 19.10 stack frames): in
+  // the process's own debug locals when the call is lowered inline, or in
+  // the shared subprogram program the process invokes (gate BF P1),
+  // transitively. One of the actual procedures has no `temporary`.
+  const auto& subprograms = project->design.subprograms();
+  const auto reaches = [&](const fsim::runtime::simir::Process& process,
+                           const std::string_view name) {
+    std::vector<const fsim::runtime::simir::Process*> work{&process};
+    std::vector<std::uint8_t> seen(subprograms.size(), 0U);
+    while (!work.empty()) {
+      const auto* program = work.back();
+      work.pop_back();
+      for (const auto& local : program->debug_locals) {
+        if (local.name == name) {
+          return true;
+        }
+      }
+      for (std::size_t index = 0; index < program->operations.size();
+           ++index) {
+        const auto operation = program->operations.expanded(index);
+        if (const auto* invoke = fsim::runtime::simir::operation_get_if<
+                fsim::runtime::simir::InvokeSubprogram>(&operation);
+            invoke != nullptr && invoke->callee < subprograms.size()
+            && seen[invoke->callee] == 0U) {
+          seen[invoke->callee] = 1U;
+          work.push_back(&subprograms[invoke->callee]);
+        }
+      }
+    }
+    return false;
+  };
+  const auto calling_processes = [&](const std::string_view name) {
+    std::size_t count = 0;
+    for (const auto& process : project->design.processes()) {
+      count += reaches(process, name) ? 1U : 0U;
+    }
+    return count;
+  };
+  const auto source_formals = calling_processes("selected.source");
+  const auto destination_formals =
+      calling_processes("selected.destination");
+  const auto accumulator_formals =
+      calling_processes("selected.accumulator");
+  const auto procedure_locals = calling_processes("selected.temporary");
+  if (source_formals != 5 || destination_formals != 5
+      || accumulator_formals != 5 || procedure_locals != 4) {
+    std::cerr << "debug locals reached: source=" << source_formals
+              << " destination=" << destination_formals
+              << " accumulator=" << accumulator_formals
+              << " temporary=" << procedure_locals << '\n';
+    for (const auto& program : subprograms) {
+      std::cerr << "  program " << program.name << ':';
+      for (const auto& local : program.debug_locals) {
+        std::cerr << ' ' << local.name;
+      }
+      std::cerr << '\n';
     }
   }
   assert(source_formals == 5);

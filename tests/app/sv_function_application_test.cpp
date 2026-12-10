@@ -49,7 +49,6 @@ struct Capture {
     std::vector<std::string> locals;
     std::string vcd;
     std::string recursive;
-    std::size_t call_operations { };
     std::size_t compiled_processes { };
     std::size_t compiled_modules { };
     fsim::app::NativeCacheStatistics cache;
@@ -110,19 +109,36 @@ Capture run_once(
     Capture capture;
     capture.keys = project->specialization_cache_keys;
     assert(project->design.processes().size() == 1);
-    capture.call_operations = static_cast<std::size_t>(std::ranges::count_if(
-        project->design.processes().front().operations,
-        [](const auto& operation) {
-            return fsim::runtime::simir::operation_holds<
-                fsim::runtime::simir::Call>(operation);
-        }));
-    for (const auto& local :
-        project->design.processes().front().debug_locals) {
-        capture.locals.push_back(local.name);
-    }
-    for (const auto& local :
-        project->design.processes().front().debug_container_locals) {
-        capture.locals.push_back(local.name);
+    // The debug locals the process's calls reach: its own (calls lowered
+    // inline) and, transitively, those of the shared subprogram programs it
+    // invokes (gate BF P1).
+    {
+        const auto& subprograms = project->design.subprograms();
+        std::vector<const fsim::runtime::simir::Process*> work {
+            &project->design.processes().front()
+        };
+        std::vector<std::uint8_t> seen(subprograms.size(), 0U);
+        while (!work.empty()) {
+            const auto* program = work.back();
+            work.pop_back();
+            for (const auto& local : program->debug_locals) {
+                capture.locals.push_back(local.name);
+            }
+            for (const auto& local : program->debug_container_locals) {
+                capture.locals.push_back(local.name);
+            }
+            for (std::size_t index = 0U; index < program->operations.size();
+                 ++index) {
+                const auto operation = program->operations.expanded(index);
+                if (const auto* invoke = fsim::runtime::simir::operation_get_if<
+                        fsim::runtime::simir::InvokeSubprogram>(&operation);
+                    invoke != nullptr && invoke->callee < subprograms.size()
+                    && seen[invoke->callee] == 0U) {
+                    seen[invoke->callee] = 1U;
+                    work.push_back(&subprograms[invoke->callee]);
+                }
+            }
+        }
     }
 
     fsim::app::Simulation simulation {
@@ -318,12 +334,21 @@ void verify(
     assert(calls == expected_call_points);
     // `failing(8'd0)` is a user function call in procedural code, not a
     // constant expression context: its two calls are lowered and run when
-    // the expression does (IEEE 1800-2023 13.4.3).
-    if (capture.call_operations != 43) {
-        std::cerr << "unexpected lowered Call operation count: "
-                  << capture.call_operations << '\n';
+    // the expression does (IEEE 1800-2023 13.4.3), whether the call is
+    // lowered inline or invokes a shared subprogram program (gate BF P1).
+    // Its body is lowered: the formal of `failing` is a debug local the
+    // process's calls reach (inline or in the shared program), and the run
+    // makes its calls (the call points above count them).
+    const bool failing_lowered = std::ranges::find(
+        capture.locals, "failing.divisor") != capture.locals.end();
+    if (!failing_lowered) {
+        std::cerr << "debug locals reached:";
+        for (const auto& name : capture.locals) {
+            std::cerr << ' ' << name;
+        }
+        std::cerr << '\n';
     }
-    assert(capture.call_operations == 43);
+    assert(failing_lowered);
     assert(std::ranges::find(
                capture.locals, "inner.temporary")
         != capture.locals.end());
