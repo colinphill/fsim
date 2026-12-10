@@ -1154,6 +1154,122 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     const auto subprogram_supported = [&](const SubprogramId id, const bool vhdl) {
         return subprogram_check(subprogram_check, id, vhdl);
     };
+    // The VHDL programs a delta-mode member may invoke (REPLAN R7 S6a): the
+    // kernel takes them (subprogram_check) and every activation returns to
+    // the invoking member in the same step: neither they nor a program they
+    // invoke waits, stops, halts, assigns a signal, recurses, or takes
+    // signal or container slots. (Computed before the classify workers read
+    // it; FSIM_STATIC_KERNEL_DELTA_INVOKE=0 leaves invoking processes to the
+    // thread tier.)
+    std::vector<std::uint8_t> returning_programs(subprograms_.size(), 0U);
+    if (const char* text = std::getenv("FSIM_STATIC_KERNEL_DELTA_INVOKE");
+        text == nullptr || std::string_view { text } != "0") {
+        // 0 unvisited, 1 being checked (a recursive invocation: refused), 2
+        // returns, 3 not.
+        std::vector<std::uint8_t> state(subprograms_.size(), 0U);
+        const auto returns = [&](const auto& self, const SubprogramId id) -> bool {
+            if (id >= state.size() || state[id] == 1U) {
+                return false;
+            }
+            if (state[id] != 0U) {
+                return state[id] == 2U;
+            }
+            state[id] = 1U;
+            bool ok = subprogram_supported(id, true);
+            const auto& operations = subprograms_[id].operations;
+            // A runtime check's halt after its failure report never runs
+            // (static_kernel_halt_after_failure) unless a branch reaches it
+            // or 2019 mode may disable failures (IEEE 1076-2019 16.5.6), as
+            // in a process (unreachable_halt).
+            std::vector<std::uint8_t> targeted;
+            const bool failures_end = subprograms_[id].language_standard != "2019";
+            if (ok && failures_end) {
+                targeted.assign(operations.size(), 0U);
+                const auto mark = [&](const std::size_t target) {
+                    if (target < targeted.size()) {
+                        targeted[target] = 1U;
+                    }
+                };
+                for (std::size_t at = 0U; at < operations.size(); ++at) {
+                    Operation scratch;
+                    visit_operation([&](const auto& value) {
+                        using T = std::decay_t<decltype(value)>;
+                        if constexpr (std::is_same_v<T, Jump>) {
+                            mark(value.target);
+                        } else if constexpr (std::is_same_v<T, Branch>) {
+                            mark(value.when_true);
+                            mark(value.when_false);
+                        } else if constexpr (std::is_same_v<T, Call>) {
+                            mark(value.target);
+                            mark(value.return_target);
+                        }
+                    }, operations.expanded_ref(at, scratch));
+                }
+            }
+            const auto unreachable_halt = [&](const std::size_t at) {
+                if (!failures_end || at == 0U || targeted[at] != 0U) {
+                    return false;
+                }
+                Operation before_scratch;
+                Operation scratch;
+                return static_kernel_halt_after_failure(
+                    operations.expanded_ref(at - 1U, before_scratch),
+                    operations.expanded_ref(at, scratch));
+            };
+            std::size_t refused_at = 0U;
+            for (std::size_t at = 0U; at < operations.size() && ok; ++at) {
+                refused_at = at + 1U;
+                Operation scratch;
+                ok = visit_operation([&](const auto& value) -> bool {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                        return value.signals.empty() && value.containers.empty()
+                            && self(self, value.callee);
+                    } else if constexpr (operation_group_contains_v<T, SignalOperationGroup>) {
+                        return std::is_same_v<T, ReadSignal> || std::is_same_v<T, SignalEvent>
+                            || std::is_same_v<T, SignalActive>
+                            || std::is_same_v<T, SignalLastValue>
+                            || std::is_same_v<T, SignalLastEvent>
+                            || std::is_same_v<T, SignalLastActive>
+                            || std::is_same_v<T, ReadSimulationTime>;
+                    } else {
+                        if constexpr (std::is_same_v<T, Halt>) {
+                            return unreachable_halt(at);
+                        } else {
+                            return !(std::is_same_v<T, WaitFor>
+                                || std::is_same_v<T, WaitForever> || std::is_same_v<T, WaitOn>
+                                || std::is_same_v<T, WaitSensitivity>
+                                || std::is_same_v<T, Pause> || std::is_same_v<T, Stop>);
+                        }
+                    }
+                }, operations.expanded_ref(at, scratch));
+            }
+            if (!ok && plan_profile) {
+                std::cerr << "fsim-kernel-plan: program not returning id=" << id << " name="
+                          << subprograms_[id].name;
+                if (refused_at <= operations.size() && refused_at != 0U) {
+                    Operation scratch;
+                    std::cerr << " op=" << refused_at - 1U << " kind="
+                              << operation_type_name(
+                                     operations.expanded_ref(refused_at - 1U, scratch));
+                } else {
+                    std::cerr << " (not kernel-supported)";
+                }
+                std::cerr << '\n';
+            }
+            state[id] = ok ? 2U : 3U;
+            return ok;
+        };
+        for (SubprogramId id = 0U; id < returning_programs.size(); ++id) {
+            returning_programs[id] = returns(returns, id) ? 1U : 0U;
+        }
+    }
+    const auto delta_invocation = [&](const Operation& operation) {
+        const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+        return invoke != nullptr && invoke->signals.empty() && invoke->containers.empty()
+            && invoke->callee < returning_programs.size()
+            && returning_programs[invoke->callee] != 0U;
+    };
 
     stage("pre_classify");
     // 1. Classify member candidates.
@@ -1491,6 +1607,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             const bool overridden = &operation != operations.data() + op;
             supported = (vhdl ? static_kernel_vhdl_operation_supported(operation)
                                   || unreachable_halt(op)
+                                  || delta_invocation(operation)
                                   || (shaped_members
                                       && static_kernel_shaped_member_operation(
                                           operation, shaped_type))
@@ -2344,6 +2461,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         const char* vhdl_text = std::getenv("FSIM_STATIC_KERNEL_VHDL_BEHAVIORAL");
         const bool vhdl_enabled
             = vhdl_text == nullptr || std::string_view { vhdl_text } != "0";
+        std::map<std::string, std::pair<std::size_t, std::string>> thread_reasons;
         for (std::size_t index = 0U; vhdl_enabled && index < process_count;
              ++index) {
             const auto& view = views[index];
@@ -2467,6 +2585,32 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
             if (supported) {
                 candidates[index] = std::move(member);
+                if (plan_profile) {
+                    // Why the process runs as a thread: the operation types
+                    // the delta-mode shapes refuse (waits aside), by set.
+                    std::set<std::string> refused;
+                    for (std::size_t op = 0U; op < count; ++op) {
+                        Operation scratch;
+                        const auto& operation = operations.expanded_ref(op, scratch);
+                        if (!static_kernel_vhdl_operation_supported(operation)
+                            && !operation_holds<WaitSensitivity>(operation)
+                            && !operation_holds<Halt>(operation)) {
+                            refused.insert(operation_type_name(operation));
+                        }
+                    }
+                    std::string key;
+                    for (const auto& name : refused) {
+                        key += name + ",";
+                    }
+                    if (census && !rejection[index].empty()) {
+                        // The delta stage's own reason (FSIM_PROFILE_PHASES).
+                        key = rejection[index] + " | " + key;
+                    }
+                    auto& entry = thread_reasons[key.empty() ? "waits" : key];
+                    if (entry.first++ == 0U) {
+                        entry.second = view.name();
+                    }
+                }
                 if (census) {
                     rejection[index].clear();
                 }
@@ -2481,6 +2625,11 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 }
                 std::cerr << '\n';
             }
+        }
+        for (const auto& [reason, entry] : thread_reasons) {
+            std::cerr << "fsim-kernel-plan: vhdl thread refused=" << reason
+                      << " count=" << entry.first << " example=" << entry.second
+                      << '\n';
         }
     }
     // The placeholder process of a foreign architecture runs no statement:

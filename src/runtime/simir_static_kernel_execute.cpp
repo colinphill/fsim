@@ -1502,8 +1502,10 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
         // An invocation copies its actuals and results between the
         // compiled register files (a verified run records the generic
         // operation's reads and writes below).
+        // (Also a delta-mode VHDL member's, whose invocation returns in its
+        // step, REPLAN R7 S6a.)
         if (shadow_ == nullptr && inst.y == 0U
-            && member.kind == StaticKernelMemberKind::behavioral) {
+            && (member.kind == StaticKernelMemberKind::behavioral || member.vhdl)) {
             if (profile_) {
                 // By the program invoked (instance indices dropped).
                 const auto callee = op.callee < subprogram_members_.size()

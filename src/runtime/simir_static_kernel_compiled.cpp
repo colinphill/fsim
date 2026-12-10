@@ -6159,7 +6159,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 continue;
             }
         }
-        if (behavioral) {
+        // A delta-mode VHDL member's invocation of a program that returns
+        // in the same step (the planner's delta_invocation, REPLAN R7 S6a)
+        // takes the behavioral bridge (KOp::generic, invoke_compiled).
+        if (behavioral
+            || (vhdl && operation_holds<InvokeSubprogram>(member.operations()[pc]))) {
             // Suspensions return to the thread runner; runtime-library
             // operations run through the generic bridge; calls use the
             // synthetic stack; isolated nonrecursive frames compile away.

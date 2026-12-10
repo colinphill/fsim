@@ -1128,6 +1128,18 @@ template <typename Operations, typename ShapedType>
             }
             continue;
         }
+        // An invocation's container copies move kernel arrays to and from
+        // the program's registers, either format (store_container_result;
+        // REPLAN R7 S6a: whether the member may invoke is the planner's).
+        if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            if (std::ranges::all_of(invoke->copies, [&](const SubprogramCopy& copy) {
+                    return copy.kind != SubprogramRegisterKind::container
+                        || shaped_type(static_cast<ContainerRegisterId>(copy.caller)) != nullptr;
+                })) {
+                continue;
+            }
+            return false;
+        }
         bool names = false;
         static_kernel_for_each_container_register(operation,
             [&](const ContainerRegisterId) { names = true; });

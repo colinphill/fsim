@@ -10703,6 +10703,15 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 // E2 K1: a VITAL call, as the compiled body's KOp::vital_*
                 // makes it (the shared VITAL core).
                 run_dedicated_reference(member_index, pc);
+            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                // A delta-mode VHDL member's invocation of a program that
+                // returns in the step (the planner's delta_invocation,
+                // REPLAN R7 S6a) on the member's reference registers, as a
+                // thread's (invoke_boundary): run_activation refuses one that
+                // suspends.
+                auto& results = depth_vectors(activation_results_);
+                static_cast<void>(run_activation(member_index, no_slot, pc, op, results));
+                store_activation_results(member_index, op, results);
             } else {
                 fail(member_index, pc,
                     "static kernel member contains an unsupported operation");
