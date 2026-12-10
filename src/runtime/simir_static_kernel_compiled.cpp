@@ -1902,8 +1902,10 @@ void Interpreter::Impl::StaticKernel::report_interpreted_sites() const
                                   const std::uint32_t member) {
         for (const auto& inst : code.code) {
             // aux 2: an attempt-start report, which calls its helper only
-            // once a library has bound cbAssertionStart.
+            // once a library has bound cbAssertionStart; a program call
+            // runs the program's compiled code.
             if (inst.op != KOp::generic || inst.aux == 2U
+                || inst.aux == generic_program_call
                 || inst.x >= members_[member].operations().size()) {
                 continue;
             }
@@ -6664,9 +6666,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
                         inst.aux = 1U;
                     } else {
+                        // A call of the program's compiled code
+                        // (program_call, REPLAN R7 S5).
                         inst.op = KOp::generic;
                         inst.x = pc;
                         inst.y = 0U;
+                        inst.aux = generic_program_call;
                     }
                 } else {
                     translated = false;

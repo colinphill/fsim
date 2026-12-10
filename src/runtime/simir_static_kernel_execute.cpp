@@ -1699,6 +1699,41 @@ void Interpreter::Impl::StaticKernel::native_generic_kind(
     }
 }
 
+void Interpreter::Impl::StaticKernel::native_program_call(
+    StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
+{
+    constexpr auto invoke_kind = operation_kind_of<InvokeSubprogram>;
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    if (kernel.shadow_ != nullptr) {
+        native_generic_kind<invoke_kind>(frame, registers, at);
+        return;
+    }
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        const auto& inst = program.code[at];
+        const auto member_index = frame->member;
+        auto& scratch = kernel.scratch();
+        scratch.running_position = frame->position;
+        const auto& op = operation_get<InvokeSubprogram>(
+            kernel.members_[member_index].operations()[inst.x]);
+        if (kernel.profile_) {
+            ++kernel.profile_program_calls_;
+        }
+        if (kernel.invoke_compiled(*static_cast<CompiledBody*>(frame->instance), registers,
+                inst, member_index, op, scratch.two_state_running)) {
+            // The template's full code continues after the instruction.
+            frame->reserved = at + 1U;
+            frame->status = 4U;
+        }
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
 void Interpreter::Impl::StaticKernel::plan_sva_table()
 {
     // One entry per (member, directive site), members in order: the
@@ -4118,6 +4153,7 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.shaped = &StaticKernel::native_shaped;
     helpers.shaped_create = &StaticKernel::native_shaped_create;
     helpers.shaped_copy = &StaticKernel::native_shaped_copy;
+    helpers.program_call = &StaticKernel::native_program_call;
     helpers.sva_tick = &StaticKernel::native_sva_tick;
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;

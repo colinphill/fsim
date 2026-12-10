@@ -3052,6 +3052,7 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << " effect=" << profile_native_calls_[1]
               << " notify=" << profile_native_calls_[2]
               << " generic=" << profile_native_calls_[3]
+              << " program_calls=" << profile_program_calls_
               << " slot_changes=" << profile_slot_changes_
               << " schedules=" << profile_schedules_
               << " partition_later=" << profile_schedule_outcomes_[0]
@@ -3383,6 +3384,37 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
         for (std::size_t rank = 0U; rank < generic.size() && rank < 40U; ++rank) {
             std::cerr << "fsim-kernel: generic " << generic[rank].first << ' '
                       << generic[rank].second << '\n';
+        }
+        // The lazy templates by interpreted work (note_lazy_work): their size,
+        // runs and the work threshold of a behavioral one.
+        std::vector<std::pair<std::uint64_t, std::size_t>> lazy_work;
+        for (std::size_t index = 0U; index < lazy_templates_.size(); ++index) {
+            if (lazy_templates_[index].work != 0U || lazy_templates_[index].runs != 0U) {
+                lazy_work.emplace_back(lazy_templates_[index].work, index);
+            }
+        }
+        std::ranges::sort(lazy_work, std::greater<> { });
+        for (std::size_t rank = 0U; rank < lazy_work.size() && rank < 10U; ++rank) {
+            const auto& lazy = lazy_templates_[lazy_work[rank].second];
+            const std::uint64_t size = lazy.code.body->code.size();
+            std::cerr << "fsim-kernel: lazy template " << lazy_work[rank].second
+                      << " size=" << size << " behavioral="
+                      << !lazy.code.body->resume_entries.empty() << " runs=" << lazy.runs
+                      << " work=" << lazy.work << " work_threshold="
+                      << size * (200U + size / 10U) * std::max<std::uint64_t>(1U, lazy_threshold_);
+            for (const auto* unit : lazy.units) {
+                for (std::size_t member = 0U; member < members_.size(); ++member) {
+                    if (&members_[member].native == unit) {
+                        std::cerr << " member=" << member << '('
+                                  << (member < profile_names_.size() ? profile_names_[member]
+                                                                     : std::string { })
+                                  << ") entry=" << (unit->entry != nullptr)
+                                  << " two_state=" << unit->two_state
+                                  << " full_entry=" << (unit->full_entry != nullptr);
+                    }
+                }
+            }
+            std::cerr << '\n';
         }
         std::vector<std::pair<std::uint64_t, std::string>> counts;
         for (const auto& [key, count] : profile_counts_) {

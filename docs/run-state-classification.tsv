@@ -1165,6 +1165,7 @@ kernel.impl	batch_profile_	Prof	profile counters
 kernel.impl	profile_activations_	Prof	profile counters
 kernel.impl	profile_activation_ns_	Prof	profile counters
 kernel.impl	profile_native_calls_	Prof	profile counters
+kernel.impl	profile_program_calls_	Prof	profile counters
 kernel.impl	profile_template_runs_	Prof	profile counters
 kernel.impl	profile_slot_changes_	Prof	profile counters
 kernel.impl	profile_slot_change_counts_	Prof	profile counters

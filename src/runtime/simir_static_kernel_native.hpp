@@ -597,6 +597,11 @@ struct StaticKernelNativeHelpers {
     std::array<void (*)(StaticKernelNativeFrame*, kernel_word::Word* registers,
                    std::uint32_t at),
         256> generic_ops { };
+    /// `fsim_sk_program_call`: a shared program's invocation (KOp::generic
+    /// aux generic_program_call, REPLAN R7 S5) of instruction `at`: runs the
+    /// program's compiled code with the caller's actuals.
+    void (*program_call)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
     /// An interconnect delay write (`fsim_sk_net_delay`, KOp::net_delay):
     /// instruction `at` against the caller's registers.
     void (*net_delay)(StaticKernelNativeFrame*, kernel_word::Word* registers,

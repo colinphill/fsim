@@ -9,6 +9,7 @@
 #include "fsim/runtime/string_methods.hpp"
 #include "fsim/support/parallel_for.hpp"
 
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -428,7 +429,7 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
         // destructor stops the worker first).
         lazy_compiler_->worker = std::thread {
             [compiler = lazy_compiler_.get(), codegen = codegen_,
-                helpers = native_helpers_] {
+                helpers = native_helpers_, profile = profile_] {
                 for (;;) {
                     std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> batch;
                     {
@@ -451,10 +452,26 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
                     // Its profile lines go to the kernel's thread: written
                     // here they could split one of that thread's lines.
                     std::string report;
+                    const auto started = std::chrono::steady_clock::now();
                     try {
                         entries = codegen->compile_reporting(code, helpers, report);
                     } catch (...) {
                         failure = std::current_exception();
+                    }
+                    if (profile) {
+                        // When each batch compiled, and what it held.
+                        const auto ms = [](const auto at) {
+                            return std::chrono::duration<double, std::milli>(
+                                at.time_since_epoch()).count();
+                        };
+                        report += "fsim-kernel: lazy batch started_ms="
+                            + std::to_string(ms(started)) + " compile_ms="
+                            + std::to_string(ms(std::chrono::steady_clock::now()) - ms(started))
+                            + " templates=";
+                        for (const auto& request : batch) {
+                            report += std::to_string(request.first) + ',';
+                        }
+                        report += '\n';
                     }
                     const std::scoped_lock lock { compiler->mutex };
                     compiler->report += report;
@@ -472,6 +489,16 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
         if (!loaded) {
             return;
         }
+    }
+    if (profile_) {
+        std::cerr << "fsim-kernel: lazy request ms="
+                  << std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count()
+                  << " templates=";
+        for (const auto index : lazy_pending_) {
+            std::cerr << index << ',';
+        }
+        std::cerr << '\n';
     }
     {
         const std::scoped_lock lock { lazy_compiler_->mutex };
@@ -505,6 +532,12 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
     if (failure) {
         // As a compile on the kernel's thread would have thrown.
         std::rethrow_exception(failure);
+    }
+    if (profile_ && !done.empty()) {
+        std::cerr << "fsim-kernel: lazy install ms="
+                  << std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count()
+                  << " templates=" << done.size() << '\n';
     }
     for (const auto& [index, entry] : done) {
         if (entry == nullptr) {

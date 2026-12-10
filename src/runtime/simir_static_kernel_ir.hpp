@@ -155,6 +155,9 @@ enum class KOp : std::uint8_t {
     mark,
     /// Executes SimIR operation x of the current member through the
     /// reference value functions; y is the member's register base.
+    /// aux generic_program_call: x is an InvokeSubprogram, a call of the
+    /// program's compiled code (StaticKernel::program_call; generated code
+    /// calls fsim_sk_program_call).
     generic,
     /// d = bits [offset, offset + width) of slot x; imm_a is the slot's word
     /// count (aval words, then bval words).
@@ -423,6 +426,9 @@ enum class KOp : std::uint8_t {
 
 /// KOp::shaped sub of a CopyContainerRegister.
 inline constexpr std::uint8_t shaped_copy = 0xFFU;
+/// KOp::generic aux of a shared program's invocation (REPLAN R7 S5): a call
+/// of the program's compiled code, not an operation helper.
+inline constexpr std::uint8_t generic_program_call = 3U;
 /// KOp::shaped flags. shaped_inline: the operation's static conditions
 /// hold (element and register widths, register kinds, operand counts), so
 /// generated code runs it on the planes and its other fields name its

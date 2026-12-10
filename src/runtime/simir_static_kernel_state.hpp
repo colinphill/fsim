@@ -2329,6 +2329,12 @@ private:
     template <std::size_t K>
     static void native_generic_kind(StaticKernelNativeFrame* frame,
         Word* registers, std::uint32_t at);
+    /// A shared program's call from generated code (KOp::generic aux
+    /// generic_program_call, REPLAN R7 S5): invoke_compiled, which runs the
+    /// program's compiled code (a verified run takes the generic route,
+    /// which records the reads and writes).
+    static void native_program_call(StaticKernelNativeFrame* frame,
+        Word* registers, std::uint32_t at);
     /// Register `reg` of the member's body at storage index base + reg, as
     /// the reference holds its value: narrow with its 'U' mask, chunked
     /// wide, or a wide register of the reference store.
@@ -6360,6 +6366,8 @@ private:
     std::uint64_t profile_activations_ { };
     std::uint64_t profile_activation_ns_ { };
     std::uint64_t profile_native_calls_[6] { };
+    /// Program calls from generated code (native_program_call).
+    std::uint64_t profile_program_calls_ { };
     std::unordered_map<const void*, std::uint64_t> profile_template_runs_;
     std::uint64_t profile_slot_changes_ { };
     /// FSIM_PROFILE_KERNEL_SLOTS: changes per slot.

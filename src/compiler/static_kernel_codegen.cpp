@@ -20067,9 +20067,12 @@ private:
                 builder_.CreateCondBr(bound, report, report_skip);
                 builder_.SetInsertPoint(report);
             }
-            // The helper of the instruction's operation kind (`sub`).
-            auto* callee = helper_symbol(
-                ("fsim_sk_generic_" + std::to_string(inst.sub)).c_str(), type);
+            // The helper of the instruction's operation kind (`sub`), or
+            // a shared program's call (REPLAN R7 S5).
+            auto* callee = inst.aux == detail::generic_program_call
+                ? helper_symbol("fsim_sk_program_call", type)
+                : helper_symbol(
+                      ("fsim_sk_generic_" + std::to_string(inst.sub)).c_str(), type);
             builder_.CreateCall(type, callee,
                 { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
             // The helper reads and writes registers through the pointer.
@@ -23418,6 +23421,7 @@ private:
         add("fsim_sk_shaped", helpers.shaped);
         add("fsim_sk_shaped_create", helpers.shaped_create);
         add("fsim_sk_shaped_copy", helpers.shaped_copy);
+        add("fsim_sk_program_call", helpers.program_call);
         add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);
