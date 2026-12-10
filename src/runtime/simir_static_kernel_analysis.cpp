@@ -939,7 +939,7 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
 
 const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& member,
     KOp& rejected_op, std::uint32_t* rejected_at, const CollapseGuard guard,
-    bool* guarded) const
+    bool* guarded, const CollapseProgram* program) const
 {
     // A collapsed member may run in a different delta, and never on the
     // intermediate input combinations the delta schedule passes through,
@@ -965,9 +965,15 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
                    || (inst.op == KOp::wide_store && inst.sub == 2U))
             && (inst.flags & flag_blocking) == 0U;
     };
-    if (size == 0U || body.entry >= size || !body.resume_entries.empty()) {
+    // A program's run starts at instruction 0 (run_program_direct).
+    const auto entry = program != nullptr ? 0U : body.entry;
+    if (size == 0U || entry >= size
+        || (program == nullptr && !body.resume_entries.empty())) {
         return "code_shape";
     }
+    const auto formal = [&](const std::uint32_t reg) {
+        return program != nullptr && std::ranges::binary_search(program->formals, reg);
+    };
     // Each reached instruction once: allowed, and its register uses and
     // definition (call and return touch only the synthetic call stack).
     std::vector<std::uint8_t> checked(size, 0U);
@@ -1040,8 +1046,47 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
         case KOp::ret:
             allowed = inst.z != 0U;
             break;
+        case KOp::generic:
+            // A shared program's invocation that computes its result from
+            // its actuals and does nothing else.
+            if (inst.aux == generic_program_call) {
+                if (program_call_impurity(member, inst.x) != nullptr) {
+                    rejected_op = inst.op;
+                    return "program_call";
+                }
+                allowed = true;
+            }
+            break;
+        case KOp::suspend:
+            // A program's return ends the run.
+            allowed = program != nullptr && inst.x < member.operations().size()
+                && operation_holds<ReturnSubprogram>(member.operations()[inst.x]);
+            break;
         default:
             break;
+        }
+        if (allowed && program != nullptr) {
+            // A program reads only its actuals: no slot (its invoking
+            // member's inputs name the slots a collapsed run reads) and no
+            // assignment.
+            switch (inst.op) {
+            case KOp::load_slot:
+            case KOp::load_slot9:
+            case KOp::load_field:
+            case KOp::load_field9:
+            case KOp::wide_load:
+            case KOp::store_vhdl:
+            case KOp::wide_store:
+                allowed = false;
+                break;
+            case KOp::extract:
+            case KOp::dynamic_extract:
+            case KOp::dynamic_part_select:
+                allowed = inst.sub != 1U;
+                break;
+            default:
+                break;
+            }
         }
         if (!allowed) {
             rejected_op = inst.op;
@@ -1109,7 +1154,7 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
         }
         return slot;
     };
-    node(0U, body.entry);
+    node(0U, entry);
     for (std::uint32_t current = 0U; current < node_at.size(); ++current) {
         if (node_at.size() > node_limit) {
             return "size";
@@ -1141,6 +1186,9 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
             const auto target = contexts[context].return_at;
             out[0] = target == member.body_end || target >= size
                 ? leave : node(contexts[context].caller, target);
+        } else if (inst.op == KOp::suspend) {
+            // A program's ReturnSubprogram (check_instruction).
+            out[0] = leave;
         } else {
             kinst_flow(inst, at, body, member.operations(), member.body_end, use,
                 def, also, next);
@@ -1189,11 +1237,14 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
         }
     }
     // Upward-exposed uses of registers some run writes: backward liveness
-    // to a fixed point, on the written registers only.
+    // to a fixed point, on the written registers only. A program's
+    // interface registers are written by its invocations: only this one's
+    // formals may be read before the run writes them.
     std::vector<std::uint32_t> compact(registers, no_slot);
     std::uint32_t written = 0U;
     for (std::uint32_t reg = 0U; reg < registers; ++reg) {
-        if (definitions[reg] != 0U) {
+        if (definitions[reg] != 0U
+            || (program != nullptr && std::ranges::binary_search(program->interface, reg))) {
             compact[reg] = written++;
         }
     }
@@ -1235,7 +1286,16 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
             }
         }
         for (std::size_t word = 0U; word < words; ++word) {
-            if (live[word] != 0U) {
+            auto exposed = live[word];
+            if (program != nullptr) {
+                for (const auto reg : program->formals) {
+                    if (reg < registers && compact[reg] != no_slot
+                        && compact[reg] / 64U == word) {
+                        exposed &= ~(std::uint64_t { 1 } << (compact[reg] % 64U));
+                    }
+                }
+            }
+            if (exposed != 0U) {
                 return "carried_state";
             }
         }
@@ -1422,6 +1482,14 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
     // definition makes every use data.
     std::vector<std::uint8_t> data(registers, 0U);
     std::vector<std::uint8_t> controlled(nodes, 0U);
+    // A program's actuals are its invoking member's values.
+    if (program != nullptr) {
+        for (const auto reg : program->formals) {
+            if (reg < registers) {
+                data[reg] = 1U;
+            }
+        }
+    }
     // Only instructions that read nothing but registers (and constant
     // inputs) can define a register that is not data; every other one,
     // including selections that read a slot in place (sub 1), is a source.
@@ -1619,7 +1687,7 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
     // Every use now follows a write in the same run: a register written
     // once, by a constant, holds that constant wherever it is read.
     const auto constant = [&](const std::uint32_t reg) -> std::optional<kw::Word> {
-        if (reg < registers && definitions[reg] == 1U
+        if (reg < registers && definitions[reg] == 1U && !formal(reg)
             && definition[reg]->op == KOp::constant) {
             return kw::Word { definition[reg]->imm_a, definition[reg]->imm_b };
         }
@@ -1684,6 +1752,16 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
                 defer(at, "integer_data");
             }
             break;
+        case KOp::generic:
+            // A program's static checks pass as in its run at time zero:
+            // every run must reach the invocation as that one did.
+            if (inst.aux == generic_program_call && controlled[at] != 0U) {
+                if (rejected_at != nullptr) {
+                    *rejected_at = node_at[at];
+                }
+                return "program_call_controlled";
+            }
+            break;
         default:
             break;
         }
@@ -1694,7 +1772,7 @@ const char* Interpreter::Impl::StaticKernel::collapse_impurity(const Member& mem
     if (pending_reason != nullptr || known) {
         int failed = -1;
         if (const auto* range = prove_collapse_ranges(member, pending, nodes, node_at,
-                successor, ipdom, controlled, data, known, &failed)) {
+                successor, ipdom, controlled, data, known, &failed, program)) {
             if (rejected_at != nullptr && pending_at != no_slot) {
                 // Census: the prover's reason, after the check's own (an
                 // assignment's when that failed).
@@ -1746,13 +1824,85 @@ struct AbstractValue {
 
 } // namespace
 
+const char* Interpreter::Impl::StaticKernel::program_call_impurity(const Member& caller,
+    const std::uint32_t pc) const
+{
+    const auto& operations = caller.operations();
+    const auto* invoke = pc < operations.size()
+        ? operation_get_if<InvokeSubprogram>(&operations[pc]) : nullptr;
+    if (invoke == nullptr) {
+        return "program_shape";
+    }
+    const auto caller_index = static_cast<std::uint32_t>(&caller - members_.data());
+    const auto callee_index = invocation_callee(caller_index, pc, *invoke);
+    if (callee_index >= members_.size() || callee_index == caller_index
+        || !members_[callee_index].compiled
+        || !members_[callee_index].contextual_representatives.empty()) {
+        return "program_member";
+    }
+    // No signal, container, window or driver binding: the activation reads
+    // and writes only the copied registers.
+    if (!invoke->containers.empty() || !invoke->signals.empty()
+        || invoke->callee >= impl_.subprograms.size() || !impl_.subprograms[invoke->callee]
+        || !impl_.subprograms[invoke->callee]->windows.empty()
+        || (invoke->callee < subprogram_drives_.size()
+            && subprogram_drives_[invoke->callee] != 0U)
+        || subprogram_suspends(invoke->callee)) {
+        return "program_binding";
+    }
+    const auto& callee = members_[callee_index];
+    const auto& from = *caller.compiled;
+    const auto& to = *callee.compiled;
+    // Narrow packed copies of one width (the invoking member's analysis
+    // takes the result as one definition).
+    CollapseProgram program;
+    std::size_t results = 0U;
+    for (const auto& copy : invoke->copies) {
+        if (copy.kind != SubprogramRegisterKind::packed || copy.caller >= from.register_widths.size()
+            || copy.callee >= to.register_widths.size()
+            || from.register_widths[copy.caller] == 0U || from.register_widths[copy.caller] > 64U
+            || from.register_widths[copy.caller] != to.register_widths[copy.callee]) {
+            return "program_copy";
+        }
+        if (copy.out) {
+            ++results;
+        } else {
+            program.formals.push_back(copy.callee);
+        }
+    }
+    if (results > 1U) {
+        return "program_results";
+    }
+    std::ranges::sort(program.formals);
+    program.formals.erase(std::ranges::unique(program.formals).begin(), program.formals.end());
+    program.interface = program.formals;
+    if (invoke->callee < subprogram_interface_widths_.size()) {
+        for (const auto& [reg, width] : subprogram_interface_widths_[invoke->callee]) {
+            program.interface.push_back(reg);
+        }
+    }
+    std::ranges::sort(program.interface);
+    program.interface.erase(std::ranges::unique(program.interface).begin(),
+        program.interface.end());
+    const auto [found, inserted] = program_call_purity_.try_emplace(
+        std::pair { callee_index, program.formals }, "recursion");
+    if (!inserted) {
+        return found->second;
+    }
+    KOp op { };
+    found->second = collapse_impurity(callee, op, nullptr, CollapseGuard::none, nullptr,
+        &program);
+    return found->second;
+}
+
 const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member& member,
     const std::vector<std::uint8_t>& pending, const std::uint32_t nodes,
     const std::vector<std::uint32_t>& node_at,
     const std::vector<std::array<std::uint32_t, 2>>& successor,
     const std::vector<std::uint32_t>& ipdom,
     const std::vector<std::uint8_t>& controlled,
-    const std::vector<std::uint8_t>& data, const bool known, int* failed) const
+    const std::vector<std::uint8_t>& data, const bool known, int* failed,
+    const CollapseProgram* program) const
 {
     using Kind = AbstractValue::Kind;
     constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
@@ -2693,6 +2843,14 @@ const char* Interpreter::Impl::StaticKernel::prove_collapse_ranges(const Member&
                 break;
             }
         }
+        // (A program's interface registers hold each invocation's actuals.)
+        if (program != nullptr) {
+            for (const auto reg : program->interface) {
+                if (reg < registers) {
+                    defined[reg] = 1U;
+                }
+            }
+        }
         for (std::uint32_t reg = 0U; reg < registers; ++reg) {
             const auto width = reg < body.register_widths.size() ? body.register_widths[reg] : 0U;
             if (defined[reg] == 0U && width != 0U && width <= 64U
@@ -2834,6 +2992,8 @@ void Interpreter::Impl::StaticKernel::plan_delta_collapse()
 Interpreter::Impl::StaticKernel::CollapsePlan
 Interpreter::Impl::StaticKernel::decide_delta_collapse()
 {
+    // (Program verdicts of this kernel's members.)
+    program_call_purity_.clear();
     // The planner admitted members whose readers are collapsed members or
     // run only in a time step's first round, after signals that only
     // delay-only threads write, which the kernel runs before that round.

@@ -3901,6 +3901,23 @@ bool Interpreter::Impl::StaticKernel::store_compiled_results(CompiledBody& body,
     return stop;
 }
 
+std::uint32_t Interpreter::Impl::StaticKernel::invocation_callee(const std::uint32_t caller,
+    const std::uint32_t pc, const InvokeSubprogram& operation) const
+{
+    auto callee = operation.callee < subprogram_members_.size()
+        ? subprogram_members_[operation.callee] : no_slot;
+    if (!specialized_callees_.empty()) {
+        const auto& member = members_[caller];
+        const auto origin = pc < member.origin.size() ? member.origin[pc] : pc;
+        if (const auto found = specialized_callees_.find(
+                (std::uint64_t { caller } << 32U) | origin);
+            found != specialized_callees_.end()) {
+            callee = found->second;
+        }
+    }
+    return callee;
+}
+
 const Interpreter::Impl::StaticKernel::LeanInvocation&
 Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_index,
     const std::uint32_t pc, const InvokeSubprogram& operation)
@@ -3915,17 +3932,8 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
         return text == nullptr || std::string_view { text } != "0";
     }();
     // The program member run_activation_body would activate.
-    auto callee_index = operation.callee < subprogram_members_.size()
-        ? subprogram_members_[operation.callee] : no_slot;
+    const auto callee_index = invocation_callee(member_index, pc, operation);
     const auto& caller = members_[member_index];
-    if (!specialized_callees_.empty()) {
-        const auto origin = pc < caller.origin.size() ? caller.origin[pc] : pc;
-        if (const auto found = specialized_callees_.find(
-                (std::uint64_t { member_index } << 32U) | origin);
-            found != specialized_callees_.end()) {
-            callee_index = found->second;
-        }
-    }
     // A site runs lean when its program member runs no driving, contextual
     // or windowed activation and takes no container slots, and every copy is
     // a narrow packed register pair of one width and kind (direct_word) or a

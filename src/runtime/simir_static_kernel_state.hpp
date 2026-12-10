@@ -2044,10 +2044,38 @@ private:
     /// is); rejected_op names an operation it cannot run, and rejected_at
     /// (when given) receives the instruction of a check, assertion or
     /// dynamic insert that made it impure.
+    /// collapse_impurity of a shared program's member as one invocation
+    /// runs it (REPLAN C1 B2): its code starts at instruction 0 and ends at
+    /// its ReturnSubprogram; `formals` (sorted) are the registers this
+    /// invocation copies in, data on entry; `interface` (sorted) every
+    /// register any invocation of the program copies in, which a run may
+    /// read before it writes only when it is one of `formals` (the member's
+    /// registers are shared by all invocations).
+    struct CollapseProgram {
+        std::vector<std::uint32_t> formals;
+        std::vector<std::uint32_t> interface;
+    };
     [[nodiscard]] const char* collapse_impurity(const Member& member,
         static_kernel_detail::KOp& rejected_op,
         std::uint32_t* rejected_at = nullptr,
-        CollapseGuard guard = CollapseGuard::none, bool* guarded = nullptr) const;
+        CollapseGuard guard = CollapseGuard::none, bool* guarded = nullptr,
+        const CollapseProgram* program = nullptr) const;
+    /// Null when the shared program invocation at operation `pc` of
+    /// `caller` (a KOp::generic program call) computes its one result from
+    /// its actuals and does nothing else, so a collapsed member may make it:
+    /// its program member is collapse-pure as that invocation runs it
+    /// (collapse_impurity with a CollapseProgram). Otherwise why not.
+    [[nodiscard]] const char* program_call_impurity(const Member& caller,
+        std::uint32_t pc) const;
+    /// program_call_impurity's verdicts by (program member, formals); a
+    /// program being checked holds "recursion".
+    mutable std::map<std::pair<std::uint32_t, std::vector<std::uint32_t>>, const char*>
+        program_call_purity_;
+    /// The program member an invocation at operation `pc` of member
+    /// `caller` activates (its program's, or the site's specialized copy;
+    /// no_slot when none).
+    [[nodiscard]] std::uint32_t invocation_callee(std::uint32_t caller, std::uint32_t pc,
+        const InvokeSubprogram& operation) const;
     /// collapse_impurity's range certificate: every pending check (a range
     /// or integer check, or a dynamic insert's base, that may read slot
     /// values) passes in every run. An abstract execution of the flow graph
@@ -2065,7 +2093,7 @@ private:
         const std::vector<std::uint32_t>& ipdom,
         const std::vector<std::uint8_t>& controlled,
         const std::vector<std::uint8_t>& data, bool known,
-        int* failed = nullptr) const;
+        int* failed = nullptr, const CollapseProgram* program = nullptr) const;
     /// FSIM_KERNEL_COLLAPSE_CENSUS: what an impure instruction computes (its
     /// operand definitions, three levels deep) and, for an assertion, its
     /// severity and message.
