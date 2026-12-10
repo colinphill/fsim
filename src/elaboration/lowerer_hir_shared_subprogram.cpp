@@ -35,15 +35,11 @@ using runtime::simir::SubprogramRegisterKind;
 
 } // namespace
 
-// FSIM_SHARED_SUBPROGRAMS=1 lowers shareable bodies as subprogram programs;
-// read once. Off until every engine runs the invocations natively.
+// Shareable bodies lower as subprogram programs (REPLAN C1: the one mode
+// since FSIM_SHARED_SUBPROGRAMS was deleted).
 bool shared_subprograms_enabled() noexcept
 {
-    static const bool enabled = [] {
-        const char* const value = std::getenv("FSIM_SHARED_SUBPROGRAMS");
-        return value != nullptr && std::string_view { value } == "1";
-    }();
-    return enabled;
+    return true;
 }
 
 namespace {

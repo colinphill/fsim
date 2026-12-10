@@ -23855,17 +23855,11 @@ private:
                 const char* text = std::getenv("FSIM_STATIC_KERNEL_VHDL_LOCALS");
                 return text != nullptr && std::string_view { text } == "1";
             }();
-            // Two-state code keeps no 'U' marks, so its tracked registers
-            // may be locals too (FSIM_STATIC_KERNEL_TWO_STATE_LOCALS=1). Off
-            // by default: on rs mixed P1+b0 (-O3) its compilation keeps
-            // 55-65 MB more at peak with no measured run-time gain (R7 S7c).
-            static const bool two_state_locals = [] {
-                const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE_LOCALS");
-                return text != nullptr && std::string_view { text } == "1";
-            }();
+            // (Two-state code's tracked registers stay in the register file:
+            // as locals, on rs mixed P1+b0 (-O3) its compilation kept 55-65
+            // MB more at peak with no measured run-time gain, R7 S7c.)
             FunctionEmitter emitter(*module, *function, *templates[index].body,
-                vhdl_locals || !templates[index].vhdl
-                    || (two_state_locals && templates[index].two_state),
+                vhdl_locals || !templates[index].vhdl,
                 tier == 2U,
                 templates[index].vhdl,
                 templates[index].two_state,
@@ -24265,7 +24259,7 @@ private:
         identity += LLVM_VERSION_STRING ";";
         identity += host;
         for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
-                 "FSIM_STATIC_KERNEL_VHDL_LOCALS", "FSIM_STATIC_KERNEL_TWO_STATE_LOCALS",
+                 "FSIM_STATIC_KERNEL_VHDL_LOCALS",
                  "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
                  "FSIM_STATIC_KERNEL_OPT_MIN_SIZE", "FSIM_STATIC_KERNEL_OPT_FULL",
                  "FSIM_STATIC_KERNEL_OPT_LEVEL",

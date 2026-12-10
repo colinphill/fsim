@@ -2104,16 +2104,11 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     }();
     // A template of at least 64 instructions gets a two-state variant (a
     // second compilation) only when its instances times its estimated run
-    // size reach this weight (FSIM_STATIC_KERNEL_TWO_STATE_MIN_WEIGHT, 0:
-    // every eligible template). REPLAN R7 S1f: rs_thru_tb's large process
+    // size reach this weight. REPLAN R7 S1f: rs_thru_tb's large process
     // bodies (one to three instances, about 1000 instructions per run)
     // compiled twice for no gain; 4096 and 16384 measured alike, mixed b0
     // 3.33 -> 3.24 s, default budget 2.68 -> 2.63 s.
-    static const std::size_t two_state_min_weight = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE_MIN_WEIGHT");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
-                               : std::size_t { 4096 };
-    }();
+    constexpr std::size_t two_state_min_weight { 4096 };
     for (std::size_t index = 0U; index < templates_.size(); ++index) {
         // Instances times size estimates how much run time a template
         // carries; only the heaviest get the slower optimizing backend.
@@ -2448,12 +2443,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     // A program member specialized on constant arguments (REPLAN R7 S7) is
     // made for its invocations' weight (add_program_specializations): its
     // template is due now, compiled on the background compiler while the
-    // rest starts, instead of after its interpreted work
-    // (FSIM_STATIC_KERNEL_EARLY_PROGRAM_COPIES=0: by its work).
-    static const bool early_copies = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_EARLY_PROGRAM_COPIES");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    // rest starts, instead of after its interpreted work.
+    constexpr bool early_copies = true;
     if (early_copies && !ahead_of_time) {
         std::vector<std::uint8_t> due(lazy_templates_.size(), 0U);
         for (std::size_t unit = 0U; unit < units.size(); ++unit) {

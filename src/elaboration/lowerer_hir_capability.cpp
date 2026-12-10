@@ -2518,26 +2518,7 @@ void Lowerer::clear_hir_unit_caches() const noexcept
 
 std::size_t Lowerer::hir_vhdl_parameter_unit_budget() noexcept
 {
-    static const std::size_t budget = [] {
-        const char* const text
-            = std::getenv("FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET");
-        if (text == nullptr) {
-            return default_hir_vhdl_parameter_unit_budget;
-        }
-        const std::string_view value { text };
-        std::size_t parsed { };
-        const auto* const end = value.data() + value.size();
-        const auto [stop, error]
-            = std::from_chars(value.data(), end, parsed, 10);
-        if (value.empty() || error != std::errc { } || stop != end) {
-            std::cerr << "fsim: warning: FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET='"
-                      << value << "' is not a decimal count; the budget stays "
-                      << default_hir_vhdl_parameter_unit_budget << '\n';
-            return default_hir_vhdl_parameter_unit_budget;
-        }
-        return parsed;
-    }();
-    return budget;
+    return default_hir_vhdl_parameter_unit_budget;
 }
 
 Lowerer::HirVhdlParameterUnit* Lowerer::hir_vhdl_parameter_unit(

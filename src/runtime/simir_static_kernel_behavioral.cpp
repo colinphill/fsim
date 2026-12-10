@@ -2650,11 +2650,7 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
     // the program's member that specialize_member specializes on them (the
     // program itself stays one generic body: Q-BF-05/06). The others, and
     // every reference-evaluated invocation, run the program's own member.
-    // FSIM_STATIC_KERNEL_PROGRAM_SPECIALIZE=0: none.
-    static const bool enabled = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_SPECIALIZE");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    constexpr bool enabled = true;
     const auto count = subprogram_members_.size();
     // A run with execution points (the debugger, --foreign-probes) keeps
     // every statement, call and frame: specialize_member drops DebugPoint
@@ -3151,10 +3147,7 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
 
 void Interpreter::Impl::StaticKernel::pack_constant_locals(const std::uint32_t member_index)
 {
-    static const bool enabled = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_SHAPED_FORMALS");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    constexpr bool enabled = true;
     auto& copy = members_[member_index];
     if (!enabled || !copy.vhdl || copy.program_specialization >= program_specializations_.size()) {
         return;
@@ -3405,11 +3398,7 @@ void Interpreter::Impl::StaticKernel::pack_constant_locals(const std::uint32_t m
 void Interpreter::Impl::StaticKernel::apply_packed_actuals(
     std::vector<std::uint8_t>& done, std::vector<std::uint32_t>& original_size)
 {
-    // FSIM_STATIC_KERNEL_PACKED_ACTUALS=0: every container actual is copied.
-    static const bool enabled = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_PACKED_ACTUALS");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    constexpr bool enabled = true;
     done.assign(members_.size(), 0U);
     original_size.assign(members_.size(), 0U);
     if (profile_) {
@@ -3419,12 +3408,7 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
     if (!enabled) {
         return;
     }
-    // FSIM_STATIC_KERNEL_SHAPED_FORMALS=0: formals of constant shape stay
-    // containers unless read once whole (A/B).
-    static const bool shapes = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_SHAPED_FORMALS");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    constexpr bool shapes = true;
     const auto kind_of = [](const Member& member, const RegisterId reg) {
         return reg < member.register_kinds.size() ? member.register_kinds[reg]
                                                   : ValueKind::logic4;
@@ -4459,10 +4443,7 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
         return lean_sites_[at[pc] - 1U];
     }
     LeanInvocation site;
-    static const bool enabled = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_LEAN_INVOKE");
-        return text == nullptr || std::string_view { text } != "0";
-    }();
+    constexpr bool enabled = true;
     // The program member run_activation_body would activate.
     const auto callee_index = invocation_callee(member_index, pc, operation);
     const auto& caller = members_[member_index];
@@ -10598,10 +10579,7 @@ bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t memb
         // wait, halt or thread step returns to a thread runner (a failed
         // run-time check deoptimizes), and it keeps no call stack or
         // frames, which a thread would own (run_thread_body).
-        static const bool enabled = [] {
-            const char* text = std::getenv("FSIM_STATIC_KERNEL_DIRECT_ACTIVATIONS");
-            return text == nullptr || std::string_view { text } != "0";
-        }();
+        constexpr bool enabled = true;
         // A SystemVerilog function runs in the invoking process too (IEEE
         // 1800-2023 13.4: it executes in zero time, in its caller's thread):
         // one whose compiled code takes no generic operation (whose

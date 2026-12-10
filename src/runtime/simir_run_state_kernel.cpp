@@ -716,6 +716,14 @@ void Kernel::run_state_io(RunStateArchive& ar)
     FSIM_RS_CUSTOM("kernel.sync_wait", epoch);
     FSIM_RS_CUSTOM("kernel.sync_wait", dynamic_event);
     FSIM_RS_IO("kernel.impl", lazy_pending_, ar, *this);
+    if (ar.loading()) {
+        // (Rebuilt: a queued template is not queued again, C1 B1.)
+        for (const auto index : lazy_pending_) {
+            if (index < lazy_due_.size()) {
+                lazy_due_[index] = 1U;
+            }
+        }
+    }
     FSIM_RS_IO("kernel.impl", shuffle_state_, ar, *this);
     FSIM_RS_IO("kernel.impl", debug_children_, ar, *this);
     FSIM_RS_IO("kernel.impl", next_child_process_, ar, *this);

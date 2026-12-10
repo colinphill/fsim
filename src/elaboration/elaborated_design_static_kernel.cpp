@@ -1160,11 +1160,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // the invoking member in the same step: neither they nor a program they
     // invoke waits, stops, halts, assigns a signal, recurses, or takes
     // signal or container slots. (Computed before the classify workers read
-    // it; FSIM_STATIC_KERNEL_DELTA_INVOKE=0 leaves invoking processes to the
-    // thread tier.)
+    // it.)
     std::vector<std::uint8_t> returning_programs(subprograms_.size(), 0U);
-    if (const char* text = std::getenv("FSIM_STATIC_KERNEL_DELTA_INVOKE");
-        text == nullptr || std::string_view { text } != "0") {
+    {
         // 0 unvisited, 1 being checked (a recursive invocation: refused), 2
         // returns, 3 not.
         std::vector<std::uint8_t> state(subprograms_.size(), 0U);

@@ -1230,6 +1230,16 @@ kernel.impl	nettype_queued_	S	empty or false at every save point: the save audit
 kernel.impl	nettype_mutex_	Cfg	wiring: guards the nettype resolution queue against a parallel batch
 kernel.impl	subprogram_members_	D	static: the shared subprogram program member per SubprogramId, from the plan
 kernel.impl	program_specializations_	D	static: the plan's program copies specialized on constant arguments (R7 S7), their constants and copied-in registers, and the sites' packed actuals (R7 S5)
+kernel.impl	program_call_purity_	W	memo of program_call_impurity per program (C1 B2), filled on first use
+kernel.impl	program_bound_containers_	D	static: per program the containers its invocations bind (pack_constant_locals, C1), rebuilt with the bodies
+kernel.impl	program_bound_containers_ready_	D	static: whether program_bound_containers_ was built
+kernel.impl	program_site_table_	D	rebuilt after restore: native program-call site table (C1 B1, reset_program_sites + plan_program_sites); its generation only invalidates sites
+kernel.impl	program_site_rows_	D	rebuilt after restore: per member, its program-call sites (C1 B1)
+kernel.impl	program_site_storage_	D	rebuilt after restore: program-call site rows (C1 B1), planned again from the bodies
+kernel.impl	program_site_copies_	D	rebuilt after restore: the sites' register copy pairs (C1 B1)
+kernel.impl	program_site_helper_runs_	Prof	profile: program-call sites whose helper ran the call (report_interpreted_sites)
+kernel.impl	lazy_callees_	D	derived from the artifact or rebuilt after restore: per lazy template, the lazy templates of the programs it calls (C1 B1)
+kernel.impl	lazy_due_	D	rebuilt after restore from lazy_pending_ (simir_run_state_kernel.cpp): lazy templates already queued (C1 B1)
 kernel.impl	specialized_callees_	D	static: the plan's invocation sites that activate a program copy (R7 S7)
 kernel.impl	lean_sites_	D	derived: the planned lean invocation sites (R7 S5b), from the plan and static member structure
 kernel.impl	subprogram_drives_	D	static: the programs that drive signals, from the plan (REPLAN R3 step 4d)

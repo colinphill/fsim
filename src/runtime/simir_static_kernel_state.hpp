@@ -1988,11 +1988,7 @@ private:
         const InvokeSubprogram& operation, const CompiledBody* instance);
     [[nodiscard]] bool program_sites_enabled() const noexcept
     {
-        static const bool enabled = [] {
-            const char* text = std::getenv("FSIM_STATIC_KERNEL_NATIVE_PROGRAM_CALLS");
-            return text == nullptr || std::string_view { text } != "0";
-        }();
-        return enabled && shadow_ == nullptr && !verify_ && !debug_points_ && !trace_
+        return shadow_ == nullptr && !verify_ && !debug_points_ && !trace_
             && !observe_pending_ && program_site_table_.rows != nullptr;
     }
     /// A program member's container registers at an activation's start: its

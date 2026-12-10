@@ -466,8 +466,8 @@ struct HirCallableBodyRecording {
     const semantic::SpecializedHirUnit& unit,
     std::span<const semantic::DeclarationId> candidates);
 
-// FSIM_SHARED_SUBPROGRAMS=1: shareable bodies lower as the design's
-// subprogram programs (gate BF P1; lowerer_hir_shared_subprogram.cpp).
+// Shareable bodies lower as the design's subprogram programs (gate BF P1;
+// lowerer_hir_shared_subprogram.cpp); always, since REPLAN C1.
 [[nodiscard]] bool shared_subprograms_enabled() noexcept;
 
 class Lowerer;
@@ -9146,13 +9146,12 @@ private:
         HirVhdlParameterUnitKey key,
         const HirVhdlParameterUnitBuilder& build,
         bool native_exempt = false) const;
-    // FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET: the derived parameter units one
-    // (base unit, callee body) pair may build before its calls lower
-    // unspecialized; a decimal count, read once, default
-    // default_hir_vhdl_parameter_unit_budget. 0 builds none; a malformed
-    // value warns once and keeps the default.
+    // The derived parameter units one (base unit, callee body) pair may
+    // build before its calls lower unspecialized: none (REPLAN C1: calls
+    // invoke the shared program; FSIM_HIR_VHDL_PARAMETER_UNIT_BUDGET was
+    // deleted).
     static constexpr std::size_t default_hir_vhdl_parameter_unit_budget {
-        64U
+        0U
     };
     [[nodiscard]] static std::size_t hir_vhdl_parameter_unit_budget() noexcept;
     // Lowerer-owned like hir_class_units_: entries are built once
