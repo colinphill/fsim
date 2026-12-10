@@ -1840,6 +1840,47 @@ private:
     bool invoke_compiled(CompiledBody& body, Word* registers,
         const static_kernel_detail::KInst& inst, std::uint32_t member,
         const InvokeSubprogram& operation, bool two_state_code);
+    /// The results of a compiled invocation (`results`, collected from the
+    /// program's member) into the invoking compiled register file: whether
+    /// two-state code stops (a result with X or 'U' bits).
+    bool store_compiled_results(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        const InvokeSubprogram& operation, SubprogramResults& results, bool two_state_code);
+    /// An invocation site a compiled member runs without the activation
+    /// vectors (REPLAN R7 S5b, invoke_lean): its program member and copies,
+    /// planned at its first run. Packed copies are (caller, callee) register
+    /// pairs, container copies (caller, callee) registers the kernel holds
+    /// natively on both sides.
+    struct LeanInvocation {
+        std::uint32_t callee { static_kernel_detail::no_slot };
+        bool lean { };
+        std::vector<std::pair<RegisterId, RegisterId>> packed_in;
+        std::vector<std::pair<RegisterId, RegisterId>> packed_out;
+        std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_in;
+        std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_out;
+    };
+    /// By (invoking member << 32 | its operation): the site's index in
+    /// lean_sites_ (a deque: a site stays in place while the activation it
+    /// runs plans nested ones).
+    std::unordered_map<std::uint64_t, std::uint32_t> lean_site_of_;
+    std::deque<LeanInvocation> lean_sites_;
+    [[nodiscard]] const LeanInvocation& lean_invocation(std::uint32_t member,
+        std::uint32_t pc, const InvokeSubprogram& operation);
+    /// Runs a lean site's activation (run_activation_body's work for a
+    /// program member that runs directly with every actual a direct word):
+    /// false when this activation cannot (nothing changed), the general path
+    /// then runs it; `stop` as invoke_compiled returns it.
+    bool invoke_lean(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        const InvokeSubprogram& operation, const LeanInvocation& site, bool two_state_code,
+        bool& stop);
+    /// A program member's container registers at an activation's start: its
+    /// program's defaults (subprogram_container_defaults_).
+    void reset_program_containers(Member& callee, SubprogramId program);
+    /// Adds the invocation (by the invoking member's program, or its
+    /// process's call sites) to an error raised in an activation.
+    void note_invocation_error(InterpreterError& error, std::uint32_t caller_index,
+        std::uint32_t pc, const InvokeSubprogram& operation);
     /// An activation whose thread suspended inside the program: its state
     /// while other activations use the member, the invoking process, and
     /// the invoking thread, which waits at its InvokeSubprogram.
