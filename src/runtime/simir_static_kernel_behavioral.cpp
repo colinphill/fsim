@@ -31,6 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <bit>
+#include <list>
 #include <map>
 #include <sstream>
 #include <string>
@@ -170,8 +171,10 @@ private:
         KernelString* target;
         std::string text;
     };
-    /// A deque: lent strings keep their addresses.
-    std::deque<Entry> entries_;
+    /// A list: lent strings keep their addresses, and an operation that
+    /// lends nothing allocates nothing (a std::deque allocates when built;
+    /// REPLAN C3d: one per generic container operation).
+    std::list<Entry> entries_;
 };
 
 std::uint32_t Interpreter::Impl::StaticKernel::spawn_thread(
@@ -4594,7 +4597,7 @@ bool Interpreter::Impl::StaticKernel::store_compiled_results(CompiledBody& body,
             }
             ++next_packed;
         } else if (copy.kind == SubprogramRegisterKind::string) {
-            member.strings[copy.caller] = std::move(results.strings[next_string++]);
+            std::swap(member.strings[copy.caller], results.strings[next_string++]);
         } else {
             store_container_result(member, static_cast<ContainerRegisterId>(copy.caller),
                 std::move(results.containers[next_container]),
@@ -4639,9 +4642,10 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     const auto& caller = members_[member_index];
     // A site runs lean when its program member runs no driving, contextual
     // or windowed activation and takes no container slots, and every copy is
-    // a narrow packed register pair of one width and kind (direct_word) or a
-    // container both members hold natively; the rest of run_activation_body
-    // is then the activation's bookkeeping.
+    // a narrow packed register pair of one width and kind (direct_word), a
+    // container both members hold natively or a string register (copied by
+    // value); the rest of run_activation_body is then the activation's
+    // bookkeeping.
     const char* refused = !enabled ? "disabled"
         : callee_index == no_slot || callee_index >= members_.size() ? "no_member"
         : callee_index == member_index ? "recursive"
@@ -4702,8 +4706,15 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
                 refused = lean ? nullptr : "container_copy";
                 (copy.out ? site.containers_out : site.containers_in).emplace_back(from, to);
             } else {
-                lean = false;
-                refused = "string_copy";
+                // (KernelString registers, both members' own.)
+                lean = copy.caller < caller.strings.size()
+                    && copy.callee < callee.strings.size();
+                refused = lean ? nullptr : "string_copy";
+                if (copy.out) {
+                    site.strings_out.emplace_back(copy.callee, copy.caller);
+                } else {
+                    site.strings_in.emplace_back(copy.caller, copy.callee);
+                }
             }
         }
         if (lean && site.packed_in.size() > 16U) {
@@ -4795,6 +4806,9 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     const auto refuse = [&](const char* why) {
         if (profile_) {
             ++profile_counts_[std::string { "native program call refused " } + why];
+            // (The site's own, for the "program call not direct" lines.)
+            ++profile_counts_["site refused " + std::to_string(caller_index) + ' '
+                + std::to_string(inst.z) + ' ' + why];
         }
     };
     if (caller_index >= program_site_rows_.size() || instance == nullptr) {
@@ -4842,6 +4856,8 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     const auto& caller = members_[caller_index];
     // The caller's own body (not a partition's or fused group's), and an
     // invocation that copies narrow registers only.
+    // (String actuals are copied in by fsim_sk_program_prepare; string
+    // results by fsim_sk_program_finish, below.)
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !lean.containers_in.empty() || !lean.containers_out.empty()
         || callee.subprogram == no_slot) {
@@ -4984,7 +5000,10 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     site.two_state_runs = &fast_runs_[lean.callee].two_state_runs;
     site.two_state_running = reinterpret_cast<std::uint8_t*>(&scratch_.two_state_running);
     site.member = lean.callee;
-    site.return_at = *return_at;
+    // A string result is copied back by the helper: generated code takes
+    // fsim_sk_program_finish after the callee's code (its return never
+    // matches), whose invoke_lean copies every result (REPLAN C3d).
+    site.return_at = lean.strings_out.empty() ? *return_at : no_slot;
     site.caller_process = caller.process;
     site.entry = reinterpret_cast<const void* const*>(&callee.native.entry);
     site.planned = reinterpret_cast<const void*>(callee.native.entry);
@@ -5107,9 +5126,13 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
                 reset_program_containers(callee, operation.callee);
             }
             if (site.strings) {
+                // (Each keeps its buffer, run_activation_body.)
                 for (auto& value : callee.strings) {
-                    value = KernelString { };
+                    value.clear();
                 }
+            }
+            for (const auto [from, to_reg] : site.strings_in) {
+                callee.strings[to_reg].assign(caller.strings[from].view());
             }
             for (const auto [from, to_reg] : site.containers_in) {
                 store_container_result(callee, to_reg, { }, native_held_container(caller, from));
@@ -5160,6 +5183,9 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             }
             for (const auto [to_reg, from] : site.containers_out) {
                 store_container_result(caller, to_reg, { }, native_held_container(callee, from));
+            }
+            for (const auto [from, to_reg] : site.strings_out) {
+                caller.strings[to_reg].assign(callee.strings[from].view());
             }
             return true;
         }
@@ -5271,8 +5297,10 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     // By packed in copy: the compiled word stored directly (caller_body).
     auto& words = actuals.words;
     words.clear();
+    // String actuals go into the kept entries (their buffers reused: an
+    // activation of a UVVM call copies a message string in each time).
     auto& strings = actuals.strings;
-    strings.clear();
+    std::size_t string_count = 0U;
     // Container values are shared, copy-on-write (as the reference's frame
     // copy), or (a register the kernel holds natively) the kernel
     // container whose header holds the actual (container_headers).
@@ -5313,7 +5341,12 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
         } else if (copy.kind == SubprogramRegisterKind::string
             && copy.caller < caller.strings.size()
             && copy.callee < callee.strings.size()) {
-            strings.push_back(caller.strings[copy.caller]);
+            if (string_count < strings.size()) {
+                strings[string_count].assign(caller.strings[copy.caller].view());
+            } else {
+                strings.push_back(caller.strings[copy.caller]);
+            }
+            ++string_count;
         } else if (container_copy(copy) && caller.dynamic_container(copy.caller)) {
             // A container copied in and back moves (subprogram_copy_moves).
             containers.push_back(subprogram_copy_moves(copies, index)
@@ -5420,7 +5453,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     // Its string registers start empty (the reference's fresh frame): a
     // string an earlier activation built is not this one's.
     for (auto& value : callee.strings) {
-        value = KernelString { };
+        value.clear();
     }
     {
         std::size_t next_packed = 0U;
@@ -5437,7 +5470,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 }
                 ++next_packed;
             } else if (copy.kind == SubprogramRegisterKind::string) {
-                callee.strings[copy.callee] = std::move(strings[next_string++]);
+                // (The entry keeps the register's buffer for the next.)
+                std::swap(callee.strings[copy.callee], strings[next_string++]);
             } else {
                 const auto id = static_cast<ContainerRegisterId>(copy.callee);
                 const auto source = container_headers[next_container];
@@ -5649,7 +5683,8 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
     auto& containers = results.containers;
     packed.clear();
     results.words.clear();
-    strings.clear();
+    // (Kept entries, their buffers reused, as the actuals'.)
+    std::size_t string_count = 0U;
     containers.clear();
     results.container_headers.clear();
     const auto copy_failure = [&](const SubprogramCopy& copy) {
@@ -5689,7 +5724,12 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
         } else if (copy.kind == SubprogramRegisterKind::string
             && copy.caller < caller.strings.size()
             && copy.callee < callee.strings.size()) {
-            strings.push_back(callee.strings[copy.callee]);
+            if (string_count < strings.size()) {
+                strings[string_count].assign(callee.strings[copy.callee].view());
+            } else {
+                strings.push_back(callee.strings[copy.callee]);
+            }
+            ++string_count;
         } else if (container_copy(copy) && callee.dynamic_container(copy.callee)) {
             containers.push_back(callee.dynamic_containers[copy.callee]);
             results.container_headers.push_back(no_container);
@@ -5721,7 +5761,7 @@ void Interpreter::Impl::StaticKernel::store_activation_results(
         if (copy.kind == SubprogramRegisterKind::packed) {
             caller.registers[copy.caller] = std::move(results.packed[next_packed++]);
         } else if (copy.kind == SubprogramRegisterKind::string) {
-            caller.strings[copy.caller] = std::move(results.strings[next_string++]);
+            std::swap(caller.strings[copy.caller], results.strings[next_string++]);
         } else {
             store_container_result(caller, static_cast<ContainerRegisterId>(copy.caller),
                 std::move(results.containers[next_container]),
@@ -7799,7 +7839,14 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     shared != no_container) {
                     // An object the kernel holds as a shared value (a VHDL
                     // variable: a blocking write, IEEE 1076-2008 10.6.2): it
-                    // takes the register's value, shared.
+                    // takes the register's value, shared. A register that
+                    // still shares the object's value (read, not edited: a
+                    // protected method writes back every variable it read)
+                    // changes nothing.
+                    if (references_[shared] == source && !op.nonblocking
+                        && !op.transaction_signal && verify_objects_ == nullptr) {
+                        return;
+                    }
                     if (op.nonblocking || op.transaction_signal
                         || !(references_[shared]->type == value.type)) {
                         fail(member_index, pc,

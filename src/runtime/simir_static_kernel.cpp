@@ -3231,7 +3231,14 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                       << (site.first < profile_names_.size() ? profile_names_[site.first]
                                                              : std::string { })
                       << ") call=" << site.second << " helper=" << counts.first
-                      << " bytecode=" << counts.second << '\n';
+                      << " bytecode=" << counts.second;
+            const auto prefix = "site refused " + std::to_string(site.first) + ' '
+                + std::to_string(site.second) + ' ';
+            if (const auto why = profile_counts_.lower_bound(prefix);
+                why != profile_counts_.end() && why->first.starts_with(prefix)) {
+                std::cerr << " refused=" << why->first.substr(prefix.size());
+            }
+            std::cerr << '\n';
         }
     }
     std::cerr << "fsim-kernel: activation_ms="
@@ -3573,6 +3580,44 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
         for (std::size_t rank = 0U; rank < generic.size() && rank < 40U; ++rank) {
             std::cerr << "fsim-kernel: generic " << generic[rank].first << ' '
                       << generic[rank].second << '\n';
+        }
+        // Every site's count by operation kind (the key's first word) and
+        // why its first container register is reference-format (the census
+        // tag: prog, prop, fmt, shared), so the rows above are seen against
+        // all of them.
+        std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> kinds;
+        for (const auto& [count, key] : generic) {
+            auto kind = key.substr(0U, key.find(' '));
+            for (const char* why : { "/prog/", "/prop/", "/fmt/", "/shared/" }) {
+                if (key.find(why) != std::string::npos) {
+                    kind += std::string { " " } + (why + 1);
+                    kind.pop_back();
+                    break;
+                }
+            }
+            auto& entry = kinds[kind];
+            entry.first += count;
+            ++entry.second;
+        }
+        for (const auto& [kind, entry] : kinds) {
+            std::cerr << "fsim-kernel: generic-kind " << kind << " count=" << entry.first
+                      << " sites=" << entry.second << '\n';
+        }
+        // The prog sites by program (their pg= tag), the most first.
+        std::map<std::string, std::uint64_t> programs;
+        for (const auto& [count, key] : generic) {
+            if (const auto at = key.find(" pg="); at != std::string::npos) {
+                programs[key.substr(at + 4U, key.find(' ', at + 4U) - at - 4U)] += count;
+            }
+        }
+        std::vector<std::pair<std::uint64_t, std::string>> by_program;
+        for (const auto& [program, count] : programs) {
+            by_program.emplace_back(count, program);
+        }
+        std::ranges::sort(by_program, std::greater<> { });
+        for (std::size_t rank = 0U; rank < by_program.size() && rank < 40U; ++rank) {
+            std::cerr << "fsim-kernel: generic-program " << by_program[rank].second
+                      << " count=" << by_program[rank].first << '\n';
         }
         // The lazy templates by interpreted work (note_lazy_work): their size,
         // runs and the work threshold of a behavioral one.
@@ -7838,13 +7883,13 @@ void Interpreter::Impl::StaticKernel::copy_container(
     if (destination == source) {
         return;
     }
-    if (to.object != no_container_object
-        || to.storage != StaticKernelContainerStorage::elements
+    if (to.storage != StaticKernelContainerStorage::elements
         || from.storage != StaticKernelContainerStorage::elements
         || to.element_words != from.element_words) {
-        // A design memory, or one held as signals (an array argument copied
-        // in or out): changed elements are written as element writes, which
-        // notify the memory's readers.
+        // A memory held as signals (an array argument copied in or out):
+        // changed elements are written as element writes, which notify the
+        // memory's readers. (Arena storage has none: an element write is
+        // its words, write_container_element.)
         for (std::uint32_t ordinal = 0U; ordinal < to.count; ++ordinal) {
             auto value = container_element(from, ordinal);
             if (!(value == container_element(to, ordinal))) {

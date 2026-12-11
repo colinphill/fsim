@@ -675,7 +675,8 @@ inline void operation_written_registers_of(const T& op,
             }
         }
     } else {
-        std::vector<RegisterId> reads;
+        // (Kept, so a generic operation per run step allocates nothing.)
+        thread_local std::vector<RegisterId> reads;
         std::optional<RegisterId> write;
         operation_registers_of(op, reads, write);
         if (write) {

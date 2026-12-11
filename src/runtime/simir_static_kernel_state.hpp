@@ -1987,6 +1987,9 @@ private:
         std::vector<LeanWord> packed_out;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_in;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_out;
+        /// String registers copied by value (REPLAN C3d), as the packed ones.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_in;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_out;
     };
     /// The planned sites (a deque: a site stays in place while the
     /// activation it runs plans nested ones; Member::lean_site_at).

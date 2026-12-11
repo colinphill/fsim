@@ -623,7 +623,12 @@ PackedLogic4::PackedLogic4(std::size_t width, Logic4 initial)
     : width_and_logic9_(checked_packed_width(width))
 {
     if (uses_inline_storage()) {
+        // The inline words start zero: a zero value is filled (the static
+        // kernel builds one per compiled word it reads as a value).
         std::construct_at(&storage_.inline_value);
+        if (initial == Logic4::zero) {
+            return;
+        }
     } else {
         std::construct_at(&storage_.indirect);
         std::construct_at(&extra_storage().wide,

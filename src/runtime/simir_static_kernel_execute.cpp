@@ -1573,6 +1573,12 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
                 && (program >= subprogram_native_containers_.size()
                     || subprogram_native_containers_[program] == 0U)) {
                 why = "prog";
+                // Which program, and whether it may suspend (s) or is on
+                // a cycle of invocations (r) (REPLAN C3d census).
+                if (detail.find(" pg=") == std::string::npos) {
+                    detail += " pg=" + std::to_string(program)
+                        + (subprogram_suspends(program) ? "s" : "r");
+                }
             } else if (program != no_slot && program < subprogram_shared_containers_.size()
                 && id < subprogram_shared_containers_[program].size()
                 && subprogram_shared_containers_[program][id] != 0U) {
@@ -1769,8 +1775,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
         }
         if (site.strings) {
             for (auto& value : callee.strings) {
-                value = KernelString { };
+                value.clear();
             }
+        }
+        // The string actuals (invoke_lean's).
+        const auto& caller = kernel.members_[member_index];
+        for (const auto [from, to] : site.strings_in) {
+            callee.strings[to].assign(caller.strings[from].view());
         }
         if (auto& body = *callee.compiled; body.call_stack_base != 0U) {
             // As run_program_direct: the calls start on an empty stack.
@@ -4434,7 +4445,7 @@ PackedLogic4 Interpreter::Impl::StaticKernel::wide_value_at(
         unknown = unknown || registers[base + chunks + chunk].a != 0U
             || registers[base + chunks + chunk].b != 0U;
     }
-    if (!unknown) {
+    if (!unknown && kind != ValueKind::logic9) {
         // One buffer for both planes; short values stay off the heap.
         std::array<std::uint64_t, 16> inline_planes;
         std::vector<std::uint64_t> heap_planes;
@@ -4447,25 +4458,33 @@ PackedLogic4 Interpreter::Impl::StaticKernel::wide_value_at(
             planes[chunk] = registers[base + chunk].a;
             planes[chunks + chunk] = registers[base + chunk].b;
         }
-        auto result = PackedLogic4::from_word_planes(width,
+        return PackedLogic4::from_word_planes(width,
             { planes, chunks }, { planes + chunks, chunks });
-        return kind == ValueKind::logic9 ? result.promoted_to_logic9() : result;
     }
-    std::array<std::vector<std::uint64_t>, 4> planes;
-    for (auto& plane : planes) {
-        plane.resize(chunks);
+    // The Logic9 code planes, built directly (a nine-valued kind's known
+    // value too: logic9_planes maps 0, 1, X and Z as promote_to_logic9),
+    // in one buffer that keeps short values off the heap.
+    const bool masked = (entry & wide_unknown_flag) != 0U;
+    std::array<std::uint64_t, 32> inline_codes;
+    std::vector<std::uint64_t> heap_codes;
+    auto* codes = inline_codes.data();
+    if (4U * chunks > inline_codes.size()) {
+        heap_codes.resize(4U * chunks);
+        codes = heap_codes.data();
     }
     for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
-        const auto codes = kw::logic9_planes(registers[base + chunk],
-            std::min(64U, width - 64U * chunk), registers[base + chunks + chunk].a,
-            registers[base + chunks + chunk].b);
-        planes[0][chunk] = codes.p0;
-        planes[1][chunk] = codes.p1;
-        planes[2][chunk] = codes.p2;
-        planes[3][chunk] = codes.p3;
+        const auto planes = kw::logic9_planes(registers[base + chunk],
+            std::min(64U, width - 64U * chunk),
+            masked ? registers[base + chunks + chunk].a : 0U,
+            masked ? registers[base + chunks + chunk].b : 0U);
+        codes[chunk] = planes.p0;
+        codes[chunks + chunk] = planes.p1;
+        codes[2U * chunks + chunk] = planes.p2;
+        codes[3U * chunks + chunk] = planes.p3;
     }
-    return PackedLogic4::from_logic9_word_planes(width, planes[0], planes[1],
-        planes[2], planes[3]);
+    return PackedLogic4::from_logic9_word_planes(width, { codes, chunks },
+        { codes + chunks, chunks }, { codes + 2U * chunks, chunks },
+        { codes + 3U * chunks, chunks });
 }
 
 void Interpreter::Impl::StaticKernel::set_wide_value(const CompiledBody& body,
@@ -4482,23 +4501,32 @@ void Interpreter::Impl::StaticKernel::set_wide_value_at(const CompiledBody& body
     const auto base = entry & ~wide_unknown_flag;
     const auto chunks = wide_chunks(width);
     if ((entry & wide_unknown_flag) == 0U || !value.is_logic9()) {
-        const auto logic4 = Impl::coerce_value_kind(value, ValueKind::logic4);
-        const auto a = logic4.aval_words();
-        const auto b = logic4.bval_words();
-        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
-            const auto m = kw::mask(std::min(64U, width - 64U * chunk));
-            registers[base + chunk] = { (chunk < a.size() ? a[chunk] : 0U) & m,
-                (chunk < b.size() ? b[chunk] : 0U) & m };
-            if ((entry & wide_unknown_flag) != 0U) {
-                registers[base + chunks + chunk] = { };
+        // (A Logic4 value's own words: no coerced copy.)
+        const auto store = [&](const PackedLogic4& logic4) {
+            const auto a = logic4.aval_words();
+            const auto b = logic4.bval_words();
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                const auto m = kw::mask(std::min(64U, width - 64U * chunk));
+                registers[base + chunk] = { (chunk < a.size() ? a[chunk] : 0U) & m,
+                    (chunk < b.size() ? b[chunk] : 0U) & m };
+                if ((entry & wide_unknown_flag) != 0U) {
+                    registers[base + chunks + chunk] = { };
+                }
             }
+        };
+        if (value.is_logic9()) {
+            store(Impl::coerce_value_kind(value, ValueKind::logic4));
+        } else {
+            store(value);
         }
         return;
     }
     // Every Logic9 code has a representation: the word and its masks. A
     // design without weak sources (CompiledBody::weak) has no weak mask.
+    const std::array planes { value.logic9_plane_words(0U), value.logic9_plane_words(1U),
+        value.logic9_plane_words(2U), value.logic9_plane_words(3U) };
     const auto plane = [&](const std::uint32_t index, const std::uint32_t chunk) {
-        const auto words = value.logic9_plane_words(index);
+        const auto& words = planes[index];
         return chunk < words.size() ? words[chunk] : 0U;
     };
     for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
