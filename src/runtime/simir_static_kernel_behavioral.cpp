@@ -5647,6 +5647,9 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
             parked_activations_.push_back(std::make_unique<ParkedActivation>());
         }
         auto& record = *parked_activations_[id];
+        if (profile_) {
+            ++profile_counts_["activations parked"];
+        }
         capture_activation(callee, record.state);
         record.process = callee.process;
         record.callee_member = callee_index;
@@ -6138,6 +6141,9 @@ Interpreter::Impl::StaticKernel::invoke_boundary(const std::uint32_t index,
                 }
                 member.registers[copy.caller] = std::move(*value);
             }
+        }
+        if (profile_) {
+            ++profile_counts_["boundary invocations"];
         }
         if (run_activation(member_index, index, pc, operation, results) != no_slot) {
             return Boundary::wait_invocation;

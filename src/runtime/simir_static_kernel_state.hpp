@@ -2515,7 +2515,7 @@ private:
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
     struct ObjectView;
-    const std::vector<ObjectView>& object_views_of(std::uint32_t member_index);
+    std::vector<ObjectView>& object_views_of(std::uint32_t member_index);
     void note_object_view(std::uint32_t shared, std::uint32_t member_index,
         ContainerRegisterId id);
     [[nodiscard]] bool writes_object_in_place(std::uint32_t member_index,
@@ -4625,6 +4625,15 @@ private:
     struct ObjectView {
         std::uint32_t object { };
         std::uint8_t flags { };
+        /// The shared-value object this register was last noted holding
+        /// (note_object_view), else no_container.
+        std::uint32_t noted { static_kernel_detail::no_container };
+    };
+    struct ViewHolder {
+        std::uint32_t member { };
+        ContainerRegisterId reg { };
+        /// The register is a view in its member (view_flags_view).
+        bool view { };
     };
     static constexpr std::uint8_t view_flag_read = 1U;
     static constexpr std::uint8_t view_flag_written = 2U;
@@ -4635,7 +4644,7 @@ private:
     /// register) pairs that read it or wrote it back, the holders
     /// writes_object_in_place may count besides the object
     /// (note_object_view).
-    std::vector<std::vector<std::pair<std::uint32_t, ContainerRegisterId>>> view_holders_;
+    std::vector<std::vector<ViewHolder>> view_holders_;
     /// The value of kernel dynamic object container `container` (the
     /// replay's when one runs), and its replacement.
     [[nodiscard]] ContainerValue dynamic_object_value(std::uint32_t container) const;

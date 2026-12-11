@@ -1559,7 +1559,7 @@ std::optional<bool> Interpreter::Impl::StaticKernel::shaped_query_in_place(
         std::optional<RegisterId> { op.value }, two_state_code);
 }
 
-const std::vector<Interpreter::Impl::StaticKernel::ObjectView>&
+std::vector<Interpreter::Impl::StaticKernel::ObjectView>&
 Interpreter::Impl::StaticKernel::object_views_of(const std::uint32_t member_index)
 {
     // The member's registers naming a shared-value object (built on first
@@ -1621,24 +1621,43 @@ void Interpreter::Impl::StaticKernel::note_object_view(const std::uint32_t share
     // A register that now holds a shared-value object's value, read from it
     // or written back to it (writes_object_in_place counts the holders
     // among these). Entries whose register holds another value go when the
-    // list grows.
+    // list grows. (A register noted for this object last needs no scan; a
+    // program bound to another object meanwhile is scanned, so no register
+    // is listed twice.)
+    auto& views = object_views_of(member_index);
+    const bool in_range = static_cast<std::size_t>(id) + 1U < views.size();
+    if (in_range && views[id].noted == shared) {
+        return;
+    }
     if (view_holders_.size() <= shared) {
         view_holders_.resize(references_.size());
     }
     auto& holders = view_holders_[shared];
-    for (const auto& [member, reg] : holders) {
-        if (member == member_index && reg == id) {
-            return;
+    const bool listed = std::ranges::any_of(holders, [&](const ViewHolder& entry) {
+        return entry.member == member_index && entry.reg == id;
+    });
+    if (!listed) {
+        if (holders.size() >= 16U) {
+            std::erase_if(holders, [&](const ViewHolder& entry) {
+                const auto& registers = members_[entry.member].dynamic_containers;
+                const bool gone = entry.reg >= registers.size()
+                    || registers[entry.reg] != references_[shared];
+                if (gone) {
+                    auto& other = object_views_[entry.member];
+                    if (static_cast<std::size_t>(entry.reg) + 1U < other.size()
+                        && other[entry.reg].noted == shared) {
+                        other[entry.reg].noted = no_container;
+                    }
+                }
+                return gone;
+            });
         }
+        holders.push_back({ member_index, id,
+            in_range && views[id].flags == view_flags_view });
     }
-    if (holders.size() >= 16U) {
-        std::erase_if(holders, [&](const auto& entry) {
-            const auto& registers = members_[entry.first].dynamic_containers;
-            return entry.second >= registers.size()
-                || registers[entry.second] != references_[shared];
-        });
+    if (in_range) {
+        views[id].noted = shared;
     }
-    holders.emplace_back(member_index, id);
 }
 
 bool Interpreter::Impl::StaticKernel::writes_object_in_place(
@@ -1689,21 +1708,17 @@ bool Interpreter::Impl::StaticKernel::writes_object_in_place(
     if (references_[shared] != storage) {
         return copies("register holds another value");
     }
-    // The holders: the object, this register and the views noted.
+    // The holders: the object, this register and the views noted that
+    // still hold the value (a noted register holding the object's value is
+    // a view of it).
     long holders = 2L;
     if (storage.use_count() > holders && shared < view_holders_.size()) {
-        for (const auto& [other_member, reg] : view_holders_[shared]) {
-            if (other_member == member_index && reg == id) {
+        for (const auto& entry : view_holders_[shared]) {
+            if (!entry.view || (entry.member == member_index && entry.reg == id)) {
                 continue;
             }
-            const auto& registers = members_[other_member].dynamic_containers;
-            if (reg >= registers.size() || registers[reg] != storage) {
-                continue;
-            }
-            const auto& other_views = object_views_of(other_member);
-            if (static_cast<std::size_t>(reg) + 1U < other_views.size()
-                && other_views[reg].flags == view_flags_view
-                && view_object(other_member, other_views[reg]) == shared) {
+            const auto& registers = members_[entry.member].dynamic_containers;
+            if (entry.reg < registers.size() && registers[entry.reg] == storage) {
                 ++holders;
             }
         }
