@@ -2,8 +2,10 @@
 #pragma once
 
 #include "application_internal.hpp"
+#include "fsim/artifact/object.hpp"
 
 #include <map>
+#include <memory>
 
 namespace fsim::app::application_detail {
 
@@ -13,6 +15,10 @@ struct WorkspaceObjectSelection {
     // Present only for managed catalog selections. Manual object spans retain
     // their caller-specified order.
     std::optional<std::size_t> catalog_rank { };
+    // The object's metadata as the selection read it (managed catalog
+    // selections: workspace_object_selections checks its fingerprint), so
+    // the load reads it once (C4); null: read at load.
+    std::shared_ptr<const artifact::ObjectMetadata> metadata { };
 };
 
 struct WorkspaceCompiledObject {

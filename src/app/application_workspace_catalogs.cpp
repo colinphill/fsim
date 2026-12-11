@@ -590,13 +590,15 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
             }
             selection.path = std::move(*path);
             selection.catalog_rank = rank;
-            const auto metadata = artifact::load_object_metadata(selection.path, diagnostics);
+            auto metadata = artifact::load_object_metadata(selection.path, diagnostics);
             if (!metadata || metadata->compilation_digest != artifact.fingerprint) {
                 if (!diagnostics.has_error()) {
                     workspace_error(diagnostics, "compiled object fingerprint differs from the library catalog: " + catalog.location.name + "." + artifact.id);
                 }
                 return { };
             }
+            selection.metadata
+                = std::make_shared<const artifact::ObjectMetadata>(std::move(*metadata));
             result.push_back(std::move(selection));
         }
     }

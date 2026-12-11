@@ -30,6 +30,18 @@ struct OrderedSelection {
     std::string key;
 };
 
+// The metadata the selection read, else the object's read now.
+std::shared_ptr<const artifact::ObjectMetadata> selection_metadata(
+    const WorkspaceObjectSelection& selection, diagnostic::Engine& diagnostics)
+{
+    if (selection.metadata) {
+        return selection.metadata;
+    }
+    auto loaded = artifact::load_object_metadata(selection.path, diagnostics);
+    return loaded ? std::make_shared<const artifact::ObjectMetadata>(std::move(*loaded))
+                  : nullptr;
+}
+
 std::optional<std::vector<const WorkspaceObjectSelection*>>
 ordered_workspace_objects(const std::span<const WorkspaceObjectSelection> objects,
     diagnostic::Engine& diagnostics)
@@ -63,8 +75,7 @@ ordered_workspace_objects(const std::span<const WorkspaceObjectSelection> object
             if (selection.active_units.empty()) {
                 continue;
             }
-            const auto metadata = artifact::load_object_metadata(
-                selection.path, diagnostics);
+            const auto metadata = selection_metadata(selection, diagnostics);
             if (!metadata) {
                 return std::nullopt;
             }
@@ -503,7 +514,7 @@ std::optional<CompilationWorkspace> load_workspace_objects(
                 continue;
             }
             diagnostic::Engine quiet;
-            const auto metadata = artifact::load_object_metadata(entry->path, quiet);
+            const auto metadata = selection_metadata(*entry, quiet);
             if (!metadata) {
                 sets.clear();
                 metadata_complete = false;
@@ -562,8 +573,7 @@ std::optional<CompilationWorkspace> load_workspace_objects(
         if (!input) {
             return std::nullopt;
         }
-        const auto metadata = artifact::load_object_metadata(
-            selection.path, diagnostics);
+        const auto metadata = selection_metadata(selection, diagnostics);
         if (!metadata) {
             return std::nullopt;
         }
