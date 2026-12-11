@@ -450,6 +450,17 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                 probe.parts[1] = of(body.code);
                 probe.parts[2] = of(body.registers) + of(body.wide_registers);
                 probe.parts[3] = of(body.register_widths);
+                probe.tables[0] = of(body.wide_base);
+                probe.tables[1] = sizeof(std::uint32_t)
+                    * static_cast<std::uint64_t>(std::ranges::count(body.wide_base, 0U));
+                probe.tables[2] = of(body.wide_constants);
+                probe.tables[3] = sizeof(kernel_word::Word)
+                    * static_cast<std::uint64_t>(std::ranges::count_if(body.wide_constants,
+                        [](const kernel_word::Word& word) { return (word.a | word.b) == 0U; }));
+                probe.tables[4] = of(body.containers) + of(body.string_operands)
+                    + of(body.coverage_counters) + of(body.return_targets) + of(body.bound_fields);
+                probe.tables[5] = of(body.live_at_entry) + of(body.string_formats)
+                    + of(body.predicate_words) + of(body.indices) + of(body.parts) + of(body.concat);
             }
             probe.program = member.subprogram;
             if (member.compiled && probe.subprogram) {
@@ -3059,6 +3070,17 @@ void Interpreter::Impl::StaticKernel::report_body_touch() const
               << " extra_code=" << extra_parts[1] << " extra_registers=" << extra_parts[2]
               << " extra_widths=" << extra_parts[3] << " packed_registers=" << registers
               << " referenced=" << referenced << '\n';
+    std::array<std::uint64_t, 6> tables { };
+    for (std::uint32_t index = 0U;
+         index < body_touch_probe_.size() && index < members_.size(); ++index) {
+        for (std::size_t part = 0U; part < tables.size(); ++part) {
+            tables[part] += body_touch_probe_[index].tables[part];
+        }
+    }
+    std::cerr << "fsim-profile: static-kernel-body-tables wide_base=" << tables[0]
+              << " zero=" << tables[1] << " wide_constants=" << tables[2]
+              << " zero=" << tables[3] << " uint_tables=" << tables[4]
+              << " other_tables=" << tables[5] << '\n';
 }
 
 Interpreter::Impl::StaticKernel::~StaticKernel()

@@ -1678,9 +1678,11 @@ struct CompiledBody {
     std::vector<PackedLogic4> wide_registers;
     /// By register: the storage index of a wide register (see KOp::wide_load;
     /// with wide_unknown_flag), 0 for any other register.
-    std::vector<std::uint32_t> wide_base;
+    /// Zero but for wide registers: untouched pages (RegisterWidths).
+    RegisterWidths wide_base;
     /// wide_const values, as registers.
-    std::vector<kernel_word::Word> wide_constants;
+    /// Mostly zero words (record defaults): untouched pages (RegisterFile).
+    RegisterFile wide_constants;
     /// KOp::str: concatenation operand lists (string registers) and the
     /// bytes of string constants.
     std::vector<std::uint32_t> string_operands;

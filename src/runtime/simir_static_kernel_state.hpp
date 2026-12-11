@@ -6591,6 +6591,10 @@ private:
         // Packed registers: in the body, and named by an operation.
         std::uint64_t registers { };
         std::uint64_t referenced { };
+        // Body vectors: wide_base bytes and its zero entries' bytes,
+        // wide_constants bytes and zero words' bytes, the other uint32
+        // tables, the per-register 64-bit tables.
+        std::array<std::uint64_t, 6> tables { };
     };
     std::vector<BodyTouchProbe> body_touch_probe_;
     [[nodiscard]] std::size_t member_register_hash(std::uint32_t member) const;
