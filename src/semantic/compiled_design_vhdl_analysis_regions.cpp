@@ -242,6 +242,8 @@ namespace {
 }
 
 struct Regions::State {
+    /// Regions::lookup_cache.
+    std::shared_ptr<void> lookup_cache;
     struct ScopePosition {
         ScopeId scope;
         TextPoint begin;
@@ -1868,6 +1870,11 @@ bool Regions::available_primary(
 }
 
 Regions::~Regions() = default;
+
+std::shared_ptr<void>& Regions::lookup_cache() const noexcept
+{
+    return state_->lookup_cache;
+}
 
 bool Regions::instance_copy(const ScopeId scope) const noexcept
 {

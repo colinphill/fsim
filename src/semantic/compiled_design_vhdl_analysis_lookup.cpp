@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "compiled_design_vhdl_analysis_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/project/project.hpp"
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
@@ -178,10 +179,28 @@ std::optional<Profile> profile_of(
 /// (C4: a designator with many overloads, as UVVM's to_string, tested every
 /// inner/outer pair and rebuilt both profiles for each: 41% of the
 /// uvvm_util compile). Valid while the design is unchanged: one lookup.
+/// The profiles of declarations (by declaration id) that the homograph
+/// test of one analysis run has determined: a profile, once its types are
+/// known, does not change while the run lasts (the type marks it reads are
+/// resolved once), so later lookups reuse it (C4: the profiles of UVVM's
+/// to_string overloads were rebuilt by every lookup of to_string). A profile
+/// not determined yet is computed again by each lookup.
+using KnownProfiles = std::unordered_map<std::uint32_t, Profile>;
+
+KnownProfiles& known_profiles(const Regions& regions)
+{
+    auto& slot = regions.lookup_cache();
+    if (!slot) {
+        slot = std::make_shared<KnownProfiles>();
+    }
+    return *static_cast<KnownProfiles*>(slot.get());
+}
+
 class ProfileMemo {
 public:
-    explicit ProfileMemo(const CompiledDesign& design) noexcept
+    ProfileMemo(const CompiledDesign& design, KnownProfiles& known) noexcept
         : design_ { design }
+        , known_ { known }
     {
     }
 
@@ -204,15 +223,37 @@ public:
 private:
     const Profile* profile(const vhdl::Declaration& declaration)
     {
-        // (Node-based: a returned pointer survives later insertions.)
+        // (Node-based maps: a returned pointer survives later insertions.)
+        const bool keyed = declaration.id.valid();
+        if (keyed) {
+            if (const auto found = known_.find(declaration.id.value());
+                found != known_.end()) {
+                if (lookup_verify_enabled()) {
+                    const auto fresh = profile_of(design_, declaration);
+                    if (!fresh || !same_profile(*fresh, found->second)) {
+                        lookup_mismatch("compiled_design_vhdl_analysis_lookup.cpp:ProfileMemo");
+                    }
+                }
+                return &found->second;
+            }
+        }
         auto [entry, inserted] = profiles_.try_emplace(&declaration);
         if (inserted) {
             entry->second = profile_of(design_, declaration);
+            if (keyed && entry->second) {
+                const auto stored = known_.try_emplace(
+                    declaration.id.value(), std::move(*entry->second));
+                entry->second.reset();
+                profiles_.erase(entry);
+                return &stored.first->second;
+            }
         }
         return entry->second ? &*entry->second : nullptr;
     }
 
     const CompiledDesign& design_;
+    KnownProfiles& known_;
+    /// This lookup's: declarations without an id or without a known profile.
     std::unordered_map<const vhdl::Declaration*, std::optional<Profile>> profiles_;
 };
 
@@ -681,7 +722,7 @@ void collect(const Regions& regions, const support::SymbolId designator,
     bool hidden_by_undeclared = false;
     std::vector<const Region*> chain;
     bool hidden_by_non_overloadable = false;
-    ProfileMemo profiles { design };
+    ProfileMemo profiles { design, known_profiles(regions) };
 
     const auto* const use_scope = design.find_scope(scope);
     // 3.4.2, 12.3: in a block configuration of a configuration declaration,

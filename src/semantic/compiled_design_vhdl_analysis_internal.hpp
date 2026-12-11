@@ -342,6 +342,11 @@ public:
     /// The design.
     [[nodiscard]] const CompiledDesign& design() const noexcept;
 
+    /// A slot for compiled_design_vhdl_analysis_lookup.cpp's run-wide
+    /// cache (the profiles its homograph test has determined), owned with
+    /// the regions: one analysis run.
+    [[nodiscard]] std::shared_ptr<void>& lookup_cache() const noexcept;
+
 private:
     struct State;
     std::unique_ptr<State> state_;
