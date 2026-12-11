@@ -16,6 +16,18 @@ void settle_mimalloc_heap() noexcept
     mi_option_set(mi_option_purge_delay, -1);
 }
 
+// Until the run starts, freed pages go back to the system 10 ms after they
+// are freed, not after mimalloc's default 1 s: startup frees its decode
+// buffers and build scratch phase by phase, and a whole warm startup takes
+// less than the default delay, so every freed page stayed resident to the
+// peak (REPLAN C2: cr_fc to 1 ns 492 -> ~446 MB, same time; a delay of 0
+// costs ~10% of the startup time). MIMALLOC_PURGE_DELAY still overrides it.
+void install_mimalloc_settings() noexcept
+{
+    mi_option_set_default(mi_option_purge_delay, 10);
+    fsim::support::set_heap_settle(&settle_mimalloc_heap);
+}
+
 }  // namespace
 #endif
 
@@ -78,7 +90,7 @@ int wmain(const int argc, wchar_t** wide_argv) {
     }
     fsim::support::enable_exit_without_teardown();
 #  if defined(FSIM_USES_MIMALLOC)
-    fsim::support::set_heap_settle(&settle_mimalloc_heap);
+    install_mimalloc_settings();
 #  endif
     return fsim::cli::run(
         argc, argv.data(), fsim::app::make_stdio_cli_services());
@@ -90,7 +102,7 @@ int wmain(const int argc, wchar_t** wide_argv) {
 int main(const int argc, char** argv) {
   fsim::support::enable_exit_without_teardown();
 #  if defined(FSIM_USES_MIMALLOC)
-  fsim::support::set_heap_settle(&settle_mimalloc_heap);
+  install_mimalloc_settings();
 #  endif
   return fsim::cli::run(argc, argv, fsim::app::make_stdio_cli_services());
 }
