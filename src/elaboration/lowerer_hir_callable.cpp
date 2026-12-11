@@ -15592,10 +15592,14 @@ Lowerer::hir_vhdl_type_actual(
     // The name's stored analysis result (12.3, 12.4).
     // A subtype node (an allocator's subtype indication, 9.3.7) keeps its
     // mark as qualified_type_mark, as analysis resolved it.
-    const auto& mark_name
+    const semantic::vhdl::Name* const mark_name
         = expression->vhdl->marker == support::ExpressionMarker::vhdl_subtype
-        ? expression->vhdl->qualified_type_mark
-        : expression->vhdl->referenced_name;
+        ? (expression->vhdl->qualified_type_mark
+                  ? &*expression->vhdl->qualified_type_mark
+                  : nullptr)
+        : (expression->vhdl->referenced_name
+                  ? &*expression->vhdl->referenced_name
+                  : nullptr);
     const auto stored_identity = mark_name
         ? resolver.stored_vhdl_type_identity(*mark_name, scope)
         : std::nullopt;

@@ -30085,10 +30085,10 @@ Lowerer::hir_vhdl_conversion_profile(
         ? std::string_view { source.marker_argument }
         : std::string_view { source.text };
     // The type mark as the analysis stored it (12.3, 12.4).
-    const auto& stored_type_mark = source.marker
+    const semantic::vhdl::Name* const stored_type_mark = source.marker
             == support::ExpressionMarker::vhdl_qualified
-        ? source.qualified_type_mark
-        : source.referenced_name;
+        ? (source.qualified_type_mark ? &*source.qualified_type_mark : nullptr)
+        : (source.referenced_name ? &*source.referenced_name : nullptr);
     // A designator name analysis resolved to a subprogram (a generic
     // subprogram instance the typing leaves to BD2 V4, 4.4) or to overloads
     // denotes no type: the call is no type conversion (9.3.6).
@@ -30230,7 +30230,9 @@ Lowerer::hir_vhdl_conversion_profile(
         }
         semantic::vhdl::SubtypeIndication standard_array_mark;
         standard_array_mark.type_mark.spelling = std::string { type_name };
-        standard_array_mark.written_type_mark = stored_type_mark;
+        if (stored_type_mark != nullptr) {
+            standard_array_mark.written_type_mark = *stored_type_mark;
+        }
         const auto identity = hir_vhdl_standard_array_builtin_type(
             standard_array_mark, source.scope,
             hir_resolver());
@@ -30296,7 +30298,9 @@ Lowerer::hir_vhdl_conversion_profile(
         semantic::vhdl::SubtypeIndication mark;
         mark.type_mark.spelling = std::string { type_name };
         mark.type_mark.source = source.source;
-        mark.written_type_mark = stored_type_mark;
+        if (stored_type_mark != nullptr) {
+            mark.written_type_mark = *stored_type_mark;
+        }
         const auto mark_subtype = hir_effective_vhdl_subtype(mark);
         const auto mark_width = mark_subtype
             ? vhdl_subtype_width(*mark_subtype)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_path_resolution.hpp"
 #include "application_phase_profile.hpp"
 #include "application_workspace_internal.hpp"
 #include "application_workspace_selection.hpp"
@@ -91,6 +92,8 @@ namespace application_detail {
 int handle_workspace_elaborate(const cli::Invocation& invocation, const project::Config& config,
     diagnostic::Engine& diagnostics, std::ostream& output, std::ostream&)
 {
+    // The paths this elaboration reads resolve once each (C4).
+    const PathResolutionScope path_resolution;
     // Workspace objects and libraries are checksummed compiled HIR.
     const semantic::TrustedCompiledHirLoad trusted_objects;
     workspace::Store store(config.base_directory);

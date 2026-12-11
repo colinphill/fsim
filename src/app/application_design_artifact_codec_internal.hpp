@@ -2490,9 +2490,14 @@ namespace codec_detail {
             }
         }
 
+        // The output moves out: the payload is not held twice at the
+        // design artifact's peak (C4).
         std::string finish() &&
         {
-            return std::string { memory_.get(), memory_size_ };
+            memory_.resize(memory_size_);
+            memory_capacity_ = 0U;
+            memory_size_ = 0U;
+            return std::move(memory_);
         }
         bool complete()
         {
@@ -2741,7 +2746,7 @@ namespace codec_detail {
                 reserve_memory(std::max(memory_size_ + count,
                     std::max<std::size_t>(memory_capacity_ * 2U, 4096U)));
             }
-            std::memcpy(memory_.get() + memory_size_, data, count);
+            std::memcpy(memory_.data() + memory_size_, data, count);
             memory_size_ += count;
         }
         void reserve_memory(const std::size_t capacity)
@@ -2749,14 +2754,17 @@ namespace codec_detail {
             if (capacity <= memory_capacity_) {
                 return;
             }
-            auto grown = std::make_unique_for_overwrite<char[]>(capacity);
-            if (memory_size_ != 0U) {
-                std::memcpy(grown.get(), memory_.get(), memory_size_);
-            }
-            memory_ = std::move(grown);
+            // The written bytes are kept; the rest is overwritten by the
+            // appends before finish() trims the string to them.
+#if defined(__cpp_lib_string_resize_and_overwrite)
+            memory_.resize_and_overwrite(capacity,
+                [](char*, const std::size_t size) { return size; });
+#else
+            memory_.resize(capacity);
+#endif
             memory_capacity_ = capacity;
         }
-        std::unique_ptr<char[]> memory_;
+        std::string memory_;
         std::size_t memory_size_ { };
         std::size_t memory_capacity_ { };
         std::size_t total_written_ { };

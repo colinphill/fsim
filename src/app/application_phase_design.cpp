@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_path_resolution.hpp"
 #include "application_systemc_bridge.hpp"
 #include "application_phase_profile.hpp"
 #include "application_workspace_internal.hpp"
@@ -1855,6 +1856,8 @@ int handle_elaborate(const cli::Invocation& invocation,
     const project::Config& config, diagnostic::Engine& diagnostics,
     std::ostream& output, std::ostream&)
 {
+    // The paths this elaboration reads resolve once each (C4).
+    const application_detail::PathResolutionScope path_resolution;
     // The VITAL cells of the SDF files annotate their timing generics while
     // the design is built (IEEE 1076.4-2000 5.1.1).
     auto build_config = config;

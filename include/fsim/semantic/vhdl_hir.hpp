@@ -908,7 +908,7 @@ struct Expression {
     // written, with `selected` the type or subtype declaration it denotes
     // where the design retains one; set when analysis resolves it (12.3,
     // 12.4). A subtype declaration keeps its own constraint.
-    std::optional<Name> qualified_type_mark;
+    support::RareOptional<Name> qualified_type_mark;
     // The provided type (STANDARD, TEXTIO, STD_LOGIC_1164, NUMERIC_*, ...)
     // a name expression denotes when the design keeps no declaration for it,
     // e.g. the prefix TIME of TIME'VALUE; set by analysis through
@@ -1155,7 +1155,7 @@ struct SubtypeIndication {
     /// 4.9 copy maps the type to the actual's subtype, whose open index
     /// ranges are then O'RANGE(d) of the copy's O. Analysis clears it once
     /// it added them (VHDL HIR schema 39; gate BE R5).
-    std::optional<Name> object_subtype_prefix;
+    support::RareOptional<Name> object_subtype_prefix;
     std::vector<RangeConstraint> constraints;
     bool signed_value { };
     bool unconstrained { };
