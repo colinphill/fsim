@@ -9933,29 +9933,45 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
             return reg < member.register_kinds.size()
                 && member.register_kinds[reg] == ValueKind::logic9;
         };
-        const auto& operations = member.operations();
-        for (std::size_t op = 0U; op < operations.size() && !weak; ++op) {
-            scan_operation(operations[op], logic9);
-            noted([&] {
-                return "member " + std::to_string(&member - members_.data()) + " ("
-                    + std::string { impl_.processes.program_view(member.process).name() }
-                    + ") operation " + std::to_string(op) + " ("
-                    + visit_operation([](const auto& o) {
-                          return std::string { unsupported_operation_reason<
-                              std::decay_t<decltype(o)>>() };
-                      }, operations[op])
-                    + ")";
-            });
+        const auto describe = [&] {
+            return "member " + std::to_string(&member - members_.data()) + " ("
+                + std::string { impl_.processes.program_view(member.process).name() }
+                + ")";
+        };
+        const auto scan_member = [&](const std::size_t count, const auto& operation_at) {
+            for (std::size_t op = 0U; op < count && !weak; ++op) {
+                scan_operation(operation_at(op), logic9);
+                noted([&] {
+                    return describe() + " operation " + std::to_string(op) + " ("
+                        + visit_operation([](const auto& o) {
+                              return std::string { unsupported_operation_reason<
+                                  std::decay_t<decltype(o)>>() };
+                          }, operation_at(op))
+                        + ")";
+                });
+            }
+            // (A member that loads a weak constant compiles with weak masks
+            // itself: body_holds_weak_constant.)
+            constants_escape(count, operation_at, describe);
+        };
+        if (member.operations_source != nullptr) {
+            // A member restored from the kernel image reads its program's
+            // stored operations in place: materializing them only to scan
+            // them copied every member's operations (C4: 128 MB on the SV
+            // rs_thru_tb run).
+            const auto program
+                = member.operations_source->processes.program_view(member.process);
+            const auto& operations = program.operations();
+            Operation scratch;
+            scan_member(operations.size(),
+                [&](const std::size_t at) -> const Operation& {
+                    return operations.expanded_ref(at, scratch);
+                });
+        } else {
+            const auto& operations = member.operations();
+            scan_member(operations.size(),
+                [&](const std::size_t at) -> const Operation& { return operations[at]; });
         }
-        // (A member that loads a weak constant compiles with weak masks
-        // itself: body_holds_weak_constant.)
-        constants_escape(operations.size(),
-            [&](const std::size_t at) -> const Operation& { return operations[at]; },
-            [&] {
-                return "member " + std::to_string(&member - members_.data()) + " ("
-                    + std::string { impl_.processes.program_view(member.process).name() }
-                    + ")";
-            });
         if (weak) {
             break;
         }

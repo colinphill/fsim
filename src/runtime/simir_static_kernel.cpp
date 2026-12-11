@@ -713,14 +713,31 @@ Interpreter::Impl::StaticKernel::StaticKernel(
     // another region (a concurrent assertion's Observed region, an action
     // block's Reactive region, IEEE 1800-2023 4.4.2, 16.14.1) runs from the
     // host's region doorbells, which follow the host's time.
+    // (A member restored from the kernel image is scanned in its program's
+    // stored operations: materializing them only to scan them copied every
+    // instance's operations, C4: ~128 MB on the SV rs_thru_tb run.)
+    const auto waits_region = [&](const Member& member) {
+        if (member.operations_source == nullptr) {
+            return std::ranges::any_of(member.operations(),
+                [](const Operation& operation) {
+                    return operation_holds<WaitRegion>(operation);
+                });
+        }
+        const auto program
+            = member.operations_source->processes.program_view(member.process);
+        const auto& operations = program.operations();
+        Operation scratch;
+        for (std::size_t at = 0U; at < operations.size(); ++at) {
+            if (operation_holds<WaitRegion>(operations.expanded_ref(at, scratch))) {
+                return true;
+            }
+        }
+        return false;
+    };
     const bool regions = std::ranges::any_of(members_,
-        [](const Member& member) {
+        [&](const Member& member) {
             return !member.vhdl
-                && (member.phase != SchedulerPhase::active
-                    || std::ranges::any_of(member.operations(),
-                        [](const Operation& operation) {
-                            return operation_holds<WaitRegion>(operation);
-                        }));
+                && (member.phase != SchedulerPhase::active || waits_region(member));
         });
     closed_ = !host_boundary_ && !has_hosted_ && !host_written && !regions
         && !vhdl_host_cycles_ && impl_.processes.size() == members_.size();

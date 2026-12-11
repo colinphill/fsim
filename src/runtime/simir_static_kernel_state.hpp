@@ -8,6 +8,7 @@
 // mode) add the two upper Logic9 code planes after them.
 #pragma once
 
+#include "fsim/support/rare_vector.hpp"
 #include "simir_internal.hpp"
 #include "simir_kernel_word_ops.hpp"
 #include "simir_operation_kinds.hpp"
@@ -1156,7 +1157,10 @@ private:
         {
             return std::ranges::binary_search(private_frame_identities, identity);
         }
-        std::optional<CompiledBody> compiled;
+        /// Out of line (C4): most members of a large SV design run from
+        /// their operations (rs_thru_tb: 1852 of 51959 compiled), and an
+        /// inline CompiledBody (832 B) made every member carry it.
+        support::RareOptional<CompiledBody> compiled;
         NativeUnit native;
         /// Every register's X plane and 'U' mask is zero, so two-state code
         /// may run; rechecked after any other run.

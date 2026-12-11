@@ -89,6 +89,9 @@ template <typename T>
 struct is_optional : std::false_type { };
 template <typename T>
 struct is_optional<std::optional<T>> : std::true_type { };
+// (Member::compiled is held out of line, C4; the same bytes as an optional.)
+template <typename T>
+struct is_optional<support::RareOptional<T>> : std::true_type { };
 
 template <typename T>
 struct is_pair : std::false_type { };
