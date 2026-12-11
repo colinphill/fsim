@@ -1498,7 +1498,9 @@ namespace {
         bind(statement.condition);
         bind(statement.loop_initial);
         bind(statement.loop_limit);
-        bind(statement.loop_update_target);
+        // (An unset rare expression is invalid: nothing to bind.)
+        if (statement.loop_update_target.set())
+            bind(statement.loop_update_target.mut());
         for (auto& argument : statement.task_arguments)
             bind(argument);
         for (auto& output : statement.output_values)
@@ -1941,7 +1943,9 @@ namespace {
         bind(statement.condition);
         bind(statement.loop_initial);
         bind(statement.loop_limit);
-        bind(statement.loop_update_target);
+        // (An unset rare expression is invalid: nothing to bind.)
+        if (statement.loop_update_target.set())
+            bind(statement.loop_update_target.mut());
         for (auto& argument : statement.task_arguments)
             bind(argument);
         for (auto& output : statement.output_values)

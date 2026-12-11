@@ -1502,9 +1502,9 @@ end architecture;
           .processes.front().statements.front();
   require(
       contextual_vhdl_severity.ok()
-          && contextual_assertion.vhdl_severity_expression.kind
+          && contextual_assertion.vhdl_severity_expression.get().kind
               == ExpressionKind::Identifier
-          && contextual_assertion.vhdl_severity_expression.text
+          && contextual_assertion.vhdl_severity_expression.get().text
               == "panic",
       "VHDL assertion severity remains a contextual expression");
 

@@ -203,13 +203,13 @@ end architecture;
       loop.kind == StatementKind::Loop
           && loop.statements.size() == 10
           && loop.statements[0].kind == StatementKind::Assert
-          && loop.statements[0].vhdl_report_expression.kind
+          && loop.statements[0].vhdl_report_expression.get().kind
               == ExpressionKind::Binary
-          && loop.statements[0].vhdl_report_expression.text == "&"
-          && loop.statements[0].vhdl_severity_expression.text
+          && loop.statements[0].vhdl_report_expression.get().text == "&"
+          && loop.statements[0].vhdl_severity_expression.get().text
               == "chosen_severity"
           && loop.statements[1].kind == StatementKind::Report
-          && loop.statements[1].vhdl_report_expression.kind
+          && loop.statements[1].vhdl_report_expression.get().kind
               == ExpressionKind::Binary
           && loop.statements[1].assertion_severity
               == AssertionSeverity::Warning

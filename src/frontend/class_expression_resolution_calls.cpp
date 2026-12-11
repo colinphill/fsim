@@ -3300,7 +3300,10 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
   }
   resolve_expression(statement.loop_initial, scope);
   resolve_expression(statement.loop_limit, scope);
-  resolve_expression(statement.loop_update_target, scope);
+  // (An unset rare expression is invalid: resolving it does nothing.)
+  if (statement.loop_update_target.set()) {
+    resolve_expression(statement.loop_update_target.mut(), scope);
+  }
   return true;
 }
 [[gnu::noinline]] void Resolver::resolve_statement_tail(
@@ -3315,7 +3318,9 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
   }
   // The descriptor of $fdisplay, $fwrite, $fflush and $fclose (IEEE
   // 1800-2023 21.3) names a class's property as any operand does.
-  resolve_expression(statement.file_handle, scope);
+  if (statement.file_handle.set()) {
+    resolve_expression(statement.file_handle.mut(), scope);
+  }
   for (auto& sensitivity : statement.sensitivities) {
     resolve_member_sensitivity(sensitivity, scope);
     resolve_expression(sensitivity.expression, scope);

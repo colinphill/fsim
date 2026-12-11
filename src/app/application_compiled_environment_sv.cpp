@@ -2269,8 +2269,11 @@ private:
         expression(input.condition, scope);
         expression(input.loop_initial, scope);
         expression(input.loop_limit, scope);
-        expression(input.loop_update_target, scope);
-        expression(input.file_handle, scope);
+        // (Unset rare expressions are invalid: expression() skips them.)
+        if (input.loop_update_target.set())
+            expression(input.loop_update_target.mut(), scope);
+        if (input.file_handle.set())
+            expression(input.file_handle.mut(), scope);
         for (auto& argument : input.task_arguments)
             expression(argument, scope);
         for (auto& output : input.output_values)

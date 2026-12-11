@@ -371,12 +371,12 @@ endprogram
             && program.processes.size() == 1
             && program.processes[0].statements.size() == 2
             && program.processes[0].statements[0].clocking_cycle_delay
-            && program.processes[0].statements[0].clocking_cycle_count.text
+            && program.processes[0].statements[0].clocking_cycle_count.get().text
                 == "2"
             && program.processes[0].statements[1].clocking_cycle_delay
-            && program.processes[0].statements[1].clocking_cycle_count.kind
+            && program.processes[0].statements[1].clocking_cycle_count.get().kind
                 == ExpressionKind::Binary
-            && program.processes[0].statements[1].clocking_cycle_count.text
+            && program.processes[0].statements[1].clocking_cycle_count.get().text
                 == "+",
         "program clocking declarations and cycle delays remain unit-owned");
 

@@ -217,7 +217,7 @@ endmodule
         "file output tasks retain ordered and unformatted values");
     require(
         block.statements[18].kind == StatementKind::FileClose
-            && block.statements[18].file_handle.text == "handle",
+            && block.statements[18].file_handle.get().text == "handle",
         "$fclose retains its handle expression");
 
     const auto invalid_arity = parse_text(

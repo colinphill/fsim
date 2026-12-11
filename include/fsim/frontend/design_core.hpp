@@ -2364,7 +2364,7 @@ struct Statement {
     support::RareOptional<Expression> vhdl_loop_range_type;
     // Runtime SystemVerilog for loops may initialize and update different
     // objects. Canonical bounded loops retain the same identifier in both.
-    Expression loop_update_target;
+    support::RareValue<Expression> loop_update_target;
     // Additional comma-separated SystemVerilog for-loop updates execute in
     // source order after the legacy primary target/value pair.
     support::RareVector<Statement> loop_updates;
@@ -2414,7 +2414,7 @@ struct Statement {
     // Delay selected by a declarative VHDL disconnection specification. This
     // is independent of the guarded assignment's ordinary waveform delay.
     support::RareOptional<Delay> vhdl_disconnection_delay;
-    Expression vhdl_guard;
+    support::RareValue<Expression> vhdl_guard;
     // Verilog/SystemVerilog intra-assignment timing. The associated `delay` or
     // `sensitivities` payload is distinct from statement-level timing controls.
     ProceduralAssignmentControl procedural_assignment_control {
@@ -2433,7 +2433,7 @@ struct Statement {
     // clocking event rather than project-time ticks. It remains a WaitOn node
     // so existing suspension and callable-legality checks stay conservative.
     bool clocking_cycle_delay { };
-    Expression clocking_cycle_count;
+    support::RareValue<Expression> clocking_cycle_count;
     // Static strength for a Verilog continuous/gate/UDP driver. Empty denotes
     // the language default strong0/strong1 contribution.
     std::optional<VerilogDriveStrength> verilog_drive_strength;
@@ -2444,8 +2444,8 @@ struct Statement {
     bool verilog_switch_driver { };
     bool verilog_switch_bidirectional { };
     bool verilog_switch_resistive { };
-    Expression verilog_switch_source;
-    Expression verilog_switch_control;
+    support::RareValue<Expression> verilog_switch_source;
+    support::RareValue<Expression> verilog_switch_control;
     bool verilog_switch_active_high { true };
     // The gate type of a gate primitive instance's continuous assignment,
     // such as "and" or "bufif0" (IEEE 1800-2023 28.3, 37.7); empty for
@@ -2474,8 +2474,8 @@ struct Statement {
     support::RareVector<Sensitivity> sensitivities;
     // Exact VHDL report and severity expressions. Literal text and predefined
     // severity literals also mirror into the compact legacy fields below.
-    Expression vhdl_report_expression;
-    Expression vhdl_severity_expression;
+    support::RareValue<Expression> vhdl_report_expression;
+    support::RareValue<Expression> vhdl_severity_expression;
     std::string assertion_message;
     AssertionSeverity assertion_severity { AssertionSeverity::Error };
     // SystemVerilog immediate assertions retain explicit action-block
@@ -2504,7 +2504,7 @@ struct Statement {
     // A foreach statement (IEEE 1800-2023 12.7.3) keeps its collection, its
     // loop variables left to right (an invalid expression for a skipped one)
     // and the span of its body's first token (37.51).
-    Expression foreach_collection;
+    support::RareValue<Expression> foreach_collection;
     std::vector<Expression> foreach_variables;
     SourceSpan foreach_body_span;
     // Bounded literal language output used by Verilog/SystemVerilog output
@@ -2526,7 +2526,7 @@ struct Statement {
     // Bounded SystemVerilog file tasks keep the integral handle separate from
     // ordinary output values. FileDisplay reuses the output formatting fields;
     // FileClose uses only this expression.
-    Expression file_handle;
+    support::RareValue<Expression> file_handle;
     // MemoryLoad reuses value for the file-name expression, target for the
     // static-array object, and the first two task_arguments for optional start
     // and finish bounds. The flags distinguish radix and read/write direction.

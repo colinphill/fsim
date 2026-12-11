@@ -91,12 +91,12 @@ endmodule
               == VerilogStrength::Pull
           && statements[8].label == "t$left"
           && statements[8].verilog_switch_driver
-          && statements[8].verilog_switch_source.text == "b"
+          && statements[8].verilog_switch_source.get().text == "b"
           && statements[9].label == "t$right"
           && statements[10].verilog_switch_resistive
           && statements[12].value.kind == ExpressionKind::Call
           && statements[12].verilog_switch_bidirectional
-          && statements[12].verilog_switch_control.text == "ncontrol"
+          && statements[12].verilog_switch_control.get().text == "ncontrol"
           && !statements[12].verilog_switch_active_high
           && statements[14].verilog_switch_active_high
           && statements[20].label == "arrayed[1]$left"

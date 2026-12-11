@@ -391,4 +391,69 @@ private:
     std::unique_ptr<Storage> values_;
 };
 
+/// A value that is mostly default: one pointer of storage until it is set.
+/// Reads see a default-constructed T while unset (get()); a write sets it
+/// (assignment, or mut() for a member write). For large members most owners
+/// leave at their default (C4: the inline expressions of a parsed statement
+/// that only some statement forms use).
+template <typename T>
+class RareValue {
+public:
+    RareValue() = default;
+    RareValue(const T& value) : value_(std::make_unique<T>(value)) { }
+    RareValue(T&& value) : value_(std::make_unique<T>(std::move(value))) { }
+    RareValue(const RareValue& other)
+    {
+        if (other.value_) {
+            value_ = std::make_unique<T>(*other.value_);
+        }
+    }
+    RareValue(RareValue&&) noexcept = default;
+    RareValue& operator=(const RareValue& other)
+    {
+        if (this != &other) {
+            value_ = other.value_ ? std::make_unique<T>(*other.value_) : nullptr;
+        }
+        return *this;
+    }
+    RareValue& operator=(RareValue&&) noexcept = default;
+    RareValue& operator=(const T& value)
+    {
+        mut() = value;
+        return *this;
+    }
+    RareValue& operator=(T&& value)
+    {
+        if (value_) {
+            *value_ = std::move(value);
+        } else {
+            value_ = std::make_unique<T>(std::move(value));
+        }
+        return *this;
+    }
+
+    /// Whether the value was ever set (it may still equal the default).
+    [[nodiscard]] bool set() const noexcept { return static_cast<bool>(value_); }
+    [[nodiscard]] const T& get() const noexcept
+    {
+        return value_ ? *value_ : default_value();
+    }
+    [[nodiscard]] T& mut()
+    {
+        if (!value_) {
+            value_ = std::make_unique<T>();
+        }
+        return *value_;
+    }
+
+private:
+    [[nodiscard]] static const T& default_value() noexcept
+    {
+        static const T value { };
+        return value;
+    }
+
+    std::unique_ptr<T> value_;
+};
+
 } // namespace fsim::support

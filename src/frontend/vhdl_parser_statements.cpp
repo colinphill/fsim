@@ -290,12 +290,12 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
           "a VHDL report statement requires a report expression");
     } else {
       statement.vhdl_report_expression = parse_expression();
-      if (statement.vhdl_report_expression.kind
+      if (statement.vhdl_report_expression.get().kind
           == ExpressionKind::StringLiteral) {
         statement.output_text = string_literal_text(Token{
             TokenKind::StringLiteral,
-            statement.vhdl_report_expression.text,
-            statement.vhdl_report_expression.span,
+            statement.vhdl_report_expression.get().text,
+            statement.vhdl_report_expression.get().span,
             {}});
       }
     }
@@ -935,7 +935,7 @@ void VhdlParser::parse_vhdl_severity_clause(Statement& statement) {
   } else {
     statement.vhdl_severity_expression = parse_expression();
   }
-  const auto& severity = statement.vhdl_severity_expression;
+  const auto& severity = statement.vhdl_severity_expression.get();
   if (severity.kind != ExpressionKind::Identifier) {
     return;
   }
@@ -963,12 +963,12 @@ Statement VhdlParser::parse_vhdl_assertion(const Token& start) {
           "a VHDL assertion report clause requires an expression");
     } else {
       statement.vhdl_report_expression = parse_expression();
-      if (statement.vhdl_report_expression.kind
+      if (statement.vhdl_report_expression.get().kind
           == ExpressionKind::StringLiteral) {
         statement.assertion_message = string_literal_text(Token{
             TokenKind::StringLiteral,
-            statement.vhdl_report_expression.text,
-            statement.vhdl_report_expression.span,
+            statement.vhdl_report_expression.get().text,
+            statement.vhdl_report_expression.get().span,
             {}});
       }
     }

@@ -609,7 +609,7 @@ class VhdlExecutableBuilder final {
         = input.case_match_kind == frontend::CaseMatchKind::VhdlMatching;
     output.guarded_assignment = input.vhdl_guarded_assignment;
     output.guard = expression(
-        input.vhdl_guard, child_scope, statement_origin);
+        input.vhdl_guard.get(), child_scope, statement_origin);
     // A guarded assignment is controlled by the signal GUARD (IEEE
     // 1076-2019 11.6): its equivalent process tests `if GUARD then`, the
     // name GUARD as visible at the statement (a guarded block's implicit
@@ -671,9 +671,9 @@ class VhdlExecutableBuilder final {
           item, child_scope, statement_origin));
     }
     output.report = expression(
-        input.vhdl_report_expression, child_scope, statement_origin);
+        input.vhdl_report_expression.get(), child_scope, statement_origin);
     output.severity = expression(
-        input.vhdl_severity_expression, child_scope, statement_origin);
+        input.vhdl_severity_expression.get(), child_scope, statement_origin);
     for (const auto& child : input.statements) {
       output.statements.push_back(statement(
           child, child_scope, statement_origin));

@@ -2379,7 +2379,7 @@ namespace {
                 // own (12.7.1); further ones are among its declarations. A
                 // foreach statement declares each of its loop variables
                 // among its declarations (12.7.3).
-                const bool foreach_statement = input.foreach_collection.kind
+                const bool foreach_statement = input.foreach_collection.get().kind
                     != frontend::ExpressionKind::Invalid;
                 if (declares_loop_variable && !foreach_statement) {
                     frontend::VariableDeclaration loop_variable;
@@ -2517,7 +2517,7 @@ namespace {
             output.loop_limit = expression(
                 input.loop_limit, child_scope, statement_origin);
             output.loop_update_target = expression(
-                input.loop_update_target, child_scope, statement_origin);
+                input.loop_update_target.get(), child_scope, statement_origin);
             for (const auto& initialization : input.loop_initializations) {
                 output.loop_initializations.push_back(statement(
                     initialization, child_scope, statement_origin));
@@ -2545,7 +2545,7 @@ namespace {
             }
             output.clocking_cycle_delay = input.clocking_cycle_delay;
             output.clocking_cycle_count = expression(
-                input.clocking_cycle_count, child_scope, statement_origin);
+                input.clocking_cycle_count.get(), child_scope, statement_origin);
             if (input.verilog_drive_strength) {
                 output.drive_zero = static_cast<std::uint8_t>(
                     input.verilog_drive_strength->zero);
@@ -2562,11 +2562,11 @@ namespace {
             output.verilog_switch_resistive
                 = input.verilog_switch_resistive;
             output.verilog_switch_source = expression(
-                input.verilog_switch_source,
+                input.verilog_switch_source.get(),
                 child_scope,
                 statement_origin);
             output.verilog_switch_control = expression(
-                input.verilog_switch_control,
+                input.verilog_switch_control.get(),
                 child_scope,
                 statement_origin);
             output.verilog_switch_active_high
@@ -2584,7 +2584,7 @@ namespace {
                 sv::Statement::ImmediateDirective>(input.immediate_directive);
             output.immediate_deferred = input.immediate_deferred;
             output.foreach_collection = expression(
-                input.foreach_collection, child_scope, statement_origin);
+                input.foreach_collection.get(), child_scope, statement_origin);
             for (const auto& variable : input.foreach_variables) {
                 output.foreach_variables.push_back(expression(
                     variable, child_scope, statement_origin));
@@ -2639,7 +2639,7 @@ namespace {
             output.output_monitor = input.output_monitor;
             output.monitor_enabled = input.monitor_enabled;
             output.file_handle = expression(
-                input.file_handle, child_scope, statement_origin);
+                input.file_handle.get(), child_scope, statement_origin);
             output.memory_hex = input.memory_hex;
             output.memory_write = input.memory_write;
             for (const auto& item : input.output_values) {

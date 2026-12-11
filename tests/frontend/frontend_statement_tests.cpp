@@ -752,7 +752,7 @@ endclass
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
                     .statements.front()
-                    .foreach_collection.kind
+                    .foreach_collection.get().kind
                 != ExpressionKind::Invalid
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
@@ -762,7 +762,7 @@ endclass
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
                     .statements[1]
-                    .foreach_collection.kind
+                    .foreach_collection.get().kind
                 != ExpressionKind::Invalid
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
@@ -955,14 +955,14 @@ endmodule
             && statements[8].target.text == "start_lane"
             && statements[8].condition.operands.front().text
                 == "active_lane"
-            && statements[8].loop_update_target.text == "active_lane"
+            && statements[8].loop_update_target.get().text == "active_lane"
             && statements[8].value.operands.front().text == "active_lane"
             && statements[9].loop_variable_declared
             && statements[9].loop_variable == "lane"
             && statements[10].loop_variable_declared
             && statements[10].loop_variable == "item"
             && statements[10].loop_runtime
-            && statements[10].loop_update_target.text == "item"
+            && statements[10].loop_update_target.get().text == "item"
             && statements[11].loop_updates.size() == 1
             && statements[11].loop_updates.front().target.text
                 == "active_lane"

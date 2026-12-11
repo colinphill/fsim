@@ -354,7 +354,7 @@ Statement VerilogParser::label_statement(const Token& label,
     // 12.7.3).
     const bool names_loop = statement.label.empty()
         && ((foreach_loop
-                && (statement.foreach_collection.kind
+                && (statement.foreach_collection.get().kind
                         != ExpressionKind::Invalid
                     || statement.kind == StatementKind::Loop))
             || (for_loop && statement.kind == StatementKind::Loop
@@ -729,7 +729,7 @@ Statement VerilogParser::parse_procedural_for_statement_body(
         statement.value = Expression {
             ExpressionKind::Binary,
             update_operation,
-            { statement.loop_update_target, std::move(*update_operand) },
+            { statement.loop_update_target.get(), std::move(*update_operand) },
             cover(iteration_variable.span, previous().span)
         };
     }
@@ -968,7 +968,7 @@ Statement VerilogParser::parse_procedural_foreach_statement(
     std::vector<Expression> operands;
     operands.reserve(
         1U + names.size() * (1U + support::kForeachPositionQueries));
-    operands.push_back(statement.foreach_collection);
+    operands.push_back(statement.foreach_collection.get());
     for (const auto& name : names) {
         operands.push_back(Expression {
             ExpressionKind::Identifier, name, { }, start.span });
@@ -1034,8 +1034,8 @@ Statement VerilogParser::parse_procedural_foreach_statement(
         // by names the variable itself, so it keeps the int of a bounded
         // position and the statement is rejected where it is lowered.
         const bool names_array
-            = statement.foreach_collection.kind == ExpressionKind::Identifier
-            && statement.foreach_collection.text == names[position];
+            = statement.foreach_collection.get().kind == ExpressionKind::Identifier
+            && statement.foreach_collection.get().text == names[position];
         const auto& element = statement.condition.operands[1U + names.size()
             + position * support::kForeachPositionQueries
             + static_cast<std::size_t>(support::ForeachQuery::element)];
