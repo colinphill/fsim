@@ -7997,6 +7997,21 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# Protected-object variables edited in place (owner Q-C3-1): methods edit
+# elements, call other methods of the same object (which read, edit or
+# replace the whole variable) and read again; a heap of records behind an
+# access type; two objects of one type; another process after a wait.
+add_test(
+  NAME fsim.application.inline-ops-protected-views
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=protected_views
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 add_test(
   NAME fsim.application.inline-ops-systemverilog
   COMMAND "${CMAKE_COMMAND}"
@@ -10244,6 +10259,7 @@ add_test(
 set_tests_properties(
   fsim.application.inline-ops-vhdl
   fsim.application.inline-ops-shared-variable
+  fsim.application.inline-ops-protected-views
   fsim.application.inline-ops-weak-projected
   fsim.application.inline-ops-wide-host
   fsim.application.inline-ops-wide-host-unmirrored

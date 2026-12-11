@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+views nested a0=11 a1=23 a2=34 sum=68
+views chain a3=35 a4=11 a6=34 sum=171
+views objects a0=11 b0=8 bsum=8
+views loop a7=3
+views replaced b0=6 b1=10 bsum=46
+views heap sum=309
+views after wait a7=3 heap sum=309
+views p2 a7=4

@@ -2514,6 +2514,12 @@ private:
     std::optional<bool> shaped_query_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
+    struct ObjectView;
+    const std::vector<ObjectView>& object_views_of(std::uint32_t member_index);
+    void note_object_view(std::uint32_t shared, std::uint32_t member_index,
+        ContainerRegisterId id);
+    [[nodiscard]] bool writes_object_in_place(std::uint32_t member_index,
+        ContainerRegisterId id, const Impl::SharedContainerValue& storage);
     std::optional<bool> object_read_in_place(std::uint32_t member_index,
         const ReadContainerObject& op);
     std::optional<bool> object_write_in_place(std::uint32_t member_index,
@@ -4612,6 +4618,24 @@ private:
     /// FSIM_KERNEL_VERIFY: while a reference replay runs, the values of the
     /// kernel dynamic objects it reads and writes in place of the kernel's.
     NativeObjectValues* verify_objects_ { };
+    /// Per member (built on first use), per container register: the object
+    /// (ContainerRef word) the register is the one view of in the member's
+    /// operations, read from and written back to it, else no view
+    /// (writes_object_in_place).
+    struct ObjectView {
+        std::uint32_t object { };
+        std::uint8_t flags { };
+    };
+    static constexpr std::uint8_t view_flag_read = 1U;
+    static constexpr std::uint8_t view_flag_written = 2U;
+    static constexpr std::uint8_t view_flag_conflict = 4U;
+    static constexpr std::uint8_t view_flags_view = view_flag_read | view_flag_written;
+    std::vector<std::vector<ObjectView>> object_views_;
+    /// Per shared-value object (references_): the (member, container
+    /// register) pairs that read it or wrote it back, the holders
+    /// writes_object_in_place may count besides the object
+    /// (note_object_view).
+    std::vector<std::vector<std::pair<std::uint32_t, ContainerRegisterId>>> view_holders_;
     /// The value of kernel dynamic object container `container` (the
     /// replay's when one runs), and its replacement.
     [[nodiscard]] ContainerValue dynamic_object_value(std::uint32_t container) const;

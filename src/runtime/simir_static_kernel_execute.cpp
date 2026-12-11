@@ -1559,6 +1559,164 @@ std::optional<bool> Interpreter::Impl::StaticKernel::shaped_query_in_place(
         std::optional<RegisterId> { op.value }, two_state_code);
 }
 
+const std::vector<Interpreter::Impl::StaticKernel::ObjectView>&
+Interpreter::Impl::StaticKernel::object_views_of(const std::uint32_t member_index)
+{
+    // The member's registers naming a shared-value object (built on first
+    // use, writes_object_in_place): view_flag_read / view_flag_written, and
+    // view_flag_conflict for a register naming two objects, written
+    // nonblocking, or naming an object another of the member's registers
+    // names without both reading it and writing it back.
+    if (object_views_.size() <= member_index) {
+        object_views_.resize(members_.size());
+    }
+    auto& views = object_views_[member_index];
+    if (!views.empty()) {
+        return views;
+    }
+    const auto& member = members_[member_index];
+    // (One entry past the registers marks the member's views built.)
+    views.resize(std::max(member.container_registers.size(),
+                     member.dynamic_containers.size())
+        + 1U);
+    const auto note = [&](const ContainerRegisterId reg, const ContainerRef object,
+                          const std::uint8_t flag) {
+        if (static_cast<std::size_t>(reg) + 1U >= views.size()) {
+            views.resize(static_cast<std::size_t>(reg) + 2U);
+        }
+        auto& view = views[reg];
+        if (view.flags == 0U) {
+            view.object = object.word();
+        } else if (view.object != object.word()) {
+            view.flags |= view_flag_conflict;
+        }
+        view.flags |= flag;
+    };
+    for (const auto& operation : member.operations()) {
+        if (const auto* read = operation_get_if<ReadContainerObject>(&operation)) {
+            note(read->destination, read->object, view_flag_read);
+        } else if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
+            note(write->source, write->object,
+                write->nonblocking || write->transaction_signal
+                    ? static_cast<std::uint8_t>(view_flag_written | view_flag_conflict)
+                    : view_flag_written);
+        }
+    }
+    for (std::size_t reg = 0U; reg + 1U < views.size(); ++reg) {
+        if (views[reg].flags == 0U || views[reg].flags == view_flags_view) {
+            continue;
+        }
+        for (std::size_t other = 0U; other + 1U < views.size(); ++other) {
+            if (views[other].flags != 0U && views[other].object == views[reg].object) {
+                views[other].flags |= view_flag_conflict;
+            }
+        }
+    }
+    return views;
+}
+
+void Interpreter::Impl::StaticKernel::note_object_view(const std::uint32_t shared,
+    const std::uint32_t member_index, const ContainerRegisterId id)
+{
+    // A register that now holds a shared-value object's value, read from it
+    // or written back to it (writes_object_in_place counts the holders
+    // among these). Entries whose register holds another value go when the
+    // list grows.
+    if (view_holders_.size() <= shared) {
+        view_holders_.resize(references_.size());
+    }
+    auto& holders = view_holders_[shared];
+    for (const auto& [member, reg] : holders) {
+        if (member == member_index && reg == id) {
+            return;
+        }
+    }
+    if (holders.size() >= 16U) {
+        std::erase_if(holders, [&](const auto& entry) {
+            const auto& registers = members_[entry.first].dynamic_containers;
+            return entry.second >= registers.size()
+                || registers[entry.second] != references_[shared];
+        });
+    }
+    holders.emplace_back(member_index, id);
+}
+
+bool Interpreter::Impl::StaticKernel::writes_object_in_place(
+    const std::uint32_t member_index, const ContainerRegisterId id,
+    const Impl::SharedContainerValue& storage)
+{
+    // A protected object's variable the kernel holds as a shared value
+    // (REPLAN C3e, owner Q-C3-1; IEEE 1076-2008 5.6.2: a method reads and
+    // updates the object's own variables): an edit of a register that views
+    // it updates the value in place instead of copying it whole. A view is
+    // a register its member reads from the object and writes back to it,
+    // every other register of the member naming the object being a view
+    // too (the lowering keeps one per frame and writes them back before
+    // every call and reads them again after it and at entry,
+    // flush/reload_hir_vhdl_protected_caches: a view's earlier value is
+    // never read). The value may be held only by the object and views of
+    // it (note_object_view). The write back then changes nothing
+    // (WriteContainerObject).
+    // (FSIM_PROFILE_KERNEL: why an edit of a shared value copies it.)
+    const auto copies = [&](const char* why) {
+        if (profile_) {
+            ++profile_counts_[std::string { "object view copies: " } + why];
+        }
+        return false;
+    };
+    if (references_.empty() || verify_objects_ != nullptr) {
+        return false;
+    }
+    const auto& views = object_views_of(member_index);
+    if (static_cast<std::size_t>(id) + 1U >= views.size() || views[id].flags == 0U) {
+        return copies("register views no object");
+    }
+    if (views[id].flags != view_flags_view) {
+        return copies("a register of the member names the object without viewing it");
+    }
+    const auto view_object = [&](const std::uint32_t of, const ObjectView& view) {
+        const auto ref = ContainerRef::from_word(view.object);
+        const auto& side = members_[of];
+        if (ref.is_slot() && ref.slot_index().index >= side.bound_containers.size()) {
+            return no_container;
+        }
+        return reference_of(container_object_of(side, ref));
+    };
+    const auto shared = view_object(member_index, views[id]);
+    if (shared == no_container) {
+        return copies("object is not a shared value");
+    }
+    if (references_[shared] != storage) {
+        return copies("register holds another value");
+    }
+    // The holders: the object, this register and the views noted.
+    long holders = 2L;
+    if (storage.use_count() > holders && shared < view_holders_.size()) {
+        for (const auto& [other_member, reg] : view_holders_[shared]) {
+            if (other_member == member_index && reg == id) {
+                continue;
+            }
+            const auto& registers = members_[other_member].dynamic_containers;
+            if (reg >= registers.size() || registers[reg] != storage) {
+                continue;
+            }
+            const auto& other_views = object_views_of(other_member);
+            if (static_cast<std::size_t>(reg) + 1U < other_views.size()
+                && other_views[reg].flags == view_flags_view
+                && view_object(other_member, other_views[reg]) == shared) {
+                ++holders;
+            }
+        }
+    }
+    if (storage.use_count() != holders) {
+        return copies("value held outside the object and its views");
+    }
+    if (profile_) {
+        ++profile_counts_["object view edits in place"];
+    }
+    return true;
+}
+
 std::optional<bool> Interpreter::Impl::StaticKernel::object_read_in_place(
     const std::uint32_t member_index, const ReadContainerObject& op)
 {
@@ -1584,6 +1742,7 @@ std::optional<bool> Interpreter::Impl::StaticKernel::object_read_in_place(
         }
         storage = held;
     }
+    note_object_view(shared, member_index, op.destination);
     return false;
 }
 
@@ -1612,6 +1771,7 @@ std::optional<bool> Interpreter::Impl::StaticKernel::object_write_in_place(
         }
         references_[shared] = source;
     }
+    note_object_view(shared, member_index, op.source);
     return false;
 }
 
@@ -1722,7 +1882,8 @@ std::optional<bool> Interpreter::Impl::StaticKernel::container_write_in_place(
     }
     std::optional<PackedLogic4> promoted;
     const auto& element = stored_container_element(storage->type, written, promoted);
-    if (storage.use_count() != 1) {
+    if (storage.use_count() != 1
+        && !writes_object_in_place(member_index, op.target, storage)) {
         storage = std::make_shared<ContainerValue>(*storage);
     }
     storage->elements[*ordinal] = element;

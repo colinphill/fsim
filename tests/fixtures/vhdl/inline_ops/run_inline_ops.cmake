@@ -91,6 +91,8 @@ if("${FSIM_LANGUAGE}" STREQUAL "vhdl")
   # part of the match.
   if("${FSIM_CASE}" STREQUAL "shared_variable" OR "${FSIM_CASE}" STREQUAL "shared_part")
     set(report_regex "shared [^;\n]*")
+  elseif("${FSIM_CASE}" STREQUAL "protected_views")
+    set(report_regex "views [^;\n]*")
   elseif("${FSIM_CASE}" STREQUAL "weak_projected")
     set(report_regex "weak [^;\n]*")
   elseif("${FSIM_CASE}" MATCHES "^program_calls_")

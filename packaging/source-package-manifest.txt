@@ -5396,6 +5396,9 @@ tests/fixtures/vhdl/inline_ops/program_calls_hot.vhd
 tests/fixtures/vhdl/inline_ops/program_calls_marks.expected
 tests/fixtures/vhdl/inline_ops/program_calls_marks.expected.license
 tests/fixtures/vhdl/inline_ops/program_calls_marks.vhd
+tests/fixtures/vhdl/inline_ops/protected_views.expected
+tests/fixtures/vhdl/inline_ops/protected_views.expected.license
+tests/fixtures/vhdl/inline_ops/protected_views.vhd
 tests/fixtures/vhdl/inline_ops/recursive_storage.expected
 tests/fixtures/vhdl/inline_ops/recursive_storage.expected.license
 tests/fixtures/vhdl/inline_ops/recursive_storage.vhd

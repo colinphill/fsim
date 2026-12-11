@@ -7615,6 +7615,9 @@ void Interpreter::Impl::StaticKernel::build_references(
     reference_of_object_.assign(impl_.container_objects.size(), no_container);
     references_.clear();
     reference_objects_.clear();
+    // (Views and their holders follow the objects and members built now.)
+    object_views_.clear();
+    view_holders_.clear();
     for (const auto object : spec.reference_objects) {
         if (object >= impl_.container_objects.size()
             || container_of_object_[object] != no_container

@@ -7580,7 +7580,10 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
             kernel.fail(member, pc, "invalid container register ID");
         }
         auto& storage = *dynamic;
-        if (storage.use_count() != 1) {
+        // (A protected object's variable its one view edits in place:
+        // writes_object_in_place.)
+        if (storage.use_count() != 1
+            && !kernel.writes_object_in_place(member, id, storage)) {
             storage = std::make_shared<ContainerValue>(*storage);
         }
         return *storage;
@@ -7754,6 +7757,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         }
                         storage = held;
                     }
+                    note_object_view(shared, member_index, op.destination);
                     return;
                 }
                 ContainerValue value;
@@ -7979,6 +7983,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         }
                     }
                     references_[shared] = source;
+                    note_object_view(shared, member_index, op.source);
                     return;
                 }
                 if (container_object_of(member, op.object) < container_of_object_.size()
