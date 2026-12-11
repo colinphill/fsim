@@ -725,7 +725,12 @@ private:
     std::map<FileKey, SourceFileId> source_file_by_key_;
     std::map<std::string, SourceFileId, std::less<>> source_file_by_name_;
     std::map<ExpansionKey, ExpansionId> expansion_by_key_;
+    /// Spans by key, for interning: built on the first intern after
+    /// from_records (a loaded model that interns nothing, a simulation's,
+    /// never builds it; REPLAN C2).
     std::map<SpanKey, SourceSpanId> source_span_by_key_;
+    bool source_span_index_built_ { true };
+    void build_source_span_index();
 };
 
 /// The source span with this identity, or null.

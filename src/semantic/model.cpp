@@ -194,13 +194,19 @@ std::optional<Model> Model::from_records(ModelRecords records, bool validate) {
             ExpansionKey{expansion.parent, expansion.description},
             expansion.id);
     }
-    for (const auto& span : model.source_spans_) {
-        model.source_span_by_key_.emplace(
+    model.source_span_index_built_ = model.source_spans_.empty();
+    return model;
+}
+
+void Model::build_source_span_index() {
+    source_span_by_key_.clear();
+    for (const auto& span : source_spans_) {
+        source_span_by_key_.emplace(
             SpanKey{span.file, span.logical_name, span.begin, span.end,
                     span.expansion},
             span.id);
     }
-    return model;
+    source_span_index_built_ = true;
 }
 
 SourceFileId Model::intern_source_file(
@@ -264,6 +270,9 @@ SourceSpanId Model::intern_source_span(
     if (expansion && (!expansion->valid()
         || expansion->value() >= expansions_.size())) {
         throw std::invalid_argument{"source span has an invalid expansion"};
+    }
+    if (!source_span_index_built_) {
+        build_source_span_index();
     }
     SpanKey key{file, std::move(logical_name), begin, end, expansion};
     if (const auto found = source_span_by_key_.find(key);
