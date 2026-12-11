@@ -147,6 +147,12 @@ deserialize_trusted_vhdl_hir_state(
     const semantic::design::DesignIr& design,
     const semantic::HierarchyPathTable& paths,
     diagnostic::Engine& diagnostics);
+// Streamed to `output` (the same bytes; C4 M2).
+[[nodiscard]] bool serialize_design_ir_state(
+    const semantic::design::DesignIr& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
 [[nodiscard]] std::optional<semantic::design::DesignIr>
 deserialize_design_ir_state(
     std::string_view bytes,

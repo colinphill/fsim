@@ -791,14 +791,13 @@ static bool publish_design_artifact_impl(
     metadata.signal_count = project.design.signals().size();
     metadata.process_count = project.design.process_count();
 
-    // The compiled-HIR, design-IR and coverage payloads read the compiled
-    // design, the design IR and the path table, none of which the runtime
-    // encode changes: with --jobs, a worker serializes and checksums them
-    // while this thread encodes the runtime state. Each side reports into
+    // The compiled-HIR and coverage payloads read the compiled design and
+    // the path table, which the runtime encode does not change: with --jobs,
+    // a worker serializes and checksums them while this thread streams the
+    // runtime state and the DesignIR into the file. Each side reports into
     // its own engine; their diagnostics follow in this order.
     diagnostic::Engine payload_diagnostics;
     std::optional<std::string> compiled_hir;
-    std::optional<std::string> design_ir;
     std::optional<std::string> coverage;
     std::string compiled_hir_checksum;
     std::string design_ir_checksum;
@@ -809,14 +808,11 @@ static bool publish_design_artifact_impl(
         };
         compiled_hir = serialize_elaborated_compiled_hir_bundle(
             compiled_design, payload_diagnostics);
-        design_ir = serialize_design_ir_state(project.design_ir,
-            hierarchy_paths.payload->paths, payload_diagnostics);
         coverage = serialize_systemverilog_coverage_state(
             project.systemverilog_coverage, compiled_design.systemverilog_hir,
             compiled_design.semantics, payload_diagnostics);
-        if (compiled_hir && design_ir && coverage) {
+        if (compiled_hir && coverage) {
             compiled_hir_checksum = support::payload_checksum(*compiled_hir);
-            design_ir_checksum = support::payload_checksum(*design_ir);
             coverage_checksum = support::payload_checksum(*coverage);
         }
     };
@@ -850,13 +846,28 @@ static bool publish_design_artifact_impl(
                           runtime_diagnostics);
             },
             runtime_diagnostics);
+        // The DesignIR (an SV design's second largest payload) after it, on
+        // this thread: the file has one writer.
+        if (runtime_checksum) {
+            application_detail::ScopedPhaseProfile design_ir_phase {
+                "design_ir_encode"
+            };
+            design_ir_checksum = publication->stream("state/design-ir.bin",
+                [&](std::ostream& output) {
+                    return serialize_design_ir_state(project.design_ir,
+                        hierarchy_paths.payload->paths, output,
+                        runtime_diagnostics);
+                },
+                runtime_diagnostics).value_or(std::string { });
+        }
     }
     for (const auto* engine : { &payload_diagnostics, &runtime_diagnostics }) {
         for (const auto& diagnostic : engine->diagnostics()) {
             diagnostics.report(diagnostic);
         }
     }
-    if (!compiled_hir || !design_ir || !coverage || !runtime_checksum) {
+    if (!compiled_hir || design_ir_checksum.empty() || !coverage
+        || !runtime_checksum) {
         return false;
     }
     const auto add_payload = [&](
@@ -881,13 +892,15 @@ static bool publish_design_artifact_impl(
     // Each payload's bytes move into the list (an initializer list's
     // elements are const, so inserting from one would copy them all at the
     // artifact's peak).
-    // (The runtime state, metadata.payloads[0], is in the file already.)
+    // (The runtime state and the DesignIR, metadata.payloads[0] and [2], are
+    // in the file already.)
     std::vector<library::PortablePayload> payloads;
-    payloads.reserve(6);
-    for (auto* bytes : { &*compiled_hir, &*design_ir, &*coverage,
+    payloads.reserve(5);
+    for (auto* bytes : { &*compiled_hir, &*coverage,
              &*uvm_state, &*class_specializations,
              &hierarchy_paths.payload->bytes }) {
-        const auto& indexed = metadata.payloads[payloads.size() + 1U];
+        const auto position = payloads.size() + (payloads.empty() ? 1U : 2U);
+        const auto& indexed = metadata.payloads[position];
         payloads.push_back({ indexed.artifact, std::move(*bytes),
             indexed.checksum });
     }

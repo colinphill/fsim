@@ -732,10 +732,12 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
     return records;
 }
 
+// With `output`, the state streams to it (an empty string on success).
 [[nodiscard]] std::optional<std::string> serialize_design_ir_with_paths(
     const semantic::design::DesignIr& design,
     const semantic::HierarchyPathTable* const external_paths,
-    diagnostic::Engine& diagnostics)
+    diagnostic::Engine& diagnostics,
+    std::ostream* const output = nullptr)
 {
     if (!design.valid() || !required_design_ir_paths_nonempty(design)) {
         diagnostics.error(std::string { kCode },
@@ -777,6 +779,12 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
         std::move(*binding), diagnostics);
     if (!records) {
         return std::nullopt;
+    }
+    if (output != nullptr) {
+        return serialize_to_stream("FSIMDIR1", kDesignIrStateSchema, *records,
+                   *output, diagnostics)
+            ? std::optional<std::string> { std::string { } }
+            : std::nullopt;
     }
     return serialize(
         "FSIMDIR1", kDesignIrStateSchema, *records, diagnostics);
@@ -886,6 +894,16 @@ std::optional<std::string> serialize_design_ir_state(
     diagnostic::Engine& diagnostics)
 {
     return serialize_design_ir_with_paths(design, &paths, diagnostics);
+}
+
+bool serialize_design_ir_state(
+    const semantic::design::DesignIr& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return serialize_design_ir_with_paths(design, &paths, diagnostics, &output)
+        .has_value();
 }
 
 std::optional<semantic::design::DesignIr> deserialize_design_ir_state(
