@@ -102,6 +102,12 @@ public:
         // A program of an entity or architecture subprogram whose body
         // names nothing of its unit (REPLAN R5 S5): instance independent.
         unit_independent_body,
+        // A program of a function or task declared at the top of a
+        // SystemVerilog module whose lowered body names no object of the
+        // instance (owner 12-10, C2): one program per specialization, keyed
+        // by its overlay class (HierarchyBuilder::overlay_class) instead of
+        // the occurrence.
+        module_specialization_body,
     };
 
     CallableKey& add(const Part part)

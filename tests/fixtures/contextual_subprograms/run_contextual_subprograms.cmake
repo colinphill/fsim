@@ -177,7 +177,7 @@ set(cases
   "const_ref|const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7,ctx f=00|1|18"
   "task_const_ref|task_const_ref.sv|work.top|-|ctx a2=8,ctx a=3,ctx b2=7,ctx b=7|1|18"
   "class_methods|class_methods.sv|work.top|-|ctx aacc=31810,ctx an=11,ctx apar=0,ctx atotal=24,ctx awrites=8,ctx bacc=62594,ctx bn=16,ctx bpar=0,ctx btotal=38,ctx bwrites=4,ctx cacc=31810,ctx cn=11,ctx cpar=0,ctx ctotal=24,ctx cwrites=8|3|34"
-  "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|36"
+  "shared_random|shared_random.sv|work.top|-|ctx a=345921,ctx b=45693|1|44"
   "interface_methods|interface_methods.sv|work.top|-|ctx s=4989,ctx w=7|4|42"
   "architecture_functions|architecture_functions.vhd|work.top|--standard,2008|ctx g=676,ctx r=33|1|43"
   "recursive_programs|recursive_programs.vhd|work.top|--standard,2008|ctx e=0,ctx o=1,ctx p=399,ctx q=336,ctx s2=14,ctx s=53,ctx t=64|6|34|container_slot_activations=3&deopts=0"

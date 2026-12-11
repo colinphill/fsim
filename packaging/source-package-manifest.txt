@@ -5357,6 +5357,9 @@ tests/fixtures/vhdl/inline_ops/mem_part.sv
 tests/fixtures/vhdl/inline_ops/module_function_instances.expected
 tests/fixtures/vhdl/inline_ops/module_function_instances.expected.license
 tests/fixtures/vhdl/inline_ops/module_function_instances.sv
+tests/fixtures/vhdl/inline_ops/module_function_specializations.expected
+tests/fixtures/vhdl/inline_ops/module_function_specializations.expected.license
+tests/fixtures/vhdl/inline_ops/module_function_specializations.sv
 tests/fixtures/vhdl/inline_ops/module_structures.expected
 tests/fixtures/vhdl/inline_ops/module_structures.expected.license
 tests/fixtures/vhdl/inline_ops/module_structures.sv
