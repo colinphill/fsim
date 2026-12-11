@@ -1764,7 +1764,7 @@ private:
     /// A program member's activation state: its compiled register file and
     /// call stack, its reference registers, strings and containers.
     struct SubprogramActivationState {
-        std::vector<Word> registers;
+        static_kernel_detail::RegisterFile registers;
         std::vector<PackedLogic4> wide;
         std::vector<std::uint64_t> call_entries;
         std::vector<std::uint64_t> frame_entries;
@@ -4842,7 +4842,7 @@ private:
     /// runtime's part, Member::frames); they are merged into the exported
     /// frames of their identities.
     void export_compiled_frames(std::uint32_t member_index,
-        const CompiledBody& body, const std::vector<Word>& image,
+        const CompiledBody& body, std::span<const Word> image,
         const std::uint64_t* words, std::uint64_t pairs,
         std::vector<Member::Frame>& out) const;
     /// Automatic callable frames (CallableFramePush, CallableFramePop): the
@@ -6582,6 +6582,13 @@ private:
         std::uint64_t bytes { };
         bool subprogram { };
         bool compiled { };
+        // The program (subprogram id) and the parts of `bytes`: operations,
+        // code, register values, register widths.
+        std::uint32_t program { static_kernel_detail::no_slot };
+        std::array<std::uint64_t, 4> parts { };
+        // Packed registers: in the body, and named by an operation.
+        std::uint64_t registers { };
+        std::uint64_t referenced { };
     };
     std::vector<BodyTouchProbe> body_touch_probe_;
     [[nodiscard]] std::size_t member_register_hash(std::uint32_t member) const;

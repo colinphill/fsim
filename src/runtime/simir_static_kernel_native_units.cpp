@@ -2502,7 +2502,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     for (auto& body : templates_) {
         if (!body->registers.empty()) {
             body->template_register_count = static_cast<std::uint32_t>(body->registers.size());
-            std::vector<kernel_word::Word> {}.swap(body->registers);
+            RegisterFile {}.swap(body->registers);
         }
         std::vector<PackedLogic4> {}.swap(body->wide_registers);
     }
@@ -2661,7 +2661,7 @@ void Interpreter::Impl::StaticKernel::canonicalize_unit(const CompiledBody& inst
         auto wide_registers = std::move(source.wide_registers);
         struct Restore {
             CompiledBody& source;
-            std::vector<kernel_word::Word>& registers;
+            RegisterFile& registers;
             std::vector<PackedLogic4>& wide_registers;
             ~Restore()
             {

@@ -605,6 +605,7 @@ include/fsim/support/vhdl_standard_enumeration.hpp
 include/fsim/support/vhdl_standard_package_form.hpp
 include/fsim/support/vhdl_time.hpp
 include/fsim/support/vhdl_tool_identity.hpp
+include/fsim/support/zero_pages.hpp
 include/fsim/systemc.hpp
 include/fsim/systemc/accellera.hpp
 include/fsim/systemc/hierarchy.hpp
@@ -1471,6 +1472,7 @@ src/support/stack_growth.cpp
 src/support/symbol.cpp
 src/support/teardown.cpp
 src/support/trace.cpp
+src/support/zero_pages.cpp
 src/systemc/accellera_compatibility.cpp
 src/systemc/accellera_runtime.cpp
 src/systemc/context_activation.hpp

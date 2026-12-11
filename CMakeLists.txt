@@ -632,6 +632,7 @@ add_library(
   src/support/symbol.cpp
   src/support/teardown.cpp
   src/support/trace.cpp
+  src/support/zero_pages.cpp
 )
 add_library(fsim::base ALIAS fsim_base)
 fsim_configure_subsystem_library(fsim_base EXPORT_LIST)

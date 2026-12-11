@@ -1365,9 +1365,9 @@ public:
     }
     /// The count, then the values four at a time (the last group padded with
     /// zeros).
-    template <typename T>
+    template <typename T, typename Allocator>
         requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
-    void grouped(const std::vector<T>& values)
+    void grouped(const std::vector<T, Allocator>& values)
     {
         put(values.size());
         for (std::size_t index = 0U; index < values.size(); index += 4U) {
@@ -1378,7 +1378,8 @@ public:
             group(four);
         }
     }
-    void grouped(const std::vector<kernel_word::Word>& words)
+    template <typename Allocator>
+    void grouped(const std::vector<kernel_word::Word, Allocator>& words)
     {
         put(words.size());
         for (std::size_t index = 0U; index < words.size(); index += 2U) {
@@ -1714,14 +1715,20 @@ public:
         }
         return true;
     }
-    template <typename T>
+    template <typename T, typename Allocator>
         requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
-    bool grouped(std::vector<T>& values)
+    bool grouped(std::vector<T, Allocator>& values)
     {
         std::uint64_t count { };
         // Each group of four takes at least one byte.
         if (!get(count) || count / 4U > bytes_.size() - at_) {
             return false;
+        }
+        // A zeroed vector (ZeroedRegisterAllocator) leaves its zero entries
+        // unwritten, so their pages stay untouched (C2).
+        constexpr bool zeroed = !std::is_same_v<Allocator, std::allocator<T>>;
+        if constexpr (zeroed) {
+            values.clear();
         }
         values.resize(static_cast<std::size_t>(count));
         std::array<std::uint64_t, 4U> four { };
@@ -1730,26 +1737,38 @@ public:
                 return false;
             }
             for (std::size_t lane = 0U; lane < 4U && index + lane < values.size(); ++lane) {
-                values[index + lane] = static_cast<T>(four[lane]);
+                if (!zeroed || four[lane] != 0U) {
+                    values[index + lane] = static_cast<T>(four[lane]);
+                }
             }
         }
         return true;
     }
-    bool grouped(std::vector<kernel_word::Word>& words)
+    template <typename Allocator>
+    bool grouped(std::vector<kernel_word::Word, Allocator>& words)
     {
         std::uint64_t count { };
         if (!get(count) || count / 2U > bytes_.size() - at_) {
             return false;
         }
+        words.clear();
         words.resize(static_cast<std::size_t>(count));
         std::array<std::uint64_t, 4U> four { };
+        // A zero word stays unwritten (C2: a register file's untouched
+        // pages stay out of resident memory, ZeroedRegisterAllocator).
+        const auto put_word = [&](const std::size_t at, const std::uint64_t a,
+                                  const std::uint64_t b) {
+            if ((a | b) != 0U) {
+                words[at] = { a, b };
+            }
+        };
         for (std::size_t index = 0U; index < words.size(); index += 2U) {
             if (!group(four)) {
                 return false;
             }
-            words[index] = { four[0], four[1] };
+            put_word(index, four[0], four[1]);
             if (index + 1U < words.size()) {
-                words[index + 1U] = { four[2], four[3] };
+                put_word(index + 1U, four[2], four[3]);
             }
         }
         return true;

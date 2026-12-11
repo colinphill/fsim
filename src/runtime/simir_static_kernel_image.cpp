@@ -564,7 +564,16 @@ bool Interpreter::Impl::StaticKernel::record_image(
             const auto* identity = view ? view->operations().body_identity() : nullptr;
             if (!view || member.process == spec.host
                 || (member.body_identity != nullptr && member.body_identity != identity)) {
-                note_image("record", "whole_operations", 0U);
+                // Which member and condition (FSIM_PROFILE_PHASES).
+                note_image("record",
+                    !view ? "whole_operations_view"
+                    : member.process == spec.host ? "whole_operations_host"
+                    : member.program_specialization != no_slot
+                        ? "whole_operations_identity_copy"
+                    : member.subprogram != no_slot
+                        ? "whole_operations_identity_program"
+                        : "whole_operations_identity_process",
+                    static_cast<std::size_t>(&member - members_.data()));
                 return false;
             }
         }

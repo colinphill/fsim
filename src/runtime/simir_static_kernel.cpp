@@ -21,6 +21,7 @@
 // use the generic evaluator below, built on the reference value functions.
 #include "fsim/runtime/scheduler_events.hpp"
 #include "simir_static_kernel_state.hpp"
+#include "simir_static_kernel_compiled_internal.hpp"
 #include "simir_container_helpers.hpp"
 #include "fsim/runtime/simir_coverage.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
@@ -446,8 +447,34 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                 probe.bytes = of(body.code) + of(body.registers) + of(body.register_widths)
                     + of(body.wide_registers) + of(body.wide_base) + of(body.wide_constants)
                     + of(body.live_at_entry) + of(body.tracked) + of(body.u_mode);
+                probe.parts[1] = of(body.code);
+                probe.parts[2] = of(body.registers) + of(body.wide_registers);
+                probe.parts[3] = of(body.register_widths);
             }
-            probe.bytes += member.operations().capacity() * sizeof(Operation);
+            probe.program = member.subprogram;
+            if (member.compiled && probe.subprogram) {
+                std::vector<std::uint8_t> named(member.compiled->register_widths.size(), 0U);
+                std::vector<RegisterId> reads;
+                std::optional<RegisterId> write;
+                for (const auto& operation : member.operations()) {
+                    reads.clear();
+                    write.reset();
+                    static_kernel_compiled_detail::complete_operation_registers(
+                        operation, reads, write);
+                    for (const auto reg : reads) {
+                        if (reg < named.size()) {
+                            named[reg] = 1U;
+                        }
+                    }
+                    if (write && *write < named.size()) {
+                        named[*write] = 1U;
+                    }
+                }
+                probe.registers = named.size();
+                probe.referenced = static_cast<std::uint64_t>(std::ranges::count(named, 1U));
+            }
+            probe.parts[0] = member.operations().capacity() * sizeof(Operation);
+            probe.bytes += probe.parts[0];
         }
     }
     bind_sampled_state(std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr
@@ -3002,6 +3029,36 @@ void Interpreter::Impl::StaticKernel::report_body_touch() const
               << " bytes=" << bytes[0] << " touched=" << count[1] << " bytes=" << bytes[1]
               << " programs untouched=" << count[2] << " bytes=" << bytes[2]
               << " touched=" << count[3] << " bytes=" << bytes[3] << '\n';
+    // Program members by program: the members beyond a program's first
+    // (one per invoking process for a driving program) and their parts.
+    std::unordered_map<std::uint32_t, std::uint32_t> per_program;
+    std::array<std::uint64_t, 4> all_parts { };
+    std::array<std::uint64_t, 4> extra_parts { };
+    std::uint64_t extra_members { };
+    std::uint64_t registers { };
+    std::uint64_t referenced { };
+    for (std::uint32_t index = 0U;
+         index < body_touch_probe_.size() && index < members_.size(); ++index) {
+        const auto& probe = body_touch_probe_[index];
+        if (!probe.subprogram) {
+            continue;
+        }
+        const bool extra = per_program[probe.program]++ != 0U;
+        registers += probe.registers;
+        referenced += probe.referenced;
+        extra_members += extra ? 1U : 0U;
+        for (std::size_t part = 0U; part < 4U; ++part) {
+            all_parts[part] += probe.parts[part];
+            extra_parts[part] += extra ? probe.parts[part] : 0U;
+        }
+    }
+    std::cerr << "fsim-profile: static-kernel-program-members programs=" << per_program.size()
+              << " extra_members=" << extra_members << " operations=" << all_parts[0]
+              << " code=" << all_parts[1] << " registers=" << all_parts[2]
+              << " widths=" << all_parts[3] << " extra_operations=" << extra_parts[0]
+              << " extra_code=" << extra_parts[1] << " extra_registers=" << extra_parts[2]
+              << " extra_widths=" << extra_parts[3] << " packed_registers=" << registers
+              << " referenced=" << referenced << '\n';
 }
 
 Interpreter::Impl::StaticKernel::~StaticKernel()

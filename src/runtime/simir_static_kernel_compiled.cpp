@@ -3581,7 +3581,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         width.resize(width.size() + 1U, 32U);
     }
     body.registers.assign(width.size(), { });
-    body.register_widths = width;
+    body.register_widths.assign(width.begin(), width.end());
     body.containers = container_of_register;
     std::uint32_t translating = 0U;
     const auto narrow = [&](const RegisterId reg) -> std::uint32_t {

@@ -11996,7 +11996,7 @@ std::optional<PackedLogic4> Interpreter::Impl::StaticKernel::exact_register(
 
 void Interpreter::Impl::StaticKernel::export_compiled_frames(
     const std::uint32_t member_index, const CompiledBody& body,
-    const std::vector<Word>& image, const std::uint64_t* words,
+    const std::span<const Word> image, const std::uint64_t* words,
     const std::uint64_t pairs, std::vector<Member::Frame>& out) const
 {
     // The reference's frames for the frames compiled code holds (a header
@@ -12026,7 +12026,7 @@ void Interpreter::Impl::StaticKernel::export_compiled_frames(
         if (save == nullptr || at + save->pairs > pairs) {
             break;
         }
-        frame_image = image;
+        frame_image.assign(image.begin(), image.end());
         for (auto item = save->item_begin; item < save->item_end; ++item) {
             const auto& entry = body.frame_items[item];
             for (std::uint32_t pair = 0U; pair < entry.count; ++pair) {

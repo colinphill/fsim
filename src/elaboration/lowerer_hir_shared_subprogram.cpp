@@ -1711,6 +1711,7 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
         if (announce) {
             trace_shared("new id=" + std::to_string(program) + " ops="
                 + std::to_string(lowered.program.operations.size())
+                + " regs=" + std::to_string(lowered.program.register_count)
                 + " drivers="
                 + std::to_string(lowered.program.driver_regions.size())
                 + " slot_drivers=" + std::to_string(lowered.slot_drivers.size())
