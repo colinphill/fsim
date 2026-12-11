@@ -483,7 +483,7 @@ void Interpreter::Impl::StaticKernel::report_domains()
             flop[index] = triggers[index].empty() ? 0U : 1U;
             continue;
         }
-        const auto& sensitivity = member.wait_sensitivity;
+        const auto& sensitivity = member.wait_sensitivity.storage();
         const auto is_edge = [](const Sensitivity& entry) {
             return domain_edge(entry.edge) == EdgeKind::posedge
                 || domain_edge(entry.edge) == EdgeKind::negedge;

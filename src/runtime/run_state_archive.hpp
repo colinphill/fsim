@@ -20,6 +20,7 @@
 // them (a caller with a const object casts the const away for the call).
 
 #include "fsim/runtime/packed_value.hpp"
+#include "fsim/support/rare_vector.hpp"
 
 #include <boost/pfr.hpp>
 
@@ -483,5 +484,23 @@ template <typename T> void RunStateArchive::io(T& value)
         boost::pfr::for_each_field(value, [&](auto& field) { io(field); });
     }
 }
+
+/// A vector held out of line until it holds something (C4 run memory):
+/// saved as the vector it stands for.
+template <typename T> struct RunStateCodec<support::RareVector<T>> {
+    using is_codec = void;
+    static void io(RunStateArchive& archive, support::RareVector<T>& values)
+    {
+        if (archive.saving()) {
+            archive.io(run_state_detail::mutable_ref(values.storage()));
+            return;
+        }
+        typename support::RareVector<T>::Storage loaded;
+        archive.io(loaded);
+        if (archive.ok()) {
+            values = std::move(loaded);
+        }
+    }
+};
 
 } // namespace fsim::runtime

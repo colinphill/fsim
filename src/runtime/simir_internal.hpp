@@ -640,19 +640,19 @@ struct Interpreter::Impl : SchedulerBatchTask {
             // below are the invoking frame's Calls (attach_call_sites).
             std::size_t call_depth { };
         };
-        std::vector<SubprogramActivation> subprogram_activations;
+        support::RareVector<SubprogramActivation> subprogram_activations;
         // The signal bindings of the contextual programs the process runs
         // (REPLAN R3, InvokeSubprogram::signals), innermost last: slot k of
         // the running program denotes signal_bindings[signal_binding_base
         // + k]; an activation's binding ends where the next begins.
-        std::vector<SignalId> signal_bindings;
+        support::RareVector<SignalId> signal_bindings;
         std::uint32_t signal_binding_base { };
         // Its container-object bindings likewise (REPLAN R4,
         // InvokeSubprogram::containers).
-        std::vector<ContainerObjectId> container_bindings;
+        support::RareVector<ContainerObjectId> container_bindings;
         std::uint32_t container_binding_base { };
         ProcessId design_process { };
-        std::optional<ProcessDeferredExecutor> deferred_executor;
+        support::RareOptional<ProcessDeferredExecutor> deferred_executor;
         SourceLocation current_source;
         std::string current_scope;
         std::uint64_t random_state { };
@@ -692,7 +692,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
             }
             return *vital_state;
         }
-        std::vector<ProcessCallableFrameState> callable_frames;
+        support::RareVector<ProcessCallableFrameState> callable_frames;
         std::size_t callable_frame_storage_bytes { };
         std::vector<std::shared_ptr<ProcessCallableFrameState>>
             escaping_callable_contexts;
@@ -736,7 +736,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::uint64_t profile_native_nanoseconds { };
         bool track_interpreter_operations { };
         std::uint64_t interpreter_operations { };
-        std::vector<InstructionIndex> dynamic_call_stack;
+        support::RareVector<InstructionIndex> dynamic_call_stack;
         /// The static kernel's hosted tier for this process's operation
         /// list (StaticKernel::hosted_tier), with the list it was found for.
         const void* hosted_tier { };

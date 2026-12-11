@@ -269,6 +269,10 @@ public:
     {
         return mutable_storage().end();
     }
+    [[nodiscard]] auto rbegin() const noexcept { return storage().rbegin(); }
+    [[nodiscard]] auto rend() const noexcept { return storage().rend(); }
+    [[nodiscard]] auto rbegin() { return mutable_storage().rbegin(); }
+    [[nodiscard]] auto rend() { return mutable_storage().rend(); }
     [[nodiscard]] const T& operator[](const size_type index) const noexcept
     {
         return (*values_)[index];

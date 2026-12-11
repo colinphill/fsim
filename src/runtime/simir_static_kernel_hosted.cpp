@@ -531,7 +531,7 @@ PackedLogic4 Interpreter::Impl::StaticKernel::run_resolver(
     // the scan that follows the commit still sees each change.
     // The inputs are final once the kernel is initialized; an initial
     // resolution before then collects them for its own pass.
-    std::optional<std::vector<std::uint32_t>> collected;
+    support::RareOptional<std::vector<std::uint32_t>> collected;
     auto& inputs = initialized_ ? members_[member].resolver_inputs : collected;
     if (!inputs) {
         inputs.emplace();

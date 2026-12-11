@@ -93,6 +93,13 @@ struct is_optional<std::optional<T>> : std::true_type { };
 template <typename T>
 struct is_optional<support::RareOptional<T>> : std::true_type { };
 
+// Member's rarely used vectors are held out of line (C4); the same bytes
+// as the vector.
+template <typename T>
+struct is_rare_vector : std::false_type { };
+template <typename T>
+struct is_rare_vector<support::RareVector<T>> : std::true_type { };
+
 template <typename T>
 struct is_pair : std::false_type { };
 template <typename A, typename B>
@@ -104,6 +111,8 @@ template <typename K, typename V, typename C, typename A>
 struct is_map<std::map<K, V, C, A>> : std::true_type { };
 template <typename K, typename V, typename H, typename E, typename A>
 struct is_map<std::unordered_map<K, V, H, E, A>> : std::true_type { };
+template <typename K, typename V>
+struct is_map<static_kernel_detail::RareMap<K, V>> : std::true_type { };
 
 /// Stands for a reference-format register's initial value in a decoded
 /// image until restore_image creates it.
@@ -189,7 +198,9 @@ public:
     template <typename T>
     void write(const T& value)
     {
-        if constexpr (std::is_same_v<T, bool>) {
+        if constexpr (is_rare_vector<T>::value) {
+            write(value.storage());
+        } else if constexpr (std::is_same_v<T, bool>) {
             out_.put(value ? 1U : 0U);
         } else if constexpr (std::is_enum_v<T>) {
             out_.put(static_cast<std::uint64_t>(
@@ -284,7 +295,14 @@ public:
     template <typename T>
     bool read(T& value)
     {
-        if constexpr (std::is_same_v<T, bool> || std::is_enum_v<T>) {
+        if constexpr (is_rare_vector<T>::value) {
+            typename T::Storage storage;
+            if (!read(storage)) {
+                return false;
+            }
+            value = std::move(storage);
+            return true;
+        } else if constexpr (std::is_same_v<T, bool> || std::is_enum_v<T>) {
             return in_.get(value);
         } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
             std::int64_t raw { };

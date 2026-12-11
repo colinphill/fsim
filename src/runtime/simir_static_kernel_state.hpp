@@ -54,6 +54,74 @@ namespace fsim::runtime::simir {
 
 namespace static_kernel_detail {
 
+/// An unordered map that holds no table until something is stored: a
+/// kernel member's slot maps are empty for nearly every member (C4 run
+/// memory). Lookups are const, so reading one never allocates.
+template <typename Key, typename Value>
+class RareMap {
+public:
+    using Map = std::unordered_map<Key, Value>;
+    using key_type = Key;
+    using mapped_type = Value;
+    using value_type = typename Map::value_type;
+    using const_iterator = typename Map::const_iterator;
+
+    RareMap() = default;
+    RareMap(const RareMap& other)
+        : map_(other.map_ ? std::make_unique<Map>(*other.map_) : nullptr)
+    {
+    }
+    RareMap(RareMap&&) noexcept = default;
+    RareMap& operator=(const RareMap& other)
+    {
+        if (this != &other) {
+            map_ = other.map_ ? std::make_unique<Map>(*other.map_) : nullptr;
+        }
+        return *this;
+    }
+    RareMap& operator=(RareMap&&) noexcept = default;
+
+    [[nodiscard]] bool empty() const noexcept { return !map_ || map_->empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return map_ ? map_->size() : 0U; }
+    [[nodiscard]] const_iterator begin() const noexcept { return map().begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return map().end(); }
+    [[nodiscard]] const_iterator find(const Key& key) const { return map().find(key); }
+    [[nodiscard]] bool contains(const Key& key) const { return map_ && map_->contains(key); }
+    template <typename... Arguments>
+    std::pair<typename Map::iterator, bool> emplace(Arguments&&... arguments)
+    {
+        return mutable_map().emplace(std::forward<Arguments>(arguments)...);
+    }
+    Value& operator[](const Key& key) { return mutable_map()[key]; }
+    void clear() noexcept { map_.reset(); }
+
+    friend bool operator==(const RareMap& left, const RareMap& right)
+    {
+        return left.map() == right.map();
+    }
+
+private:
+    [[nodiscard]] const Map& map() const noexcept
+    {
+        static const Map empty_map;
+        return map_ ? *map_ : empty_map;
+    }
+    [[nodiscard]] Map& mutable_map()
+    {
+        if (!map_) {
+            map_ = std::make_unique<Map>();
+        }
+        return *map_;
+    }
+
+    std::unique_ptr<Map> map_;
+};
+
+} // namespace static_kernel_detail
+
+
+namespace static_kernel_detail {
+
 /// Identifies the StaticKernel constructor's build (part of
 /// static_kernel_image_identity).
 [[nodiscard]] std::string static_kernel_constructor_identity();
@@ -844,7 +912,7 @@ private:
         std::uint8_t direct_activation { };
         /// By operation: the invocation's lean_sites_ index plus one (0 not
         /// planned yet; lean_invocation).
-        std::vector<std::uint32_t> lean_site_at;
+        support::RareVector<std::uint32_t> lean_site_at;
         /// A contextual program's member (REPLAN R3 step 4): its signal
         /// slots, each named in its operations by a representative design
         /// signal (contextual_representatives[k], the actual of one
@@ -854,19 +922,19 @@ private:
         /// Compiled code takes slot k's location from the running
         /// activation's bound_slots (CompiledBody::bound_fields), generic
         /// operations its signal from bound_signals.
-        std::vector<SignalId> contextual_representatives;
-        std::vector<std::uint32_t> read_slots;
-        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> invoke_slots;
+        support::RareVector<SignalId> contextual_representatives;
+        support::RareVector<std::uint32_t> read_slots;
+        static_kernel_detail::RareMap<std::uint32_t, std::vector<std::uint32_t>> invoke_slots;
         /// The representatives name distinct kernel slots none of its
         /// operations names directly: compiled fields map back to slots.
         bool contextual_compilable { };
         /// The attribute queries ('EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT,
         /// 'LAST_ACTIVE) that named slot k, by position (REPLAN R3 step 4b).
-        std::unordered_map<std::uint32_t, std::uint32_t> attribute_slots;
+        static_kernel_detail::RareMap<std::uint32_t, std::uint32_t> attribute_slots;
         /// Per slot, every actual an invocation may bind (through a
         /// contextual caller, that caller's actuals): the histories the
         /// queries need (build_histories).
-        std::vector<std::vector<SignalId>> slot_actuals;
+        support::RareVector<std::vector<SignalId>> slot_actuals;
         /// Table entries after the slots (index slots + d): per queried
         /// (slot, selection), the actual's hidden last-value slot
         /// (last_value) or its history record (else).
@@ -886,18 +954,18 @@ private:
             /// representative is (bind_net_store).
             bool flexible { true };
         };
-        std::vector<ContextualDerived> contextual_derived;
+        support::RareVector<ContextualDerived> contextual_derived;
         /// The derived entry of each attribute query, by position.
-        std::unordered_map<std::uint32_t, std::uint32_t> attribute_derived;
+        static_kernel_detail::RareMap<std::uint32_t, std::uint32_t> attribute_derived;
         /// The slot each entry of a wait names (no_slot: a design signal),
         /// by position (REPLAN R3 step 4c): the thread waits on the
         /// activation's actuals.
-        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> wait_slots;
+        static_kernel_detail::RareMap<std::uint32_t, std::vector<std::uint32_t>> wait_slots;
         /// The slot a signal assignment targets, by position (REPLAN R3
         /// step 4d), and the slots any assignment targets, ascending: the
         /// assignment drives the activation's actual.
-        std::unordered_map<std::uint32_t, std::uint32_t> write_slots;
-        std::vector<std::uint32_t> written_slots;
+        static_kernel_detail::RareMap<std::uint32_t, std::uint32_t> write_slots;
+        support::RareVector<std::uint32_t> written_slots;
         /// A program that drives signals (step 4d) runs as one member per
         /// invoking process, whose drivers its assignments edit (IEEE
         /// 1076-2008 10.5.2.1: a procedure executes in its caller's
@@ -905,13 +973,13 @@ private:
         std::uint32_t driver { static_kernel_detail::no_slot };
         /// The running activation's actual per slot, and per slot its
         /// kernel slot's arena offset and index.
-        std::vector<SignalId> bound_signals;
-        std::vector<std::uint32_t> bound_slots;
+        support::RareVector<SignalId> bound_signals;
+        support::RareVector<std::uint32_t> bound_slots;
         /// A protected method program's running activation: the design
         /// object per container slot (REPLAN R4, InvokeSubprogram::
         /// containers), which its container operations name
         /// (container_object_of).
-        std::vector<ContainerObjectId> bound_containers;
+        support::RareVector<ContainerObjectId> bound_containers;
         /// Its operations invoke a program with window registers (REPLAN R4
         /// static link), which the kernel passes as copies
         /// (add_subprogram_members): its operations are not its program's.
@@ -946,7 +1014,7 @@ private:
         bool resolver { };
         /// The mirrored inputs a resolver member reads (run_resolver), once
         /// known.
-        std::optional<std::vector<std::uint32_t>> resolver_inputs;
+        support::RareOptional<std::vector<std::uint32_t>> resolver_inputs;
         /// The scheduler region its threads resume in (IEEE 1800-2023 4.4.2):
         /// a concurrent assertion's process runs in the Observed region, a
         /// program's in the Reactive region. Such threads run from the
@@ -966,14 +1034,14 @@ private:
         /// slots in lazy_inputs (its whole sensitivity) when a slot it
         /// writes is read. lazy_stamp is the lazy_epoch_ of its last run.
         bool lazy { };
-        std::vector<std::uint32_t> lazy_inputs;
+        support::RareVector<std::uint32_t> lazy_inputs;
         std::uint64_t lazy_stamp { };
         /// VHDL delta collapsing (plan_delta_collapse): the planner admitted
         /// the member; collapse_inputs are its sensitivity slots (they cover
         /// every read) and collapse_outputs the slots it drives.
         bool collapse { };
-        std::vector<std::uint32_t> collapse_inputs;
-        std::vector<std::uint32_t> collapse_outputs;
+        support::RareVector<std::uint32_t> collapse_inputs;
+        support::RareVector<std::uint32_t> collapse_outputs;
         /// StaticKernelMemberSpec::first_delta: what it writes changes at
         /// most once per time step, by the update phase of its first delta.
         bool first_delta { };
@@ -990,7 +1058,7 @@ private:
         /// Operations (sorted positions) that expand_family_accesses made of a
         /// wide dynamic write's later 64-bit pieces: they continue the update
         /// of the piece before them (flag_continues).
-        std::vector<std::uint32_t> piece_continuations;
+        support::RareVector<std::uint32_t> piece_continuations;
         std::uint32_t exit_alt { static_kernel_detail::no_slot };
         std::uint32_t level { };
         /// The member's operations (operations()). A member restored from
@@ -1002,7 +1070,7 @@ private:
         bool inlined_calls { };
         /// Per operation, the index in dpi_sites_ of an imported DPI call
         /// (plan_dpi_sites), else no_slot; empty when the member has none.
-        std::vector<std::uint32_t> dpi_site_at;
+        support::RareVector<std::uint32_t> dpi_site_at;
         /// A program member whose operations are its program's stored ones
         /// (no instance fields, nothing left out, no edit yet) reads them
         /// there (OperationList::plain_storage, REPLAN C2): the first
@@ -1052,17 +1120,17 @@ private:
         }
         std::vector<PackedLogic4> registers;
         /// Register value kinds (VHDL delta mode; empty means Logic4).
-        std::vector<ValueKind> register_kinds;
-        std::vector<std::uint32_t> container_registers;
+        support::RareVector<ValueKind> register_kinds;
+        support::RareVector<std::uint32_t> container_registers;
         /// Per container register: the private storage a ReadContainerObject
         /// binding copies its memory into (a register the member writes
         /// elements of), or no_container; empty when there is none.
-        std::vector<std::uint32_t> copy_storage;
+        support::RareVector<std::uint32_t> copy_storage;
         /// Per container register: its reference-format value (a dynamic
         /// array, queue, associative array or other shape the arena does
         /// not hold), copy-on-write as the reference's register file keeps
         /// it; null for the kernel's arrays. Empty when there is none.
-        std::vector<SharedContainerValue> dynamic_containers;
+        support::RareVector<SharedContainerValue> dynamic_containers;
         /// The kernel holds this compiled member's reference-format
         /// registers (commit_dynamic_containers): a run of its reference
         /// operations borrows them (HeldContainerLoan).
@@ -1081,7 +1149,7 @@ private:
         /// several objects, which the reference's binding rebinds at run
         /// time (container_registers). The operations naming either run
         /// through KOp::generic. Empty for a member never planned.
-        std::vector<std::uint8_t> reference_containers;
+        support::RareVector<std::uint8_t> reference_containers;
         [[nodiscard]] bool dynamic_container(const ContainerRegisterId id) const
         {
             return id < dynamic_containers.size() && dynamic_containers[id];
@@ -1152,7 +1220,7 @@ private:
             std::uint32_t depth { };
         };
         std::vector<ArrayMark> saved_array_marks;
-        std::vector<std::uint32_t> private_frame_identities;
+        support::RareVector<std::uint32_t> private_frame_identities;
         [[nodiscard]] bool private_frame(const std::uint32_t identity) const
         {
             return std::ranges::binary_search(private_frame_identities, identity);
@@ -1216,7 +1284,7 @@ private:
         /// Behavioral members: string registers shared by the member's
         /// threads (fsim's KernelString, which generated code reads and
         /// writes in place), and the signal/edge list of WaitSensitivity.
-        std::vector<KernelString> strings;
+        support::RareVector<KernelString> strings;
         /// The kernel container record of storage `strings` through which
         /// compiled code reaches `strings` (KOp::str), and the scratch
         /// string register a concatenation that reads its destination after
@@ -1224,13 +1292,13 @@ private:
         /// no_slot until hold_string_file.
         std::uint32_t string_file { static_kernel_detail::no_slot };
         std::uint32_t string_scratch { static_kernel_detail::no_slot };
-        std::vector<Sensitivity> wait_sensitivity;
+        support::RareVector<Sensitivity> wait_sensitivity;
         /// VHDL members with a specialized body (specialize_member): the
         /// original operation each operation stands for; empty otherwise.
-        std::vector<InstructionIndex> origin;
+        support::RareVector<InstructionIndex> origin;
         /// Without the debug plan, the operations that stand for the program
         /// operations left out (copy_member_operations); empty otherwise.
-        std::vector<InstructionIndex> stripped_origin;
+        support::RareVector<InstructionIndex> stripped_origin;
         /// Whether operation `pc` begins a statement: a debug point (every
         /// statement has one), which a kernel without the debug plan runs
         /// as a no-op.
@@ -1259,8 +1327,8 @@ private:
         std::uint32_t debug_reached_pc { static_kernel_detail::no_slot };
         /// The debug points (by operation) some thread of the member has
         /// reached.
-        std::vector<std::uint8_t> debug_hit;
-        mutable std::vector<std::uint64_t> debug_defined;
+        support::RareVector<std::uint8_t> debug_hit;
+        mutable support::RareVector<std::uint64_t> debug_defined;
         mutable std::uint32_t debug_defined_pc { static_kernel_detail::no_slot };
     };
 
