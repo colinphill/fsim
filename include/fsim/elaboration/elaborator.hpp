@@ -2909,12 +2909,6 @@ private:
         // container slots) whose body uses that object's identity: calls
         // key their program by the object instead.
         bool slots_refused { };
-        // A module function's per-specialization key
-        // (CallableKey::Part::module_specialization_body) whose lowered body
-        // names an object of the instance (a signal, design storage, a
-        // hierarchical name, the instance's path, or another instance's
-        // program): calls key the program by the occurrence instead.
-        bool instance_refused { };
     };
     // One container slot of a program reaching declared protected objects
     // (REPLAN R4): the design object each invocation binds to it, derived

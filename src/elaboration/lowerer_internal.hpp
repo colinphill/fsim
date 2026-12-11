@@ -9573,12 +9573,8 @@ private:
     // its private variables' declarations when `protected_slots` (its
     // program reaches the object through container slots, REPLAN R4), else
     // by their storages.
-    // A function at the top of the SystemVerilog module instance being
-    // lowered is keyed by its specialization's overlay class when
-    // `specialization_body` (owner 12-10, C2), else by the occurrence.
     [[nodiscard]] std::optional<CallableKey> hir_shared_subprogram_key(
-        const HirCallableFrame& frame, bool protected_slots,
-        bool specialization_body);
+        const HirCallableFrame& frame, bool protected_slots);
     // Whether frame's program can reach its protected objects through
     // container slots (REPLAN R4): a method frame on a declared object (a
     // pool object's method takes the access value, its storages are its

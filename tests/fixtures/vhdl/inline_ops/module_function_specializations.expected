@@ -1,4 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-inl mfs top.a.show o=d1 n=1c bump=1,2
-inl mfs top.b.show o=b3 n=39 bump=1,2
-inl mfs top.c.show o=2e n=e5 bump=1,2

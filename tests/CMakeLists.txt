@@ -9792,21 +9792,6 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
-# Module functions shared per specialization (owner 12-10, C2): a function
-# naming only a parameter is one program for the instances of one
-# specialization, another for a second; functions reading a port (directly
-# or through another function) or a static local stay each instance's.
-# Values from Vivado xsim 2025.2.1.
-add_test(
-  NAME fsim.application.inline-ops-module-function-specializations
-  COMMAND "${CMAKE_COMMAND}"
-    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
-    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
-    -DFSIM_CASE=module_function_specializations
-    -DFSIM_LANGUAGE=sv
-    -P
-    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
-)
 # A package function's two-state program copy called 100000 times in a
 # default (lazy) run: once the caller's code compiles, every call runs the
 # copy's code directly, none through the helper (REPLAN C1 B1, R7 S7). The
@@ -10253,7 +10238,6 @@ set_tests_properties(
   fsim.application.inline-ops-design-containers
   fsim.application.inline-ops-fixed-containers
   fsim.application.inline-ops-module-function-instances
-  fsim.application.inline-ops-module-function-specializations
   fsim.application.inline-ops-program-calls-hot
   fsim.application.inline-ops-program-calls-marks
   fsim.application.inline-ops-sparse-containers
