@@ -9,6 +9,7 @@
 #include "compiled_design_vhdl_typing_internal.hpp"
 
 #include "fsim/semantic/compiled_design.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -594,6 +595,26 @@ Operations::Operations(const Types& types)
 
 Profile Operations::of_declaration(const vhdl::Declaration& declaration) const
 {
+    if (!declaration.id.valid()) {
+        return compute_of_declaration(declaration);
+    }
+    const auto [found, inserted] = declaration_profiles_.try_emplace(declaration.id.value());
+    if (inserted) {
+        try {
+            found->second = compute_of_declaration(declaration);
+        } catch (...) {
+            declaration_profiles_.erase(found);
+            throw;
+        }
+    } else if (lookup_verify_enabled()
+        && !(found->second == compute_of_declaration(declaration))) {
+        lookup_mismatch("compiled_design_vhdl_typing_operations.cpp: of_declaration");
+    }
+    return found->second;
+}
+
+Profile Operations::compute_of_declaration(const vhdl::Declaration& declaration) const
+{
     Profile profile;
     profile.source = Profile::Source::declaration;
     profile.declaration = declaration.id;
@@ -648,8 +669,26 @@ Profile Operations::of_standard(const sd::StandardDeclaration function) const
 std::vector<Profile> Operations::implicit(const vhdl::Declaration& type_declaration,
     const sd::SymbolId designator, const std::uint16_t year) const
 {
-    return implicit_of(types_.of_type_declaration(type_declaration), type_declaration.id,
-        designator, year);
+    const auto compute = [&] {
+        return implicit_of(types_.of_type_declaration(type_declaration), type_declaration.id,
+            designator, year);
+    };
+    if (!type_declaration.id.valid()) {
+        return compute();
+    }
+    const auto [found, inserted] = implicit_profiles_.try_emplace(
+        ImplicitKey { type_declaration.id.value(), designator.index(), year });
+    if (inserted) {
+        try {
+            found->second = compute();
+        } catch (...) {
+            implicit_profiles_.erase(found);
+            throw;
+        }
+    } else if (lookup_verify_enabled() && found->second != compute()) {
+        lookup_mismatch("compiled_design_vhdl_typing_operations.cpp: implicit");
+    }
+    return found->second;
 }
 
 std::vector<Profile> Operations::implicit_served(const sd::VhdlReflectionMember type,

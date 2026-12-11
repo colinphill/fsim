@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <optional>
 #include <span>
 #include <string>
@@ -276,6 +277,8 @@ struct Profile {
     std::vector<bool> defaults;
     /// The result base type; none for a procedure.
     Type result;
+
+    bool operator==(const Profile&) const = default;
 };
 
 /// The profiles of the operations of a design (compiled_design_vhdl_typing_operations.cpp).
@@ -311,8 +314,29 @@ public:
 private:
     [[nodiscard]] std::vector<Profile> implicit_of(const Type& type, DeclarationId owner,
         support::SymbolId designator, std::uint16_t year) const;
+    [[nodiscard]] Profile compute_of_declaration(const vhdl::Declaration& declaration) const;
 
     const Types& types_;
+    // Each profile is a function of declarations typing does not change: it
+    // is built once per declaration (and designator and edition) of a run
+    // (C4); FSIM_VERIFY_LOOKUP_INDEXES builds it again on every use.
+    mutable std::unordered_map<std::uint32_t, Profile> declaration_profiles_;
+    struct ImplicitKey {
+        std::uint32_t declaration;
+        std::uint32_t designator;
+        std::uint16_t year;
+        bool operator==(const ImplicitKey&) const = default;
+    };
+    struct ImplicitKeyHash {
+        std::size_t operator()(const ImplicitKey& key) const noexcept
+        {
+            return std::hash<std::uint64_t> { }(
+                (static_cast<std::uint64_t>(key.declaration) << 32U) ^ key.designator)
+                ^ (static_cast<std::size_t>(key.year) * 0x9E3779B97F4A7C15ULL);
+        }
+    };
+    mutable std::unordered_map<ImplicitKey, std::vector<Profile>, ImplicitKeyHash>
+        implicit_profiles_;
 };
 
 /// What the prefix of an attribute name is (16.2.1).
