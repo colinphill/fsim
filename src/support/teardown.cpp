@@ -11,6 +11,7 @@ namespace {
 
 std::atomic<bool> skip_teardown { false };
 std::atomic<HeapSettle> heap_settle { nullptr };
+std::atomic<HeapRelease> heap_release { nullptr };
 
 struct Retained {
     std::mutex mutex;
@@ -45,6 +46,18 @@ void settle_heap_for_run() noexcept
 {
     if (const auto settle = heap_settle.load(std::memory_order_relaxed)) {
         settle();
+    }
+}
+
+void set_heap_release(const HeapRelease release) noexcept
+{
+    heap_release.store(release, std::memory_order_relaxed);
+}
+
+void release_freed_heap() noexcept
+{
+    if (const auto release = heap_release.load(std::memory_order_relaxed)) {
+        release();
     }
 }
 

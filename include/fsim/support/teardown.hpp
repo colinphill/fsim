@@ -22,6 +22,18 @@ void set_heap_settle(HeapSettle settle) noexcept;
 /// Settle the heap for the run (nothing happens when no routine is installed).
 void settle_heap_for_run() noexcept;
 
+/// The fsim executable also installs its allocator's routine that gives the
+/// pages freed so far back to the system now. Startup calls it where a stage
+/// has freed its scratch (the design's decode buffers, the kernel build's),
+/// so those pages are not resident at the startup's peak whatever the
+/// allocator's purge delay. Library and test callers install none.
+using HeapRelease = void (*)() noexcept;
+void set_heap_release(HeapRelease release) noexcept;
+
+/// Give the pages freed so far back to the system (nothing happens when no
+/// routine is installed).
+void release_freed_heap() noexcept;
+
 /// Keep `object` reachable until process exit without destroying it. Callers
 /// first perform every side effect of its destructor (flushes, callbacks,
 /// joins); only freeing memory is skipped.

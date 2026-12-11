@@ -1743,7 +1743,11 @@ std::optional<BuiltProject> load_design_artifact_for_simulation(
 {
     const elaboration::detail::DeferredProgramValidation deferred;
     const elaboration::detail::TrustedArtifactLoad trusted;
-    return load_design_artifact(directory, diagnostics);
+    auto built = load_design_artifact(directory, diagnostics);
+    // The payloads' bytes and decode scratch are freed: give them back
+    // before the kernel builds (REPLAN C2 startup peak).
+    support::release_freed_heap();
+    return built;
 }
 
 } // namespace

@@ -28,6 +28,7 @@
 #include "fsim/runtime/simir_shared_body_scan.hpp"
 #include "fsim/runtime/vhdl_resolution_error.hpp"
 #include "fsim/support/parallel_for.hpp"
+#include "fsim/support/teardown.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/frontend/design_core.hpp"
 
@@ -405,6 +406,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
             }
         }
     }
+    // The build's scratch and the restored images are freed: give them back
+    // before the native stage (REPLAN C2 startup peak).
+    support::release_freed_heap();
     // The design's outputs; a watch during the run adds its own after them.
     published_design_ = published_.size();
     // The DPI call sites bind to the loaded C symbols once, here.
@@ -428,6 +432,7 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         // Calls of programs with code run it from the caller's code from the
         // first call (REPLAN C1 B1).
         plan_program_sites();
+        support::release_freed_heap();
         stage("native");
     }
     if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
