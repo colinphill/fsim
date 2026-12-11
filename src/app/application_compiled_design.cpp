@@ -927,7 +927,16 @@ compiled_cache_source_mappings(
     }
     // Spans repeat a few file names; a name already handled adds nothing.
     std::unordered_set<std::string_view> span_names;
+    // (Consecutive spans mostly share one name: compared before hashing,
+    // C4: hashing every span's path cost 3-4% of a UVVM compile.)
+    std::string_view previous_span_name;
+    bool any_span_name { };
     for (const auto& span : checked.semantics.source_spans()) {
+        if (any_span_name && span.logical_name == previous_span_name) {
+            continue;
+        }
+        previous_span_name = span.logical_name;
+        any_span_name = true;
         if (!span_names.insert(span.logical_name).second) {
             continue;
         }

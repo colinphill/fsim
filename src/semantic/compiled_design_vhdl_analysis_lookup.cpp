@@ -174,19 +174,47 @@ std::optional<Profile> profile_of(
     return profile;
 }
 
-/// 12.3: two declarations with the same designator are homographs when at
-/// least one is not overloadable, or both are and have the same profile.
-/// `a` and `b` carry the same designator (the caller's).
-bool homographs(const CompiledDesign& design, const vhdl::Declaration& a,
-    const vhdl::Declaration& b)
-{
-    if (!overloadable(a) || !overloadable(b)) {
-        return true;
+/// The homograph test of one lookup, each declaration's profile built once
+/// (C4: a designator with many overloads, as UVVM's to_string, tested every
+/// inner/outer pair and rebuilt both profiles for each: 41% of the
+/// uvvm_util compile). Valid while the design is unchanged: one lookup.
+class ProfileMemo {
+public:
+    explicit ProfileMemo(const CompiledDesign& design) noexcept
+        : design_ { design }
+    {
     }
-    const auto left = profile_of(design, a);
-    const auto right = profile_of(design, b);
-    return left && right && same_profile(*left, *right);
-}
+
+    /// 12.3: two declarations with the same designator are homographs when
+    /// at least one is not overloadable, or both are and have the same
+    /// profile. `a` and `b` carry the same designator (the caller's).
+    bool homographs(const vhdl::Declaration& a, const vhdl::Declaration& b)
+    {
+        if (!overloadable(a) || !overloadable(b)) {
+            return true;
+        }
+        const auto* const left = profile(a);
+        if (left == nullptr) {
+            return false;
+        }
+        const auto* const right = profile(b);
+        return right != nullptr && same_profile(*left, *right);
+    }
+
+private:
+    const Profile* profile(const vhdl::Declaration& declaration)
+    {
+        // (Node-based: a returned pointer survives later insertions.)
+        auto [entry, inserted] = profiles_.try_emplace(&declaration);
+        if (inserted) {
+            entry->second = profile_of(design_, declaration);
+        }
+        return entry->second ? &*entry->second : nullptr;
+    }
+
+    const CompiledDesign& design_;
+    std::unordered_map<const vhdl::Declaration*, std::optional<Profile>> profiles_;
+};
 
 /// The same entity: a declaration and its completion (a subprogram
 /// specification and its body, a deferred constant and its full
@@ -653,6 +681,7 @@ void collect(const Regions& regions, const support::SymbolId designator,
     bool hidden_by_undeclared = false;
     std::vector<const Region*> chain;
     bool hidden_by_non_overloadable = false;
+    ProfileMemo profiles { design };
 
     const auto* const use_scope = design.find_scope(scope);
     // 3.4.2, 12.3: in a block configuration of a configuration declaration,
@@ -755,7 +784,7 @@ void collect(const Regions& regions, const support::SymbolId designator,
                 const bool hidden = std::any_of(direct.begin(),
                     direct.begin() + static_cast<std::ptrdiff_t>(inner_count),
                     [&](const vhdl::Declaration* inner) {
-                        return homographs(design, *inner, *declaration);
+                        return profiles.homographs(*inner, *declaration);
                     });
                 if (!hidden) {
                     direct.push_back(declaration);
@@ -788,7 +817,7 @@ void collect(const Regions& regions, const support::SymbolId designator,
             std::erase_if(direct, [&](const vhdl::Declaration* declaration) {
                 return std::ranges::any_of(configuration_hits, [&](const Potential& hit) {
                     return hit.declaration != nullptr && !hit.implicit
-                        ? homographs(design, *declaration, *hit.declaration)
+                        ? profiles.homographs(*declaration, *hit.declaration)
                         : !hit.overloadable_entity() || !overloadable(*declaration);
                 });
             });
@@ -874,7 +903,7 @@ void collect(const Regions& regions, const support::SymbolId designator,
             const bool hidden = hit.declaration != nullptr && !hit.implicit
                 ? std::any_of(direct.begin(), direct.end(),
                       [&](const vhdl::Declaration* inner) {
-                          return homographs(design, *inner, *hit.declaration);
+                          return profiles.homographs(*inner, *hit.declaration);
                       })
                     || ((direct_implicit.size() > 0U || direct_undeclared)
                         && !overloadable(*hit.declaration))
