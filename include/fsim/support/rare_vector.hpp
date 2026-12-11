@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <concepts>
+#include <type_traits>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -151,6 +153,24 @@ public:
     friend bool operator==(std::nullopt_t, const RareOptional& value) noexcept
     {
         return !value;
+    }
+    // As std::optional: equal to a value when it holds an equal one, and to
+    // an optional when both are empty or hold equal values. (The exact
+    // std::optional<T> overload keeps std's `optional<T> != U` template,
+    // which reads U as a value, from comparing the two.)
+    template <typename U>
+        requires(!std::is_same_v<std::remove_cvref_t<U>, RareOptional>
+            && !std::is_same_v<std::remove_cvref_t<U>, std::optional<T>>
+            && requires(const T& held, const U& compared) {
+                   { held == compared } -> std::convertible_to<bool>;
+               })
+    friend bool operator==(const RareOptional& value, const U& other)
+    {
+        return value && *value == other;
+    }
+    friend bool operator==(const RareOptional& value, const std::optional<T>& other)
+    {
+        return value.has_value() == other.has_value() && (!value || *value == *other);
     }
 
 private:

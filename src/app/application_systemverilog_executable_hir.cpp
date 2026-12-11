@@ -2513,9 +2513,9 @@ namespace {
             output.loop_variable = input.loop_variable;
             output.loop_variable_declared = input.loop_variable_declared;
             output.loop_initial = expression(
-                input.loop_initial, child_scope, statement_origin);
+                input.loop_initial.get(), child_scope, statement_origin);
             output.loop_limit = expression(
-                input.loop_limit, child_scope, statement_origin);
+                input.loop_limit.get(), child_scope, statement_origin);
             output.loop_update_target = expression(
                 input.loop_update_target.get(), child_scope, statement_origin);
             for (const auto& initialization : input.loop_initializations) {

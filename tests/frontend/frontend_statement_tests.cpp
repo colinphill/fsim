@@ -931,8 +931,8 @@ endmodule
         statements.size() == 12
             && statements[1].kind == StatementKind::Loop
             && statements[1].loop_variable == "lane"
-            && statements[1].loop_initial.text == "0"
-            && statements[1].loop_limit.text == "4"
+            && statements[1].loop_initial.get().text == "0"
+            && statements[1].loop_limit.get().text == "4"
             && !statements[1].loop_descending
             && statements[1].loop_limit_exclusive
             && statements[2].kind == StatementKind::Loop
@@ -1114,13 +1114,13 @@ endmodule
             && statements[1].kind == StatementKind::Loop
             && statements[1].loop_repeat
             && statements[1].loop_limit_exclusive
-            && statements[1].loop_initial.text == "0"
-            && statements[1].loop_limit.text == "3"
+            && statements[1].loop_initial.get().text == "0"
+            && statements[1].loop_limit.get().text == "3"
             && statements[1].loop_variable.empty()
             && statements[1].statements.size() == 1
             && statements[2].kind == StatementKind::Loop
             && statements[2].loop_repeat
-            && statements[2].loop_limit.text == "0",
+            && statements[2].loop_limit.get().text == "0",
         "repeat count and body HIR");
 
     const auto verilog = parse_text(

@@ -3,6 +3,7 @@
 #include "application_standard_library_artifact_internal.hpp"
 #include "application_workspace_internal.hpp"
 
+#include "fsim/support/teardown.hpp"
 #include "fsim/artifact/object.hpp"
 #include "fsim/elaboration/dpi_c_type.hpp"
 #include "fsim/elaboration/elaborator.hpp"
@@ -1252,6 +1253,9 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
                 path, diagnostics, &roots)) {
             return false;
         }
+        // The projection and its serialized bytes are freed: return them
+        // before the next object is projected (C4).
+        support::release_freed_heap();
         const auto metadata = artifact::load_object_metadata(path, diagnostics);
         if (!metadata) {
             return false;

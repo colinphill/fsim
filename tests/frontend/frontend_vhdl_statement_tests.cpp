@@ -442,13 +442,13 @@ end architecture;
         ascending.kind == StatementKind::Loop
             && ascending.loop_variable == "lane"
             && !ascending.loop_descending
-            && ascending.loop_initial.text == "0"
-            && ascending.loop_limit.text == "2"
+            && ascending.loop_initial.get().text == "0"
+            && ascending.loop_limit.get().text == "2"
             && ascending.statements.size() == 1
             && descending.kind == StatementKind::Loop
             && descending.loop_descending
-            && descending.loop_initial.text == "3"
-            && descending.loop_limit.text == "1"
+            && descending.loop_initial.get().text == "3"
+            && descending.loop_limit.get().text == "1"
             && architecture->processes.front()
                     .statements[2]
                     .kind
@@ -1664,7 +1664,7 @@ endmodule
     require(
         repeat_event.ok()
             && repeat_event.design.units.front().processes.front().statements.front().procedural_assignment_repeat
-            && repeat_event.design.units.front().processes.front().statements.front().loop_limit.text == "2"
+            && repeat_event.design.units.front().processes.front().statements.front().loop_limit.get().text == "2"
             && repeat_event.design.units.front().processes.front().statements.front().sensitivities.front().edge
                 == EdgeKind::Positive,
         "repeated NBA event control retains count and event metadata");

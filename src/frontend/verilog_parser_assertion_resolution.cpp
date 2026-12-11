@@ -53,7 +53,8 @@ bool VerilogParser::reads_sequence_endpoint(const DesignUnit& unit,
     };
     const auto statement_reads = [&](const auto& self, const Statement& statement) -> bool {
         for (const auto* expression : { &statement.target, &statement.value,
-                 &statement.condition, &statement.loop_initial, &statement.loop_limit }) {
+                 &statement.condition, &statement.loop_initial.get(),
+                 &statement.loop_limit.get() }) {
             if (expression_reads(expression_reads, *expression)) {
                 return true;
             }

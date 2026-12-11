@@ -574,9 +574,9 @@ class VhdlExecutableBuilder final {
         ? enclosing_scope
         : child_scope;
     output.loop_initial = expression(
-        input.loop_initial, loop_range_scope, statement_origin);
+        input.loop_initial.get(), loop_range_scope, statement_origin);
     output.loop_limit = expression(
-        input.loop_limit, loop_range_scope, statement_origin);
+        input.loop_limit.get(), loop_range_scope, statement_origin);
     if (input.vhdl_loop_range_type) {
       output.loop_range_type = expression(
           *input.vhdl_loop_range_type, loop_range_scope, statement_origin);

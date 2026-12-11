@@ -171,9 +171,14 @@ std::optional<Statement> parser_library::uvm_run_test_statement(const SourceSpan
   };
   const auto walk = [&](auto& self, Statement& statement) -> void {
     for (auto* expression : { &statement.target, &statement.value,
-             &statement.condition, &statement.loop_initial,
-             &statement.loop_limit }) {
+             &statement.condition }) {
       rewrite(rewrite, *expression);
+    }
+    // (An unset loop bound is invalid: there is nothing to rewrite.)
+    for (auto* bound : { &statement.loop_initial, &statement.loop_limit }) {
+      if (bound->set()) {
+        rewrite(rewrite, bound->mut());
+      }
     }
     // (An unset rare expression is invalid, without operands: no rewrite.)
     if (statement.loop_update_target.set()) {

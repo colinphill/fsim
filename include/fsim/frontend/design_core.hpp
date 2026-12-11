@@ -152,8 +152,8 @@ struct Expression {
     // Verilog/SystemVerilog source string literals are decoded once by the
     // parser. The original token spelling remains in text for diagnostics and
     // cache/source provenance.
-    std::optional<std::string> decoded_string;
-    std::optional<SystemVerilogDecimalLiteral> systemverilog_decimal_literal;
+    support::RareOptional<std::string> decoded_string;
+    support::RareOptional<SystemVerilogDecimalLiteral> systemverilog_decimal_literal;
     // An unbased unsized literal's value (5.7.1); none on every other node.
     support::UnbasedUnsizedLiteral unbased_unsized {
         support::UnbasedUnsizedLiteral::none };
@@ -170,7 +170,7 @@ struct Expression {
     };
     // Preserve the selected package prefix for a VHDL operator-symbol call.
     // `text` remains the operator token consumed by expression lowering.
-    std::optional<std::string> selected_operator_prefix;
+    support::RareOptional<std::string> selected_operator_prefix;
     // A VHDL operator symbol written as a function call (`"not"(s)`), which
     // may name a port conversion function (IEEE 1076-2008 6.5.7.1).
     bool vhdl_operator_symbol_call { };
@@ -182,7 +182,7 @@ struct Expression {
     support::VhdlOperator vhdl_operator { support::VhdlOperator::none };
     // Exact token spelling for a VHDL selected name containing an extended
     // identifier. `text` remains the decoded lowering spelling.
-    std::optional<std::string> vhdl_selected_name_spelling;
+    support::RareOptional<std::string> vhdl_selected_name_spelling;
     // A VHDL node the parser made that is not a name of the source though
     // its kind would say so: the conditional form `?:` (9.2.9 / 10.5.3), the
     // reserved word `open` as an actual (6.5.7). Its HIR carries no
@@ -2356,8 +2356,8 @@ struct Statement {
     // by exit/next on a loop-control statement.
     std::string loop_label;
     std::string loop_control_label;
-    Expression loop_initial;
-    Expression loop_limit;
+    support::RareValue<Expression> loop_initial;
+    support::RareValue<Expression> loop_limit;
     // The type mark of a VHDL for-loop's discrete range written as a
     // subtype indication `T range L to R` (IEEE 1076-2019 10.10, 5.3.2.2):
     // the loop parameter's type; absent for `L to R` and attribute ranges.

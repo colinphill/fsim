@@ -101,7 +101,7 @@ end architecture;
         "VHDL attribute optional dimension");
     require(statements[17].value.kind == ExpressionKind::Call && statements[17].value.text == "'left" && statements[17].value.operands.front().text == "desc_array_t" && statements[18].value.text == "'ascending" && statements[18].value.operands.size() == 2,
         "VHDL user-array subtype-mark scalar attributes retain HIR");
-    require(statements[19].kind == StatementKind::Loop && statements[19].loop_initial.kind == ExpressionKind::Call && statements[19].loop_initial.text == "'range" && statements[19].loop_initial.operands.front().text == "user_array" && statements[19].loop_limit.kind == ExpressionKind::Invalid && statements[20].kind == StatementKind::Loop && statements[20].loop_initial.text == "'reverse_range" && statements[20].loop_initial.operands.size() == 2,
+    require(statements[19].kind == StatementKind::Loop && statements[19].loop_initial.get().kind == ExpressionKind::Call && statements[19].loop_initial.get().text == "'range" && statements[19].loop_initial.get().operands.front().text == "user_array" && statements[19].loop_limit.get().kind == ExpressionKind::Invalid && statements[20].kind == StatementKind::Loop && statements[20].loop_initial.get().text == "'reverse_range" && statements[20].loop_initial.get().operands.size() == 2,
         "range attributes form complete sequential-loop discrete ranges");
     const auto& processes = result.design.units.back().processes;
     require(processes.size() == 3 && processes[0].sensitivities.size() == 1 && processes[0].sensitivities.front().expression.text == "'transaction" && processes[1].statements.front().sensitivities.front().expression.text == "'delayed",
@@ -219,7 +219,7 @@ end architecture;
             && statements[3].value.operands.size() == 1
             && statements[4].value.text == "'reflect"
             && statements[5].kind == StatementKind::Loop
-            && statements[5].loop_initial.text == "'range",
+            && statements[5].loop_initial.get().text == "'range",
         "scalar range, object shorthand, and reflection calls retain exact HIR");
 
     const auto old_profile = parse_text("vhdl_2008_new_attributes.vhd",

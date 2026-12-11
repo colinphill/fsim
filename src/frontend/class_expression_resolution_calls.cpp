@@ -3298,8 +3298,12 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         span};
     resolve_expression(statement.condition, scope);
   }
-  resolve_expression(statement.loop_initial, scope);
-  resolve_expression(statement.loop_limit, scope);
+  if (statement.loop_initial.set()) {
+    resolve_expression(statement.loop_initial.mut(), scope);
+  }
+  if (statement.loop_limit.set()) {
+    resolve_expression(statement.loop_limit.mut(), scope);
+  }
   // (An unset rare expression is invalid: resolving it does nothing.)
   if (statement.loop_update_target.set()) {
     resolve_expression(statement.loop_update_target.mut(), scope);

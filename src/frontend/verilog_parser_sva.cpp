@@ -6778,9 +6778,14 @@ void VerilogParser::resolve_procedural_sva_endpoints(DesignUnit& unit)
     const auto rewrite_statement = [&](const auto& self,
                                        Statement& statement) -> void {
         for (auto* expression : { &statement.target, &statement.value,
-                 &statement.condition, &statement.loop_initial,
-                 &statement.loop_limit }) {
+                 &statement.condition }) {
             rewrite_expression(rewrite_expression, *expression);
+        }
+        // (An unset loop bound is invalid: there is nothing to rewrite.)
+        for (auto* bound : { &statement.loop_initial, &statement.loop_limit }) {
+            if (bound->set()) {
+                rewrite_expression(rewrite_expression, bound->mut());
+            }
         }
         for (auto& argument : statement.task_arguments) {
             rewrite_expression(rewrite_expression, argument);

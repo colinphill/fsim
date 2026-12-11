@@ -1281,6 +1281,10 @@ static std::optional<CompilationWorkspace> check_project_pass(
       checked.systemc_sources,
       checked.standard_sources,
       compiled_assertion_sources->files);
+  // The parse workers' freed scratch is returned before the HIR is built
+  // beside the syntax trees, the compile's peak (C4: 29-34 MB of the
+  // uvvm_util compile's RSS here was freed memory).
+  support::release_freed_heap();
   checked.vhdl_hir = build_vhdl_hir(checked.parsed, checked.semantics);
   // The new VHDL units stay unfolded through the links below until their
   // names are resolved by visibility (analyze_vhdl_names).
@@ -1330,6 +1334,10 @@ static std::optional<CompilationWorkspace> check_project_pass(
           checked, *imported, diagnostics)) {
     return std::nullopt;
   }
+  // The links above freed their inputs: return that memory before name
+  // analysis grows the design (C4: the uvvm_util compile's RSS otherwise
+  // keeps every freed page to the end, 458 MB against 265 MB live).
+  support::release_freed_heap();
   remember_compiled_references(checked, source_references);
   if (!identify_compiled_source_units(checked, source_identities, diagnostics)
       || !link_vhdl_package_completions(checked, diagnostics,
@@ -1436,6 +1444,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
     return std::nullopt;
   }
   restore_compiled_references(checked, source_references);
+  // Name analysis and normalization freed their working state.
+  support::release_freed_heap();
   return checked;
 }
 

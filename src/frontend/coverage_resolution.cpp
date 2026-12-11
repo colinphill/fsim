@@ -1496,8 +1496,12 @@ namespace {
         bind(statement.target);
         bind(statement.value);
         bind(statement.condition);
-        bind(statement.loop_initial);
-        bind(statement.loop_limit);
+        if (statement.loop_initial.set()) {
+            bind(statement.loop_initial.mut());
+        }
+        if (statement.loop_limit.set()) {
+            bind(statement.loop_limit.mut());
+        }
         // (An unset rare expression is invalid: nothing to bind.)
         if (statement.loop_update_target.set())
             bind(statement.loop_update_target.mut());
@@ -1941,8 +1945,12 @@ namespace {
         bind(statement.target);
         bind(statement.value);
         bind(statement.condition);
-        bind(statement.loop_initial);
-        bind(statement.loop_limit);
+        if (statement.loop_initial.set()) {
+            bind(statement.loop_initial.mut());
+        }
+        if (statement.loop_limit.set()) {
+            bind(statement.loop_limit.mut());
+        }
         // (An unset rare expression is invalid: nothing to bind.)
         if (statement.loop_update_target.set())
             bind(statement.loop_update_target.mut());

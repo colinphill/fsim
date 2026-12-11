@@ -2267,8 +2267,12 @@ private:
         expression(input.value, scope,
             input.kind == frontend::StatementKind::Return ? returned : target);
         expression(input.condition, scope);
-        expression(input.loop_initial, scope);
-        expression(input.loop_limit, scope);
+        if (input.loop_initial.set()) {
+            expression(input.loop_initial.mut(), scope);
+        }
+        if (input.loop_limit.set()) {
+            expression(input.loop_limit.mut(), scope);
+        }
         // (Unset rare expressions are invalid: expression() skips them.)
         if (input.loop_update_target.set())
             expression(input.loop_update_target.mut(), scope);

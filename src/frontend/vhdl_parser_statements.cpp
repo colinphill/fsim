@@ -411,34 +411,35 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
     statement.vhdl_loop_variable_extended =
         support::is_extended_vhdl_identifier(variable.text);
     expect_keyword("in", true, "FSIM-VHDL-PARSE-100");
-    statement.loop_initial = parse_expression();
+    auto& loop_initial = statement.loop_initial.mut();
+    loop_initial = parse_expression();
     std::optional<Expression> range_type_mark;
-    if (statement.loop_initial.kind == ExpressionKind::Identifier
+    if (loop_initial.kind == ExpressionKind::Identifier
         && keyword("range", 0, true)) {
       // `T range L to R`: the constraint supplies the iteration bounds.
       advance();
-      range_type_mark = std::move(statement.loop_initial);
-      statement.loop_initial = parse_expression();
-    } else if (statement.loop_initial.kind == ExpressionKind::Identifier
+      range_type_mark = std::move(loop_initial);
+      loop_initial = parse_expression();
+    } else if (loop_initial.kind == ExpressionKind::Identifier
                && keyword("loop", 0, true)) {
       // A discrete type mark iterates its whole range (IEEE 1076-2008
       // 10.10). Preserve the inherited direction with the range profile.
-      const auto mark = statement.loop_initial;
-      statement.loop_initial = Expression{
+      const auto mark = loop_initial;
+      loop_initial = Expression{
           ExpressionKind::Call, "'range", {mark}, mark.span};
     }
     const bool attribute_range =
-        statement.loop_initial.kind
+        loop_initial.kind
             == ExpressionKind::Call
-        && (statement.loop_initial.text == "'range"
-            || statement.loop_initial.text
+        && (loop_initial.text == "'range"
+            || loop_initial.text
                 == "'reverse_range");
     if (attribute_range) {
       statement.loop_limit = Expression{
           ExpressionKind::Invalid,
           {},
           {},
-          statement.loop_initial.span};
+          loop_initial.span};
     } else if (match_keyword("to", true)) {
       statement.loop_descending = false;
       statement.loop_limit = parse_expression();
@@ -456,7 +457,7 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
       // A character literal bound of `T range 'X' to 'Z'` is a literal of
       // T, the loop parameter's type (IEEE 1076-2019 10.10, 9.3.2), not of
       // whatever other type declares the same literal: keep T as T'('X').
-      for (auto* bound : {&statement.loop_initial, &statement.loop_limit}) {
+      for (auto* bound : {&loop_initial, &statement.loop_limit.mut()}) {
         if (bound->kind != ExpressionKind::LogicLiteral
             || bound->text.size() != 3U || bound->text.front() != '\'') {
           continue;
