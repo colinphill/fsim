@@ -15116,12 +15116,28 @@ std::vector<VhdlHirTypeValidationIssue> validate_vhdl_hir_types(
     return validator.run();
 }
 
+struct VhdlAnalysisFacts::Validation {
+    const semantic::CompiledDesign* design { };
+    std::optional<semantic::ValidatedCompiledDesign> validated;
+};
+
 VhdlAnalysisFacts::VhdlAnalysisFacts()
     : index_ { std::make_unique<VhdlLoweringIndex>() }
 {
 }
 
 VhdlAnalysisFacts::~VhdlAnalysisFacts() = default;
+
+const VhdlAnalysisFacts::Validation* VhdlAnalysisFacts::validation(
+    const semantic::CompiledDesign& compiled)
+{
+    // (The design is immutable while one compile checks its units.)
+    if (!validation_ || validation_->design != &compiled) {
+        validation_ = std::make_unique<Validation>(Validation {
+            &compiled, semantic::validate_compiled_design(compiled) });
+    }
+    return validation_->validated ? validation_.get() : nullptr;
+}
 
 VhdlLoweringIndex* VhdlAnalysisFacts::index() const noexcept
 {
@@ -15137,6 +15153,18 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     if (!architecture_view || architecture_view->vhdl == nullptr) {
         return result;
     }
+    // The unit as analyzed: from the design validated once for all units
+    // when facts are kept, else validated for this unit.
+    const auto specialized_unit = [&] {
+        const std::span<const semantic::SpecializedHirActualIdentity> none { };
+        if (const auto* const validation
+            = facts != nullptr ? facts->validation(compiled) : nullptr) {
+            return semantic::make_specialized_hir_unit(*validation->validated,
+                architecture_id, none);
+        }
+        // (No token: lookup indexes not current, or invalid, as before.)
+        return semantic::make_specialized_hir_unit(compiled, architecture_id, none);
+    };
     const auto report = [&](std::vector<VhdlHirTypeValidationIssue> issues) {
         for (auto& issue : issues) {
             Diagnostic diagnostic;
@@ -15161,9 +15189,7 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
                 != support::VhdlStandardPackageForm { }) {
             return result;
         }
-        const auto specialization = semantic::make_specialized_hir_unit(
-            compiled, architecture_id,
-            std::span<const semantic::SpecializedHirActualIdentity> { });
+        const auto specialization = specialized_unit();
         if (!specialization) {
             return result;
         }
@@ -15234,9 +15260,7 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     if (entity == nullptr) {
         return result;
     }
-    const auto specialization = semantic::make_specialized_hir_unit(
-        compiled, architecture_id,
-        std::span<const semantic::SpecializedHirActualIdentity> { });
+    const auto specialization = specialized_unit();
     if (!specialization) {
         return result;
     }

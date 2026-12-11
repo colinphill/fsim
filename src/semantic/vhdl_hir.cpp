@@ -468,12 +468,49 @@ namespace {
 bool valid_instance_ids(
     const Model& semantics, const std::span<const Instance> instances)
 {
-    std::set<std::uint32_t> identities;
+    // (Indexed by id: each instance names a distinct semantic instance.)
+    std::vector<std::uint8_t> seen(semantics.instances().size());
     return std::ranges::all_of(instances, [&](const Instance& instance) {
         return instance.id.valid()
-            && instance.id.value() < semantics.instances().size()
-            && identities.insert(instance.id.value()).second;
+            && instance.id.value() < seen.size()
+            && std::exchange(seen[instance.id.value()], std::uint8_t { 1 }) == 0U;
     });
+}
+
+// Whether canonical_vhdl_spelling(spelling) == canonical, without building
+// the canonical form (it keeps the length: basic identifier text folded to
+// lower case, extended identifiers and character literals kept exactly).
+bool canonical_spelling_is(
+    const std::string_view spelling, const std::string_view canonical)
+{
+    if (spelling.size() != canonical.size()) {
+        return false;
+    }
+    if (!spelling.empty() && spelling.front() == '\'') {
+        return spelling == canonical;
+    }
+    bool in_extended_identifier { };
+    for (std::size_t index { }; index < spelling.size(); ++index) {
+        const char character = spelling[index];
+        if (character == '\\') {
+            if (canonical[index] != '\\') {
+                return false;
+            }
+            if (in_extended_identifier && index + 1U < spelling.size()
+                && spelling[index + 1U] == '\\') {
+                ++index;
+                if (canonical[index] != '\\') {
+                    return false;
+                }
+                continue;
+            }
+            in_extended_identifier = !in_extended_identifier;
+        } else if (canonical[index] != (in_extended_identifier
+                       ? character : support::ascii_lower(character))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -485,45 +522,47 @@ bool top_level_hir_collections_well_formed(
         return false;
     }
 
-    std::map<std::uint32_t, const Declaration*> declarations;
+    // Every declaration names a distinct semantic declaration (indexed by
+    // id, C4: the ordered maps and sets cost 15% of a UVVM compile).
+    std::vector<const Declaration*> declarations(semantics.declarations().size());
     for (const auto& declaration : view.declarations) {
         if (!declaration.id.valid()
-            || declaration.id.value() >= semantics.declarations().size()
-            || !declarations.emplace(
-                    declaration.id.value(), &declaration).second) {
+            || declaration.id.value() >= declarations.size()
+            || std::exchange(declarations[declaration.id.value()], &declaration)
+                != nullptr) {
             return false;
         }
     }
 
-    std::set<std::pair<std::uint32_t, std::string>> identities;
-    std::set<std::uint32_t> members;
+    // Each overload set: a distinct (scope, canonical name), its name in
+    // canonical form, members declared in its scope under that name, and
+    // no declaration in two sets or twice in one.
+    std::vector<std::pair<std::uint32_t, std::string_view>> identities;
+    identities.reserve(view.overload_sets.size());
+    std::vector<std::uint8_t> members(declarations.size());
     for (const auto& overload : view.overload_sets) {
         if (!overload.scope.valid()
             || overload.scope.value() >= semantics.scopes().size()
             || overload.canonical_name.empty()
-            || support::canonical_vhdl_spelling(overload.canonical_name)
-                != overload.canonical_name
-            || overload.declarations.empty()
-            || !identities.emplace(
-                    overload.scope.value(), overload.canonical_name).second) {
+            || !canonical_spelling_is(overload.canonical_name, overload.canonical_name)
+            || overload.declarations.empty()) {
             return false;
         }
-        std::set<std::uint32_t> local_members;
+        identities.emplace_back(overload.scope.value(), overload.canonical_name);
         for (const auto member : overload.declarations) {
-            const auto declaration = member.valid()
-                ? declarations.find(member.value())
-                : declarations.end();
-            if (declaration == declarations.end()
-                || declaration->second->scope != overload.scope
-                || support::canonical_vhdl_spelling(declaration->second->name)
-                    != overload.canonical_name
-                || !local_members.insert(member.value()).second
-                || !members.insert(member.value()).second) {
+            const Declaration* const declaration
+                = member.valid() && member.value() < declarations.size()
+                ? declarations[member.value()] : nullptr;
+            if (declaration == nullptr
+                || declaration->scope != overload.scope
+                || !canonical_spelling_is(declaration->name, overload.canonical_name)
+                || std::exchange(members[member.value()], std::uint8_t { 1 }) != 0U) {
                 return false;
             }
         }
     }
-    return true;
+    std::ranges::sort(identities);
+    return std::ranges::adjacent_find(identities) == identities.end();
 }
 
 

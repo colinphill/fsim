@@ -580,9 +580,16 @@ public:
     VhdlAnalysisFacts(const VhdlAnalysisFacts&) = delete;
     VhdlAnalysisFacts& operator=(const VhdlAnalysisFacts&) = delete;
     [[nodiscard]] VhdlLoweringIndex* index() const noexcept;
+    /// The design's validation, made once for the design these facts serve
+    /// (validate_vhdl_architecture_analysis; C4: every unit validated the
+    /// whole design again); null when it does not validate.
+    struct Validation;
+    [[nodiscard]] const Validation* validation(
+        const semantic::CompiledDesign& compiled);
 
 private:
     std::unique_ptr<VhdlLoweringIndex> index_;
+    std::unique_ptr<Validation> validation_;
 };
 
 [[nodiscard]] std::vector<Diagnostic> validate_vhdl_architecture_analysis(
