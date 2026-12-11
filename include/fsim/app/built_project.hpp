@@ -205,6 +205,7 @@ public:
     {
         LazyVhdlHir lazy;
         lazy.state_->loader = std::move(loader);
+        lazy.state_->deferred = true;
         return lazy;
     }
     LazyVhdlHir(const LazyVhdlHir& other) : LazyVhdlHir(other.get()) { }
@@ -232,23 +233,25 @@ public:
     /// Whether the HIR is still undecoded (diagnostics and tests).
     [[nodiscard]] bool pending() const noexcept
     {
-        return state_->loader && !state_->decoded.load(std::memory_order_acquire);
+        return state_->deferred && !state_->decoded.load(std::memory_order_acquire);
     }
 
 private:
     struct State {
         std::once_flag once;
         std::atomic<bool> decoded { };
+        // Set at construction only, so it is read without a lock.
+        bool deferred { };
         Loader loader;
         semantic::vhdl::Hir hir;
     };
     void ensure() const
     {
-        // The loader is set only at construction, so reading it races with
-        // nothing.
-        if (state_->loader) {
+        if (state_->deferred && !state_->decoded.load(std::memory_order_acquire)) {
             std::call_once(state_->once, [&] {
                 state_->hir = state_->loader();
+                // The loader (and the serialized state it holds) is done.
+                state_->loader = nullptr;
                 state_->decoded.store(true, std::memory_order_release);
             });
         }

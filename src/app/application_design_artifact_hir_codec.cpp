@@ -834,37 +834,38 @@ deserialize_compiled_hir_bundle_without_vhdl(
         });
 }
 
-std::optional<semantic::vhdl::Hir> deserialize_compiled_hir_bundle_vhdl(
-    const std::string_view bytes,
+std::optional<std::string_view> compiled_hir_bundle_vhdl_state(
+    const std::string_view bytes)
+{
+    codec_detail::Reader reader { bytes };
+    std::uint32_t schema { };
+    std::string_view semantic_state;
+    std::string_view systemverilog_hir_state;
+    std::string_view vhdl_hir_state;
+    if (!reader.raw("FSIMCHIR") || !reader.read(schema)
+        || schema != kCompiledHirBundleSchema
+        || !reader.string_slice(semantic_state)
+        || !reader.string_slice(systemverilog_hir_state)
+        || !reader.string_slice(vhdl_hir_state)) {
+        return std::nullopt;
+    }
+    return vhdl_hir_state;
+}
+
+std::optional<semantic::vhdl::Hir> deserialize_trusted_vhdl_hir_state(
+    const std::string_view state,
     std::string source_name,
     diagnostic::Engine& diagnostics)
 {
     return translate_decode_allocation_failure<semantic::vhdl::Hir>(
         source_name, diagnostics, [&]() -> std::optional<semantic::vhdl::Hir> {
-            using codec_detail::Reader;
-            auto budget = DecodeBudget::for_payload(bytes.size());
-            Reader reader { bytes, &budget };
-            std::uint32_t schema { };
-            std::string_view semantic_state;
-            std::string_view systemverilog_hir_state;
-            std::string_view vhdl_hir_state;
-            if (!reader.raw("FSIMCHIR") || !reader.read(schema)
-                || schema != kCompiledHirBundleSchema
-                || !reader.string_slice(semantic_state)
-                || !reader.string_slice(systemverilog_hir_state)
-                || !reader.string_slice(vhdl_hir_state)) {
-                diagnostics.error(std::string { codec_detail::kCode },
-                    "compiled HIR bundle has no readable VHDL HIR state",
-                    { source_name, { 1, 1, 0 }, { 1, 1, 0 } });
-                return std::nullopt;
-            }
+            auto budget = DecodeBudget::for_payload(state.size());
             // Trusted: the semantic model is only read by the structural
             // checks, which a trusted load skips.
             const elaboration::detail::TrustedArtifactLoad trusted;
             const semantic::Model unread;
             return codec_detail::deserialize_vhdl_hir_state_with_budget(
-                vhdl_hir_state, source_name + ":vhdl-hir", unread,
-                diagnostics, budget);
+                state, source_name + ":vhdl-hir", unread, diagnostics, budget);
         });
 }
 

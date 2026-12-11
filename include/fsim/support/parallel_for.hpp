@@ -18,23 +18,22 @@ namespace fsim::support {
 /// work runs serially.
 class ParallelJobsScope final {
 public:
-    explicit ParallelJobsScope(const std::uint32_t jobs) noexcept
-        : previous_ { current_ }
-    {
-        current_ = jobs != 0U
-            ? jobs
-            : std::max(1U, std::thread::hardware_concurrency());
-    }
-    ~ParallelJobsScope() { current_ = previous_; }
+    explicit ParallelJobsScope(std::uint32_t jobs) noexcept;
+    ~ParallelJobsScope();
     ParallelJobsScope(const ParallelJobsScope&) = delete;
     ParallelJobsScope& operator=(const ParallelJobsScope&) = delete;
 
-    /// The innermost scope's job count on this thread (1 outside any).
-    [[nodiscard]] static std::uint32_t jobs() noexcept { return current_; }
+    /// The innermost scope's job count on this thread (1 outside any). The
+    /// count lives in fsim_base (src/support/parallel_jobs.cpp), never in
+    /// this header: an inline thread_local is one variable per shared
+    /// library wherever inline symbols are not shared (the trimmed install,
+    /// every Windows DLL), and a scope set in one library was not seen by
+    /// parallel_for in another (found 12-10: --jobs never reached
+    /// elaboration or ahead-of-time kernel planning in the install).
+    [[nodiscard]] static std::uint32_t jobs() noexcept;
 
 private:
     std::uint32_t previous_;
-    static inline thread_local std::uint32_t current_ { 1U };
 };
 
 /// The workers parallel_for uses for `count` items: at most the job count,

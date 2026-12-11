@@ -108,11 +108,16 @@ deserialize_compiled_hir_bundle_without_vhdl(
     std::string_view bytes,
     std::string source_name,
     diagnostic::Engine& diagnostics);
-/// Only the bundle's VHDL HIR, trusted (no structural checks against the
-/// semantic state, which the bundle's trusted load skipped as well).
+/// The bundle's serialized VHDL HIR state (a view into `bytes`), or nothing
+/// when the bundle's layout cannot be read.
+[[nodiscard]] std::optional<std::string_view>
+compiled_hir_bundle_vhdl_state(std::string_view bytes);
+/// A VHDL HIR state taken from a bundle by compiled_hir_bundle_vhdl_state,
+/// trusted (no structural checks against the semantic state, which the
+/// bundle's trusted load skipped as well).
 [[nodiscard]] std::optional<semantic::vhdl::Hir>
-deserialize_compiled_hir_bundle_vhdl(
-    std::string_view bytes,
+deserialize_trusted_vhdl_hir_state(
+    std::string_view state,
     std::string source_name,
     diagnostic::Engine& diagnostics);
 

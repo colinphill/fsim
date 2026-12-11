@@ -6,10 +6,12 @@
 #include "fsim/runtime/vcd_writer.hpp"
 #include "fsim/runtime/vhpi_checkpoint.hpp"
 #include "fsim/version.hpp"
+#include "../../src/elaboration/elaborated_design_process_access.hpp"
 
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -965,6 +967,34 @@ end architecture;
     }
     assert(elaborated);
     assert(!artifact_diagnostics.has_error());
+
+    {
+        // A trusted load (the simulate load) leaves the VHDL HIR undecoded
+        // and keeps its serialized state (REPLAN C2): the design file can be
+        // replaced before the HIR is first used without changing what the
+        // loaded design sees.
+        fsim::diagnostic::Engine trusted_diagnostics;
+        std::optional<fsim::app::BuiltProject> trusted;
+        {
+            const fsim::elaboration::detail::TrustedArtifactLoad trusted_load;
+            trusted = fsim::app::load_design_artifact(design, trusted_diagnostics);
+        }
+        assert(trusted && !trusted_diagnostics.has_error());
+        assert(trusted->vhdl_hir.pending());
+        const auto kept = directory.path / "vhdl-psl-kept.fsimdesign";
+        std::filesystem::copy_file(design, kept);
+        {
+            std::ofstream replaced { design, std::ios::binary | std::ios::trunc };
+            replaced << "not a design";
+        }
+        assert(std::ranges::any_of(
+            trusted->vhdl_hir.get().units(), [](const auto& unit) {
+                return !unit.psl_directives.empty();
+            }));
+        assert(!trusted->vhdl_hir.pending());
+        std::filesystem::remove(design);
+        std::filesystem::rename(kept, design);
+    }
 
     const auto relocated_object = directory.path / "relocated-vhdl-psl.fsimobj";
     const auto relocated_library = directory.path / "relocated-vhdl-psl.fsimlib";

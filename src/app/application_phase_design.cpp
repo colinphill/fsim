@@ -1150,14 +1150,21 @@ std::optional<BuiltProject> load_design_artifact(
         diagnostics, kCompiledHirDecodeBudgetBytes);
     // A trusted load leaves the VHDL HIR undecoded until something asks for
     // it (REPLAN C2: an ordinary run reads none of it; the DesignIR's
-    // VhdlRunFacts answer what every run asks). The payload is read again
-    // then, and must still match the checksum verified now.
+    // VhdlRunFacts answer what every run asks). It keeps the HIR's
+    // serialized state (cr_fc: 41 MB, against 144 MB decoded), never the
+    // design file, so the run does not depend on the file staying the same.
     const bool defer_vhdl_hir
         = elaboration::detail::TrustedArtifactLoad::active()
         && !elaboration::detail::TrustedArtifactLoad::verify_requested();
+    std::shared_ptr<const std::string> vhdl_hir_state;
+    if (compiled_hir_bytes && defer_vhdl_hir) {
+        if (const auto state = compiled_hir_bundle_vhdl_state(*compiled_hir_bytes)) {
+            vhdl_hir_state = std::make_shared<const std::string>(*state);
+        }
+    }
     auto compiled_hir = !compiled_hir_bytes
         ? std::optional<semantic::CompiledDesign> { }
-        : defer_vhdl_hir
+        : vhdl_hir_state
         ? deserialize_compiled_hir_bundle_without_vhdl(*compiled_hir_bytes,
               support::path_to_utf8(compiled_hir_index->artifact),
               diagnostics)
@@ -1172,31 +1179,24 @@ std::optional<BuiltProject> load_design_artifact(
     if (compiled_hir) {
         semantics.emplace(std::move(compiled_hir->semantics));
         constraint_hir.emplace(std::move(compiled_hir->systemverilog_hir));
-        if (!defer_vhdl_hir) {
+        if (!vhdl_hir_state) {
             vhdl_hir.emplace(std::move(compiled_hir->vhdl_hir));
         } else {
             vhdl_hir.emplace(LazyVhdlHir::deferred(
-                [directory, artifact = compiled_hir_index->artifact,
-                    checksum = std::string { compiled_hir_index->checksum }] {
+                [state = std::move(vhdl_hir_state),
+                    source = support::path_to_utf8(compiled_hir_index->artifact)] {
                     application_detail::ScopedPhaseProfile decode_phase {
                         "vhdl_hir_decode"
                     };
                     diagnostic::Engine engine;
-                    auto reopened = artifact::open_design(directory, engine);
-                    auto bytes = reopened
-                        ? read_design_payload(*reopened, artifact, checksum,
-                              engine, kCompiledHirDecodeBudgetBytes)
-                        : std::nullopt;
-                    auto hir = bytes
-                        ? deserialize_compiled_hir_bundle_vhdl(*bytes,
-                              support::path_to_utf8(artifact), engine)
-                        : std::nullopt;
+                    auto hir = deserialize_trusted_vhdl_hir_state(
+                        *state, source, engine);
                     if (!hir) {
-                        // The payload verified when the design loaded; it
-                        // was replaced or damaged since.
+                        // The state passed the payload checksum when the
+                        // design loaded: a decoder defect.
                         std::fprintf(stderr,
-                            "fsim: fatal: the design's VHDL HIR cannot be "
-                            "decoded on demand\n");
+                            "fsim: fatal: the design's VHDL HIR state cannot "
+                            "be decoded\n");
                         for (const auto& item : engine.diagnostics()) {
                             std::fprintf(stderr, "fsim: %s: %s\n",
                                 item.code.c_str(), item.message.c_str());
