@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # 'H', 'L', 'W' and '-' in the registers of the v4 kernel (weak_values.vhd):
-# the reports of the interpreter, the compiled kernel, the compiled kernel
-# with FSIM_KERNEL_VERIFY (every run replayed on the reference evaluator and
-# compared) and the reference scheduler must equal weak_values.expected, whose
+# the reports of the interpreter, the compiled kernel (cold, and warm from
+# its kernel image), the compiled kernel with FSIM_KERNEL_VERIFY (every run
+# replayed on the reference evaluator and compared) and the reference scheduler must equal weak_values.expected, whose
 # values are derived from the IEEE 1164 tables in the VHDL source.
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/FsimTestWorkspace.cmake")
@@ -41,12 +41,24 @@ function(run_fsim_step STEP_NAME)
   string(REGEX MATCHALL "weak [^;\n]*" reports "${stdout}\n${stderr}")
   list(JOIN reports "\n" reports)
   set(${STEP_NAME}_reports "${reports}" PARENT_SCOPE)
+  set(${STEP_NAME}_stderr "${stderr}" PARENT_SCOPE)
 endfunction()
 
 run_fsim_step(compile compile -q --standard 2008 weak_values.vhd)
 run_fsim_step(elaborate elaborate -q work.top --no-aot)
 run_fsim_step(interpreter simulate --engine interpreter)
 run_fsim_step(kernel simulate --engine v4)
+# The same run again restores the kernel image the first one recorded (the
+# normal path keeps it, C2): its weak values must survive the image
+# (F-BF-IMAGE-WEAK: the restore decided the design held none).
+set(ENV{FSIM_PROFILE_PHASES} 1)
+run_fsim_step(kernel_warm simulate --engine v4)
+unset(ENV{FSIM_PROFILE_PHASES})
+if(NOT kernel_warm_stderr MATCHES "static-kernel-image restore=restored")
+  message(FATAL_ERROR
+    "weak_values: the second kernel run did not restore the kernel image\n"
+    "stderr:\n${kernel_warm_stderr}\nworkspace: ${case_dir}")
+endif()
 set(ENV{FSIM_KERNEL_VERIFY} 1)
 run_fsim_step(verified simulate --engine v4)
 unset(ENV{FSIM_KERNEL_VERIFY})
@@ -58,7 +70,7 @@ unset(ENV{FSIM_STATIC_KERNEL})
 file(READ "${FSIM_FIXTURE_DIR}/weak_values.expected" expected)
 string(REGEX REPLACE "^# SPDX[^\n]*\n" "" expected "${expected}")
 string(STRIP "${expected}" expected)
-foreach(run IN ITEMS interpreter kernel verified scheduler)
+foreach(run IN ITEMS interpreter kernel kernel_warm verified scheduler)
   if(NOT "${${run}_reports}" STREQUAL "${expected}")
     message(FATAL_ERROR
       "weak_values (${run}): the reports differ from weak_values.expected\n"

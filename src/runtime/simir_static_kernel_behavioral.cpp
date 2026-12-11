@@ -3842,7 +3842,7 @@ void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
 {
     if (member.compiled) {
         const auto& body = *member.compiled;
-        state.registers = body.registers;
+        state.registers.assign(body.registers.begin(), body.registers.end());
         state.wide = body.wide_registers;
         state.call_entries.clear();
         state.frame_entries.clear();

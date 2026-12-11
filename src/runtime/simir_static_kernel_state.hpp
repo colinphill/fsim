@@ -1764,7 +1764,9 @@ private:
     /// A program member's activation state: its compiled register file and
     /// call stack, its reference registers, strings and containers.
     struct SubprogramActivationState {
-        static_kernel_detail::RegisterFile registers;
+        // A copy set aside and restored (heap memory reused across parks,
+        // not the body's zero pages: every park would map fresh ones).
+        std::vector<Word> registers;
         std::vector<PackedLogic4> wide;
         std::vector<std::uint64_t> call_entries;
         std::vector<std::uint64_t> frame_entries;
