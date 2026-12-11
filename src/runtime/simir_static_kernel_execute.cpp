@@ -1493,6 +1493,242 @@ std::optional<bool> Interpreter::Impl::StaticKernel::shaped_element_read_in_plac
     return two_state_code && (word->value.b != 0U || word->unknown != 0U);
 }
 
+std::optional<bool> Interpreter::Impl::StaticKernel::shaped_query_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const VhdlShaped& op, const bool two_state_code)
+{
+    // A'LEFT, 'LENGTH, ... of an array with run-time index ranges in a
+    // reference-format register (REPLAN C3e): the attribute of its shape, as
+    // execute_container_operation's query, straight to the destination
+    // through the generic bridge's store. A value that is not a shaped array,
+    // a missing dimension or a destination wider than a word takes the bridge.
+    auto& member = members_[member_index];
+    if (op.operation != VhdlShapedOperation::query || profile_ || shadow_ != nullptr
+        || reference_stores_reported() || !member.dynamic_container(op.source)
+        || op.value >= member.registers.size()) {
+        return std::nullopt;
+    }
+    const auto& source = *member.dynamic_containers[op.source];
+    if (!source.type.vhdl_shaped || source.elements.size() != 1U
+        || source.shape.size() != source.type.vhdl_rank
+        || op.dimension >= source.shape.size()) {
+        return std::nullopt;
+    }
+    const auto& range = source.shape[op.dimension];
+    const auto destination_width = member.registers[op.value].width();
+    const auto width = op.width != 0U ? static_cast<std::size_t>(op.width)
+        : destination_width == 0U ? 64U : destination_width;
+    if (width == 0U || width > 64U) {
+        return std::nullopt;
+    }
+    std::int64_t result { };
+    switch (op.attribute) {
+    case VhdlShapedAttribute::left:
+        result = range.left;
+        break;
+    case VhdlShapedAttribute::right:
+        result = range.right;
+        break;
+    case VhdlShapedAttribute::low:
+        result = range.descending ? range.right : range.left;
+        break;
+    case VhdlShapedAttribute::high:
+        result = range.descending ? range.left : range.right;
+        break;
+    case VhdlShapedAttribute::length: {
+        // (simir_containers_shaped.cpp's shape_length.)
+        const bool empty = range.descending ? range.left < range.right
+                                            : range.left > range.right;
+        result = empty ? 0
+            : static_cast<std::int64_t>((range.descending
+                      ? static_cast<std::uint64_t>(range.left)
+                          - static_cast<std::uint64_t>(range.right)
+                      : static_cast<std::uint64_t>(range.right)
+                          - static_cast<std::uint64_t>(range.left))
+                + 1U);
+        break;
+    }
+    case VhdlShapedAttribute::ascending:
+        result = range.descending ? 0 : 1;
+        break;
+    }
+    // (signed_register_value: the two's complement bits at the width.)
+    member.registers[op.value] = PackedLogic4::from_aval_bval(width,
+        static_cast<std::uint64_t>(result) & kw::mask(static_cast<std::uint32_t>(width)), 0U);
+    return generic_store_result(body, registers, inst, member_index,
+        std::optional<RegisterId> { op.value }, two_state_code);
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::object_read_in_place(
+    const std::uint32_t member_index, const ReadContainerObject& op)
+{
+    // A read of an object the kernel holds as a shared value into a
+    // register of its type: the register shares it (behavioral_operation's
+    // ReadContainerObject without the generic bridge).
+    auto& member = members_[member_index];
+    if (profile_ || shadow_ != nullptr || verify_objects_ != nullptr
+        || reference_stores_reported() || !member.dynamic_container(op.destination)
+        || (op.object.is_slot()
+            && op.object.slot_index().index >= member.bound_containers.size())) {
+        return std::nullopt;
+    }
+    const auto shared = reference_of(container_object_of(member, op.object));
+    if (shared == no_container) {
+        return std::nullopt;
+    }
+    auto& storage = member.dynamic_containers[op.destination];
+    const auto& held = references_[shared];
+    if (storage != held) {
+        if (!(held->type == storage->type)) {
+            return std::nullopt;
+        }
+        storage = held;
+    }
+    return false;
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::object_write_in_place(
+    const std::uint32_t member_index, const WriteContainerObject& op)
+{
+    // A blocking write of a register into an object the kernel holds as a
+    // shared value: the object shares the register's value
+    // (behavioral_operation's WriteContainerObject without the bridge).
+    auto& member = members_[member_index];
+    if (profile_ || shadow_ != nullptr || verify_objects_ != nullptr
+        || reference_stores_reported() || op.nonblocking || op.transaction_signal
+        || !member.dynamic_container(op.source)
+        || (op.object.is_slot()
+            && op.object.slot_index().index >= member.bound_containers.size())) {
+        return std::nullopt;
+    }
+    const auto shared = reference_of(container_object_of(member, op.object));
+    if (shared == no_container) {
+        return std::nullopt;
+    }
+    const auto& source = member.dynamic_containers[op.source];
+    if (references_[shared] != source) {
+        if (!(references_[shared]->type == source->type)) {
+            return std::nullopt;
+        }
+        references_[shared] = source;
+    }
+    return false;
+}
+
+std::optional<std::size_t> Interpreter::Impl::StaticKernel::fixed_ordinal_in_place(
+    const CompiledBody& body, const Word* registers, const std::uint32_t base,
+    const Member& member, const RegisterId index, const bool linear,
+    const ContainerValue& value) const
+{
+    const auto& type = value.type;
+    if (!type.fixed || type.sparse || type.associative
+        || (type.element_kind != ContainerElementKind::Packed
+            && type.element_kind != ContainerElementKind::Scalar)) {
+        return std::nullopt;
+    }
+    const auto at = base + index;
+    if (at >= body.register_widths.size()) {
+        return std::nullopt;
+    }
+    const auto width = body.register_widths[at];
+    // The value register_operand reads (uword_value): a nine-valued kind,
+    // or 'U' or weak elements, is Logic9, whose known_signed_value is none.
+    const auto kind = index < member.register_kinds.size()
+        ? member.register_kinds[index] : ValueKind::logic4;
+    const bool shadowed = body.shadow_base != 0U && at < body.tracked.size()
+        && body.tracked[at] != 0U;
+    const auto word = registers[at];
+    if (width == 0U || width > 64U || kind == ValueKind::logic9
+        || (word.b & kw::mask(width)) != 0U
+        || (shadowed && (registers[body.shadow_base + at].a != 0U
+            || (body.weak != 0U && registers[body.shadow_base + at].b != 0U)))) {
+        return std::nullopt;
+    }
+    // PackedLogic4::known_signed_value: the word sign-extended at its width.
+    auto bits = word.a & kw::mask(width);
+    if (width < 64U && ((bits >> (width - 1U)) & 1U) != 0U) {
+        bits |= ~kw::mask(width);
+    }
+    const auto known = std::bit_cast<std::int64_t>(bits);
+    std::size_t ordinal = 0U;
+    if (linear) {
+        if (known < 0) {
+            return std::nullopt;
+        }
+        ordinal = static_cast<std::size_t>(known);
+    } else {
+        const auto low = std::min(type.index_left, type.index_right);
+        const auto high = std::max(type.index_left, type.index_right);
+        if (known < low || known > high) {
+            return std::nullopt;
+        }
+        ordinal = fixed_offset(type, static_cast<std::int32_t>(known));
+    }
+    if (ordinal >= value.elements.size()) {
+        return std::nullopt;
+    }
+    return ordinal;
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::container_read_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const ContainerRead& op, const bool two_state_code)
+{
+    // a[i] of a fixed array in a reference-format register (a suspending
+    // program's, a record's fields: REPLAN C3e): the element goes straight
+    // to the destination through the generic bridge's store, the index read
+    // from its compiled word, without the bridge's operand copies. Any other
+    // case takes the bridge (which reads an unknown or out-of-range index as
+    // X, as the reference does).
+    auto& member = members_[member_index];
+    if (op.string_index || profile_ || shadow_ != nullptr || reference_stores_reported()
+        || !member.dynamic_container(op.source)
+        || op.destination >= member.registers.size()) {
+        return std::nullopt;
+    }
+    const auto& source = *member.dynamic_containers[op.source];
+    const auto ordinal = fixed_ordinal_in_place(body, registers, inst.y, member, op.index,
+        op.linear_index, source);
+    if (!ordinal) {
+        return std::nullopt;
+    }
+    member.registers[op.destination] = source.elements[*ordinal];
+    return generic_store_result(body, registers, inst, member_index,
+        std::optional<RegisterId> { op.destination }, two_state_code);
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::container_write_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const ContainerWrite& op)
+{
+    // a[i] := v of a fixed array in a reference-format register, as
+    // execute_container_operation's (the element admissible, promoted to
+    // the array's encoding, the array copied first when it is shared:
+    // MemberContainerAccess::container).
+    auto& member = members_[member_index];
+    if (op.string_index || op.associative_default || profile_ || shadow_ != nullptr
+        || reference_stores_reported() || !member.dynamic_container(op.target)) {
+        return std::nullopt;
+    }
+    auto& storage = member.dynamic_containers[op.target];
+    const auto ordinal = fixed_ordinal_in_place(body, registers, inst.y, member, op.index,
+        op.linear_index, *storage);
+    if (!ordinal) {
+        return std::nullopt;
+    }
+    const auto written = register_operand(body, registers, member_index, inst.y, op.source);
+    if (!container_element_admissible(storage->type, written)) {
+        return std::nullopt;
+    }
+    std::optional<PackedLogic4> promoted;
+    const auto& element = stored_container_element(storage->type, written, promoted);
+    if (storage.use_count() != 1) {
+        storage = std::make_shared<ContainerValue>(*storage);
+    }
+    storage->elements[*ordinal] = element;
+    return false;
+}
+
 template <std::size_t K>
 bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     Word* registers, const KInst& inst, const std::uint32_t member_index,
@@ -1527,7 +1763,33 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
                 two_state_code);
         }
     }
+    if constexpr (std::is_same_v<T, ReadContainerObject>) {
+        if (const auto stop = object_read_in_place(member_index, op)) {
+            return *stop;
+        }
+    }
+    if constexpr (std::is_same_v<T, WriteContainerObject>) {
+        if (const auto stop = object_write_in_place(member_index, op)) {
+            return *stop;
+        }
+    }
+    if constexpr (std::is_same_v<T, ContainerRead>) {
+        if (const auto stop = container_read_in_place(
+                body, registers, inst, member_index, op, two_state_code)) {
+            return *stop;
+        }
+    }
+    if constexpr (std::is_same_v<T, ContainerWrite>) {
+        if (const auto stop = container_write_in_place(
+                body, registers, inst, member_index, op)) {
+            return *stop;
+        }
+    }
     if constexpr (std::is_same_v<T, VhdlShaped>) {
+        if (const auto stop = shaped_query_in_place(
+                body, registers, inst, member_index, op, two_state_code)) {
+            return *stop;
+        }
         if (const auto stop = shaped_element_read_in_place(
                 body, registers, inst, member_index, op, two_state_code)) {
             if (profile_) {
@@ -1767,8 +2029,15 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
             kernel.members_[member_index].operations()[inst.x]);
         const auto& site = kernel.lean_invocation(member_index, inst.x, op);
         auto& callee = kernel.members_[site.callee];
-        if (!callee.bound_containers.empty()) {
-            callee.bound_containers.clear();
+        const auto& caller = kernel.members_[member_index];
+        // Its container slots: this invocation's objects (invoke_lean's).
+        callee.bound_containers.resize(op.containers.size());
+        for (std::size_t slot = 0U; slot < op.containers.size(); ++slot) {
+            callee.bound_containers[slot]
+                = container_object_of(caller, op.containers[slot]);
+        }
+        if (kernel.profile_ && !op.containers.empty()) {
+            ++kernel.profile_container_slot_activations_;
         }
         if (site.defaults) {
             kernel.reset_program_containers(callee, op.callee);
@@ -1779,7 +2048,6 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
             }
         }
         // The string actuals (invoke_lean's).
-        const auto& caller = kernel.members_[member_index];
         for (const auto [from, to] : site.strings_in) {
             callee.strings[to].assign(caller.strings[from].view());
         }

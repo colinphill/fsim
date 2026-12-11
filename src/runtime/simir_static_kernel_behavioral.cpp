@@ -4649,7 +4649,8 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     const char* refused = !enabled ? "disabled"
         : callee_index == no_slot || callee_index >= members_.size() ? "no_member"
         : callee_index == member_index ? "recursive"
-        : !operation.containers.empty() || !operation.signals.empty() ? "slots"
+        // (Container slots bind as run_activation_body binds them.)
+        : !operation.signals.empty() ? "slots"
         : operation.callee < subprogram_drives_.size()
                 && subprogram_drives_[operation.callee] != 0U
             ? "driving"
@@ -4696,15 +4697,28 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
                     (copy.out ? site.packed_out : site.packed_in).push_back(*word);
                 }
             } else if (copy.kind == SubprogramRegisterKind::container) {
+                // Either format on either side (a reference value shared or
+                // moved, a native one through its header: store_container_result
+                // as run_activation_body; invoke_lean checks the formats at
+                // each call).
                 const auto from = static_cast<ContainerRegisterId>(copy.caller);
                 const auto to = static_cast<ContainerRegisterId>(copy.callee);
+                const auto held = [&](const Member& side, const ContainerRegisterId id) {
+                    return side.dynamic_container(id)
+                        || native_held_container(side, id) != no_container;
+                };
                 lean = from < caller.container_registers.size()
                     && to < callee.container_registers.size()
-                    && !caller.dynamic_container(from) && !callee.dynamic_container(to)
-                    && native_held_container(caller, from) != no_container
-                    && native_held_container(callee, to) != no_container;
+                    && held(caller, from) && held(callee, to);
                 refused = lean ? nullptr : "container_copy";
                 (copy.out ? site.containers_out : site.containers_in).emplace_back(from, to);
+                if (copy.out) {
+                    site.containers_out_moves.push_back(out_copy_moves(callee, operation,
+                        static_cast<std::size_t>(&copy - operation.copies.data())) ? 1U : 0U);
+                } else {
+                    site.containers_in_moves.push_back(subprogram_copy_moves(operation.copies,
+                        static_cast<std::size_t>(&copy - operation.copies.data())) ? 1U : 0U);
+                }
             } else {
                 // (KernelString registers, both members' own.)
                 lean = copy.caller < caller.strings.size()
@@ -5024,6 +5038,7 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // (As invoke_lean: bound containers cleared, defaults and strings reset;
     // as run_program_direct: the activation's calls on an empty stack.)
     site.prepare = lean.defaults || lean.strings || !callee.container_registers.empty()
+            || !operation.containers.empty()
             || callee.compiled->call_stack_base != 0U
         ? 1U : 0U;
     site.state = 1U;
@@ -5086,6 +5101,24 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             return false;
         }
     }
+    // Every container copied holds a value in one of the formats now (a
+    // register lent or held otherwise takes the general path).
+    const auto has_value = [&](const Member& side, const ContainerRegisterId id) {
+        return side.dynamic_container(id) || native_held_container(side, id) != no_container;
+    };
+    if (resume == nullptr
+        && (!std::ranges::all_of(site.containers_in,
+                [&](const auto& pair) {
+                    return has_value(caller, pair.first) && has_value(callee, pair.second);
+                })
+            || !std::ranges::all_of(site.containers_out, [&](const auto& pair) {
+                   return has_value(callee, pair.second) && has_value(caller, pair.first);
+               }))) {
+        if (profile_) {
+            ++profile_counts_["invoke_general container_format"];
+        }
+        return false;
+    }
     // (Only a deoptimized activation's results come through these.)
     auto& results = depth_vectors(activation_results_);
     try {
@@ -5119,8 +5152,15 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
         // (Resumed: generated code set up and ran the activation.)
         if (resume == nullptr) {
             callee.generic_mode = false;
-            if (!callee.bound_containers.empty()) {
-                callee.bound_containers.clear();
+            // A protected method program's container slots: this
+            // invocation's objects, as run_activation_body binds them.
+            callee.bound_containers.resize(operation.containers.size());
+            for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
+                callee.bound_containers[slot]
+                    = container_object_of(caller, operation.containers[slot]);
+            }
+            if (profile_ && !operation.containers.empty()) {
+                ++profile_container_slot_activations_;
             }
             if (site.defaults) {
                 reset_program_containers(callee, operation.callee);
@@ -5134,8 +5174,19 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             for (const auto [from, to_reg] : site.strings_in) {
                 callee.strings[to_reg].assign(caller.strings[from].view());
             }
-            for (const auto [from, to_reg] : site.containers_in) {
-                store_container_result(callee, to_reg, { }, native_held_container(caller, from));
+            for (std::size_t index = 0U; index < site.containers_in.size(); ++index) {
+                const auto [from, to_reg] = site.containers_in[index];
+                if (caller.dynamic_container(from)) {
+                    auto& value = caller.dynamic_containers[from];
+                    store_container_result(callee, to_reg,
+                        site.containers_in_moves[index] != 0U
+                            ? std::move(value)
+                            : Impl::SharedContainerValue { value },
+                        no_container);
+                } else {
+                    store_container_result(callee, to_reg, { },
+                        native_held_container(caller, from));
+                }
             }
             for (std::size_t index = 0U; index < site.packed_in.size(); ++index) {
                 write_word(site.packed_in[index], callee_registers, values[index],
@@ -5181,8 +5232,19 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
                         || stop;
                 }
             }
-            for (const auto [to_reg, from] : site.containers_out) {
-                store_container_result(caller, to_reg, { }, native_held_container(callee, from));
+            for (std::size_t index = 0U; index < site.containers_out.size(); ++index) {
+                const auto [to_reg, from] = site.containers_out[index];
+                if (callee.dynamic_container(from)) {
+                    auto& value = callee.dynamic_containers[from];
+                    store_container_result(caller, to_reg,
+                        site.containers_out_moves[index] != 0U
+                            ? std::move(value)
+                            : Impl::SharedContainerValue { value },
+                        no_container);
+                } else {
+                    store_container_result(caller, to_reg, { },
+                        native_held_container(callee, from));
+                }
             }
             for (const auto [from, to_reg] : site.strings_out) {
                 caller.strings[to_reg].assign(callee.strings[from].view());
@@ -5607,6 +5669,54 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     return no_slot;
 }
 
+bool Interpreter::Impl::StaticKernel::out_copy_moves(const Member& callee,
+    const InvokeSubprogram& operation, const std::size_t index) const
+{
+    // A returned activation's container register is dead (REPLAN C3e): its
+    // value moves to the caller instead of staying shared with it (the
+    // caller's next element write would copy it whole) when no later out
+    // copy reads it and the next activation sets it again
+    // (reset_program_containers: a default or an in copy).
+    const auto& copy = operation.copies[index];
+    for (auto later = index + 1U; later < operation.copies.size(); ++later) {
+        const auto& other = operation.copies[later];
+        if (other.out && other.kind == SubprogramRegisterKind::container
+            && other.callee == copy.callee) {
+            return false;
+        }
+    }
+    const auto program = operation.callee;
+    if (program >= subprogram_container_defaults_.size()) {
+        return false;
+    }
+    const auto& defaults = subprogram_container_defaults_[program];
+    const auto id = static_cast<std::size_t>(copy.callee);
+    if (defaults.empty() || id >= defaults.size()) {
+        return false;
+    }
+    if (!callee.holds_kernel_dynamic) {
+        return true;
+    }
+    if (program < subprogram_copied_in_.size() && id < subprogram_copied_in_[program].size()
+        && subprogram_copied_in_[program][id] != 0U) {
+        return true;
+    }
+    if (!defaults[id]) {
+        return false;
+    }
+    const auto reg = static_cast<ContainerRegisterId>(id);
+    if (callee.generic_container(reg) || id >= callee.container_registers.size()
+        || callee.container_registers[id] == no_container) {
+        return true;
+    }
+    const auto& container = containers_[callee.container_registers[id]];
+    if (container.object < container_of_object_.size()
+        && container_of_object_[container.object] == callee.container_registers[id]) {
+        return false;
+    }
+    return container.storage != StaticKernelContainerStorage::dynamic;
+}
+
 void Interpreter::Impl::StaticKernel::reset_program_containers(Member& callee,
     const SubprogramId program)
 {
@@ -5731,7 +5841,14 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
             }
             ++string_count;
         } else if (container_copy(copy) && callee.dynamic_container(copy.callee)) {
-            containers.push_back(callee.dynamic_containers[copy.callee]);
+            // (A dead register's value moves: out_copy_moves.)
+            auto& value = callee.dynamic_containers[copy.callee];
+            if (out_copy_moves(callee, operation,
+                    static_cast<std::size_t>(&copy - operation.copies.data()))) {
+                containers.push_back(std::move(value));
+            } else {
+                containers.push_back(value);
+            }
             results.container_headers.push_back(no_container);
         } else if (const auto held = container_copy(copy)
                 ? native_held_container(callee, copy.callee) : no_container;

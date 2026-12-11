@@ -1987,6 +1987,12 @@ private:
         std::vector<LeanWord> packed_out;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_in;
         std::vector<std::pair<ContainerRegisterId, ContainerRegisterId>> containers_out;
+        /// Per `containers_in` entry: copied in and back, so a reference
+        /// value moves (subprogram_copy_moves), as run_activation_body's.
+        std::vector<std::uint8_t> containers_in_moves;
+        /// Per `containers_out` entry: the callee's value moves to the
+        /// caller (out_copy_moves).
+        std::vector<std::uint8_t> containers_out_moves;
         /// String registers copied by value (REPLAN C3d), as the packed ones.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_in;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_out;
@@ -2502,6 +2508,32 @@ private:
     std::optional<bool> shaped_element_read_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
+    /// The in-place element read and write of execute_generic_kind<
+    /// ContainerRead / ContainerWrite> on a fixed array in a reference-format
+    /// register; nullopt when the instruction takes the generic bridge.
+    std::optional<bool> shaped_query_in_place(CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst,
+        std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
+    std::optional<bool> object_read_in_place(std::uint32_t member_index,
+        const ReadContainerObject& op);
+    std::optional<bool> object_write_in_place(std::uint32_t member_index,
+        const WriteContainerObject& op);
+    std::optional<bool> container_read_in_place(CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst,
+        std::uint32_t member_index, const ContainerRead& op, bool two_state_code);
+    [[nodiscard]] bool out_copy_moves(const Member& callee,
+        const InvokeSubprogram& operation, std::size_t index) const;
+    std::optional<bool> container_write_in_place(CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst,
+        std::uint32_t member_index, const ContainerWrite& op);
+    /// The ordinal of the element a known index selects in a fixed dense
+    /// array (as execute_container_operation's), from the index register's
+    /// compiled word; nullopt for an unknown, nine-valued or out-of-range
+    /// index (the bridge reads or reports it).
+    [[nodiscard]] std::optional<std::size_t> fixed_ordinal_in_place(
+        const CompiledBody& body, const Word* registers, std::uint32_t base,
+        const Member& member, RegisterId index, bool linear,
+        const ContainerValue& value) const;
     /// execute_generic for operation kind K (generated code's per-kind
     /// helper native_generic_kind<K>): no dispatch over operation kinds.
     template <std::size_t K>
