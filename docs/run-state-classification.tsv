@@ -1042,6 +1042,9 @@ kernel.impl	sva_reports_used_	D	set when the kernel's code has a KOp::sva_report
 kernel.impl	container_elements_	D	derived from the artifact or rebuilt after restore
 kernel.impl	member_process_	D	derived from the artifact or rebuilt after restore
 kernel.impl	container_of_object_	D	derived from the artifact or rebuilt after restore
+kernel.impl	reference_of_object_	D	derived from the artifact (StaticKernelRuntimeSpec::reference_objects, build_references); an observer's watch hands an object back again on restore
+kernel.impl	references_	P	kernel shared-value objects (REPLAN C3a): each held object's value, saved as a reference value
+kernel.impl	reference_objects_	D	derived from the artifact (build_references)
 kernel.impl	nba_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	pending_generic_	S	scratch: empty at a save point (a non-empty queue refuses the save)
 kernel.impl	output_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)

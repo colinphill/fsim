@@ -1349,6 +1349,7 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         }
     }
     build_container_info();
+    build_references(spec);
 
     input_of_signal_.assign(signal_count, no_slot);
     const auto input_for = [&](const SignalId signal) -> Input& {
@@ -7563,9 +7564,55 @@ void Interpreter::Impl::deposit_static_kernel_container(
     }
 }
 
+void Interpreter::Impl::StaticKernel::build_references(
+    const StaticKernelRuntimeSpec& spec)
+{
+    reference_of_object_.assign(impl_.container_objects.size(), no_container);
+    references_.clear();
+    reference_objects_.clear();
+    for (const auto object : spec.reference_objects) {
+        if (object >= impl_.container_objects.size()
+            || container_of_object_[object] != no_container
+            || reference_of_object_[object] != no_container) {
+            throw std::invalid_argument(
+                "static kernel shared-value object is invalid");
+        }
+        const auto& host = impl_.container_objects[object];
+        // An object whose writes the host must see as they happen (a
+        // process waits on it, a reference to its value is exposed, signals
+        // alias it) stays the host's.
+        if (host.slice_alias || host.change_signal
+            || (object < impl_.container_dynamic_fanout.size()
+                && !impl_.container_dynamic_fanout[object].empty())
+            || (object < impl_.container_value_reference_exposed.size()
+                && impl_.container_value_reference_exposed[object] != 0U)
+            || impl_.container_has_signal_alias(object)) {
+            continue;
+        }
+        reference_of_object_[object] = static_cast<std::uint32_t>(references_.size());
+        references_.push_back(std::make_shared<ContainerValue>(host.initial_value));
+        reference_objects_.push_back(object);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::release_reference(const ContainerObjectId object)
+{
+    const auto index = reference_of(object);
+    if (index == no_container) {
+        return;
+    }
+    impl_.get_container_object(object).initial_value = *references_[index];
+    reference_of_object_[object] = no_container;
+    references_[index].reset();
+}
+
 bool Interpreter::Impl::StaticKernel::read_owned_container_object(
     const ContainerObjectId object, ContainerValue& value) const
 {
+    if (const auto index = reference_of(object); index != no_container) {
+        value = *references_[index];
+        return true;
+    }
     if (object >= container_of_object_.size()
         || container_of_object_[object] == no_container) {
         return false;
@@ -7591,6 +7638,13 @@ bool Interpreter::Impl::StaticKernel::read_owned_container_object(
 bool Interpreter::Impl::StaticKernel::write_owned_container_object(
     const ContainerObjectId object, const ContainerValue& value)
 {
+    if (const auto index = reference_of(object); index != no_container) {
+        if (!(value.type == references_[index]->type)) {
+            return false;
+        }
+        references_[index] = std::make_shared<ContainerValue>(value);
+        return true;
+    }
     if (object >= container_of_object_.size()
         || container_of_object_[object] == no_container) {
         return false;
@@ -7621,6 +7675,14 @@ std::optional<PackedLogic4>
 Interpreter::Impl::StaticKernel::owned_container_element(
     const ContainerObjectId object, const std::size_t ordinal) const
 {
+    if (const auto index = reference_of(object); index != no_container) {
+        const auto& value = *references_[index];
+        if (value.type.element_kind == ContainerElementKind::String
+            || ordinal >= container_element_count(value)) {
+            return std::nullopt;
+        }
+        return container_packed_element(value, ordinal);
+    }
     if (object >= container_of_object_.size()
         || container_of_object_[object] == no_container) {
         return std::nullopt;
@@ -7650,6 +7712,16 @@ bool Interpreter::Impl::StaticKernel::write_owned_container_element(
     const ContainerObjectId object, const std::size_t ordinal,
     const PackedLogic4& value)
 {
+    if (const auto index = reference_of(object); index != no_container) {
+        auto current = *references_[index];
+        if (current.type.element_kind == ContainerElementKind::String
+            || ordinal >= container_element_count(current)) {
+            return false;
+        }
+        set_container_packed_element(current, ordinal, value);
+        references_[index] = std::make_shared<ContainerValue>(std::move(current));
+        return true;
+    }
     if (object >= container_of_object_.size()
         || container_of_object_[object] == no_container) {
         return false;
@@ -9484,6 +9556,13 @@ Interpreter::Impl::StaticKernel::native_object_values(const Member& member) cons
 {
     NativeObjectValues out;
     const auto add = [&](const ContainerObjectId object) {
+        if (const auto index = reference_of(object); index != no_container) {
+            const auto entry = index | reference_entry_bit;
+            if (std::ranges::none_of(out, [&](const auto& item) { return item.first == entry; })) {
+                out.emplace_back(entry, *references_[index]);
+            }
+            return;
+        }
         if (object >= container_of_object_.size()
             || container_of_object_[object] == no_container) {
             return;
@@ -12794,6 +12873,9 @@ void Interpreter::Impl::StaticKernel::native_container_publish(
 
 void Interpreter::Impl::StaticKernel::watch_dynamic_object(const ContainerObjectId object)
 {
+    // A shared-value object an observer follows is the host's from now on:
+    // its writes then reach the observer as any host object's.
+    release_reference(object);
     if (object >= container_of_object_.size()
         || container_of_object_[object] == no_container) {
         return;

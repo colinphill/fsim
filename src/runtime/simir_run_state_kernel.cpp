@@ -449,6 +449,38 @@ void Kernel::run_state_io(RunStateArchive& ar)
             static_kernel_detail::assign_dynamic_value(header, value);
         }
     }
+    // The objects the kernel holds as shared values (REPLAN C3a): each one's
+    // value, in reference order. One an observer had the host take
+    // (release_reference) is saved by the host; a restored run whose kernel
+    // still holds it takes the host's restored value.
+    FSIM_RS_CUSTOM("kernel.impl", references_);
+    for (std::size_t index = 0U; index < references_.size(); ++index) {
+        if (!ar.ok()) {
+            return;
+        }
+        std::uint8_t held = references_[index] ? 1U : 0U;
+        ar.io(held);
+        ContainerValue value;
+        if (ar.saving() && held != 0U) {
+            value = *references_[index];
+        }
+        if (held != 0U) {
+            ar.io(value);
+        }
+        if (!ar.loading() || !ar.ok() || !references_[index]) {
+            continue;
+        }
+        const auto object = reference_objects_[index];
+        if (held == 0U) {
+            *references_[index] = impl_.get_container_object(object).initial_value;
+            continue;
+        }
+        if (!(value.type == references_[index]->type)) {
+            ar.fail("a kernel shared-value object has another type");
+            return;
+        }
+        references_[index] = std::make_shared<ContainerValue>(std::move(value));
+    }
     // The slot values are the section kernel.values (restore_value_section).
     FSIM_RS_CUSTOM("kernel.impl", arena_);
     FSIM_RS_CUSTOM("kernel.impl", published_);

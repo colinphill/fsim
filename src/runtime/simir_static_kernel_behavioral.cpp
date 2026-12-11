@@ -6504,12 +6504,21 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
         if (const auto index = kernel_object(id); index != static_kernel_detail::no_container) {
             return arena_value(index);
         }
+        if (ContainerValue held; kernel.read_owned_container_object(id, held)) {
+            return held;
+        }
         return kernel.impl_.read_container_object_value(id);
     }
     void write_object(const ContainerObjectId id, const ContainerValue& value) override
     {
         if (const auto index = kernel_object(id); index != static_kernel_detail::no_container) {
             write_arena(index, value);
+            return;
+        }
+        if (kernel.reference_of(id) != static_kernel_detail::no_container) {
+            if (!kernel.write_owned_container_object(id, value)) {
+                kernel.fail(member, pc, "static kernel shared-value write has another type");
+            }
             return;
         }
         kernel.impl_.write_container_object_value(id, value,
@@ -7564,6 +7573,32 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 // The object's value (IEEE 1800-2023 7.6): a kernel array's
                 // elements in ordinal order, else the host's.
                 auto& storage = *member_dynamic(member_index, op.destination);
+                if (const auto shared = reference_of(container_object_of(member, op.object));
+                    shared != no_container) {
+                    // An object the kernel holds as a shared value: the
+                    // register shares it (an edit of the register copies it,
+                    // MemberContainerAccess::container); a replay reads its
+                    // own (verify_objects_).
+                    if (verify_objects_ != nullptr) {
+                        for (const auto& [entry, value] : *verify_objects_) {
+                            if (entry == (shared | reference_entry_bit)) {
+                                if (!(value.type == storage->type)) {
+                                    fail(member_index, pc, "container register type mismatch");
+                                }
+                                storage = std::make_shared<ContainerValue>(value);
+                                return;
+                            }
+                        }
+                    }
+                    const auto& held = references_[shared];
+                    if (storage != held) {
+                        if (!(held->type == storage->type)) {
+                            fail(member_index, pc, "container register type mismatch");
+                        }
+                        storage = held;
+                    }
+                    return;
+                }
                 ContainerValue value;
                 if (container_object_of(member, op.object) < container_of_object_.size()
                     && container_of_object_[container_object_of(member, op.object)] != no_container
@@ -7758,7 +7793,30 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             return;
         } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
             if (member.dynamic_container(op.source)) {
-                const auto& value = **member_dynamic(member_index, op.source);
+                const auto& source = *member_dynamic(member_index, op.source);
+                const auto& value = *source;
+                if (const auto shared = reference_of(container_object_of(member, op.object));
+                    shared != no_container) {
+                    // An object the kernel holds as a shared value (a VHDL
+                    // variable: a blocking write, IEEE 1076-2008 10.6.2): it
+                    // takes the register's value, shared.
+                    if (op.nonblocking || op.transaction_signal
+                        || !(references_[shared]->type == value.type)) {
+                        fail(member_index, pc,
+                            "static kernel shared-value write is not a blocking "
+                            "write of its type");
+                    }
+                    if (verify_objects_ != nullptr) {
+                        for (auto& [entry, replay] : *verify_objects_) {
+                            if (entry == (shared | reference_entry_bit)) {
+                                replay = value;
+                                return;
+                            }
+                        }
+                    }
+                    references_[shared] = source;
+                    return;
+                }
                 if (container_object_of(member, op.object) < container_of_object_.size()
                     && container_of_object_[container_object_of(member, op.object)] != no_container
                     && containers_[container_of_object_[container_object_of(member, op.object)]].storage

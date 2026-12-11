@@ -4581,6 +4581,23 @@ private:
     /// replay's when one runs), and its replacement.
     [[nodiscard]] ContainerValue dynamic_object_value(std::uint32_t container) const;
     void set_dynamic_object_value(std::uint32_t container, const ContainerValue& value);
+    /// The kernel's index of a design object it holds as a shared value
+    /// (reference_of_object_), or no_container.
+    [[nodiscard]] std::uint32_t reference_of(const ContainerObjectId object) const noexcept
+    {
+        return object < reference_of_object_.size() ? reference_of_object_[object]
+                                                    : static_kernel_detail::no_container;
+    }
+    /// A replay's (verify_objects_) entries for shared-value objects carry
+    /// this bit on their references_ index.
+    static constexpr std::uint32_t reference_entry_bit = 0x80000000U;
+    /// Takes the shared-value objects of `spec` from the host's values
+    /// (build_fresh and an image restore); an object the kernel cannot hold
+    /// so stays the host's.
+    void build_references(const StaticKernelRuntimeSpec& spec);
+    /// Gives a shared-value object back to the host: its value becomes the
+    /// host's copy and the host's paths take it from then on.
+    void release_reference(ContainerObjectId object);
     /// The replay runs the reference's operations on `values` as the
     /// member's reference-format registers, which exist while the scope
     /// lives.
@@ -5884,6 +5901,12 @@ private:
     /// touching the large member records.
     std::vector<ProcessId> member_process_;
     std::vector<std::uint32_t> container_of_object_;
+    /// The design objects the kernel holds as shared values
+    /// (StaticKernelRuntimeSpec::reference_objects): the index of each in
+    /// references_ (no_container: not one), its value, and its object.
+    std::vector<std::uint32_t> reference_of_object_;
+    std::vector<SharedContainerValue> references_;
+    std::vector<ContainerObjectId> reference_objects_;
     std::vector<NbaEntry> nba_;
     std::vector<Pending> pending_generic_;
     std::vector<std::uint32_t> output_queue_;

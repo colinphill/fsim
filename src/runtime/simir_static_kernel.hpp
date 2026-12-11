@@ -185,6 +185,15 @@ struct StaticKernelRuntimeSpec {
     std::vector<SignalId> boundary_outputs;
     std::vector<StaticKernelAliasFamily> families;
     std::vector<StaticKernelContainerSpec> containers;
+    /// Design container objects the kernel holds as one shared value each
+    /// (REPLAN C3a): objects no operation names directly, reached only
+    /// through program container slots (a protected type's variables, IEEE
+    /// 1076-2008 5.6.2) that kernel members bind. A read of one into a
+    /// reference-format register shares the value; a write replaces it; an
+    /// edit of the register copies it first. The kernel hands one back to
+    /// the host (its value written to the host's copy) when it cannot hold
+    /// it (StaticKernel::build_references).
+    std::vector<ContainerObjectId> reference_objects;
     /// Optional native code generator for kernel program templates.
     std::shared_ptr<StaticKernelCodegen> codegen;
     /// VHDL delta mode: every member is a VHDL process. Signal assignments

@@ -472,6 +472,7 @@ std::uint64_t Interpreter::Impl::StaticKernel::image_spec_digest(
     writer.write(spec.boundary_outputs);
     writer.write(spec.families);
     writer.write(spec.containers);
+    writer.write(spec.reference_objects);
     writer.write(spec.import_host_writes);
     writer.write(spec.writer_regions);
     writer.write(spec.unwritten_inputs);
@@ -1065,6 +1066,7 @@ bool Interpreter::Impl::StaticKernel::restore_image(
                 impl_.get_container_object(container.object).initial_value);
         }
     }
+    build_references(spec);
     fast_runs_.assign(members_.size(), FastRun { });
     restored_host_scan_ = host_scan;
     restored_update_writers_ = std::move(update_writers);

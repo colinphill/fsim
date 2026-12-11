@@ -6395,6 +6395,124 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
         }
     }
+    // The design objects the kernel holds as one shared value each (REPLAN
+    // C3a, StaticKernelRuntimeSpec::reference_objects): no operation of a
+    // process or program names one directly; programs reach it only through
+    // their container slots, which invocations bind (InvokeSubprogram::
+    // containers, a protected object's variables: IEEE 1076-2008 5.6.2),
+    // and every invocation that binds it runs in a kernel member, as do the
+    // invocations of every program that passes it on. A host process, or a
+    // program one invokes, reaching it keeps it the host's.
+    if (!host_all && !observe_all && !publish_all && !access.debug) {
+        std::vector<std::uint8_t> named(object_count, 0U);
+        std::vector<std::uint8_t> host_bound(object_count, 0U);
+        std::vector<std::uint8_t> member_bound(object_count, 0U);
+        std::vector<std::uint8_t> host_reached(subprograms_.size(), 0U);
+        std::vector<SubprogramId> host_work;
+        const auto note_named = [&](const ContainerObjectId object) {
+            if (object < object_count) {
+                named[object] = 1U;
+            }
+        };
+        for (std::size_t index = 0U; index < process_count; ++index) {
+            const auto& view = views[index];
+            if (!view.valid()) {
+                continue;
+            }
+            for (const auto object : container_uses[index]) {
+                note_named(object);
+            }
+            const bool host = member[index] == 0U;
+            const auto& operations = view.operations();
+            for (std::size_t op = 0U; op < operations.size(); ++op) {
+                if (!operation_holds<InvokeSubprogram>(operations[op])) {
+                    continue;
+                }
+                Operation scratch;
+                const auto& invoke = *operation_get_if<InvokeSubprogram>(
+                    &operations.expanded_ref(op, scratch));
+                for (const auto ref : invoke.containers) {
+                    if (!ref.is_slot() && ref.id() < object_count) {
+                        (host ? host_bound : member_bound)[ref.id()] = 1U;
+                    }
+                }
+                if (host && invoke.callee < host_reached.size()
+                    && std::exchange(host_reached[invoke.callee], 1U) == 0U) {
+                    host_work.push_back(invoke.callee);
+                }
+            }
+        }
+        // Programs: their direct names, their invocations' bindings, and the
+        // programs a host process reaches.
+        std::vector<std::vector<ContainerObjectId>> program_bound(subprograms_.size());
+        std::vector<std::vector<SubprogramId>> program_callees(subprograms_.size());
+        for (std::size_t id = 0U; id < subprograms_.size(); ++id) {
+            const auto& operations = subprograms_[id].operations;
+            for (std::size_t op = 0U; op < operations.size(); ++op) {
+                Operation scratch;
+                const auto& operation = operations.expanded_ref(op, scratch);
+                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+                    for (const auto ref : invoke->containers) {
+                        if (!ref.is_slot() && ref.id() < object_count) {
+                            program_bound[id].push_back(ref.id());
+                        }
+                    }
+                    program_callees[id].push_back(invoke->callee);
+                    continue;
+                }
+                visit_operation([&](const auto& value) {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, ReadContainerObject>
+                        || std::is_same_v<T, WriteContainerObject>) {
+                        if (!value.object.is_slot()) {
+                            note_named(value.object.id());
+                        }
+                    } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>
+                        || std::is_same_v<T, WriteContainerObjectString>) {
+                        note_named(value.object);
+                    } else if constexpr (std::is_same_v<T, PlaEvaluate>
+                        || std::is_same_v<T, WaitPla>) {
+                        note_named(value.memory);
+                    } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
+                        if (value.target_kind == FileBinaryTargetKind::container_object) {
+                            note_named(value.target);
+                        }
+                    }
+                }, operation);
+            }
+        }
+        while (!host_work.empty()) {
+            const auto id = host_work.back();
+            host_work.pop_back();
+            for (const auto callee : program_callees[id]) {
+                if (callee < host_reached.size()
+                    && std::exchange(host_reached[callee], 1U) == 0U) {
+                    host_work.push_back(callee);
+                }
+            }
+        }
+        for (std::size_t id = 0U; id < subprograms_.size(); ++id) {
+            for (const auto object : program_bound[id]) {
+                (host_reached[id] != 0U ? host_bound : member_bound)[object] = 1U;
+            }
+        }
+        for (std::size_t object = 0U; object < object_count; ++object) {
+            const auto& value = container_objects_[object];
+            if (member_bound[object] == 0U || host_bound[object] != 0U
+                || named[object] != 0U || host_access_objects[object] != 0U
+                || packed_alias[object] || has_element_alias[object] != 0U
+                || value.slice_alias || value.change_signal
+                || value.initial_value.type.vhdl_shaped) {
+                continue;
+            }
+            owned_container[object] = 0U;
+            spec->reference_objects.push_back(static_cast<ContainerObjectId>(object));
+            if (plan_profile) {
+                std::cerr << "fsim-kernel-plan: container object=" << value.name
+                          << " storage=reference\n";
+            }
+        }
+    }
     // Signals that already have a writer region (the wiring and conversion
     // loops below add their targets).
     std::vector<std::uint8_t> has_writer_region(signal_count, 0U);
@@ -6967,6 +7085,7 @@ std::string serialize_static_kernel_plan(const StaticKernelPlan& plan)
         out.list(container.element_signals, [&](const auto signal) { out.put(signal); });
         out.put(container.packed_signal);
     });
+    out.list(spec.reference_objects, [&](const auto object) { out.put(object); });
     out.put(spec.vhdl);
     out.put(spec.mixed);
     out.put(spec.import_host_writes);
@@ -7042,9 +7161,12 @@ std::optional<StaticKernelPlan> restore_static_kernel_plan(
         && in.list(spec->containers, [&](StaticKernelContainerSpec& container) {
                return in.get(container.object) && container.object < containers
                    && in.get(container.storage)
-                   && container.storage <= StaticKernelContainerStorage::packed_signal
+                   && container.storage <= StaticKernelContainerStorage::dynamic
                    && signal_list(container.element_signals)
                    && in.get(container.packed_signal);
+           })
+        && in.list(spec->reference_objects, [&](ContainerObjectId& object) {
+               return in.get(object) && object < containers;
            })
         && in.get(spec->vhdl) && in.get(spec->mixed)
         && in.get(spec->import_host_writes)
