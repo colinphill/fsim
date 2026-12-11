@@ -396,6 +396,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         // image existed).
         static_cast<void>(design_may_hold_weak());
         stage("image");
+        // Everything restored is the kernel's own now: the image bytes
+        // (SV rs_thru_tb: 19 MB) go before the native units are built.
+        spec.kernel_image.reset();
     } else {
         build_fresh(spec, stage);
         if (spec.record_kernel_image) {
@@ -726,9 +729,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         const auto program
             = member.operations_source->processes.program_view(member.process);
         const auto& operations = program.operations();
-        Operation scratch;
+        // (An instance field never changes an operation's kind.)
         for (std::size_t at = 0U; at < operations.size(); ++at) {
-            if (operation_holds<WaitRegion>(operations.expanded_ref(at, scratch))) {
+            if (operation_holds<WaitRegion>(operations[at])) {
                 return true;
             }
         }
@@ -11676,12 +11679,9 @@ void Interpreter::Impl::StaticKernel::initialize()
     // write persists for the procedures that read it.
     const bool ordered_once = (behavioral_ || has_hosted_) && !vhdl_ && !mixed_;
     const auto triggers_event = [&](const Member& member) {
-        return std::ranges::any_of(member.operations(),
-            [&](const Operation& operation) {
-                const auto* write = operation_get_if<WriteBlocking>(&operation);
-                return write != nullptr
-                    && impl_.get_signal(write->signal.id()).event_variable;
-            });
+        return member.any_operation<WriteBlocking>([&](const WriteBlocking& write) {
+            return impl_.get_signal(write.signal.id()).event_variable;
+        });
     };
     for (std::uint32_t index = 0U; index < members_.size(); ++index) {
         if (members_[index].kind == StaticKernelMemberKind::once) {

@@ -2326,19 +2326,31 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 unit_of_member[units[unit].member] = static_cast<std::uint32_t>(unit);
             }
         }
+        Operation call_scratch;
         for (std::size_t unit = 0U; unit < units.size(); ++unit) {
             const auto caller = units[unit].member;
             const auto from = template_of_unit[unit];
             if (caller == no_slot || from == no_slot || from >= templates.size()) {
                 continue;
             }
-            const auto& operations = std::as_const(members_[caller]).operations();
+            // Read in place: a restored member's operations stay
+            // unmaterialized (R6), only its program-call sites are expanded.
+            const auto& caller_member = members_[caller];
+            const auto* const in_place = caller_member.operations_source != nullptr
+                ? &caller_member.operations_source->processes
+                       .program_view(caller_member.process).operations()
+                : nullptr;
+            const auto caller_operations = in_place != nullptr
+                ? in_place->size() : caller_member.operations().size();
             for (const auto& inst : units[unit].body->code) {
                 if (inst.op != KOp::generic || inst.aux != generic_program_call
-                    || inst.x >= operations.size()) {
+                    || inst.x >= caller_operations) {
                     continue;
                 }
-                const auto* op = operation_get_if<InvokeSubprogram>(&operations[inst.x]);
+                const auto& operation = in_place != nullptr
+                    ? in_place->expanded_ref(inst.x, call_scratch)
+                    : caller_member.operations()[inst.x];
+                const auto* op = operation_get_if<InvokeSubprogram>(&operation);
                 if (op == nullptr) {
                     continue;
                 }
@@ -2461,7 +2473,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         for (std::uint32_t index = 0U; index < members_.size(); ++index) {
             const auto& member = members_[index];
             if (member.compiled || member.partition != no_slot
-                || member.operations().empty()) {
+                || member.operation_count() == 0U) {
                 continue;
             }
             const bool thread = member.kind == StaticKernelMemberKind::behavioral;

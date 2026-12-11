@@ -1112,6 +1112,34 @@ private:
             operations_shared.reset();
             operations_ = std::move(operations);
         }
+        /// The operation count, without materializing a restored member's
+        /// operations (operations_source) or copying shared ones.
+        [[nodiscard]] std::size_t operation_count() const;
+        /// Whether `predicate` holds for some operation of type `Kind`, a
+        /// restored member's read in place rather than materialized: only
+        /// operations of that kind are expanded (an instance field never
+        /// changes an operation's kind).
+        template <typename Kind, typename Predicate>
+        [[nodiscard]] bool any_operation(Predicate&& predicate) const
+        {
+            const auto holds = [&](const Operation& operation) {
+                const auto* value = operation_get_if<Kind>(&operation);
+                return value != nullptr && predicate(*value);
+            };
+            if (operations_source == nullptr) {
+                return std::ranges::any_of(operations(), holds);
+            }
+            const auto& stored
+                = operations_source->processes.program_view(process).operations();
+            Operation scratch;
+            for (std::size_t at = 0U; at < stored.size(); ++at) {
+                if (operation_holds<Kind>(stored[at])
+                    && holds(stored.expanded_ref(at, scratch))) {
+                    return true;
+                }
+            }
+            return false;
+        }
         void materialize_operations() const;
         void unshare_operations()
         {

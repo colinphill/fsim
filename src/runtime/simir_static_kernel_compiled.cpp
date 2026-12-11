@@ -9959,14 +9959,17 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
             // stored operations in place: materializing them only to scan
             // them copied every member's operations (C4: 128 MB on the SV
             // rs_thru_tb run).
+            // The stored operation (its binding-record overrides applied)
+            // is exact for this scan: what an instance field adds (a debug
+            // point's place and scope, an assertion's text, a container
+            // object or coverage counter id) holds no register, constant or
+            // kind it reads, and expanding copied every member's debug
+            // points on each scan.
             const auto program
                 = member.operations_source->processes.program_view(member.process);
             const auto& operations = program.operations();
-            Operation scratch;
             scan_member(operations.size(),
-                [&](const std::size_t at) -> const Operation& {
-                    return operations.expanded_ref(at, scratch);
-                });
+                [&](const std::size_t at) -> const Operation& { return operations[at]; });
         } else {
             const auto& operations = member.operations();
             scan_member(operations.size(),

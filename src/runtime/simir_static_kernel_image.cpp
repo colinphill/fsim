@@ -670,6 +670,14 @@ bool Interpreter::Impl::StaticKernel::record_image(
     return true;
 }
 
+std::size_t Interpreter::Impl::StaticKernel::Member::operation_count() const
+{
+    if (operations_source != nullptr) {
+        return operations_source->processes.program_view(process).operations().size();
+    }
+    return stored_operation_count();
+}
+
 void Interpreter::Impl::StaticKernel::Member::materialize_operations() const
 {
     // As restore_image copies the operations of a member it does not change.
