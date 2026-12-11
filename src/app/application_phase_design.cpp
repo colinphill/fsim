@@ -791,63 +791,81 @@ static bool publish_design_artifact_impl(
     metadata.signal_count = project.design.signals().size();
     metadata.process_count = project.design.process_count();
 
-    // The compiled-HIR and coverage payloads read the compiled design and
-    // the path table, which the runtime encode does not change: with --jobs,
-    // a worker serializes and checksums them while this thread streams the
-    // runtime state and the DesignIR into the file. Each side reports into
-    // its own engine; their diagnostics follow in this order.
-    diagnostic::Engine payload_diagnostics;
-    std::optional<std::string> compiled_hir;
-    std::optional<std::string> coverage;
-    std::string compiled_hir_checksum;
-    std::string design_ir_checksum;
-    std::string coverage_checksum;
-    const auto serialize_payloads = [&] {
-        application_detail::ScopedPhaseProfile encode_phase {
-            "artifact_hir_ir_coverage_encode"
-        };
-        compiled_hir = serialize_elaborated_compiled_hir_bundle(
-            compiled_design, payload_diagnostics);
-        coverage = serialize_systemverilog_coverage_state(
-            project.systemverilog_coverage, compiled_design.systemverilog_hir,
-            compiled_design.semantics, payload_diagnostics);
-        if (compiled_hir && coverage) {
-            compiled_hir_checksum = support::payload_checksum(*compiled_hir);
-            coverage_checksum = support::payload_checksum(*coverage);
-        }
-    };
-    // The runtime state, the largest payload of an SV design, streams into
-    // the file as it is encoded instead of being held whole (C4 M2).
+    // The large payloads stream into the file as they are encoded, never
+    // held whole (C4). The compiled HIR and the coverage state read only the
+    // compiled design; the runtime state and the DesignIR only the elaborated
+    // design: with --jobs a worker streams the first two while this thread
+    // streams the others (the container takes concurrent payloads). Once the
+    // compiled HIR is written the VHDL HIR, the largest table set, is freed.
+    // Each side reports into its own engine; their diagnostics follow in
+    // this order.
     auto publication = artifact::DesignPublication::begin(destination, diagnostics);
     if (!publication) {
         return false;
     }
-    diagnostic::Engine runtime_diagnostics;
+    diagnostic::Engine payload_diagnostics;
+    std::optional<std::string> compiled_hir_checksum;
+    std::optional<std::string> coverage;
+    std::string coverage_checksum;
+    const auto compiled_payloads = [&] {
+        {
+            application_detail::ScopedPhaseProfile hir_phase {
+                "artifact_hir_encode"
+            };
+            compiled_hir_checksum = publication->stream(
+                "state/compiled-design.fsimhir",
+                [&](std::ostream& output) {
+                    return serialize_elaborated_compiled_hir_bundle(
+                        compiled_design, output, payload_diagnostics);
+                },
+                payload_diagnostics);
+        }
+        if (!compiled_hir_checksum) {
+            return;
+        }
+        if (consumable_project != nullptr) {
+            compiled_design.vhdl_hir = semantic::vhdl::Hir { };
+            support::release_freed_heap();
+        }
+        application_detail::ScopedPhaseProfile encode_phase {
+            "artifact_coverage_encode"
+        };
+        coverage = serialize_systemverilog_coverage_state(
+            project.systemverilog_coverage, compiled_design.systemverilog_hir,
+            compiled_design.semantics, payload_diagnostics);
+        if (coverage) {
+            coverage_checksum = support::payload_checksum(*coverage);
+        }
+    };
+    diagnostic::Engine stream_diagnostics;
     std::optional<std::string> runtime_checksum;
+    std::optional<std::string> design_ir_checksum;
     {
         std::optional<std::jthread> payload_worker;
         if (support::ParallelJobsScope::jobs() > 1U) {
-            payload_worker.emplace(serialize_payloads);
+            payload_worker.emplace(compiled_payloads);
         } else {
-            serialize_payloads();
+            // (One thread: the VHDL HIR is freed before the runtime state
+            // is encoded.)
+            compiled_payloads();
         }
-        application_detail::ScopedPhaseProfile encode_phase {
-            "runtime_artifact_encode"
-        };
-        runtime_checksum = publication->stream("state/runtime.bin",
-            [&](std::ostream& output) {
-                return consumable_project != nullptr
-                    ? serialize_runtime_state(
-                          std::move(consumable_project->design),
-                          hierarchy_paths.payload->paths, output,
-                          runtime_diagnostics)
-                    : serialize_runtime_state(project.design,
-                          hierarchy_paths.payload->paths, output,
-                          runtime_diagnostics);
-            },
-            runtime_diagnostics);
-        // The DesignIR (an SV design's second largest payload) after it, on
-        // this thread: the file has one writer.
+        if (payload_worker || compiled_hir_checksum) {
+            application_detail::ScopedPhaseProfile encode_phase {
+                "runtime_artifact_encode"
+            };
+            runtime_checksum = publication->stream("state/runtime.bin",
+                [&](std::ostream& output) {
+                    return consumable_project != nullptr
+                        ? serialize_runtime_state(
+                              std::move(consumable_project->design),
+                              hierarchy_paths.payload->paths, output,
+                              stream_diagnostics)
+                        : serialize_runtime_state(project.design,
+                              hierarchy_paths.payload->paths, output,
+                              stream_diagnostics);
+                },
+                stream_diagnostics);
+        }
         if (runtime_checksum) {
             application_detail::ScopedPhaseProfile design_ir_phase {
                 "design_ir_encode"
@@ -856,18 +874,18 @@ static bool publish_design_artifact_impl(
                 [&](std::ostream& output) {
                     return serialize_design_ir_state(project.design_ir,
                         hierarchy_paths.payload->paths, output,
-                        runtime_diagnostics);
+                        stream_diagnostics);
                 },
-                runtime_diagnostics).value_or(std::string { });
+                stream_diagnostics);
         }
     }
-    for (const auto* engine : { &payload_diagnostics, &runtime_diagnostics }) {
+    for (const auto* engine : { &payload_diagnostics, &stream_diagnostics }) {
         for (const auto& diagnostic : engine->diagnostics()) {
             diagnostics.report(diagnostic);
         }
     }
-    if (!compiled_hir || design_ir_checksum.empty() || !coverage
-        || !runtime_checksum) {
+    if (!compiled_hir_checksum || !runtime_checksum || !design_ir_checksum
+        || !coverage) {
         return false;
     }
     const auto add_payload = [&](
@@ -880,29 +898,32 @@ static bool publish_design_artifact_impl(
     metadata.payloads.push_back(
         { "runtime", "state/runtime.bin", *runtime_checksum });
     metadata.payloads.push_back({ "compiled-hir",
-        "state/compiled-design.fsimhir", std::move(compiled_hir_checksum) });
+        "state/compiled-design.fsimhir", *compiled_hir_checksum });
     metadata.payloads.push_back(
-        { "design-ir", "state/design-ir.bin", std::move(design_ir_checksum) });
+        { "design-ir", "state/design-ir.bin", *design_ir_checksum });
     metadata.payloads.push_back({ "sv-coverage", "state/sv-coverage.bin",
         std::move(coverage_checksum) });
     add_payload("sv-uvm", "state/sv-uvm.bin", *uvm_state);
     add_payload("sv-classes", "state/sv-classes.bin", *class_specializations);
     metadata.payloads.push_back({ "hierarchy-paths",
         "state/hierarchy-paths.bin", hierarchy_paths.payload->digest });
-    // Each payload's bytes move into the list (an initializer list's
-    // elements are const, so inserting from one would copy them all at the
+    // The payloads not streamed already, each with its index entry. Each
+    // payload's bytes move into the list (an initializer list's elements
+    // are const, so inserting from one would copy them all at the
     // artifact's peak).
-    // (The runtime state and the DesignIR, metadata.payloads[0] and [2], are
-    // in the file already.)
     std::vector<library::PortablePayload> payloads;
-    payloads.reserve(5);
-    for (auto* bytes : { &*compiled_hir, &*coverage,
-             &*uvm_state, &*class_specializations,
-             &hierarchy_paths.payload->bytes }) {
-        const auto position = payloads.size() + (payloads.empty() ? 1U : 2U);
-        const auto& indexed = metadata.payloads[position];
-        payloads.push_back({ indexed.artifact, std::move(*bytes),
-            indexed.checksum });
+    payloads.reserve(4);
+    for (const auto& [path, bytes] : {
+             std::pair { std::filesystem::path { "state/sv-coverage.bin" }, &*coverage },
+             std::pair { std::filesystem::path { "state/sv-uvm.bin" }, &*uvm_state },
+             std::pair { std::filesystem::path { "state/sv-classes.bin" },
+                 &*class_specializations },
+             std::pair { std::filesystem::path { "state/hierarchy-paths.bin" },
+                 &hierarchy_paths.payload->bytes } }) {
+        const auto indexed = std::ranges::find(
+            metadata.payloads, path, &artifact::DesignPayload::artifact);
+        payloads.push_back({ indexed->artifact, std::move(*bytes),
+            indexed->checksum });
     }
     std::set<std::string> plugin_libraries;
     for (std::size_t index = 0; index < project.systemc_plugins.size(); ++index) {

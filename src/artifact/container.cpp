@@ -412,6 +412,7 @@ ContainerWriter::ContainerWriter(ContainerWriter&& other) noexcept
     : destination_(std::move(other.destination_))
     , temporary_(std::move(other.temporary_))
     , database_(std::move(other.database_))
+    , statements_(std::move(other.statements_))
     , published_(std::exchange(other.published_, true))
 {
 }
@@ -463,6 +464,7 @@ std::optional<ContainerWriter> ContainerWriter::create(
 bool ContainerWriter::meta(const std::string_view key, const std::string_view value,
     std::string& error)
 {
+    const std::scoped_lock lock { *statements_ };
     support::sqlite::Statement insert { database_,
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)", error };
     return insert && insert.bind_text(1, key, error) && insert.bind_text(2, value, error)
@@ -472,6 +474,7 @@ bool ContainerWriter::meta(const std::string_view key, const std::string_view va
 bool ContainerWriter::put_chunk(const std::string_view name, const std::uint64_t ordinal,
     const std::string_view bytes, std::string& error)
 {
+    const std::scoped_lock lock { *statements_ };
     support::sqlite::Statement insert { database_,
         "INSERT INTO chunks(name, ordinal, data) VALUES(?1, ?2, ?3)", error };
     return insert && insert.bind_text(1, name, error)
@@ -481,6 +484,7 @@ bool ContainerWriter::put_chunk(const std::string_view name, const std::uint64_t
 
 bool ContainerWriter::put_entry(const ContainerEntry& entry, std::string& error)
 {
+    const std::scoped_lock lock { *statements_ };
     support::sqlite::Statement insert { database_,
         "INSERT INTO payloads(name, size, checksum, chunks) VALUES(?1, ?2, ?3, ?4)", error };
     return insert && insert.bind_text(1, entry.name, error)

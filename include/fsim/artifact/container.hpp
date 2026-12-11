@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <streambuf>
@@ -98,6 +99,8 @@ public:
     [[nodiscard]] bool put_stream(std::string_view name,
         const std::function<bool(std::ostream&)>& produce, std::string& error);
     // put_stream that also gives the stored entry (size and checksum).
+    // Payloads may be written from several threads at once (each its own
+    // payload): the file's statements are serialized.
     [[nodiscard]] bool put_stream(std::string_view name,
         const std::function<bool(std::ostream&)>& produce, ContainerEntry& stored,
         std::string& error);
@@ -121,6 +124,8 @@ private:
     std::filesystem::path destination_;
     std::filesystem::path temporary_;
     support::sqlite::Database database_;
+    // Serializes the statements of concurrent put/put_stream calls.
+    std::unique_ptr<std::mutex> statements_ = std::make_unique<std::mutex>();
     bool published_ {};
 };
 

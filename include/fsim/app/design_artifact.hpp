@@ -108,6 +108,12 @@ deserialize_runtime_state(
 [[nodiscard]] std::optional<std::string> serialize_elaborated_compiled_hir_bundle(
     const semantic::CompiledDesign& design,
     diagnostic::Engine& diagnostics);
+// The same bytes streamed to `output` (C4): only the VHDL state's size is
+// computed ahead (a counting pass); the state itself is never held whole.
+[[nodiscard]] bool serialize_elaborated_compiled_hir_bundle(
+    const semantic::CompiledDesign& design,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
 [[nodiscard]] std::optional<semantic::CompiledDesign>
 deserialize_compiled_hir_bundle(
     std::string_view bytes,

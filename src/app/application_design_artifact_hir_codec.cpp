@@ -747,6 +747,182 @@ std::optional<std::string> serialize_compiled_hir_bundle_parts(
 
 namespace {
 
+// Discards what is written, counting it: the size of a nested state, found
+// before the state is streamed after its length prefix.
+class CountingBuffer final : public std::streambuf {
+public:
+    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+
+protected:
+    std::streamsize xsputn(const char*, const std::streamsize size) override
+    {
+        count_ += static_cast<std::uint64_t>(size);
+        return size;
+    }
+    int_type overflow(const int_type character) override
+    {
+        if (!traits_type::eq_int_type(character, traits_type::eof())) {
+            ++count_;
+        }
+        return traits_type::not_eof(character);
+    }
+
+private:
+    std::uint64_t count_ { };
+};
+
+// Passes what is written on to `target`, counting it.
+class ForwardingCounter final : public std::streambuf {
+public:
+    explicit ForwardingCounter(std::streambuf* const target) noexcept
+        : target_(target)
+    {
+    }
+    [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+
+protected:
+    std::streamsize xsputn(const char* const data, const std::streamsize size) override
+    {
+        const auto written = target_->sputn(data, size);
+        count_ += static_cast<std::uint64_t>(written);
+        return written;
+    }
+    int_type overflow(const int_type character) override
+    {
+        if (traits_type::eq_int_type(character, traits_type::eof())) {
+            return traits_type::not_eof(character);
+        }
+        if (traits_type::eq_int_type(target_->sputc(traits_type::to_char_type(character)),
+                traits_type::eof())) {
+            return traits_type::eof();
+        }
+        ++count_;
+        return character;
+    }
+    int sync() override { return target_->pubsync(); }
+
+private:
+    std::streambuf* target_;
+    std::uint64_t count_ { };
+};
+
+// The bytes serialize_compiled_hir_bundle_parts makes, streamed (C4): the
+// semantic and SystemVerilog states are small and encoded in memory for
+// their length prefixes; the VHDL state, the largest, is sized by a counting
+// pass and then written straight to `output`, never held whole.
+bool stream_compiled_hir_bundle_parts(
+    const semantic::Model& semantics,
+    const SystemVerilogConstraintHirView& systemverilog,
+    const VhdlHirView& vhdl,
+    const std::span<const semantic::CompiledDependency> dependencies,
+    const std::span<const semantic::CompiledReference> references,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics,
+    const bool check_states)
+{
+    const auto records = model_records_view(semantics);
+    const auto inner_state = [&](const std::string_view inner_magic,
+                                 const std::uint32_t schema,
+                                 const auto& value) -> std::optional<std::string> {
+        Writer writer { serialization_capacity_hint(value) };
+        writer.raw(inner_magic);
+        writer.write(schema);
+        writer.write(value);
+        if (!writer.failure().empty()) {
+            diagnostics.error(std::string { kCode }, writer.failure());
+            return std::nullopt;
+        }
+        return std::move(writer).finish();
+    };
+    if (!portable_semantics(semantics.source_files(), diagnostics)) {
+        return false;
+    }
+    const auto semantic_state
+        = inner_state("FSIMSEM1", kSemanticStateSchema, records);
+    if (!semantic_state) {
+        return false;
+    }
+    if (const auto error = check_states
+            ? systemverilog_hir_state_error(systemverilog, semantics)
+            : std::string { };
+        !error.empty()) {
+        diagnostics.error(
+            std::string { kCode },
+            "SystemVerilog HIR state is structurally invalid: " + error);
+        return false;
+    }
+    const auto systemverilog_state = inner_state(
+        "FSIMSVCH", kSystemVerilogConstraintHirStateSchema, systemverilog);
+    if (!systemverilog_state) {
+        return false;
+    }
+    if (check_states && !valid_vhdl_hir_state(vhdl, semantics)) {
+        diagnostics.error(
+            std::string { kCode },
+            "VHDL/PSL HIR state is structurally inconsistent with semantic state");
+        return false;
+    }
+    const auto write_vhdl_state = [&](Writer& writer) {
+        writer.raw("FSIMVHIR");
+        writer.write(kVhdlHirStateSchema);
+        writer.write(vhdl);
+    };
+    CountingBuffer counted;
+    std::ostream counting { &counted };
+    {
+        Writer counter { &counting, nullptr };
+        write_vhdl_state(counter);
+        (void)counter.complete();
+        if (!counter.failure().empty()) {
+            diagnostics.error(std::string { kCode }, counter.failure());
+            return false;
+        }
+    }
+    const auto vhdl_size = counted.count();
+    const auto failed = [&](const Writer& writer) {
+        if (!writer.failure().empty()) {
+            diagnostics.error(std::string { kCode }, writer.failure());
+            return true;
+        }
+        return false;
+    };
+    Writer head { &output, nullptr };
+    head.raw("FSIMCHIR");
+    head.write(kCompiledHirBundleSchema);
+    head.u64(semantic_state->size());
+    head.raw(*semantic_state);
+    head.u64(systemverilog_state->size());
+    head.raw(*systemverilog_state);
+    head.u64(vhdl_size);
+    (void)head.complete();
+    if (failed(head)) {
+        return false;
+    }
+    {
+        // The state streamed is the one counted (the same encoder over the
+        // same tables); its bytes are counted again on the way out, so a
+        // length prefix that does not match them is never published.
+        ForwardingCounter forwarded { output.rdbuf() };
+        std::ostream forwarding { &forwarded };
+        Writer state { &forwarding, nullptr };
+        write_vhdl_state(state);
+        (void)state.complete();
+        if (failed(state)) {
+            return false;
+        }
+        if (!forwarding || forwarded.count() != vhdl_size) {
+            diagnostics.error(std::string { kCode },
+                "compiled HIR bundle VHDL state size changed while streaming");
+            return false;
+        }
+    }
+    Writer tail { &output, nullptr };
+    tail.write(dependencies);
+    tail.write(references);
+    (void)tail.complete();
+    return !failed(tail) && static_cast<bool>(output);
+}
+
 std::optional<std::string> serialize_design_hir_bundle(
     const semantic::CompiledDesign& design,
     diagnostic::Engine& diagnostics,
@@ -786,6 +962,46 @@ std::optional<std::string> serialize_design_hir_bundle(
         design.references(), diagnostics, check);
 }
 
+bool stream_design_hir_bundle(
+    const semantic::CompiledDesign& design,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics,
+    const bool check)
+{
+    if (check && !design.valid()) {
+        diagnostics.error(
+            std::string { kCode },
+            "compiled HIR bundle is structurally invalid");
+        return false;
+    }
+    const SystemVerilogConstraintHirView systemverilog {
+        design.systemverilog_hir.units(),
+        design.systemverilog_hir.declarations(),
+        design.systemverilog_hir.types(),
+        design.systemverilog_hir.expressions(),
+        design.systemverilog_hir.statements(),
+        design.systemverilog_hir.processes(),
+        design.systemverilog_hir.classes(),
+        design.systemverilog_hir.instances(),
+        design.systemverilog_hir.udps(),
+        design.systemverilog_hir.dpi_declarations(),
+        design.systemverilog_hir.covergroup_instances()
+    };
+    const VhdlHirView vhdl {
+        design.vhdl_hir.units(),
+        design.vhdl_hir.declarations(),
+        design.vhdl_hir.types(),
+        design.vhdl_hir.overload_sets(),
+        design.vhdl_hir.expressions(),
+        design.vhdl_hir.statements(),
+        design.vhdl_hir.processes(),
+        design.vhdl_hir.instances()
+    };
+    return stream_compiled_hir_bundle_parts(design.semantics, systemverilog,
+        vhdl, design.dependencies(), design.references(), output, diagnostics,
+        check);
+}
+
 } // namespace
 
 } // namespace codec_detail
@@ -804,6 +1020,15 @@ std::optional<std::string> serialize_elaborated_compiled_hir_bundle(
 {
     // Elaboration consumed validated inputs; the walks are a verify-mode net.
     return codec_detail::serialize_design_hir_bundle(design, diagnostics,
+        elaboration::detail::TrustedArtifactLoad::verify_requested());
+}
+
+bool serialize_elaborated_compiled_hir_bundle(
+    const semantic::CompiledDesign& design,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return codec_detail::stream_design_hir_bundle(design, output, diagnostics,
         elaboration::detail::TrustedArtifactLoad::verify_requested());
 }
 

@@ -11,6 +11,7 @@
 #include "fsim/support/sha256.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <mutex>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1468,6 +1469,8 @@ struct DesignPublication::State {
   std::filesystem::path destination;
   ContainerWriter writer;
   std::unordered_map<std::string, std::string> streamed;
+  // stream() may run on several threads at once, one payload each.
+  std::mutex streamed_lock;
 };
 
 DesignPublication::DesignPublication(std::unique_ptr<State> state)
@@ -1485,8 +1488,9 @@ std::optional<DesignPublication> DesignPublication::begin(
   if (!writer) {
     return std::nullopt;
   }
-  return DesignPublication { std::make_unique<State>(
-      State { destination, std::move(*writer), { } }) };
+  auto state = std::unique_ptr<State>(
+      new State { destination, std::move(*writer), { }, { } });
+  return DesignPublication { std::move(state) };
 }
 
 std::optional<std::string> DesignPublication::stream(
@@ -1495,10 +1499,15 @@ std::optional<std::string> DesignPublication::stream(
     diagnostic::Engine& diagnostics)
 {
   const auto name = support::path_to_utf8(path);
-  if (!safe_relative_path(path) || state_->streamed.contains(name)) {
-    report(diagnostics, kIoCode,
-        "design payload is unsafe or duplicate: " + name);
-    return std::nullopt;
+  {
+    const std::scoped_lock lock { state_->streamed_lock };
+    // (Claimed before it is written, so two threads cannot both write it.)
+    if (!safe_relative_path(path)
+        || !state_->streamed.emplace(name, std::string { }).second) {
+      report(diagnostics, kIoCode,
+          "design payload is unsafe or duplicate: " + name);
+      return std::nullopt;
+    }
   }
   ContainerEntry stored;
   std::string failure;
@@ -1510,7 +1519,10 @@ std::optional<std::string> DesignPublication::stream(
     }
     return std::nullopt;
   }
-  state_->streamed.emplace(name, stored.checksum);
+  {
+    const std::scoped_lock lock { state_->streamed_lock };
+    state_->streamed[name] = stored.checksum;
+  }
   return stored.checksum;
 }
 
