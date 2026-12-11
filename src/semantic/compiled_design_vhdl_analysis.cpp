@@ -2607,9 +2607,37 @@ public:
         // The lookup sections built while copying index the tables before
         // the copies (validate_compiled_design requires current sections).
         if (completed || copied || subprogram_copied) {
+            trim_tables();
             design_.refresh_lookup_indexes();
         }
         return !failed_;
+    }
+
+private:
+    // The copies were appended to the linked design's tables one by one: a
+    // table that outgrew its storage doubled it, and the elaborated design
+    // keeps it to the end (C4: cr_fc's expression table 54 MB in 109 MB of
+    // storage). Lookup indexes hold table positions; the caller re-indexes
+    // after this.
+    void trim_tables()
+    {
+        auto& hir = design_.vhdl_hir;
+        const auto slack = [](const auto& table) {
+            return table.capacity() - table.size() > table.size() / 4U;
+        };
+#define FSIM_TRIM_VHDL_TABLE(name)                                             \
+    if (slack(hir.name())) {                                                   \
+        hir.mutable_##name().shrink_to_fit();                                  \
+    }
+        FSIM_TRIM_VHDL_TABLE(units)
+        FSIM_TRIM_VHDL_TABLE(declarations)
+        FSIM_TRIM_VHDL_TABLE(types)
+        FSIM_TRIM_VHDL_TABLE(overload_sets)
+        FSIM_TRIM_VHDL_TABLE(expressions)
+        FSIM_TRIM_VHDL_TABLE(statements)
+        FSIM_TRIM_VHDL_TABLE(processes)
+        FSIM_TRIM_VHDL_TABLE(instances)
+#undef FSIM_TRIM_VHDL_TABLE
     }
 
 private:
