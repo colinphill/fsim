@@ -683,6 +683,34 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
     return true;
 }
 
+namespace {
+
+// A VHDL package body, which the catalog records as a package unit naming
+// its primary unit.
+bool vhdl_package_body(const library::UnitIndexEntry& unit)
+{
+    return unit.language == "vhdl"
+        && (unit.kind == "package_body"
+            || (unit.kind == "package" && !unit.primary_name.empty()));
+}
+
+// An object of another library than the compile's that holds only VHDL
+// package bodies. A compile never reads one: a unit depends on the package
+// declarations it names, not on their bodies (IEEE 1076-2019 13.5), and the
+// declarations of a package body are visible only within it (4.8, 12.2),
+// an instance of an uninstantiated package taking its body at elaboration
+// (4.9). Elaboration loads the bodies.
+bool foreign_package_bodies_only(const workspace::ArtifactRecord& artifact,
+    const std::string_view library, const std::string_view work_library)
+{
+    return library != work_library && !artifact.units.empty()
+        && std::ranges::all_of(artifact.units, [](const workspace::OwnedUnit& owned) {
+               return vhdl_package_body(owned.unit);
+           });
+}
+
+} // namespace
+
 void narrow_to_referenced_objects(WorkspaceCatalogs& catalogs,
     const CompileReferences& references, const std::string_view work_library)
 {
@@ -705,7 +733,9 @@ void narrow_to_referenced_objects(WorkspaceCatalogs& catalogs,
                 && references.whole_libraries.contains("work"));
         if (whole) {
             for (const auto& artifact : catalog.artifacts) {
-                select(&artifact);
+                if (!foreign_package_bodies_only(artifact, library, work_library)) {
+                    select(&artifact);
+                }
             }
             continue;
         }
@@ -718,7 +748,9 @@ void narrow_to_referenced_objects(WorkspaceCatalogs& catalogs,
             continue;
         }
         for (const auto& candidate : providers.units_named(library, names)) {
-            select(candidate.artifact);
+            if (!foreign_package_bodies_only(*candidate.artifact, library, work_library)) {
+                select(candidate.artifact);
+            }
         }
     }
     while (!pending.empty()) {

@@ -7126,7 +7126,8 @@ endif()
 # Compile orders around a VHDL package body (IEEE 1076-2019 4.7, 4.8, 13.5).
 if(TARGET fsim)
   foreach(package_body_order IN ITEMS
-      replace_body deferred_a deferred_b deferred_c deferred_d deferred_e)
+      replace_body deferred_a deferred_b deferred_c deferred_d deferred_e
+      xlib_replace_body xlib_object_independent xlib_generic)
     add_test(
       NAME "fsim.package-body-order.${package_body_order}"
       COMMAND "${CMAKE_COMMAND}"

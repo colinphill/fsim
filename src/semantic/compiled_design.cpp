@@ -697,7 +697,7 @@ CompiledDesign::CompiledDesign(const CompiledDesign& other)
 {
 }
 
-CompiledDesign::CompiledDesign(CompiledDesign&& other)
+CompiledDesign::CompiledDesign(CompiledDesign&& other) noexcept
     // Moved tables keep their storage, so current sections move with them.
     // Sections that are not current are dropped first: their string keys
     // may name freed storage, and moving a hash table re-hashes its first
@@ -713,6 +713,16 @@ CompiledDesign::CompiledDesign(CompiledDesign&& other)
     , vhdl_analysis_order_ { std::move(other.vhdl_analysis_order_) }
     , lookup_indexes_ { std::move(other.lookup_indexes_) }
 {
+    static_assert(std::is_nothrow_move_constructible_v<Model>
+        && std::is_nothrow_move_assignable_v<Model>
+        && std::is_nothrow_move_constructible_v<sv::Hir>
+        && std::is_nothrow_move_assignable_v<sv::Hir>
+        && std::is_nothrow_move_constructible_v<vhdl::Hir>
+        && std::is_nothrow_move_assignable_v<vhdl::Hir>
+        && std::is_nothrow_move_constructible_v<LookupIndexes>
+        && std::is_nothrow_move_assignable_v<LookupIndexes>
+        && std::is_nothrow_default_constructible_v<UnitIdentityIndex>
+        && std::is_nothrow_move_assignable_v<UnitIdentityIndex>);
     other.reset_lookup_indexes();
     other.unit_identity_index_ = UnitIdentityIndex { };
 }
@@ -727,7 +737,7 @@ CompiledDesign& CompiledDesign::operator=(const CompiledDesign& other)
     return *this;
 }
 
-CompiledDesign& CompiledDesign::operator=(CompiledDesign&& other)
+CompiledDesign& CompiledDesign::operator=(CompiledDesign&& other) noexcept
 {
     if (this == &other) {
         return *this;

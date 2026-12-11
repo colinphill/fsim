@@ -295,9 +295,11 @@ class CompiledDesign {
 public:
     CompiledDesign() = default;
     CompiledDesign(const CompiledDesign&);
-    CompiledDesign(CompiledDesign&&);
+    // Never throws, so a growing std::vector<CompiledDesign> moves its
+    // designs instead of copying them (C4).
+    CompiledDesign(CompiledDesign&&) noexcept;
     CompiledDesign& operator=(const CompiledDesign&);
-    CompiledDesign& operator=(CompiledDesign&&);
+    CompiledDesign& operator=(CompiledDesign&&) noexcept;
     CompiledDesign(Model semantics, sv::Hir systemverilog,
         vhdl::Hir vhdl,
         std::vector<CompiledDependency> dependencies = {},

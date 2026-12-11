@@ -11,6 +11,14 @@
 #                                that only the new body supplies; every order
 #                                compiles (orders A-D), elaboration before the
 #                                new body reports FSIM-FE-VHDECL-001 (E).
+#   FSIM_SCENARIO=xlib_*         the package in library pbo_lib, its user in
+#                                work: the user's analysis reads no package
+#                                body of pbo_lib (4.8, 12.2, 13.5), so its
+#                                objects are the same with or without one
+#                                (object_independent), it elaborates with a
+#                                body analyzed after it (replace_body), and an
+#                                uninstantiated package's body serves its
+#                                instance at elaboration (generic, 4.9).
 
 foreach(required FSIM_EXECUTABLE FSIM_FIXTURE_DIR FSIM_SCENARIO)
   if(NOT DEFINED ${required})
@@ -45,6 +53,18 @@ endfunction()
 
 function(fsim_compile)
   fsim_step(TRUE compile -q --lang vhdl --standard 2008 ${ARGN})
+endfunction()
+
+# The SHA-256 of each object of library work, sorted.
+function(fsim_work_objects out)
+  file(GLOB objects "${workspace}/.fsim/libraries/work/*.fsimobj")
+  set(hashes)
+  foreach(object IN LISTS objects)
+    file(SHA256 "${object}" hash)
+    list(APPEND hashes "${hash}")
+  endforeach()
+  list(SORT hashes)
+  set(${out} "${hashes}" PARENT_SCOPE)
 endfunction()
 
 function(fsim_expect_report top text)
@@ -91,6 +111,28 @@ elseif(FSIM_SCENARIO STREQUAL "deferred_e")
     message(FATAL_ERROR "deferred_e: elaboration without the new body did "
       "not report FSIM-FE-VHDECL-001:\n${step_output}")
   endif()
+elseif(FSIM_SCENARIO STREQUAL "xlib_replace_body")
+  fsim_compile(--library pbo_lib p.vhd body_old.vhd)
+  fsim_compile(xlib_user.vhd)
+  fsim_compile(--library pbo_lib body_new.vhd)
+  fsim_expect_report(pbo_xlib_user "width=8 sel=1")
+elseif(FSIM_SCENARIO STREQUAL "xlib_object_independent")
+  fsim_compile(--library pbo_lib p.vhd)
+  fsim_compile(xlib_user.vhd)
+  fsim_work_objects(without_body)
+  fsim_compile(--library pbo_lib body_new.vhd)
+  fsim_compile(xlib_user.vhd)
+  fsim_work_objects(with_body)
+  if(without_body STREQUAL "" OR NOT without_body STREQUAL with_body)
+    message(FATAL_ERROR "xlib_object_independent: the objects of xlib_user.vhd "
+      "differ with a pbo_lib package body (${with_body}) and without one "
+      "(${without_body})\nworkspace: ${workspace}")
+  endif()
+  fsim_expect_report(pbo_xlib_user "width=8 sel=1")
+elseif(FSIM_SCENARIO STREQUAL "xlib_generic")
+  fsim_compile(--library pbo_lib xlib_generic.vhd xlib_generic_body.vhd)
+  fsim_compile(xlib_generic_user.vhd)
+  fsim_expect_report(pbo_xlib_generic_user "scaled=21")
 else()
   message(FATAL_ERROR "unknown FSIM_SCENARIO ${FSIM_SCENARIO}")
 endif()

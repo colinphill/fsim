@@ -2883,6 +2883,10 @@ tests/fixtures/compliance/package_body_order/deferred_p_old.vhd
 tests/fixtures/compliance/package_body_order/deferred_user.vhd
 tests/fixtures/compliance/package_body_order/p.vhd
 tests/fixtures/compliance/package_body_order/user.vhd
+tests/fixtures/compliance/package_body_order/xlib_generic.vhd
+tests/fixtures/compliance/package_body_order/xlib_generic_body.vhd
+tests/fixtures/compliance/package_body_order/xlib_generic_user.vhd
+tests/fixtures/compliance/package_body_order/xlib_user.vhd
 tests/fixtures/compliance/physical_unit_range.vhd
 tests/fixtures/compliance/run_compliance.cmake
 tests/fixtures/compliance/runtime_errors/be_r5_sv_virtual_interface_null_clocking_wait.sv
