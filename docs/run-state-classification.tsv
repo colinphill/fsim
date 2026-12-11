@@ -764,6 +764,7 @@ kernel.impl	dpi_sites_	D	derived from the artifact or rebuilt after restore
 kernel.impl	dpi_bound_	D	DPI bindings are re-resolved after restore
 kernel.impl	fused_running_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	profile_fused_groups_	Prof	profile counters
+kernel.impl	body_touch_probe_	Prof	profile probe (FSIM_PROFILE_PHASES): register-file hashes at build, reported and cleared at stop
 kernel.impl	profile_fused_runs_	Prof	profile counters
 kernel.impl	profile_partition_pass_ops_	Prof	profile counters
 kernel.impl	profile_partition_first_wake_	Prof	profile counters
