@@ -541,6 +541,14 @@ OperationList::iterator OperationList::begin() { return mutable_storage().begin(
 OperationList::iterator OperationList::end() { return mutable_storage().end(); }
 void OperationList::clear() { mutable_storage().clear(); }
 void OperationList::reserve(const size_type capacity) { mutable_storage().reserve(capacity); }
+void OperationList::shrink_to_fit()
+{
+    // Below an eighth of slack the copy costs more than it frees.
+    if (storage_ && storage_.use_count() == 1
+        && storage_->capacity() - storage_->size() > storage_->size() / 8U) {
+        storage_->shrink_to_fit();
+    }
+}
 void OperationList::resize(const size_type size) { mutable_storage().resize(size); }
 void OperationList::push_back(const Operation& operation) { mutable_storage().push_back(operation); }
 void OperationList::push_back(Operation&& operation) { mutable_storage().push_back(std::move(operation)); }

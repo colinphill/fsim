@@ -627,6 +627,9 @@ public:
 
     void clear();
     void reserve(size_type capacity);
+    // Gives back growth slack of a finished list this one owns alone (its
+    // body identity, the storage object, stays the same).
+    void shrink_to_fit();
     void resize(size_type size);
     void push_back(const Operation& operation);
     void push_back(Operation&& operation);

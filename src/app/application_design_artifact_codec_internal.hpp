@@ -10,6 +10,7 @@
 #include "../runtime/simir_operation_list_sharing.hpp"
 #include "fsim/app/design_artifact.hpp"
 #include "fsim/semantic/hierarchy_path.hpp"
+#include "fsim/support/teardown.hpp"
 #include "fsim/support/dpi_identity.hpp"
 #include "fsim/support/gate_driver.hpp"
 #include "fsim/support/generated_object_origin.hpp"
@@ -2756,6 +2757,7 @@ namespace codec_detail {
             }
             // The written bytes are kept; the rest is overwritten by the
             // appends before finish() trims the string to them.
+            const auto released = memory_capacity_;
 #if defined(__cpp_lib_string_resize_and_overwrite)
             memory_.resize_and_overwrite(capacity,
                 [](char*, const std::size_t size) { return size; });
@@ -2763,6 +2765,14 @@ namespace codec_detail {
             memory_.resize(capacity);
 #endif
             memory_capacity_ = capacity;
+            // A large payload outgrows its (bounded) capacity hint a few
+            // times; each outgrown buffer goes back to the system now, not
+            // after the allocator's purge delay, which outlasts the encode
+            // (C4: 8+16+32 MB of the 60 MB cr_fc compiled-HIR payload stayed
+            // resident at the elaboration's peak).
+            if (released >= kMaximumSerializationReserve) {
+                support::release_freed_heap();
+            }
         }
         std::string memory_;
         std::size_t memory_size_ { };

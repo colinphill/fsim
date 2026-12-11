@@ -2833,6 +2833,8 @@ Lowerer::lower_hir_shared_subprogram(
             + " key=" + key.debug_text());
     }
     auto& program = child.process_;
+    // The body is complete: its growth slack is not kept for the run (C4).
+    program.operations.shrink_to_fit();
     program.driver_regions = std::move(driver_regions);
     program.register_count = child.next_register_;
     program.string_register_count = child.next_string_register_;
