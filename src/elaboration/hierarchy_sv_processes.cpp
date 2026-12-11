@@ -370,8 +370,11 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
         deferred_generated)
 {
     // The instance's processes and its generate blocks' share the lowered
-    // bodies of its module-level functions.
+    // bodies of its module-level functions; a body naming no object of the
+    // instance, every instance of its overlay class (owner 12-10, C2;
+    // Lowerer::hir_shared_subprogram_key reads the class).
     lowerer.set_unit_callable_body_scope(path);
+    static_cast<void>(overlay_class(specialized));
     auto& generated_signal_declarations
         = systemverilog_generate_declarations_[&unit];
     if (generated_signal_declarations.empty()) {

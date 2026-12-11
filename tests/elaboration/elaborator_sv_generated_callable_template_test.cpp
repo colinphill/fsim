@@ -475,15 +475,15 @@ void test_systemverilog_generated_callable_process_template_replay()
         row_end == std::string::npos
             ? profile.size() - row_start
             : row_end - row_start);
-    // Every lane process calls a function declared in its module, one
-    // program per instance (its body may name the instance's objects), so
-    // no instance replays another's lanes (owner 12-10, C1 gate; the
-    // per-specialization program for bodies naming no instance object, which
-    // brings replay back, is a C2 item): all twelve lower their own.
+    // Every lane process calls `transform`, a function declared in its
+    // module whose body names only the parameter MASK: one program per
+    // specialization (owner 12-10, C2), so right (left's specialization)
+    // replays left's four lanes; specialized lowers its own four.
+    // (C1 gate: one program per instance, all twelve lowered.)
     assert(profile_metric(row, "occurrences") == 12U);
-    assert(profile_metric(row, "lowerer_calls") == 12U);
-    assert(profile_metric(row, "cached_programs") == 0U);
-    assert(profile_metric(row, "replays") == 0U);
+    assert(profile_metric(row, "lowerer_calls") == 8U);
+    assert(profile_metric(row, "cached_programs") == 8U);
+    assert(profile_metric(row, "replays") == 4U);
     assert(profile_metric(row, "rejected") == 0U);
 
     const auto concurrent_marker = std::string_view {
@@ -603,16 +603,16 @@ void test_systemverilog_generated_callable_process_template_replay()
     assert(reads_signal(*other_secondary_assembly1, signal(
         "specialized.mask_other.generated_lanes[1].secondary_lane")));
 
-    // Each instance's lanes call its own program of `transform` (owner
-    // 12-10, C1 gate): left's and right's lanes share no body; the
-    // assemblies, which call nothing, still do.
-    assert(!left_primary_lane0->operations.shares_body_with(
+    // The lanes of one specialization call one program of `transform`
+    // (owner 12-10, C2): right's lanes replay left's bodies, as the
+    // assemblies, which call nothing, do.
+    assert(left_primary_lane0->operations.shares_body_with(
         right_primary_lane0->operations));
-    assert(!left_primary_lane1->operations.shares_body_with(
+    assert(left_primary_lane1->operations.shares_body_with(
         right_primary_lane1->operations));
-    assert(!left_secondary_lane0->operations.shares_body_with(
+    assert(left_secondary_lane0->operations.shares_body_with(
         right_secondary_lane0->operations));
-    assert(!left_secondary_lane1->operations.shares_body_with(
+    assert(left_secondary_lane1->operations.shares_body_with(
         right_secondary_lane1->operations));
     assert(left_secondary_assembly0->operations.shares_body_with(
         right_secondary_assembly0->operations));
@@ -657,11 +657,11 @@ void test_systemverilog_generated_callable_process_template_replay()
                     != std::string::npos;
             }));
     }
-    // Right's frames are its own program's, not left's.
-    assert(!(callable_frame(subprograms, *left_primary_lane0)
-        == callable_frame(subprograms, *right_primary_lane0)));
-    assert(!(callable_frame(subprograms, *left_primary_lane1)
-        == callable_frame(subprograms, *right_primary_lane1)));
+    // Right's frames are left's program's (one specialization).
+    assert(callable_frame(subprograms, *left_primary_lane0)
+        == callable_frame(subprograms, *right_primary_lane0));
+    assert(callable_frame(subprograms, *left_primary_lane1)
+        == callable_frame(subprograms, *right_primary_lane1));
     assert(same_debug_layout(
         *left_primary_lane0, *right_primary_lane0));
     assert(same_debug_layout(
@@ -677,10 +677,10 @@ void test_systemverilog_generated_callable_process_template_replay()
             *encoded, "sv-generated-callable-template-replay", nullptr,
             artifact_diagnostics);
     assert(decoded);
-    assert(!decoded->processes.at(left_primary_lane0->id)
+    assert(decoded->processes.at(left_primary_lane0->id)
         .operations.shares_body_with(
             decoded->processes.at(right_primary_lane0->id).operations));
-    assert(!decoded->processes.at(left_primary_lane1->id)
+    assert(decoded->processes.at(left_primary_lane1->id)
         .operations.shares_body_with(
             decoded->processes.at(right_primary_lane1->id).operations));
     assert(!decoded->processes.at(left_primary_lane0->id)

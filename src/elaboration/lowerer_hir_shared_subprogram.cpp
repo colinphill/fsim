@@ -914,7 +914,8 @@ std::optional<Lowerer::HirWindowPlan> Lowerer::hir_shared_window_plan(
 }
 
 std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
-    const HirCallableFrame& frame, const bool protected_slots)
+    const HirCallableFrame& frame, const bool protected_slots,
+    const bool specialization_body)
 {
     const auto refuse = [&](const std::string_view reason)
         -> std::optional<CallableKey> {
@@ -1171,10 +1172,24 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
             == std::optional { declaring_unit.scope }) {
         // Declared at the top of the module instance being lowered: its
         // body names that instance's parameters and objects, the same for
-        // every process of the occurrence (IEEE 1800-2023 13.4, 23.8).
-        key.add(CallableKey::Part::module_body);
-        key.append(memo);
-        key.add(CallableKey::Part::occurrence, occurrence_->value());
+        // every process of the occurrence (IEEE 1800-2023 13.4, 23.8). A
+        // body that names only parameters (constants every instance of the
+        // specialization shares) and its own declarations is one program
+        // per specialization, when the overlay alone determines the
+        // specialization (owner 12-10, C2); lower_hir_shared_subprogram
+        // refuses the key for a body that names more of the instance.
+        const auto& cache = specialization_cache(*specialized_hir_unit_);
+        if (specialization_body
+            && cache.overlay_class != SpecializationCache::unassigned
+            && cache.overlay_determined) {
+            key.add(CallableKey::Part::module_specialization_body,
+                cache.overlay_class);
+            key.append(memo);
+        } else {
+            key.add(CallableKey::Part::module_body);
+            key.append(memo);
+            key.add(CallableKey::Part::occurrence, occurrence_->value());
+        }
     } else if ((declaring_unit.kind == semantic::UnitKind::vhdl_architecture
                    || declaring_unit.kind == semantic::UnitKind::vhdl_entity)
         && !frame.class_specialization && frame.callee_unit == nullptr
@@ -1464,9 +1479,11 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
     // uses the object's identity is keyed by the object.
     std::optional<SubprogramId> program;
     bool protected_slots = hir_protected_slot_frame(frame);
+    bool specialization_body = true;
     for (;;) {
         const auto key = hir_shared_subprogram_key(
-            hir_callable_frames_[callable], protected_slots);
+            hir_callable_frames_[callable], protected_slots,
+            specialization_body);
         if (!key) {
             return std::nullopt;
         }
@@ -1474,6 +1491,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
         if (found != design_.subprogram_keys_.end()) {
             if (protected_slots && found->second.slots_refused) {
                 protected_slots = false;
+                continue;
+            }
+            if (specialization_body && found->second.instance_refused) {
+                specialization_body = false;
                 continue;
             }
             program = found->second.program;
@@ -1505,6 +1526,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
             const auto& refused = design_.subprogram_keys_.at(*key);
             if (protected_slots && refused.slots_refused) {
                 protected_slots = false;
+                continue;
+            }
+            if (specialization_body && refused.instance_refused) {
+                specialization_body = false;
                 continue;
             }
             hir_shared_child_poisoned_ = hir_shared_child_
@@ -1667,7 +1692,9 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
         return ElaboratedDesign::SubprogramRecord { std::move(lowered.interface),
             std::move(lowered.reads),
             key.starts_with(CallableKey::Part::package_body)
-                || key.starts_with(CallableKey::Part::unit_independent_body),
+                || key.starts_with(CallableKey::Part::unit_independent_body)
+                || key.starts_with(
+                    CallableKey::Part::module_specialization_body),
             lowered.signal_slots, std::move(lowered.slot_reads),
             std::move(lowered.slot_drivers),
             std::move(lowered.container_slots) };
@@ -1931,6 +1958,13 @@ Lowerer::lower_hir_shared_subprogram(
         -> std::optional<HirSharedSubprogram> {
         design_.subprogram_keys_.at(key).content_refused
             = true;
+        return refuse(reason);
+    };
+    // A refusal of the per-specialization key of a module function: calls
+    // key the program by the occurrence (hir_shared_subprogram).
+    const auto refuse_instance = [&](const std::string_view reason)
+        -> std::optional<HirSharedSubprogram> {
+        design_.subprogram_keys_.at(key).instance_refused = true;
         return refuse(reason);
     };
     // A refusal of container slots: calls key the program by the object
@@ -2395,10 +2429,43 @@ Lowerer::lower_hir_shared_subprogram(
     // specialization (hir_shared_subprogram_key): it names no object of the
     // instance a call runs on (its variables and nets, IEEE 1800-2023 25.7),
     // nor any other design storage, until those are slots the invocation
-    // binds (REPLAN R4 SV 2b).
-    if (!frame.interface_receiver.empty()) {
+    // binds (REPLAN R4 SV 2b). So does a module function's
+    // per-specialization program (owner 12-10, C2): one naming more of its
+    // instance (its variables, nets, ports, static storage, a hierarchical
+    // name, the instance's path in %m, or a program of the instance) is
+    // keyed by the occurrence instead.
+    const bool specialization_program
+        = key.starts_with(CallableKey::Part::module_specialization_body);
+    if (specialization_program) {
+        if (!child.hierarchical_marks_.empty()
+            || child.hierarchical_reference_used_
+            || child.hierarchical_signal_reference_used_
+            || child.hierarchical_reference_missed_) {
+            return refuse_instance("instance hierarchical name");
+        }
+        if (child.hir_instance_path_uses_ != 0U) {
+            return refuse_instance("instance path");
+        }
+        for (const auto& operation : child.process_.operations) {
+            const auto* const invoke
+                = runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(
+                    &operation);
+            if (invoke != nullptr
+                && (invoke->callee >= design_.subprogram_records_.size()
+                    || !design_.subprogram_records_[invoke->callee]
+                            .instance_independent
+                    || !invoke->containers.empty())) {
+                return refuse_instance("instance program");
+            }
+        }
+    }
+    if (!frame.interface_receiver.empty() || specialization_program) {
+        const auto refuse_object = [&](const std::string_view reason) {
+            return specialization_program ? refuse_instance(reason)
+                                          : refuse_content(reason);
+        };
         if (!child.hierarchical_marks_.empty()) {
-            return refuse_content("interface object read");
+            return refuse_object("interface object read");
         }
         const auto names_storage = [](const auto& op) {
             using T = std::decay_t<decltype(op)>;
@@ -2439,10 +2506,10 @@ Lowerer::lower_hir_shared_subprogram(
                     },
                     std::nullopt)
                 || signal) {
-                return refuse_content("interface object signal");
+                return refuse_object("interface object signal");
             }
             if (visit_operation(names_storage, operation)) {
-                return refuse_content("interface object storage");
+                return refuse_object("interface object storage");
             }
         }
     }
