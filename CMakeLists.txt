@@ -1518,6 +1518,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_compiled_environment_sv.cpp
       src/app/application_compiled_environment_vhdl.cpp
       src/app/application_compiled_design.cpp
+      src/app/application_path_resolution.cpp
       src/app/application_standard_library.cpp
       src/app/application_standard_library_artifact.cpp
       src/app/application_vhdl_analysis.cpp

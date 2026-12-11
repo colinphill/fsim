@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_path_resolution.hpp"
 #include "application_systemc_bridge.hpp"
 #include "application_standard_library_artifact.hpp"
 #include "application_phase_profile.hpp"
@@ -76,8 +77,8 @@ std::filesystem::path relative_source_path(
   };
   auto relative = path.lexically_relative(root);
   if (leaves_root(relative)) {
-    auto canonical = support::detail::normalized_absolute_path(path)
-        .lexically_relative(support::detail::normalized_absolute_path(root));
+    auto canonical = resolved_absolute_path(path)
+        .lexically_relative(resolved_absolute_path(root));
     if (!canonical.empty() && (relative.empty() || !leaves_root(canonical))) {
       return canonical;
     }

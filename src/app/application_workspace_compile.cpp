@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_path_resolution.hpp"
 #include "application_standard_library_artifact_internal.hpp"
 #include "application_workspace_internal.hpp"
 
-#include "fsim/support/teardown.hpp"
 #include "fsim/artifact/object.hpp"
 #include "fsim/elaboration/dpi_c_type.hpp"
 #include "fsim/elaboration/elaborator.hpp"
@@ -931,6 +931,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     std::vector<workspace::ArtifactRecord>* published_records = nullptr,
     const bool commit = true)
 {
+    // The paths this compile reads and writes resolve once each (C4).
+    const PathResolutionScope path_resolution;
     // Workspace objects and libraries are checksummed compiled HIR; the new
     // object's state is still checked when it is serialized.
     const semantic::TrustedCompiledHirLoad trusted_objects;
@@ -1253,9 +1255,6 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
                 path, diagnostics, &roots)) {
             return false;
         }
-        // The projection and its serialized bytes are freed: return them
-        // before the next object is projected (C4).
-        support::release_freed_heap();
         const auto metadata = artifact::load_object_metadata(path, diagnostics);
         if (!metadata) {
             return false;

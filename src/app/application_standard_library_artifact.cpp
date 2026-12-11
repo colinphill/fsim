@@ -4,6 +4,7 @@
 // edition's managed libraries STD and IEEE are built with and checked
 // against, and where they are looked up.
 #include "application_standard_library_artifact_internal.hpp"
+#include "application_path_resolution.hpp"
 
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
@@ -237,24 +238,26 @@ std::string standard_library_edition_directory_name(
 
 std::filesystem::path standard_library_artifact_directory()
 {
-    // An explicit directory is used as given; a missing file in it is then
-    // reported by the load.
-    if (const auto environment
-        = support::environment_variable("FSIM_STANDARD_LIBRARY");
-        environment && !environment->empty()) {
-        return support::path_from_utf8(*environment);
-    }
-    const auto executable = running_executable();
-    if (!executable.empty()) {
-        const auto installed = executable.parent_path().parent_path()
-            / "share" / "fsim" / "lib"
-            / std::string { standard_library_cache_version };
-        std::error_code code;
-        if (support::native_fs::is_directory(installed, code)) {
-            return installed;
+    return application_detail::resolved_standard_library_directory([] {
+        // An explicit directory is used as given; a missing file in it is then
+        // reported by the load.
+        if (const auto environment
+            = support::environment_variable("FSIM_STANDARD_LIBRARY");
+            environment && !environment->empty()) {
+            return support::path_from_utf8(*environment);
         }
-    }
-    return support::path_from_utf8(FSIM_STANDARD_LIBRARY_BUILD_DIR);
+        const auto executable = running_executable();
+        if (!executable.empty()) {
+            const auto installed = executable.parent_path().parent_path()
+                / "share" / "fsim" / "lib"
+                / std::string { standard_library_cache_version };
+            std::error_code code;
+            if (support::native_fs::is_directory(installed, code)) {
+                return installed;
+            }
+        }
+        return support::path_from_utf8(FSIM_STANDARD_LIBRARY_BUILD_DIR);
+    });
 }
 
 bool is_standard_library_source_name(const std::filesystem::path& name)
@@ -274,8 +277,8 @@ std::optional<std::filesystem::path> standard_library_source_name(
     if (root.empty()) {
         return std::nullopt;
     }
-    const auto relative = support::detail::normalized_absolute_path(path)
-        .lexically_relative(support::detail::normalized_absolute_path(root));
+    const auto relative = application_detail::resolved_absolute_path(path)
+        .lexically_relative(application_detail::resolved_absolute_path(root));
     if (relative.empty() || relative.has_root_path()
         || *relative.begin() == std::filesystem::path { ".." }
         || relative == std::filesystem::path { "." }) {

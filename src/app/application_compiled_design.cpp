@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_path_resolution.hpp"
 #include "application_design_artifact_codec_internal.hpp"
 #include "application_standard_library_artifact.hpp"
 
@@ -68,7 +69,7 @@ SourceIdentity source_identity(const semantic::SourceFile& file)
     if (error) {
         return { source_path_key(path), file.content_digest };
     }
-    auto canonical = support::native_fs::weakly_canonical(absolute, error);
+    auto canonical = resolved_weakly_canonical(absolute, error);
     return { source_path_key(error ? absolute : canonical),
         file.content_digest };
 }
@@ -704,10 +705,8 @@ std::optional<std::filesystem::path> relative_within_base(
     if (path.empty() || base_directory.empty()) {
         return std::nullopt;
     }
-    const auto normalized
-        = support::detail::normalized_absolute_path(path);
-    const auto normalized_base
-        = support::detail::normalized_absolute_path(base_directory);
+    const auto normalized = resolved_absolute_path(path);
+    const auto normalized_base = resolved_absolute_path(base_directory);
     auto path_component = normalized.begin();
     auto base_component = normalized_base.begin();
     while (path_component != normalized.end()
@@ -832,7 +831,7 @@ compiled_cache_source_mappings(
             return;
         }
         std::error_code canonical_error;
-        const auto canonical = support::native_fs::weakly_canonical(
+        const auto canonical = resolved_weakly_canonical(
             path, canonical_error);
         const auto canonical_key = canonical_error
             ? producer_key : source_path_key(canonical);

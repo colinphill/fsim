@@ -884,6 +884,28 @@ private:
             return method_overloads(*name, designator);
         }
         std::vector<Profile> result;
+        // A hash of each kept profile's parameter and result types, parallel
+        // to `result`: a profile is compared only with those of its hash
+        // (C4: a designator such as "=" has hundreds of profiles, and every
+        // added one was compared with each kept one).
+        std::vector<std::uint64_t> result_keys;
+        const auto profile_key = [](const Profile& profile) {
+            std::uint64_t key = 0xcbf29ce484222325ULL ^ profile.parameters.size();
+            const auto mix = [&](const Type& type) {
+                for (const std::uint64_t part : { static_cast<std::uint64_t>(type.kind),
+                         static_cast<std::uint64_t>(type.declared.value()),
+                         static_cast<std::uint64_t>(type.standard),
+                         static_cast<std::uint64_t>(type.served),
+                         static_cast<std::uint64_t>(type.interface_object.value()) }) {
+                    key = (key ^ part) * 0x100000001b3ULL;
+                }
+            };
+            for (const auto& parameter : profile.parameters) {
+                mix(parameter);
+            }
+            mix(profile.result);
+            return key;
+        };
         const auto edition = year(scope);
         const auto add = [&](Profile profile) {
             // An explicit declaration hides an implicit predefined operation
@@ -895,7 +917,12 @@ private:
             // hides one further out or one only use-visible (12.3, 12.4 a);
             // use-visible homographs of different regions are both visible
             // (12.4 c), so a call both fit is ambiguous (12.5).
-            for (auto& existing : result) {
+            const auto key = profile_key(profile);
+            for (std::size_t position = 0; position < result.size(); ++position) {
+                if (result_keys[position] != key) {
+                    continue;
+                }
+                auto& existing = result[position];
                 if (existing.parameters == profile.parameters
                     && existing.result == profile.result
                     && (existing.source != Profile::Source::implicit
@@ -922,6 +949,7 @@ private:
                 }
             }
             result.push_back(std::move(profile));
+            result_keys.push_back(key);
         };
         // A subprogram or enumeration literal, or an alias of one, which
         // denotes it (6.6.3).

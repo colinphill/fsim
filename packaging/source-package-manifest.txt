@@ -752,6 +752,8 @@ src/app/application_hierarchy_path_codec.hpp
 src/app/application_internal.hpp
 src/app/application_library_export.cpp
 src/app/application_library_import.cpp
+src/app/application_path_resolution.cpp
+src/app/application_path_resolution.hpp
 src/app/application_phase_compile.cpp
 src/app/application_phase_design.cpp
 src/app/application_phase_object.cpp
