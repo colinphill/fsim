@@ -39,6 +39,18 @@ inline constexpr std::size_t kCompiledHirDecodeBudgetBytes
     elaboration::ElaboratedDesign&& design,
     const semantic::HierarchyPathTable& paths,
     diagnostic::Engine& diagnostics);
+// The design's runtime state streamed to `output` (the same bytes as the
+// string forms; C4: the snapshot stores it without holding it whole).
+[[nodiscard]] bool serialize_runtime_state(
+    const elaboration::ElaboratedDesign& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
+[[nodiscard]] bool serialize_runtime_state(
+    elaboration::ElaboratedDesign&& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
 [[nodiscard]] std::optional<std::string> runtime_state_checksum(
     const elaboration::ElaboratedDesignState& state,
     diagnostic::Engine& diagnostics);

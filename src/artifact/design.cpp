@@ -1278,11 +1278,12 @@ std::optional<DesignMetadata> load_design_metadata(
   return design ? load_design_metadata(*design, diagnostics) : std::nullopt;
 }
 
-bool publish_design(
-    const std::filesystem::path& destination,
-    const DesignMetadata& metadata,
-    const std::vector<library::PortablePayload>& payloads,
-    diagnostic::Engine& diagnostics) {
+namespace {
+
+// The destination's own checks (no side effects).
+bool check_design_destination(const std::filesystem::path& destination,
+    diagnostic::Engine& diagnostics)
+{
   if (destination.empty()) {
     report(diagnostics, kIoCode, "design output path must not be empty");
     return false;
@@ -1298,6 +1299,18 @@ bool publish_design(
         support::path_to_utf8(destination));
     return false;
   }
+  return true;
+}
+
+// The canonical metadata text, once the metadata and the payload set (the
+// in-memory payloads and those already streamed, by path and checksum) are
+// valid for publication.
+std::optional<std::string> validated_design_publication(
+    const DesignMetadata& metadata,
+    const std::vector<library::PortablePayload>& payloads,
+    const std::unordered_map<std::string, std::string>& streamed,
+    diagnostic::Engine& diagnostics)
+{
   if (metadata.format != kDesignFormatVersion
       || metadata.runtime_abi != runtime_abi_version) {
       report(
@@ -1308,7 +1321,7 @@ bool publish_design(
                   + " and runtime ABI "
                   + std::to_string(runtime_abi_version),
               ".fsimdesign"));
-      return false;
+      return std::nullopt;
   }
   diagnostic::Engine validation;
   if (!validate(
@@ -1321,9 +1334,9 @@ bool publish_design(
           failure.notes.push_back({ detail.code + ": " + detail.message, { } });
       }
       diagnostics.report(std::move(failure));
-      return false;
+      return std::nullopt;
   }
-  const auto canonical = serialize_design_metadata(metadata);
+  auto canonical = serialize_design_metadata(metadata);
   if (!deserialize_design_metadata(
           canonical, std::string{kDesignMetadataFilename}, validation)) {
     diagnostic::Diagnostic failure {};
@@ -1334,13 +1347,27 @@ bool publish_design(
       failure.notes.push_back({detail.code + ": " + detail.message, {}});
     }
     diagnostics.report(std::move(failure));
-    return false;
+    return std::nullopt;
   }
   std::unordered_map<std::string, std::string> expected;
   for (const auto& payload : metadata.payloads) {
     expected.emplace(support::path_to_utf8(payload.artifact), payload.checksum);
   }
   std::unordered_set<std::string> supplied;
+  const auto refuse = [&](const std::string& path) {
+    report(
+        diagnostics, kIoCode,
+        "design payload is unsafe, duplicate, unindexed, or has a checksum "
+        "mismatch: " + path);
+  };
+  for (const auto& [path, checksum] : streamed) {
+    const auto found = expected.find(path);
+    if (!safe_relative_path(support::path_from_utf8(path)) || found == expected.end()
+        || !supplied.insert(path).second || checksum != found->second) {
+      refuse(path);
+      return std::nullopt;
+    }
+  }
   for (const auto& payload : payloads) {
     const auto path = support::path_to_utf8(payload.path);
     const auto found = expected.find(path);
@@ -1349,17 +1376,21 @@ bool publish_design(
         || !(payload.trusted_checksum
                 ? *payload.trusted_checksum == found->second
                 : support::payload_checksum_matches(payload.bytes, found->second))) {
-      report(
-          diagnostics, kIoCode,
-          "design payload is unsafe, duplicate, unindexed, or has a checksum "
-          "mismatch: " + path);
-      return false;
+      refuse(path);
+      return std::nullopt;
     }
   }
   if (supplied.size() != expected.size()) {
     report(diagnostics, kIoCode, "design payload set is incomplete");
-    return false;
+    return std::nullopt;
   }
+  return canonical;
+}
+
+// The private file beside the destination, its parent made first.
+std::optional<ContainerWriter> open_design_container(
+    const std::filesystem::path& destination, diagnostic::Engine& diagnostics)
+{
   const auto parent = destination.parent_path().empty()
       ? std::filesystem::path{"."} : destination.parent_path();
   std::error_code parent_error;
@@ -1368,32 +1399,130 @@ bool publish_design(
     report(
         diagnostics, kIoCode,
         "cannot create design output parent: " + parent_error.message());
-    return false;
+    return std::nullopt;
   }
   std::string failure;
   auto writer = ContainerWriter::create(
       parent / destination.filename(), kDesignArtifactKind,
       ContainerPages::bulk, failure);
+  if (!writer) {
+    report(diagnostics, kIoCode, "cannot publish design artifact: " + failure,
+        support::path_to_utf8(destination));
+  }
+  return writer;
+}
+
+// The metadata rows, the in-memory payloads and the metadata, then the
+// file is published.
+bool write_design_container(ContainerWriter& writer,
+    const std::filesystem::path& destination,
+    const DesignMetadata& metadata,
+    const std::vector<library::PortablePayload>& payloads,
+    const std::string& canonical,
+    diagnostic::Engine& diagnostics)
+{
+  std::string failure;
   std::string roots;
   for (const auto& root : metadata.roots) {
     roots += roots.empty() ? "" : " ";
     roots += root.target;
   }
-  bool written = writer.has_value()
-      && writer->meta("format", std::to_string(kDesignFormatVersion), failure)
-      && writer->meta("producer", metadata.producer, failure)
-      && writer->meta("roots", roots, failure);
+  bool written = writer.meta("format", std::to_string(kDesignFormatVersion), failure)
+      && writer.meta("producer", metadata.producer, failure)
+      && writer.meta("roots", roots, failure);
   for (const auto& payload : payloads) {
     written = written
-        && writer->put(support::path_to_utf8(payload.path), payload.bytes, failure);
+        && writer.put(support::path_to_utf8(payload.path), payload.bytes, failure);
   }
-  written = written && writer->put(kDesignMetadataFilename, canonical, failure);
-  if (!written || !writer->publish(failure)) {
+  written = written && writer.put(kDesignMetadataFilename, canonical, failure);
+  if (!written || !writer.publish(failure)) {
     report(diagnostics, kIoCode, "cannot publish design artifact: " + failure,
         support::path_to_utf8(destination));
     return false;
   }
   return true;
+}
+
+} // namespace
+
+bool publish_design(
+    const std::filesystem::path& destination,
+    const DesignMetadata& metadata,
+    const std::vector<library::PortablePayload>& payloads,
+    diagnostic::Engine& diagnostics) {
+  if (!check_design_destination(destination, diagnostics)) {
+    return false;
+  }
+  const auto canonical = validated_design_publication(
+      metadata, payloads, { }, diagnostics);
+  if (!canonical) {
+    return false;
+  }
+  auto writer = open_design_container(destination, diagnostics);
+  return writer
+      && write_design_container(
+          *writer, destination, metadata, payloads, *canonical, diagnostics);
+}
+
+struct DesignPublication::State {
+  std::filesystem::path destination;
+  ContainerWriter writer;
+  std::unordered_map<std::string, std::string> streamed;
+};
+
+DesignPublication::DesignPublication(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+DesignPublication::DesignPublication(DesignPublication&&) noexcept = default;
+DesignPublication::~DesignPublication() = default;
+
+std::optional<DesignPublication> DesignPublication::begin(
+    const std::filesystem::path& destination, diagnostic::Engine& diagnostics)
+{
+  if (!check_design_destination(destination, diagnostics)) {
+    return std::nullopt;
+  }
+  auto writer = open_design_container(destination, diagnostics);
+  if (!writer) {
+    return std::nullopt;
+  }
+  return DesignPublication { std::make_unique<State>(
+      State { destination, std::move(*writer), { } }) };
+}
+
+std::optional<std::string> DesignPublication::stream(
+    const std::filesystem::path& path,
+    const std::function<bool(std::ostream&)>& produce,
+    diagnostic::Engine& diagnostics)
+{
+  const auto name = support::path_to_utf8(path);
+  if (!safe_relative_path(path) || state_->streamed.contains(name)) {
+    report(diagnostics, kIoCode,
+        "design payload is unsafe or duplicate: " + name);
+    return std::nullopt;
+  }
+  ContainerEntry stored;
+  std::string failure;
+  if (!state_->writer.put_stream(name, produce, stored, failure)) {
+    if (!failure.empty()) {
+      report(diagnostics, kIoCode,
+          "cannot publish design artifact: " + failure,
+          support::path_to_utf8(state_->destination));
+    }
+    return std::nullopt;
+  }
+  state_->streamed.emplace(name, stored.checksum);
+  return stored.checksum;
+}
+
+bool DesignPublication::finish(const DesignMetadata& metadata,
+    const std::vector<library::PortablePayload>& payloads,
+    diagnostic::Engine& diagnostics)
+{
+  const auto canonical = validated_design_publication(
+      metadata, payloads, state_->streamed, diagnostics);
+  return canonical
+      && write_design_container(state_->writer, state_->destination,
+          metadata, payloads, *canonical, diagnostics);
 }
 
 

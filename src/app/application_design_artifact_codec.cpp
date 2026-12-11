@@ -140,6 +140,26 @@ std::optional<std::string> serialize_runtime_state(
         std::move(design), &paths, diagnostics);
 }
 
+bool serialize_runtime_state(
+    const elaboration::ElaboratedDesign& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return runtime_path_codec::serialize_runtime_design_state(
+        design, &paths, output, diagnostics);
+}
+
+bool serialize_runtime_state(
+    elaboration::ElaboratedDesign&& design,
+    const semantic::HierarchyPathTable& paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return runtime_path_codec::serialize_runtime_design_state(
+        std::move(design), &paths, output, diagnostics);
+}
+
 std::optional<std::string> runtime_state_checksum(
     const elaboration::ElaboratedDesignState& state,
     diagnostic::Engine& diagnostics)

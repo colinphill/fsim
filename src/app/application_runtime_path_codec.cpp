@@ -1365,11 +1365,14 @@ namespace {
 
 // Shared by both serialize_runtime_design_state overloads: an rvalue design
 // has its runtime vectors moved into the wire state instead of copied.
+// With `output`, the state streams to it (returning an empty string on
+// success); otherwise it is returned whole.
 template <typename Design>
 std::optional<std::string> serialize_design_rows(
     Design&& design,
     const semantic::HierarchyPathTable* const external_paths,
-    diagnostic::Engine& diagnostics)
+    diagnostic::Engine& diagnostics,
+    std::ostream* const output = nullptr)
 {
     constexpr bool consume = !std::is_lvalue_reference_v<Design>;
     try {
@@ -1397,6 +1400,15 @@ std::optional<std::string> serialize_design_rows(
             consume ? &state : nullptr, true);
         if (!prepared) {
             return std::nullopt;
+        }
+        if (output != nullptr) {
+            Writer streamed { output, nullptr };
+            write_prepared_runtime_state(streamed, *prepared);
+            if (!streamed.complete()) {
+                report_error(diagnostics, streamed.failure());
+                return std::nullopt;
+            }
+            return std::string { };
         }
         const auto output_capacity = codec_detail::add_serialization_capacity(
             kRuntimeMagic.size() + sizeof(std::uint32_t) + sizeof(std::uint8_t),
@@ -1444,6 +1456,27 @@ std::optional<std::string> serialize_runtime_design_state(
 {
     return serialize_design_rows(
         std::move(design), external_paths, diagnostics);
+}
+
+bool serialize_runtime_design_state(
+    const elaboration::ElaboratedDesign& design,
+    const semantic::HierarchyPathTable* const external_paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return serialize_design_rows(design, external_paths, diagnostics, &output)
+        .has_value();
+}
+
+bool serialize_runtime_design_state(
+    elaboration::ElaboratedDesign&& design,
+    const semantic::HierarchyPathTable* const external_paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics)
+{
+    return serialize_design_rows(
+               std::move(design), external_paths, diagnostics, &output)
+        .has_value();
 }
 
 bool serialize_runtime_path_state(

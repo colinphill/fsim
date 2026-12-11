@@ -820,8 +820,14 @@ static bool publish_design_artifact_impl(
             coverage_checksum = support::payload_checksum(*coverage);
         }
     };
+    // The runtime state, the largest payload of an SV design, streams into
+    // the file as it is encoded instead of being held whole (C4 M2).
+    auto publication = artifact::DesignPublication::begin(destination, diagnostics);
+    if (!publication) {
+        return false;
+    }
     diagnostic::Engine runtime_diagnostics;
-    std::optional<std::string> runtime;
+    std::optional<std::string> runtime_checksum;
     {
         std::optional<std::jthread> payload_worker;
         if (support::ParallelJobsScope::jobs() > 1U) {
@@ -832,24 +838,27 @@ static bool publish_design_artifact_impl(
         application_detail::ScopedPhaseProfile encode_phase {
             "runtime_artifact_encode"
         };
-        runtime = consumable_project != nullptr
-            ? serialize_runtime_state(
-                  std::move(consumable_project->design),
-                  hierarchy_paths.payload->paths, runtime_diagnostics)
-            : serialize_runtime_state(project.design,
-                  hierarchy_paths.payload->paths, runtime_diagnostics);
+        runtime_checksum = publication->stream("state/runtime.bin",
+            [&](std::ostream& output) {
+                return consumable_project != nullptr
+                    ? serialize_runtime_state(
+                          std::move(consumable_project->design),
+                          hierarchy_paths.payload->paths, output,
+                          runtime_diagnostics)
+                    : serialize_runtime_state(project.design,
+                          hierarchy_paths.payload->paths, output,
+                          runtime_diagnostics);
+            },
+            runtime_diagnostics);
     }
     for (const auto* engine : { &payload_diagnostics, &runtime_diagnostics }) {
         for (const auto& diagnostic : engine->diagnostics()) {
             diagnostics.report(diagnostic);
         }
     }
-    if (!compiled_hir || !design_ir || !coverage || !runtime) {
+    if (!compiled_hir || !design_ir || !coverage || !runtime_checksum) {
         return false;
     }
-    payload_phase.emplace("artifact_runtime_checksum");
-    const auto runtime_checksum = support::payload_checksum(*runtime);
-    payload_phase.reset();
     const auto add_payload = [&](
                                  const std::string_view kind,
                                  const std::filesystem::path& path,
@@ -858,7 +867,7 @@ static bool publish_design_artifact_impl(
             support::payload_checksum(bytes) });
     };
     metadata.payloads.push_back(
-        { "runtime", "state/runtime.bin", runtime_checksum });
+        { "runtime", "state/runtime.bin", *runtime_checksum });
     metadata.payloads.push_back({ "compiled-hir",
         "state/compiled-design.fsimhir", std::move(compiled_hir_checksum) });
     metadata.payloads.push_back(
@@ -872,12 +881,13 @@ static bool publish_design_artifact_impl(
     // Each payload's bytes move into the list (an initializer list's
     // elements are const, so inserting from one would copy them all at the
     // artifact's peak).
+    // (The runtime state, metadata.payloads[0], is in the file already.)
     std::vector<library::PortablePayload> payloads;
-    payloads.reserve(7);
-    for (auto* bytes : { &*runtime, &*compiled_hir, &*design_ir, &*coverage,
+    payloads.reserve(6);
+    for (auto* bytes : { &*compiled_hir, &*design_ir, &*coverage,
              &*uvm_state, &*class_specializations,
              &hierarchy_paths.payload->bytes }) {
-        const auto& indexed = metadata.payloads[payloads.size()];
+        const auto& indexed = metadata.payloads[payloads.size() + 1U];
         payloads.push_back({ indexed.artifact, std::move(*bytes),
             indexed.checksum });
     }
@@ -1005,8 +1015,7 @@ static bool publish_design_artifact_impl(
     }
     metadata.design_digest = artifact::compute_design_digest(metadata);
     payload_phase.emplace("artifact_write");
-    return artifact::publish_design(
-        destination, metadata, payloads, diagnostics);
+    return publication->finish(metadata, payloads, diagnostics);
 }
 
 bool publish_design_artifact(

@@ -97,6 +97,10 @@ public:
     // chunk whenever kContainerChunkBytes are buffered.
     [[nodiscard]] bool put_stream(std::string_view name,
         const std::function<bool(std::ostream&)>& produce, std::string& error);
+    // put_stream that also gives the stored entry (size and checksum).
+    [[nodiscard]] bool put_stream(std::string_view name,
+        const std::function<bool(std::ostream&)>& produce, ContainerEntry& stored,
+        std::string& error);
     // Commits, closes and renames the file onto `destination`, replacing
     // an existing file. On POSIX a reader of the old file keeps its version.
     [[nodiscard]] bool publish(std::string& error);

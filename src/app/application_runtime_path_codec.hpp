@@ -52,6 +52,17 @@ inline constexpr std::size_t kMaximumDecodeAllocationBytes
     elaboration::ElaboratedDesign&& design,
     const semantic::HierarchyPathTable* external_paths,
     diagnostic::Engine& diagnostics);
+// The two forms streamed to `output` (the same bytes).
+[[nodiscard]] bool serialize_runtime_design_state(
+    const elaboration::ElaboratedDesign& design,
+    const semantic::HierarchyPathTable* external_paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
+[[nodiscard]] bool serialize_runtime_design_state(
+    elaboration::ElaboratedDesign&& design,
+    const semantic::HierarchyPathTable* external_paths,
+    std::ostream& output,
+    diagnostic::Engine& diagnostics);
 
 /// Streaming counterpart of serialize_runtime_path_state().
 [[nodiscard]] bool serialize_runtime_path_state(

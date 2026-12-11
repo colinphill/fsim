@@ -9,6 +9,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <iosfwd>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -210,5 +213,37 @@ struct DesignMetadata {
     const DesignMetadata& metadata,
     const std::vector<library::PortablePayload>& payloads,
     diagnostic::Engine& diagnostics);
+
+/// A design publication whose large payloads are streamed into the file as
+/// they are encoded, never held whole (C4): begin() checks the destination
+/// and opens the private file, stream() stores one payload and gives its
+/// checksum for the metadata, finish() validates the metadata against the
+/// streamed and the in-memory payloads as publish_design does, writes the
+/// rest and publishes. Nothing is visible at the destination before
+/// finish() succeeds.
+class DesignPublication final {
+public:
+    [[nodiscard]] static std::optional<DesignPublication> begin(
+        const std::filesystem::path& destination,
+        diagnostic::Engine& diagnostics);
+    DesignPublication(DesignPublication&&) noexcept;
+    DesignPublication& operator=(DesignPublication&&) = delete;
+    DesignPublication(const DesignPublication&) = delete;
+    DesignPublication& operator=(const DesignPublication&) = delete;
+    ~DesignPublication();
+
+    [[nodiscard]] std::optional<std::string> stream(
+        const std::filesystem::path& path,
+        const std::function<bool(std::ostream&)>& produce,
+        diagnostic::Engine& diagnostics);
+    [[nodiscard]] bool finish(const DesignMetadata& metadata,
+        const std::vector<library::PortablePayload>& payloads,
+        diagnostic::Engine& diagnostics);
+
+private:
+    struct State;
+    explicit DesignPublication(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
 
 }  // namespace fsim::artifact

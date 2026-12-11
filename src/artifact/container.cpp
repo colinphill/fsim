@@ -344,11 +344,16 @@ public:
         setp(buffer_.data(), buffer_.data() + buffer_.size());
     }
 
-    [[nodiscard]] bool finish()
+    [[nodiscard]] bool finish(ContainerEntry* const stored = nullptr)
     {
-        return failed_ ? false : flush_chunk() && writer_.put_entry({ name_, total_,
-                             support::payload_checksum(checksum_), ordinal_ },
-                             error_);
+        if (failed_ || !flush_chunk())
+            return false;
+        ContainerEntry entry { name_, total_, support::payload_checksum(checksum_), ordinal_ };
+        if (!writer_.put_entry(entry, error_))
+            return false;
+        if (stored != nullptr)
+            *stored = std::move(entry);
+        return true;
     }
 
 protected:
@@ -501,6 +506,14 @@ bool ContainerWriter::put(const std::string_view name, const std::string_view by
 bool ContainerWriter::put_stream(const std::string_view name,
     const std::function<bool(std::ostream&)>& produce, std::string& error)
 {
+    ContainerEntry stored;
+    return put_stream(name, produce, stored, error);
+}
+
+bool ContainerWriter::put_stream(const std::string_view name,
+    const std::function<bool(std::ostream&)>& produce, ContainerEntry& stored,
+    std::string& error)
+{
     ChunkBuffer buffer { *this, name, error };
     std::ostream stream { &buffer };
     if (!produce(stream))
@@ -511,7 +524,7 @@ bool ContainerWriter::put_stream(const std::string_view name,
             error = database_.context() + ": cannot write payload '" + std::string { name } + "'";
         return false;
     }
-    return buffer.finish();
+    return buffer.finish(&stored);
 }
 
 bool ContainerWriter::publish(std::string& error)
