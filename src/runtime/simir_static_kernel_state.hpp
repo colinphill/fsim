@@ -426,7 +426,15 @@ public:
     /// Joins the kernel's own threads (the background lazy compiler): the
     /// side effect of the destructor an exit without teardown performs
     /// first (Interpreter::~Interpreter, support::retain_until_exit).
-    void stop_background_work() noexcept { stop_lazy_compiler(); }
+    void stop_background_work() noexcept
+    {
+        stop_lazy_compiler();
+        // An exit without teardown never runs the destructor's reports.
+        if (!body_touch_probe_.empty()) {
+            report_body_touch();
+            body_touch_probe_.clear();
+        }
+    }
     /// Drops every concurrent assertion block base of the kernel's table (a
     /// restore replaced the monitors; the next tick or outcome pop binds
     /// them again, task #186).
@@ -6566,6 +6574,18 @@ private:
     [[nodiscard]] bool store_slot(
         std::uint32_t slot_index, const PackedLogic4& value);
     std::vector<std::uint64_t> profile_member_runs_;
+    /// FSIM_PROFILE_PHASES (REPLAN C2 measurement): each member's register
+    /// file hash when the kernel is built, with its body bytes, to count at
+    /// teardown the members whose registers never changed (never ran).
+    struct BodyTouchProbe {
+        std::size_t hash { };
+        std::uint64_t bytes { };
+        bool subprogram { };
+        bool compiled { };
+    };
+    std::vector<BodyTouchProbe> body_touch_probe_;
+    [[nodiscard]] std::size_t member_register_hash(std::uint32_t member) const;
+    void report_body_touch() const;
     std::vector<std::string> profile_names_;
     std::size_t compiled_members_ { };
     std::size_t specialized_members_ { };

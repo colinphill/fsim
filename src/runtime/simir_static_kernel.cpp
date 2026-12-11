@@ -429,6 +429,27 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         plan_program_sites();
         stage("native");
     }
+    if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+        body_touch_probe_.resize(members_.size());
+        for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+            auto& probe = body_touch_probe_[index];
+            const auto& member = members_[index];
+            probe.subprogram = member.subprogram != no_slot;
+            probe.compiled = member.compiled.has_value();
+            probe.hash = member_register_hash(index);
+            if (member.compiled) {
+                const auto& body = *member.compiled;
+                const auto of = [](const auto& values) {
+                    return static_cast<std::uint64_t>(values.capacity())
+                        * sizeof(typename std::decay_t<decltype(values)>::value_type);
+                };
+                probe.bytes = of(body.code) + of(body.registers) + of(body.register_widths)
+                    + of(body.wide_registers) + of(body.wide_base) + of(body.wide_constants)
+                    + of(body.live_at_entry) + of(body.tracked) + of(body.u_mode);
+            }
+            probe.bytes += member.operations().capacity() * sizeof(Operation);
+        }
+    }
     bind_sampled_state(std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr
             ? codegen_.get() : nullptr);
     build_schedule_targets();
@@ -2944,10 +2965,52 @@ void Interpreter::Impl::StaticKernel::report_unknown_census() const
     }
 }
 
+std::size_t Interpreter::Impl::StaticKernel::member_register_hash(
+    const std::uint32_t index) const
+{
+    const auto& member = members_[index];
+    std::size_t hash = std::hash<std::string_view> { }(std::string_view {
+        reinterpret_cast<const char*>(member.registers.data()),
+        member.registers.size() * sizeof(PackedLogic4) });
+    if (member.compiled) {
+        const auto& registers = member.compiled->registers;
+        hash ^= std::hash<std::string_view> { }(std::string_view {
+                    reinterpret_cast<const char*>(registers.data()),
+                    registers.size() * sizeof(registers.front()) })
+            * 31U;
+    }
+    return hash;
+}
+
+void Interpreter::Impl::StaticKernel::report_body_touch() const
+{
+    // Members (processes / subprogram programs) whose register files changed
+    // since the kernel was built, and the body + operation bytes of the
+    // others (an estimate: a member that ran may leave its registers as
+    // they were).
+    std::array<std::uint64_t, 4> count { };
+    std::array<std::uint64_t, 4> bytes { };
+    for (std::uint32_t index = 0U;
+         index < body_touch_probe_.size() && index < members_.size(); ++index) {
+        const auto& probe = body_touch_probe_[index];
+        const bool touched = member_register_hash(index) != probe.hash;
+        const auto at = (probe.subprogram ? 2U : 0U) + (touched ? 1U : 0U);
+        ++count[at];
+        bytes[at] += probe.bytes;
+    }
+    std::cerr << "fsim-profile: static-kernel-body-touch processes untouched=" << count[0]
+              << " bytes=" << bytes[0] << " touched=" << count[1] << " bytes=" << bytes[1]
+              << " programs untouched=" << count[2] << " bytes=" << bytes[2]
+              << " touched=" << count[3] << " bytes=" << bytes[3] << '\n';
+}
+
 Interpreter::Impl::StaticKernel::~StaticKernel()
 {
     // Before the template programs its requests point into go.
     stop_lazy_compiler();
+    if (!body_touch_probe_.empty()) {
+        report_body_touch();
+    }
     if (unknown_census_.stride != 0U) {
         report_unknown_census();
     }
