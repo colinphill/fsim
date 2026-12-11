@@ -15,6 +15,7 @@
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/support/teardown.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 #include "application_compiled_source.hpp"
@@ -1296,6 +1297,23 @@ static std::optional<CompilationWorkspace> check_project_pass(
   checked.systemverilog_hir = build_systemverilog_hir(
       checked.parsed,
       checked.semantics);
+  // The HIR builders above read the syntax trees last (no semantic record
+  // points into them): released here, so the link and analysis below reuse
+  // their memory (C4: the uvvm_util compile parses 1.5 MB of source into
+  // ~230 MB of trees, held to the end before).
+  std::vector<frontend::DesignUnit> { }.swap(checked.parsed.units);
+  std::vector<frontend::VerilogUdpDeclaration> { }.swap(
+      checked.parsed.udp_declarations);
+  std::vector<frontend::SystemVerilogClassDeclaration> { }.swap(
+      checked.parsed.systemverilog_classes);
+  std::vector<frontend::SystemVerilogClassMethod> { }.swap(
+      checked.parsed.systemverilog_class_method_definitions);
+  std::vector<frontend::SystemVerilogCovergroupInstanceSyntax> { }.swap(
+      checked.parsed.systemverilog_covergroup_instance_syntax);
+  // The parser threads' pages stay resident to the compile's peak unless
+  // given back now (the allocator's purge delay outlasts a compile; C4:
+  // ~150 MB of the uvvm_util compile's 560 MB).
+  support::release_freed_heap();
   if (diagnostics.has_error()) {
     return std::nullopt;
   }
