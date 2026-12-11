@@ -826,7 +826,7 @@ bool Interpreter::Impl::StaticKernel::split_polymorphic_calls(
             member.stripped_origin[pc] = original[source_of[pc]];
         }
     }
-    member.operations() = std::move(ops);
+    member.replace_operations(std::move(ops));
     member.registers.resize(next_register, PackedLogic4 { });
     if (!member.register_kinds.empty()) {
         member.register_kinds.resize(register_count, ValueKind::logic4);
@@ -1290,7 +1290,7 @@ bool Interpreter::Impl::StaticKernel::expand_family_accesses(
             member.stripped_origin[pc] = original[source_of[pc]];
         }
     }
-    member.operations() = std::move(ops);
+    member.replace_operations(std::move(ops));
     member.piece_continuations.insert(member.piece_continuations.end(),
         new_continuations.begin(), new_continuations.end());
     std::ranges::sort(member.piece_continuations);
@@ -1311,7 +1311,7 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
     const std::uint32_t member_index)
 {
     auto& member = members_[member_index];
-    const auto size = static_cast<std::uint32_t>(member.operations().size());
+    const auto size = static_cast<std::uint32_t>(std::as_const(member).operations().size());
     // A shared program's member specialized on constant arguments
     // (add_program_specializations, REPLAN R7 S7): an activation runs from
     // operation 0 to the ReturnSubprogram, starting with the constants its
@@ -1378,28 +1378,28 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
         }
         member.origin.insert(member.origin.end(), recipe.origin.begin(),
             recipe.origin.end());
-        member.operations().reserve(size + recipe.out.size());
+        member.edit_operations().reserve(size + recipe.out.size());
         for (std::size_t index = 0U; index < recipe.out.size(); ++index) {
             if (recipe.verbatim[index] == 0U) {
-                member.operations().push_back(recipe.out[index]);
+                member.edit_operations().push_back(recipe.out[index]);
                 continue;
             }
-            member.operations().push_back(member.operations()[recipe.origin[index]]);
+            member.edit_operations().push_back(member.edit_operations()[recipe.origin[index]]);
             if (!recipe.renames[index].empty()) {
-                apply_renames(member.operations().back(), recipe.renames[index]);
+                apply_renames(member.edit_operations().back(), recipe.renames[index]);
             }
         }
         if (function_spec != nullptr) {
             // Every activation of a specialized program enters the
             // specialized body: its first operation (the call of the
             // original body) jumps there. (It still starts at operation 0.)
-            member.operations()[0] = Jump { size };
+            member.edit_operations()[0] = Jump { size };
             // The original operations no activation reaches go too (their
             // unknown defaults would keep the copy's code four-state), all
             // but the return the specialized body ends at.
             for (std::uint32_t index = 1U; index < size; ++index) {
                 if (index != stop) {
-                    member.operations()[index] = Jump { stop };
+                    member.edit_operations()[index] = Jump { stop };
                 }
             }
             return true;
@@ -2137,12 +2137,12 @@ void Interpreter::Impl::StaticKernel::pin_member(const std::uint32_t index)
     const auto saved_begin = member.body_begin;
     const auto* const saved_identity = member.body_identity;
     const auto restore = [&] {
-        member.operations() = std::move(saved_operations);
+        member.replace_operations(std::move(saved_operations));
         member.origin = std::move(saved_origin);
         member.body_begin = saved_begin;
         member.body_identity = saved_identity;
     };
-    member.operations().resize(original);
+    member.edit_operations().resize(original);
     member.origin.resize(original);
     member.body_begin = member.prologue_end;
     member.body_identity = nullptr;

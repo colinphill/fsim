@@ -612,6 +612,11 @@ public:
     /// only for instructions that actually reference a remapped value.
     [[nodiscard]] std::vector<std::pair<size_type, Operation>>
     instance_operation_overrides() const;
+    /// The stored operations when this list applies no instance fields or
+    /// overrides (every expanded_ref is the stored operation), else null:
+    /// a reader may share them (copy-on-write: this list copies before it
+    /// writes storage another owner holds).
+    [[nodiscard]] std::shared_ptr<const Storage> plain_storage() const noexcept;
 
     [[nodiscard]] const_iterator begin() const noexcept;
     [[nodiscard]] const_iterator end() const noexcept;

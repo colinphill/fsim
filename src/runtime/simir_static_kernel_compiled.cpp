@@ -418,7 +418,7 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         }
         return false;
     };
-    const auto& operations = member.operations();
+    const auto& operations = std::as_const(member).operations();
     // A kernel array register's static container (its own, or the copy a
     // binding fills, copy_storage) or first bound one: one bound to another
     // as well is rebound at run time (2), as the reference's binding does
@@ -1294,7 +1294,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
         // VHDL shared variable's): such a member stays on the operation
         // tier under verify.
         if (verify_
-            && std::ranges::any_of(members_[index].operations(),
+            && std::ranges::any_of(std::as_const(members_[index]).operations(),
                 [&](const Operation& operation) {
                     const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
                     return invoke != nullptr && subprogram_writes(invoke->callee);
@@ -1345,7 +1345,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 && early_specialized[index] != 0U;
             const auto original_size = early
                 ? early_size[index]
-                : static_cast<std::uint32_t>(member.operations().size());
+                : static_cast<std::uint32_t>(std::as_const(member).operations().size());
             // (A specialized program's member shares its invoking
             // process's id and is specialized here every time.)
             const bool program_copy = member.program_specialization != no_slot;
@@ -1370,7 +1370,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                     // Each restored entry serves one member: move it.
                     member.origin.insert(member.origin.end(),
                         restored->origin.begin(), restored->origin.end());
-                    member.operations().insert(member.operations().end(),
+                    member.edit_operations().insert(member.edit_operations().end(),
                         std::make_move_iterator(restored->operations.begin()),
                         std::make_move_iterator(restored->operations.end()));
                     restored->operations.clear();
@@ -1423,7 +1423,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 && members_[index].contextual_representatives.empty()
                 && restored_bodies[index].process == members_[index].process
                 && restored_bodies[index].operations
-                    == members_[index].operations().size()) {
+                    == std::as_const(members_[index]).operations().size()) {
                 spill_resident_stack(static_cast<std::uint32_t>(index));
                 members_[index].compiled = std::move(restored_bodies[index].body);
                 note_sva_code(index);
@@ -1464,7 +1464,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 BodyWriter writer { recorded_bodies };
                 writer.put(index);
                 writer.put(members_[index].process);
-                writer.put(static_cast<std::uint64_t>(members_[index].operations().size()));
+                writer.put(static_cast<std::uint64_t>(std::as_const(members_[index]).operations().size()));
                 writer.put(members_[index].compiled.has_value());
                 if (members_[index].compiled) {
                     writer.body(*members_[index].compiled);
@@ -1501,7 +1501,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
                               << " kind=" << static_cast<int>(members_[index].kind)
                               << '\n';
                     // Its operations, with the fields packed actuals read.
-                    const auto& listed = members_[index].operations();
+                    const auto& listed = std::as_const(members_[index]).operations();
                     for (std::size_t at = 0U; at < listed.size(); ++at) {
                         std::cerr << "  simir " << at << ' ';
                         visit_operation([&](const auto& op) {
@@ -1547,10 +1547,10 @@ void Interpreter::Impl::StaticKernel::compile_members()
                                   << " off=" << inst.offset << " w=" << inst.width
                                   << " imm=" << inst.imm_a << '/' << inst.imm_b;
                         // The operation it came from (mangled type name).
-                        if (inst.x < members_[index].operations().size()) {
+                        if (inst.x < std::as_const(members_[index]).operations().size()) {
                             std::cerr << " operation=" << visit_operation(
                                 [](const auto& op) { return typeid(op).name(); },
-                                members_[index].operations()[inst.x]);
+                                std::as_const(members_[index]).operations()[inst.x]);
                         }
                         std::cerr << '\n';
                     }
@@ -1651,7 +1651,7 @@ void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t i
             }
         }
     }
-    const auto operations = member.operations().size();
+    const auto operations = std::as_const(member).operations().size();
     const auto registers = member.registers.size();
     const auto origin = member.origin.size();
     member.compiled = compile(index);
@@ -1659,7 +1659,7 @@ void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t i
     // from (no family expansion or call split) and names no per-member
     // table: containers, coverage counters, assertion plans.
     if (key && member.compiled && !templates.contains(*key) && !family_generic_
-        && member.operations().size() == operations && member.registers.size() == registers
+        && std::as_const(member).operations().size() == operations && member.registers.size() == registers
         && member.origin.size() == origin && member.compiled->bound_fields.empty()
         && member.compiled->containers.empty() && member.compiled->coverage_counters.empty()
         && member.compiled->sva_plans.empty()
@@ -2053,9 +2053,9 @@ Interpreter::Impl::StaticKernel::compile(const std::uint32_t member_index)
             return std::nullopt;
         }
         family_generic_ = false;
-        const auto positions = member.operations().size();
+        const auto positions = std::as_const(member).operations().size();
         auto body = compile_once(member_index);
-        if (members_[member_index].operations().size() != positions) {
+        if (std::as_const(members_[member_index]).operations().size() != positions) {
             throw std::invalid_argument(
                 "static kernel contextual program changed its operations");
         }
@@ -2096,7 +2096,7 @@ Interpreter::Impl::StaticKernel::compile(const std::uint32_t member_index)
                       << failure.reason << " member=" << member_index << '\n';
         }
     }
-    member.operations() = std::move(operations);
+    member.replace_operations(std::move(operations));
     member.origin = std::move(origin);
     member.stripped_origin = std::move(stripped_origin);
     member.register_kinds = std::move(kinds);
@@ -2134,7 +2134,7 @@ Interpreter::Impl::StaticKernel::compile_family(const std::uint32_t member_index
         try {
             return compile_once(member_index);
         } catch (...) {
-            member.operations() = std::move(operations);
+            member.replace_operations(std::move(operations));
             member.origin = std::move(origin);
             member.stripped_origin = std::move(stripped_origin);
             member.register_kinds = std::move(kinds);

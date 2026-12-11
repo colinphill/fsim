@@ -1002,10 +1002,21 @@ private:
         /// Per operation, the index in dpi_sites_ of an imported DPI call
         /// (plan_dpi_sites), else no_slot; empty when the member has none.
         std::vector<std::uint32_t> dpi_site_at;
-        [[nodiscard]] std::vector<Operation>& operations()
+        /// A program member whose operations are its program's stored ones
+        /// (no instance fields, nothing left out, no edit yet) reads them
+        /// there (OperationList::plain_storage, REPLAN C2): the first
+        /// mutable access copies them (operations_ then holds them).
+        /// Readers take the const accessor, which never copies.
+        std::shared_ptr<const std::vector<Operation>> operations_shared;
+        /// The operations to edit: a shared program's are copied first.
+        /// Reads take operations(), which never copies.
+        [[nodiscard]] std::vector<Operation>& edit_operations()
         {
             if (operations_source != nullptr) [[unlikely]] {
                 materialize_operations();
+            }
+            if (operations_shared) [[unlikely]] {
+                unshare_operations();
             }
             return operations_;
         }
@@ -1014,9 +1025,30 @@ private:
             if (operations_source != nullptr) [[unlikely]] {
                 materialize_operations();
             }
+            if (operations_shared) [[unlikely]] {
+                return *operations_shared;
+            }
             return operations_;
         }
+        /// The operation count without materializing (operations_source)
+        /// or copying shared operations.
+        [[nodiscard]] std::size_t stored_operation_count() const noexcept
+        {
+            return operations_shared ? operations_shared->size() : operations_.size();
+        }
+        /// Replace the operations (no copy of shared ones first).
+        void replace_operations(std::vector<Operation> operations)
+        {
+            operations_source = nullptr;
+            operations_shared.reset();
+            operations_ = std::move(operations);
+        }
         void materialize_operations() const;
+        void unshare_operations()
+        {
+            operations_.assign(operations_shared->begin(), operations_shared->end());
+            operations_shared.reset();
+        }
         std::vector<PackedLogic4> registers;
         /// Register value kinds (VHDL delta mode; empty means Logic4).
         std::vector<ValueKind> register_kinds;

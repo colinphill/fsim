@@ -733,6 +733,17 @@ bool OperationList::shares_body_with(const OperationList& other) const noexcept
     return storage_ == other.storage_;
 }
 
+std::shared_ptr<const OperationList::Storage> OperationList::plain_storage() const noexcept
+{
+    if (!storage_ || !signal_remap_.empty() || !debug_overrides_.empty()
+        || !assert_overrides_.empty() || !container_object_overrides_.empty()
+        || !operation_overrides().empty() || !coverage_hit_overrides_.empty()
+        || !debug_scope_overrides_.empty()) {
+        return nullptr;
+    }
+    return storage_;
+}
+
 bool OperationList::has_operation_overrides() const noexcept
 {
     return !operation_overrides().empty();

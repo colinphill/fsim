@@ -205,7 +205,8 @@ public:
         } else if constexpr (std::is_same_v<T, CompiledBody>) {
             out_.body(value);
         } else if constexpr (std::is_pointer_v<T> || std::is_same_v<T, NativeUnit>
-            || std::is_same_v<T, std::vector<Operation>>) {
+            || std::is_same_v<T, std::vector<Operation>>
+            || std::is_same_v<T, std::shared_ptr<const std::vector<Operation>>>) {
             // Rebuilt on restore: body identities, native code, operations.
         } else if constexpr (std::is_same_v<T, std::vector<SharedContainerValue>>) {
             // Reference-format registers hold their initial values, which
@@ -306,7 +307,8 @@ public:
         } else if constexpr (std::is_same_v<T, CompiledBody>) {
             return in_.body(value);
         } else if constexpr (std::is_pointer_v<T> || std::is_same_v<T, NativeUnit>
-            || std::is_same_v<T, std::vector<Operation>>) {
+            || std::is_same_v<T, std::vector<Operation>>
+            || std::is_same_v<T, std::shared_ptr<const std::vector<Operation>>>) {
             value = T { };
             return true;
         } else if constexpr (std::is_same_v<T, std::vector<SharedContainerValue>>) {
@@ -854,7 +856,8 @@ bool Interpreter::Impl::StaticKernel::restore_image(
                 break;
             }
             member.operations_source = nullptr;
-            member.operations() = std::move(decoded);
+            member.operations_shared.reset();
+            member.replace_operations(std::move(decoded));
             member.body_identity = found->second->program_identity
                 ? view->operations().body_identity() : nullptr;
             // Its reference-format registers' initial values: a program
@@ -909,12 +912,12 @@ bool Interpreter::Impl::StaticKernel::restore_image(
             member.operations_source = &impl_;
         } else {
             stripped = copy_member_operations(operations, debug_points_,
-                member.operations(), expand_scratch, member.stripped_origin);
+                member.edit_operations(), expand_scratch, member.stripped_origin);
         }
         const auto spec_body_begin = stripped_pc(stripped, member_spec.body_begin);
         const auto spec_body_end = stripped_pc(stripped, member_spec.body_end);
         const auto spec_exit_alt = stripped_pc(stripped, member_spec.exit_alt);
-        const auto operation_count = lazy ? operations.size() : member.operations_.size();
+        const auto operation_count = lazy ? operations.size() : member.stored_operation_count();
         member.body_identity = operations.body_identity();
         if (member.conversion) {
             const auto resolver
@@ -949,7 +952,7 @@ bool Interpreter::Impl::StaticKernel::restore_image(
                 ok = false;
                 break;
             }
-            member.operations() = std::move(inlined->operations);
+            member.replace_operations(std::move(inlined->operations));
         } else if (member.prologue_end != spec_body_begin
             || member.body_end != spec_body_end
             || member.exit_alt != spec_exit_alt) {
@@ -958,7 +961,7 @@ bool Interpreter::Impl::StaticKernel::restore_image(
             break;
         }
         const auto original_size = static_cast<std::uint32_t>(
-            lazy ? operation_count : member.operations_.size());
+            lazy ? operation_count : member.stored_operation_count());
         if (!member.origin.empty()) {
             // As compile_members applies a restored specialization.
             const auto found = specialized.find(member.process);
@@ -973,7 +976,7 @@ bool Interpreter::Impl::StaticKernel::restore_image(
             }
             // Each persisted entry serves one member: move it, as
             // compile_members does (a later refusal specializes afresh).
-            member.operations().insert(member.operations().end(),
+            member.edit_operations().insert(member.edit_operations().end(),
                 std::make_move_iterator(found->second->operations.begin()),
                 std::make_move_iterator(found->second->operations.end()));
             found->second->operations.clear();
@@ -988,7 +991,7 @@ bool Interpreter::Impl::StaticKernel::restore_image(
         // operation (plan_dpi_sites).
         if (!member.dpi_site_at.empty()
             && (member.dpi_site_at.size()
-                    != (lazy ? operation_count : member.operations_.size())
+                    != (lazy ? operation_count : member.stored_operation_count())
                 || std::ranges::any_of(member.dpi_site_at,
                     [&](const std::uint32_t site) {
                         return site != no_slot && site >= dpi_sites_.size();

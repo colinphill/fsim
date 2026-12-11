@@ -2332,7 +2332,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             if (caller == no_slot || from == no_slot || from >= templates.size()) {
                 continue;
             }
-            const auto& operations = members_[caller].operations();
+            const auto& operations = std::as_const(members_[caller]).operations();
             for (const auto& inst : units[unit].body->code) {
                 if (inst.op != KOp::generic || inst.aux != generic_program_call
                     || inst.x >= operations.size()) {

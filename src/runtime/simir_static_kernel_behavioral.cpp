@@ -2253,11 +2253,20 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         invoke.windows = RareVector<std::uint32_t> { };
     };
     const auto note = [&](const std::uint32_t index) {
-        auto& noted = members_[index].operations();
-        for (std::uint32_t at = 0U; at < noted.size(); ++at) {
-            auto* invoke = operation_get_if<InvokeSubprogram>(&noted[at]);
-            if (invoke == nullptr) {
+        // Read through the const accessor (a shared program's member keeps
+        // sharing); an invocation with windows is edited (copy_windows).
+        const auto& read = std::as_const(members_[index]).operations();
+        for (std::uint32_t at = 0U; at < read.size(); ++at) {
+            const auto* found = operation_get_if<InvokeSubprogram>(&read[at]);
+            if (found == nullptr) {
                 continue;
+            }
+            const InvokeSubprogram* invoke = found;
+            InvokeSubprogram* edited = nullptr;
+            if (!found->windows.empty()) {
+                edited = operation_get_if<InvokeSubprogram>(
+                    &members_[index].edit_operations()[at]);
+                invoke = edited;
             }
             if (!invoke->signals.empty() && invoke->callee < count) {
                 sites[invoke->callee].emplace_back(index, at);
@@ -2266,9 +2275,9 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                 throw std::invalid_argument(
                     "static kernel invocation names no subprogram program");
             }
-            if (!invoke->windows.empty()) {
+            if (edited != nullptr) {
                 members_[index].binds_windows = true;
-                copy_windows(*invoke, impl_.subprograms[invoke->callee]->windows);
+                copy_windows(*edited, impl_.subprograms[edited->callee]->windows);
             }
             auto& widths = subprogram_interface_widths_[invoke->callee];
             for (const auto& copy : invoke->copies) {
@@ -2313,12 +2322,18 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         member.vhdl_2019 = calling.vhdl_2019;
         member.partition_key = no_slot;
         const auto& operations = program.operations();
-        const auto stripped = copy_member_operations(operations, debug_points_,
-            member.operations(), scratch, member.stripped_origin);
+        // The program's stored operations, shared until an edit copies them
+        // (REPLAN C2: the copies were a second copy of every program).
+        if (auto plain = operations.plain_storage();
+            plain && (debug_points_ || !has_probe_points(operations))) {
+            member.operations_shared = std::move(plain);
+        } else {
+            static_cast<void>(copy_member_operations(operations, debug_points_,
+                member.edit_operations(), scratch, member.stripped_origin));
+        }
         member.body_begin = 0U;
         member.prologue_end = 0U;
-        member.body_end = static_cast<std::uint32_t>(member.operations().size());
-        static_cast<void>(stripped);
+        member.body_end = static_cast<std::uint32_t>(std::as_const(member).operations().size());
         member.body_identity = operations.body_identity();
         if (!sites[id].empty()) {
             contextual_member(member, sites[id]);
@@ -2362,7 +2377,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                         other[reg] = 1U;
                     }
                 };
-                for (const auto& operation : member.operations()) {
+                for (const auto& operation : std::as_const(member).operations()) {
                     if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
                         if (bind->destination >= binds.size()) {
                             continue;
@@ -2518,7 +2533,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         if (subprogram_members_[id] == no_slot) {
             continue;
         }
-        for (const auto& operation : members_[subprogram_members_[id]].operations()) {
+        for (const auto& operation : std::as_const(members_[subprogram_members_[id]]).operations()) {
             const bool suspends = visit_operation([&](const auto& op) {
                 using T = std::decay_t<decltype(op)>;
                 if constexpr (std::is_same_v<T, InvokeSubprogram>) {
@@ -3152,7 +3167,7 @@ void Interpreter::Impl::StaticKernel::pack_constant_locals(const std::uint32_t m
     if (!enabled || !copy.vhdl || copy.program_specialization >= program_specializations_.size()) {
         return;
     }
-    auto& operations = copy.operations();
+    auto& operations = copy.edit_operations();
     const auto size = static_cast<std::uint32_t>(operations.size());
     const auto kind_of = [&](const RegisterId reg) {
         return reg < copy.register_kinds.size() ? copy.register_kinds[reg] : ValueKind::logic4;
@@ -3425,7 +3440,7 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                                     actuals) {
         spec.copied_in.push_back(value);
         for (const auto* actual : actuals) {
-            auto& caller_operations = members_[actual->caller].operations();
+            auto& caller_operations = members_[actual->caller].edit_operations();
             auto* invoke = operation_get_if<InvokeSubprogram>(
                 &caller_operations[actual->at]);
             if (invoke == nullptr) {
@@ -3592,7 +3607,7 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
         if (first.element_width != 1U || first.width == 0U) {
             return "element_width";
         }
-        auto& operations = copy.operations();
+        auto& operations = copy.edit_operations();
         std::vector<std::uint32_t> uses;
         bool other = false;
         bool index_width = false;
@@ -3732,7 +3747,7 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
             }
             continue;
         }
-        auto& operations = copy.operations();
+        auto& operations = copy.edit_operations();
         std::vector<ContainerRegisterId> formals;
         for (const auto& actual : spec.packed_actuals) {
             if (std::ranges::find(formals, actual.formal) == formals.end()) {
@@ -3923,10 +3938,10 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
     // body for every binding: the operations name a representative actual
     // per slot instead, and compiled code takes each slot's location from
     // the running activation (bind_contextual_fields, bind_activation).
-    auto& operations = member.operations();
+    auto& operations = member.edit_operations();
     const auto signal_count = static_cast<SignalId>(slot_of_signal_.size());
     const auto& first = operation_get<InvokeSubprogram>(
-        members_[sites.front().first].operations()[sites.front().second]);
+        std::as_const(members_[sites.front().first]).operations()[sites.front().second]);
     const auto slots = first.signals.size();
     // The design signals the program names itself.
     std::unordered_set<SignalId> direct;
@@ -3960,7 +3975,7 @@ void Interpreter::Impl::StaticKernel::contextual_member(Member& member,
     std::vector<SignalId> chosen;
     for (const auto& [index, at] : sites) {
         const auto& invoke = operation_get<InvokeSubprogram>(
-            members_[index].operations()[at]);
+            std::as_const(members_[index]).operations()[at]);
         if (invoke.signals.size() != slots) {
             continue;
         }
@@ -4716,8 +4731,8 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     lean_sites_.push_back(std::move(site));
     auto& sites = members_[member_index].lean_site_at;
     if (sites.size() <= pc) {
-        sites.resize(members_[member_index].operations().size() > pc
-                ? members_[member_index].operations().size() : pc + 1U, 0U);
+        const auto count = std::as_const(members_[member_index]).operations().size();
+        sites.resize(count > pc ? count : pc + 1U, 0U);
     }
     sites[pc] = index + 1U;
     return lean_sites_[index];
@@ -10821,7 +10836,7 @@ bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t memb
         // reference operations may consult the running thread) other than
         // library ones (library_generic: output, strings, bit counts; REPLAN
         // C1 B1) runs directly as a VHDL program's does.
-        const auto& member_operations = member.operations();
+        const auto& member_operations = std::as_const(member).operations();
         const char* why = !enabled ? "disabled"
             : member.subprogram == no_slot || !member.compiled ? "kind"
             : !member.vhdl
@@ -10840,7 +10855,7 @@ bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t memb
             : nullptr;
         bool direct = why == nullptr;
         if (direct) {
-            const auto& operations = member.operations();
+            const auto& operations = std::as_const(member).operations();
             for (const auto& inst : member.compiled->code) {
                 if (inst.op == KOp::step || inst.op == KOp::frame_push
                     || inst.op == KOp::frame_pop

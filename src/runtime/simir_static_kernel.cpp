@@ -1516,7 +1516,7 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
             // that does not run them, whose code is then that of a program
             // without them.
             const auto stripped = copy_member_operations(
-                operations, spec.debug_points, member.operations(), scratch,
+                operations, spec.debug_points, member.edit_operations(), scratch,
                 member.stripped_origin);
             if (!stripped.empty()) {
                 member.body_begin = stripped_pc(stripped, member.body_begin);
@@ -1599,7 +1599,7 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                     throw std::invalid_argument(
                         "static kernel member calls cannot be expanded");
                 }
-                member.operations() = std::move(inlined->operations);
+                member.replace_operations(std::move(inlined->operations));
                 member.inlined_calls = true;
                 member.body_begin = inlined->body_begin;
                 member.prologue_end = inlined->body_begin;
@@ -2304,7 +2304,7 @@ void Interpreter::Impl::StaticKernel::plan_dpi_sites()
     // Operation positions are final here: the image restores them, and a
     // call's position is its site's index in the member's table.
     for (auto& member : members_) {
-        const auto& operations = member.operations();
+        const auto& operations = std::as_const(member).operations();
         for (std::size_t pc = 0U; pc < operations.size(); ++pc) {
             const auto* call = operation_get_if<ClassStaticMethodCall>(&operations[pc]);
             if (call == nullptr
@@ -2473,16 +2473,17 @@ void Interpreter::Impl::StaticKernel::build_container_info()
 void Interpreter::Impl::StaticKernel::rewrite_conversion(Member& member,
     const SignalId target, const RegisterId output)
 {
-    const auto write = static_cast<InstructionIndex>(member.operations().size());
-    for (auto& operation : member.operations()) {
+    auto& operations = member.edit_operations();
+    const auto write = static_cast<InstructionIndex>(operations.size());
+    for (auto& operation : operations) {
         if (operation_holds<Halt>(operation)) {
             operation = Operation { Jump { write } };
         }
     }
-    member.operations().emplace_back(WriteUpdate { SignalRef::direct(target), output,
+    operations.emplace_back(WriteUpdate { SignalRef::direct(target), output,
         SignalUpdateDomain::generic });
-    member.operations().emplace_back(WaitSensitivity { });
-    member.operations().emplace_back(Jump { 0U });
+    operations.emplace_back(WaitSensitivity { });
+    operations.emplace_back(Jump { 0U });
     member.body_identity = nullptr;
 }
 
@@ -5796,7 +5797,7 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
                 // (Rewritten before: a 'LAST_VALUE query is a read now.)
                 continue;
             }
-            const auto& operation = member.operations()[at];
+            const auto& operation = std::as_const(member).operations()[at];
             const bool last_value = operation_holds<SignalLastValue>(operation);
             const auto selection = attribute_selection(operation);
             const auto same = [&](const Member::ContextualDerived& entry) {
@@ -5821,8 +5822,11 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
                 member.read_slots[at] = slots + derived;
             }
         }
-        for (auto& operation : member.operations()) {
-            const auto* last = operation_get_if<SignalLastValue>(&operation);
+        // Edited only where a history serves the read (a shared program's
+        // member keeps sharing otherwise).
+        const auto& scanned = std::as_const(member).operations();
+        for (std::size_t at = 0U; at < scanned.size(); ++at) {
+            const auto* last = operation_get_if<SignalLastValue>(&scanned[at]);
             if (last == nullptr) {
                 continue;
             }
@@ -5832,7 +5836,7 @@ void Interpreter::Impl::StaticKernel::rewrite_last_value_reads()
             }
             const ReadSignal read { last->destination,
                 SignalRef::direct(slots_[histories_[index].last_value_slot].signal) };
-            operation = Operation { read };
+            member.edit_operations()[at] = Operation { read };
         }
     }
 }
@@ -10021,7 +10025,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_generic(
     }
     const auto next = visit_operation([&](const auto& op) {
         return step_operation(member_index, pc, op);
-    }, members_[member_index].operations()[pc]);
+    }, std::as_const(members_[member_index]).operations()[pc]);
     if (reference_stores_reported()) [[unlikely]] {
         note_reference_store(member_index, pc);
     }
@@ -10075,7 +10079,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                                                  : ValueKind::logic4;
     };
     {
-        const auto& operation = member.operations()[pc];
+        const auto& operation = std::as_const(member).operations()[pc];
         (void)operation;
         std::uint32_t next = pc + 1U;
         const auto signal_write = [&](const SignalId signal, PackedLogic4 value,
@@ -14841,7 +14845,7 @@ void Interpreter::Impl::StaticKernel::graft_move_loads(const GraftCopy& copy,
     bool waits = false;
     for (const auto load : copy.loads) {
         auto& member = members_[load];
-        for (auto& operation : member.operations()) {
+        for (auto& operation : member.edit_operations()) {
             visit_read_signals(operation, signal_field_rewrite([&](SignalId& signal) {
                 if (signal == copy.net_signal) {
                     signal = copy.copy_signal;
@@ -15413,7 +15417,7 @@ ReplanResult Interpreter::Impl::StaticKernel::graft_net_delay(const NetDelayGraf
         member.exit_alt = drivers[index].wait + 1U;
         member.partition_key = no_slot;
         const auto stripped = copy_member_operations(program.operations(),
-            debug_points_, member.operations(), scratch, member.stripped_origin);
+            debug_points_, member.edit_operations(), scratch, member.stripped_origin);
         if (!stripped.empty()) {
             member.body_end = stripped_pc(stripped, member.body_end);
             member.exit_alt = stripped_pc(stripped, member.exit_alt);
@@ -15657,14 +15661,14 @@ ReplanResult Interpreter::Impl::StaticKernel::split_gate_delay(
     std::vector<Operation> saved = member.operations();
     const auto* const saved_identity = member.body_identity;
     for (const auto& change : changes) {
-        member.operations()[change.pc] = change.operation;
+        member.edit_operations()[change.pc] = change.operation;
     }
     member.body_identity = nullptr;
     std::optional<CompiledBody> compiled;
     try {
         compiled = compile(found);
     } catch (...) {
-        member.operations() = std::move(saved);
+        member.replace_operations(std::move(saved));
         member.body_identity = saved_identity;
         return refuse("the gate's driver does not compile with a delayed write");
     }

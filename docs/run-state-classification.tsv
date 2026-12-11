@@ -1294,6 +1294,7 @@ kernel.member	exit_alt	D	static member structure from the artifact
 kernel.member	level	D	static member structure from the artifact
 kernel.member	operations_	D	static member structure from the artifact
 kernel.member	operations_source	D	static member structure from the artifact
+kernel.member	operations_shared	D	static member structure from the artifact (the program's stored operations until an edit copies them)
 kernel.member	inlined_calls	D	static member structure from the artifact
 kernel.member	dpi_site_at	D	static member structure from the artifact
 kernel.member	registers	P	member dynamic state (S5)
