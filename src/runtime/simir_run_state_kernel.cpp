@@ -472,7 +472,9 @@ void Kernel::run_state_io(RunStateArchive& ar)
         }
         const auto object = reference_objects_[index];
         if (held == 0U) {
-            *references_[index] = impl_.get_container_object(object).initial_value;
+            // (A new value: a register may still share the one held.)
+            references_[index] = std::make_shared<ContainerValue>(
+                impl_.get_container_object(object).initial_value);
             continue;
         }
         if (!(value.type == references_[index]->type)) {
@@ -480,6 +482,11 @@ void Kernel::run_state_io(RunStateArchive& ar)
             return;
         }
         references_[index] = std::make_shared<ContainerValue>(std::move(value));
+    }
+    // The views and holders noted before name values the restore replaced.
+    if (ar.loading()) {
+        object_views_.clear();
+        view_holders_.clear();
     }
     // The slot values are the section kernel.values (restore_value_section).
     FSIM_RS_CUSTOM("kernel.impl", arena_);

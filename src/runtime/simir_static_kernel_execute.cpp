@@ -1673,9 +1673,15 @@ bool Interpreter::Impl::StaticKernel::writes_object_in_place(
     // too (the lowering keeps one per frame and writes them back before
     // every call and reads them again after it and at entry,
     // flush/reload_hir_vhdl_protected_caches: a view's earlier value is
-    // never read). The value may be held only by the object and views of
-    // it (note_object_view). The write back then changes nothing
-    // (WriteContainerObject).
+    // never read). The value is edited in place only when every holder is
+    // known: the object, this register and the views note_object_view listed
+    // that hold this very value. Any other holder (a local copy, a result
+    // register, a saved or parked frame, a pending write, a verify snapshot)
+    // leaves the use count above that sum, so the edit copies. (Fable C3
+    // audit S1: with today's lowering such holders are never read after the
+    // edit, so this count is a guard, not a rule the fixtures can observe;
+    // inline-ops-protected-views pins the values other holders keep.) The
+    // write back then changes nothing (WriteContainerObject).
     // (FSIM_PROFILE_KERNEL: why an edit of a shared value copies it.)
     const auto copies = [&](const char* why) {
         if (profile_) {
@@ -1708,9 +1714,8 @@ bool Interpreter::Impl::StaticKernel::writes_object_in_place(
     if (references_[shared] != storage) {
         return copies("register holds another value");
     }
-    // The holders: the object, this register and the views noted that
-    // still hold the value (a noted register holding the object's value is
-    // a view of it).
+    // The holders: the object, this register and the noted views (entries
+    // whose register was a view when noted) that still hold the value.
     long holders = 2L;
     if (storage.use_count() > holders && shared < view_holders_.size()) {
         for (const auto& entry : view_holders_[shared]) {

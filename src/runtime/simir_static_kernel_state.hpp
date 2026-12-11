@@ -2508,9 +2508,9 @@ private:
     std::optional<bool> shaped_element_read_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
-    /// The in-place element read and write of execute_generic_kind<
-    /// ContainerRead / ContainerWrite> on a fixed array in a reference-format
-    /// register; nullopt when the instruction takes the generic bridge.
+    /// The in-place query of execute_generic_kind<VhdlShaped> on a value in
+    /// a reference-format register; nullopt when the instruction takes the
+    /// generic bridge.
     std::optional<bool> shaped_query_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const VhdlShaped& op, bool two_state_code);
@@ -2524,14 +2524,17 @@ private:
         const ReadContainerObject& op);
     std::optional<bool> object_write_in_place(std::uint32_t member_index,
         const WriteContainerObject& op);
+    /// The in-place element read and write of execute_generic_kind<
+    /// ContainerRead / ContainerWrite> on a fixed array in a reference-format
+    /// register; nullopt when the instruction takes the generic bridge.
     std::optional<bool> container_read_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const ContainerRead& op, bool two_state_code);
-    [[nodiscard]] bool out_copy_moves(const Member& callee,
-        const InvokeSubprogram& operation, std::size_t index) const;
     std::optional<bool> container_write_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const ContainerWrite& op);
+    [[nodiscard]] bool out_copy_moves(const Member& callee,
+        const InvokeSubprogram& operation, std::size_t index) const;
     /// The ordinal of the element a known index selects in a fixed dense
     /// array (as execute_container_operation's), from the index register's
     /// compiled word; nullopt for an unknown, nine-valued or out-of-range

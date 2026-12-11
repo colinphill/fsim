@@ -1444,6 +1444,18 @@ target_include_directories(
 fsim_add_foreign_conformance_test(
   dpi-scope-export dpi foreign_dpi_scope_export.sv
   foreign_dpi_scope_export.expected "" fsim_foreign_dpi_scope_export_plugin 1)
+# A context import called from a module function shared by the instances of
+# one specialization sees the calling instance (IEEE 1800-2023 35.5.3).
+add_library(fsim_foreign_dpi_module_function_scope_plugin SHARED
+  foreign_dpi_module_function_scope_plugin.c)
+fsim_configure_library(fsim_foreign_dpi_module_function_scope_plugin)
+target_link_libraries(fsim_foreign_dpi_module_function_scope_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_dpi_module_function_scope_plugin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  dpi-module-function-scope dpi foreign_dpi_module_function_scope.sv
+  foreign_dpi_module_function_scope.expected ""
+  fsim_foreign_dpi_module_function_scope_plugin)
 # DPI export dispatch by scope (IEEE 1800-2023 35.5.3, 35.7): exports of
 # other instances and of a package after svSetScope; a scope without the
 # export ends the simulation with an error.

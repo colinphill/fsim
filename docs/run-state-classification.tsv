@@ -997,8 +997,8 @@ kernel.impl	verify_live_registers_	D	FSIM_KERNEL_VERIFY: a function of the membe
 kernel.impl	verify_roles_	D	FSIM_KERNEL_VERIFY: a function of the member's compiled body (rebuilt when its code changes)
 kernel.impl	verify_arena_pool_	W	FSIM_KERNEL_VERIFY: reusable arena copy buffers, borrowed and given back within a verified activation
 kernel.impl	verify_operation_live_	D	FSIM_KERNEL_VERIFY: a function of the member's operations
-kernel.impl	object_views_	D	derived from the members' operations on first use (writes_object_in_place); not saved
-kernel.impl	view_holders_	D	rebuilt as views read and write back shared-value objects (note_object_view); a restored run starts empty (edits copy until views read again); not saved
+kernel.impl	object_views_	D	derived from the members' operations on first use (writes_object_in_place); its noted field (the object a view was last noted for) is a cache of note_object_view, cleared with the table when a run state is restored; not saved
+kernel.impl	view_holders_	D	rebuilt as views read and write back shared-value objects (note_object_view); cleared when a run state is restored (edits copy until views read again); not saved
 kernel.impl	verify_objects_	W	FSIM_KERNEL_VERIFY: set by the replay's object scope guard (verify_thread_activation) and cleared when it ends
 kernel.impl	shadow_	W	FSIM_KERNEL_VERIFY: set before a thread activation and cleared after it (run_behavioral_compiled)
 kernel.impl	verify_mirror_ahead_	W	FSIM_KERNEL_VERIFY: mirrors ahead of the host until its next commit; a save waits for pending updates, and restore_value_section clears it

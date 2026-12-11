@@ -3600,6 +3600,9 @@ tests/fixtures/foreign/foreign_dpi_generate_header.sv
 tests/fixtures/foreign/foreign_dpi_header.expected
 tests/fixtures/foreign/foreign_dpi_header.expected.license
 tests/fixtures/foreign/foreign_dpi_header.sv
+tests/fixtures/foreign/foreign_dpi_module_function_scope.expected
+tests/fixtures/foreign/foreign_dpi_module_function_scope.expected.license
+tests/fixtures/foreign/foreign_dpi_module_function_scope.sv
 tests/fixtures/foreign/foreign_dpi_package_typedefs.expected
 tests/fixtures/foreign/foreign_dpi_package_typedefs.expected.license
 tests/fixtures/foreign/foreign_dpi_package_typedefs.sv
@@ -5803,6 +5806,7 @@ tests/runtime/foreign_dpi_disable_plugin.c
 tests/runtime/foreign_dpi_export_order_plugin.c
 tests/runtime/foreign_dpi_export_same_name_plugin.c
 tests/runtime/foreign_dpi_generate_export_plugin.c
+tests/runtime/foreign_dpi_module_function_scope_plugin.c
 tests/runtime/foreign_dpi_package_typedefs_plugin.c
 tests/runtime/foreign_dpi_reset_plugin.c
 tests/runtime/foreign_dpi_scalars_plugin.c

@@ -5,8 +5,9 @@
 // one naming more of the instance (a static local's storage, a port
 // through another function) stays the instance's own
 // (IEEE 1800-2023 13.4, 13.4.2, 23.8). Three instances: a and b
-// one specialization, c another. The expected values are Vivado xsim
-// 2025.2.1's.
+// one specialization, c another. A function that triggers the module's
+// named event triggers its own instance's (Fable C3 audit S6: hits=2 in
+// each instance). The expected values are Vivado xsim 2025.2.1's.
 module mfs_leaf #(parameter logic [7:0] MASK = 8'h0f) (
   input logic [7:0] v,
   input logic [7:0] k,
@@ -29,6 +30,13 @@ module mfs_leaf #(parameter logic [7:0] MASK = 8'h0f) (
     count = count + 1;
     return count;
   endfunction
+  event ev;
+  int hits = 0;
+  function automatic logic [7:0] fire(input logic [7:0] a);
+    -> ev;
+    return a;
+  endfunction
+  always @(ev) hits = hits + 1;
   always_comb o = masked(v);
   always_comb n = nested(v);
   initial begin : show
@@ -36,7 +44,11 @@ module mfs_leaf #(parameter logic [7:0] MASK = 8'h0f) (
     #2;
     first = bump();
     second = bump();
-    $display("inl mfs %m o=%h n=%h bump=%0d,%0d", o, n, first, second);
+    void'(fire(v));
+    #1;
+    void'(fire(v));
+    #1;
+    $display("inl mfs %m o=%h n=%h bump=%0d,%0d hits=%0d", o, n, first, second, hits);
   end
 endmodule
 

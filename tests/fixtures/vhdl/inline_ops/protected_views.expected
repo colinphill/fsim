@@ -7,3 +7,13 @@ views replaced b0=6 b1=10 bsum=46
 views heap sum=309
 views after wait a7=3 heap sum=309
 views p2 a7=4
+views local before=40 after=42
+views snapshot before=50 after=52
+views returned v0=42 c0=43
+views copied c1=54 d1=53 d0=43
+views inout c0=86 c1=108 c2=7
+views recursion c3=320 c4=69
+views members 5,7,zbcdz,110 c5=2
+views side c6=17 c7=8
+views deep d0=176 c0=86
+views deallocate d heap=113 c heap=0

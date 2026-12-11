@@ -827,6 +827,96 @@ end architecture;
     static_cast<void>(finished->run(20'000'000));
     assert(value_of(*finished, "run_state_shared_wait.acc") == 10111213U);
   }
+  // A protected object's variables (an array and an access-type heap) held
+  // by the kernel as shared values (REPLAN C3a, Fable C3 audit S4): saved
+  // between method calls at 7 ns and 13 ns, restored, and both runs end
+  // alike. acc = total * 1000 + heap total: 16030 at 7 ns, 25100 at 13 ns,
+  // 31150 at the end (nvc 1.23.1 and Vivado xsim 2025.2.1).
+  const auto protected_source = directory.path / "run_state_protected.vhd";
+  {
+    std::ofstream output(protected_source, std::ios::binary);
+    output << R"(
+package run_state_store_pkg is
+  type int_arr is array (0 to 3) of integer;
+  type store_t is protected
+    procedure bump(i : natural; by : integer);
+    impure function total return integer;
+    procedure push(v : integer);
+    impure function heap_total return integer;
+  end protected store_t;
+end package;
+package body run_state_store_pkg is
+  type store_t is protected body
+    type node;
+    type node_ptr is access node;
+    type node is record
+      value : integer;
+      next_node : node_ptr;
+    end record;
+    variable arr : int_arr := (1, 2, 3, 4);
+    variable head : node_ptr := null;
+    procedure bump(i : natural; by : integer) is
+    begin
+      arr(i) := arr(i) + by;
+    end procedure;
+    impure function total return integer is
+      variable t : integer := 0;
+    begin
+      for k in arr'range loop
+        t := t + arr(k);
+      end loop;
+      return t;
+    end function;
+    procedure push(v : integer) is
+    begin
+      head := new node'(v, head);
+    end procedure;
+    impure function heap_total return integer is
+      variable p : node_ptr := head;
+      variable t : integer := 0;
+    begin
+      while p /= null loop
+        t := t + p.value;
+        p := p.next_node;
+      end loop;
+      return t;
+    end function;
+  end protected body store_t;
+end package body;
+
+use work.run_state_store_pkg.all;
+entity run_state_protected is
+end entity;
+
+architecture rtl of run_state_protected is
+  shared variable store : store_t;
+  signal acc : integer := 0;
+begin
+  process
+  begin
+    for k in 0 to 5 loop
+      store.bump(k mod 4, k + 1);
+      store.push(k * 10);
+      acc <= store.total * 1000 + store.heap_total;
+      wait for 3 ns;
+    end loop;
+    wait;
+  end process;
+end architecture;
+)";
+  }
+  const auto protected_config = make_config(directory.path, protected_source,
+      fsim::project::Language::vhdl, "vhdl:work.run_state_protected(rtl)");
+  for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+           fsim::app::SimulationEngine::v4 }) {
+    round_trip(protected_config, engine, "run_state_protected.acc",
+        7'000'000, 20'000'000, 16030);
+    round_trip(protected_config, engine, "run_state_protected.acc",
+        13'000'000, 20'000'000, 25100);
+    auto finished = make_simulation(protected_config, engine);
+    static_cast<void>(finished->run(20'000'000));
+    assert(value_of(*finished, "run_state_protected.acc") == 31150U);
+  }
   // unverified: add_host_driver on process 0 of this design (the process that
   // drives count) and save_state after run(7) at a save point.
   for (const auto engine : { fsim::app::SimulationEngine::interpreter,
