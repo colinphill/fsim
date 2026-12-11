@@ -24629,9 +24629,25 @@ private:
     /// Everything the function emitted for a template depends on.
     [[nodiscard]] std::string template_key(const StaticKernelTemplate& code) const
     {
+        // The key text is hashed in pieces: past 1 MiB the text so far is
+        // replaced by its hash, which the rest follows (C2: one cr_fc
+        // template's key text held 22 MB at the run's peak). A template under
+        // 1 MiB of text hashes as one piece.
+        constexpr std::size_t piece = std::size_t { 1 } << 20U;
         std::string text;
+        const auto fold = [&] {
+            const auto folded = llvm::xxh3_128bits(llvm::ArrayRef {
+                reinterpret_cast<const std::uint8_t*>(text.data()), text.size() });
+            text.clear();
+            text.append("x3-folded");
+            text.append(reinterpret_cast<const char*>(&folded.high64), sizeof(folded.high64));
+            text.append(reinterpret_cast<const char*>(&folded.low64), sizeof(folded.low64));
+        };
         const auto append = [&](const auto& value) {
             text.append(reinterpret_cast<const char*>(&value), sizeof(value));
+            if (text.size() >= piece) {
+                fold();
+            }
         };
         const auto append_all = [&](const auto& values) {
             append(values.size());
@@ -24640,9 +24656,9 @@ private:
             }
         };
         const auto& body = *code.body;
-        text.reserve(64U + body.code.size() * sizeof(KInst)
+        text.reserve(std::min(piece + 64U, 64U + body.code.size() * sizeof(KInst)
             + body.register_widths.size() * sizeof(std::uint32_t)
-            + body.resume_entries.size() * sizeof(std::uint32_t));
+            + body.resume_entries.size() * sizeof(std::uint32_t)));
         append(identity_hash_.high64);
         append(identity_hash_.low64);
         append(code.tier);

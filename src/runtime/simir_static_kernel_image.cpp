@@ -548,6 +548,27 @@ bool Interpreter::Impl::StaticKernel::record_image(
         note_image("record", "out_of_scope", 0U);
         return false;
     }
+    // The refusals that depend on the members come first, before any field
+    // is written (C2: a refused cr_fc image serialized 16 MB of member bodies
+    // on every run before refusing).
+    if (!impl_.subprograms.empty()) {
+        for (const auto& member : members_) {
+            const bool invokes = member.subprogram != no_slot
+                || std::ranges::any_of(member.operations(), [](const Operation& operation) {
+                       return operation_holds<InvokeSubprogram>(operation);
+                   });
+            if (!invokes) {
+                continue;
+            }
+            const auto view = image_program_view(impl_, member);
+            const auto* identity = view ? view->operations().body_identity() : nullptr;
+            if (!view || member.process == spec.host
+                || (member.body_identity != nullptr && member.body_identity != identity)) {
+                note_image("record", "whole_operations", 0U);
+                return false;
+            }
+        }
+    }
     const auto digest = image_spec_digest(spec);
     ImageWriter writer { out };
     writer.write(std::string { image_magic });
