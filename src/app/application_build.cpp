@@ -3,6 +3,7 @@
 #include "application_systemc_bridge.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "application_internal.hpp"
+#include "fsim/support/teardown.hpp"
 #include "fsim/artifact/object.hpp"
 #include "application_workspace_internal.hpp"
 #include "application_vpi_foreign.hpp"
@@ -1252,6 +1253,9 @@ std::optional<BuiltProject> application_detail::build_workspace_objects(
         return load_workspace_objects(objects, diagnostics, true,
             config.base_directory, mapped ? &config : nullptr);
     }();
+    // The decoded objects are linked into one design and freed: their pages
+    // go back before elaboration grows the design (C4).
+    support::release_freed_heap();
     return build_checked_project(config, std::move(workspace),
         systemc_plugins, diagnostics);
 }

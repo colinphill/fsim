@@ -606,6 +606,9 @@ static bool publish_design_artifact_impl(
 {
     application_detail::ScopedPhaseProfile phase { "design_artifact_publish" };
     const support::ParallelJobsScope jobs { config.build.jobs };
+    // Elaboration's freed working state goes back before the payloads are
+    // encoded beside the design, the elaboration's peak (C4).
+    support::release_freed_heap();
     auto compiled_design = consumable_project != nullptr
         ? semantic::CompiledDesign {
               std::move(consumable_project->semantics),

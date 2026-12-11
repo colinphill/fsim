@@ -1420,6 +1420,92 @@ void append_records(ModelRecords& destination, ModelRecords source)
     append(destination.process_identities, source.process_identities);
 }
 
+template <typename T>
+void reserve_total(std::vector<T>& destination, const std::size_t total)
+{
+    if (total > destination.size()) {
+        destination.reserve(total);
+    }
+}
+
+// The size of every linked vector once all inputs are appended.
+void reserve_linked(ModelRecords& records, CompiledDesign& output,
+    const std::span<const CompiledDesign> inputs)
+{
+    std::array<std::size_t, 13> model { };
+    std::array<std::size_t, 11> systemverilog { };
+    std::array<std::size_t, 8> vhdl { };
+    for (const auto& input : inputs) {
+        const auto& m = input.semantics;
+        std::size_t at = 0;
+        for (const auto size : { m.source_files().size(),
+                 m.expansions().size(), m.source_spans().size(),
+                 m.origins().size(), m.scopes().size(), m.units().size(),
+                 m.types().size(), m.values().size(), m.instances().size(),
+                 m.declarations().size(), m.expression_identities().size(),
+                 m.statement_identities().size(),
+                 m.process_identities().size() }) {
+            model[at++] += size;
+        }
+        const auto& s = input.systemverilog_hir;
+        at = 0;
+        for (const auto size : { s.units().size(), s.declarations().size(),
+                 s.types().size(), s.expressions().size(),
+                 s.statements().size(), s.processes().size(),
+                 s.classes().size(), s.instances().size(), s.udps().size(),
+                 s.dpi_declarations().size(),
+                 s.covergroup_instances().size() }) {
+            systemverilog[at++] += size;
+        }
+        const auto& v = input.vhdl_hir;
+        at = 0;
+        for (const auto size : { v.units().size(), v.declarations().size(),
+                 v.types().size(), v.overload_sets().size(),
+                 v.expressions().size(), v.statements().size(),
+                 v.processes().size(), v.instances().size() }) {
+            vhdl[at++] += size;
+        }
+    }
+    // records and output hold the first input already; inputs are the rest.
+    reserve_total(records.source_files, records.source_files.size() + model[0]);
+    reserve_total(records.expansions, records.expansions.size() + model[1]);
+    reserve_total(records.source_spans, records.source_spans.size() + model[2]);
+    reserve_total(records.origins, records.origins.size() + model[3]);
+    reserve_total(records.scopes, records.scopes.size() + model[4]);
+    reserve_total(records.units, records.units.size() + model[5]);
+    reserve_total(records.types, records.types.size() + model[6]);
+    reserve_total(records.values, records.values.size() + model[7]);
+    reserve_total(records.instances, records.instances.size() + model[8]);
+    reserve_total(records.declarations, records.declarations.size() + model[9]);
+    reserve_total(records.expression_identities,
+        records.expression_identities.size() + model[10]);
+    reserve_total(records.statement_identities,
+        records.statement_identities.size() + model[11]);
+    reserve_total(records.process_identities,
+        records.process_identities.size() + model[12]);
+    auto& s = output.systemverilog_hir;
+    reserve_total(s.mutable_units(), s.units().size() + systemverilog[0]);
+    reserve_total(s.mutable_declarations(), s.declarations().size() + systemverilog[1]);
+    reserve_total(s.mutable_types(), s.types().size() + systemverilog[2]);
+    reserve_total(s.mutable_expressions(), s.expressions().size() + systemverilog[3]);
+    reserve_total(s.mutable_statements(), s.statements().size() + systemverilog[4]);
+    reserve_total(s.mutable_processes(), s.processes().size() + systemverilog[5]);
+    reserve_total(s.mutable_classes(), s.classes().size() + systemverilog[6]);
+    reserve_total(s.mutable_instances(), s.instances().size() + systemverilog[7]);
+    reserve_total(s.mutable_udps(), s.udps().size() + systemverilog[8]);
+    reserve_total(s.mutable_dpi_declarations(), s.dpi_declarations().size() + systemverilog[9]);
+    reserve_total(s.mutable_covergroup_instances(), s.covergroup_instances().size() + systemverilog[10]);
+    auto& v = output.vhdl_hir;
+    reserve_total(v.mutable_units(), v.units().size() + vhdl[0]);
+    reserve_total(v.mutable_declarations(), v.declarations().size() + vhdl[1]);
+    reserve_total(v.mutable_types(), v.types().size() + vhdl[2]);
+    reserve_total(v.mutable_overload_sets(), v.overload_sets().size() + vhdl[3]);
+    reserve_total(v.mutable_expressions(), v.expressions().size() + vhdl[4]);
+    reserve_total(v.mutable_statements(), v.statements().size() + vhdl[5]);
+    reserve_total(v.mutable_processes(), v.processes().size() + vhdl[6]);
+    reserve_total(v.mutable_instances(), v.instances().size() + vhdl[7]);
+}
+
 void append_hir(sv::Hir& destination, sv::Hir source)
 {
     append(destination.mutable_units(), source.mutable_units());
@@ -5431,9 +5517,6 @@ CompiledLinkResult link_compiled_designs(
         inputs = std::move(sorted);
     }
     CompiledDesign output = std::move(inputs.front());
-    auto records = output.semantics.records();
-    LinkedSourceIndex source_index;
-    index_linked_sources(records, source_index);
     UnitDefinitions units;
     UnitDigests digests;
     std::set<std::string> classes;
@@ -5443,6 +5526,15 @@ CompiledLinkResult link_compiled_designs(
             output, units, digests, classes, udps, collision)) {
         return { std::nullopt, std::move(collision) };
     }
+    // The output's records move out of its model (rebuilt from them below)
+    // instead of being copied, and the linked vectors are sized once for
+    // all inputs (an upper bound: identical unit copies are left out), not
+    // regrown per input (C4).
+    auto records = std::move(output.semantics).take_records();
+    reserve_linked(records, output,
+        std::span<const CompiledDesign> { inputs }.subspan(1));
+    LinkedSourceIndex source_index;
+    index_linked_sources(records, source_index);
     for (std::size_t index = 1; index < inputs.size(); ++index) {
         auto input = std::move(inputs[index]);
         if (const auto copies = identical_unit_copies(input, units, digests);
@@ -5463,11 +5555,11 @@ CompiledLinkResult link_compiled_designs(
             }
             input = std::move(*projected.design);
         }
-        auto input_records = input.semantics.records();
         if (!register_definitions(
                 input, units, digests, classes, udps, collision)) {
             return { std::nullopt, std::move(collision) };
         }
+        auto input_records = std::move(input.semantics).take_records();
         if (!relocation_fits(records, input_records)) {
             return { std::nullopt,
                 "compiled-HIR ID relocation exceeds the 32-bit ID space" };
