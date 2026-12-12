@@ -683,8 +683,6 @@ std::optional<BuiltProject> build_checked_project(
         verilog_unit_compatibility_profiles.insert_or_assign(
             identity, unit.compatibility_profile);
     }
-    auto systemverilog_coverage = make_systemverilog_coverage_state(
-        checked->systemverilog_hir, checked->semantics);
     select_delay_alternatives(*checked, config.run.delay_mode);
     if (!normalize_delays(
             *checked, resolution, diagnostics)) {
@@ -1120,6 +1118,12 @@ std::optional<BuiltProject> build_checked_project(
             }
         }
     }
+    // One covergroup instance per occurrence of the unit declaring the
+    // variable (IEEE 1800-2023 19.4), as elaboration found them.
+    auto systemverilog_coverage_with_occurrences
+        = make_systemverilog_coverage_state(checked->systemverilog_hir,
+            checked->semantics,
+            elaborated.design->systemverilog_covergroup_occurrences());
     auto result = BuiltProject {
         std::move(*elaborated.design),
         std::move(design_ir),
@@ -1146,7 +1150,7 @@ std::optional<BuiltProject> build_checked_project(
         std::move(checked->objects),
         std::move(checked->systemverilog_uvm_provenance), { },
         std::move(checked->compiled_systemverilog_class_specializations),
-        std::move(systemverilog_coverage), std::nullopt, { },
+        std::move(systemverilog_coverage_with_occurrences), std::nullopt, { },
         std::move(verilog_unit_revisions),
         std::move(verilog_unit_compatibility_profiles), { }, { }
     };

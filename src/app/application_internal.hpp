@@ -429,10 +429,15 @@ void synchronize_systemverilog_covergroup_runtime_state(
     const frontend::SystemVerilogCovergroupInstance& source,
     semantic::Model& semantics);
 
+/// The coverage state a design starts with. A compiled covergroup instance
+/// that `occurrences` copies is replaced by its copies, one per occurrence
+/// of its module, interface or program (IEEE 1800-2023 19.4).
 [[nodiscard]] runtime::SystemVerilogCoverageState
 make_systemverilog_coverage_state(
     const semantic::sv::Hir& hir,
-    const semantic::Model& semantics);
+    const semantic::Model& semantics,
+    std::span<const elaboration::SystemVerilogCovergroupOccurrence>
+        occurrences = { });
 
 /// The instance options `state` holds for the covergroup instance whose
 /// runtime identity is `identity`; none for an instance it does not have.

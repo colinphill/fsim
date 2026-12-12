@@ -1734,6 +1734,36 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     // packed simulation signals. Their declaration and mutable state
     // remain owned by the compiled HIR coverage handoff.
     if (is_covergroup_object(declaration)) {
+        // Each occurrence of a module, interface or program has its own
+        // instance of the variable (IEEE 1800-2023 19.4), named by its
+        // hierarchical name (19.7); the lowerer names the same one
+        // (Lowerer::hir_covergroup_instance_identity).
+        if (unit.kind == semantic::sv::UnitKind::module
+            || unit.kind == semantic::sv::UnitKind::interface
+            || unit.kind == semantic::sv::UnitKind::program) {
+            for (const auto& instance :
+                compiled_->systemverilog_hir.covergroup_instances()) {
+                if (instance.class_member_template
+                    || instance.owner_identity != coverage_owner
+                    || instance.name != declaration.name
+                    || instance.source != declaration.source
+                    || !instance.runtime_identity.starts_with(
+                        coverage_owner + ".")) {
+                    continue;
+                }
+                const auto suffix = std::string_view { instance.runtime_identity }
+                                        .substr(coverage_owner.size());
+                auto& occurrences = design_.systemverilog_covergroup_occurrences_;
+                auto runtime_identity = path + std::string { suffix };
+                if (std::ranges::find(occurrences, runtime_identity,
+                        &SystemVerilogCovergroupOccurrence::runtime_identity)
+                    == occurrences.end()) {
+                    occurrences.push_back({ instance.runtime_identity,
+                        std::move(runtime_identity),
+                        path + "." + instance.name });
+                }
+            }
+        }
         return true;
     }
     // A variable's initializer that is not a constant runs as its

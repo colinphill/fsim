@@ -10337,6 +10337,13 @@ private:
     // The instance whose code is being lowered: the callee's instance while
     // a task or function of another instance (`a.t()`) is lowered inline.
     [[nodiscard]] std::string hir_instance_path() const;
+    // The covergroup instance a coverage operation of this occurrence
+    // names: a covergroup variable of a module, interface or program is one
+    // instance per occurrence (IEEE 1800-2023 19.4), `<instance path>.var@
+    // spec` (HierarchyBuilder records the same); any other identity (a
+    // covergroup type, a class member's, a package's) is unchanged.
+    [[nodiscard]] std::string hir_covergroup_instance_identity(
+        const std::string& identity) const;
     mutable bool hierarchical_reference_used_ { };
     mutable bool hierarchical_signal_reference_used_ { };
     // The state a template store decides by (hierarchical references used

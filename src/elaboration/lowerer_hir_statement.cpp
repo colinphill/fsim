@@ -26523,7 +26523,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     == support::ExpressionMarker::sv_coverage_control_start;
                 process_.operations.emplace_back(HostRequest {
                     CoverageControlRequest { start,
-                        input.task_marker_argument },
+                        hir_covergroup_instance_identity(
+                            input.task_marker_argument) },
                     { },
                     false,
                 });
@@ -26606,7 +26607,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     scalar_kinds.push_back(scalar_kind);
                 }
                 process_.operations.emplace_back(CoverageSample {
-                    input.task_marker_argument,
+                    hir_covergroup_instance_identity(input.task_marker_argument),
                     std::move(actuals),
                     std::move(widths),
                     std::move(signed_actuals),
@@ -30535,6 +30536,38 @@ std::string Lowerer::hir_instance_path() const
         return hierarchy_;
     }
     return receiver.path_from(hierarchy_);
+}
+
+std::string Lowerer::hir_covergroup_instance_identity(
+    const std::string& identity) const
+{
+    if (specialized_hir_unit_ == nullptr || identity.empty()) {
+        return identity;
+    }
+    const auto& design = specialized_hir_unit_->design();
+    const auto unit = design.find_unit(specialized_hir_unit_->unit());
+    if (!unit || unit->systemverilog == nullptr
+        || (unit->systemverilog->kind != semantic::sv::UnitKind::module
+            && unit->systemverilog->kind != semantic::sv::UnitKind::interface
+            && unit->systemverilog->kind != semantic::sv::UnitKind::program)) {
+        return identity;
+    }
+    const auto owner
+        = unit->systemverilog->library + "." + unit->systemverilog->name;
+    if (!identity.starts_with(owner + ".")) {
+        return identity;
+    }
+    const auto& instances = design.systemverilog_hir.covergroup_instances();
+    const bool module_instance = std::ranges::any_of(instances,
+        [&](const semantic::sv::CovergroupInstance& instance) {
+            return !instance.class_member_template
+                && instance.owner_identity == owner
+                && instance.runtime_identity == identity;
+        });
+    if (!module_instance) {
+        return identity;
+    }
+    return hir_instance_path() + identity.substr(owner.size());
 }
 
 std::string Lowerer::hir_scope_hierarchy() const

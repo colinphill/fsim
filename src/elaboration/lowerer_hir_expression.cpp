@@ -10350,7 +10350,8 @@ std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option(
         || *option > static_cast<std::int64_t>(support::last_coverage_option)) {
         return std::nullopt;
     }
-    return HirCoverageOption { identity, static_cast<std::uint32_t>(*item),
+    return HirCoverageOption { hir_covergroup_instance_identity(identity),
+        static_cast<std::uint32_t>(*item),
         static_cast<support::CoverageOption>(*option) };
 }
 
@@ -10473,7 +10474,8 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_coverage_call(
             destination,
             instance ? CoverageQueryKind::covergroup_instance
                      : CoverageQueryKind::covergroup_type,
-            source.marker_argument,
+            instance ? hir_covergroup_instance_identity(source.marker_argument)
+                     : source.marker_argument,
             static_cast<std::uint32_t>(*item),
         });
         return expected_width != 0U && expected_width != 64U

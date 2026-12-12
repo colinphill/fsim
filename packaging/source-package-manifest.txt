@@ -3072,6 +3072,7 @@ tests/fixtures/compliance/sv_constraint_handle_array_member_select.sv
 tests/fixtures/compliance/sv_constraint_shadowed_members.sv
 tests/fixtures/compliance/sv_container_declaration_initializers.sv
 tests/fixtures/compliance/sv_copies_and_constructors.sv
+tests/fixtures/compliance/sv_covergroup_instance_per_occurrence.sv
 tests/fixtures/compliance/sv_covergroup_instance_weight.sv
 tests/fixtures/compliance/sv_covergroup_item_coverage.sv
 tests/fixtures/compliance/sv_covergroup_option_function_value.sv
@@ -3120,6 +3121,7 @@ tests/fixtures/compliance/sv_generate_interfaces_and_upward_names.sv
 tests/fixtures/compliance/sv_generate_references.sv
 tests/fixtures/compliance/sv_generated_scope_callable_batch58_20261013.sv
 tests/fixtures/compliance/sv_hierarchical_calls.sv
+tests/fixtures/compliance/sv_hierarchical_real_generate_element.sv
 tests/fixtures/compliance/sv_hierarchical_references.sv
 tests/fixtures/compliance/sv_hierarchy_format_shared_instances.sv
 tests/fixtures/compliance/sv_instance_validation_specialized.sv

@@ -660,14 +660,6 @@ Simulation::Impl::build_run_lookup() const
                 declaration.canonical_identity, &declaration);
         }
     }
-    {
-        std::size_t position { };
-        for (const auto& instance :
-            built.systemverilog_hir.covergroup_instances()) {
-            maps->covergroup_instance_positions.try_emplace(
-                instance.runtime_identity, position++);
-        }
-    }
     for (const auto& type : built.systemverilog_hir.types())
         maps->types_by_name[type.name].push_back(&type);
     for (const auto& specialization :
@@ -775,17 +767,6 @@ Simulation::Impl::hir_covergroup_declaration(
     const auto found = declarations.find(identity);
     const auto* const result
         = found == declarations.end() ? nullptr : found->second;
-    return result;
-}
-
-semantic::sv::CovergroupInstance* Simulation::Impl::hir_covergroup_instance(
-    const std::string_view identity)
-{
-    const auto& positions = run_lookup().covergroup_instance_positions;
-    const auto found = positions.find(identity);
-    auto* const result = found == positions.end()
-        ? nullptr
-        : &built.systemverilog_hir.mutable_covergroup_instances()[found->second];
     return result;
 }
 

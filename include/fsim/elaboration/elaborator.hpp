@@ -1040,6 +1040,18 @@ struct ContainerObjectInfo {
     std::vector<runtime::simir::ContainerDimension> vhdl_value_dimensions { };
 };
 
+/// One occurrence's instance of a covergroup variable a module, interface
+/// or program declares (IEEE 1800-2023 19.4): each occurrence of the unit
+/// has its own, named by its hierarchical name (19.7 option.name).
+struct SystemVerilogCovergroupOccurrence {
+    // The compiled HIR instance it copies (`library.unit.var@spec`).
+    std::string template_identity;
+    // `<occurrence path>.var@spec`.
+    std::string runtime_identity;
+    // `<occurrence path>.var`.
+    std::string hierarchical_name;
+};
+
 using VhdlProtectedObjectId = std::uint32_t;
 
 struct VhdlProtectedMemberInfo {
@@ -2363,6 +2375,11 @@ public:
     container_aggregate_signal_aliases() const noexcept;
     [[nodiscard]] const std::vector<VhdlProtectedObjectInfo>&
     vhdl_protected_objects() const noexcept;
+    [[nodiscard]] const std::vector<SystemVerilogCovergroupOccurrence>&
+    systemverilog_covergroup_occurrences() const noexcept
+    {
+        return systemverilog_covergroup_occurrences_;
+    }
     /// For a run with a VPI or PLI library: turn the delayed writes of every
     /// primitive driver (VerilogPrimitiveInfo::drivers) into slotted
     /// WriteDelayed operations, so vpi_put_delays and acc_replace_delays can
@@ -2653,6 +2670,10 @@ private:
     std::vector<runtime::simir::ContainerAggregateSignalAlias>
         container_aggregate_signal_aliases_;
     std::vector<VhdlProtectedObjectInfo> vhdl_protected_object_info_;
+    // Built with the hierarchy and taken into the coverage state before
+    // the design is saved; never part of a snapshot.
+    std::vector<SystemVerilogCovergroupOccurrence>
+        systemverilog_covergroup_occurrences_;
     mutable std::vector<runtime::simir::Process> processes_;
     // Original sink programs captured while populating a fused interpreter.
     mutable std::vector<runtime::simir::Process> fused_sink_originals_;

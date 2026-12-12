@@ -1062,12 +1062,9 @@ struct Simulation::Impl {
         std::map<std::pair<std::string_view, std::string_view>,
             const semantic::sv::Unit*> units_by_library_name;
         // The first covergroup declaration of each canonical identity (unit
-        // declarations, then class declarations) and the table position of
-        // the first covergroup instance of each runtime identity.
+        // declarations, then class declarations).
         std::unordered_map<std::string_view,
             const semantic::sv::CovergroupDeclaration*> covergroup_declarations;
-        std::unordered_map<std::string_view, std::size_t>
-            covergroup_instance_positions;
         // The UVM helpers' view of the class specializations.
         UvmSpecializationIndex uvm;
         VpiUnitIdentityIndex vpi_units;
@@ -1112,8 +1109,6 @@ struct Simulation::Impl {
                     == right.uvm_package_variable_paths
                 && left.units_by_library_name == right.units_by_library_name
                 && left.covergroup_declarations == right.covergroup_declarations
-                && left.covergroup_instance_positions
-                    == right.covergroup_instance_positions
                 && left.constraints_by_identity == right.constraints_by_identity
                 && left.types_by_name == right.types_by_name
                 && left.specialization_by_identity
@@ -1154,12 +1149,10 @@ struct Simulation::Impl {
         std::string_view runtime_identity);
     [[nodiscard]] frontend::SystemVerilogCovergroupInstanceOptions*
     coverage_options(std::string_view runtime_identity);
-    // The HIR covergroup declaration / instance with this identity, or null
-    // (the instance for writing: its table is mutated through the Hir).
+    // The HIR covergroup declaration with this identity, or null. Instances
+    // are the coverage state's (coverage_instance).
     [[nodiscard]] const semantic::sv::CovergroupDeclaration*
     hir_covergroup_declaration(std::string_view identity) const;
-    [[nodiscard]] semantic::sv::CovergroupInstance*
-    hir_covergroup_instance(std::string_view identity);
     mutable std::shared_ptr<const RunLookupMaps> run_lookup_maps;
 
     // The classes of loop-generate iterations a loaded design names: rebuilt

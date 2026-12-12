@@ -645,7 +645,9 @@ public:
 
 runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
     const semantic::sv::Hir& hir,
-    const semantic::Model& semantics)
+    const semantic::Model& semantics,
+    const std::span<const elaboration::SystemVerilogCovergroupOccurrence>
+        occurrences)
 {
     runtime::SystemVerilogCoverageState state;
     const auto inventory = systemverilog_coverage_hir_inventory(hir);
@@ -659,15 +661,40 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
                 project_systemverilog_covergroup_declaration(
                     *declaration, semantics)) });
     }
-    state.instances.assign(
-        inventory.instances.begin(), inventory.instances.end());
-    std::ranges::sort(
-        state.instances, { },
-        &semantic::sv::CovergroupInstance::runtime_identity);
+    // Each instance, and the name its options start with (19.7): an
+    // occurrence's copy is named by its hierarchical name.
+    std::vector<std::pair<semantic::sv::CovergroupInstance, std::string>>
+        named;
+    named.reserve(inventory.instances.size() + occurrences.size());
+    for (const auto& instance : inventory.instances) {
+        bool copied = false;
+        for (const auto& occurrence : occurrences) {
+            if (instance.class_member_template
+                || occurrence.template_identity != instance.runtime_identity) {
+                continue;
+            }
+            copied = true;
+            auto copy = instance;
+            copy.runtime_identity = occurrence.runtime_identity;
+            named.emplace_back(std::move(copy), occurrence.hierarchical_name);
+        }
+        if (!copied) {
+            named.emplace_back(
+                instance, instance.owner_identity + "." + instance.name);
+        }
+    }
+    std::ranges::sort(named, { }, [](const auto& entry) -> const std::string& {
+        return entry.first.runtime_identity;
+    });
+    state.instances.reserve(named.size());
+    for (const auto& entry : named) {
+        state.instances.push_back(entry.first);
+    }
     // Each instance starts with its definition's constant options (IEEE
     // 1800-2023 19.7); its construction makes the others.
     state.options.reserve(state.instances.size());
-    for (const auto& instance : state.instances) {
+    for (std::size_t index { }; index < state.instances.size(); ++index) {
+        const auto& instance = state.instances[index];
         runtime::SystemVerilogCovergroupOptionState options;
         options.runtime_identity = instance.runtime_identity;
         const auto* const found_declaration
@@ -677,7 +704,7 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
             options.options = frontend::systemverilog_covergroup_initial_options(
                 project_systemverilog_covergroup_declaration(
                     *declaration, semantics),
-                instance.owner_identity + "." + instance.name);
+                named[index].second);
         }
         state.options.push_back(std::move(options));
     }
@@ -746,7 +773,37 @@ bool restore_systemverilog_coverage_state(
     const semantic::Model& semantics,
     std::string& error)
 {
-    auto restored = make_systemverilog_coverage_state(hir, semantics);
+    // The occurrences the saved state has copies for: a copy keeps its
+    // compiled instance's owner, name and specialization, and its identity
+    // ends as the compiled one's does after the owner.
+    std::vector<elaboration::SystemVerilogCovergroupOccurrence> occurrences;
+    for (const auto& saved : source.instances) {
+        for (const auto& compiled : hir.covergroup_instances()) {
+            if (compiled.class_member_template
+                || compiled.runtime_identity == saved.runtime_identity
+                || compiled.owner_identity != saved.owner_identity
+                || compiled.name != saved.name
+                || compiled.specialization_identity
+                    != saved.specialization_identity
+                || compiled.declaration_identity
+                    != saved.declaration_identity
+                || !compiled.runtime_identity.starts_with(
+                    compiled.owner_identity + ".")) {
+                continue;
+            }
+            const auto suffix = std::string_view { compiled.runtime_identity }
+                                    .substr(compiled.owner_identity.size());
+            if (saved.runtime_identity.size() > suffix.size()
+                && saved.runtime_identity.ends_with(suffix)) {
+                const auto path = saved.runtime_identity.substr(
+                    0U, saved.runtime_identity.size() - suffix.size());
+                occurrences.push_back({ compiled.runtime_identity,
+                    saved.runtime_identity, path + "." + compiled.name });
+            }
+        }
+    }
+    auto restored = make_systemverilog_coverage_state(
+        hir, semantics, occurrences);
     std::set<std::string, std::less<>> source_declarations;
     for (const auto& declaration : source.declarations) {
         if (declaration.canonical_identity.empty()

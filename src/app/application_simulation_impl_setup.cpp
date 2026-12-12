@@ -2075,7 +2075,10 @@ Simulation::Impl::Impl(
             const runtime::simir::CoverageSampleTrigger trigger,
             const runtime::SimulationTick time, const std::uint64_t delta) {
             auto& coverage = built.systemverilog_coverage;
-            auto* const hir_instance = hir_covergroup_instance(identity);
+            // The instance of the design's coverage state: one per
+            // occurrence of a module's covergroup variable (IEEE 1800-2023
+            // 19.4), which the compiled HIR lists once.
+            const auto* const hir_instance = coverage_instance(identity);
             if (hir_instance == nullptr) {
                 throw std::out_of_range {
                     "SystemVerilog covergroup instance '"
@@ -3513,7 +3516,7 @@ void Simulation::Impl::run_host_request(
             event.arguments, event.time, event.delta);
     } else if (const auto* const coverage_control
         = std::get_if<CoverageControlRequest>(&request)) {
-        if (hir_covergroup_instance(coverage_control->identity) == nullptr) {
+        if (coverage_instance(coverage_control->identity) == nullptr) {
             throw std::runtime_error {
                 "covergroup control references unavailable instance '"
                 + coverage_control->identity + "'"
