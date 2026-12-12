@@ -545,7 +545,9 @@ public:
     /// entry it discarded and rebuilds (FSIM-CACHE-0002).
     [[nodiscard]] const std::vector<diagnostic::Diagnostic>&
     setup_diagnostics() const noexcept;
-    [[nodiscard]] const semantic::vhdl::Hir& vhdl_hir() const noexcept;
+    // Decodes a trusted load's VHDL HIR on first use: DesignArtifactChanged
+    // when the design file changed since the load (built_project.hpp).
+    [[nodiscard]] const semantic::vhdl::Hir& vhdl_hir() const;
     [[nodiscard]] const semantic::sv::Hir& systemverilog_hir() const noexcept;
     [[nodiscard]] const semantic::Model& semantics() const noexcept;
     [[nodiscard]] const std::vector<MappedLibraryProvenance>&

@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -970,9 +971,10 @@ end architecture;
 
     {
         // A trusted load (the simulate load) leaves the VHDL HIR undecoded
-        // and keeps its serialized state (REPLAN C2): the design file can be
-        // replaced before the HIR is first used without changing what the
-        // loaded design sees.
+        // and keeps none of its serialized state (REPLAN C2, owner 12-12
+        // Q-C4-9): its first use reads the design file again. A design file
+        // replaced before then is reported (elaborate again), and the HIR is
+        // decoded once the file is back.
         fsim::diagnostic::Engine trusted_diagnostics;
         std::optional<fsim::app::BuiltProject> trusted;
         {
@@ -983,17 +985,36 @@ end architecture;
         assert(trusted->vhdl_hir.pending());
         const auto kept = directory.path / "vhdl-psl-kept.fsimdesign";
         std::filesystem::copy_file(design, kept);
+        const auto has_psl = [&] {
+            return std::ranges::any_of(
+                trusted->vhdl_hir.get().units(), [](const auto& unit) {
+                    return !unit.psl_directives.empty();
+                });
+        };
         {
             std::ofstream replaced { design, std::ios::binary | std::ios::trunc };
             replaced << "not a design";
         }
-        assert(std::ranges::any_of(
-            trusted->vhdl_hir.get().units(), [](const auto& unit) {
-                return !unit.psl_directives.empty();
-            }));
-        assert(!trusted->vhdl_hir.pending());
+        bool reported = false;
+        try {
+            (void)has_psl();
+        } catch (const fsim::app::DesignArtifactChanged& changed) {
+            reported = std::string_view { changed.what() }.find("elaborate")
+                != std::string_view::npos;
+        }
+        assert(reported);
+        assert(trusted->vhdl_hir.pending());
         std::filesystem::remove(design);
+        reported = false;
+        try {
+            (void)has_psl();
+        } catch (const fsim::app::DesignArtifactChanged&) {
+            reported = true;
+        }
+        assert(reported && trusted->vhdl_hir.pending());
         std::filesystem::rename(kept, design);
+        assert(has_psl());
+        assert(!trusted->vhdl_hir.pending());
     }
 
     const auto relocated_object = directory.path / "relocated-vhdl-psl.fsimobj";

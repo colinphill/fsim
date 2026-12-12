@@ -431,7 +431,7 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
     return std::pair { *time_unit, *time_precision };
 }
 
-const semantic::vhdl::Hir& Simulation::vhdl_hir() const noexcept
+const semantic::vhdl::Hir& Simulation::vhdl_hir() const
 {
     return impl_->built.vhdl_hir.get();
 }

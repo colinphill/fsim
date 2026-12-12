@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -189,10 +190,19 @@ struct VerilogScopeProvenance {
 /// reads none of it: the DesignIR's VhdlRunFacts answer what every run
 /// asks); everything else holds it decoded. get() decodes at most once, from
 /// any thread.
+/// The design file a trusted load decodes its VHDL HIR from on first use
+/// (LazyVhdlHir) is missing or no longer holds the payload the load verified
+/// (owner 12-12, Q-C4-9): the design must be elaborated again.
+class DesignArtifactChanged : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class LazyVhdlHir {
 public:
-    /// Decodes the HIR; called once, on first use. It does not return on
-    /// failure (the payload's checksum was verified when the design loaded).
+    /// Decodes the HIR; called once, on first use. It throws
+    /// DesignArtifactChanged when its design file changed since the load (a
+    /// later get() tries again); other failures do not return.
     using Loader = std::function<semantic::vhdl::Hir()>;
 
     LazyVhdlHir() : state_(std::make_unique<State>()) { }

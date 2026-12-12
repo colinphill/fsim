@@ -1072,55 +1072,6 @@ bool publish_design_artifact(
         config, project, destination, diagnostics, &project);
 }
 
-namespace {
-
-// A trusted load's undecoded VHDL HIR state, kept out of the run's memory
-// (C4): written to an anonymous temporary file (std::tmpfile, removed when
-// closed, independent of the design file), else held in memory.
-class SpilledVhdlHirState {
-public:
-    [[nodiscard]] static std::shared_ptr<const SpilledVhdlHirState> make(
-        const std::string_view state)
-    {
-        auto result = std::make_shared<SpilledVhdlHirState>();
-        result->size_ = state.size();
-        if (std::FILE* const file = std::tmpfile()) {
-            result->file_.reset(file);
-            if (std::fwrite(state.data(), 1U, state.size(), file) == state.size()
-                && std::fflush(file) == 0) {
-                return result;
-            }
-            result->file_.reset();
-        }
-        result->memory_.assign(state);
-        return result;
-    }
-
-    /// The state's bytes, or nothing if the file cannot be read back.
-    [[nodiscard]] std::optional<std::string> read() const
-    {
-        if (!file_) {
-            return memory_;
-        }
-        std::string bytes(size_, '\0');
-        if (std::fseek(file_.get(), 0L, SEEK_SET) != 0
-            || std::fread(bytes.data(), 1U, size_, file_.get()) != size_) {
-            return std::nullopt;
-        }
-        return bytes;
-    }
-
-private:
-    struct Close {
-        void operator()(std::FILE* const file) const noexcept { std::fclose(file); }
-    };
-    std::unique_ptr<std::FILE, Close> file_;
-    std::string memory_;
-    std::size_t size_ { };
-};
-
-} // namespace
-
 std::optional<BuiltProject> load_design_artifact(
     const std::filesystem::path& directory,
     diagnostic::Engine& diagnostics)
@@ -1246,25 +1197,19 @@ std::optional<BuiltProject> load_design_artifact(
         diagnostics, kCompiledHirDecodeBudgetBytes);
     // A trusted load leaves the VHDL HIR undecoded until something asks for
     // it (REPLAN C2: an ordinary run reads none of it; the DesignIR's
-    // VhdlRunFacts answer what every run asks). It keeps the HIR's
-    // serialized state (cr_fc: 41 MB, against 144 MB decoded), never the
-    // design file, so the run does not depend on the file staying the same.
+    // VhdlRunFacts answer what every run asks). It keeps none of the HIR's
+    // serialized state (cr_fc: 41 MB): the first use reads the payload from
+    // the design file again, verified against the checksum this load
+    // verified (owner 12-12, Q-C4-9); a design file that changed since is
+    // DesignArtifactChanged.
     const bool defer_vhdl_hir
         = elaboration::detail::TrustedArtifactLoad::active()
-        && !elaboration::detail::TrustedArtifactLoad::verify_requested();
-    // The state goes to a private anonymous temporary file (C4 run memory,
-    // Q-C4-6 b: cr_fc 41 MB out of the run's heap) and is read back only if
-    // something asks for the HIR; where no such file can be made it stays
-    // in memory.
-    std::shared_ptr<const SpilledVhdlHirState> vhdl_hir_state;
-    if (compiled_hir_bytes && defer_vhdl_hir) {
-        if (const auto state = compiled_hir_bundle_vhdl_state(*compiled_hir_bytes)) {
-            vhdl_hir_state = SpilledVhdlHirState::make(*state);
-        }
-    }
+        && !elaboration::detail::TrustedArtifactLoad::verify_requested()
+        && compiled_hir_bytes
+        && compiled_hir_bundle_vhdl_state(*compiled_hir_bytes).has_value();
     auto compiled_hir = !compiled_hir_bytes
         ? std::optional<semantic::CompiledDesign> { }
-        : vhdl_hir_state
+        : defer_vhdl_hir
         ? deserialize_compiled_hir_bundle_without_vhdl(*compiled_hir_bytes,
               support::path_to_utf8(compiled_hir_index->artifact),
               diagnostics)
@@ -1279,32 +1224,48 @@ std::optional<BuiltProject> load_design_artifact(
     if (compiled_hir) {
         semantics.emplace(std::move(compiled_hir->semantics));
         constraint_hir.emplace(std::move(compiled_hir->systemverilog_hir));
-        if (!vhdl_hir_state) {
+        if (!defer_vhdl_hir) {
             vhdl_hir.emplace(std::move(compiled_hir->vhdl_hir));
         } else {
+            std::error_code absolute_error;
+            auto design_path = std::filesystem::absolute(directory, absolute_error);
+            if (absolute_error) {
+                design_path = directory;
+            }
             vhdl_hir.emplace(LazyVhdlHir::deferred(
-                [state = std::move(vhdl_hir_state),
-                    source = support::path_to_utf8(compiled_hir_index->artifact)] {
+                [design_path = std::move(design_path),
+                    artifact = compiled_hir_index->artifact,
+                    checksum = std::string { compiled_hir_index->checksum }] {
                     application_detail::ScopedPhaseProfile decode_phase {
                         "vhdl_hir_decode"
                     };
+                    const auto source = support::path_to_utf8(artifact);
                     diagnostic::Engine engine;
-                    const auto bytes = state->read();
-                    auto hir = bytes
-                        ? deserialize_trusted_vhdl_hir_state(*bytes, source, engine)
+                    auto reopened = artifact::open_design(design_path, engine);
+                    auto bytes = reopened
+                        ? read_design_payload(*reopened, artifact, checksum,
+                              engine, kCompiledHirDecodeBudgetBytes)
                         : std::nullopt;
-                    if (!bytes) {
-                        // The private temporary file the state was written
-                        // to at load (SpilledVhdlHirState) cannot be read.
-                        std::fprintf(stderr,
-                            "fsim: fatal: the design's VHDL HIR state cannot "
-                            "be read back from its temporary file\n");
-                        std::fflush(stderr);
-                        std::abort();
+                    const auto state = bytes
+                        ? compiled_hir_bundle_vhdl_state(*bytes)
+                        : std::nullopt;
+                    if (!state) {
+                        std::string detail;
+                        for (const auto& item : engine.diagnostics()) {
+                            detail += "; " + item.code + ": " + item.message;
+                        }
+                        throw DesignArtifactChanged { "the design "
+                            + support::path_to_utf8(design_path)
+                            + " changed or is missing since it was loaded "
+                              "(its VHDL HIR cannot be read again): elaborate "
+                              "the design again"
+                            + detail };
                     }
+                    auto hir = deserialize_trusted_vhdl_hir_state(
+                        *state, source, engine);
                     if (!hir) {
-                        // The state passed the payload checksum when the
-                        // design loaded: a decoder defect.
+                        // The payload matches the checksum the load
+                        // verified: a decoder defect.
                         std::fprintf(stderr,
                             "fsim: fatal: the design's VHDL HIR state cannot "
                             "be decoded\n");
