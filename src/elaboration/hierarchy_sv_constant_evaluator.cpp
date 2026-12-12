@@ -4638,6 +4638,15 @@ private:
     {
         if (record.referenced_name
             && record.referenced_name->selected) {
+            // A constant names a size (`W'(v)`), not a type (IEEE 1800-2023
+            // 6.24.1): the caller's size cast takes it.
+            const auto view = specialization_.find_declaration(
+                *record.referenced_name->selected);
+            if (view && view->systemverilog != nullptr
+                && semantic::sv::is_size_constant_declaration(
+                    *view->systemverilog)) {
+                return std::nullopt;
+            }
             if (const auto type = declaration_type(
                     *record.referenced_name->selected)) {
                 return type;

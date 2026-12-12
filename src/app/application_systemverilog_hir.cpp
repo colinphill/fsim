@@ -853,6 +853,22 @@ namespace systemverilog_hir_detail {
                 }
             }
         }
+        // A cast to a named type or a constant (`T'(e)`, `W'(e)`, IEEE
+        // 1800-2023 6.24.1) names it, as in procedural code
+        // (application_systemverilog_executable_hir.cpp): a parameter
+        // actual's size cast is a size cast too.
+        if (input.kind == frontend::ExpressionKind::Call
+            && input.marker == support::ExpressionMarker::sv_cast
+            && input.systemverilog_cast_target
+                == support::SystemVerilogCastTarget::named) {
+            std::vector<sv::ScopeComponent> components;
+            for (const auto& component : input.name_components) {
+                components.push_back({ component.name,
+                    support::systemverilog_symbol(component.name) });
+            }
+            output.referenced_name = name(input.marker_argument, input.span,
+                scope, input.systemverilog_source_order, std::move(components));
+        }
         // The constant selects of a dotted name's components (`a[1]` in
         // `u.a[1].m`, IEEE 1800-2023 23.6; gate BE H6).
         if (output.hierarchical

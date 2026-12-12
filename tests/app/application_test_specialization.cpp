@@ -1169,6 +1169,50 @@ assert(expression_sized_cast_capture.final_values.at(
            *expression_sized_cast_output)
     == "111");
 
+// A size cast whose size is a constant, in a parameter override actual
+// (`#(.L(W'(N)))`, IEEE 1800-2023 6.24.1, 23.10): the cast names W as it
+// does in procedural code.
+const auto parameter_actual_sized_cast_source =
+    directory / "parameter-actual-sized-cast.sv";
+{
+  std::ofstream output(parameter_actual_sized_cast_source);
+  output << "module parameter_actual_sized_cast_child\n"
+            "    #(parameter logic [7:0] L = 0)(output logic [7:0] value_out);\n"
+            "  assign value_out = L;\n"
+            "endmodule\n"
+            "module parameter_actual_sized_cast(output logic [7:0] value_out);\n"
+            "  localparam integer W = 4;\n"
+            "  localparam integer N = 25;\n"
+            "  parameter_actual_sized_cast_child #(.L(W'(N))) child\n"
+            "      (.value_out(value_out));\n"
+            "endmodule\n";
+  assert(output.good());
+}
+const auto parameter_actual_sized_cast_config = numeric_sized_cast_config(
+    parameter_actual_sized_cast_source, "parameter_actual_sized_cast");
+fsim::diagnostic::Engine parameter_actual_sized_cast_diagnostics;
+auto parameter_actual_sized_cast_project = fsim::app::build_project(
+    parameter_actual_sized_cast_config, parameter_actual_sized_cast_diagnostics);
+if (!parameter_actual_sized_cast_project) {
+  fsim::diagnostic::print_text(
+      std::cerr, parameter_actual_sized_cast_diagnostics);
+}
+assert(parameter_actual_sized_cast_project);
+assert(!parameter_actual_sized_cast_diagnostics.has_error());
+const auto parameter_actual_sized_cast_output =
+    parameter_actual_sized_cast_project->design.find_signal(
+        "parameter_actual_sized_cast.value_out");
+assert(parameter_actual_sized_cast_output);
+const auto parameter_actual_sized_cast_capture = capture_simulation(
+    std::move(*parameter_actual_sized_cast_project),
+    fsim::app::SimulationEngine::interpreter);
+// The integer 25 cast to 4 bits keeps its sign (6.24.1): 4'sb1001, -7,
+// which the 8-bit parameter holds sign-extended (Vivado xsim 2025.2.1
+// agrees).
+assert(parameter_actual_sized_cast_capture.final_values.at(
+           *parameter_actual_sized_cast_output)
+    == "11111001");
+
 const auto expect_expression_sized_cast_rejection =
     [&](const std::string_view top_name,
         const std::string_view cast_size,
