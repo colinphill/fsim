@@ -3,6 +3,7 @@
 
 #include "fsim/runtime/simir.hpp"
 #include "fsim/support/atomic_shared_ptr.hpp"
+#include "fsim/support/rare_vector.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -50,13 +51,11 @@ struct ProcessProgramTemplate {
 
 /// Dynamic/instance-owned half of a SimIR Process. This intentionally excludes
 /// the potentially large, identical register/debug/type/profile vectors above.
-struct ProcessInstanceProgram {
-    ProcessId id { };
-    std::string name;
-    std::vector<Sensitivity> static_sensitivity;
-    OperationList operations;
-    std::vector<Process::DriverRegion> driver_regions;
-    DriveStrength drive_strength;
+/// The fields of a process instance few processes set (switches, gate
+/// drivers, startup-writable sets, the debug view of static locals): held
+/// out of line, so a process without them keeps none (Q-C4-7 s1; ~200 B of
+/// each of ~52,000 SystemVerilog rs_thru_tb processes).
+struct ProcessInstanceRare {
     std::optional<SignalId> switch_source;
     std::optional<SignalId> switch_target;
     std::optional<SignalId> switch_control;
@@ -66,6 +65,30 @@ struct ProcessInstanceProgram {
     bool switch_active_high { true };
     bool switch_bidirectional { };
     bool switch_resistive { };
+    std::uint32_t gate_driver_output { };
+    std::string gate_driver_instance;
+    std::uint64_t startup_order { };
+    std::uint32_t startup_package_owner_id { };
+    std::vector<std::uint32_t> startup_writable_package_owner_ids;
+    std::vector<StringObjectId> startup_writable_string_object_ids;
+    std::vector<ContainerObjectId> startup_writable_container_object_ids;
+    /// The static variables of the process's blocks, which are this
+    /// instance's signals (IEEE 1800-2023 6.21).
+    std::vector<DebugStaticLocal> debug_static_locals;
+
+    /// Every field has its default value.
+    [[nodiscard]] bool empty() const noexcept;
+};
+
+struct ProcessInstanceProgram {
+    ProcessId id { };
+    std::string name;
+    std::vector<Sensitivity> static_sensitivity;
+    OperationList operations;
+    std::vector<Process::DriverRegion> driver_regions;
+    /// Absent while every rare field has its default (rare_fields()).
+    support::RareOptional<ProcessInstanceRare> rare;
+    DriveStrength drive_strength;
     bool initialize { true };
     bool observed { };
     bool reactive { };
@@ -79,16 +102,11 @@ struct ProcessInstanceProgram {
     support::GateDriverSlot gate_driver_slot {
         support::GateDriverSlot::none
     };
-    std::uint32_t gate_driver_output { };
-    std::string gate_driver_instance;
-    std::uint64_t startup_order { };
-    std::uint32_t startup_package_owner_id { };
-    std::vector<std::uint32_t> startup_writable_package_owner_ids;
-    std::vector<StringObjectId> startup_writable_string_object_ids;
-    std::vector<ContainerObjectId> startup_writable_container_object_ids;
-    /// The static variables of the process's blocks, which are this
-    /// instance's signals (IEEE 1800-2023 6.21).
-    std::vector<DebugStaticLocal> debug_static_locals;
+
+    [[nodiscard]] const ProcessInstanceRare& rare_fields() const noexcept;
+    /// The rare fields to change (made when absent; a record left at its
+    /// defaults is kept, as a copy of one with them would be).
+    [[nodiscard]] ProcessInstanceRare& edit_rare_fields();
 
     ProcessInstanceProgram() = default;
     explicit ProcessInstanceProgram(Process process);

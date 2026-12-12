@@ -128,6 +128,39 @@ bool ProcessProgramTemplate::matches(
         && scheduling_domain == process.scheduling_domain();
 }
 
+const ProcessInstanceRare& ProcessInstanceProgram::rare_fields() const noexcept
+{
+    static const ProcessInstanceRare defaults;
+    return rare ? *rare : defaults;
+}
+
+ProcessInstanceRare& ProcessInstanceProgram::edit_rare_fields()
+{
+    if (!rare) {
+        rare = ProcessInstanceRare { };
+    }
+    return *rare;
+}
+
+bool ProcessInstanceRare::empty() const noexcept
+{
+    const ProcessInstanceRare defaults;
+    return switch_source == defaults.switch_source && switch_target == defaults.switch_target
+        && switch_control == defaults.switch_control
+        && switch_source_offset == defaults.switch_source_offset
+        && switch_target_offset == defaults.switch_target_offset
+        && switch_width == defaults.switch_width
+        && switch_active_high == defaults.switch_active_high
+        && switch_bidirectional == defaults.switch_bidirectional
+        && switch_resistive == defaults.switch_resistive
+        && gate_driver_output == defaults.gate_driver_output && gate_driver_instance.empty()
+        && startup_order == defaults.startup_order
+        && startup_package_owner_id == defaults.startup_package_owner_id
+        && startup_writable_package_owner_ids.empty()
+        && startup_writable_string_object_ids.empty()
+        && startup_writable_container_object_ids.empty() && debug_static_locals.empty();
+}
+
 ProcessInstanceProgram::ProcessInstanceProgram(Process process)
     : id { process.id }
     , name { std::move(process.name) }
@@ -135,15 +168,6 @@ ProcessInstanceProgram::ProcessInstanceProgram(Process process)
     , operations { std::move(process.operations) }
     , driver_regions { std::move(process.driver_regions) }
     , drive_strength { process.drive_strength }
-    , switch_source { process.switch_source }
-    , switch_target { process.switch_target }
-    , switch_control { process.switch_control }
-    , switch_source_offset { process.switch_source_offset }
-    , switch_target_offset { process.switch_target_offset }
-    , switch_width { process.switch_width }
-    , switch_active_high { process.switch_active_high }
-    , switch_bidirectional { process.switch_bidirectional }
-    , switch_resistive { process.switch_resistive }
     , initialize { process.initialize }
     , observed { process.observed }
     , reactive { process.reactive }
@@ -153,18 +177,28 @@ ProcessInstanceProgram::ProcessInstanceProgram(Process process)
     , startup_phase { process.startup_phase }
     , origin { process.origin }
     , gate_driver_slot { process.gate_driver_slot }
-    , gate_driver_output { process.gate_driver_output }
-    , gate_driver_instance { std::move(process.gate_driver_instance) }
-    , startup_order { process.startup_order }
-    , startup_package_owner_id { process.startup_package_owner_id }
-    , startup_writable_package_owner_ids {
-          std::move(process.startup_writable_package_owner_ids) }
-    , startup_writable_string_object_ids {
-          std::move(process.startup_writable_string_object_ids) }
-    , startup_writable_container_object_ids {
-          std::move(process.startup_writable_container_object_ids) }
-    , debug_static_locals { std::move(process.debug_static_locals) }
 {
+    ProcessInstanceRare fields;
+    fields.switch_source = process.switch_source;
+    fields.switch_target = process.switch_target;
+    fields.switch_control = process.switch_control;
+    fields.switch_source_offset = process.switch_source_offset;
+    fields.switch_target_offset = process.switch_target_offset;
+    fields.switch_width = process.switch_width;
+    fields.switch_active_high = process.switch_active_high;
+    fields.switch_bidirectional = process.switch_bidirectional;
+    fields.switch_resistive = process.switch_resistive;
+    fields.gate_driver_output = process.gate_driver_output;
+    fields.gate_driver_instance = std::move(process.gate_driver_instance);
+    fields.startup_order = process.startup_order;
+    fields.startup_package_owner_id = process.startup_package_owner_id;
+    fields.startup_writable_package_owner_ids = std::move(process.startup_writable_package_owner_ids);
+    fields.startup_writable_string_object_ids = std::move(process.startup_writable_string_object_ids);
+    fields.startup_writable_container_object_ids = std::move(process.startup_writable_container_object_ids);
+    fields.debug_static_locals = std::move(process.debug_static_locals);
+    if (!fields.empty()) {
+        rare = std::move(fields);
+    }
 }
 
 ProcessInstanceProgram::ProcessInstanceProgram(
@@ -175,15 +209,6 @@ ProcessInstanceProgram::ProcessInstanceProgram(
     , operations { process.operations() }
     , driver_regions { process.driver_regions() }
     , drive_strength { process.drive_strength() }
-    , switch_source { process.switch_source() }
-    , switch_target { process.switch_target() }
-    , switch_control { process.switch_control() }
-    , switch_source_offset { process.switch_source_offset() }
-    , switch_target_offset { process.switch_target_offset() }
-    , switch_width { process.switch_width() }
-    , switch_active_high { process.switch_active_high() }
-    , switch_bidirectional { process.switch_bidirectional() }
-    , switch_resistive { process.switch_resistive() }
     , initialize { process.initialize() }
     , observed { process.observed() }
     , reactive { process.reactive() }
@@ -193,18 +218,28 @@ ProcessInstanceProgram::ProcessInstanceProgram(
     , startup_phase { process.startup_phase() }
     , origin { process.origin() }
     , gate_driver_slot { process.gate_driver_slot() }
-    , gate_driver_output { process.gate_driver_output() }
-    , gate_driver_instance { process.gate_driver_instance() }
-    , startup_order { process.startup_order() }
-    , startup_package_owner_id { process.startup_package_owner_id() }
-    , startup_writable_package_owner_ids {
-          process.startup_writable_package_owner_ids() }
-    , startup_writable_string_object_ids {
-          process.startup_writable_string_object_ids() }
-    , startup_writable_container_object_ids {
-          process.startup_writable_container_object_ids() }
-    , debug_static_locals { process.debug_static_locals() }
 {
+    ProcessInstanceRare fields;
+    fields.switch_source = process.switch_source();
+    fields.switch_target = process.switch_target();
+    fields.switch_control = process.switch_control();
+    fields.switch_source_offset = process.switch_source_offset();
+    fields.switch_target_offset = process.switch_target_offset();
+    fields.switch_width = process.switch_width();
+    fields.switch_active_high = process.switch_active_high();
+    fields.switch_bidirectional = process.switch_bidirectional();
+    fields.switch_resistive = process.switch_resistive();
+    fields.gate_driver_output = process.gate_driver_output();
+    fields.gate_driver_instance = process.gate_driver_instance();
+    fields.startup_order = process.startup_order();
+    fields.startup_package_owner_id = process.startup_package_owner_id();
+    fields.startup_writable_package_owner_ids = process.startup_writable_package_owner_ids();
+    fields.startup_writable_string_object_ids = process.startup_writable_string_object_ids();
+    fields.startup_writable_container_object_ids = process.startup_writable_container_object_ids();
+    fields.debug_static_locals = process.debug_static_locals();
+    if (!fields.empty()) {
+        rare = std::move(fields);
+    }
 }
 
 ProcessProgramView::ProcessProgramView(
@@ -601,54 +636,54 @@ const DriveStrength& ProcessProgramView::drive_strength() const noexcept
 const std::optional<SignalId>& ProcessProgramView::switch_source() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_source
-                              : instance_->switch_source;
+                              : instance_->rare_fields().switch_source;
 }
 
 const std::optional<SignalId>& ProcessProgramView::switch_target() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_target
-                              : instance_->switch_target;
+                              : instance_->rare_fields().switch_target;
 }
 
 const std::optional<SignalId>& ProcessProgramView::switch_control() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_control
-                              : instance_->switch_control;
+                              : instance_->rare_fields().switch_control;
 }
 
 const std::uint64_t& ProcessProgramView::switch_source_offset() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_source_offset
-                              : instance_->switch_source_offset;
+                              : instance_->rare_fields().switch_source_offset;
 }
 
 const std::uint64_t& ProcessProgramView::switch_target_offset() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_target_offset
-                              : instance_->switch_target_offset;
+                              : instance_->rare_fields().switch_target_offset;
 }
 
 const std::uint64_t& ProcessProgramView::switch_width() const noexcept
 {
-    return facade_ != nullptr ? facade_->switch_width : instance_->switch_width;
+    return facade_ != nullptr ? facade_->switch_width : instance_->rare_fields().switch_width;
 }
 
 const bool& ProcessProgramView::switch_active_high() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_active_high
-                              : instance_->switch_active_high;
+                              : instance_->rare_fields().switch_active_high;
 }
 
 const bool& ProcessProgramView::switch_bidirectional() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_bidirectional
-                              : instance_->switch_bidirectional;
+                              : instance_->rare_fields().switch_bidirectional;
 }
 
 const bool& ProcessProgramView::switch_resistive() const noexcept
 {
     return facade_ != nullptr ? facade_->switch_resistive
-                              : instance_->switch_resistive;
+                              : instance_->rare_fields().switch_resistive;
 }
 
 const CopyOnWriteVector<ValueKind>&
@@ -730,26 +765,26 @@ ProcessProgramView::gate_driver_slot() const noexcept
 const std::uint32_t& ProcessProgramView::gate_driver_output() const noexcept
 {
     return facade_ != nullptr ? facade_->gate_driver_output
-                              : instance_->gate_driver_output;
+                              : instance_->rare_fields().gate_driver_output;
 }
 
 const std::string& ProcessProgramView::gate_driver_instance() const noexcept
 {
     return facade_ != nullptr ? facade_->gate_driver_instance
-                              : instance_->gate_driver_instance;
+                              : instance_->rare_fields().gate_driver_instance;
 }
 
 const std::uint64_t& ProcessProgramView::startup_order() const noexcept
 {
     return facade_ != nullptr ? facade_->startup_order
-                              : instance_->startup_order;
+                              : instance_->rare_fields().startup_order;
 }
 
 const std::uint32_t&
 ProcessProgramView::startup_package_owner_id() const noexcept
 {
     return facade_ != nullptr ? facade_->startup_package_owner_id
-                              : instance_->startup_package_owner_id;
+                              : instance_->rare_fields().startup_package_owner_id;
 }
 
 const std::vector<std::uint32_t>&
@@ -757,7 +792,7 @@ ProcessProgramView::startup_writable_package_owner_ids() const noexcept
 {
     return facade_ != nullptr
         ? facade_->startup_writable_package_owner_ids
-        : instance_->startup_writable_package_owner_ids;
+        : instance_->rare_fields().startup_writable_package_owner_ids;
 }
 
 const std::vector<StringObjectId>&
@@ -765,7 +800,7 @@ ProcessProgramView::startup_writable_string_object_ids() const noexcept
 {
     return facade_ != nullptr
         ? facade_->startup_writable_string_object_ids
-        : instance_->startup_writable_string_object_ids;
+        : instance_->rare_fields().startup_writable_string_object_ids;
 }
 
 const std::vector<ContainerObjectId>&
@@ -773,14 +808,14 @@ ProcessProgramView::startup_writable_container_object_ids() const noexcept
 {
     return facade_ != nullptr
         ? facade_->startup_writable_container_object_ids
-        : instance_->startup_writable_container_object_ids;
+        : instance_->rare_fields().startup_writable_container_object_ids;
 }
 
 const std::vector<DebugStaticLocal>&
 ProcessProgramView::debug_static_locals() const noexcept
 {
     return facade_ != nullptr ? facade_->debug_static_locals
-                              : instance_->debug_static_locals;
+                              : instance_->rare_fields().debug_static_locals;
 }
 
 Process ProcessProgramView::materialize() const

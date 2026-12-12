@@ -96,13 +96,13 @@ void test_tagged_fork_runtime_roundtrip()
 
 void test_schema_and_direct_row_roundtrip()
 {
-    assert(fsim::app::kRuntimeStateSchema == 150U);
+    assert(fsim::app::kRuntimeStateSchema == 151U);
     const auto source_bytes = encode_startup_metadata_design();
     assert(source_bytes.has_value());
     const auto wire_payload = read_runtime_wire_payload(*source_bytes);
     assert(wire_payload.has_value());
     assert(wire_payload->process_rows->rows[0U]
-        .instance.startup_package_owner_id == 8U);
+        .instance.rare_fields().startup_package_owner_id == 8U);
     assert(wire_payload->state.string_objects[0U].package_owner_id == 8U);
     assert(wire_payload->state.container_objects[0U].package_owner_id == 8U);
 
@@ -181,52 +181,52 @@ void test_schema_and_direct_row_roundtrip()
         "runtime package startup order is duplicated", [](auto& payload) {
             auto& second = payload.process_rows->rows[1U].instance;
             second.startup_phase = ProcessStartupPhase::package_static_initializer;
-            second.startup_order
-                = payload.process_rows->rows.front().instance.startup_order;
+            second.edit_rare_fields().startup_order
+                = payload.process_rows->rows.front().instance.rare_fields().startup_order;
         });
     reject_startup_metadata("duplicate-class-static-process-order",
         "runtime package startup order is duplicated", [](auto& payload) {
             auto& second = payload.process_rows->rows[1U].instance;
             second.startup_phase
                 = ProcessStartupPhase::class_static_initializer;
-            second.startup_order
-                = payload.process_rows->rows.front().instance.startup_order;
+            second.edit_rare_fields().startup_order
+                = payload.process_rows->rows.front().instance.rare_fields().startup_order;
         });
     reject_startup_metadata("package-process-duplicate-string-permission",
         "runtime package process object permissions are invalid",
         [](auto& payload) {
             payload.process_rows->rows[0U].instance
-                .startup_writable_string_object_ids = { 0U, 0U };
+                .edit_rare_fields().startup_writable_string_object_ids = { 0U, 0U };
         });
     reject_startup_metadata("package-process-out-of-range-container-permission",
         "runtime package process object permissions are invalid",
         [](auto& payload) {
             payload.process_rows->rows[0U].instance
-                .startup_writable_container_object_ids = { 1U };
+                .edit_rare_fields().startup_writable_container_object_ids = { 1U };
         });
     reject_startup_metadata("ordinary-process-carries-package-object-permission",
         "ordinary runtime process carries package object permissions",
         [](auto& payload) {
             payload.process_rows->rows[1U].instance
-                .startup_writable_string_object_ids = { 0U };
+                .edit_rare_fields().startup_writable_string_object_ids = { 0U };
         });
     reject_startup_metadata("ordinary-process-carries-package-owner",
         "ordinary runtime process carries package object permissions",
         [](auto& payload) {
             payload.process_rows->rows[1U].instance
-                .startup_package_owner_id = 8U;
+                .edit_rare_fields().startup_package_owner_id = 8U;
         });
     reject_startup_metadata("package-process-missing-owner",
         "runtime package process object permissions are invalid",
         [](auto& payload) {
             payload.process_rows->rows[0U].instance
-                .startup_package_owner_id = 0U;
+                .edit_rare_fields().startup_package_owner_id = 0U;
         });
     reject_startup_metadata("package-process-string-write-mismatch",
         "runtime package process object permissions do not match its writes",
         [](auto& payload) {
             payload.process_rows->rows[0U].instance
-                .startup_writable_string_object_ids.clear();
+                .edit_rare_fields().startup_writable_string_object_ids.clear();
         });
     reject_startup_metadata("package-process-foreign-string-owner",
         "runtime package process string permission has a foreign owner",
@@ -243,13 +243,13 @@ void test_schema_and_direct_row_roundtrip()
         [](auto& payload) {
             payload.state.string_objects[0U].package_owner_id = 9U;
             payload.process_rows->rows[0U].instance
-                .startup_writable_package_owner_ids = { 10U };
+                .edit_rare_fields().startup_writable_package_owner_ids = { 10U };
         });
     reject_startup_metadata("package-process-noncanonical-owner-list",
         "runtime package process object permissions are invalid",
         [](auto& payload) {
             payload.process_rows->rows[0U].instance
-                .startup_writable_package_owner_ids = { 9U, 9U };
+                .edit_rare_fields().startup_writable_package_owner_ids = { 9U, 9U };
         });
     reject_startup_metadata("package-process-aliased-container-object",
         "runtime package process container permission is not direct owned storage",

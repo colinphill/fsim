@@ -1644,25 +1644,16 @@ namespace codec_detail {
     auto archive_fields(T& value)
     {
         // Every member is listed: one added to the record and not here
-        // fails the build (the binding names each member).
-        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, m27, m28, m29, m30, m31] = value;
+        // fails the build (the binding names each member). The fields few
+        // processes set are one optional record (Q-C4-7 s1).
+        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = value;
         return std::tie(
             value.id, value.name, value.static_sensitivity,
             value.operations, value.driver_regions, value.drive_strength,
-            value.switch_source, value.switch_target, value.switch_control,
-            value.switch_source_offset, value.switch_target_offset,
-            value.switch_width, value.switch_active_high,
-            value.switch_bidirectional, value.switch_resistive,
+            value.rare,
             value.initialize, value.observed, value.reactive,
             value.program_owner, value.postponed, value.final,
-            value.startup_phase, value.origin, value.gate_driver_slot,
-            value.gate_driver_output, value.gate_driver_instance,
-            value.startup_order,
-            value.startup_package_owner_id,
-            value.startup_writable_package_owner_ids,
-            value.startup_writable_string_object_ids,
-            value.startup_writable_container_object_ids,
-            value.debug_static_locals);
+            value.startup_phase, value.origin, value.gate_driver_slot);
     }
 
     template <typename T>
@@ -2530,15 +2521,7 @@ namespace codec_detail {
                 operation_bytes += total_written_ - mark;
                 write(instance.driver_regions);
                 write(instance.drive_strength);
-                write(instance.switch_source);
-                write(instance.switch_target);
-                write(instance.switch_control);
-                write(instance.switch_source_offset);
-                write(instance.switch_target_offset);
-                write(instance.switch_width);
-                write(instance.switch_active_high);
-                write(instance.switch_bidirectional);
-                write(instance.switch_resistive);
+                write(instance.rare);
                 write(instance.initialize);
                 write(instance.observed);
                 write(instance.reactive);
@@ -2548,13 +2531,6 @@ namespace codec_detail {
                 write(instance.startup_phase);
                 write(instance.origin);
                 write(instance.gate_driver_slot);
-                write(instance.gate_driver_output);
-                write(instance.gate_driver_instance);
-                write(instance.startup_order);
-                write(instance.startup_package_owner_id);
-                write(instance.startup_writable_package_owner_ids);
-                write(instance.startup_writable_string_object_ids);
-                write(instance.startup_writable_container_object_ids);
             }
             if (fsim::support::trace_enabled(fsim::support::TraceChannel::artifact_bytes)) {
                 fsim::support::trace(fsim::support::TraceChannel::artifact_bytes,
@@ -3502,15 +3478,7 @@ namespace codec_detail {
                     || !read(instance.operations)
                     || !read(instance.driver_regions)
                     || !read(instance.drive_strength)
-                    || !read(instance.switch_source)
-                    || !read(instance.switch_target)
-                    || !read(instance.switch_control)
-                    || !read(instance.switch_source_offset)
-                    || !read(instance.switch_target_offset)
-                    || !read(instance.switch_width)
-                    || !read(instance.switch_active_high)
-                    || !read(instance.switch_bidirectional)
-                    || !read(instance.switch_resistive)
+                    || !read(instance.rare)
                     || !read(instance.initialize)
                     || !read(instance.observed)
                     || !read(instance.reactive)
@@ -3519,14 +3487,7 @@ namespace codec_detail {
                     || !read(instance.final)
                     || !read(instance.startup_phase)
                     || !read(instance.origin)
-                    || !read(instance.gate_driver_slot)
-                    || !read(instance.gate_driver_output)
-                    || !read(instance.gate_driver_instance)
-                    || !read(instance.startup_order)
-                    || !read(instance.startup_package_owner_id)
-                    || !read(instance.startup_writable_package_owner_ids)
-                    || !read(instance.startup_writable_string_object_ids)
-                    || !read(instance.startup_writable_container_object_ids)) {
+                    || !read(instance.gate_driver_slot)) {
                     return false;
                 }
             }

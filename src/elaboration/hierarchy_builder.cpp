@@ -1359,8 +1359,15 @@ bool remap_systemverilog_template_process(
     const std::string_view to_hierarchy,
     const SignalInfoView signal_info)
 {
-    if (process.switch_source || process.switch_target
-        || process.switch_control) {
+    // A process row keeps its switch fields among its rare ones (Q-C4-7 s1).
+    const auto& switches = [&]() -> const auto& {
+        if constexpr (requires { process.rare_fields(); }) {
+            return process.rare_fields();
+        } else {
+            return process;
+        }
+    }();
+    if (switches.switch_source || switches.switch_target || switches.switch_control) {
         return false;
     }
 
@@ -3041,8 +3048,8 @@ HierarchyBuilder::lower_cached_systemverilog_concurrent_statement(
                 continue;
             }
             replay.name = replay_name;
-            if (!replay.gate_driver_instance.empty()) {
-                replay.gate_driver_instance = std::string { path } + "."
+            if (!replay.rare_fields().gate_driver_instance.empty()) {
+                replay.edit_rare_fields().gate_driver_instance = std::string { path } + "."
                     + assignment.gate_driver_instance;
             }
             if (!remap_systemverilog_template_process(

@@ -129,16 +129,16 @@ template <typename ProcessRows>
             return false;
         }
         if ((package_initializer || class_initializer)
-            && !startup_orders.insert(process.startup_order).second) {
+            && !startup_orders.insert(process.rare_fields().startup_order).second) {
             report_error(diagnostics,
                 "runtime package startup order is duplicated", source_name);
             return false;
         }
         if (!package_initializer && !class_initializer) {
-            if (process.startup_package_owner_id != 0U
-                || !process.startup_writable_package_owner_ids.empty()
-                || !process.startup_writable_string_object_ids.empty()
-                || !process.startup_writable_container_object_ids.empty()) {
+            if (process.rare_fields().startup_package_owner_id != 0U
+                || !process.rare_fields().startup_writable_package_owner_ids.empty()
+                || !process.rare_fields().startup_writable_string_object_ids.empty()
+                || !process.rare_fields().startup_writable_container_object_ids.empty()) {
                 report_error(diagnostics,
                     "ordinary runtime process carries package object permissions",
                     source_name);
@@ -151,17 +151,17 @@ template <typename ProcessRows>
         // class-handle initializer) also that of the packages its class
         // depends on, which the process lists.
         const auto permitted_owner = [&](const std::uint32_t owner) {
-            return startup_owner_writable(process.startup_package_owner_id,
-                process.startup_writable_package_owner_ids, owner);
+            return startup_owner_writable(process.rare_fields().startup_package_owner_id,
+                process.rare_fields().startup_writable_package_owner_ids, owner);
         };
-        if ((package_initializer && process.startup_package_owner_id == 0U)
+        if ((package_initializer && process.rare_fields().startup_package_owner_id == 0U)
             || !canonical_startup_owner_ids(
-                process.startup_writable_package_owner_ids)
+                process.rare_fields().startup_writable_package_owner_ids)
             || !canonical_ids_within(
-                process.startup_writable_string_object_ids,
+                process.rare_fields().startup_writable_string_object_ids,
                 state.string_objects.size())
             || !canonical_ids_within(
-                process.startup_writable_container_object_ids,
+                process.rare_fields().startup_writable_container_object_ids,
                 state.container_objects.size())) {
             report_error(diagnostics,
                 "runtime package process object permissions are invalid",
@@ -204,15 +204,15 @@ template <typename ProcessRows>
         canonicalize(operation_string_writes);
         canonicalize(operation_container_writes);
         if (operation_string_writes
-                != process.startup_writable_string_object_ids
+                != process.rare_fields().startup_writable_string_object_ids
             || operation_container_writes
-                != process.startup_writable_container_object_ids) {
+                != process.rare_fields().startup_writable_container_object_ids) {
             report_error(diagnostics,
                 "runtime package process object permissions do not match its writes",
                 source_name);
             return false;
         }
-        for (const auto object : process.startup_writable_string_object_ids) {
+        for (const auto object : process.rare_fields().startup_writable_string_object_ids) {
             if (object >= state.string_object_info.size()
                 || object >= state.string_objects.size()) {
                 report_error(diagnostics,
@@ -231,7 +231,7 @@ template <typename ProcessRows>
                 return false;
             }
         }
-        for (const auto object : process.startup_writable_container_object_ids) {
+        for (const auto object : process.rare_fields().startup_writable_container_object_ids) {
             if (object >= state.container_object_info.size()
                 || object >= state.container_objects.size()) {
                 report_error(diagnostics,
