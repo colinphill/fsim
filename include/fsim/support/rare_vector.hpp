@@ -159,10 +159,15 @@ public:
     // As std::optional: equal to a value when it holds an equal one, and to
     // an optional when both are empty or hold equal values. (The exact
     // std::optional<T> overload keeps std's `optional<T> != U` template,
-    // which reads U as a value, from comparing the two.)
+    // which reads U as a value, from comparing the two.) U must convert to
+    // T before `held == compared` is asked: this friend is found by ADL
+    // for any type that names RareOptional, such as libc++'s
+    // reverse_iterator<RareOptional*> when a vector relocates, whose
+    // comparison would ask this constraint again.
     template <typename U>
         requires(!std::is_same_v<std::remove_cvref_t<U>, RareOptional>
             && !std::is_same_v<std::remove_cvref_t<U>, std::optional<T>>
+            && std::is_convertible_v<const U&, T>
             && requires(const T& held, const U& compared) {
                    { held == compared } -> std::convertible_to<bool>;
                })

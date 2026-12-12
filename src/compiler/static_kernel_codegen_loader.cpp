@@ -177,7 +177,9 @@ private:
         key.add("templates", options.warm_manifest_key);
         key.add("host", host);
         key.add("generator", std::to_string(size) + ";"
-                + std::to_string(written.time_since_epoch().count()));
+                + std::to_string(
+                // A stamp: libc++ counts file time in 128 bits.
+                static_cast<long long>(written.time_since_epoch().count())));
         return key.finish();
     }
 
