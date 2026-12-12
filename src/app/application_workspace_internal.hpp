@@ -107,6 +107,11 @@ struct OutdatedObject {
 /// an error.
 void report_outdated_object(diagnostic::Engine&, const OutdatedObject&, bool skipped);
 bool validate_workspace_dependencies(const WorkspaceCatalogs&, diagnostic::Engine&);
+/// One digest of the units an object depends on as its catalog record lists
+/// them (library, unit identity, fingerprint; order-free), empty for none:
+/// WorkspaceObjectSelection::dependency_digest.
+[[nodiscard]] std::string catalog_dependency_digest(
+    const workspace::ArtifactRecord& artifact);
 /// The digest of a set of project bindings (fsim::bind) as compile records
 /// it with its objects (workspace::ArtifactRecord::bindings_digest): the
 /// payload checksum ("xxh64:" and sixteen hex digits) of the canonical form,

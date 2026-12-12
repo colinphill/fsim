@@ -531,6 +531,11 @@ struct Unit {
     std::string udp_primitive;
 };
 
+/// A unit's logical key: library, kind, name and secondary name (and the
+/// primitive of a UDP holder). Equal keys in two links name the same source
+/// unit (the persisted lowered-body cache, REPLAN R8).
+[[nodiscard]] std::string logical_unit_key(const Unit& unit);
+
 struct Type {
     TypeId id;
     ScopeId scope;

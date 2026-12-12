@@ -9,6 +9,7 @@
 #include "fsim/elaboration/lowered_body_cache.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -27,6 +28,37 @@ namespace detail {
         std::unique_ptr<HirIdSpelling> spelling;
         // The overlay of each overlay class a key named (persisted_shared_key).
         KeyOverlays overlays;
+        // Each unit's dependencies (REPLAN R8h): the units it references,
+        // and its primary or secondary units; built on first use.
+        std::vector<std::vector<std::uint32_t>> unit_edges;
+        const std::vector<std::vector<std::uint32_t>>& dependencies()
+        {
+            if (!unit_edges.empty() || compiled->units().empty()) {
+                return unit_edges;
+            }
+            const auto units = compiled->units();
+            unit_edges.resize(units.size());
+            const auto edge = [&](const std::uint32_t from, const std::uint32_t to) {
+                if (from < units.size() && to < units.size() && from != to) {
+                    unit_edges[from].push_back(to);
+                }
+            };
+            for (const auto& reference : compiled->references()) {
+                if (reference.target) {
+                    edge(reference.owner.value(), reference.target->value());
+                }
+            }
+            // A secondary unit and its primary unit, both ways (an
+            // architecture and its entity, a package body and its package).
+            for (const auto& unit : compiled->vhdl_units()) {
+                const auto primary = compiled->vhdl_primary_unit(unit);
+                if (primary && *primary != nullptr && *primary != &unit) {
+                    edge(unit.id.value(), (*primary)->id.value());
+                    edge((*primary)->id.value(), unit.id.value());
+                }
+            }
+            return unit_edges;
+        }
         // Each published program's persisted key (lookup text; empty for a
         // key with none), and the program of each.
         std::vector<std::string> program_keys;
@@ -553,12 +585,16 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     };
 
     // The keys it entered, its own first.
+    std::vector<std::string> key_units;
     for (const auto* entered : nesting.log) {
         std::string part;
-        auto text = lookup_text(*entered, state, design_.signal_shape_ids_, &part);
-        if (!text) {
+        const auto persisted = persisted_shared_key(*entered, spelling,
+            design_.signal_shape_ids_, &part, &state.overlays);
+        if (!persisted) {
             return refuse("key without a spelling: " + part);
         }
+        key_units.insert(key_units.end(), persisted->units.begin(), persisted->units.end());
+        auto text = std::optional { lookup_text(*persisted) };
         const auto& value = design_.subprogram_keys_.at(*entered);
         CachedBodyKey entry { std::move(*text), std::nullopt,
             value.content_refused, value.slots_refused, value.instance_refused };
@@ -875,6 +911,43 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             || !callees_back || !store.same(lowered, resolved)) {
             semantic::lookup_mismatch("lowered-body cache group relocation");
         }
+    }
+    // The units it depends on: what its ids and keys spell, and their
+    // dependencies in turn (REPLAN R8h).
+    {
+        const auto& edges = state.dependencies();
+        std::vector<bool> reached(edges.size());
+        std::vector<std::uint32_t> pending;
+        const auto reach = [&](const std::uint32_t unit) {
+            if (unit < reached.size() && !reached[unit]) {
+                reached[unit] = true;
+                pending.push_back(unit);
+            }
+        };
+        for (const auto* const units : { &group.units, &key_units }) {
+            for (const auto& key : *units) {
+                if (const auto unit = spelling.unit(key)) {
+                    reach(*unit);
+                } else {
+                    return refuse("unit without a spelling");
+                }
+            }
+        }
+        while (!pending.empty()) {
+            const auto unit = pending.back();
+            pending.pop_back();
+            for (const auto to : edges[unit]) {
+                reach(to);
+            }
+        }
+        for (std::size_t unit { }; unit < reached.size(); ++unit) {
+            if (reached[unit]) {
+                group.validity_units.push_back(spelling.unit_keys()[unit]);
+            }
+        }
+        std::ranges::sort(group.validity_units);
+        group.validity_units.erase(
+            std::ranges::unique(group.validity_units).begin(), group.validity_units.end());
     }
     store.count("filled");
     store.fill(std::move(group));

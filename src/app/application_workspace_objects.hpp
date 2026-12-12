@@ -19,6 +19,11 @@ struct WorkspaceObjectSelection {
     // selections: workspace_object_selections checks its fingerprint), so
     // the load reads it once (C4); null: read at load.
     std::shared_ptr<const artifact::ObjectMetadata> metadata { };
+    // The fingerprints of the units the catalog records the object depends
+    // on (those whose change makes it out of date), one digest; empty for
+    // selections without a catalog. Part of its units' content checksums,
+    // so a unit is current only while what it was compiled against is.
+    std::string dependency_digest { };
 };
 
 struct WorkspaceCompiledObject {

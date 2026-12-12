@@ -3,6 +3,7 @@
 
 #include "application_design_artifact_codec_internal.hpp"
 #include "application_elaborator.hpp"
+#include "application_workspace_store.hpp"
 #include "fsim/platform/dynamic_library.hpp"
 #include "fsim/support/sha256.hpp"
 
@@ -47,22 +48,22 @@ namespace {
 
     // The content the design is linked from: every object's and mapped
     // library's digests.
+    // What the entries' unit checksums do not cover: a design built from
+    // sources. The units of objects and mapped libraries are checked per
+    // entry (CheckedProject::unit_content_checksums), so recompiling one
+    // keeps the entries that do not depend on it (REPLAN R8h).
     [[nodiscard]] std::string content_identity(const CheckedProject& project)
     {
         std::string text;
-        for (const auto& object : project.objects) {
-            text += object.library + ';' + object.metadata_digest + ';'
-                + object.compilation_digest;
-            for (const auto& unit : object.unit_checksums) {
-                text += ';' + unit;
-            }
-            text += '\n';
-        }
         // A design built from sources: every root and what it includes.
         for (const auto* sources :
             { &project.hdl_sources, &project.systemc_sources,
                 &project.standard_sources }) {
             for (const auto& source : *sources) {
+                if (source.compiled && sources == &project.hdl_sources) {
+                    // Its units are checked per entry.
+                    continue;
+                }
                 text += source.path.generic_string() + ';' + source.language + ';'
                     + source.standard + ';' + source.content_digest;
                 for (const auto& dependency : source.dependencies) {
@@ -71,14 +72,57 @@ namespace {
                 text += '\n';
             }
         }
-        for (const auto& mapped : project.mapped_libraries) {
-            text += mapped.library + ';' + mapped.metadata_digest;
-            for (const auto& unit : mapped.unit_checksums) {
-                text += ';' + unit;
-            }
-            text += '\n';
+        // The precompiled STD and IEEE packages (fsim's own, loaded apart
+        // from the objects; their units carry no checksum).
+        for (const auto& package : project.precompiled_vhdl_package_dependencies) {
+            text += package.standard + ';' + package.predefined_environment + ';'
+                + package.package + ';' + package.revision + ';'
+                + package.source_digest + '\n';
         }
         return text;
+    }
+
+    void append_word(std::string& bytes, const std::uint64_t value)
+    {
+        bytes.append(reinterpret_cast<const char*>(&value), sizeof value);
+    }
+
+    void append_text(std::string& bytes, const std::string_view text)
+    {
+        append_word(bytes, text.size());
+        bytes.append(text);
+    }
+
+    [[nodiscard]] bool take_word(std::string_view& bytes, std::uint64_t& value)
+    {
+        if (bytes.size() < sizeof value) {
+            return false;
+        }
+        std::memcpy(&value, bytes.data(), sizeof value);
+        bytes.remove_prefix(sizeof value);
+        return true;
+    }
+
+    [[nodiscard]] bool take_text(std::string_view& bytes, std::string_view& text)
+    {
+        std::uint64_t size { };
+        if (!take_word(bytes, size) || bytes.size() < size) {
+            return false;
+        }
+        text = bytes.substr(0U, static_cast<std::size_t>(size));
+        bytes.remove_prefix(static_cast<std::size_t>(size));
+        return true;
+    }
+
+    // A unit's checksum in this project; empty for a unit built from
+    // sources (the store's identity covers those).
+    [[nodiscard]] std::string_view unit_checksum(
+        const CheckedProject& project, const std::string_view unit)
+    {
+        const auto found = project.unit_content_checksums.find(unit);
+        return found == project.unit_content_checksums.end()
+            ? std::string_view { }
+            : std::string_view { found->second };
     }
 
     void write_text(std::ostream& output, const std::string_view text)
@@ -288,6 +332,7 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
     std::filesystem::path cache_directory, const CheckedProject& project)
     : file_ { std::move(cache_directory) / "lowered-bodies.fsimcache" }
     , identity_ { build_identity() + content_identity(project) }
+    , project_ { &project }
 {
     next_file_ = file_;
     next_file_ += ".tmp";
@@ -352,7 +397,33 @@ std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
         return nullptr;
     }
     std::string bytes;
-    auto group = read_entry(found->second, bytes) ? decode(bytes) : nullptr;
+    if (!read_entry(found->second, bytes)) {
+        count("entry unreadable");
+        entries_.erase(found);
+        return nullptr;
+    }
+    // Its units' checksums, then the group.
+    std::string_view rest { bytes };
+    std::uint64_t units { };
+    if (!take_word(rest, units)) {
+        count("entry unreadable");
+        entries_.erase(found);
+        return nullptr;
+    }
+    for (std::uint64_t index { }; index < units; ++index) {
+        std::string_view unit;
+        std::string_view checksum;
+        if (!take_text(rest, unit) || !take_text(rest, checksum)) {
+            count("entry unreadable");
+            entries_.erase(found);
+            return nullptr;
+        }
+        if (checksum != unit_checksum(*project_, unit)) {
+            count("missed unit changed");
+            return nullptr;
+        }
+    }
+    auto group = decode(rest);
     if (!group) {
         count("entry unreadable");
         entries_.erase(found);
@@ -372,11 +443,29 @@ void WorkspaceLoweredBodyStore::fill(elaboration::CachedBodyGroup group)
         // the next file has it.
         return;
     }
-    const auto bytes = encode(group);
-    if (bytes.empty()) {
+    const auto encoded = encode(group);
+    if (encoded.empty()) {
         count("refused encoding");
         return;
     }
+    // Its units' checksums ahead of the group (find checks them). A design
+    // of objects has a checksum for each unit but the precompiled STD and
+    // IEEE ones (the identity covers those); a unit without one is not
+    // checked, so the group is not kept.
+    std::string bytes;
+    append_word(bytes, group.validity_units.size());
+    for (const auto& unit : group.validity_units) {
+        const auto checksum = unit_checksum(*project_, unit);
+        if (checksum.empty() && !project_->unit_content_checksums.empty()
+            && !workspace::standard_library_name(
+                std::string_view { unit }.substr(0U, unit.find('\x1f')))) {
+            count("refused unit without a checksum");
+            return;
+        }
+        append_text(bytes, unit);
+        append_text(bytes, checksum);
+    }
+    bytes += encoded;
     if (!next_) {
         std::error_code error;
         std::filesystem::create_directories(file_.parent_path(), error);

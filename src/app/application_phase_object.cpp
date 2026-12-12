@@ -329,6 +329,7 @@ application_detail::load_object_workspace(
           CheckedSource source { logical, metadata->language, metadata->standard,
               indexed.checksum, { }, metadata->compilation_digest, { },
               metadata->source_coverage[index] };
+          source.compiled = true;
           checked.hdl_sources.push_back(std::move(source));
       }
     }
@@ -564,6 +565,8 @@ application_detail::load_object_workspace(
               + selected_bundle.error);
       return std::nullopt;
     }
+    record_unit_content_checksums(checked, *selected_bundle.design,
+        metadata->compiled_hir_checksum);
     const auto [bundle, inserted] = compiled_bundle_indexes.try_emplace(
         metadata->compiled_hir_checksum, compiled_bundles.size());
     if (inserted) {

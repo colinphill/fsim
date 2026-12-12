@@ -946,6 +946,12 @@ compiled_unit_content_digests(
     const library::UnitIndexEntry& entry,
     std::string_view library);
 
+// Records `checksum`, the compiled-HIR checksum of the object or mapped
+// library `design` was read from, for each of its units
+// (CheckedProject::unit_content_checksums).
+void record_unit_content_checksums(CheckedProject& checked,
+    const semantic::CompiledDesign& design, std::string_view checksum);
+
 std::string compiled_udp_key(
     const semantic::sv::UdpDeclaration& declaration);
 

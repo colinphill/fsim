@@ -4,6 +4,7 @@
 #include "fsim/artifact/object.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/support/payload_checksum.hpp"
+#include "fsim/support/sha256.hpp"
 
 #include <source_location>
 #include <algorithm>
@@ -556,6 +557,26 @@ std::optional<WorkspaceCatalogs> workspace_catalogs(const workspace::Store& stor
     return result;
 }
 
+std::string catalog_dependency_digest(const workspace::ArtifactRecord& artifact)
+{
+    if (artifact.dependencies.empty()) {
+        return { };
+    }
+    std::vector<std::string> lines;
+    lines.reserve(artifact.dependencies.size());
+    for (const auto& dependency : artifact.dependencies) {
+        lines.push_back(dependency.library + '\x1f'
+            + workspace::unit_identity(dependency.unit) + '\x1f'
+            + dependency.fingerprint + '\n');
+    }
+    std::ranges::sort(lines);
+    support::Sha256 hash;
+    for (const auto& line : lines) {
+        hash.update(line);
+    }
+    return support::Sha256::hex(hash.finish());
+}
+
 std::vector<WorkspaceObjectSelection> workspace_object_selections(
     const workspace::Store& store, const WorkspaceCatalogs& catalogs,
     std::string_view replacement_library, std::span<const std::string> replaced_sources,
@@ -599,6 +620,7 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
             }
             selection.metadata
                 = std::make_shared<const artifact::ObjectMetadata>(std::move(*metadata));
+            selection.dependency_digest = catalog_dependency_digest(artifact);
             result.push_back(std::move(selection));
         }
     }

@@ -1082,6 +1082,7 @@ namespace {
                     if (record.kind == workspace::ArtifactKind::Hdl) {
                         WorkspaceObjectSelection object { *path, { } };
                         object.catalog_rank = library;
+                        object.dependency_digest = catalog_dependency_digest(record);
                         for (const auto& owned : record.units) {
                             object.active_units.push_back(owned.unit);
                         }

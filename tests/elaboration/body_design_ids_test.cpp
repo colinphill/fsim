@@ -320,12 +320,23 @@ void overlay_keys()
         key_in(b_first, 4U), to, { }, &refusal, &to_overlays));
     assert(refusal == "overlay class not met");
     assert(!fsim::elaboration::persisted_shared_key(key_in(b_first, 2U), to, { }));
-    // Hierarchy-local constants and type actuals are not spelled.
+    // Hierarchy-local constants (a generate variable) are spelled: the same
+    // value in both links spells the same key, another value another.
+    auto local_from = from_overlays;
+    local_from.at(7U).hierarchy_identities.push_back({ "i", "32'd1" });
     auto local = to_overlays;
     local.at(2U).hierarchy_identities.push_back({ "i", "32'd1" });
-    assert(!fsim::elaboration::persisted_shared_key(
-        key_in(b_first, 2U), to, { }, &refusal, &local));
-    assert(refusal == "overlay with hierarchy identities");
+    const auto local_spelled = fsim::elaboration::persisted_shared_key(
+        key_in(a_first, 7U), from, { }, nullptr, &local_from);
+    const auto local_again = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 2U), to, { }, nullptr, &local);
+    assert(local_spelled && local_again && *local_spelled == *local_again);
+    assert(local_spelled->bytes != spelled->bytes);
+    local.at(2U).hierarchy_identities[0].identity = "32'd2";
+    const auto local_other = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 2U), to, { }, nullptr, &local);
+    assert(local_other && local_other->bytes != local_again->bytes);
+    // Type actuals are not spelled.
     auto typed = to_overlays;
     typed.at(2U).actual_identities[0].systemverilog_type.emplace();
     assert(!fsim::elaboration::persisted_shared_key(

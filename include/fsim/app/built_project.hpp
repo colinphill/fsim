@@ -69,6 +69,10 @@ struct CheckedSource {
     /// coverage takes the source's identity and controls from them and never
     /// reads the source.
     std::optional<artifact::ObjectSourceCoverage> coverage;
+    /// The source of units read from a compiled object or mapped library,
+    /// not analyzed in this run: its units carry compiled-HIR checksums
+    /// (CheckedProject::unit_content_checksums).
+    bool compiled { };
     frontend::StandardRevision standard_revision {
         frontend::StandardRevision::SystemVerilog2017
     };
@@ -133,6 +137,12 @@ struct CheckedProject : semantic::CompiledDesign {
     std::vector<library::VhdlPackageDependency> precompiled_vhdl_package_dependencies;
     /// Explicit non-project objects in command-line declaration order.
     std::vector<ObjectProvenance> objects;
+    /// The compiled-HIR checksum of the object or mapped library each unit
+    /// of an object or mapped library came from, by semantic logical unit
+    /// key (semantic::logical_unit_key); a unit two inputs hold has both,
+    /// joined. The persisted lowered-body cache checks an entry's units by
+    /// these (REPLAN R8h).
+    std::map<std::string, std::string, std::less<>> unit_content_checksums;
     SystemVerilogUvmProvenance systemverilog_uvm_provenance;
     std::size_t source_count { };
     /// Relocation-safe trace policy restored from object or mapped-library input.

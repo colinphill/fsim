@@ -3,7 +3,7 @@
 package calc_sv_pkg;
   localparam int K = 3;
   function automatic int scale(int x);
-    return x * K;
+    return x * K * dep_sv_pkg::M;
   endfunction
   function automatic int accumulate(int total, int x);
     return total + scale(x);

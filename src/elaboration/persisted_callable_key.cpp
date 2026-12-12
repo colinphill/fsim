@@ -131,15 +131,18 @@ namespace {
                 return;
             }
             const auto& value = *found;
-            if (!value.hierarchy_identities.empty()) {
-                // Hierarchy-local constants are never a persistent key
-                // (compiled_design_specialization.hpp).
-                refuse("overlay with hierarchy identities");
-                return;
-            }
             word(static_cast<std::uint64_t>(value.language));
             unit(value.unit);
             spelled(spelling_.spell(value.scope));
+            // Hierarchy-local constants (generate variables): name, canonical
+            // value and, for a VHDL generate parameter, its declaration
+            // (owner Q-R8-2, 12-12).
+            word(value.hierarchy_identities.size());
+            for (const auto& local : value.hierarchy_identities) {
+                text(local.name);
+                text(local.identity);
+                declaration(local.declaration ? local.declaration->value() : kInvalid);
+            }
             word(value.actual_identities.size());
             for (const auto& actual : value.actual_identities) {
                 if (actual.systemverilog_type || actual.vhdl_type

@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Lowered-body cache fixture (REPLAN R8): package subprograms shared by
 -- every call, one reading a package constant, one a package signal.
+use work.dep_pkg.all;
+
 package calc_pkg is
   constant K : integer := 3;
   signal ticks : integer := 7;
@@ -26,7 +28,7 @@ end package;
 package body calc_pkg is
   function scale(x : integer) return integer is
   begin
-    return x * K;
+    return x * K * M;
   end function;
   procedure accumulate(variable total : inout integer; x : in integer) is
   begin

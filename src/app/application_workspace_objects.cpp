@@ -640,6 +640,10 @@ std::optional<CompilationWorkspace> load_workspace_objects(
         provenance.unit_checksums.assign(selection.active_units.size(),
             metadata->compiled_hir_checksum);
         result.objects.push_back(std::move(provenance));
+        record_unit_content_checksums(result, *projected.design,
+            selection.dependency_digest.empty()
+                ? metadata->compiled_hir_checksum
+                : metadata->compiled_hir_checksum + '+' + selection.dependency_digest);
         const auto& design = *projected.design;
         const auto& spans = design.semantics.source_spans();
         const auto& files = design.semantics.source_files();

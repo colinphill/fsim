@@ -4311,6 +4311,9 @@ tests/fixtures/foreign/vhdl_record_element_collision_vhpi_20261128.vhd
 tests/fixtures/fst/complete_trace.tsv
 tests/fixtures/lowered_body_cache/calc_pkg.sv
 tests/fixtures/lowered_body_cache/calc_pkg.vhd
+tests/fixtures/lowered_body_cache/dep_pkg.vhd
+tests/fixtures/lowered_body_cache/dep_sv.sv
+tests/fixtures/lowered_body_cache/other_pkg.vhd
 tests/fixtures/lowered_body_cache/run_cache.py
 tests/fixtures/lowered_body_cache/tb.vhd
 tests/fixtures/sdf/corpus/sdf21/mixed_resolution.sdf

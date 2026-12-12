@@ -140,6 +140,11 @@ struct CachedBodyGroup {
     // The units its HIR ids are spelled by (logical keys,
     // HirIdSpelling::unit_key).
     std::vector<std::string> units;
+    // The units it depends on (REPLAN R8h): those its ids and keys spell and
+    // every unit they reference, in turn, and each one's primary or
+    // secondary units; sorted. The store keeps an entry valid while each
+    // has the content it was filled with. Not part of the group's encoding.
+    std::vector<std::string> validity_units;
     std::vector<CachedBodyRequest> requests;
     std::vector<CachedBodyReference> references;
     // Programs in publication order; each design id replaced by its

@@ -452,7 +452,9 @@ struct SpecializedHirOverlay {
     // Hierarchy-local constants, such as an iterative-generate variable, are
     // named because they intentionally have no declaration identity in the
     // immutable compiled HIR. They are an in-memory specialization input and
-    // never become a second owning IR or a persistent cache key.
+    // never become a second owning IR; the persisted lowered-body cache
+    // spells them (name, canonical identity, declaration) in the key of a
+    // body shared by an overlay class (owner Q-R8-2, 12-12).
     std::vector<SpecializedHirNamedIdentity> hierarchy_identities;
     std::vector<ExpressionId> residual_expressions;
     std::vector<DeclarationId> dependent_generates;

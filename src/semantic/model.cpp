@@ -2,6 +2,7 @@
 #include "fsim/semantic/model.hpp"
 
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace fsim::semantic {
@@ -577,6 +578,24 @@ bool scope_within(const Model& model, const ScopeId inner,
     const ScopeId outer) noexcept
 {
     return inner.valid() && scope_distance(model, inner, outer).has_value();
+}
+
+std::string logical_unit_key(const Unit& unit)
+{
+    // Library names compare case-insensitively in VHDL and are stored as
+    // written; the key is exact, as the link's unit identity is.
+    std::string key = unit.library;
+    key += '\x1f';
+    key += std::to_string(static_cast<unsigned>(unit.kind));
+    key += '\x1f';
+    key += unit.name;
+    key += '\x1f';
+    key += unit.secondary_name;
+    if (unit.udp_holder) {
+        key += '\x1f';
+        key += unit.udp_primitive;
+    }
+    return key;
 }
 
 } // namespace fsim::semantic

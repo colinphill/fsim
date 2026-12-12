@@ -14,20 +14,7 @@ namespace {
 
 std::string HirIdSpelling::unit_key(const semantic::Unit& unit)
 {
-    // Library names compare case-insensitively in VHDL and are stored as
-    // written; the key is exact, as the link's unit identity is.
-    std::string key = unit.library;
-    key += '\x1f';
-    key += std::to_string(static_cast<unsigned>(unit.kind));
-    key += '\x1f';
-    key += unit.name;
-    key += '\x1f';
-    key += unit.secondary_name;
-    if (unit.udp_holder) {
-        key += '\x1f';
-        key += unit.udp_primitive;
-    }
-    return key;
+    return semantic::logical_unit_key(unit);
 }
 
 template <typename Row>

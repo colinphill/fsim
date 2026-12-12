@@ -1352,6 +1352,20 @@ std::map<std::string, std::uint64_t> compiled_unit_content_digests(
     return result;
 }
 
+void record_unit_content_checksums(CheckedProject& checked,
+    const semantic::CompiledDesign& design, const std::string_view checksum)
+{
+    for (const auto& unit : design.units()) {
+        const auto [found, inserted] = checked.unit_content_checksums.try_emplace(
+            semantic::logical_unit_key(unit), checksum);
+        if (!inserted && found->second != checksum) {
+            // One unit two inputs hold: an entry naming it checks both.
+            found->second += ';';
+            found->second += checksum;
+        }
+    }
+}
+
 std::string compiled_unit_metadata_key(
     const library::UnitIndexEntry& entry,
     const std::string_view library)

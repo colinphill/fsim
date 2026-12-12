@@ -44,7 +44,10 @@ public:
 
 private:
     std::filesystem::path file_;
+    // The build and the content outside objects and mapped libraries
+    // (sources); an entry carries its own units' checksums (REPLAN R8h).
     std::string identity_;
+    const CheckedProject* project_;
     // The file, open, and where each of its encoded groups lies, by key. A
     // group is read and decoded when it is found and not kept (an
     // elaboration finds a key once): the store holds no group's bytes.

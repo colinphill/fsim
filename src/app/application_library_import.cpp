@@ -765,6 +765,7 @@ bool load_required_mapped_libraries(
                 checked.systemc_sources.push_back(std::move(checked_source));
                 systemc_entries.push_back(&source_entry);
             } else {
+                checked_source.compiled = true;
                 checked.hdl_sources.push_back(std::move(checked_source));
             }
             source_settings->files.push_back(logical_path);
@@ -930,6 +931,8 @@ bool load_required_mapped_libraries(
                     + primary_bundle.error);
             return false;
         }
+        record_unit_content_checksums(checked, *primary_bundle.design,
+            metadata->compiled_hir_checksum);
         if (!metadata->vhdl_package_dependencies.empty()) {
             std::vector<std::string> dependency_libraries;
             for (const auto& dependency
