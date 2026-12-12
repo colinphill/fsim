@@ -988,6 +988,38 @@ std::optional<std::string> Lowerer::body_cache_context(
     put_text(process_.name);
     put_text(hierarchy_);
     put_text(unit_callable_body_scope_);
+    // The unit the lowering runs in (the first caller's) and its time unit
+    // and precision: SystemVerilog time formats and $unit code take them
+    // (audit C1).
+    if (specialized_hir_unit_ != nullptr) {
+        const auto& design = specialized_hir_unit_->design();
+        const auto unit = design.find_unit(specialized_hir_unit_->unit());
+        put_text(unit && unit->identity != nullptr ? HirIdSpelling::unit_key(*unit->identity)
+                                                   : std::string { });
+        const auto* const compilation = unit && unit->systemverilog != nullptr
+            ? &unit->systemverilog->compilation
+            : nullptr;
+        put_text(compilation != nullptr ? compilation->time_unit : std::string { });
+        put_text(compilation != nullptr ? compilation->time_precision : std::string { });
+    } else {
+        put_text({ });
+    }
+    // The design's SystemVerilog disable labels decide whether a named
+    // block keeps its markers and whether a disable is lowered (audit C3):
+    // the sets, sorted.
+    for (const auto* const labels : { disable_target_labels_, disable_declared_labels_ }) {
+        if (labels == nullptr) {
+            text.push_back('\0');
+            continue;
+        }
+        std::vector<std::string_view> sorted { labels->begin(), labels->end() };
+        std::ranges::sort(sorted);
+        text.push_back('\1');
+        put_word32(text, static_cast<std::uint32_t>(sorted.size()));
+        for (const auto label : sorted) {
+            put_text(label);
+        }
+    }
     for (const auto scope : { hir_process_scope_, hir_debug_root_scope_ }) {
         if (!scope.valid()) {
             text.push_back('\0');
@@ -1045,6 +1077,9 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         + (design_.string_objects_.size() - mark.strings);
     if (made != hir_cached_design_objects_ - mark.cached) {
         return refuse("design objects");
+    }
+    if (recording.resolved_by_path) {
+        return refuse("name resolved by hierarchy path");
     }
     // What the body made once by itself (a protected object's member
     // storage, a constant's or file's support storage, heap storage) a
@@ -1104,9 +1139,14 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     if (group.keys.empty() || !group.keys.front().program) {
         return refuse("no program");
     }
-    // Kept under its key and the context its lowering read; the context's
-    // units (the caller's) are units it depends on, themselves alone (not
-    // what they reference: the program names those by its references).
+    // Kept under its key and the context its lowering read. The context's
+    // units (the caller's place) are spelled in it but are not units the
+    // entry depends on: what a lowering reads from the caller is the
+    // context itself (its names, standards, time unit, the design's
+    // disable labels), objects it names by relocated references, and no
+    // name resolved by hierarchy path (refused above); a testbench edit
+    // keeps the entries its callers' context still spells
+    // (F-BF-R8-CALLER-DEPS, review-1210/r8-caller-deps.md).
     std::vector<std::string> context_units;
     const auto context = body_cache_context(state, context_units);
     if (!context) {
@@ -1598,8 +1638,6 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
                 group.validity_units.push_back(spelling.unit_keys()[unit]);
             }
         }
-        group.validity_units.insert(
-            group.validity_units.end(), context_units.begin(), context_units.end());
         std::ranges::sort(group.validity_units);
         group.validity_units.erase(
             std::ranges::unique(group.validity_units).begin(), group.validity_units.end());

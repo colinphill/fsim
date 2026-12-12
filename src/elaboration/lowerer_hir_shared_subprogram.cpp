@@ -2534,6 +2534,14 @@ Lowerer::lower_hir_shared_subprogram(
     // keyed by the occurrence instead.
     const bool specialization_program
         = key.starts_with(CallableKey::Part::module_specialization_body);
+    // The lowered-body cache does not keep a program that resolved a name
+    // by hierarchy path (REPLAN R8, audit C2).
+    if (hir_shared_nesting_ != nullptr && hir_shared_nesting_->recording != nullptr
+        && (!child.hierarchical_marks_.empty() || child.hierarchical_reference_used_
+            || child.hierarchical_signal_reference_used_
+            || child.hierarchical_reference_missed_ || child.hir_external_name_uses_ != 0U)) {
+        hir_shared_nesting_->recording->resolved_by_path = true;
+    }
     if (specialization_program) {
         if (!child.hierarchical_marks_.empty()
             || child.hierarchical_reference_used_

@@ -310,6 +310,16 @@ def main():
         check(counts.get("replayed") == filled
               and counts.get("entry unreadable", 0) == 0,
               f"vhdl: the corrupt entry was kept: {counts}")
+        # The testbench is edited where no caller's context changes (a
+        # comment): every group still replays (F-BF-R8-CALLER-DEPS).
+        bench = workspace / "tb.vhd"
+        bench.write_text(bench.read_text() + "-- edited\n")
+        run(arguments.fsim, workspace, "compile", "-q", "--standard", "2008", "tb.vhd")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb")
+        check(counts.get("replayed") == filled,
+              f"vhdl: a testbench comment dropped cached groups: {counts}")
+        check(uncached(arguments.fsim, workspace, "work.tb") == (digest, result),
+              "vhdl: tb after a comment edit differs from its elaboration without the cache")
         # Only the used package's checksum differs from the fill's (the
         # cache file rewritten; nothing recompiled): no entry replays.
         change_recorded_checksum(workspace, "dep_pkg")
@@ -404,6 +414,16 @@ def main():
         check(uncached(arguments.fsim, workspace, "work.tb") == (digest, result),
               "vhdl: tb with a renamed process differs from its elaboration "
               "without the cache")
+        # A body naming a signal by hierarchy path is not kept (audit C2).
+        for name in ("path_pkg.vhd", "tb_path.vhd"):
+            shutil.copy(FIXTURES / name, workspace / name)
+        run(arguments.fsim, workspace, "compile", "-q", "--standard", "2008",
+            "path_pkg.vhd", "tb_path.vhd")
+        counts, _, result = elaborate(arguments.fsim, workspace, "work.tb_path")
+        check(counts.get("refused name resolved by hierarchy path", 0) > 0
+              and counts.get("filled", 0) == 0,
+              f"vhdl: a body naming a path was kept: {counts}")
+        check(result == ["RESULT path=42"], f"vhdl tb_path: {result}")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -447,6 +467,34 @@ def main():
         check(counts.get("replayed", 0) == 0,
               f"sv: bodies of an edited unit were replayed: {counts}")
         check(result == ["RESULT total=100"], f"sv after edit: {result}")
+        # A second top disables a block of its own named like the package
+        # function's: the design's disable labels change, so what tb_sv
+        # filled alone is not replayed, and the design is the one
+        # elaborated without the cache (audit C3).
+        shutil.copy(FIXTURES / "disabler.sv", workspace / "disabler.sv")
+        run(arguments.fsim, workspace, *sv_options, "disabler.sv")
+        elaborate(arguments.fsim, workspace, "work.tb_sv")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb_sv",
+                                           "work.disabler")
+        check(uncached(arguments.fsim, workspace, "work.tb_sv", "work.disabler")
+              == (digest, result),
+              f"sv: tb_sv with disabler differs from its elaboration without the cache: {counts}")
+        check(result == ["RESULT total=100"], f"sv with disabler: {result}")
+        # A caller recompiled with another timescale alone: the package
+        # function's time format takes the caller's time unit, so what it
+        # filled is not replayed (audit C1).
+        caller = workspace / "tb_time.sv"
+        shutil.copy(FIXTURES / "tb_time.sv", caller)
+        run(arguments.fsim, workspace, *sv_options, "tb_time.sv")
+        elaborate(arguments.fsim, workspace, "work.tb_time")
+        counts = elaborate(arguments.fsim, workspace, "work.tb_time")[0]
+        check(counts.get("replayed", 0) > 0, f"sv tb_time did not replay: {counts}")
+        caller.write_text(caller.read_text().replace("`timescale 1ns/1ps", "`timescale 1ps/1ps"))
+        run(arguments.fsim, workspace, *sv_options, "tb_time.sv")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb_time")
+        check(uncached(arguments.fsim, workspace, "work.tb_time") == (digest, result),
+              f"sv: tb_time after a timescale change differs from its elaboration "
+              f"without the cache: {counts} {result}")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
     print("lowered-body cache: fill, replay and edit checks passed")

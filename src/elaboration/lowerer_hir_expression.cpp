@@ -16632,6 +16632,7 @@ std::optional<SignalId> Lowerer::hir_vhdl_external_signal_lookup(
     // template never replays it into another instance, where the object an
     // absolute name denotes may be the template's own signal).
     ++hir_instance_path_uses_;
+    ++hir_external_name_uses_;
     const auto target = specialized_hir_unit_->find_expression(
         expression->vhdl->operands.front());
     // The object by the pathname analysis recorded, walking the occurrences

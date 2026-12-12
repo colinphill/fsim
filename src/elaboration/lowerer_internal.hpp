@@ -9815,6 +9815,10 @@ private:
     // The package object requests of an outermost program lowering, in
     // order, with what each returned.
     struct BodyCacheRecording {
+        // A program of it named an object or the instance by a hierarchy
+        // path (an external or hierarchical name, %m): what that resolves
+        // to depends on units no key or validity unit names (audit C2).
+        bool resolved_by_path { };
         std::vector<std::pair<std::uint8_t, std::uint32_t>> requests;
         std::vector<std::optional<std::uint32_t>> results;
         // The calls it recorded for VPI (record_vpi_callee), all for the
@@ -10630,6 +10634,11 @@ private:
     // the reads of a delayed load port.
     std::vector<HierarchicalSignalRead> hierarchical_marks_;
     mutable std::uint64_t hir_instance_path_uses_ { };
+    // External names this lowerer resolved through the occurrences (never
+    // rolled back): the lowered-body cache keeps no program that resolved
+    // one (REPLAN R8, audit C2); a path that only spells the hierarchy
+    // (%m, 'PATH_NAME) is the context's.
+    mutable std::uint64_t hir_external_name_uses_ { };
     mutable bool hierarchical_reference_missed_ { };
     // A virtual call whose overrides include classes of design element
     // instances not yet elaborated was lowered: the process is retried once
