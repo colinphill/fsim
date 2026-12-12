@@ -1072,6 +1072,55 @@ bool publish_design_artifact(
         config, project, destination, diagnostics, &project);
 }
 
+namespace {
+
+// A trusted load's undecoded VHDL HIR state, kept out of the run's memory
+// (C4): written to an anonymous temporary file (std::tmpfile, removed when
+// closed, independent of the design file), else held in memory.
+class SpilledVhdlHirState {
+public:
+    [[nodiscard]] static std::shared_ptr<const SpilledVhdlHirState> make(
+        const std::string_view state)
+    {
+        auto result = std::make_shared<SpilledVhdlHirState>();
+        result->size_ = state.size();
+        if (std::FILE* const file = std::tmpfile()) {
+            result->file_.reset(file);
+            if (std::fwrite(state.data(), 1U, state.size(), file) == state.size()
+                && std::fflush(file) == 0) {
+                return result;
+            }
+            result->file_.reset();
+        }
+        result->memory_.assign(state);
+        return result;
+    }
+
+    /// The state's bytes, or nothing if the file cannot be read back.
+    [[nodiscard]] std::optional<std::string> read() const
+    {
+        if (!file_) {
+            return memory_;
+        }
+        std::string bytes(size_, '\0');
+        if (std::fseek(file_.get(), 0L, SEEK_SET) != 0
+            || std::fread(bytes.data(), 1U, size_, file_.get()) != size_) {
+            return std::nullopt;
+        }
+        return bytes;
+    }
+
+private:
+    struct Close {
+        void operator()(std::FILE* const file) const noexcept { std::fclose(file); }
+    };
+    std::unique_ptr<std::FILE, Close> file_;
+    std::string memory_;
+    std::size_t size_ { };
+};
+
+} // namespace
+
 std::optional<BuiltProject> load_design_artifact(
     const std::filesystem::path& directory,
     diagnostic::Engine& diagnostics)
@@ -1203,10 +1252,14 @@ std::optional<BuiltProject> load_design_artifact(
     const bool defer_vhdl_hir
         = elaboration::detail::TrustedArtifactLoad::active()
         && !elaboration::detail::TrustedArtifactLoad::verify_requested();
-    std::shared_ptr<const std::string> vhdl_hir_state;
+    // The state goes to a private anonymous temporary file (C4 run memory,
+    // Q-C4-6 b: cr_fc 41 MB out of the run's heap) and is read back only if
+    // something asks for the HIR; where no such file can be made it stays
+    // in memory.
+    std::shared_ptr<const SpilledVhdlHirState> vhdl_hir_state;
     if (compiled_hir_bytes && defer_vhdl_hir) {
         if (const auto state = compiled_hir_bundle_vhdl_state(*compiled_hir_bytes)) {
-            vhdl_hir_state = std::make_shared<const std::string>(*state);
+            vhdl_hir_state = SpilledVhdlHirState::make(*state);
         }
     }
     auto compiled_hir = !compiled_hir_bytes
@@ -1236,8 +1289,19 @@ std::optional<BuiltProject> load_design_artifact(
                         "vhdl_hir_decode"
                     };
                     diagnostic::Engine engine;
-                    auto hir = deserialize_trusted_vhdl_hir_state(
-                        *state, source, engine);
+                    const auto bytes = state->read();
+                    auto hir = bytes
+                        ? deserialize_trusted_vhdl_hir_state(*bytes, source, engine)
+                        : std::nullopt;
+                    if (!bytes) {
+                        // The private temporary file the state was written
+                        // to at load (SpilledVhdlHirState) cannot be read.
+                        std::fprintf(stderr,
+                            "fsim: fatal: the design's VHDL HIR state cannot "
+                            "be read back from its temporary file\n");
+                        std::fflush(stderr);
+                        std::abort();
+                    }
                     if (!hir) {
                         // The state passed the payload checksum when the
                         // design loaded: a decoder defect.
