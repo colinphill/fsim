@@ -21,6 +21,7 @@
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/runtime/simir.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -77,6 +78,9 @@ struct CachedBodyReference {
         // occurrence `text` spells (an occurrence chain from its root or
         // package; empty: no occurrence).
         heap_storage,
+        // A container the group's made container `index` is
+        // (CachedMadeContainer).
+        made_container,
     };
     Kind kind { Kind::requested };
     std::string text;
@@ -148,6 +152,26 @@ struct CachedProtectedStorage {
     friend bool operator==(const CachedProtectedStorage&, const CachedProtectedStorage&) = default;
 };
 
+// A container the lowering made once by itself (request object 5): a
+// package's VHDL support storage (the declaration at (`unit`, `ordinal`),
+// role `part`) or a heap's storage (the access type at (`unit`, `ordinal`),
+// its issued handles when `part` is 1, held by the occurrence `owner`
+// spells, empty: none), with its type and the span of its declaration (no
+// macro expansion).
+struct CachedMadeContainer {
+    bool heap { };
+    std::uint32_t unit { };
+    std::uint32_t ordinal { };
+    std::uint32_t part { };
+    std::string owner;
+    runtime::simir::ContainerType type;
+    std::string source_name;
+    std::string physical_source_name;
+    std::array<std::uint64_t, 6> locations { };
+
+    friend bool operator==(const CachedMadeContainer&, const CachedMadeContainer&) = default;
+};
+
 struct CachedBodyGroup {
     // The units its HIR ids are spelled by (logical keys,
     // HirIdSpelling::unit_key).
@@ -169,6 +193,8 @@ struct CachedBodyGroup {
     std::vector<CachedVpiCallee> vpi_callees;
     // Indexed by the member storage requests (object 4).
     std::vector<CachedProtectedStorage> protected_storage;
+    // Indexed by the made container requests (object 5).
+    std::vector<CachedMadeContainer> made_containers;
 };
 
 /// Keeps entries between elaborations (the application's store).

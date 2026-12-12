@@ -217,6 +217,20 @@ namespace {
                 writer.write(member.width);
             }
         }
+        writer.u64(group.made_containers.size());
+        for (const auto& made : group.made_containers) {
+            writer.write(made.heap);
+            writer.write(made.unit);
+            writer.write(made.ordinal);
+            writer.write(made.part);
+            writer.write(made.owner);
+            writer.write(made.type);
+            writer.write(made.source_name);
+            writer.write(made.physical_source_name);
+            for (const auto location : made.locations) {
+                writer.write(location);
+            }
+        }
         if (!writer.complete()) {
             return { };
         }
@@ -248,7 +262,7 @@ namespace {
             std::uint8_t kind { };
             if (!reader.read(kind)
                 || kind > static_cast<std::uint8_t>(
-                       elaboration::CachedBodyReference::Kind::heap_storage)
+                       elaboration::CachedBodyReference::Kind::made_container)
                 || !reader.read(reference.text) || !reader.read(reference.index)
                 || !reader.read(reference.ordinal) || !reader.read(reference.part)) {
                 return nullptr;
@@ -316,6 +330,24 @@ namespace {
                 if (!reader.read(member.declaration) || !reader.read(member.nested_type)
                     || !reader.read(member.type) || !reader.read(member.dimensions)
                     || !reader.read(member.signed_value) || !reader.read(member.width)) {
+                    return nullptr;
+                }
+            }
+        }
+        if (!reader.u64(count) || count > reader.remaining()) {
+            return nullptr;
+        }
+        group->made_containers.resize(count);
+        for (auto& made : group->made_containers) {
+            if (!reader.read(made.heap) || !reader.read(made.unit)
+                || !reader.read(made.ordinal) || !reader.read(made.part)
+                || !reader.read(made.owner) || !reader.read(made.type)
+                || !reader.read(made.source_name)
+                || !reader.read(made.physical_source_name)) {
+                return nullptr;
+            }
+            for (auto& location : made.locations) {
+                if (!reader.read(location)) {
                     return nullptr;
                 }
             }

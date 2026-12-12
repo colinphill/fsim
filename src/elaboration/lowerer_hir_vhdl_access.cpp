@@ -698,24 +698,15 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
             }
             // Made once per owner and type (vhdl_shared_heap_storage_).
             const CachedDesignObjectScope made_once { *this };
-            const auto name = owner + ".@vhdl-heap."
-                + std::to_string(type->id.value()) + "."
-                + std::string { part };
+            const auto name = hir_vhdl_heap_storage_name(
+                owner, type->id.value(), part == "handles");
             const auto& container_type = process_.container_register_types
                 [static_cast<std::size_t>(value)];
-            guard_design_write();
-            const auto object = static_cast<ContainerObjectId>(
-                design_.container_objects_.size());
-            ElaboratedDesign::record_owner(design_.container_owners_,
-                design_.container_object_info_.size(), owner_occurrence);
-            design_.container_object_info_.push_back(ContainerObjectInfo {
-                object, name, container_type,
-                hir_source_span(declaration.source), false,
-                frontend::PortDirection::Unknown, std::nullopt });
-            design_.container_objects_.push_back(ContainerObject {
-                name, default_container_value(container_type),
-                std::nullopt });
-            design_.container_by_name_.emplace(name, object);
+            const auto object = make_hir_design_container(
+                HirMadeContainer { true, true, type->id.value(),
+                    part == "handles" ? 1U : 0U, owner_occurrence->value() },
+                name, container_type, hir_source_span(declaration.source),
+                owner_occurrence);
             design_.vhdl_shared_heap_storage_.emplace(key, object);
             return object;
         };
@@ -833,21 +824,12 @@ ContainerObjectId Lowerer::hir_vhdl_protected_heap_storage(
         ? design_.occurrences_.at(*owner_occurrence).path
         : std::string { "@vhdl-protected-pool" };
     const auto key = std::tuple { owner_key, type, handles };
-    const auto name = owner_name + ".@vhdl-heap." + std::to_string(type)
-        + (handles ? ".handles" : ".objects");
+    const auto name = hir_vhdl_heap_storage_name(owner_name, type, handles);
     // Made once per owner and type (vhdl_shared_heap_storage_).
     const CachedDesignObjectScope made_once { *this };
-    guard_design_write();
-    const auto object = static_cast<ContainerObjectId>(
-        design_.container_objects_.size());
-    ElaboratedDesign::record_owner(design_.container_owners_,
-        design_.container_object_info_.size(), owner_occurrence);
-    design_.container_object_info_.push_back(ContainerObjectInfo {
-        object, name, container_type, span, false,
-        frontend::PortDirection::Unknown, std::nullopt });
-    design_.container_objects_.push_back(ContainerObject {
-        name, default_container_value(container_type), std::nullopt });
-    design_.container_by_name_.emplace(name, object);
+    const auto object = make_hir_design_container(
+        HirMadeContainer { true, true, type, handles ? 1U : 0U, owner_key },
+        name, container_type, span, owner_occurrence);
     design_.vhdl_shared_heap_storage_.emplace(key, object);
     return object;
 }

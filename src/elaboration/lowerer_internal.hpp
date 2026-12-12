@@ -9779,6 +9779,35 @@ private:
         bool protected_slots);
     // The persisted lowered-body cache (REPLAN R8, lowerer_body_cache.cpp).
     struct HirSharedNesting;
+    // A design container a lowering makes once, at first use (REPLAN R8):
+    // a package's VHDL support storage (`id` its declaration, `part` the
+    // role) or a heap's storage (`id` the access type, `part` 1 for the
+    // issued handles, `owner` the owner occurrence or all ones). A replay
+    // makes it again when `replayable` (a package's own object; a heap).
+    struct HirMadeContainer {
+        bool heap { };
+        bool replayable { };
+        std::uint32_t id { };
+        std::uint32_t part { };
+        std::uint32_t owner { 0xffff'ffffU };
+    };
+    // Makes it (name, type, span, owner occurrence; VHDL support storage
+    // origin when not a heap) and notes it for the lowered-body cache; the
+    // caller enters it in its table.
+    ContainerObjectId make_hir_design_container(const HirMadeContainer& made,
+        const std::string& name, const ContainerType& type,
+        const frontend::SourceSpan& span, std::optional<OccurrenceId> owner);
+    // Their names, by which the design finds them (container_by_name_): a
+    // file's (role 0 its open flag, 1 its handle) or constant's (2 its
+    // initialized flag, 3 its value) support storage in `scope` (a
+    // hierarchy path or "package") under the package instance path
+    // `instances`; a heap's of an owner path (or the protected pool).
+    [[nodiscard]] static std::string hir_vhdl_support_storage_name(
+        std::string_view scope, std::string_view instances,
+        semantic::DeclarationId declaration, std::string_view name,
+        std::uint32_t role);
+    [[nodiscard]] static std::string hir_vhdl_heap_storage_name(
+        std::string_view owner, std::uint32_t type, bool handles);
     // The package object requests of an outermost program lowering, in
     // order, with what each returned.
     struct BodyCacheRecording {
@@ -9798,6 +9827,12 @@ private:
             std::vector<ContainerObjectId> made;
         };
         std::vector<ProtectedStorage> protected_storage;
+        // The containers it made once by itself (request object 5).
+        struct MadeContainer {
+            HirMadeContainer made;
+            ContainerObjectId container { };
+        };
+        std::vector<MadeContainer> made_containers;
     };
     // The design as an outermost program lowering began.
     struct BodyCacheMark {
@@ -9854,6 +9889,15 @@ private:
     // `sink` (REPLAN R8): false when it has no spelling.
     [[nodiscard]] bool body_cache_spell_container(detail::LoweredBodyCacheState& state,
         std::uint32_t container, KeyContainerSink& sink, unsigned depth = 0U) const;
+    // A container made once outside any package object request, with the
+    // design objects and writes counted from `objects`/`writes`: recorded
+    // as a request the replay makes again when replayable.
+    void body_cache_note_made_container(const HirMadeContainer& made,
+        ContainerObjectId container, std::size_t objects, std::size_t writes) const;
+    // The name it has (make_hir_design_container), held by `owner`; none
+    // without its declaration.
+    [[nodiscard]] std::optional<std::string> body_cache_made_name(
+        const HirMadeContainer& made, std::optional<OccurrenceId> owner) const;
     // The overlay of an overlay class a shared-program key names, for the
     // key's persisted spelling (REPLAN R8).
     void body_cache_note_overlay(std::uint32_t overlay_class,

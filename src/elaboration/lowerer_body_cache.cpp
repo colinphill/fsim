@@ -920,6 +920,42 @@ std::optional<ElaboratedDesign::CachedSubprogramKey> Lowerer::body_cache_replaye
     return found->second;
 }
 
+void Lowerer::body_cache_note_made_container(const HirMadeContainer& made,
+    const ContainerObjectId container, const std::size_t objects,
+    const std::size_t writes) const
+{
+    if (!made.replayable || hir_request_depth_ != 0U || hir_shared_nesting_ == nullptr
+        || hir_shared_nesting_->recording == nullptr) {
+        return;
+    }
+    auto& recording = *hir_shared_nesting_->recording;
+    recording.requests.emplace_back(std::uint8_t { 5U },
+        static_cast<std::uint32_t>(recording.made_containers.size()));
+    recording.results.push_back(std::nullopt);
+    recording.made_containers.push_back({ made, container });
+    hir_request_design_objects_ += design_object_count() - objects;
+    hir_request_design_writes_ += design_writes_noted() - writes;
+}
+
+std::optional<std::string> Lowerer::body_cache_made_name(
+    const HirMadeContainer& made, const std::optional<OccurrenceId> owner) const
+{
+    if (made.heap) {
+        return hir_vhdl_heap_storage_name(owner ? std::string_view {
+                                                     design_.occurrences_.at(*owner).path }
+                                                : std::string_view { "@vhdl-protected-pool" },
+            made.id, made.part != 0U);
+    }
+    const auto declaration = semantic::DeclarationId::from_index(made.id);
+    const auto* found = specialized_hir_unit_ != nullptr && made.part < 4U
+        ? specialized_hir_unit_->design().vhdl_hir.find_declaration(declaration)
+        : nullptr;
+    if (found == nullptr) {
+        return std::nullopt;
+    }
+    return hir_vhdl_support_storage_name("package", { }, declaration, found->name, made.part);
+}
+
 void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     const BodyCacheRecording& recording, const HirSharedNesting& nesting)
 {
@@ -1010,8 +1046,9 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     std::map<std::pair<DesignIdKind, std::uint32_t>, std::uint32_t> requested;
     for (std::size_t index { }; index < recording.requests.size(); ++index) {
         const auto [object, declaration] = recording.requests[index];
-        if (object == 4U) {
-            // Member storage (`declaration`: its index), spelled below.
+        if (object == 4U || object == 5U) {
+            // Member storage or a made container (`declaration`: its
+            // index), spelled below.
             group.requests.push_back(CachedBodyRequest { object, 0U, declaration });
             continue;
         }
@@ -1049,6 +1086,37 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
                 std::pair { storage, member });
         }
     }
+    // The containers it made once by itself: each made again by a replay,
+    // by its declaration or access type, owner, type and span.
+    std::unordered_map<std::uint32_t, std::uint32_t> made_containers;
+    for (std::uint32_t index { }; index < recording.made_containers.size(); ++index) {
+        const auto& [record, container] = recording.made_containers[index];
+        made_containers.try_emplace(static_cast<std::uint32_t>(container), index);
+        const auto& info = design_.container_object_info_.at(container);
+        const auto& span = info.declaration_span;
+        const auto owner = record.owner == std::numeric_limits<std::uint32_t>::max()
+            ? std::nullopt
+            : std::optional { OccurrenceId::from_index(record.owner) };
+        if (body_cache_made_name(record, owner) != info.name) {
+            return refuse("made container name");
+        }
+        if (!span.expansion_stack.empty() || span.macro_origin != nullptr) {
+            return refuse("made container span");
+        }
+        const auto spelled = spelling.spell(
+            record.heap ? HirTable::type : HirTable::declaration, record.id);
+        auto owner_text = owner ? spell_occurrence(state, design_.occurrences_, spelling,
+                                      *owner, unit_index)
+                                : std::optional { std::string { } };
+        if (!spelled || !owner_text) {
+            return refuse("made container without a spelling");
+        }
+        group.made_containers.push_back(CachedMadeContainer { record.heap,
+            unit_index(spelled->unit), spelled->ordinal, record.part, std::move(*owner_text),
+            info.type, span.source_name.str(), span.physical_source_name.str(),
+            { span.begin.offset, span.begin.line, span.begin.column, span.end.offset,
+                span.end.line, span.end.column } });
+    }
     const char* refusal = nullptr;
     // An anchor's reference (spell_id for a container; set below).
     std::function<bool(std::uint32_t&)> spell_anchor;
@@ -1058,6 +1126,11 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         case DesignIdKind::container:
         case DesignIdKind::string_object: {
             if (kind == DesignIdKind::container) {
+                if (const auto found = made_containers.find(id);
+                    found != made_containers.end()) {
+                    id = reference({ Reference::Kind::made_container, { }, found->second, 0U });
+                    return true;
+                }
                 if (const auto found = made_members.find(id); found != made_members.end()) {
                     id = reference({ Reference::Kind::made_member, { },
                         found->second.first, 0U, found->second.second });
@@ -1191,6 +1264,9 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         return true;
     };
 
+    spell_anchor = [&](std::uint32_t& anchor) {
+        return spell_id(DesignIdKind::container, anchor);
+    };
     // Its member storage: the object and what each variable's storage is.
     for (const auto& storage : recording.protected_storage) {
         auto anchor = static_cast<std::uint32_t>(storage.anchor);
@@ -1222,9 +1298,6 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         group.programs.back().name.clear();
         group.records.push_back(design_.subprogram_records_[program]);
     }
-    spell_anchor = [&](std::uint32_t& anchor) {
-        return spell_id(DesignIdKind::container, anchor);
-    };
     if (!rewrite(group.programs, group.records, spell_id)) {
         return refuse(refusal != nullptr ? refusal : "operation");
     }
@@ -1326,6 +1399,10 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             case Reference::Kind::made_member:
                 id = static_cast<std::uint32_t>(
                     recording.protected_storage.at(value.index).made.at(value.part));
+                return true;
+            case Reference::Kind::made_container:
+                id = static_cast<std::uint32_t>(
+                    recording.made_containers.at(value.index).container);
                 return true;
             case Reference::Kind::container_storage:
             case Reference::Kind::container_support:
@@ -1478,15 +1555,20 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         }
         units.push_back(*local);
     }
-    // Everything it names, before it writes anything.
+    // Everything it names, before it writes anything; what an earlier
+    // request of its own makes (a package's occurrence, a constant's
+    // support storage) is named again once its requests are made, as the
+    // lowering made them in that order.
     std::vector<std::uint32_t> resolved(group->references.size());
-    for (std::size_t index { }; index < group->references.size(); ++index) {
+    std::vector<bool> known(group->references.size());
+    const auto resolve = [&](const std::size_t index) -> const char* {
         const auto& value = group->references[index];
         switch (value.kind) {
         case Reference::Kind::requested:
         case Reference::Kind::group_program:
         case Reference::Kind::made_member:
-            continue;
+        case Reference::Kind::made_container:
+            return nullptr;
         case Reference::Kind::heap_storage: {
             std::uint32_t owner = std::numeric_limits<std::uint32_t>::max();
             if (!value.text.empty()) {
@@ -1495,7 +1577,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                         return at < units.size() ? std::optional { units[at] } : std::nullopt;
                     });
                 if (!occurrence) {
-                    return miss("heap owner");
+                    return "heap owner";
                 }
                 owner = occurrence->value();
             }
@@ -1507,10 +1589,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                       std::tuple { owner, *type, value.part != 0U })
                 : design_.vhdl_shared_heap_storage_.end();
             if (found == design_.vhdl_shared_heap_storage_.end()) {
-                return miss("heap storage");
+                return "heap storage";
             }
             resolved[index] = static_cast<std::uint32_t>(found->second);
-            continue;
+            return nullptr;
         }
         case Reference::Kind::anchored_member: {
             // Its anchor is an earlier reference, resolved here.
@@ -1520,27 +1602,27 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                 : std::nullopt;
             if (!object || value.part == 0U
                 || value.part >= design_.vhdl_protected_object_info_[*object].members.size()) {
-                return miss("member of an anchored object");
+                return "member of an anchored object";
             }
             resolved[index] = static_cast<std::uint32_t>(
                 design_.vhdl_protected_object_info_[*object].members[value.part].storage);
-            continue;
+            return nullptr;
         }
         case Reference::Kind::external_program: {
             const auto found = state.program_by_key.find(value.text);
             if (found == state.program_by_key.end()
                 || found->second >= design_.subprograms_.size()
                 || state.program_keys[found->second] != value.text) {
-                return miss("earlier program");
+                return "earlier program";
             }
             resolved[index] = found->second;
-            continue;
+            return nullptr;
         }
         default:
             break;
         }
         if (value.index >= units.size()) {
-            return miss("unit index");
+            return "unit index";
         }
         const auto declared_object = value.kind == Reference::Kind::container_storage
             || value.kind == Reference::Kind::container_support
@@ -1552,7 +1634,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             declared_object ? HirTable::declaration : hir_table(value.kind),
             SpelledHirId { units[value.index], value.ordinal });
         if (!found) {
-            return miss("HIR id");
+            return "HIR id";
         }
         if (declared_object) {
             std::optional<std::uint32_t> object;
@@ -1573,7 +1655,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                 break;
             }
             if (!object) {
-                return miss(value.kind == Reference::Kind::protected_member
+                return (value.kind == Reference::Kind::protected_member
                         ? "protected member of a declaration"
                         : value.kind == Reference::Kind::container_storage
                         ? "storage of a declaration"
@@ -1582,9 +1664,43 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                         : "object of a declaration");
             }
             resolved[index] = *object;
-            continue;
+            return nullptr;
         }
         resolved[index] = *found;
+        return nullptr;
+    };
+    const auto deferred_kind = [](const Reference::Kind kind) {
+        switch (kind) {
+        case Reference::Kind::requested:
+        case Reference::Kind::group_program:
+        case Reference::Kind::made_member:
+        case Reference::Kind::made_container:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const bool requests = !group->requests.empty();
+    for (std::size_t index { }; index < group->references.size(); ++index) {
+        if (deferred_kind(group->references[index].kind)) {
+            continue;
+        }
+        // An anchored member after its anchor.
+        const auto& value = group->references[index];
+        if (value.kind == Reference::Kind::anchored_member
+            && (value.index >= index || !known[value.index])) {
+            if (!requests) {
+                return miss("member of an anchored object");
+            }
+            continue;
+        }
+        if (const auto* why = resolve(index)) {
+            if (!requests) {
+                return miss(why);
+            }
+            continue;
+        }
+        known[index] = true;
     }
     for (const auto& callee : group->vpi_callees) {
         if (callee.site >= group->references.size()
@@ -1618,6 +1734,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         case Reference::Kind::container_support:
         case Reference::Kind::protected_member:
         case Reference::Kind::anchored_member: {
+            if (!known[storage.anchor]) {
+                // Named once the requests before it are made.
+                break;
+            }
             const auto object = design_.protected_object_first_anchored(
                 static_cast<ContainerObjectId>(resolved[storage.anchor]));
             if (!object
@@ -1649,6 +1769,36 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         }
         member_specs.push_back(std::move(specs));
     }
+    // The containers it made once, as the lowering made them.
+    struct MadeInput {
+        HirMadeContainer made;
+        std::optional<OccurrenceId> owner;
+        std::string name;
+        frontend::SourceSpan span;
+    };
+    std::vector<MadeInput> made_inputs;
+    made_inputs.reserve(group->made_containers.size());
+    for (const auto& made : group->made_containers) {
+        const auto id = made.unit < units.size()
+            ? spelling.find(made.heap ? HirTable::type : HirTable::declaration,
+                  SpelledHirId { units[made.unit], made.ordinal })
+            : std::nullopt;
+        if (!id) {
+            return miss("made container id");
+        }
+        MadeInput input;
+        input.made = HirMadeContainer { made.heap, true, *id, made.part };
+        if (!made.heap && !body_cache_made_name(input.made, std::nullopt)) {
+            return miss("made container declaration");
+        }
+        input.span.source_name = made.source_name;
+        input.span.physical_source_name = made.physical_source_name;
+        input.span.begin = frontend::SourceLocation { made.locations[0], made.locations[1],
+            made.locations[2] };
+        input.span.end = frontend::SourceLocation { made.locations[3], made.locations[4],
+            made.locations[5] };
+        made_inputs.push_back(std::move(input));
+    }
     std::vector<semantic::DeclarationId> declarations;
     declarations.reserve(group->requests.size());
     for (std::size_t index { }; index < group->requests.size(); ++index) {
@@ -1668,6 +1818,13 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             declarations.emplace_back();
             continue;
         }
+        if (request.object == 5U) {
+            if (request.ordinal >= made_inputs.size()) {
+                return miss("made container index");
+            }
+            declarations.emplace_back();
+            continue;
+        }
         if (request.unit >= units.size()) {
             return miss("unit index");
         }
@@ -1683,14 +1840,59 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     std::vector<std::optional<std::uint32_t>> results;
     results.reserve(group->requests.size());
     std::vector<std::vector<ContainerObjectId>> made(group->protected_storage.size());
+    std::vector<ContainerObjectId> made_objects(made_inputs.size());
     for (std::size_t index { }; index < group->requests.size(); ++index) {
         const auto declaration = declarations[index];
         std::optional<std::uint32_t> result;
         switch (group->requests[index].object) {
+        case 5U: {
+            // Found if another lowering made it first, as the lowering
+            // would.
+            const auto ordinal = group->requests[index].ordinal;
+            auto& input = made_inputs[ordinal];
+            const auto& type = group->made_containers[ordinal].type;
+            // Its owner (a package's occurrence an earlier request made).
+            if (!group->made_containers[ordinal].owner.empty()) {
+                input.owner = resolve_occurrence(state, design_.occurrences_, spelling,
+                    group->made_containers[ordinal].owner, [&](const std::uint32_t at) {
+                        return at < units.size() ? std::optional { units[at] } : std::nullopt;
+                    });
+                if (!input.owner) {
+                    return miss("made container owner");
+                }
+                input.made.owner = input.owner->value();
+            }
+            input.name = *body_cache_made_name(input.made, input.owner);
+            const auto make = [&](auto& table, const auto& key) {
+                if (const auto found = table.find(key); found != table.end()) {
+                    return found->second;
+                }
+                const auto object = make_hir_design_container(
+                    input.made, input.name, type, input.span, input.owner);
+                table.emplace(key, object);
+                return object;
+            };
+            made_objects[ordinal] = input.made.heap
+                ? make(design_.vhdl_shared_heap_storage_,
+                      std::tuple { input.made.owner, input.made.id, input.made.part != 0U })
+                : make(design_.vhdl_support_storage_,
+                      std::tuple { ~std::uint64_t { }, std::vector<std::uint64_t> { },
+                          std::uint64_t { input.made.id },
+                          static_cast<std::uint8_t>(input.made.part) });
+            results.emplace_back();
+            continue;
+        }
         case 4U: {
             const auto storage = group->requests[index].ordinal;
             const auto& value = group->references[group->protected_storage[storage].anchor];
             std::optional<ContainerObjectId> anchor;
+            const auto at = group->protected_storage[storage].anchor;
+            if (!deferred_kind(value.kind) && !known[at]) {
+                if (resolve(at) != nullptr) {
+                    return miss("member storage object");
+                }
+                known[at] = true;
+            }
             if (value.kind == Reference::Kind::requested) {
                 if (const auto earlier = results[value.index]) {
                     anchor = static_cast<ContainerObjectId>(*earlier);
@@ -1732,6 +1934,16 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         }
         results.push_back(result);
     }
+    // What its requests made, named now.
+    for (std::size_t index { }; index < group->references.size(); ++index) {
+        if (known[index] || deferred_kind(group->references[index].kind)) {
+            continue;
+        }
+        if (const auto* why = resolve(index)) {
+            return miss(why);
+        }
+        known[index] = true;
+    }
     const auto first = design_.subprograms_.size();
     for (std::size_t index { }; index < group->references.size(); ++index) {
         const auto& value = group->references[index];
@@ -1744,6 +1956,11 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             resolved[index] = *results[value.index];
         } else if (value.kind == Reference::Kind::group_program) {
             resolved[index] = static_cast<std::uint32_t>(first + value.index);
+        } else if (value.kind == Reference::Kind::made_container) {
+            if (value.index >= made_objects.size()) {
+                return miss("made container");
+            }
+            resolved[index] = static_cast<std::uint32_t>(made_objects[value.index]);
         } else if (value.kind == Reference::Kind::made_member) {
             if (value.index >= made.size() || value.part >= made[value.index].size()) {
                 return miss("made member");

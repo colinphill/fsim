@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Lowered-body cache fixture (REPLAN R8): package subprograms shared by
 -- every call, one reading a package constant, one a package signal.
+use std.textio.all;
 use work.dep_pkg.all;
 
 package calc_pkg is
@@ -23,6 +24,15 @@ package calc_pkg is
   end record;
   constant PAIR : pair_t := (a => 2, b => 5);
   function pair_sum(x : integer) return integer;
+  -- Storage a body makes at its first use: a protected object's heap and
+  -- a package file's open flag and handle.
+  type stack_t is protected
+    procedure push(n : integer);
+    impure function total return integer;
+  end protected;
+  shared variable stack : stack_t;
+  procedure push_twice(n : integer);
+  procedure log_value(n : integer);
 end package;
 
 package body calc_pkg is
@@ -57,4 +67,39 @@ package body calc_pkg is
   begin
     return x + PAIR.a + PAIR.b;
   end function;
+  type stack_t is protected body
+    type node_t;
+    type node_ptr is access node_t;
+    type node_t is record
+      value : integer;
+      next_node : node_ptr;
+    end record;
+    variable head : node_ptr := null;
+    procedure push(n : integer) is
+    begin
+      head := new node_t'(n, head);
+    end procedure;
+    impure function total return integer is
+      variable p : node_ptr := head;
+      variable s : integer := 0;
+    begin
+      while p /= null loop
+        s := s + p.value;
+        p := p.next_node;
+      end loop;
+      return s;
+    end function;
+  end protected body;
+  procedure push_twice(n : integer) is
+  begin
+    stack.push(n);
+    stack.push(n + 1);
+  end procedure;
+  file log_file : text open write_mode is "cache_log.txt";
+  procedure log_value(n : integer) is
+    variable l : line;
+  begin
+    write(l, n);
+    writeline(log_file, l);
+  end procedure;
 end package body;

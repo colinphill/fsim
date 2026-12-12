@@ -4,6 +4,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include <array>
 #include <cstdio>
 
 namespace fsim::elaboration {
@@ -2003,6 +2004,54 @@ bool Lowerer::hir_vhdl_design_level_declaration(
     return true;
 }
 
+std::string Lowerer::hir_vhdl_support_storage_name(const std::string_view scope,
+    const std::string_view instances, const semantic::DeclarationId declaration,
+    const std::string_view name, const std::uint32_t role)
+{
+    static constexpr std::array<std::string_view, 4> roles {
+        ".@opened", ".@handle", ".@initialized", ".@value"
+    };
+    std::string text { role < 2U ? "@vhdl-file:" : "@vhdl-constant:" };
+    text.append(scope).append("@").append(instances);
+    text.append(std::to_string(declaration.value())).append(".").append(name);
+    text.append(roles.at(role));
+    return text;
+}
+
+std::string Lowerer::hir_vhdl_heap_storage_name(
+    const std::string_view owner, const std::uint32_t type, const bool handles)
+{
+    std::string text { owner };
+    text.append(".@vhdl-heap.").append(std::to_string(type));
+    text.append(handles ? ".handles" : ".objects");
+    return text;
+}
+
+ContainerObjectId Lowerer::make_hir_design_container(const HirMadeContainer& made,
+    const std::string& name, const ContainerType& type,
+    const frontend::SourceSpan& span, const std::optional<OccurrenceId> owner)
+{
+    const auto objects = design_object_count();
+    const auto writes = design_writes_noted();
+    guard_design_write();
+    const auto storage = static_cast<ContainerObjectId>(
+        design_.container_objects_.size());
+    ElaboratedDesign::record_owner(design_.container_owners_,
+        design_.container_object_info_.size(), owner); // gate BE H5
+    design_.container_object_info_.push_back(ContainerObjectInfo {
+        storage, name, type, span, false, frontend::PortDirection::Unknown,
+        std::nullopt });
+    if (!made.heap) {
+        design_.container_object_info_.back().origin
+            = support::GeneratedObjectOrigin::vhdl_support_storage;
+    }
+    design_.container_objects_.push_back(ContainerObject {
+        name, default_container_value(type), std::nullopt });
+    design_.container_by_name_.emplace(name, storage);
+    body_cache_note_made_container(made, storage, objects, writes);
+    return storage;
+}
+
 std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
     const std::span<const semantic::ExpressionId> actuals)
 {
@@ -2037,12 +2086,8 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
             : std::nullopt;
         const bool package = unit && unit->vhdl != nullptr
             && unit->vhdl->kind == semantic::vhdl::UnitKind::package;
-        // The design finds a file object's state by this name in its
-        // container_by_name_ map.
-        const auto key = std::string { "@vhdl-file:" }
-            + (package ? std::string { "package" } : hierarchy_) + "@"
-            + std::to_string(declaration_id->value()) + "."
-            + declaration->name;
+        const auto scope = package ? std::string_view { "package" }
+                                   : std::string_view { hierarchy_ };
         // By the occurrence and the declaration (gate BE H6); the name only
         // names the storage.
         if (!package && !occurrence_ && semantic::lookup_verify_enabled()) {
@@ -2066,27 +2111,20 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
                 type.index_left = 0;
                 type.index_right = 0;
                 type.dimensions.push_back({ 0, 0 });
-                guard_design_write();
-                const auto storage = static_cast<ContainerObjectId>(
-                    design_.container_objects_.size());
-                ElaboratedDesign::record_owner(design_.container_owners_,
-                    design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
-                design_.container_object_info_.push_back(ContainerObjectInfo {
-                    storage, name, type, hir_source_span(declaration->source),
-                    false, frontend::PortDirection::Unknown, std::nullopt });
-                design_.container_object_info_.back().origin
-                    = support::GeneratedObjectOrigin::vhdl_support_storage;
-                design_.container_objects_.push_back(ContainerObject {
-                    name, default_container_value(type), std::nullopt });
-                design_.container_by_name_.emplace(name, storage);
+                // VHDL support storage: no hierarchy scope (gate BE H5).
+                const auto storage = make_hir_design_container(
+                    HirMadeContainer { false, package, declaration_id->value(), role },
+                    name, type, hir_source_span(declaration->source), std::nullopt);
                 found = design_.vhdl_support_storage_
                             .emplace(storage_key, storage)
                             .first;
             }
             return found->second;
         };
-        const auto flag_storage = storage_for(key + ".@opened", 1U, 0U);
-        const auto handle_storage = storage_for(key + ".@handle", 32U, 1U);
+        const auto flag_storage = storage_for(hir_vhdl_support_storage_name(
+            scope, { }, *declaration_id, declaration->name, 0U), 1U, 0U);
+        const auto handle_storage = storage_for(hir_vhdl_support_storage_name(
+            scope, { }, *declaration_id, declaration->name, 1U), 32U, 1U);
         if (package) {
             hir_vhdl_package_support_objects_.insert(flag_storage);
             hir_vhdl_package_support_objects_.insert(handle_storage);
@@ -2210,14 +2248,12 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     for (const auto instance : instance_path) {
         instance_key += std::to_string(instance.value()) + "/";
     }
-    // The design finds a constant's elaboration state by this name in its
-    // container_by_name_ map.
-    const auto key = std::string { "@vhdl-constant:" }
-        + (package ? std::string { "package" } : hierarchy_) + "@"
-        + instance_key + std::to_string(declaration_id.value()) + "."
-        + declaration->name;
-    const auto flag_name = key + ".@initialized";
-    const auto value_name = key + ".@value";
+    const auto scope = package ? std::string_view { "package" }
+                               : std::string_view { hierarchy_ };
+    const auto flag_name = hir_vhdl_support_storage_name(
+        scope, instance_key, declaration_id, declaration->name, 2U);
+    const auto value_name = hir_vhdl_support_storage_name(
+        scope, instance_key, declaration_id, declaration->name, 3U);
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
 
     // By the occurrence, instance path and declaration (gate BE H6); the
@@ -2246,19 +2282,11 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         type.index_left = 0;
         type.index_right = 0;
         type.dimensions.push_back({ 0, 0 });
-        guard_design_write();
-        const auto storage = static_cast<ContainerObjectId>(
-            design_.container_objects_.size());
-        ElaboratedDesign::record_owner(design_.container_owners_,
-            design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
-        design_.container_object_info_.push_back(ContainerObjectInfo {
-            storage, flag_name, type, hir_source_span(declaration->source),
-            false, frontend::PortDirection::Unknown, std::nullopt });
-        design_.container_object_info_.back().origin
-            = support::GeneratedObjectOrigin::vhdl_support_storage;
-        design_.container_objects_.push_back(ContainerObject {
-            flag_name, default_container_value(type), std::nullopt });
-        design_.container_by_name_.emplace(flag_name, storage);
+        // VHDL support storage: no hierarchy scope (gate BE H5).
+        const auto storage = make_hir_design_container(
+            HirMadeContainer { false, package && instance_ids.empty(),
+                declaration_id.value(), 2U },
+            flag_name, type, hir_source_span(declaration->source), std::nullopt);
         flag = design_.vhdl_support_storage_.emplace(storage_key(2U), storage)
                    .first;
     }
@@ -2298,19 +2326,11 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         type.index_left = 0;
         type.index_right = 0;
         type.dimensions.push_back({ 0, 0 });
-        guard_design_write();
-        const auto storage = static_cast<ContainerObjectId>(
-            design_.container_objects_.size());
-        ElaboratedDesign::record_owner(design_.container_owners_,
-            design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
-        design_.container_object_info_.push_back(ContainerObjectInfo {
-            storage, value_name, type, hir_source_span(declaration->source),
-            false, frontend::PortDirection::Unknown, std::nullopt });
-        design_.container_object_info_.back().origin
-            = support::GeneratedObjectOrigin::vhdl_support_storage;
-        design_.container_objects_.push_back(ContainerObject {
-            value_name, default_container_value(type), std::nullopt });
-        design_.container_by_name_.emplace(value_name, storage);
+        // VHDL support storage: no hierarchy scope (gate BE H5).
+        const auto storage = make_hir_design_container(
+            HirMadeContainer { false, package && instance_ids.empty(),
+                declaration_id.value(), 3U },
+            value_name, type, hir_source_span(declaration->source), std::nullopt);
         stored = design_.vhdl_support_storage_.emplace(storage_key(3U), storage)
                      .first;
     }

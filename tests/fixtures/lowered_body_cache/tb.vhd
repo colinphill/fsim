@@ -14,9 +14,12 @@ begin
     end loop;
     bump(3);
     bump(4);
+    push_twice(5);
+    log_value(total);
     report "RESULT total=" & integer'image(total) & " ticks="
       & integer'image(with_ticks(1)) & " counter="
-      & integer'image(counter.get) & " pair=" & integer'image(pair_sum(1));
+      & integer'image(counter.get) & " pair=" & integer'image(pair_sum(1))
+      & " stack=" & integer'image(stack.total);
     wait;
   end process;
 end architecture;
