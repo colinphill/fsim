@@ -8680,6 +8680,7 @@ private:
             : lowerer_ { lowerer }
             , before_ { lowerer.design_object_count() }
             , containers_ { lowerer.design_.container_objects_.size() }
+            , writes_ { design_writes_noted() }
             , outermost_ { hir_cached_design_object_depth_++ == 0U }
         {
         }
@@ -8692,6 +8693,7 @@ private:
             if (outermost_) {
                 hir_cached_design_objects_
                     += lowerer_.design_object_count() - before_;
+                hir_cached_design_writes_ += design_writes_noted() - writes_;
                 if (lowerer_.design_.container_objects_.size() != containers_
                     && support::trace_enabled(
                         support::TraceChannel::hir_frames)) {
@@ -8705,6 +8707,7 @@ private:
         const Lowerer& lowerer_;
         std::size_t before_ { };
         std::size_t containers_ { };
+        std::size_t writes_ { };
         bool outermost_ { };
     };
     [[nodiscard]] std::size_t design_object_count() const noexcept
@@ -8716,27 +8719,31 @@ private:
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return cached_design_objects([&] { return package_constant_signal_(declaration); });
+        return body_cache_note_request(0U, declaration,
+            cached_design_objects([&] { return package_constant_signal_(declaration); }));
     }
     [[nodiscard]] std::optional<ContainerObjectId>
     request_package_container_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return cached_design_objects([&] { return package_container_object_(declaration); });
+        return body_cache_note_request(1U, declaration,
+            cached_design_objects([&] { return package_container_object_(declaration); }));
     }
     [[nodiscard]] std::optional<StringObjectId> request_package_string_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return cached_design_objects([&] { return package_string_object_(declaration); });
+        return body_cache_note_request(2U, declaration,
+            cached_design_objects([&] { return package_string_object_(declaration); }));
     }
     [[nodiscard]] std::optional<ContainerObjectId>
     request_package_protected_object(
         const semantic::DeclarationId declaration) const
     {
         ++package_object_requests_;
-        return cached_design_objects([&] { return package_protected_object_(declaration); });
+        return body_cache_note_request(3U, declaration,
+            cached_design_objects([&] { return package_protected_object_(declaration); }));
     }
     const StringObjectBindings& string_objects_;
     const ReadOnlyStringBindings& read_only_string_objects_;
@@ -9712,6 +9719,71 @@ private:
     [[nodiscard]] std::optional<runtime::simir::SubprogramId>
     lower_hir_shared_keyed(std::size_t callable, const CallableKey& key,
         bool protected_slots);
+    // The persisted lowered-body cache (REPLAN R8, lowerer_body_cache.cpp).
+    struct HirSharedNesting;
+    // The package object requests of an outermost program lowering, in
+    // order, with what each returned.
+    struct BodyCacheRecording {
+        std::vector<std::pair<std::uint8_t, std::uint32_t>> requests;
+        std::vector<std::optional<std::uint32_t>> results;
+        // The calls it recorded for VPI (record_vpi_callee), all for the
+        // instance it lowers in (a child lowerer copies hierarchy_).
+        std::vector<VpiCalleeInfo> vpi_callees;
+        // The design writes (note_design_write) a replay makes again
+        // without lowering: a key entered, a signal shape met.
+        std::size_t replayable_writes { };
+    };
+    // The design as an outermost program lowering began.
+    struct BodyCacheMark {
+        std::size_t first_program { };
+        std::size_t signals { };
+        std::size_t containers { };
+        std::size_t strings { };
+        std::uint64_t cached { };
+        std::size_t published { };
+        std::size_t diagnostics { };
+        std::size_t writes { };
+        std::uint64_t cached_writes { };
+    };
+    // The cache's state, or null when this elaboration has no store.
+    [[nodiscard]] detail::LoweredBodyCacheState* body_cache_state() const;
+    // The program `key` (entered, with no program) maps to, published from
+    // the store; nullopt when the store has no usable entry.
+    [[nodiscard]] std::optional<runtime::simir::SubprogramId>
+    body_cache_replay(const CallableKey& key);
+    // Records the group an outermost lowering of `key` made, when it can be
+    // relocated.
+    void body_cache_fill(const BodyCacheMark& mark,
+        const BodyCacheRecording& recording, const HirSharedNesting& nesting);
+    // What a key a replayed group entered maps to.
+    [[nodiscard]] std::optional<ElaboratedDesign::SubprogramKey>
+    body_cache_replayed_key(const CallableKey& key) const;
+    // Program `program` was published under `key`.
+    void body_cache_note_program(
+        runtime::simir::SubprogramId program, const CallableKey& key) const;
+    // A design write a replay of the group being recorded makes again.
+    void body_cache_note_replayable_write() const noexcept
+    {
+        if (hir_shared_nesting_ != nullptr
+            && hir_shared_nesting_->recording != nullptr) {
+            ++hir_shared_nesting_->recording->replayable_writes;
+        }
+    }
+    template <typename Id>
+    std::optional<Id> body_cache_note_request(const std::uint8_t object,
+        const semantic::DeclarationId declaration,
+        std::optional<Id> result) const
+    {
+        if (hir_shared_nesting_ != nullptr
+            && hir_shared_nesting_->recording != nullptr) {
+            auto& recording = *hir_shared_nesting_->recording;
+            recording.requests.emplace_back(object, declaration.value());
+            recording.results.push_back(result
+                    ? std::optional { static_cast<std::uint32_t>(*result) }
+                    : std::nullopt);
+        }
+        return result;
+    }
     // The call of a shared frame: its interface copied into the program and
     // its result and out formals back.
     void emit_hir_shared_invocation(const HirCallableFrame& frame);
@@ -10437,6 +10509,8 @@ private:
         std::size_t published { };
         // The declarations of the programs in progress (counted).
         std::unordered_map<std::uint32_t, std::uint32_t> declarations;
+        // The outermost lowering's record for the lowered-body cache.
+        BodyCacheRecording* recording { };
     };
     HirSharedNesting* hir_shared_nesting_ { };
     // Callable bodies lowered by every lowerer (hir-frames: the bodies a
@@ -10444,6 +10518,8 @@ private:
     static inline std::uint64_t hir_bodies_lowered_ { };
     // Design objects package object requests made (cached_design_objects).
     static inline std::uint64_t hir_cached_design_objects_ { };
+    // The design writes those requests made (note_design_write).
+    static inline std::uint64_t hir_cached_design_writes_ { };
     static inline std::uint32_t hir_cached_design_object_depth_ { };
     // (hir-frames: the container objects outermost scopes counted, as
     // [first, end) ranges.)

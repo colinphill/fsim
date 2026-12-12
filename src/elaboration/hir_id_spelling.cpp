@@ -78,6 +78,35 @@ HirIdSpelling::HirIdSpelling(const semantic::Model& model)
     }
     declarations_ = index(model.declarations(), scope_units, units.size());
     types_ = index(model.types(), scope_units, units.size());
+    expressions_ = index(model.expression_identities(), scope_units, units.size());
+    statements_ = index(model.statement_identities(), scope_units, units.size());
+}
+
+const HirIdSpelling::Table& HirIdSpelling::table(const HirTable which) const noexcept
+{
+    switch (which) {
+    case HirTable::declaration:
+        return declarations_;
+    case HirTable::type:
+        return types_;
+    case HirTable::expression:
+        return expressions_;
+    case HirTable::statement:
+        break;
+    }
+    return statements_;
+}
+
+std::optional<SpelledHirId> HirIdSpelling::spell(
+    const HirTable which, const std::uint32_t id) const
+{
+    return spell(table(which), id);
+}
+
+std::optional<std::uint32_t> HirIdSpelling::find(
+    const HirTable which, const SpelledHirId spelled) const
+{
+    return find(table(which), spelled);
 }
 
 std::optional<std::uint32_t> HirIdSpelling::unit(const std::string_view key) const

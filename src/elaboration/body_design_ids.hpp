@@ -45,6 +45,11 @@ enum class DesignIdKind : std::uint8_t {
     hir_declaration_plus_one,
     // A SystemVerilog nominal type index (semantic::sv::nominal_type_index).
     hir_nominal_type,
+    // A HIR DeclarationId's index (FrameLocalBinding::declaration).
+    hir_declaration,
+    // A HIR ExpressionId's or StatementId's index (CallSiteFrame::site).
+    hir_expression,
+    hir_statement,
 };
 
 namespace detail {
@@ -109,6 +114,37 @@ namespace detail {
                 for (auto& element : value.element_types) {
                     (*this)(element);
                 }
+            } else if constexpr (std::is_same_v<V, runtime::simir::Sensitivity>) {
+                id(DesignIdKind::signal, value.signal);
+            } else if constexpr (std::is_same_v<V,
+                                     runtime::simir::Process::DriverRegion>) {
+                id(DesignIdKind::signal, value.signal);
+            } else if constexpr (std::is_same_v<V, runtime::simir::DebugFrameLocal>) {
+                if (value.callable_declaration != 0U) {
+                    id(DesignIdKind::hir_declaration_plus_one,
+                        value.callable_declaration);
+                }
+            } else if constexpr (std::is_same_v<V, runtime::simir::CallSiteFrame>) {
+                id(value.expression ? DesignIdKind::hir_expression
+                                    : DesignIdKind::hir_statement,
+                    value.site);
+            } else if constexpr (std::is_same_v<V,
+                                     runtime::simir::FrameLocalBinding>) {
+                id(DesignIdKind::hir_declaration, value.declaration);
+            } else if constexpr (std::is_same_v<V,
+                                     runtime::simir::DebugStaticLocal>) {
+                if (value.signal) {
+                    id(DesignIdKind::signal, *value.signal);
+                }
+                if (value.string) {
+                    id(DesignIdKind::string_object, *value.string);
+                }
+                if (value.container) {
+                    id(DesignIdKind::container, *value.container);
+                }
+            } else if constexpr (std::is_same_v<V,
+                                     ElaboratedDesign::CachedProtectedSlotSource>) {
+                id(DesignIdKind::container, value.representative);
             } else if constexpr (std::is_same_v<V, runtime::simir::MonitorValue>) {
                 // Its signal is an operand only for a signal value.
                 if (value.kind == runtime::simir::MonitorValueKind::signal) {
@@ -260,6 +296,85 @@ template <typename Visit>
             }
         },
         operation);
+    return walk.ok;
+}
+
+/// Calls visit(kind, id&) for each design id a lowered program holds: its
+/// operations, its debug and frame tables, its drivers and reads. False when
+/// one cannot be relocated: a program that is a switch, a primitive's
+/// driver, a package initializer or an SV program's process is no shared
+/// subprogram program and refuses.
+template <typename Visit>
+[[nodiscard]] bool visit_process_design_ids(
+    runtime::simir::Process& process, Visit&& visit)
+{
+    namespace s = runtime::simir;
+    // Every member is named: one added to Process and not classified here
+    // fails the build.
+    [[maybe_unused]] auto& [id, name, language_standard, compatibility_profile,
+        register_count, string_register_count, container_register_count,
+        debug_locals, call_results, frame_locals, call_frames,
+        debug_string_locals, debug_container_locals, debug_static_locals,
+        container_register_types, windows, static_sensitivity,
+        static_trigger_regions, operations, driver_regions, drive_strength,
+        switch_source, switch_target, switch_control, switch_source_offset,
+        switch_target_offset, switch_width, switch_active_high,
+        switch_bidirectional, switch_resistive, register_value_kinds,
+        initialize, observed, reactive, program_owner, postponed, final,
+        expression_profiles, scheduling_domain, startup_phase, origin,
+        gate_driver_slot, gate_driver_output, gate_driver_instance,
+        startup_order, startup_package_owner_id,
+        startup_writable_package_owner_ids,
+        startup_writable_string_object_ids,
+        startup_writable_container_object_ids]
+        = process;
+    if (switch_source || switch_target || switch_control || program_owner
+        || gate_driver_slot != support::GateDriverSlot::none
+        || startup_package_owner_id != 0U
+        || !startup_writable_package_owner_ids.empty()
+        || !startup_writable_string_object_ids.empty()
+        || !startup_writable_container_object_ids.empty()) {
+        return false;
+    }
+    detail::Walker<std::remove_reference_t<Visit>> walk { visit };
+    walk(debug_locals);
+    walk(call_results);
+    walk(frame_locals);
+    walk(call_frames.sites);
+    walk(call_frames.locals);
+    walk(debug_string_locals);
+    walk(debug_container_locals);
+    for (auto& type : container_register_types) {
+        walk(type);
+    }
+    walk(static_sensitivity);
+    walk(driver_regions);
+    walk(debug_static_locals);
+    if (!walk.ok) {
+        return false;
+    }
+    for (auto& operation : operations) {
+        if (!visit_operation_design_ids(operation, visit)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The same for a program's elaboration record.
+template <typename Visit>
+[[nodiscard]] bool visit_record_design_ids(
+    ElaboratedDesign::CachedSubprogramRecord& record, Visit&& visit)
+{
+    [[maybe_unused]] auto& [interface, reads, instance_independent, signal_slots, slot_reads,
+        slot_drivers, container_slots] = record;
+    detail::Walker<std::remove_reference_t<Visit>> walk { visit };
+    walk(reads);
+    for (auto& read : slot_reads) {
+        walk(read.second);
+    }
+    walk(slot_drivers);
+    walk(container_slots);
     return walk.ok;
 }
 

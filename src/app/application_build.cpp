@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_elaborator.hpp"
+#include "application_lowered_body_store.hpp"
 #include "application_systemc_bridge.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "application_internal.hpp"
@@ -765,8 +766,15 @@ std::optional<BuiltProject> build_checked_project(
             return std::nullopt;
         }
     }
+    // The bodies an earlier elaborate of these objects lowered (REPLAN R8).
+    std::optional<WorkspaceLoweredBodyStore> lowered_bodies;
+    if (!config.build.cache_path.empty()) {
+        lowered_bodies.emplace(config.build.cache_path, *checked);
+    }
     const auto elaborate_design = [&] {
         ScopedPhaseProfile elaboration_phase { "elaboration" };
+        const elaboration::detail::LoweredBodyStoreScope lowered_body_scope {
+            lowered_bodies ? &*lowered_bodies : nullptr };
         // Finalize's per-process passes run on the --jobs threads.
         const support::ParallelJobsScope jobs { config.build.jobs };
         return elaborator().elaborate(
@@ -797,6 +805,9 @@ std::optional<BuiltProject> build_checked_project(
         if (registered) {
             elaborated = elaborate_design();
         }
+    }
+    if (lowered_bodies) {
+        lowered_bodies->save();
     }
     // SDF backannotation of VITAL timing generics (IEEE 1076.4-2000 5.1.1).
     // The generics are constants of elaboration, so the design is elaborated

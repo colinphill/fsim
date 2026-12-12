@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/elaboration/elaborator.hpp"
+#include "fsim/elaboration/lowered_body_cache.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/simir_shared_body_scan.hpp"
@@ -367,6 +368,26 @@ bool TrustedArtifactLoad::verify_requested() noexcept
 bool TrustedArtifactLoad::active() noexcept
 {
     return artifact_trusted && !verify_requested();
+}
+
+namespace {
+thread_local LoweredBodyStore* lowered_body_store = nullptr;
+} // namespace
+
+LoweredBodyStoreScope::LoweredBodyStoreScope(LoweredBodyStore* const store) noexcept
+    : previous_ { lowered_body_store }
+{
+    lowered_body_store = store;
+}
+
+LoweredBodyStoreScope::~LoweredBodyStoreScope()
+{
+    lowered_body_store = previous_;
+}
+
+LoweredBodyStore* LoweredBodyStoreScope::current() noexcept
+{
+    return lowered_body_store;
 }
 
 namespace {

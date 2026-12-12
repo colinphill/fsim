@@ -345,6 +345,7 @@ include/fsim/elaboration/coverage_points.hpp
 include/fsim/elaboration/dpi_c_type.hpp
 include/fsim/elaboration/elaborator.hpp
 include/fsim/elaboration/elaborator_entries.hpp
+include/fsim/elaboration/lowered_body_cache.hpp
 include/fsim/elaboration/occurrence.hpp
 include/fsim/elaboration/sdf_net_delay_split.hpp
 include/fsim/elaboration/storage_key.hpp
@@ -753,6 +754,8 @@ src/app/application_hierarchy_path_codec.hpp
 src/app/application_internal.hpp
 src/app/application_library_export.cpp
 src/app/application_library_import.cpp
+src/app/application_lowered_body_store.cpp
+src/app/application_lowered_body_store.hpp
 src/app/application_path_resolution.cpp
 src/app/application_path_resolution.hpp
 src/app/application_phase_compile.cpp
@@ -1013,6 +1016,7 @@ src/elaboration/hierarchy_vhdl_subprograms.cpp
 src/elaboration/hir_id_spelling.cpp
 src/elaboration/hir_id_spelling.hpp
 src/elaboration/hir_output_conversion.hpp
+src/elaboration/lowerer_body_cache.cpp
 src/elaboration/lowerer_driver_regions.cpp
 src/elaboration/lowerer_driver_regions.hpp
 src/elaboration/lowerer_hir_callable.cpp
@@ -4305,6 +4309,10 @@ tests/fixtures/foreign/vhdl_record_element_collision_vhpi_20261128.expected
 tests/fixtures/foreign/vhdl_record_element_collision_vhpi_20261128.expected.license
 tests/fixtures/foreign/vhdl_record_element_collision_vhpi_20261128.vhd
 tests/fixtures/fst/complete_trace.tsv
+tests/fixtures/lowered_body_cache/calc_pkg.sv
+tests/fixtures/lowered_body_cache/calc_pkg.vhd
+tests/fixtures/lowered_body_cache/run_cache.py
+tests/fixtures/lowered_body_cache/tb.vhd
 tests/fixtures/sdf/corpus/sdf21/mixed_resolution.sdf
 tests/fixtures/sdf/corpus/sdf21/profile.sdf
 tests/fixtures/sdf/corpus/sdf30/mixed_resolution.sdf

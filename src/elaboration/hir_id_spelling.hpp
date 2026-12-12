@@ -33,6 +33,9 @@ struct SpelledHirId {
     friend bool operator==(const SpelledHirId&, const SpelledHirId&) = default;
 };
 
+// The HIR tables an id may name.
+enum class HirTable : std::uint8_t { declaration, type, expression, statement };
+
 class HirIdSpelling {
 public:
     explicit HirIdSpelling(const semantic::Model& model);
@@ -54,6 +57,12 @@ public:
     [[nodiscard]] std::optional<semantic::DeclarationId> declaration(
         SpelledHirId spelled) const;
     [[nodiscard]] std::optional<semantic::TypeId> type(SpelledHirId spelled) const;
+    /// Any table's id by its index (expressions and statements: the call
+    /// sites of debug frame maps).
+    [[nodiscard]] std::optional<SpelledHirId> spell(
+        HirTable table, std::uint32_t id) const;
+    [[nodiscard]] std::optional<std::uint32_t> find(
+        HirTable table, SpelledHirId spelled) const;
 
 private:
     // One table's rows by unit: a row's unit and ordinal, and each unit's
@@ -71,8 +80,12 @@ private:
 
     std::vector<std::string> unit_keys_;
     std::unordered_map<std::string, std::uint32_t> unit_by_key_;
+    [[nodiscard]] const Table& table(HirTable which) const noexcept;
+
     Table declarations_;
     Table types_;
+    Table expressions_;
+    Table statements_;
 };
 
 } // namespace fsim::elaboration

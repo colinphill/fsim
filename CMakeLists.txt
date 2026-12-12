@@ -1145,6 +1145,7 @@ add_library(
     src/elaboration/hierarchy_builder.cpp
     src/elaboration/hir_id_spelling.cpp
     src/elaboration/persisted_callable_key.cpp
+    src/elaboration/lowerer_body_cache.cpp
     src/elaboration/hierarchy_compiled_occurrence.cpp
     src/elaboration/hierarchy_coverage_monitors.cpp
     src/elaboration/hierarchy_resolution.cpp
@@ -1655,6 +1656,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_workspace_store_snapshot.cpp
       src/app/application_workspace_systemc.cpp
       src/app/application_build.cpp
+      src/app/application_lowered_body_store.cpp
       src/app/application_check.cpp
       src/app/application_debug_control.cpp
       src/app/application_debugger.cpp

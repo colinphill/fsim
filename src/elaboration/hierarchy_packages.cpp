@@ -31158,6 +31158,10 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     SignalInfo info;
     info.id = id;
     info.name = full_name;
+    // The declaration whose storage this signal is (a package's object is
+    // the one object of its declaration: the lowered-body cache names it
+    // so, REPLAN R8).
+    info.hir_declaration = declaration.id;
     info.width = width;
     info.type_name = declaration.subtype->type_mark.spelling;
     info.vhdl_std_logic_resolved = compiled_vhdl_std_logic_mark(

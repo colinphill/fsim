@@ -69,6 +69,7 @@ struct SignalShapeIds {
 
 namespace detail {
 class ElaboratedDesignProcessAccess;
+struct LoweredBodyCacheState;
 class RuntimeProcessProgramTableBuilder;
 struct RuntimeProcessProgramTable;
 }
@@ -3007,6 +3008,15 @@ private:
         // Its container slots (InvokeSubprogram::containers), in slot order.
         std::vector<ProtectedSlotSource> container_slots;
     };
+
+public:
+    // A program's record as the persisted lowered-body cache keeps it
+    // (REPLAN R8, lowered_body_cache.hpp).
+    using CachedSubprogramRecord = SubprogramRecord;
+    using CachedProtectedSlotSource = ProtectedSlotSource;
+    using CachedSubprogramKey = SubprogramKey;
+
+private:
     std::unordered_map<CallableKey, SubprogramKey, CallableKeyHash>
         subprogram_keys_;
     // The shapes of signals a contextual program's slot is bound to (REPLAN
@@ -3017,6 +3027,9 @@ private:
     std::map<std::vector<std::int64_t>, std::uint32_t> signal_shapes_;
     // Each shape's numbers by index (SignalShapeIds).
     std::vector<SignalShapeIds> signal_shape_ids_;
+    // The persisted lowered-body cache's state while this design is
+    // elaborated with a store (REPLAN R8, lowerer_body_cache.cpp).
+    std::shared_ptr<detail::LoweredBodyCacheState> lowered_body_cache_;
     std::vector<SubprogramRecord> subprogram_records_;
     // The interface instance handle each interface port of a child
     // occurrence is bound to, and each handle's interface instance

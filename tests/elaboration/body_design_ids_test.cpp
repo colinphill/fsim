@@ -14,6 +14,7 @@
 #include "../../src/elaboration/persisted_callable_key.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -263,6 +264,62 @@ void persisted_keys()
     assert(fsim::elaboration::persisted_shared_key(member, to, to_shapes));
 }
 
+// A whole program's ids: its operations, debug frame tables, drivers and
+// reads, and its record's (REPLAN R8d).
+void whole_program()
+{
+    namespace s = fsim::runtime::simir;
+    using fsim::elaboration::body_ids::DesignIdKind;
+    s::Process program;
+    s::InvokeSubprogram invoke;
+    invoke.callee = 4U;
+    program.operations.push_back(invoke);
+    program.static_sensitivity.push_back(s::Sensitivity { 11U });
+    program.driver_regions.push_back(s::Process::DriverRegion { 12U, 0U, 1U });
+    program.call_frames.sites.push_back(s::CallSiteFrame { true, 21U, 0U, 1U });
+    program.call_frames.sites.push_back(s::CallSiteFrame { false, 22U, 0U, 1U });
+    program.call_frames.locals.push_back(s::FrameLocalBinding { 1U, 23U });
+    s::DebugLocal local;
+    local.frame.callable_declaration = 24U;
+    program.debug_locals.push_back(local);
+    s::DebugStaticLocal fixed;
+    fixed.string = 13U;
+    program.debug_static_locals.push_back(fixed);
+    std::vector<std::pair<DesignIdKind, std::uint32_t>> seen;
+    const auto collect = [&](const DesignIdKind kind, std::uint32_t& id) {
+        seen.emplace_back(kind, id);
+        id += 100U;
+        return true;
+    };
+    assert(fsim::elaboration::body_ids::visit_process_design_ids(program, collect));
+    const auto has = [&](const DesignIdKind kind, const std::uint32_t id) {
+        return std::ranges::find(seen, std::pair { kind, id }) != seen.end();
+    };
+    assert(has(DesignIdKind::subprogram, 4U));
+    assert(has(DesignIdKind::signal, 11U) && has(DesignIdKind::signal, 12U));
+    assert(has(DesignIdKind::hir_expression, 21U));
+    assert(has(DesignIdKind::hir_statement, 22U));
+    assert(has(DesignIdKind::hir_declaration, 23U));
+    assert(has(DesignIdKind::hir_declaration_plus_one, 24U));
+    assert(has(DesignIdKind::string_object, 13U));
+    assert(program.driver_regions[0].signal == 112U);
+    assert(program.call_frames.sites[0].site == 121U);
+    // A switch is no shared program.
+    s::Process sw;
+    sw.switch_source = 1U;
+    assert(!fsim::elaboration::body_ids::visit_process_design_ids(sw, collect));
+
+    fsim::elaboration::ElaboratedDesign::CachedSubprogramRecord record;
+    record.reads.push_back(s::Sensitivity { 31U });
+    record.slot_reads.emplace_back(0U, s::Sensitivity { 32U });
+    record.container_slots.push_back({ });
+    record.container_slots.back().representative = 33U;
+    seen.clear();
+    assert(fsim::elaboration::body_ids::visit_record_design_ids(record, collect));
+    assert(has(DesignIdKind::signal, 31U) && has(DesignIdKind::signal, 32U));
+    assert(has(DesignIdKind::container, 33U));
+}
+
 } // namespace
 
 int main()
@@ -274,5 +331,6 @@ int main()
     data_only_and_refusals();
     unit_relative_spelling();
     persisted_keys();
+    whole_program();
     return 0;
 }

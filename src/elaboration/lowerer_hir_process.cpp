@@ -281,9 +281,13 @@ void Lowerer::record_vpi_callee(const bool statement, const std::uint32_t id,
     if (!receiver.empty()) {
         instance = receiver.path_from(hierarchy_);
     }
-    design_.record_vpi_callee(hierarchy_,
-        VpiCalleeInfo {
-            statement, id, declaration, std::move(instance), dpi });
+    VpiCalleeInfo callee { statement, id, declaration, std::move(instance), dpi };
+    // A group the lowered-body cache records replays it (REPLAN R8).
+    if (hir_shared_nesting_ != nullptr
+        && hir_shared_nesting_->recording != nullptr) {
+        hir_shared_nesting_->recording->vpi_callees.push_back(callee);
+    }
+    design_.record_vpi_callee(hierarchy_, std::move(callee));
 }
 
 std::vector<Lowerer::GeneratedProcess> Lowerer::take_generated_processes()
@@ -1393,12 +1397,23 @@ std::string Lowerer::hir_callable_debug_local_name(
     const std::string_view name, bool& renamed)
 {
     const auto& frame = hir_callable_frames_[callable];
+    // The callable's simple name: no design id, so a program lowered in
+    // another link names its locals alike (REPLAN R8, the lowered-body
+    // cache).
+    std::string callee;
+    if (const auto found = specialized_hir_unit_ != nullptr
+                ? specialized_hir_unit_->find_declaration(frame.declaration)
+                : std::nullopt) {
+        if (found->vhdl != nullptr) {
+            callee = found->vhdl->name;
+        } else if (found->systemverilog != nullptr) {
+            callee = found->systemverilog->name;
+        }
+    }
     const auto base = frame.debug_name.empty()
         // The suffix only makes the displayed name of a local unique; no
         // consumer reads it back.
-        ? support::member_identity(
-              "@hir-callable-" + std::to_string(frame.declaration.value()),
-              name)
+        ? support::member_identity("@hir-callable-" + callee, name)
         : frame.debug_name + "." + std::string { name };
     auto result = base;
     std::size_t occurrence { };
@@ -1408,8 +1423,7 @@ std::string Lowerer::hir_callable_debug_local_name(
         // it back (the frame of the local is in its DebugFrameLocal).
         renamed = true;
         result = base + "@hir-callable-"
-            + std::to_string(frame.invocation_identity) + "-declaration-"
-            + std::to_string(declaration.value()) + "-"
+            + std::to_string(frame.invocation_identity) + "-"
             + std::to_string(occurrence++);
     }
     if (hir_callable_debug_name_log_ != nullptr) {

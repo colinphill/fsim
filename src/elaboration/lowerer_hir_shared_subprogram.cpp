@@ -630,6 +630,7 @@ std::variant<std::uint32_t, std::string_view> Lowerer::hir_signal_shape(
         return found->second;
     }
     guard_design_write();
+    body_cache_note_replayable_write();
     const auto shape = static_cast<std::uint32_t>(design_.signal_shapes_.size());
     design_.signal_shape_ids_.push_back({ key, std::move(encoder.type_positions),
         std::move(encoder.declaration_positions), encoder.names_signal });
@@ -1547,6 +1548,13 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
             break;
         }
         guard_design_write();
+        body_cache_note_replayable_write();
+        // A key a group the cache published entered (REPLAN R8): what the
+        // lowering that recorded the group mapped it to.
+        if (auto replayed = body_cache_replayed_key(*key)) {
+            design_.subprogram_keys_.emplace(*key, *replayed);
+            continue;
+        }
         design_.subprogram_keys_.emplace(*key, ElaboratedDesign::SubprogramKey { });
         program = lower_hir_shared_keyed(callable, *key, protected_slots);
         if (!program) {
@@ -1696,11 +1704,22 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
     const std::size_t callable, const CallableKey& key,
     const bool protected_slots)
 {
-    // An outermost program lowering holds the state of its nesting.
+    // An outermost program lowering holds the state of its nesting; with a
+    // persisted lowered-body cache (REPLAN R8) it publishes the group the
+    // store recorded under its key, or records what it does.
+    BodyCacheRecording recording;
     std::optional<HirSharedNesting> own;
     if (hir_shared_nesting_ == nullptr) {
+        if (body_cache_state() != nullptr) {
+            if (const auto replayed = body_cache_replay(key)) {
+                return replayed;
+            }
+        }
         own.emplace();
         hir_shared_nesting_ = &*own;
+        if (body_cache_state() != nullptr) {
+            own->recording = &recording;
+        }
     }
     struct Release {
         Lowerer& lowerer;
@@ -1726,6 +1745,9 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
     const auto cached_before = hir_cached_design_objects_;
     const auto bodies_before = hir_bodies_lowered_;
     const auto published_before = nesting.published;
+    const BodyCacheMark mark { first_program, signals_before, containers_before,
+        strings_before, cached_before, published_before, diagnostics_.size(),
+        design_writes_noted(), hir_cached_design_writes_ };
     struct Lowered {
         std::optional<HirSharedSubprogram> program;
         bool recursive { };
@@ -1789,6 +1811,7 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
         design_.subprogram_records_.push_back(record(lowered));
         design_.subprogram_keys_.at(key).program = program;
         ++nesting.published;
+        body_cache_note_program(program, key);
         return program;
     };
     // What the nesting entered after this key, and the programs recorded
@@ -1814,7 +1837,11 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
     // A program no call inside its lowering reached, or one discarded with
     // the program below it that was reached so, is recorded as lowered.
     if (!first.recursive || first.doomed) {
-        return publish(std::move(*first.program), true);
+        const auto program = publish(std::move(*first.program), true);
+        if (program && own && own->recording != nullptr) {
+            body_cache_fill(mark, *own->recording, nesting);
+        }
+        return program;
     }
     // The lowering made design objects other than a package object's
     // (materialized once per declaration, which a second lowering finds):

@@ -1812,6 +1812,18 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
       PROPERTIES LABELS "fast;runtime;scheduling;systemverilog;python"
       TIMEOUT 600)
   endforeach()
+  # The persisted lowered-body cache (REPLAN R8): a second elaboration
+  # replays every group the first lowered, to the same design.
+  add_test(
+    NAME fsim.lowered-body-cache
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/fixtures/lowered_body_cache/run_cache.py"
+      --fsim "$<TARGET_FILE:fsim>"
+      --workspace-parent "${CMAKE_CURRENT_BINARY_DIR}/lowered-body-cache"
+  )
+  set_tests_properties(fsim.lowered-body-cache
+    PROPERTIES LABELS "fast;elaboration;vhdl;systemverilog;python"
+    TIMEOUT 600)
   add_test(
     NAME fsim.performance-campaign-parser
     COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}"
