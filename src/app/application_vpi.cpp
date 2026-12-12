@@ -2315,7 +2315,7 @@ void materialize_vpi_generate_scopes(
         bool existing { };
     };
     std::vector<Created> created;
-    const auto& recorded_specializations = project.design.specializations();
+    const auto& recorded_specializations = project.design.vpi_specializations();
     // The reserved places of the scopes by path within their instance, for
     // the scopes between a deferred scope and the parent.
     std::unordered_map<std::string_view, std::uint64_t> places;
@@ -2501,7 +2501,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // parameters, ports), plus every generate block occurrence with its
     // parameters.
     std::size_t generate_objects { };
-    for (const auto& recorded : project.design.specializations()) {
+    for (const auto& recorded : project.design.vpi_specializations()) {
         for (const auto& scope : recorded.vpi_generate_scopes) {
             generate_objects += 1U + scope.parameters.size();
         }
@@ -2642,9 +2642,9 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // by instance path: their clocking blocks are scopes too (27.6, 37.48).
     std::unordered_map<std::string_view,
         const std::remove_cvref_t<decltype(
-            project.design.specializations().front().vpi_generate_scopes)>*>
+            project.design.vpi_specializations().front().vpi_generate_scopes)>*>
         instance_generate_scopes;
-    for (const auto& specialization : project.design.specializations()) {
+    for (const auto& specialization : project.design.vpi_specializations()) {
         if (!specialization.vpi_generate_scopes.empty()) {
             instance_generate_scopes.emplace(
                 specialization.instance, &specialization.vpi_generate_scopes);
@@ -3094,9 +3094,9 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             scope_type.definition_path = std::move(definition.source_path);
             scope_type.definition_line = definition.source_line;
             if (specialization.id.value()
-                < project.design.specializations().size()) {
+                < project.design.vpi_specializations().size()) {
                 scope_type.configuration = vpi_configuration_name(
-                    project.design.specializations()[
+                    project.design.vpi_specializations()[
                         specialization.id.value()]);
             }
             const auto& nettype = unit->compilation.default_nettype;
@@ -3300,7 +3300,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // The place of each specialization's first recorded scope.
     std::vector<std::uint64_t> generate_scope_ordinals;
     {
-        const auto& recorded_specializations = project.design.specializations();
+        const auto& recorded_specializations = project.design.vpi_specializations();
         std::uint64_t places { };
         for (const auto& recorded : recorded_specializations) {
             for (const auto& scope : recorded.vpi_generate_scopes) {
@@ -3492,7 +3492,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
 
     // The parameters of a package or of `$unit` are children of the package
     // object, named `pkg::name` (IEEE 1800-2023 3.12.1, 37.10, 37.28).
-    for (const auto& recorded : project.design.specializations()) {
+    for (const auto& recorded : project.design.vpi_specializations()) {
         for (const auto& parameter : recorded.vpi_package_parameters) {
             const auto package = packages.find(parameter.package);
             if (package == packages.end()) {
@@ -3595,7 +3595,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         std::map<std::string,
             std::shared_ptr<const runtime::SystemVerilogVpiTypespec>>
             property_typespecs;
-        for (const auto& elaborated : project.design.specializations()) {
+        for (const auto& elaborated : project.design.vpi_specializations()) {
             for (const auto& named : elaborated.vpi_class_property_typespecs) {
                 if (named.package == declaration_identity && named.typespec
                     && named.specialization.empty()) {
@@ -3741,9 +3741,9 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // elaboration kept of parameters (IEEE 1800-2023 37.28).
     std::unordered_map<std::string, std::size_t> elaborated_specializations;
     for (std::size_t index = 0U;
-         index < project.design.specializations().size(); ++index) {
+         index < project.design.vpi_specializations().size(); ++index) {
         elaborated_specializations.emplace(
-            project.design.specializations()[index].instance, index);
+            project.design.vpi_specializations()[index].instance, index);
     }
     for (const auto& specialization : project.design_ir.specializations()) {
         if (!relevant_specializations.contains(specialization.id.value())) {
@@ -3792,7 +3792,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                         std::string { project.design_ir.path(instance.path) });
                     elaborated != elaborated_specializations.end()) {
                     for (const auto& recorded :
-                        project.design.specializations()[elaborated->second]
+                        project.design.vpi_specializations()[elaborated->second]
                             .vpi_type_parameters) {
                         if (recorded.declaration == *parameter.declaration) {
                             descriptor.type->typespec = recorded.typespec;
@@ -3834,7 +3834,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                     std::string { project.design_ir.path(instance.path) });
                 elaborated != elaborated_specializations.end()) {
                 for (const auto& named :
-                    project.design.specializations()[elaborated->second]
+                    project.design.vpi_specializations()[elaborated->second]
                         .vpi_parameter_typespecs) {
                     if (named.name == parameter.name) {
                         named_typespec = named.typespec;
@@ -4633,7 +4633,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                     std::string { project.design_ir.path(instance.path) });
                 elaborated != elaborated_specializations.end()) {
                 for (const auto& named :
-                    project.design.specializations()[elaborated->second]
+                    project.design.vpi_specializations()[elaborated->second]
                         .vpi_port_typespecs) {
                     if (named.name != object.name || !named.typespec) {
                         continue;
@@ -5522,7 +5522,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                         instance_path);
                     elaborated != elaborated_specializations.end()) {
                     for (const auto& named :
-                        project.design.specializations()[elaborated->second]
+                        project.design.vpi_specializations()[elaborated->second]
                             .vpi_nettype_typespecs) {
                         if (named.name == declaration->name) {
                             descriptor.type->typespec = named.typespec;
@@ -5673,7 +5673,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                 result.deferred[holder].processes.push_back(std::move(process));
             }
         };
-        const auto& recorded_specializations = project.design.specializations();
+        const auto& recorded_specializations = project.design.vpi_specializations();
         for (std::size_t index = 0U; index < recorded_specializations.size();
              ++index) {
             const auto& recorded = recorded_specializations[index];

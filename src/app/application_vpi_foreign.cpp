@@ -4928,7 +4928,7 @@ private:
                 return handle;
             };
             const auto& specializations
-                = simulation_.design().specializations();
+                = simulation_.design().vpi_specializations();
             for (std::size_t index = 0U; index < specializations.size();
                  ++index) {
                 const auto& specialization = specializations[index];
@@ -5375,7 +5375,7 @@ private:
             for (const auto position :
                 design.specialization_positions(owner->full_name)) {
                 const auto& specialization
-                    = design.specializations()[position];
+                    = design.vpi_specializations()[position];
                 for (const auto& entry : specialization.vpi_formal_typespecs) {
                     if (entry.name == key && entry.typespec) {
                         return make_typespec(
@@ -5390,7 +5390,7 @@ private:
             return 0U;
         }
         for (const auto& specialization :
-            simulation_.design().specializations()) {
+            simulation_.design().vpi_specializations()) {
             for (const auto& entry : specialization.vpi_package_formal_typespecs) {
                 // The package by its unit identity (`library::name`).
                 const bool same = package->type
@@ -10645,7 +10645,7 @@ private:
                     return std::nullopt;
                 }
                 for (const auto& specialization :
-                    simulation_.design().specializations()) {
+                    simulation_.design().vpi_specializations()) {
                     if (specialization.instance != owner->full_name) {
                         continue;
                     }
@@ -10900,7 +10900,7 @@ private:
                 wanted.clear();
             }
         }
-        for (const auto& elaborated : simulation_.design().specializations()) {
+        for (const auto& elaborated : simulation_.design().vpi_specializations()) {
             for (const auto& recorded : elaborated.vpi_class_typedefs) {
                 if (recorded.package == owner && recorded.name == name
                     && recorded.specialization == wanted && recorded.typespec) {
@@ -10918,7 +10918,7 @@ private:
     recorded_class_parameter(const std::string& owner,
         const std::string& specialization, const std::string& name) const
     {
-        for (const auto& elaborated : simulation_.design().specializations()) {
+        for (const auto& elaborated : simulation_.design().vpi_specializations()) {
             for (const auto& recorded : elaborated.vpi_class_parameters) {
                 if (recorded.package == owner && recorded.name == name
                     && recorded.specialization == specialization) {
@@ -11869,7 +11869,7 @@ private:
         const bool parameterized = source_specialization != nullptr
             && !source_specialization->parameters.empty();
         bool recorded_kind = false;
-        for (const auto& elaborated : simulation_.design().specializations()) {
+        for (const auto& elaborated : simulation_.design().vpi_specializations()) {
             for (const auto& recorded : elaborated.vpi_class_property_typespecs) {
                 if (recorded.package != owner || recorded.name != name
                     || !recorded.typespec) {
@@ -15385,7 +15385,7 @@ private:
             return cached->second;
         }
         for (const auto& specialization :
-            simulation_.design().specializations()) {
+            simulation_.design().vpi_specializations()) {
             const auto& instance = specialization.instance;
             if (scope.full_name.size() <= instance.size()
                 || !scope.full_name.starts_with(instance)
@@ -17459,7 +17459,7 @@ private:
             };
             if (owner && instance_kind(owner->kind)) {
                 for (const auto& specialization :
-                    simulation_.design().specializations()) {
+                    simulation_.design().vpi_specializations()) {
                     if (specialization.instance == owner->full_name) {
                         publish(specialization.vpi_typedefs);
                     }
@@ -17467,7 +17467,7 @@ private:
             } else if (owner
                 && owner->kind == SystemVerilogVpiObjectKind::GenerateScope) {
                 for (const auto& specialization :
-                    simulation_.design().specializations()) {
+                    simulation_.design().vpi_specializations()) {
                     if (owner->full_name.size() <= specialization.instance.size()
                         || !owner->full_name.starts_with(specialization.instance)
                         || owner->full_name[specialization.instance.size()]
@@ -17488,7 +17488,7 @@ private:
                 // A package is named by its library and name; its typedefs
                 // are recorded once for the design.
                 for (const auto& specialization :
-                    simulation_.design().specializations()) {
+                    simulation_.design().vpi_specializations()) {
                     for (const auto& declared :
                         specialization.vpi_package_typedefs) {
                         // The package by its unit identity.
@@ -21702,7 +21702,7 @@ private:
             return nullptr;
         }
         for (const auto& specialization :
-            simulation_.design().specializations()) {
+            simulation_.design().vpi_specializations()) {
             if (specialization.instance != owner->full_name) {
                 continue;
             }
@@ -24386,7 +24386,7 @@ private:
         };
         if (!vpi_callee_by_site_built_) {
             vpi_callee_by_site_built_ = true;
-            const auto& specializations = simulation_.design().specializations();
+            const auto& specializations = simulation_.design().vpi_specializations();
             for (std::size_t owner { }; owner < specializations.size(); ++owner) {
                 const auto& callees = specializations[owner].vpi_callees;
                 std::size_t sites { };

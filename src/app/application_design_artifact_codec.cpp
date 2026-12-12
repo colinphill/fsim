@@ -280,6 +280,22 @@ std::optional<elaboration::ElaboratedDesign> deserialize_runtime_state(
     return design;
 }
 
+
+std::optional<std::string> serialize_vpi_tables(
+    const std::span<const elaboration::SpecializationVpiTables> tables,
+    diagnostic::Engine& diagnostics)
+{
+    return serialize("FSIMVPIT", kVpiTablesStateSchema, tables, diagnostics);
+}
+
+std::optional<std::vector<elaboration::SpecializationVpiTables>> deserialize_vpi_tables(
+    const std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics)
+{
+    return deserialize<std::vector<elaboration::SpecializationVpiTables>>(
+        "FSIMVPIT", kVpiTablesStateSchema, bytes, std::move(source_name), diagnostics);
+}
 #endif
 
 #if defined(FSIM_DESIGN_ARTIFACT_CODEC_COVERAGE_UVM)

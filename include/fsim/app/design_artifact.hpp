@@ -207,6 +207,18 @@ deserialize_systemverilog_uvm_state(
     std::string source_name,
     diagnostic::Engine& diagnostics);
 
+/// The specializations' VPI tables, one record per specialization in its
+/// order: a design file's own payload, which a trusted load decodes on first
+/// VPI use (Q-C4-7 s2a).
+[[nodiscard]] std::optional<std::string> serialize_vpi_tables(
+    std::span<const elaboration::SpecializationVpiTables> tables,
+    diagnostic::Engine& diagnostics);
+[[nodiscard]] std::optional<std::vector<elaboration::SpecializationVpiTables>>
+deserialize_vpi_tables(
+    std::string_view bytes,
+    std::string source_name,
+    diagnostic::Engine& diagnostics);
+
 /// The compiled class specializations a design was elaborated with, so a
 /// simulate of the artifact need not re-run specialize_classes.
 [[nodiscard]] std::optional<std::string>

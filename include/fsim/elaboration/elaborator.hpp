@@ -1751,6 +1751,35 @@ struct SpecializationInfo {
     std::vector<VpiTypeParameterInfo> vpi_type_parameters;
 };
 
+/// A specialization's VPI tables (its vpi_* members), which a design file
+/// keeps apart from the runtime state: a trusted load decodes them on first
+/// VPI use (Q-C4-7 s2a; SystemVerilog rs_thru_tb: ~13 MB of generate scopes
+/// a run without VPI never reads).
+struct SpecializationVpiTables {
+    std::vector<VpiTypedefInfo> vpi_typedefs;
+    std::vector<VpiCastTypespecInfo> vpi_cast_typespecs;
+    std::vector<std::pair<semantic::ExpressionId, semantic::ExpressionId>> vpi_let_uses;
+    std::vector<VpiCalleeInfo> vpi_callees;
+    std::vector<VpiTypedefInfo> vpi_formal_typespecs;
+    std::vector<VpiTypedefInfo> vpi_parameter_typespecs;
+    std::vector<VpiTypedefInfo> vpi_port_typespecs;
+    std::vector<VpiTypedefInfo> vpi_nettype_typespecs;
+    std::vector<VpiGenerateScopeInfo> vpi_generate_scopes;
+    std::vector<VpiPackageParameterInfo> vpi_package_parameters;
+    std::vector<VpiPackageTypedefInfo> vpi_package_typedefs;
+    std::vector<VpiPackageTypedefInfo> vpi_package_formal_typespecs;
+    std::vector<VpiPackageTypedefInfo> vpi_class_property_typespecs;
+    std::vector<VpiPackageTypedefInfo> vpi_class_typedefs;
+    std::vector<VpiPackageParameterInfo> vpi_class_parameters;
+    std::vector<runtime::SystemVerilogVpiParamAssign> vpi_param_assigns;
+    std::vector<VpiTypeParameterInfo> vpi_type_parameters;
+};
+
+/// Moves `specialization`'s VPI tables out, copies them, or puts them back.
+[[nodiscard]] SpecializationVpiTables take_vpi_tables(SpecializationInfo& specialization);
+[[nodiscard]] SpecializationVpiTables copy_vpi_tables(const SpecializationInfo& specialization);
+void put_vpi_tables(SpecializationInfo& specialization, SpecializationVpiTables tables);
+
 /// The name/identity pairs coverage derives an instance's identity from: the
 /// identities of the instance, else its parameter values. The aggregate and
 /// specparam identities and the configuration identity join the list under a
@@ -2422,6 +2451,16 @@ public:
     [[nodiscard]] const std::vector<runtime::simir::Process>& processes() const;
     [[nodiscard]] const std::vector<SpecializationInfo>&
     specializations() const noexcept;
+    /// The specializations with their VPI tables, decoded first when a
+    /// trusted load deferred them (defer_vpi_tables): what VPI reads.
+    [[nodiscard]] const std::vector<SpecializationInfo>& vpi_specializations() const;
+    /// Fills the specializations' VPI tables from `loader` on the first
+    /// vpi_specializations() (a loader that throws is called again next time).
+    using VpiTablesLoader = std::function<void(std::vector<SpecializationInfo>&)>;
+    void defer_vpi_tables(VpiTablesLoader loader);
+    /// The specializations to change (a design file's VPI tables moved in
+    /// or out, Q-C4-7 s2a); no deferred load is made.
+    [[nodiscard]] std::vector<SpecializationInfo>& mutable_specializations() noexcept;
     [[nodiscard]] const std::vector<UdpTableInfo>&
     udp_tables() const noexcept;
     [[nodiscard]] const std::vector<VerilogSpecifyPathInfo>&
@@ -2708,7 +2747,13 @@ private:
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t>
         class_static_storage_rows_;
     std::vector<std::uint64_t> process_random_ordinals_;
-    std::vector<SpecializationInfo> specializations_;
+    // Mutable: a deferred load fills the VPI tables on first use.
+    mutable std::vector<SpecializationInfo> specializations_;
+    struct DeferredVpiTables {
+        std::shared_ptr<const VpiTablesLoader> loader;
+        std::shared_ptr<std::mutex> mutex;
+    };
+    mutable std::optional<DeferredVpiTables> deferred_vpi_tables_;
     struct SpecializationPathHash {
         using is_transparent = void;
         [[nodiscard]] std::size_t operator()(

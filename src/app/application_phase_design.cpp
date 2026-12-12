@@ -730,6 +730,32 @@ static bool publish_design_artifact_impl(
     if (!class_specializations) {
         return false;
     }
+    // The specializations' VPI tables, in a payload of their own (a trusted
+    // load decodes them on first VPI use; Q-C4-7 s2a); the runtime state
+    // does not encode them. A consumable design gives its tables up.
+    std::optional<std::string> vpi_tables_state;
+    {
+        std::vector<elaboration::SpecializationVpiTables> tables;
+        if (consumable_project != nullptr) {
+            // (Decoded first when a trusted load deferred them.)
+            static_cast<void>(consumable_project->design.vpi_specializations());
+            auto& specializations = consumable_project->design.mutable_specializations();
+            tables.reserve(specializations.size());
+            for (auto& specialization : specializations) {
+                tables.push_back(elaboration::take_vpi_tables(specialization));
+            }
+        } else {
+            const auto& specializations = project.design.vpi_specializations();
+            tables.reserve(specializations.size());
+            for (const auto& specialization : specializations) {
+                tables.push_back(elaboration::copy_vpi_tables(specialization));
+            }
+        }
+        vpi_tables_state = serialize_vpi_tables(tables, diagnostics);
+    }
+    if (!vpi_tables_state) {
+        return false;
+    }
     payload_phase.reset();
     for (const auto& binding : config.bindings) {
         metadata.bindings.push_back(
@@ -905,6 +931,7 @@ static bool publish_design_artifact_impl(
         std::move(coverage_checksum) });
     add_payload("sv-uvm", "state/sv-uvm.bin", *uvm_state);
     add_payload("sv-classes", "state/sv-classes.bin", *class_specializations);
+    add_payload("vpi-tables", "state/vpi-tables.bin", *vpi_tables_state);
     metadata.payloads.push_back({ "hierarchy-paths",
         "state/hierarchy-paths.bin", hierarchy_paths.payload->digest });
     // The payloads not streamed already, each with its index entry. Each
@@ -912,12 +939,14 @@ static bool publish_design_artifact_impl(
     // are const, so inserting from one would copy them all at the
     // artifact's peak).
     std::vector<library::PortablePayload> payloads;
-    payloads.reserve(4);
+    payloads.reserve(5);
     for (const auto& [path, bytes] : {
              std::pair { std::filesystem::path { "state/sv-coverage.bin" }, &*coverage },
              std::pair { std::filesystem::path { "state/sv-uvm.bin" }, &*uvm_state },
              std::pair { std::filesystem::path { "state/sv-classes.bin" },
                  &*class_specializations },
+             std::pair { std::filesystem::path { "state/vpi-tables.bin" },
+                 &*vpi_tables_state },
              std::pair { std::filesystem::path { "state/hierarchy-paths.bin" },
                  &hierarchy_paths.payload->bytes } }) {
         const auto indexed = std::ranges::find(
@@ -1124,11 +1153,12 @@ std::optional<BuiltProject> load_design_artifact(
     const auto* coverage_index = payload_by_kind(*metadata, "sv-coverage");
     const auto* uvm_index = payload_by_kind(*metadata, "sv-uvm");
     const auto* classes_index = payload_by_kind(*metadata, "sv-classes");
+    const auto* vpi_tables_index = payload_by_kind(*metadata, "vpi-tables");
     if (runtime_index == nullptr || hierarchy_paths_index == nullptr
         || compiled_hir_index == nullptr
         || design_ir_index == nullptr
         || coverage_index == nullptr || uvm_index == nullptr
-        || classes_index == nullptr) {
+        || classes_index == nullptr || vpi_tables_index == nullptr) {
         diagnostics.error(
             "FSIM-ART-0014", ".fsimdesign is missing a required state payload");
         return std::nullopt;
@@ -1189,6 +1219,67 @@ std::optional<BuiltProject> load_design_artifact(
             ".fsimdesign runtime hierarchy paths are absent from the "
             "canonical table");
         return std::nullopt;
+    }
+    // The specializations' VPI tables (Q-C4-7 s2a): a trusted load decodes
+    // them on first VPI use, reading the payload from the design file again,
+    // verified against the checksum the load verified; any other load now.
+    if (runtime) {
+        const auto put_tables = [](std::vector<elaboration::SpecializationInfo>& specializations,
+                                    std::vector<elaboration::SpecializationVpiTables> tables) {
+            if (tables.size() != specializations.size()) {
+                return false;
+            }
+            for (std::size_t index = 0; index < tables.size(); ++index) {
+                elaboration::put_vpi_tables(specializations[index], std::move(tables[index]));
+            }
+            return true;
+        };
+        if (elaboration::detail::TrustedArtifactLoad::active()
+            && !elaboration::detail::TrustedArtifactLoad::verify_requested()) {
+            std::error_code absolute_error;
+            auto design_path = std::filesystem::absolute(directory, absolute_error);
+            if (absolute_error) {
+                design_path = directory;
+            }
+            runtime->defer_vpi_tables(
+                [design_path = std::move(design_path), artifact = vpi_tables_index->artifact,
+                    checksum = std::string { vpi_tables_index->checksum },
+                    put_tables](std::vector<elaboration::SpecializationInfo>& specializations) {
+                    application_detail::ScopedPhaseProfile decode_phase { "vpi_tables_decode" };
+                    diagnostic::Engine engine;
+                    auto reopened = artifact::open_design(design_path, engine);
+                    auto bytes = reopened
+                        ? read_design_payload(*reopened, artifact, checksum, engine,
+                              kCompiledHirDecodeBudgetBytes)
+                        : std::nullopt;
+                    auto tables = bytes
+                        ? deserialize_vpi_tables(*bytes, support::path_to_utf8(artifact), engine)
+                        : std::nullopt;
+                    if (!tables || !put_tables(specializations, std::move(*tables))) {
+                        std::string detail;
+                        for (const auto& item : engine.diagnostics()) {
+                            detail += "; " + item.code + ": " + item.message;
+                        }
+                        throw DesignArtifactChanged { "the design "
+                            + support::path_to_utf8(design_path)
+                            + " changed or is missing since it was loaded "
+                              "(its VPI tables cannot be read again): elaborate "
+                              "the design again"
+                            + detail };
+                    }
+                });
+        } else {
+            auto bytes = read_design_payload(*design, vpi_tables_index->artifact,
+                vpi_tables_index->checksum, diagnostics, kCompiledHirDecodeBudgetBytes);
+            auto tables = bytes
+                ? deserialize_vpi_tables(*bytes,
+                      support::path_to_utf8(vpi_tables_index->artifact), diagnostics)
+                : std::nullopt;
+            if (!tables || !put_tables(runtime->mutable_specializations(), std::move(*tables))) {
+                diagnostics.error("FSIM-ART-0014", ".fsimdesign VPI tables cannot be read");
+                return std::nullopt;
+            }
+        }
     }
 
     auto compiled_hir_bytes = read_design_payload(*design,

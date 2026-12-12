@@ -9,7 +9,9 @@
 
 namespace fsim::app {
 
-inline constexpr std::uint32_t kRuntimeStateSchema = 151;
+inline constexpr std::uint32_t kRuntimeStateSchema = 152;
+/// The specializations' VPI tables payload (Q-C4-7 s2a).
+inline constexpr std::uint32_t kVpiTablesStateSchema = 1;
 inline constexpr std::uint32_t kSemanticStateSchema = 9;
 inline constexpr std::uint32_t kDesignIrStateSchema = 30;
 inline constexpr std::uint32_t kCompiledHirBundleSchema = 15;

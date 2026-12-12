@@ -1736,6 +1736,96 @@ ElaboratedDesign::specializations() const noexcept
     return specializations_;
 }
 
+const std::vector<SpecializationInfo>& ElaboratedDesign::vpi_specializations() const
+{
+    if (deferred_vpi_tables_) {
+        const auto mutex = deferred_vpi_tables_->mutex;
+        const std::lock_guard lock { *mutex };
+        if (deferred_vpi_tables_) {
+            (*deferred_vpi_tables_->loader)(specializations_);
+            deferred_vpi_tables_.reset();
+        }
+    }
+    return specializations_;
+}
+
+std::vector<SpecializationInfo>& ElaboratedDesign::mutable_specializations() noexcept
+{
+    return specializations_;
+}
+
+void ElaboratedDesign::defer_vpi_tables(VpiTablesLoader loader)
+{
+    deferred_vpi_tables_ = DeferredVpiTables {
+        std::make_shared<const VpiTablesLoader>(std::move(loader)),
+        std::make_shared<std::mutex>() };
+}
+
+SpecializationVpiTables take_vpi_tables(SpecializationInfo& specialization)
+{
+    return SpecializationVpiTables {
+        std::move(specialization.vpi_typedefs),
+        std::move(specialization.vpi_cast_typespecs),
+        std::move(specialization.vpi_let_uses),
+        std::move(specialization.vpi_callees),
+        std::move(specialization.vpi_formal_typespecs),
+        std::move(specialization.vpi_parameter_typespecs),
+        std::move(specialization.vpi_port_typespecs),
+        std::move(specialization.vpi_nettype_typespecs),
+        std::move(specialization.vpi_generate_scopes),
+        std::move(specialization.vpi_package_parameters),
+        std::move(specialization.vpi_package_typedefs),
+        std::move(specialization.vpi_package_formal_typespecs),
+        std::move(specialization.vpi_class_property_typespecs),
+        std::move(specialization.vpi_class_typedefs),
+        std::move(specialization.vpi_class_parameters),
+        std::move(specialization.vpi_param_assigns),
+        std::move(specialization.vpi_type_parameters) };
+}
+
+SpecializationVpiTables copy_vpi_tables(const SpecializationInfo& specialization)
+{
+    return SpecializationVpiTables {
+        specialization.vpi_typedefs,
+        specialization.vpi_cast_typespecs,
+        specialization.vpi_let_uses,
+        specialization.vpi_callees,
+        specialization.vpi_formal_typespecs,
+        specialization.vpi_parameter_typespecs,
+        specialization.vpi_port_typespecs,
+        specialization.vpi_nettype_typespecs,
+        specialization.vpi_generate_scopes,
+        specialization.vpi_package_parameters,
+        specialization.vpi_package_typedefs,
+        specialization.vpi_package_formal_typespecs,
+        specialization.vpi_class_property_typespecs,
+        specialization.vpi_class_typedefs,
+        specialization.vpi_class_parameters,
+        specialization.vpi_param_assigns,
+        specialization.vpi_type_parameters };
+}
+
+void put_vpi_tables(SpecializationInfo& specialization, SpecializationVpiTables tables)
+{
+    specialization.vpi_typedefs = std::move(tables.vpi_typedefs);
+    specialization.vpi_cast_typespecs = std::move(tables.vpi_cast_typespecs);
+    specialization.vpi_let_uses = std::move(tables.vpi_let_uses);
+    specialization.vpi_callees = std::move(tables.vpi_callees);
+    specialization.vpi_formal_typespecs = std::move(tables.vpi_formal_typespecs);
+    specialization.vpi_parameter_typespecs = std::move(tables.vpi_parameter_typespecs);
+    specialization.vpi_port_typespecs = std::move(tables.vpi_port_typespecs);
+    specialization.vpi_nettype_typespecs = std::move(tables.vpi_nettype_typespecs);
+    specialization.vpi_generate_scopes = std::move(tables.vpi_generate_scopes);
+    specialization.vpi_package_parameters = std::move(tables.vpi_package_parameters);
+    specialization.vpi_package_typedefs = std::move(tables.vpi_package_typedefs);
+    specialization.vpi_package_formal_typespecs = std::move(tables.vpi_package_formal_typespecs);
+    specialization.vpi_class_property_typespecs = std::move(tables.vpi_class_property_typespecs);
+    specialization.vpi_class_typedefs = std::move(tables.vpi_class_typedefs);
+    specialization.vpi_class_parameters = std::move(tables.vpi_class_parameters);
+    specialization.vpi_param_assigns = std::move(tables.vpi_param_assigns);
+    specialization.vpi_type_parameters = std::move(tables.vpi_type_parameters);
+}
+
 const std::vector<UdpTableInfo>&
 ElaboratedDesign::udp_tables() const noexcept
 {
@@ -2377,6 +2467,8 @@ void ElaboratedDesign::replace_sdf_net_delays(
 
 ElaboratedDesignState ElaboratedDesign::state() const&
 {
+    // A state carries the VPI tables a trusted load deferred (Q-C4-7 s2a).
+    static_cast<void>(vpi_specializations());
     if (process_builder_) {
         throw std::logic_error(
             "fresh elaboration process rows are not yet published");
@@ -2573,6 +2665,8 @@ detail::ElaboratedDesignProcessAccess::take_artifact_state(
 
 ElaboratedDesignState ElaboratedDesign::state() &&
 {
+    // A state carries the VPI tables a trusted load deferred (Q-C4-7 s2a).
+    static_cast<void>(vpi_specializations());
     if (process_builder_) {
         throw std::logic_error(
             "fresh elaboration process rows are not yet published");

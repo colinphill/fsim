@@ -1639,6 +1639,43 @@ namespace codec_detail {
     }
 
     template <typename T>
+        requires std::same_as<std::remove_cv_t<T>, elaboration::SpecializationInfo>
+    auto archive_fields(T& value)
+    {
+        // Every member is listed: one added to the record and not here
+        // fails the build (the binding names each member). The VPI tables
+        // (vpi_*) are not part of the runtime state: a design file keeps
+        // them in their own payload (Q-C4-7 s2a, SpecializationVpiTables).
+        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, m27, m28, m29, m30, m31, m32, m33, m34, m35, m36, m37, m38, m39, m40, m41] = value;
+        return std::tie(
+            value.id,
+            value.unit,
+            value.instance,
+            value.source_unit,
+            value.source_instance,
+            value.occurrence,
+            value.source_span,
+            value.origin,
+            value.processes,
+            value.source,
+            value.source_dependencies,
+            value.language,
+            value.library,
+            value.is_cell,
+            value.parameter_values,
+            value.parameter_identity_values,
+            value.configuration_identity,
+            value.aggregate_parameter_identities,
+            value.specparam_identities,
+            value.semantic_processes,
+            value.statement_sources,
+            value.coverage_toggle_objects,
+            value.coverage_fsm_machines,
+            value.coverage_concurrent_statements,
+            value.vhdl_generate_occurrences);
+    }
+
+    template <typename T>
         requires std::same_as<std::remove_cv_t<T>,
             runtime::simir::ProcessInstanceProgram>
     auto archive_fields(T& value)

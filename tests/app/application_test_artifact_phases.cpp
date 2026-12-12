@@ -39,7 +39,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 151);
+    static_assert(app::kRuntimeStateSchema == 152);
     static_assert(app::kSemanticStateSchema == 9);
     static_assert(app::kDesignIrStateSchema == 30);
     static_assert(app::kCompiledHirBundleSchema == 15);
