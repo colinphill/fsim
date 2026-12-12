@@ -23,10 +23,11 @@ namespace {
     public:
         Speller(const HirIdSpelling& spelling,
             const std::span<const SignalShapeIds> shapes,
-            const KeyOverlays* const overlays)
+            const KeyOverlays* const overlays, const KeyContainers* const containers)
             : spelling_ { spelling }
             , shapes_ { shapes }
             , overlays_ { overlays }
+            , containers_ { containers }
         {
         }
 
@@ -58,6 +59,27 @@ namespace {
                 units_.push_back(key);
             }
             word((std::uint64_t { found->second } << 32U) | id->ordinal);
+        }
+        // A design object by what spells it (KeyContainers); none without
+        // a speller.
+        void container(const std::uint64_t value)
+        {
+            if (containers_ == nullptr || !*containers_ || value > UINT32_MAX) {
+                ok = false;
+                return;
+            }
+            struct Sink final : KeyContainerSink {
+                Speller& out;
+                explicit Sink(Speller& speller)
+                    : out { speller }
+                {
+                }
+                void word(const std::uint64_t word) override { out.word(word); }
+                void spelled(const SpelledHirId id) override { out.spelled(id); }
+            } sink { *this };
+            if (!(*containers_)(static_cast<std::uint32_t>(value), sink)) {
+                ok = false;
+            }
         }
         // An invalid id (none) is the same in every link.
         static constexpr std::uint64_t kInvalid = 0xffff'ffffU;
@@ -180,6 +202,7 @@ namespace {
         const HirIdSpelling& spelling_;
         std::span<const SignalShapeIds> shapes_;
         const KeyOverlays* overlays_;
+        const KeyContainers* containers_;
         std::string bytes_;
         std::vector<std::string> units_;
         std::unordered_map<std::string, std::uint32_t> local_units_;
@@ -190,7 +213,7 @@ namespace {
 std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
     const HirIdSpelling& spelling,
     const std::span<const SignalShapeIds> shapes, std::string* const refusal,
-    const KeyOverlays* const overlays)
+    const KeyOverlays* const overlays, const KeyContainers* const containers)
 {
     // A protected object's members and formals are spelled by declaration
     // and type only in a key made with container slots, which ends with a
@@ -201,7 +224,7 @@ std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
         protected_slots = protected_slots
             || (part == Part::protected_member && values.empty());
     });
-    Speller out { spelling, shapes, overlays };
+    Speller out { spelling, shapes, overlays, containers };
     // Parts after an enclosing_body are an ancestor frame's memo key, mapped
     // only for its lexical parent: its protected parts name objects.
     bool ancestor = false;
@@ -287,11 +310,16 @@ std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
             if (values.empty()) {
                 return;
             }
-            if (!protected_slots || ancestor || values.size() != 1U) {
+            if (values.size() != 1U) {
                 out.ok = false;
                 return;
             }
-            out.declaration(values[0]);
+            if (protected_slots && !ancestor) {
+                out.declaration(values[0]);
+                return;
+            }
+            // Member storage of one object: the object, spelled.
+            out.container(values[0]);
             return;
         case Part::protected_formal:
             if (!protected_slots || ancestor || values.size() != 2U) {

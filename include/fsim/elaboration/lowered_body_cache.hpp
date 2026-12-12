@@ -65,6 +65,18 @@ struct CachedBodyReference {
         // A container the group's member storage `index` made: its member
         // `part` (CachedProtectedStorage).
         made_member,
+        // A container of a protected object made before the group: member
+        // `part` of the object whose anchor (first member) is reference
+        // `index` of the group, an earlier one named before the group (a
+        // process or subprogram variable's object by its storage role, an
+        // object nested in another's member).
+        anchored_member,
+        // A VHDL access type's heap storage made before the group
+        // (vhdl_shared_heap_storage_): of the access type at (`index` unit,
+        // `ordinal`), its issued handles when `part` is 1, held by the
+        // occurrence `text` spells (an occurrence chain from its root or
+        // package; empty: no occurrence).
+        heap_storage,
     };
     Kind kind { Kind::requested };
     std::string text;

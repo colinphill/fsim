@@ -10,6 +10,9 @@
 #include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -138,6 +141,28 @@ namespace detail {
             std::unordered_map<std::uint32_t, std::uint64_t> member_of;
         };
         ProtectedMembers protected_members;
+        // Every protected object's members but its anchor: container ->
+        // (object << 32 | member), all ones for a container of two objects.
+        struct AnchoredMembers {
+            std::size_t read { RoleObjects::kUnread };
+            std::unordered_map<std::uint32_t, std::uint64_t> member_of;
+        };
+        AnchoredMembers anchored_members;
+        // The occurrences without a parent by (kind << 32 | identity): a
+        // root by its scope, a package by its unit; all ones for two.
+        struct TopOccurrences {
+            std::size_t read { RoleObjects::kUnread };
+            std::unordered_map<std::uint64_t, std::uint32_t> by_key;
+        };
+        TopOccurrences top_occurrences;
+        // Each heap storage container's (owner, access type, handles) in
+        // vhdl_shared_heap_storage_.
+        struct HeapKeys {
+            std::size_t read { RoleObjects::kUnread };
+            std::unordered_map<std::uint32_t, std::tuple<std::uint32_t, std::uint32_t, bool>>
+                key_of;
+        };
+        HeapKeys heap_keys;
 
         // The keys replayed groups entered (not the groups' own).
         std::unordered_map<std::string, ElaboratedDesign::CachedSubprogramKey> replayed_keys;
@@ -172,11 +197,11 @@ namespace {
 
     [[nodiscard]] std::optional<std::string> lookup_text(const CallableKey& key,
         LoweredBodyCacheState& state, const std::vector<SignalShapeIds>& shapes,
-        std::string* const refusal = nullptr)
+        const KeyContainers& containers, std::string* const refusal = nullptr)
     {
         const auto persisted
             = persisted_shared_key(key, state.hir_spelling(), shapes, refusal,
-                &state.overlays);
+                &state.overlays, &containers);
         if (!persisted) {
             return std::nullopt;
         }
@@ -437,6 +462,279 @@ namespace {
         return std::nullopt;
     }
 
+    // The occurrence without a parent of `kind` with `identity` (a root's
+    // scope, a package's unit), when one alone has it.
+    [[nodiscard]] std::optional<OccurrenceId> top_occurrence(
+        detail::LoweredBodyCacheState& state, const OccurrenceTable& occurrences,
+        const OccurrenceKind kind, const std::uint32_t identity)
+    {
+        auto& tops = state.top_occurrences;
+        if (tops.read != occurrences.size()) {
+            tops.by_key.clear();
+            for (std::uint32_t id { }; id < occurrences.size(); ++id) {
+                const auto& occurrence = occurrences.at(OccurrenceId::from_index(id));
+                if (occurrence.parent) {
+                    continue;
+                }
+                const auto top = occurrence.kind == OccurrenceKind::package
+                    ? occurrence.package_unit.valid()
+                        ? std::optional { occurrence.package_unit.value() }
+                        : std::nullopt
+                    : occurrence.kind == OccurrenceKind::root && occurrence.scope.valid()
+                    ? std::optional { occurrence.scope.value() }
+                    : std::nullopt;
+                if (!top) {
+                    continue;
+                }
+                const auto key = (std::uint64_t { static_cast<std::uint8_t>(occurrence.kind) }
+                                     << 32U)
+                    | *top;
+                const auto [found, inserted] = tops.by_key.try_emplace(key, id);
+                if (!inserted) {
+                    found->second = ~std::uint32_t { };
+                }
+            }
+            tops.read = occurrences.size();
+        }
+        const auto found = tops.by_key.find(
+            (std::uint64_t { static_cast<std::uint8_t>(kind) } << 32U) | identity);
+        if (found == tops.by_key.end() || found->second == ~std::uint32_t { }) {
+            return std::nullopt;
+        }
+        return OccurrenceId::from_index(found->second);
+    }
+
+    // The HIR table a child occurrence's identity indexes.
+    [[nodiscard]] std::optional<HirTable> occurrence_table(const OccurrenceKind kind) noexcept
+    {
+        switch (kind) {
+        case OccurrenceKind::instance:
+            return HirTable::instance;
+        case OccurrenceKind::generate_block:
+        case OccurrenceKind::block_scope:
+            return HirTable::scope;
+        case OccurrenceKind::callable_scope:
+        case OccurrenceKind::package_instance_scope:
+            return HirTable::declaration;
+        default:
+            return std::nullopt;
+        }
+    }
+
+    void put_word32(std::string& text, const std::uint32_t value)
+    {
+        text.append(reinterpret_cast<const char*>(&value), sizeof value);
+    }
+
+    [[nodiscard]] bool take_word32(std::string_view& text, std::uint32_t& value)
+    {
+        if (text.size() < sizeof value) {
+            return false;
+        }
+        std::memcpy(&value, text.data(), sizeof value);
+        text.remove_prefix(sizeof value);
+        return true;
+    }
+
+    // An occurrence as a chain of steps from its root or package (REPLAN
+    // R8): a root by its scope, a package by its unit (ordinal 0), then each
+    // child by its kind, spelled identity and indices; checked against the
+    // tables a replay finds it by.
+    struct OccurrenceStep {
+        OccurrenceKind kind { };
+        SpelledHirId id { };
+        std::vector<std::int64_t> indices;
+    };
+    [[nodiscard]] std::optional<std::vector<OccurrenceStep>> occurrence_steps(
+        detail::LoweredBodyCacheState& state, const OccurrenceTable& occurrences,
+        const HirIdSpelling& spelling, const OccurrenceId occurrence)
+    {
+        std::vector<OccurrenceStep> steps;
+        for (auto current = occurrence;;) {
+            const auto& value = occurrences.at(current);
+            if (!value.parent) {
+                if (value.kind == OccurrenceKind::package) {
+                    const auto unit = value.package_unit.valid()
+                        ? spelling.spell(value.package_unit)
+                        : std::nullopt;
+                    if (!unit
+                        || top_occurrence(state, occurrences, value.kind,
+                               value.package_unit.value())
+                            != current) {
+                        return std::nullopt;
+                    }
+                    steps.push_back({ value.kind, SpelledHirId { *unit, 0U }, { } });
+                } else if (value.kind == OccurrenceKind::root && value.scope.valid()) {
+                    const auto scope = spelling.spell(value.scope);
+                    if (!scope
+                        || top_occurrence(state, occurrences, value.kind, value.scope.value())
+                            != current) {
+                        return std::nullopt;
+                    }
+                    steps.push_back({ value.kind, *scope, { } });
+                } else {
+                    return std::nullopt;
+                }
+                break;
+            }
+            const auto table = occurrence_table(value.kind);
+            const auto spelled = table ? spelling.spell(*table, value.child_identity)
+                                       : std::nullopt;
+            if (!spelled
+                || occurrences.child(OccurrenceChildKey { *value.parent, value.kind,
+                       value.child_identity, value.indices })
+                    != current) {
+                return std::nullopt;
+            }
+            steps.push_back({ value.kind, *spelled, value.indices });
+            current = *value.parent;
+        }
+        std::ranges::reverse(steps);
+        return steps;
+    }
+
+    // An occurrence spelled for a group reference (kind, unit index,
+    // ordinal, indices per step): `unit_index` adds a unit to the group.
+    template <typename UnitIndex>
+    [[nodiscard]] std::optional<std::string> spell_occurrence(
+        detail::LoweredBodyCacheState& state, const OccurrenceTable& occurrences,
+        const HirIdSpelling& spelling, const OccurrenceId occurrence,
+        const UnitIndex& unit_index)
+    {
+        const auto steps = occurrence_steps(state, occurrences, spelling, occurrence);
+        if (!steps) {
+            return std::nullopt;
+        }
+        std::string text;
+        for (const auto& step : *steps) {
+            text.push_back(static_cast<char>(step.kind));
+            put_word32(text, unit_index(step.id.unit));
+            put_word32(text, step.id.ordinal);
+            put_word32(text, static_cast<std::uint32_t>(step.indices.size()));
+            for (const auto index : step.indices) {
+                text.append(reinterpret_cast<const char*>(&index), sizeof index);
+            }
+        }
+        return text;
+    }
+
+    // The occurrence a spelled chain names here; `unit_of` maps a group
+    // unit index to this link's unit.
+    template <typename UnitOf>
+    [[nodiscard]] std::optional<OccurrenceId> resolve_occurrence(
+        detail::LoweredBodyCacheState& state, const OccurrenceTable& occurrences,
+        const HirIdSpelling& spelling, std::string_view text, const UnitOf& unit_of)
+    {
+        std::optional<OccurrenceId> current;
+        while (!text.empty()) {
+            const auto kind = static_cast<OccurrenceKind>(text.front());
+            text.remove_prefix(1U);
+            std::uint32_t unit_index { };
+            std::uint32_t ordinal { };
+            std::uint32_t count { };
+            if (!take_word32(text, unit_index) || !take_word32(text, ordinal)
+                || !take_word32(text, count)
+                || text.size() < std::size_t { count } * sizeof(std::int64_t)) {
+                return std::nullopt;
+            }
+            std::vector<std::int64_t> indices(count);
+            if (count != 0U) {
+                std::memcpy(indices.data(), text.data(), count * sizeof(std::int64_t));
+                text.remove_prefix(count * sizeof(std::int64_t));
+            }
+            const auto unit = unit_of(unit_index);
+            if (!unit) {
+                return std::nullopt;
+            }
+            if (!current) {
+                if (kind == OccurrenceKind::package) {
+                    current = top_occurrence(state, occurrences, kind, *unit);
+                } else if (kind == OccurrenceKind::root) {
+                    const auto scope
+                        = spelling.find(HirTable::scope, SpelledHirId { *unit, ordinal });
+                    current = scope ? top_occurrence(state, occurrences, kind, *scope)
+                                    : std::nullopt;
+                }
+            } else {
+                const auto table = occurrence_table(kind);
+                const auto identity = table
+                    ? spelling.find(*table, SpelledHirId { *unit, ordinal })
+                    : std::nullopt;
+                current = identity ? occurrences.child(OccurrenceChildKey {
+                                         *current, kind, *identity, std::move(indices) })
+                                   : std::nullopt;
+            }
+            if (!current) {
+                return std::nullopt;
+            }
+        }
+        return current;
+    }
+
+    // The (owner, access type, handles) `container` is the heap storage of.
+    template <typename Heaps>
+    [[nodiscard]] std::optional<std::tuple<std::uint32_t, std::uint32_t, bool>> heap_key_of(
+        detail::LoweredBodyCacheState& state, const Heaps& heaps, const std::uint32_t container)
+    {
+        auto& keys = state.heap_keys;
+        if (keys.read != heaps.size()) {
+            keys.key_of.clear();
+            for (const auto& [key, object] : heaps) {
+                keys.key_of.insert_or_assign(static_cast<std::uint32_t>(object), key);
+            }
+            keys.read = heaps.size();
+        }
+        const auto found = keys.key_of.find(container);
+        if (found == keys.key_of.end()) {
+            return std::nullopt;
+        }
+        return found->second;
+    }
+
+    // The protected object `container` is a member (not the anchor) of, and
+    // its member index, when `container` is the member of one object; the
+    // object's anchor names it (protected_object_first_anchored).
+    template <typename Infos>
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    anchored_member_of(detail::LoweredBodyCacheState& state, const Infos& infos,
+        const std::uint32_t container)
+    {
+        auto& members = state.anchored_members;
+        for (const auto again : { false, true }) {
+            if (again || members.read != infos.size()) {
+                members.member_of.clear();
+                for (std::size_t object { }; object < infos.size(); ++object) {
+                    const auto& info = infos[object];
+                    for (std::size_t member { 1U }; member < info.members.size(); ++member) {
+                        const auto packed = (std::uint64_t { object } << 32U) | member;
+                        const auto [at, fresh] = members.member_of.try_emplace(
+                            static_cast<std::uint32_t>(info.members[member].storage),
+                            packed);
+                        if (!fresh && at->second != packed) {
+                            at->second = ~std::uint64_t { };
+                        }
+                    }
+                }
+                members.read = infos.size();
+            }
+            const auto found = members.member_of.find(container);
+            if (found == members.member_of.end()) {
+                continue;
+            }
+            if (found->second == ~std::uint64_t { }) {
+                return std::nullopt;
+            }
+            const auto object = static_cast<std::uint32_t>(found->second >> 32U);
+            const auto member = static_cast<std::uint32_t>(found->second & 0xffff'ffffU);
+            if (object < infos.size() && member < infos[object].members.size()
+                && static_cast<std::uint32_t>(infos[object].members[member].storage)
+                    == container) {
+                return std::pair { object, member };
+            }
+        }
+        return std::nullopt;
+    }
+
     // The (declaration, member) `container` is the protected member of.
     template <typename Infos>
     [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
@@ -469,6 +767,93 @@ namespace {
     }
 
 } // namespace
+
+bool Lowerer::body_cache_spell_container(LoweredBodyCacheState& state,
+    const std::uint32_t container, KeyContainerSink& sink, const unsigned depth) const
+{
+    if (depth > 16U) {
+        return false;
+    }
+    const auto& spelling = state.hir_spelling();
+    // The one container of a HIR declaration.
+    auto& objects = declaration_objects(state, design_.signal_info_,
+        design_.container_object_info_, design_.string_object_info_,
+        DesignIdKind::container);
+    if (const auto declared = objects.declaration_of.find(container);
+        declared != objects.declaration_of.end()
+        && objects.object(declared->second) == container) {
+        if (const auto spelled = spelling.spell(HirTable::declaration, declared->second)) {
+            sink.word(1U);
+            sink.spelled(*spelled);
+            return true;
+        }
+    }
+    // A declaration's storage in a role.
+    if (const auto role = container_role(state, design_.declaration_containers_,
+            design_.vhdl_support_storage_, container)) {
+        if (const auto spelled = spelling.spell(HirTable::declaration, role->declaration)) {
+            sink.word(2U);
+            sink.word((std::uint64_t { role->source } << 8U) | role->role);
+            sink.spelled(*spelled);
+            return true;
+        }
+    }
+    // A member of the one protected object of a declaration.
+    if (const auto member = container_member(
+            state, design_.vhdl_protected_object_info_, container)) {
+        if (const auto spelled = spelling.spell(HirTable::declaration, member->first)) {
+            sink.word(3U);
+            sink.word(member->second);
+            sink.spelled(*spelled);
+            return true;
+        }
+    }
+    // A heap's storage.
+    if (const auto heap = heap_key_of(state, design_.vhdl_shared_heap_storage_, container)) {
+        const auto [owner, type, handles] = *heap;
+        const auto spelled_type = spelling.spell(HirTable::type, type);
+        if (!spelled_type) {
+            return false;
+        }
+        sink.word(4U);
+        sink.word(handles ? 1U : 0U);
+        sink.spelled(*spelled_type);
+        if (owner == std::numeric_limits<std::uint32_t>::max()) {
+            sink.word(0U);
+            return true;
+        }
+        const auto steps = occurrence_steps(
+            state, design_.occurrences_, spelling, OccurrenceId::from_index(owner));
+        if (!steps) {
+            return false;
+        }
+        sink.word(steps->size());
+        for (const auto& step : *steps) {
+            sink.word(static_cast<std::uint8_t>(step.kind));
+            // A package step's unit is its unit (ordinal 0).
+            sink.spelled(step.id);
+            sink.word(step.indices.size());
+            for (const auto index : step.indices) {
+                sink.word(static_cast<std::uint64_t>(index));
+            }
+        }
+        return true;
+    }
+    // A member of an object its anchor names.
+    if (const auto member = anchored_member_of(
+            state, design_.vhdl_protected_object_info_, container)) {
+        const auto anchor = static_cast<std::uint32_t>(
+            design_.vhdl_protected_object_info_[member->first].members.front().storage);
+        if (design_.protected_object_first_anchored(static_cast<ContainerObjectId>(anchor))
+            != std::optional<std::uint32_t> { member->first }) {
+            return false;
+        }
+        sink.word(5U);
+        sink.word(member->second);
+        return body_cache_spell_container(state, anchor, sink, depth + 1U);
+    }
+    return false;
+}
 
 void Lowerer::body_cache_note_overlay(const std::uint32_t overlay_class,
     const semantic::SpecializedHirOverlay& overlay) const
@@ -504,7 +889,10 @@ void Lowerer::body_cache_note_program(
     if (state->program_keys.size() <= program) {
         state->program_keys.resize(program + 1U);
     }
-    auto text = lookup_text(key, *state, design_.signal_shape_ids_);
+    const KeyContainers containers = [&](const std::uint32_t container, KeyContainerSink& sink) {
+        return body_cache_spell_container(*state, container, sink);
+    };
+    auto text = lookup_text(key, *state, design_.signal_shape_ids_, containers);
     state->program_keys[program] = text.value_or(std::string { });
     if (text) {
         state->program_by_key.insert_or_assign(std::move(*text), program);
@@ -518,7 +906,10 @@ std::optional<ElaboratedDesign::CachedSubprogramKey> Lowerer::body_cache_replaye
     if (state == nullptr || state->replayed_keys.empty()) {
         return std::nullopt;
     }
-    const auto text = lookup_text(key, *state, design_.signal_shape_ids_);
+    const KeyContainers containers = [&](const std::uint32_t container, KeyContainerSink& sink) {
+        return body_cache_spell_container(*state, container, sink);
+    };
+    const auto text = lookup_text(key, *state, design_.signal_shape_ids_, containers);
     if (!text) {
         return std::nullopt;
     }
@@ -585,11 +976,15 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     };
 
     // The keys it entered, its own first.
+    const KeyContainers key_containers
+        = [&](const std::uint32_t container, KeyContainerSink& sink) {
+              return body_cache_spell_container(state, container, sink);
+          };
     std::vector<std::string> key_units;
     for (const auto* entered : nesting.log) {
         std::string part;
         const auto persisted = persisted_shared_key(*entered, spelling,
-            design_.signal_shape_ids_, &part, &state.overlays);
+            design_.signal_shape_ids_, &part, &state.overlays, &key_containers);
         if (!persisted) {
             return refuse("key without a spelling: " + part);
         }
@@ -655,6 +1050,8 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         }
     }
     const char* refusal = nullptr;
+    // An anchor's reference (spell_id for a container; set below).
+    std::function<bool(std::uint32_t&)> spell_anchor;
     const auto spell_id = [&](const DesignIdKind kind, std::uint32_t& id) {
         switch (kind) {
         case DesignIdKind::signal:
@@ -703,6 +1100,47 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
                             unit_index(declaration->unit), declaration->ordinal,
                             member->second });
                         return true;
+                    }
+                }
+                // A heap's storage, by its owner, access type and part.
+                if (const auto heap = heap_key_of(state, design_.vhdl_shared_heap_storage_, id)) {
+                    const auto [owner, type, handles] = *heap;
+                    const auto spelled_type = spelling.spell(HirTable::type, type);
+                    const auto owner_text = owner == std::numeric_limits<std::uint32_t>::max()
+                        ? std::optional { std::string { } }
+                        : spell_occurrence(state, design_.occurrences_, spelling,
+                              OccurrenceId::from_index(owner), unit_index);
+                    if (spelled_type && owner_text) {
+                        id = reference({ Reference::Kind::heap_storage, std::move(*owner_text),
+                            unit_index(spelled_type->unit), spelled_type->ordinal,
+                            handles ? 1U : 0U });
+                        return true;
+                    }
+                }
+                // A member of an object its anchor names (a process
+                // variable's object, one nested in another's member).
+                if (const auto member = anchored_member_of(
+                        state, design_.vhdl_protected_object_info_, id)) {
+                    const auto& object = design_.vhdl_protected_object_info_[member->first];
+                    auto anchor = static_cast<std::uint32_t>(object.members.front().storage);
+                    if (design_.protected_object_first_anchored(
+                            static_cast<ContainerObjectId>(anchor))
+                            == std::optional<std::uint32_t> { member->first }
+                        && spell_anchor(anchor)) {
+                        switch (group.references[anchor].kind) {
+                        case Reference::Kind::container_declaration:
+                        case Reference::Kind::container_storage:
+                        case Reference::Kind::container_support:
+                        case Reference::Kind::protected_member:
+                        case Reference::Kind::anchored_member:
+                            id = reference({ Reference::Kind::anchored_member, { },
+                                anchor, 0U, member->second });
+                            return true;
+                        default:
+                            // Named in the group: a request or its member
+                            // storage, resolved only as the replay runs.
+                            break;
+                        }
                     }
                 }
             }
@@ -784,6 +1222,9 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         group.programs.back().name.clear();
         group.records.push_back(design_.subprogram_records_[program]);
     }
+    spell_anchor = [&](std::uint32_t& anchor) {
+        return spell_id(DesignIdKind::container, anchor);
+    };
     if (!rewrite(group.programs, group.records, spell_id)) {
         return refuse(refusal != nullptr ? refusal : "operation");
     }
@@ -822,6 +1263,7 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         resolved.programs = group.programs;
         resolved.records = group.records;
         bool ok = true;
+        std::function<bool(DesignIdKind, std::uint32_t&)> back_anchor;
         const auto back = [&](const DesignIdKind kind, std::uint32_t& id) {
             const auto& value = group.references[
                 kind == DesignIdKind::hir_declaration_plus_one ? id - 1U : id];
@@ -829,6 +1271,52 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             case Reference::Kind::requested:
                 id = *recording.results[value.index];
                 return true;
+            case Reference::Kind::heap_storage: {
+                const auto unit_of = [&](const std::uint32_t at) {
+                    return at < group.units.size() ? spelling.unit(group.units[at])
+                                                   : std::nullopt;
+                };
+                std::uint32_t owner = std::numeric_limits<std::uint32_t>::max();
+                if (!value.text.empty()) {
+                    const auto occurrence = resolve_occurrence(
+                        state, design_.occurrences_, spelling, value.text, unit_of);
+                    if (!occurrence) {
+                        ok = false;
+                        return false;
+                    }
+                    owner = occurrence->value();
+                }
+                const auto unit = unit_of(value.index);
+                const auto type = unit
+                    ? spelling.find(HirTable::type, SpelledHirId { *unit, value.ordinal })
+                    : std::nullopt;
+                const auto found = type
+                    ? design_.vhdl_shared_heap_storage_.find(
+                          std::tuple { owner, *type, value.part != 0U })
+                    : design_.vhdl_shared_heap_storage_.end();
+                if (found == design_.vhdl_shared_heap_storage_.end()) {
+                    ok = false;
+                    return false;
+                }
+                id = static_cast<std::uint32_t>(found->second);
+                return true;
+            }
+            case Reference::Kind::anchored_member: {
+                auto anchor = value.index;
+                if (!back_anchor(DesignIdKind::container, anchor)) {
+                    return false;
+                }
+                const auto object = design_.protected_object_first_anchored(
+                    static_cast<ContainerObjectId>(anchor));
+                if (!object
+                    || value.part >= design_.vhdl_protected_object_info_[*object].members.size()) {
+                    ok = false;
+                    return false;
+                }
+                id = static_cast<std::uint32_t>(
+                    design_.vhdl_protected_object_info_[*object].members[value.part].storage);
+                return true;
+            }
             case Reference::Kind::group_program:
                 id = static_cast<std::uint32_t>(mark.first_program + value.index);
                 return true;
@@ -894,6 +1382,9 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             }
             id = kind == DesignIdKind::hir_declaration_plus_one ? *found + 1U : *found;
             return true;
+        };
+        back_anchor = [&](const DesignIdKind kind, std::uint32_t& id) {
+            return back(kind, id);
         };
         auto callees_back = recording.vpi_callees.size() == group.vpi_callees.size();
         for (std::size_t index { }; callees_back && index < group.vpi_callees.size();
@@ -962,7 +1453,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         return declaration_objects(state, design_.signal_info_,
             design_.container_object_info_, design_.string_object_info_, kind);
     };
-    const auto text = lookup_text(key, state, design_.signal_shape_ids_);
+    const KeyContainers containers = [&](const std::uint32_t container, KeyContainerSink& sink) {
+        return body_cache_spell_container(state, container, sink);
+    };
+    const auto text = lookup_text(key, state, design_.signal_shape_ids_, containers);
     if (!text) {
         return std::nullopt;
     }
@@ -993,6 +1487,45 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         case Reference::Kind::group_program:
         case Reference::Kind::made_member:
             continue;
+        case Reference::Kind::heap_storage: {
+            std::uint32_t owner = std::numeric_limits<std::uint32_t>::max();
+            if (!value.text.empty()) {
+                const auto occurrence = resolve_occurrence(state, design_.occurrences_,
+                    spelling, value.text, [&](const std::uint32_t at) {
+                        return at < units.size() ? std::optional { units[at] } : std::nullopt;
+                    });
+                if (!occurrence) {
+                    return miss("heap owner");
+                }
+                owner = occurrence->value();
+            }
+            const auto type = value.index < units.size()
+                ? spelling.find(HirTable::type, SpelledHirId { units[value.index], value.ordinal })
+                : std::nullopt;
+            const auto found = type
+                ? design_.vhdl_shared_heap_storage_.find(
+                      std::tuple { owner, *type, value.part != 0U })
+                : design_.vhdl_shared_heap_storage_.end();
+            if (found == design_.vhdl_shared_heap_storage_.end()) {
+                return miss("heap storage");
+            }
+            resolved[index] = static_cast<std::uint32_t>(found->second);
+            continue;
+        }
+        case Reference::Kind::anchored_member: {
+            // Its anchor is an earlier reference, resolved here.
+            const auto object = value.index < index
+                ? design_.protected_object_first_anchored(
+                      static_cast<ContainerObjectId>(resolved[value.index]))
+                : std::nullopt;
+            if (!object || value.part == 0U
+                || value.part >= design_.vhdl_protected_object_info_[*object].members.size()) {
+                return miss("member of an anchored object");
+            }
+            resolved[index] = static_cast<std::uint32_t>(
+                design_.vhdl_protected_object_info_[*object].members[value.part].storage);
+            continue;
+        }
         case Reference::Kind::external_program: {
             const auto found = state.program_by_key.find(value.text);
             if (found == state.program_by_key.end()
@@ -1083,7 +1616,8 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         case Reference::Kind::container_declaration:
         case Reference::Kind::container_storage:
         case Reference::Kind::container_support:
-        case Reference::Kind::protected_member: {
+        case Reference::Kind::protected_member:
+        case Reference::Kind::anchored_member: {
             const auto object = design_.protected_object_first_anchored(
                 static_cast<ContainerObjectId>(resolved[storage.anchor]));
             if (!object

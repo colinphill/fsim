@@ -26164,6 +26164,9 @@ std::optional<SignalId> HierarchyBuilder::add_compiled_vhdl_constant_signal(
         SignalInfo info;
         info.id = id;
         info.name = name;
+        // The declaration whose value this signal holds: the lowered-body
+        // cache names a package constant by it (REPLAN R8).
+        info.hir_declaration = declaration.id;
         info.width = layout->width;
         info.type_name = type->spelling;
         info.vhdl_std_logic_resolved = type->vhdl_std_logic_resolved;
@@ -26223,6 +26226,9 @@ std::optional<SignalId> HierarchyBuilder::add_compiled_vhdl_constant_signal(
     SignalInfo info;
     info.id = id;
     info.name = name;
+    // The declaration whose value this signal holds: the lowered-body
+    // cache names a package constant by it (REPLAN R8).
+    info.hir_declaration = declaration.id;
     info.width = layout->width;
     info.type_name = type->spelling;
     info.vhdl_std_logic_resolved = type->vhdl_std_logic_resolved;
@@ -26310,6 +26316,9 @@ HierarchyBuilder::add_compiled_vhdl_external_constant_signal(
     SignalInfo info;
     info.id = id;
     info.name = name;
+    // The declaration whose value this signal holds: the lowered-body
+    // cache names a package constant by it (REPLAN R8).
+    info.hir_declaration = declaration.id;
     info.width = layout->width;
     info.type_name = type->spelling;
     info.vhdl_std_logic_resolved = type->vhdl_std_logic_resolved;
@@ -26402,6 +26411,9 @@ HierarchyBuilder::add_compiled_vhdl_elaborated_scalar_constant_signal(
     SignalInfo info;
     info.id = id;
     info.name = name;
+    // The declaration whose value this signal holds: the lowered-body
+    // cache names a package constant by it (REPLAN R8).
+    info.hir_declaration = declaration.id;
     info.width = layout->width;
     info.type_name = type->spelling;
     info.vhdl_std_logic_resolved = type->vhdl_std_logic_resolved;
@@ -26657,6 +26669,11 @@ HierarchyBuilder::add_compiled_vhdl_composite_value_signal(
     SignalInfo info;
     info.id = id;
     info.name = name;
+    // A constant's value signal is its declaration's (the lowered-body
+    // cache names a package constant by it, REPLAN R8).
+    if (initialized != nullptr) {
+        info.hir_declaration = initialized->id;
+    }
     info.width = layout->width;
     info.type_name = type->spelling;
     info.vhdl_std_logic_resolved = type->vhdl_std_logic_resolved;
@@ -42124,7 +42141,7 @@ OccurrenceId HierarchyBuilder::package_occurrence(
         return found->second;
     }
     const auto occurrence = design_.occurrences_.add_root(
-        OccurrenceKind::package, std::string { path });
+        OccurrenceKind::package, std::string { path }, { }, { }, { }, std::nullopt, unit);
     package_occurrences_.emplace(unit.value(), occurrence);
     return occurrence;
 }

@@ -92,6 +92,9 @@ struct Occurrence {
     semantic::InstanceId instance;
     /// The HIR scope of a generate block (kind generate_block).
     semantic::ScopeId region;
+    /// The package unit a package occurrence elaborates (kind package): the
+    /// persisted lowered-body cache names the occurrence by it (REPLAN R8).
+    semantic::UnitId package_unit;
     /// The HIR scope whose declarations the occurrence elaborates: the
     /// unit's scope of an instance or root, the region of a generate block
     /// (gate BE H3); invalid when not known.
@@ -305,12 +308,14 @@ public:
         const support::SymbolId name = { },
         const semantic::ScopeId scope = { },
         const support::SymbolId unit_name = { },
-        const std::optional<OccurrenceId> enclosing = std::nullopt)
+        const std::optional<OccurrenceId> enclosing = std::nullopt,
+        const semantic::UnitId package_unit = { })
     {
         const auto id = OccurrenceId::from_index(
             static_cast<std::uint32_t>(occurrences_->size()));
         Occurrence occurrence;
         occurrence.kind = kind;
+        occurrence.package_unit = package_unit;
         occurrence.enclosing = enclosing;
         occurrence.path = std::move(path);
         occurrence.scope = scope;

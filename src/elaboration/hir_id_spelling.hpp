@@ -34,7 +34,15 @@ struct SpelledHirId {
 };
 
 // The HIR tables an id may name.
-enum class HirTable : std::uint8_t { declaration, type, expression, statement };
+enum class HirTable : std::uint8_t {
+    declaration,
+    type,
+    expression,
+    statement,
+    // Design element instance statements (semantic::InstanceId) and scopes.
+    instance,
+    scope,
+};
 
 class HirIdSpelling {
 public:
@@ -90,6 +98,7 @@ private:
     Table types_;
     Table expressions_;
     Table statements_;
+    Table instances_;
     Table scopes_;
 };
 

@@ -13,6 +13,7 @@
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "hir_id_spelling.hpp"
 
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -37,9 +38,23 @@ struct PersistedCallableKey {
 // lowering met it.
 using KeyOverlays = std::unordered_map<std::uint64_t, semantic::SpecializedHirOverlay>;
 
+// What a design object a key names is spelled by: words and spelled HIR
+// ids (their units become the key's).
+class KeyContainerSink {
+public:
+    virtual void word(std::uint64_t value) = 0;
+    virtual void spelled(SpelledHirId id) = 0;
+
+protected:
+    ~KeyContainerSink() = default;
+};
+// Spells a container a key names (a protected object's member storage in a
+// method frame's key), false when it has no spelling (REPLAN R8).
+using KeyContainers = std::function<bool(std::uint32_t container, KeyContainerSink&)>;
+
 [[nodiscard]] std::optional<PersistedCallableKey> persisted_shared_key(
     const CallableKey& key, const HirIdSpelling& spelling,
     std::span<const SignalShapeIds> shapes, std::string* refusal = nullptr,
-    const KeyOverlays* overlays = nullptr);
+    const KeyOverlays* overlays = nullptr, const KeyContainers* containers = nullptr);
 
 } // namespace fsim::elaboration

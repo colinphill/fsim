@@ -259,6 +259,47 @@ void persisted_keys()
     auto member = key_in(b_first, "a1");
     member.add(Part::protected_member, declaration_named(b_first, "a0"));
     assert(!fsim::elaboration::persisted_shared_key(member, to, to_shapes));
+    // An object's member storage by what spells the container (REPLAN R8):
+    // the same object in two links spells one key, another object another,
+    // and a container without a spelling none.
+    const auto member_key = [&](const fsim::semantic::Model& model, const std::uint64_t storage) {
+        auto value = key_in(model, "a1");
+        value.add(Part::protected_member, storage);
+        return value;
+    };
+    const auto containers_of = [](const fsim::elaboration::HirIdSpelling& spelling,
+                                   const fsim::semantic::Model& model) {
+        return fsim::elaboration::KeyContainers {
+            [&spelling, &model](const std::uint32_t container,
+                fsim::elaboration::KeyContainerSink& sink) {
+                // Container 40 + n is the storage of declaration "a<n>".
+                if (container < 40U || container > 41U) {
+                    return false;
+                }
+                const auto declaration = declaration_named(
+                    model, "a" + std::to_string(container - 40U));
+                const auto spelled = spelling.spell(
+                    fsim::semantic::DeclarationId::from_index(static_cast<std::uint32_t>(declaration)));
+                if (!spelled) {
+                    return false;
+                }
+                sink.word(2U);
+                sink.spelled(*spelled);
+                return true;
+            } };
+    };
+    const auto from_containers = containers_of(from, a_first);
+    const auto to_containers = containers_of(to, b_first);
+    const auto object_from = fsim::elaboration::persisted_shared_key(
+        member_key(a_first, 40U), from, from_shapes, nullptr, nullptr, &from_containers);
+    const auto object_to = fsim::elaboration::persisted_shared_key(
+        member_key(b_first, 40U), to, to_shapes, nullptr, nullptr, &to_containers);
+    assert(object_from && object_to && *object_from == *object_to);
+    const auto object_other = fsim::elaboration::persisted_shared_key(
+        member_key(b_first, 41U), to, to_shapes, nullptr, nullptr, &to_containers);
+    assert(object_other && object_other->bytes != object_to->bytes);
+    assert(!fsim::elaboration::persisted_shared_key(
+        member_key(b_first, 7U), to, to_shapes, nullptr, nullptr, &to_containers));
     // With container slots (the marker part) a member is its declaration.
     member.add(Part::protected_member);
     assert(fsim::elaboration::persisted_shared_key(member, to, to_shapes));

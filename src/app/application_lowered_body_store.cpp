@@ -248,7 +248,7 @@ namespace {
             std::uint8_t kind { };
             if (!reader.read(kind)
                 || kind > static_cast<std::uint8_t>(
-                       elaboration::CachedBodyReference::Kind::made_member)
+                       elaboration::CachedBodyReference::Kind::heap_storage)
                 || !reader.read(reference.text) || !reader.read(reference.index)
                 || !reader.read(reference.ordinal) || !reader.read(reference.part)) {
                 return nullptr;

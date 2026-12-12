@@ -67,6 +67,7 @@ HirIdSpelling::HirIdSpelling(const semantic::Model& model)
     types_ = index(model.types(), scope_units, units.size());
     expressions_ = index(model.expression_identities(), scope_units, units.size());
     statements_ = index(model.statement_identities(), scope_units, units.size());
+    instances_ = index(model.instances(), scope_units, units.size());
     scopes_.rows.resize(scope_units.size(), SpelledHirId { kNoUnit, 0U });
     scopes_.by_unit.resize(units.size());
     for (std::size_t id { }; id < scope_units.size(); ++id) {
@@ -103,6 +104,10 @@ const HirIdSpelling::Table& HirIdSpelling::table(const HirTable which) const noe
         return types_;
     case HirTable::expression:
         return expressions_;
+    case HirTable::instance:
+        return instances_;
+    case HirTable::scope:
+        return scopes_;
     case HirTable::statement:
         break;
     }

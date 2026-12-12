@@ -47,6 +47,8 @@ struct SpecializedClassProperty;
 
 namespace fsim::elaboration {
 
+class KeyContainerSink;
+
 // NGF 36: a VHDL call's meaning is its typing record (marker, predefined
 // attribute, resolved declaration), never its text; no VHDL call text starts
 // with '@' (the intrinsic tags were removed, item 46). Always true; under
@@ -9848,6 +9850,10 @@ private:
         hir_request_design_objects_ += design_object_count() - objects;
         hir_request_design_writes_ += design_writes_noted() - writes;
     }
+    // Spells `container`, a design object a shared-program key names, into
+    // `sink` (REPLAN R8): false when it has no spelling.
+    [[nodiscard]] bool body_cache_spell_container(detail::LoweredBodyCacheState& state,
+        std::uint32_t container, KeyContainerSink& sink, unsigned depth = 0U) const;
     // The overlay of an overlay class a shared-program key names, for the
     // key's persisted spelling (REPLAN R8).
     void body_cache_note_overlay(std::uint32_t overlay_class,
