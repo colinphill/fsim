@@ -1626,6 +1626,43 @@ template <typename Item, typename Key>
         read.offset, read.width };
 }
 
+// A program's reads are a set (sorted_facts above; every caller uses its
+// dependencies as one, in the order each first appears): each is kept once,
+// where it first appears. The body's dependency list repeats what every
+// call inside it read, and every call of the program copies the list into
+// its caller's (C4: one cr_fc process lowering held 4 M copies, 64 MB).
+template <typename Item, typename Key>
+void keep_first_occurrences(std::vector<Item>& items, const Key key)
+{
+    if (items.size() < 2U) {
+        return;
+    }
+    std::vector<std::uint32_t> order(items.size());
+    for (std::uint32_t at = 0U; at < order.size(); ++at) {
+        order[at] = at;
+    }
+    std::ranges::stable_sort(order, { }, [&](const std::uint32_t at) {
+        return key(items[at]);
+    });
+    std::vector<bool> repeated(items.size());
+    for (std::size_t at = 1U; at < order.size(); ++at) {
+        if (key(items[order[at]]) == key(items[order[at - 1U]])) {
+            repeated[order[at]] = true;
+        }
+    }
+    std::size_t kept = 0U;
+    for (std::size_t at = 0U; at < items.size(); ++at) {
+        if (!repeated[at]) {
+            if (kept != at) {
+                items[kept] = std::move(items[at]);
+            }
+            ++kept;
+        }
+    }
+    items.resize(kept);
+    items.shrink_to_fit();
+}
+
 } // namespace
 
 std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
@@ -1689,6 +1726,10 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
         return lowered;
     };
     const auto record = [&](HirSharedSubprogram& lowered) {
+        keep_first_occurrences(lowered.reads, sensitivity_fact);
+        keep_first_occurrences(lowered.slot_reads, [](const auto& read) {
+            return std::pair { read.first, sensitivity_fact(read.second) };
+        });
         return ElaboratedDesign::SubprogramRecord { std::move(lowered.interface),
             std::move(lowered.reads),
             key.starts_with(CallableKey::Part::package_body)
