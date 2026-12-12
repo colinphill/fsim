@@ -87,6 +87,9 @@ private:
     std::set<std::string, std::less<>> added_keys_;
     // Corrupt entries found: not written again.
     std::set<std::string, std::less<>> dropped_keys_;
+    // Entries this elaboration found (the ones a save past the cache's
+    // size budget keeps, with the ones it added; audit X7).
+    std::set<std::string, std::less<>> used_keys_;
     // Drops entry `key`, reported once per elaboration.
     void discard(std::string_view key);
     std::size_t loaded_ { };

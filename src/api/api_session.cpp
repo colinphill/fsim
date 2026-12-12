@@ -130,7 +130,15 @@ fsim_status_t with_session(
     if (session->destroyed.load(std::memory_order_acquire)) {
       return FSIM_STATUS_INVALID_HANDLE;
     }
-    return function(*session);
+    // The design file a load decodes its VHDL HIR from on first use
+    // changed meanwhile (Q-C4-9): reported, not an internal error (audit
+    // X9).
+    try {
+      return function(*session);
+    } catch (const fsim::app::DesignArtifactChanged& changed) {
+      session->diagnostics.error("FSIM-WS-006", changed.what());
+      return FSIM_STATUS_IO_ERROR;
+    }
   } catch (const std::bad_alloc&) {
     return FSIM_STATUS_INTERNAL_ERROR;
   } catch (...) {
@@ -1108,6 +1116,11 @@ void attach_callbacks(Session& session) {
 
 fsim_status_t runtime_failure(Session& session, const std::exception& error) {
   session.finished = true;
+  if (dynamic_cast<const fsim::app::DesignArtifactChanged*>(&error) != nullptr) {
+    session.diagnostics.error("FSIM-WS-006", error.what());
+    lifecycle(session, FSIM_LIFECYCLE_SIMULATION_STOPPED);
+    return FSIM_STATUS_IO_ERROR;
+  }
   session.diagnostics.error("FSIM-API-RUN-0001", error.what());
   lifecycle(session, FSIM_LIFECYCLE_SIMULATION_STOPPED);
   return FSIM_STATUS_RUNTIME_ERROR;

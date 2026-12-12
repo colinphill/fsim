@@ -26,6 +26,10 @@ namespace fsim::app {
 namespace {
 
     constexpr std::string_view kMagic { "fsim lowered bodies v2\n" };
+    // The file's size past which a save keeps only the entries that
+    // elaboration used or added (settings and callers no longer in use
+    // stop taking space; audit X7). cr_fc's 127 groups take ~4 MB.
+    constexpr std::uint64_t kBudgetBytes = std::uint64_t { 256 } << 20U;
 
     // The build that lowers: the elaborator, the elaborated-design model
     // and this layer (its codec), by file, size and time.
@@ -586,6 +590,7 @@ std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
         discard(stored);
         return nullptr;
     }
+    used_keys_.insert(stored);
     return group;
 }
 
@@ -699,12 +704,19 @@ void WorkspaceLoweredBodyStore::save()
             && read_bytes(current, size, text) && text == identity_) {
             std::string key;
             std::string payload;
+            // Past the budget, only what this elaboration used is kept.
+            const auto written_bytes = static_cast<std::uint64_t>(next_->tellp());
+            const bool over_budget = end + written_bytes > kBudgetBytes;
+            if (over_budget) {
+                count("pruned to the entries used");
+            }
             while (static_cast<std::uint64_t>(current.tellg()) < end) {
                 if (!read_size(current, end, size) || !read_bytes(current, size, key)
                     || !read_size(current, end, size) || !read_bytes(current, size, payload)) {
                     break;
                 }
-                if (added_keys_.contains(key) || dropped_keys_.contains(key)) {
+                if (added_keys_.contains(key) || dropped_keys_.contains(key)
+                    || (over_budget && !used_keys_.contains(key))) {
                     continue;
                 }
                 write_text(*next_, key);
