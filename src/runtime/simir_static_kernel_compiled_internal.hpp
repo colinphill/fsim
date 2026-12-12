@@ -1317,11 +1317,16 @@ public:
 
     void put(std::uint64_t value)
     {
+        // (Built on the stack and appended once: a fresh kernel's recording
+        // writes millions of these, C4 first run.)
+        std::array<char, 10U> bytes;
+        std::size_t count = 0U;
         while (value >= 0x80U) {
-            out_.push_back(static_cast<char>((value & 0x7fU) | 0x80U));
+            bytes[count++] = static_cast<char>((value & 0x7fU) | 0x80U);
             value >>= 7U;
         }
-        out_.push_back(static_cast<char>(value));
+        bytes[count++] = static_cast<char>(value);
+        out_.append(bytes.data(), count);
     }
     void put_signed(const std::int64_t value)
     {
@@ -1356,13 +1361,16 @@ public:
         for (std::size_t index = 0U; index < values.size(); ++index) {
             classes |= size_class(values[index]) << (2U * index);
         }
-        out_.push_back(static_cast<char>(classes));
+        std::array<char, 1U + 4U * 8U> bytes;
+        std::size_t count = 0U;
+        bytes[count++] = static_cast<char>(classes);
         for (std::size_t index = 0U; index < values.size(); ++index) {
             for (unsigned byte = 0U; byte < group_sizes[(classes >> (2U * index)) & 3U];
                  ++byte) {
-                out_.push_back(static_cast<char>(values[index] >> (8U * byte)));
+                bytes[count++] = static_cast<char>(values[index] >> (8U * byte));
             }
         }
+        out_.append(bytes.data(), count);
     }
     /// The count, then the values four at a time (the last group padded with
     /// zeros).
