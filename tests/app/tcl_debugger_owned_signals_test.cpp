@@ -483,9 +483,11 @@ puts "owned-nba-host-ok"
             << "package body owned_counter_types is\n"
             << "  type counter_t is protected body\n"
             << "    variable current : integer := 7;\n"
+            << "    variable history : integer_vector(1 to 3) := (5, 6, 7);\n"
             << "    procedure add (value : integer) is\n"
             << "    begin\n"
             << "      current := current + value;\n"
+            << "      history(1) := value;\n"
             << "    end procedure;\n"
             << "    impure function read return integer is\n"
             << "    begin\n"
@@ -528,6 +530,37 @@ fsim::run 1ns
 if {[counter_value] != 22} {
   error "the counter read [counter_value] at 1 ns"
 }
+# An array private variable is described by its subtype (IEEE 1076-2008
+# 5.3.2.2), as a signal of that subtype is: one dimension 1 to 3 of 32-bit
+# elements, written and read as one packed value.
+set history [fsim::object resolve owned_protected.counter.history]
+set described [fsim::object read $history]
+if {[dict get $described width] != 96} {
+  error "history is described as [dict get $described width] bits"
+}
+set dimensions [dict get $described dimensions]
+if {[llength $dimensions] != 1
+    || [dict get [lindex $dimensions 0] left] != 1
+    || [dict get [lindex $dimensions 0] right] != 3
+    || [dict get [lindex $dimensions 0] size] != 3} {
+  error "history is described with dimensions $dimensions"
+}
+proc history_values {ref} {
+  set bits [lindex [dict get [fsim::object read $ref] value] 0]
+  set values {}
+  foreach start {0 32 64} {
+    scan [string range $bits $start [expr {$start + 31}]] %b value
+    lappend values $value
+  }
+  return $values
+}
+if {[history_values $history] ne {11 6 7}} {
+  error "history read [history_values $history] at 1 ns"
+}
+fsim::object write $history [format %032b%032b%032b 8 9 10]
+if {[history_values $history] ne {8 9 10}} {
+  error "history read [history_values $history] after the write"
+}
 fsim::object write [fsim::object resolve owned_protected.counter.current] {100}
 if {[counter_value] != 100} {
   error "the counter read [counter_value] after the write"
@@ -535,6 +568,9 @@ if {[counter_value] != 100} {
 fsim::run
 if {[counter_value] != 101} {
   error "the counter read [counter_value] at the end"
+}
+if {[history_values $history] ne {1 9 10}} {
+  error "history read [history_values $history] at the end"
 }
 puts "owned-protected-ok"
 )tcl";

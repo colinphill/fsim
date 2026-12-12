@@ -2467,6 +2467,30 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
             design_.container_object_info_.push_back(ContainerObjectInfo {
                 storage, name, type, hir_source_span(member->source),
                 false, frontend::PortDirection::Unknown, std::nullopt });
+            if (!file && !pooled
+                && type.element_kind != ContainerElementKind::String) {
+                // An array variable's index ranges, read where its subtype
+                // was (the protected body).
+                const auto shape
+                    = hir_vhdl_subtype_shape(*subtype, member->scope);
+                auto& dimensions
+                    = design_.container_object_info_.back().vhdl_value_dimensions;
+                const auto fits = [](const std::int64_t bound) {
+                    return bound >= std::numeric_limits<std::int32_t>::min()
+                        && bound <= std::numeric_limits<std::int32_t>::max();
+                };
+                if (shape && shape->complete() && !shape->null()) {
+                    for (const auto& range : shape->ranges) {
+                        if (!fits(range->left) || !fits(range->right)) {
+                            dimensions.clear();
+                            break;
+                        }
+                        dimensions.emplace_back(
+                            static_cast<std::int32_t>(range->left),
+                            static_cast<std::int32_t>(range->right));
+                    }
+                }
+            }
             design_.container_objects_.push_back(ContainerObject {
                 name, default_container_value(type), std::nullopt });
             design_.container_by_name_.emplace(name, storage);

@@ -636,7 +636,13 @@ namespace {
         if (object.kind == ObjectKind::container
             && object.runtime_index < adapter->container_objects().size()) {
             const auto& container = adapter->container_objects()[object.runtime_index];
-            for (const auto& [left, right] : container.type.dimensions) {
+            // A protected object's private array variable is described by
+            // its subtype, as a signal of that subtype is, not by its
+            // one-element storage.
+            const auto& described = container.vhdl_value_dimensions.empty()
+                ? container.type.dimensions
+                : container.vhdl_value_dimensions;
+            for (const auto& [left, right] : described) {
                 add_dimension(interpreter, dimensions, "unpacked", left, right);
             }
         }

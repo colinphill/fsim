@@ -1033,6 +1033,11 @@ struct ContainerObjectInfo {
     support::GeneratedObjectOrigin origin {
         support::GeneratedObjectOrigin::none
     };
+    // A VHDL protected object's private array variable, whose storage holds
+    // the whole value as one packed element: the index ranges of its
+    // subtype (IEEE 1076-2008 5.3.2.2, 6.4.2.4), outermost first, as the
+    // debugger describes it. Empty for every other container.
+    std::vector<runtime::simir::ContainerDimension> vhdl_value_dimensions { };
 };
 
 using VhdlProtectedObjectId = std::uint32_t;
