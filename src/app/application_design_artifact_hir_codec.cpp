@@ -821,25 +821,7 @@ bool stream_compiled_hir_bundle_parts(
     const bool check_states)
 {
     const auto records = model_records_view(semantics);
-    const auto inner_state = [&](const std::string_view inner_magic,
-                                 const std::uint32_t schema,
-                                 const auto& value) -> std::optional<std::string> {
-        Writer writer { serialization_capacity_hint(value) };
-        writer.raw(inner_magic);
-        writer.write(schema);
-        writer.write(value);
-        if (!writer.failure().empty()) {
-            diagnostics.error(std::string { kCode }, writer.failure());
-            return std::nullopt;
-        }
-        return std::move(writer).finish();
-    };
     if (!portable_semantics(semantics.source_files(), diagnostics)) {
-        return false;
-    }
-    const auto semantic_state
-        = inner_state("FSIMSEM1", kSemanticStateSchema, records);
-    if (!semantic_state) {
         return false;
     }
     if (const auto error = check_states
@@ -851,34 +833,12 @@ bool stream_compiled_hir_bundle_parts(
             "SystemVerilog HIR state is structurally invalid: " + error);
         return false;
     }
-    const auto systemverilog_state = inner_state(
-        "FSIMSVCH", kSystemVerilogConstraintHirStateSchema, systemverilog);
-    if (!systemverilog_state) {
-        return false;
-    }
     if (check_states && !valid_vhdl_hir_state(vhdl, semantics)) {
         diagnostics.error(
             std::string { kCode },
             "VHDL/PSL HIR state is structurally inconsistent with semantic state");
         return false;
     }
-    const auto write_vhdl_state = [&](Writer& writer) {
-        writer.raw("FSIMVHIR");
-        writer.write(kVhdlHirStateSchema);
-        writer.write(vhdl);
-    };
-    CountingBuffer counted;
-    std::ostream counting { &counted };
-    {
-        Writer counter { &counting, nullptr };
-        write_vhdl_state(counter);
-        (void)counter.complete();
-        if (!counter.failure().empty()) {
-            diagnostics.error(std::string { kCode }, counter.failure());
-            return false;
-        }
-    }
-    const auto vhdl_size = counted.count();
     const auto failed = [&](const Writer& writer) {
         if (!writer.failure().empty()) {
             diagnostics.error(std::string { kCode }, writer.failure());
@@ -886,35 +846,71 @@ bool stream_compiled_hir_bundle_parts(
         }
         return false;
     };
-    Writer head { &output, nullptr };
-    head.raw("FSIMCHIR");
-    head.write(kCompiledHirBundleSchema);
-    head.u64(semantic_state->size());
-    head.raw(*semantic_state);
-    head.u64(systemverilog_state->size());
-    head.raw(*systemverilog_state);
-    head.u64(vhdl_size);
-    (void)head.complete();
-    if (failed(head)) {
-        return false;
-    }
-    {
-        // The state streamed is the one counted (the same encoder over the
-        // same tables); its bytes are counted again on the way out, so a
-        // length prefix that does not match them is never published.
+    // Each inner state is encoded twice: once into a counter for its length
+    // prefix, then straight into the output (C4: none of the three is held
+    // whole; cr_fc's semantic state alone held 50 MB at the elaboration's
+    // peak). The bytes streamed are counted again on the way out, so a
+    // length prefix that does not match them is never published.
+    const auto stream_state = [&](const auto& write_state) {
+        CountingBuffer counted;
+        std::ostream counting { &counted };
+        {
+            Writer counter { &counting, nullptr };
+            write_state(counter);
+            (void)counter.complete();
+            if (failed(counter)) {
+                return false;
+            }
+        }
+        const auto size = counted.count();
+        {
+            Writer prefix { &output, nullptr };
+            prefix.u64(size);
+            (void)prefix.complete();
+            if (failed(prefix)) {
+                return false;
+            }
+        }
         ForwardingCounter forwarded { output.rdbuf() };
         std::ostream forwarding { &forwarded };
         Writer state { &forwarding, nullptr };
-        write_vhdl_state(state);
+        write_state(state);
         (void)state.complete();
         if (failed(state)) {
             return false;
         }
-        if (!forwarding || forwarded.count() != vhdl_size) {
+        if (!forwarding || forwarded.count() != size) {
             diagnostics.error(std::string { kCode },
-                "compiled HIR bundle VHDL state size changed while streaming");
+                "compiled HIR bundle state size changed while streaming");
             return false;
         }
+        return true;
+    };
+    {
+        Writer head { &output, nullptr };
+        head.raw("FSIMCHIR");
+        head.write(kCompiledHirBundleSchema);
+        (void)head.complete();
+        if (failed(head)) {
+            return false;
+        }
+    }
+    if (!stream_state([&](Writer& writer) {
+            writer.raw("FSIMSEM1");
+            writer.write(kSemanticStateSchema);
+            writer.write(records);
+        })
+        || !stream_state([&](Writer& writer) {
+               writer.raw("FSIMSVCH");
+               writer.write(kSystemVerilogConstraintHirStateSchema);
+               writer.write(systemverilog);
+           })
+        || !stream_state([&](Writer& writer) {
+               writer.raw("FSIMVHIR");
+               writer.write(kVhdlHirStateSchema);
+               writer.write(vhdl);
+           })) {
+        return false;
     }
     Writer tail { &output, nullptr };
     tail.write(dependencies);

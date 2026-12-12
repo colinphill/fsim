@@ -340,7 +340,7 @@ public:
         , name_(name)
         , error_(error)
     {
-        buffer_.resize(kContainerChunkBytes);
+        buffer_.resize(kContainerWriteChunkBytes);
         setp(buffer_.data(), buffer_.data() + buffer_.size());
     }
 

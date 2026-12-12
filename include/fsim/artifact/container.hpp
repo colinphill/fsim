@@ -24,7 +24,14 @@ namespace fsim::artifact {
 // bound the memory a streamed payload needs.
 inline constexpr std::int32_t kContainerApplicationId = 0x4653494D; // "FSIM"
 inline constexpr std::int32_t kContainerSchema = 1;
+/// The largest chunk a container may hold (readers accept up to this).
 inline constexpr std::size_t kContainerChunkBytes = 16U * 1024U * 1024U;
+/// The chunk size of a streamed payload (put_stream), which buffers one
+/// chunk; payloads stream concurrently (C4 elaboration memory: two 16 MiB
+/// buffers sat at the cr_fc elaboration's peak). put() keeps whole
+/// kContainerChunkBytes chunks: its bytes are in memory already.
+inline constexpr std::size_t kContainerWriteChunkBytes = 4U * 1024U * 1024U;
+static_assert(kContainerWriteChunkBytes <= kContainerChunkBytes);
 
 // SQLite page size of a new container. Objects are many and mostly small,
 // so they use small pages; snapshots and libraries hold large payloads,
@@ -95,7 +102,7 @@ public:
     [[nodiscard]] bool meta(std::string_view key, std::string_view value, std::string& error);
     [[nodiscard]] bool put(std::string_view name, std::string_view bytes, std::string& error);
     // Streams a payload: `produce` writes to the stream, which stores a
-    // chunk whenever kContainerChunkBytes are buffered.
+    // chunk whenever kContainerWriteChunkBytes are buffered.
     [[nodiscard]] bool put_stream(std::string_view name,
         const std::function<bool(std::ostream&)>& produce, std::string& error);
     // put_stream that also gives the stored entry (size and checksum).
