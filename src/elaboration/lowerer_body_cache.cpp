@@ -137,10 +137,11 @@ namespace {
     }
 
     [[nodiscard]] std::optional<std::string> lookup_text(const CallableKey& key,
-        LoweredBodyCacheState& state, const std::vector<SignalShapeIds>& shapes)
+        LoweredBodyCacheState& state, const std::vector<SignalShapeIds>& shapes,
+        std::string* const refusal = nullptr)
     {
         const auto persisted
-            = persisted_shared_key(key, state.hir_spelling(), shapes);
+            = persisted_shared_key(key, state.hir_spelling(), shapes, refusal);
         if (!persisted) {
             return std::nullopt;
         }
@@ -542,9 +543,10 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
 
     // The keys it entered, its own first.
     for (const auto* entered : nesting.log) {
-        auto text = lookup_text(*entered, state, design_.signal_shape_ids_);
+        std::string part;
+        auto text = lookup_text(*entered, state, design_.signal_shape_ids_, &part);
         if (!text) {
-            return refuse("key without a spelling");
+            return refuse("key without a spelling: " + part);
         }
         const auto& value = design_.subprogram_keys_.at(*entered);
         CachedBodyKey entry { std::move(*text), std::nullopt,
@@ -880,7 +882,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     if (!text) {
         return std::nullopt;
     }
-    const auto group = store.find(*text);
+    auto group = store.find(*text);
     if (!group) {
         return std::nullopt;
     }
@@ -1132,9 +1134,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         }
     }
 
-    // Its programs, in order.
-    auto programs = group->programs;
-    auto records = group->records;
+    // Its programs, in order: moved out of the decoded group, so the design
+    // keeps the decoded allocations and no copy is made.
+    auto programs = std::move(group->programs);
+    auto records = std::move(group->records);
     const auto relocate = [&](const DesignIdKind kind, std::uint32_t& id) {
         if (kind == DesignIdKind::hir_declaration_plus_one) {
             id = resolved[id - 1U] + 1U;

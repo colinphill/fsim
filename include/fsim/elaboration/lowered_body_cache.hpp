@@ -159,8 +159,9 @@ class LoweredBodyStore {
 public:
     virtual ~LoweredBodyStore() = default;
     /// The entry recorded under `key`, if every unit it spells still comes
-    /// from the content it was recorded with.
-    [[nodiscard]] virtual std::shared_ptr<const CachedBodyGroup> find(
+    /// from the content it was recorded with: decoded for the caller, who
+    /// moves its programs into the design.
+    [[nodiscard]] virtual std::unique_ptr<CachedBodyGroup> find(
         std::string_view key) = 0;
     /// Records a group this elaboration lowered.
     virtual void fill(CachedBodyGroup group) = 0;

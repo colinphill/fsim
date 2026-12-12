@@ -10,9 +10,12 @@
 #include "fsim/elaboration/lowered_body_cache.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <iosfwd>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -28,7 +31,7 @@ public:
     WorkspaceLoweredBodyStore(const WorkspaceLoweredBodyStore&) = delete;
     WorkspaceLoweredBodyStore& operator=(const WorkspaceLoweredBodyStore&) = delete;
 
-    [[nodiscard]] std::shared_ptr<const elaboration::CachedBodyGroup> find(
+    [[nodiscard]] std::unique_ptr<elaboration::CachedBodyGroup> find(
         std::string_view key) override;
     void fill(elaboration::CachedBodyGroup group) override;
     [[nodiscard]] bool same(const elaboration::CachedBodyGroup& left,
@@ -42,13 +45,23 @@ public:
 private:
     std::filesystem::path file_;
     std::string identity_;
-    // The file as read, and the encoded groups by key: views of it, or of
-    // `added_bytes_` for the groups this elaboration added. A group is
-    // decoded when it is found and not kept (an elaboration finds a key
-    // once): the store holds the file's bytes once, encoded.
-    std::string file_bytes_;
-    std::map<std::string, std::string_view, std::less<>> entries_;
-    std::map<std::string, std::string, std::less<>> added_bytes_;
+    // The file, open, and where each of its encoded groups lies, by key. A
+    // group is read and decoded when it is found and not kept (an
+    // elaboration finds a key once): the store holds no group's bytes.
+    struct Extent {
+        std::uint64_t offset { };
+        std::uint64_t size { };
+    };
+    std::unique_ptr<std::ifstream> input_;
+    // Reads an entry's bytes from the file.
+    [[nodiscard]] bool read_entry(Extent extent, std::string& bytes);
+    std::map<std::string, Extent, std::less<>> entries_;
+    // A group this elaboration adds is written to the next file at once
+    // and not kept (its key replaces the file's entry); save() appends the
+    // file's other entries and replaces the file with it.
+    std::filesystem::path next_file_;
+    std::unique_ptr<std::ofstream> next_;
+    std::set<std::string, std::less<>> added_keys_;
     std::size_t loaded_ { };
     std::size_t added_ { };
     std::map<std::string, std::size_t, std::less<>> outcomes_;

@@ -2311,9 +2311,13 @@ void HierarchyBuilder::finish()
                 { });
         }
     }
-    // The lowered-body cache's indexes serve the lowering alone; the
-    // design does not keep them (REPLAN R8).
+    // The lowered-body cache's indexes, the shared-program keys and the
+    // signal shapes serve the lowering alone; the design does not keep
+    // them (REPLAN R8).
     design_.lowered_body_cache_.reset();
+    design_.subprogram_keys_ = { };
+    design_.signal_shapes_ = { };
+    design_.signal_shape_ids_ = { };
 }
 
 ResolutionKind HierarchyBuilder::native_resolution(

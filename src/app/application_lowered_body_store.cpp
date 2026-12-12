@@ -11,7 +11,6 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -89,36 +88,24 @@ namespace {
         output.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
 
-    [[nodiscard]] bool read_view(std::string_view& input, std::string_view& text)
+    // A size-prefixed field's size, when the file holds that many bytes
+    // after it.
+    [[nodiscard]] bool read_size(std::istream& input, const std::uint64_t end,
+        std::uint64_t& size)
     {
-        std::uint64_t size { };
-        if (input.size() < sizeof size) {
+        if (!input.read(reinterpret_cast<char*>(&size), sizeof size)) {
             return false;
         }
-        std::memcpy(&size, input.data(), sizeof size);
-        input.remove_prefix(sizeof size);
-        if (input.size() < size) {
-            return false;
-        }
-        text = input.substr(0U, size);
-        input.remove_prefix(size);
-        return true;
+        const auto at = static_cast<std::uint64_t>(input.tellg());
+        return at <= end && size <= end - at;
     }
 
-    [[nodiscard]] bool read_text(std::string_view& input, std::string& text)
+    [[nodiscard]] bool read_bytes(std::istream& input, const std::uint64_t size,
+        std::string& bytes)
     {
-        std::uint64_t size { };
-        if (input.size() < sizeof size) {
-            return false;
-        }
-        std::memcpy(&size, input.data(), sizeof size);
-        input.remove_prefix(sizeof size);
-        if (input.size() < size) {
-            return false;
-        }
-        text.assign(input.substr(0U, size));
-        input.remove_prefix(size);
-        return true;
+        bytes.resize(static_cast<std::size_t>(size));
+        return static_cast<bool>(
+            input.read(bytes.data(), static_cast<std::streamsize>(size)));
     }
 
     [[nodiscard]] std::string encode(const elaboration::CachedBodyGroup& group)
@@ -192,10 +179,10 @@ namespace {
         return std::move(writer).finish();
     }
 
-    [[nodiscard]] std::shared_ptr<const elaboration::CachedBodyGroup> decode(
+    [[nodiscard]] std::unique_ptr<elaboration::CachedBodyGroup> decode(
         const std::string_view bytes)
     {
-        auto group = std::make_shared<elaboration::CachedBodyGroup>();
+        auto group = std::make_unique<elaboration::CachedBodyGroup>();
         codec_detail::Reader reader { bytes };
         std::uint64_t count { };
         if (!reader.read(group->units) || !reader.u64(count)
@@ -302,48 +289,70 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
     : file_ { std::move(cache_directory) / "lowered-bodies.fsimcache" }
     , identity_ { build_identity() + content_identity(project) }
 {
-    std::ifstream input { file_, std::ios::binary };
-    if (!input) {
+    next_file_ = file_;
+    next_file_ += ".tmp";
+    std::error_code size_error;
+    const auto end = std::filesystem::file_size(file_, size_error);
+    if (size_error || end == 0U) {
         return;
     }
-    // Entries are views of the file's bytes, read once.
-    file_bytes_.assign(std::istreambuf_iterator<char> { input },
-        std::istreambuf_iterator<char> { });
-    std::string_view rest { file_bytes_ };
-    std::string identity;
-    if (!rest.starts_with(kMagic)) {
-        file_bytes_.clear();
+    auto input = std::make_unique<std::ifstream>(file_, std::ios::binary);
+    std::string text(kMagic.size(), '\0');
+    std::uint64_t size { };
+    if (!*input || !input->read(text.data(), static_cast<std::streamsize>(text.size()))
+        || text != kMagic || !read_size(*input, end, size)
+        || !read_bytes(*input, size, text) || text != identity_) {
         return;
     }
-    rest.remove_prefix(kMagic.size());
-    if (!read_text(rest, identity) || identity != identity_) {
-        file_bytes_.clear();
-        return;
-    }
-    std::map<std::string, std::string_view, std::less<>> entries;
-    while (!rest.empty()) {
+    // Only the entries' keys and places are read.
+    std::map<std::string, Extent, std::less<>> entries;
+    while (static_cast<std::uint64_t>(input->tellg()) < end) {
         std::string key;
-        std::string_view payload;
-        if (!read_text(rest, key) || !read_view(rest, payload)) {
-            file_bytes_.clear();
+        Extent extent;
+        if (!read_size(*input, end, size) || !read_bytes(*input, size, key)
+            || !read_size(*input, end, extent.size)) {
             return;
         }
-        entries.insert_or_assign(std::move(key), payload);
+        extent.offset = static_cast<std::uint64_t>(input->tellg());
+        if (!input->seekg(static_cast<std::streamoff>(extent.size), std::ios::cur)) {
+            return;
+        }
+        entries.insert_or_assign(std::move(key), extent);
     }
+    input_ = std::move(input);
     entries_ = std::move(entries);
     loaded_ = entries_.size();
 }
 
-WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore() = default;
+bool WorkspaceLoweredBodyStore::read_entry(const Extent extent, std::string& bytes)
+{
+    if (input_ == nullptr) {
+        return false;
+    }
+    input_->clear();
+    return input_->seekg(static_cast<std::streamoff>(extent.offset))
+        && read_bytes(*input_, extent.size, bytes);
+}
 
-std::shared_ptr<const elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
+WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore()
+{
+    // An elaboration that ended before save() leaves no partial file.
+    if (next_) {
+        next_.reset();
+        std::error_code error;
+        std::filesystem::remove(next_file_, error);
+    }
+}
+
+std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
     const std::string_view key)
 {
     const auto found = entries_.find(key);
     if (found == entries_.end()) {
         return nullptr;
     }
-    auto group = decode(found->second);
+    std::string bytes;
+    auto group = read_entry(found->second, bytes) ? decode(bytes) : nullptr;
     if (!group) {
         count("entry unreadable");
         entries_.erase(found);
@@ -357,15 +366,29 @@ void WorkspaceLoweredBodyStore::fill(elaboration::CachedBodyGroup group)
     if (group.keys.empty()) {
         return;
     }
-    auto bytes = encode(group);
+    auto key = group.keys.front().key;
+    if (added_keys_.contains(key)) {
+        // Elaborated again in this build (a VPI-registered system call):
+        // the next file has it.
+        return;
+    }
+    const auto bytes = encode(group);
     if (bytes.empty()) {
         count("refused encoding");
         return;
     }
-    auto key = group.keys.front().key;
-    auto& owned = added_bytes_[key];
-    owned = std::move(bytes);
-    entries_.insert_or_assign(std::move(key), std::string_view { owned });
+    if (!next_) {
+        std::error_code error;
+        std::filesystem::create_directories(file_.parent_path(), error);
+        next_ = std::make_unique<std::ofstream>(
+            next_file_, std::ios::binary | std::ios::trunc);
+        next_->write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
+        write_text(*next_, identity_);
+    }
+    write_text(*next_, key);
+    write_text(*next_, bytes);
+    entries_.erase(key);
+    added_keys_.insert(std::move(key));
     ++added_;
 }
 
@@ -399,33 +422,35 @@ void WorkspaceLoweredBodyStore::save()
         }
         std::cerr << '\n';
     }
-    if (added_ == 0U) {
+    if (!next_) {
         return;
     }
     std::error_code error;
-    std::filesystem::create_directories(file_.parent_path(), error);
-    auto temporary = file_;
-    temporary += ".tmp";
     {
-        std::ofstream output { temporary, std::ios::binary | std::ios::trunc };
-        if (!output) {
-            return;
-        }
-        output.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-        write_text(output, identity_);
-        for (const auto& [key, payload] : entries_) {
+        auto& output = *next_;
+        std::string payload;
+        bool written = true;
+        for (const auto& [key, extent] : entries_) {
+            if (!read_entry(extent, payload)) {
+                written = false;
+                break;
+            }
             write_text(output, key);
             write_text(output, payload);
         }
-        if (!output) {
-            output.close();
-            std::filesystem::remove(temporary, error);
+        // Closed before the rename (a file open on Windows is not replaced).
+        input_.reset();
+        output.close();
+        written = written && !output.fail();
+        next_.reset();
+        if (!written) {
+            std::filesystem::remove(next_file_, error);
             return;
         }
     }
-    std::filesystem::rename(temporary, file_, error);
+    std::filesystem::rename(next_file_, file_, error);
     if (error) {
-        std::filesystem::remove(temporary, error);
+        std::filesystem::remove(next_file_, error);
     }
 }
 
