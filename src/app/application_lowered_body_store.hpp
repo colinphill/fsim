@@ -15,7 +15,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 namespace fsim::app {
 
@@ -43,10 +42,13 @@ public:
 private:
     std::filesystem::path file_;
     std::string identity_;
-    // Encoded groups by key, and those decoded.
-    std::map<std::string, std::string, std::less<>> entries_;
-    std::unordered_map<std::string, std::shared_ptr<const elaboration::CachedBodyGroup>>
-        decoded_;
+    // The file as read, and the encoded groups by key: views of it, or of
+    // `added_bytes_` for the groups this elaboration added. A group is
+    // decoded when it is found and not kept (an elaboration finds a key
+    // once): the store holds the file's bytes once, encoded.
+    std::string file_bytes_;
+    std::map<std::string, std::string_view, std::less<>> entries_;
+    std::map<std::string, std::string, std::less<>> added_bytes_;
     std::size_t loaded_ { };
     std::size_t added_ { };
     std::map<std::string, std::size_t, std::less<>> outcomes_;

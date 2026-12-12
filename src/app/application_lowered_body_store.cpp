@@ -89,6 +89,22 @@ namespace {
         output.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
 
+    [[nodiscard]] bool read_view(std::string_view& input, std::string_view& text)
+    {
+        std::uint64_t size { };
+        if (input.size() < sizeof size) {
+            return false;
+        }
+        std::memcpy(&size, input.data(), sizeof size);
+        input.remove_prefix(sizeof size);
+        if (input.size() < size) {
+            return false;
+        }
+        text = input.substr(0U, size);
+        input.remove_prefix(size);
+        return true;
+    }
+
     [[nodiscard]] bool read_text(std::string_view& input, std::string& text)
     {
         std::uint64_t size { };
@@ -290,25 +306,29 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
     if (!input) {
         return;
     }
-    const std::string bytes { std::istreambuf_iterator<char> { input },
-        std::istreambuf_iterator<char> { } };
-    std::string_view rest { bytes };
+    // Entries are views of the file's bytes, read once.
+    file_bytes_.assign(std::istreambuf_iterator<char> { input },
+        std::istreambuf_iterator<char> { });
+    std::string_view rest { file_bytes_ };
     std::string identity;
     if (!rest.starts_with(kMagic)) {
+        file_bytes_.clear();
         return;
     }
     rest.remove_prefix(kMagic.size());
     if (!read_text(rest, identity) || identity != identity_) {
+        file_bytes_.clear();
         return;
     }
-    std::map<std::string, std::string, std::less<>> entries;
+    std::map<std::string, std::string_view, std::less<>> entries;
     while (!rest.empty()) {
         std::string key;
-        std::string payload;
-        if (!read_text(rest, key) || !read_text(rest, payload)) {
+        std::string_view payload;
+        if (!read_text(rest, key) || !read_view(rest, payload)) {
+            file_bytes_.clear();
             return;
         }
-        entries.insert_or_assign(std::move(key), std::move(payload));
+        entries.insert_or_assign(std::move(key), payload);
     }
     entries_ = std::move(entries);
     loaded_ = entries_.size();
@@ -319,10 +339,6 @@ WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore() = default;
 std::shared_ptr<const elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
     const std::string_view key)
 {
-    const std::string text { key };
-    if (const auto found = decoded_.find(text); found != decoded_.end()) {
-        return found->second;
-    }
     const auto found = entries_.find(key);
     if (found == entries_.end()) {
         return nullptr;
@@ -333,7 +349,6 @@ std::shared_ptr<const elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::f
         entries_.erase(found);
         return nullptr;
     }
-    decoded_.emplace(text, group);
     return group;
 }
 
@@ -348,8 +363,9 @@ void WorkspaceLoweredBodyStore::fill(elaboration::CachedBodyGroup group)
         return;
     }
     auto key = group.keys.front().key;
-    decoded_.erase(key);
-    entries_.insert_or_assign(std::move(key), std::move(bytes));
+    auto& owned = added_bytes_[key];
+    owned = std::move(bytes);
+    entries_.insert_or_assign(std::move(key), std::string_view { owned });
     ++added_;
 }
 

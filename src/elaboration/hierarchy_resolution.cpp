@@ -2311,6 +2311,9 @@ void HierarchyBuilder::finish()
                 { });
         }
     }
+    // The lowered-body cache's indexes serve the lowering alone; the
+    // design does not keep them (REPLAN R8).
+    design_.lowered_body_cache_.reset();
 }
 
 ResolutionKind HierarchyBuilder::native_resolution(

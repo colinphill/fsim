@@ -807,7 +807,9 @@ std::optional<BuiltProject> build_checked_project(
         }
     }
     if (lowered_bodies) {
+        // Saved, the store is released before the design is published.
         lowered_bodies->save();
+        lowered_bodies.reset();
     }
     // SDF backannotation of VITAL timing generics (IEEE 1076.4-2000 5.1.1).
     // The generics are constants of elaboration, so the design is elaborated
