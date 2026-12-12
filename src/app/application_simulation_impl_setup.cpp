@@ -249,6 +249,28 @@ void discard_corrupt_entry(const PersistedPlanSlot& slot,
     warnings->push_back(std::move(warning));
 }
 
+// The static-kernel cache keeps its most recently used entries up to this
+// many payload bytes (Q-C2-4): a run that stored entries drops the least
+// recently used past it. One design's kernel takes 18-38 MB (cr_fc, SV
+// rs_thru_tb), so the cache holds dozens of designs' kernels.
+constexpr std::uintmax_t static_kernel_cache_budget_bytes
+    = std::uintmax_t { 1 } << 30U;
+
+void prune_static_kernel_cache(const BuiltProject& built)
+{
+    if (built.cache_path.empty()) {
+        return;
+    }
+    const compiler::ObjectCache cache {
+        built.cache_path / "static-kernel.sqlite3" };
+    compiler::ObjectCachePruneOptions options;
+    options.maximum_bytes = static_kernel_cache_budget_bytes;
+    compiler::ObjectCachePruneResult result;
+    std::error_code error;
+    // A prune that fails leaves the cache as it was; the run needs none.
+    static_cast<void>(cache.prune(options, result, error));
+}
+
 PersistedPlanSlot persisted_plan_slot(const BuiltProject& built,
     const std::string_view kind = "plan")
 {
@@ -765,6 +787,15 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                     static_cast<void>(specializations.cache->store(specializations.key,
                         std::as_bytes(std::span { bytes.data(), bytes.size() }), error));
                 }
+            }
+            // Only a run that stored entries can have grown the cache past
+            // its budget; a warm run reads it alone.
+            if ((!stored_image && recorded_image && !recorded_image->empty())
+                || (recorded_native && !recorded_native->empty())
+                || (recorded_bodies && !recorded_bodies->empty()) || recorded
+                || (kernel_codegen
+                    && kernel_codegen->cache_statistics().stores != 0U)) {
+                prune_static_kernel_cache(built);
             }
             return interpreter;
 #else
