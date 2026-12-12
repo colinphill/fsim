@@ -22,9 +22,11 @@ namespace {
     class Speller {
     public:
         Speller(const HirIdSpelling& spelling,
-            const std::span<const SignalShapeIds> shapes)
+            const std::span<const SignalShapeIds> shapes,
+            const KeyOverlays* const overlays)
             : spelling_ { spelling }
             , shapes_ { shapes }
+            , overlays_ { overlays }
         {
         }
 
@@ -105,6 +107,63 @@ namespace {
             }
         }
 
+        void unit(const semantic::UnitId value)
+        {
+            const auto index = spelling_.spell(value);
+            spelled(index ? std::optional { SpelledHirId { *index, 0U } } : std::nullopt);
+        }
+        void refuse(std::string why)
+        {
+            ok = false;
+            refused = std::move(why);
+        }
+        // An overlay class: every field same_systemverilog_template_overlay
+        // compares, by spelled ids and canonical identities (an actual's
+        // provenance, its expression and span, is not compared).
+        void overlay(const std::uint64_t overlay_class)
+        {
+            const auto found = overlays_ == nullptr ? nullptr : [&] {
+                const auto at = overlays_->find(overlay_class);
+                return at == overlays_->end() ? nullptr : &at->second;
+            }();
+            if (found == nullptr) {
+                refuse("overlay class not met");
+                return;
+            }
+            const auto& value = *found;
+            if (!value.hierarchy_identities.empty()) {
+                // Hierarchy-local constants are never a persistent key
+                // (compiled_design_specialization.hpp).
+                refuse("overlay with hierarchy identities");
+                return;
+            }
+            word(static_cast<std::uint64_t>(value.language));
+            unit(value.unit);
+            spelled(spelling_.spell(value.scope));
+            word(value.actual_identities.size());
+            for (const auto& actual : value.actual_identities) {
+                if (actual.systemverilog_type || actual.vhdl_type
+                    || actual.vhdl_packed_value) {
+                    refuse("overlay with a type actual");
+                    return;
+                }
+                declaration(actual.declaration.value());
+                text(actual.identity);
+                word(actual.actual_declaration ? 1U : 0U);
+                if (actual.actual_declaration) {
+                    declaration(actual.actual_declaration->value());
+                }
+            }
+            word(value.residual_expressions.size());
+            for (const auto expression : value.residual_expressions) {
+                spelled(spelling_.spell(HirTable::expression, expression.value()));
+            }
+            word(value.dependent_generates.size());
+            for (const auto generate : value.dependent_generates) {
+                declaration(generate.value());
+            }
+        }
+
         PersistedCallableKey finish() &&
         {
             for (const auto& unit : units_) {
@@ -117,6 +176,7 @@ namespace {
     private:
         const HirIdSpelling& spelling_;
         std::span<const SignalShapeIds> shapes_;
+        const KeyOverlays* overlays_;
         std::string bytes_;
         std::vector<std::string> units_;
         std::unordered_map<std::string, std::uint32_t> local_units_;
@@ -126,7 +186,8 @@ namespace {
 
 std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
     const HirIdSpelling& spelling,
-    const std::span<const SignalShapeIds> shapes, std::string* const refusal)
+    const std::span<const SignalShapeIds> shapes, std::string* const refusal,
+    const KeyOverlays* const overlays)
 {
     // A protected object's members and formals are spelled by declaration
     // and type only in a key made with container slots, which ends with a
@@ -137,7 +198,7 @@ std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
         protected_slots = protected_slots
             || (part == Part::protected_member && values.empty());
     });
-    Speller out { spelling, shapes };
+    Speller out { spelling, shapes, overlays };
     // Parts after an enclosing_body are an ancestor frame's memo key, mapped
     // only for its lexical parent: its protected parts name objects.
     bool ancestor = false;
@@ -240,6 +301,14 @@ std::optional<PersistedCallableKey> persisted_shared_key(const CallableKey& key,
         case Part::enclosing_body:
             ancestor = true;
             data();
+            return;
+        case Part::module_specialization_body:
+            // One overlay class, then the memo's parts.
+            if (values.size() != 1U) {
+                out.ok = false;
+                return;
+            }
+            out.overlay(values[0]);
             return;
         case Part::window:
             if (values.size() == 7U) {

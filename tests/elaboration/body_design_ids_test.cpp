@@ -264,6 +264,75 @@ void persisted_keys()
     assert(fsim::elaboration::persisted_shared_key(member, to, to_shapes));
 }
 
+// A SystemVerilog module body shared by an overlay class: the class is
+// spelled by its overlay (unit, scope, actuals), not its design-local index.
+void overlay_keys()
+{
+    using fsim::elaboration::CallableKey;
+    using Part = CallableKey::Part;
+    const auto a_first = linked(false);
+    const auto b_first = linked(true);
+    const auto unit_named = [](const fsim::semantic::Model& model, const char* name) {
+        for (const auto& unit : model.units()) {
+            if (unit.name == name) {
+                return unit;
+            }
+        }
+        assert(false);
+        return model.units().front();
+    };
+    const auto overlay_in = [&](const fsim::semantic::Model& model, const char* value) {
+        const auto& unit = unit_named(model, "a");
+        fsim::semantic::SpecializedHirOverlay overlay;
+        overlay.unit = unit.id;
+        overlay.scope = unit.scope;
+        fsim::semantic::SpecializedHirActualIdentity actual;
+        actual.declaration = fsim::semantic::DeclarationId::from_index(
+            static_cast<std::uint32_t>(declaration_named(model, "a0")));
+        actual.identity = value;
+        overlay.actual_identities.push_back(std::move(actual));
+        return overlay;
+    };
+    const auto key_in = [](const fsim::semantic::Model& model, const std::uint64_t overlay_class) {
+        CallableKey key;
+        key.add(Part::module_specialization_body, overlay_class);
+        key.add(Part::callable, (declaration_named(model, "a1") << 32U) | 8U);
+        return key;
+    };
+    const fsim::elaboration::HirIdSpelling from { a_first };
+    const fsim::elaboration::HirIdSpelling to { b_first };
+    const fsim::elaboration::KeyOverlays from_overlays { { 7U, overlay_in(a_first, "32'd5") } };
+    const fsim::elaboration::KeyOverlays to_overlays { { 2U, overlay_in(b_first, "32'd5") },
+        { 3U, overlay_in(b_first, "32'd6") } };
+    // The same overlay under another class index in another link.
+    const auto spelled = fsim::elaboration::persisted_shared_key(
+        key_in(a_first, 7U), from, { }, nullptr, &from_overlays);
+    const auto again = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 2U), to, { }, nullptr, &to_overlays);
+    assert(spelled && again && *spelled == *again);
+    // Another actual value, another key.
+    const auto other = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 3U), to, { }, nullptr, &to_overlays);
+    assert(other && other->bytes != spelled->bytes);
+    // A class the lowering did not note, or no overlays at all.
+    std::string refusal;
+    assert(!fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 4U), to, { }, &refusal, &to_overlays));
+    assert(refusal == "overlay class not met");
+    assert(!fsim::elaboration::persisted_shared_key(key_in(b_first, 2U), to, { }));
+    // Hierarchy-local constants and type actuals are not spelled.
+    auto local = to_overlays;
+    local.at(2U).hierarchy_identities.push_back({ "i", "32'd1" });
+    assert(!fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 2U), to, { }, &refusal, &local));
+    assert(refusal == "overlay with hierarchy identities");
+    auto typed = to_overlays;
+    typed.at(2U).actual_identities[0].systemverilog_type.emplace();
+    assert(!fsim::elaboration::persisted_shared_key(
+        key_in(b_first, 2U), to, { }, &refusal, &typed));
+    assert(refusal == "overlay with a type actual");
+}
+
 // A whole program's ids: its operations, debug frame tables, drivers and
 // reads, and its record's (REPLAN R8d).
 void whole_program()
@@ -331,6 +400,7 @@ int main()
     data_only_and_refusals();
     unit_relative_spelling();
     persisted_keys();
+    overlay_keys();
     whole_program();
     return 0;
 }

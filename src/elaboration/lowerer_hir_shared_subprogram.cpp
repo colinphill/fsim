@@ -1213,6 +1213,8 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
             key.add(CallableKey::Part::module_specialization_body,
                 cache.overlay_class);
             key.append(memo);
+            body_cache_note_overlay(cache.overlay_class,
+                specialized_hir_unit_->specialization());
         } else {
             key.add(CallableKey::Part::module_body);
             key.append(memo);

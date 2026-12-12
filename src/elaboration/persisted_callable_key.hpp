@@ -10,11 +10,13 @@
 
 #include "fsim/elaboration/callable_key.hpp"
 #include "fsim/elaboration/elaborator.hpp"
+#include "fsim/semantic/compiled_design_specialization.hpp"
 #include "hir_id_spelling.hpp"
 
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fsim::elaboration {
@@ -30,8 +32,14 @@ struct PersistedCallableKey {
         = default;
 };
 
+// The overlay of each SystemVerilog overlay class a key names
+// (module_specialization_body; HierarchyBuilder::overlay_class), as the
+// lowering met it.
+using KeyOverlays = std::unordered_map<std::uint64_t, semantic::SpecializedHirOverlay>;
+
 [[nodiscard]] std::optional<PersistedCallableKey> persisted_shared_key(
     const CallableKey& key, const HirIdSpelling& spelling,
-    std::span<const SignalShapeIds> shapes, std::string* refusal = nullptr);
+    std::span<const SignalShapeIds> shapes, std::string* refusal = nullptr,
+    const KeyOverlays* overlays = nullptr);
 
 } // namespace fsim::elaboration

@@ -9848,6 +9848,10 @@ private:
         hir_request_design_objects_ += design_object_count() - objects;
         hir_request_design_writes_ += design_writes_noted() - writes;
     }
+    // The overlay of an overlay class a shared-program key names, for the
+    // key's persisted spelling (REPLAN R8).
+    void body_cache_note_overlay(std::uint32_t overlay_class,
+        const semantic::SpecializedHirOverlay& overlay) const;
     // A design write a replay of the group being recorded makes again.
     void body_cache_note_replayable_write() const noexcept
     {

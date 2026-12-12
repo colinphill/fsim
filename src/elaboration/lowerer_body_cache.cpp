@@ -25,6 +25,8 @@ namespace detail {
         LoweredBodyStore* store { };
         const semantic::CompiledDesign* compiled { };
         std::unique_ptr<HirIdSpelling> spelling;
+        // The overlay of each overlay class a key named (persisted_shared_key).
+        KeyOverlays overlays;
         // Each published program's persisted key (lookup text; empty for a
         // key with none), and the program of each.
         std::vector<std::string> program_keys;
@@ -141,7 +143,8 @@ namespace {
         std::string* const refusal = nullptr)
     {
         const auto persisted
-            = persisted_shared_key(key, state.hir_spelling(), shapes, refusal);
+            = persisted_shared_key(key, state.hir_spelling(), shapes, refusal,
+                &state.overlays);
         if (!persisted) {
             return std::nullopt;
         }
@@ -434,6 +437,14 @@ namespace {
     }
 
 } // namespace
+
+void Lowerer::body_cache_note_overlay(const std::uint32_t overlay_class,
+    const semantic::SpecializedHirOverlay& overlay) const
+{
+    if (auto* const state = body_cache_state()) {
+        state->overlays.try_emplace(overlay_class, overlay);
+    }
+}
 
 detail::LoweredBodyCacheState* Lowerer::body_cache_state() const
 {

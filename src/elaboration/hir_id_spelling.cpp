@@ -80,6 +80,31 @@ HirIdSpelling::HirIdSpelling(const semantic::Model& model)
     types_ = index(model.types(), scope_units, units.size());
     expressions_ = index(model.expression_identities(), scope_units, units.size());
     statements_ = index(model.statement_identities(), scope_units, units.size());
+    scopes_.rows.resize(scope_units.size(), SpelledHirId { kNoUnit, 0U });
+    scopes_.by_unit.resize(units.size());
+    for (std::size_t id { }; id < scope_units.size(); ++id) {
+        if (scope_units[id] == kNoUnit) {
+            continue;
+        }
+        auto& owned = scopes_.by_unit[scope_units[id]];
+        scopes_.rows[id] = SpelledHirId { scope_units[id],
+            static_cast<std::uint32_t>(owned.size()) };
+        owned.push_back(static_cast<std::uint32_t>(id));
+    }
+}
+
+std::optional<std::uint32_t> HirIdSpelling::spell(const semantic::UnitId unit) const
+{
+    const auto index = unit.value();
+    if (index >= unit_keys_.size() || unit_by_key_.at(unit_keys_[index]) != index) {
+        return std::nullopt;
+    }
+    return index;
+}
+
+std::optional<SpelledHirId> HirIdSpelling::spell(const semantic::ScopeId scope) const
+{
+    return spell(scopes_, scope.value());
 }
 
 const HirIdSpelling::Table& HirIdSpelling::table(const HirTable which) const noexcept

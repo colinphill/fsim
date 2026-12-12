@@ -50,6 +50,10 @@ public:
     }
     /// The unit with this logical key in this link.
     [[nodiscard]] std::optional<std::uint32_t> unit(std::string_view key) const;
+    /// A unit's index in unit_keys(), when its key names it alone.
+    [[nodiscard]] std::optional<std::uint32_t> spell(semantic::UnitId unit) const;
+    /// A scope: its unit and its ordinal among the unit's scopes.
+    [[nodiscard]] std::optional<SpelledHirId> spell(semantic::ScopeId scope) const;
 
     [[nodiscard]] std::optional<SpelledHirId> spell(
         semantic::DeclarationId declaration) const;
@@ -86,6 +90,7 @@ private:
     Table types_;
     Table expressions_;
     Table statements_;
+    Table scopes_;
 };
 
 } // namespace fsim::elaboration
