@@ -6,6 +6,7 @@
 #include "application_workspace_store.hpp"
 #include "fsim/platform/dynamic_library.hpp"
 #include "fsim/compiler/cache_support.hpp"
+#include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 
 #include <chrono>
@@ -51,12 +52,13 @@ namespace {
         std::vector<std::string> lines;
         for (const auto& directory : directories) {
             std::error_code error;
-            std::filesystem::directory_iterator entries { directory, error };
+            auto entries = support::native_fs::directory_iterator(directory, error);
             for (; !error && entries != std::filesystem::directory_iterator { };
                 entries.increment(error)) {
                 const auto& entry = *entries;
+                const auto path = support::native_fs::ordinary_entry_path(directory, entry.path());
                 // The fsim libraries (lib*.so*, *.dll, *.dylib).
-                const auto name = support::path_to_utf8(entry.path().filename());
+                const auto name = support::path_to_utf8(path.filename());
                 if (!name.starts_with("libfsim")
                     || (name.find(".so") == std::string::npos && !name.ends_with(".dll")
                         && !name.ends_with(".dylib"))) {
@@ -66,15 +68,15 @@ namespace {
                 if (!entry.is_regular_file(stat_error) || stat_error) {
                     continue;
                 }
-                const auto size = std::filesystem::file_size(entry.path(), stat_error);
-                const auto time = std::filesystem::last_write_time(entry.path(), stat_error);
+                const auto size = support::native_fs::file_size(path, stat_error);
+                const auto time = support::native_fs::last_write_time(path, stat_error);
                 if (stat_error) {
                     return { };
                 }
                 // In nanoseconds as a 64-bit count: libc++'s file clock
                 // counts in a 128-bit integer, which std::to_string does
                 // not take.
-                lines.push_back(support::path_to_utf8(entry.path()) + ';' + std::to_string(size)
+                lines.push_back(support::path_to_utf8(path) + ';' + std::to_string(size)
                     + ';'
                     + std::to_string(static_cast<std::int64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -452,11 +454,12 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
         + ".tmp";
     std::error_code size_error;
-    const auto end = std::filesystem::file_size(file_, size_error);
+    const auto end = support::native_fs::file_size(file_, size_error);
     if (size_error || end == 0U) {
         return;
     }
-    auto input = std::make_unique<std::ifstream>(file_, std::ios::binary);
+    auto input = std::make_unique<std::ifstream>(
+        support::native_fs::open_ifstream(file_, std::ios::binary));
     std::string text(kMagic.size(), '\0');
     std::uint64_t size { };
     if (!*input || !input->read(text.data(), static_cast<std::streamsize>(text.size()))
@@ -481,7 +484,7 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
     }
     std::error_code stamp_error;
     file_size_ = end;
-    file_time_ = std::filesystem::last_write_time(file_, stamp_error);
+    file_time_ = support::native_fs::last_write_time(file_, stamp_error);
     if (stamp_error) {
         return;
     }
@@ -494,14 +497,14 @@ bool WorkspaceLoweredBodyStore::read_entry(
 {
     replaced = false;
     std::error_code error;
-    const auto size = std::filesystem::file_size(file_, error);
+    const auto size = support::native_fs::file_size(file_, error);
     const auto time = error ? std::filesystem::file_time_type { }
-                            : std::filesystem::last_write_time(file_, error);
+                            : support::native_fs::last_write_time(file_, error);
     if (error || size != file_size_ || time != file_time_) {
         replaced = true;
         return false;
     }
-    std::ifstream input { file_, std::ios::binary };
+    auto input = support::native_fs::open_ifstream(file_, std::ios::binary);
     return input && input.seekg(static_cast<std::streamoff>(extent.offset))
         && read_bytes(input, extent.size, bytes);
 }
@@ -512,7 +515,7 @@ WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore()
     if (next_) {
         next_.reset();
         std::error_code error;
-        std::filesystem::remove(next_file_, error);
+        support::native_fs::remove(next_file_, error);
     }
 }
 
@@ -672,7 +675,7 @@ void WorkspaceLoweredBodyStore::save()
     const auto drop = [&] {
         next_.reset();
         std::error_code remove_error;
-        std::filesystem::remove(next_file_, remove_error);
+        support::native_fs::remove(next_file_, remove_error);
     };
     // One elaboration at a time replaces the file, keeping what the file
     // holds now (another elaboration's groups included) but the groups
@@ -686,8 +689,8 @@ void WorkspaceLoweredBodyStore::save()
     bool written = true;
     {
         std::error_code size_error;
-        const auto end = std::filesystem::file_size(file_, size_error);
-        std::ifstream current { file_, std::ios::binary };
+        const auto end = support::native_fs::file_size(file_, size_error);
+        auto current = support::native_fs::open_ifstream(file_, std::ios::binary);
         std::string text(kMagic.size(), '\0');
         std::uint64_t size { };
         if (!size_error && end != 0U && current
@@ -720,8 +723,9 @@ void WorkspaceLoweredBodyStore::save()
 bool WorkspaceLoweredBodyStore::open_next()
 {
     std::error_code error;
-    std::filesystem::create_directories(file_.parent_path(), error);
-    next_ = std::make_unique<std::ofstream>(next_file_, std::ios::binary | std::ios::trunc);
+    support::native_fs::create_directories(file_.parent_path(), error);
+    next_ = std::make_unique<std::ofstream>(support::native_fs::open_ofstream(
+        next_file_, std::ios::binary | std::ios::out | std::ios::trunc));
     if (!*next_) {
         next_.reset();
         return false;
