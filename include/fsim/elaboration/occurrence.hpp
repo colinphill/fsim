@@ -419,6 +419,14 @@ public:
         return occurrences_ ? occurrences_->size() : 0U;
     }
 
+    /// Releases the growth capacity once the hierarchy is complete.
+    void shrink_to_fit()
+    {
+        if (occurrences_) {
+            occurrences_->shrink_to_fit();
+        }
+    }
+
 private:
     using Occurrences = std::vector<Occurrence>;
 

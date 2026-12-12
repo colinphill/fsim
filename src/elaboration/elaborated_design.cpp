@@ -1499,6 +1499,12 @@ void ElaboratedDesign::finalize_process_rows()
         process_rows_ = std::move(*process_builder_).freeze();
         process_builder_.reset();
     }
+    // The hierarchy is complete: growth capacity is released before the
+    // design is finalized (its peak).
+    occurrences_.shrink_to_fit();
+    for (auto& specialization : specializations_) {
+        specialization.vpi_generate_scopes.shrink_to_fit();
+    }
     uses_simulation_control_ = scan_simulation_control();
     if (pending_vpi_callees_.empty()) {
         return;
@@ -1699,6 +1705,7 @@ detail::RuntimeProcessProgramTableBuilder::freeze() && noexcept
         row.template_id = id;
     }
     table_->templates = std::move(templates);
+    table_->rows.shrink_to_fit();
     return std::move(table_);
 }
 
