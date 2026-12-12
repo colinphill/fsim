@@ -219,11 +219,12 @@ namespace {
         }
         writer.u64(group.made_containers.size());
         for (const auto& made : group.made_containers) {
-            writer.write(made.heap);
+            writer.write(made.kind);
             writer.write(made.unit);
             writer.write(made.ordinal);
             writer.write(made.part);
             writer.write(made.owner);
+            writer.write(made.type_name);
             writer.write(made.type);
             writer.write(made.source_name);
             writer.write(made.physical_source_name);
@@ -339,9 +340,10 @@ namespace {
         }
         group->made_containers.resize(count);
         for (auto& made : group->made_containers) {
-            if (!reader.read(made.heap) || !reader.read(made.unit)
+            if (!reader.read(made.kind) || made.kind > 2U || !reader.read(made.unit)
                 || !reader.read(made.ordinal) || !reader.read(made.part)
-                || !reader.read(made.owner) || !reader.read(made.type)
+                || !reader.read(made.owner) || !reader.read(made.type_name)
+                || !reader.read(made.type)
                 || !reader.read(made.source_name)
                 || !reader.read(made.physical_source_name)) {
                 return nullptr;

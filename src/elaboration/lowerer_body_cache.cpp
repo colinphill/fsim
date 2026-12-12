@@ -940,7 +940,7 @@ void Lowerer::body_cache_note_made_container(const HirMadeContainer& made,
 std::optional<std::string> Lowerer::body_cache_made_name(
     const HirMadeContainer& made, const std::optional<OccurrenceId> owner) const
 {
-    if (made.heap) {
+    if (made.kind == HirMadeContainer::heap) {
         return hir_vhdl_heap_storage_name(owner ? std::string_view {
                                                      design_.occurrences_.at(*owner).path }
                                                 : std::string_view { "@vhdl-protected-pool" },
@@ -952,6 +952,9 @@ std::optional<std::string> Lowerer::body_cache_made_name(
         : nullptr;
     if (found == nullptr) {
         return std::nullopt;
+    }
+    if (made.kind == HirMadeContainer::protected_anchor) {
+        return hir_vhdl_local_protected_key(declaration) + "." + found->name + ".@protected";
     }
     return hir_vhdl_support_storage_name("package", { }, declaration, found->name, made.part);
 }
@@ -1104,16 +1107,29 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             return refuse("made container span");
         }
         const auto spelled = spelling.spell(
-            record.heap ? HirTable::type : HirTable::declaration, record.id);
-        auto owner_text = owner ? spell_occurrence(state, design_.occurrences_, spelling,
-                                      *owner, unit_index)
-                                : std::optional { std::string { } };
+            record.kind == HirMadeContainer::heap ? HirTable::type : HirTable::declaration,
+            record.id);
+        // An anchor is made in the replaying lowerer's occurrence, as the
+        // lowering made it in this one's; its object's protected type.
+        const bool anchor = record.kind == HirMadeContainer::protected_anchor;
+        std::string type_name;
+        if (anchor) {
+            const auto object = design_.protected_object_first_anchored(container);
+            if (owner != occurrence_ || !object) {
+                return refuse("made container owner");
+            }
+            type_name = design_.vhdl_protected_object_info_[*object].type_name;
+        }
+        auto owner_text = owner && !anchor
+            ? spell_occurrence(state, design_.occurrences_, spelling, *owner, unit_index)
+            : std::optional { std::string { } };
         if (!spelled || !owner_text) {
             return refuse("made container without a spelling");
         }
-        group.made_containers.push_back(CachedMadeContainer { record.heap,
+        group.made_containers.push_back(CachedMadeContainer { record.kind,
             unit_index(spelled->unit), spelled->ordinal, record.part, std::move(*owner_text),
-            info.type, span.source_name.str(), span.physical_source_name.str(),
+            std::move(type_name), info.type, span.source_name.str(),
+            span.physical_source_name.str(),
             { span.begin.offset, span.begin.line, span.begin.column, span.end.offset,
                 span.end.line, span.end.column } });
     }
@@ -1728,6 +1744,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         switch (anchor.kind) {
         case Reference::Kind::requested:
         case Reference::Kind::made_member:
+        case Reference::Kind::made_container:
             break;
         case Reference::Kind::container_declaration:
         case Reference::Kind::container_storage:
@@ -1780,15 +1797,21 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     made_inputs.reserve(group->made_containers.size());
     for (const auto& made : group->made_containers) {
         const auto id = made.unit < units.size()
-            ? spelling.find(made.heap ? HirTable::type : HirTable::declaration,
+            ? spelling.find(made.kind == HirMadeContainer::heap ? HirTable::type
+                                                                : HirTable::declaration,
                   SpelledHirId { units[made.unit], made.ordinal })
             : std::nullopt;
         if (!id) {
             return miss("made container id");
         }
         MadeInput input;
-        input.made = HirMadeContainer { made.heap, true, *id, made.part };
-        if (!made.heap && !body_cache_made_name(input.made, std::nullopt)) {
+        input.made = HirMadeContainer { static_cast<HirMadeContainer::Kind>(made.kind), true,
+            *id, made.part };
+        if (made.kind == HirMadeContainer::protected_anchor && !occurrence_) {
+            return miss("made container occurrence");
+        }
+        if (made.kind != HirMadeContainer::heap
+            && !body_cache_made_name(input.made, std::nullopt)) {
             return miss("made container declaration");
         }
         input.span.source_name = made.source_name;
@@ -1841,6 +1864,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     results.reserve(group->requests.size());
     std::vector<std::vector<ContainerObjectId>> made(group->protected_storage.size());
     std::vector<ContainerObjectId> made_objects(made_inputs.size());
+    std::vector<bool> made_done(made_inputs.size());
     for (std::size_t index { }; index < group->requests.size(); ++index) {
         const auto declaration = declarations[index];
         std::optional<std::uint32_t> result;
@@ -1851,8 +1875,12 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             const auto ordinal = group->requests[index].ordinal;
             auto& input = made_inputs[ordinal];
             const auto& type = group->made_containers[ordinal].type;
-            // Its owner (a package's occurrence an earlier request made).
-            if (!group->made_containers[ordinal].owner.empty()) {
+            // Its owner (a package's occurrence an earlier request made;
+            // an anchor's, this lowerer's).
+            if (input.made.kind == HirMadeContainer::protected_anchor) {
+                input.owner = occurrence_;
+                input.made.owner = occurrence_->value();
+            } else if (!group->made_containers[ordinal].owner.empty()) {
                 input.owner = resolve_occurrence(state, design_.occurrences_, spelling,
                     group->made_containers[ordinal].owner, [&](const std::uint32_t at) {
                         return at < units.size() ? std::optional { units[at] } : std::nullopt;
@@ -1872,7 +1900,29 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
                 table.emplace(key, object);
                 return object;
             };
-            made_objects[ordinal] = input.made.heap
+            if (input.made.kind == HirMadeContainer::protected_anchor) {
+                const DeclarationStorageKey storage_key { *occurrence_,
+                    semantic::DeclarationId::from_index(input.made.id),
+                    StorageRole::protected_object };
+                auto found = design_.declaration_containers_.find(storage_key);
+                if (found == design_.declaration_containers_.end()) {
+                    constexpr std::string_view suffix { ".@protected" };
+                    found = design_.declaration_containers_
+                                .emplace(storage_key,
+                                    create_hir_vhdl_protected_anchor(
+                                        input.name.substr(0U, input.name.size() - suffix.size()),
+                                        group->made_containers[ordinal].type_name, input.span,
+                                        occurrence_))
+                                .first;
+                    design_.vhdl_protected_object_info_.back().storage_key_name = true;
+                }
+                made_objects[ordinal] = found->second;
+                made_done[ordinal] = true;
+                results.emplace_back();
+                continue;
+            }
+            made_done[ordinal] = true;
+            made_objects[ordinal] = input.made.kind == HirMadeContainer::heap
                 ? make(design_.vhdl_shared_heap_storage_,
                       std::tuple { input.made.owner, input.made.id, input.made.part != 0U })
                 : make(design_.vhdl_support_storage_,
@@ -1900,6 +1950,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             } else if (value.kind == Reference::Kind::made_member) {
                 if (value.part < made[value.index].size()) {
                     anchor = made[value.index][value.part];
+                }
+            } else if (value.kind == Reference::Kind::made_container) {
+                if (value.index < made_done.size() && made_done[value.index]) {
+                    anchor = made_objects[value.index];
                 }
             } else {
                 anchor = static_cast<ContainerObjectId>(

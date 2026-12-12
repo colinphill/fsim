@@ -9781,11 +9781,15 @@ private:
     struct HirSharedNesting;
     // A design container a lowering makes once, at first use (REPLAN R8):
     // a package's VHDL support storage (`id` its declaration, `part` the
-    // role) or a heap's storage (`id` the access type, `part` 1 for the
-    // issued handles, `owner` the owner occurrence or all ones). A replay
-    // makes it again when `replayable` (a package's own object; a heap).
+    // role), a heap's storage (`id` the access type, `part` 1 for the
+    // issued handles, `owner` the owner occurrence or all ones) or the
+    // anchor of a protected object a subprogram's variable declares in an
+    // occurrence (`id` the variable, `owner` the occurrence). A replay makes
+    // it again when `replayable` (a package's own object; a heap; an
+    // anchor, in the replaying lowerer's occurrence).
     struct HirMadeContainer {
-        bool heap { };
+        enum Kind : std::uint8_t { support, heap, protected_anchor };
+        Kind kind { };
         bool replayable { };
         std::uint32_t id { };
         std::uint32_t part { };

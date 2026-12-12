@@ -2041,7 +2041,7 @@ ContainerObjectId Lowerer::make_hir_design_container(const HirMadeContainer& mad
     design_.container_object_info_.push_back(ContainerObjectInfo {
         storage, name, type, span, false, frontend::PortDirection::Unknown,
         std::nullopt });
-    if (!made.heap) {
+    if (made.kind == HirMadeContainer::support) {
         design_.container_object_info_.back().origin
             = support::GeneratedObjectOrigin::vhdl_support_storage;
     }
@@ -2113,7 +2113,7 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
                 type.dimensions.push_back({ 0, 0 });
                 // VHDL support storage: no hierarchy scope (gate BE H5).
                 const auto storage = make_hir_design_container(
-                    HirMadeContainer { false, package, declaration_id->value(), role },
+                    HirMadeContainer { HirMadeContainer::support, package, declaration_id->value(), role },
                     name, type, hir_source_span(declaration->source), std::nullopt);
                 found = design_.vhdl_support_storage_
                             .emplace(storage_key, storage)
@@ -2284,7 +2284,7 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         type.dimensions.push_back({ 0, 0 });
         // VHDL support storage: no hierarchy scope (gate BE H5).
         const auto storage = make_hir_design_container(
-            HirMadeContainer { false, package && instance_ids.empty(),
+            HirMadeContainer { HirMadeContainer::support, package && instance_ids.empty(),
                 declaration_id.value(), 2U },
             flag_name, type, hir_source_span(declaration->source), std::nullopt);
         flag = design_.vhdl_support_storage_.emplace(storage_key(2U), storage)
@@ -2328,7 +2328,7 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         type.dimensions.push_back({ 0, 0 });
         // VHDL support storage: no hierarchy scope (gate BE H5).
         const auto storage = make_hir_design_container(
-            HirMadeContainer { false, package && instance_ids.empty(),
+            HirMadeContainer { HirMadeContainer::support, package && instance_ids.empty(),
                 declaration_id.value(), 3U },
             value_name, type, hir_source_span(declaration->source), std::nullopt);
         stored = design_.vhdl_support_storage_.emplace(storage_key(3U), storage)
@@ -2616,6 +2616,11 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
             }
         }
         if (keyed == design_.declaration_containers_.end()) {
+            // Made once per occurrence and declaration, which a second
+            // lowering finds; a lowered-body cache replay makes it again.
+            const auto objects = design_object_count();
+            const auto writes = design_writes_noted();
+            const CachedDesignObjectScope made_once { *this };
             keyed = design_.declaration_containers_
                         .emplace(*storage_key,
                             create_hir_vhdl_protected_anchor(
@@ -2626,6 +2631,10 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
                         .first;
             design_.vhdl_protected_object_info_.back().storage_key_name
                 = true; // gate BE H5
+            body_cache_note_made_container(
+                HirMadeContainer { HirMadeContainer::protected_anchor, true,
+                    declaration_id.value(), 0U, storage_key->occurrence.value() },
+                keyed->second, objects, writes);
         }
         hir_vhdl_local_protected_anchors_.insert_or_assign(key, keyed->second);
         const auto storage = keyed->second;

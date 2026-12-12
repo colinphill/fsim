@@ -33,6 +33,9 @@ package calc_pkg is
   shared variable stack : stack_t;
   procedure push_twice(n : integer);
   procedure log_value(n : integer);
+  -- A subprogram's variable of protected type: an object of its own in
+  -- the calling occurrence.
+  procedure count_local(n : integer; result : out integer);
 end package;
 
 package body calc_pkg is
@@ -101,5 +104,12 @@ package body calc_pkg is
   begin
     write(l, n);
     writeline(log_file, l);
+  end procedure;
+  procedure count_local(n : integer; result : out integer) is
+    variable c : counter_t;
+  begin
+    c.add(n);
+    c.add(n);
+    result := c.get;
   end procedure;
 end package body;

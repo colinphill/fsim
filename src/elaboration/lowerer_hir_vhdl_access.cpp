@@ -703,7 +703,7 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
             const auto& container_type = process_.container_register_types
                 [static_cast<std::size_t>(value)];
             const auto object = make_hir_design_container(
-                HirMadeContainer { true, true, type->id.value(),
+                HirMadeContainer { HirMadeContainer::heap, true, type->id.value(),
                     part == "handles" ? 1U : 0U, owner_occurrence->value() },
                 name, container_type, hir_source_span(declaration.source),
                 owner_occurrence);
@@ -828,7 +828,8 @@ ContainerObjectId Lowerer::hir_vhdl_protected_heap_storage(
     // Made once per owner and type (vhdl_shared_heap_storage_).
     const CachedDesignObjectScope made_once { *this };
     const auto object = make_hir_design_container(
-        HirMadeContainer { true, true, type, handles ? 1U : 0U, owner_key },
+        HirMadeContainer { HirMadeContainer::heap, true, type, handles ? 1U : 0U,
+            owner_key },
         name, container_type, span, owner_occurrence);
     design_.vhdl_shared_heap_storage_.emplace(key, object);
     return object;

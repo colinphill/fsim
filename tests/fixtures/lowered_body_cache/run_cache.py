@@ -189,7 +189,7 @@ def fill_then_replay(fsim, workspace, top):
     # Every group these fixtures lower can be cached: package objects,
     # a protected object and a constant's storage included, and storage a
     # body makes at its first use (a protected object's heap, a package
-    # file's support storage).
+    # file's support storage, a subprogram variable's protected object).
     refused = {key: value for key, value in filled.items()
                if key.startswith("refused")}
     check(not refused, f"{top}: groups refused: {refused}")
@@ -222,7 +222,7 @@ def main():
         run(arguments.fsim, workspace, "compile", "-q", "--standard", "2008",
             "dep_pkg.vhd", "calc_pkg.vhd", "tb.vhd", "other_pkg.vhd")
         result = fill_then_replay(arguments.fsim, workspace, "work.tb")
-        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11"],
+        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11 local=8"],
               f"vhdl: {result}")
         # The replayed package file writes what the filled one did.
         log = workspace / "cache_log.txt"
@@ -248,7 +248,7 @@ def main():
         check(counts.get("replayed") == filled
               and counts.get("missed unit changed", 0) == 0,
               f"vhdl: an unrelated recompile dropped cached groups: {counts}")
-        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11"],
+        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11 local=8"],
               f"vhdl after an unrelated recompile: {result}")
         # Only the used package's checksum differs from the fill's (the
         # cache file rewritten; nothing recompiled): no entry replays.
@@ -257,7 +257,7 @@ def main():
         check(counts.get("replayed", 0) == 0
               and counts.get("missed unit changed", 0) == filled,
               f"vhdl: entries replayed although a unit they use changed: {counts}")
-        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11"],
+        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11 local=8"],
               f"vhdl after the checksum change: {result}")
         # A package the groups' package body uses is edited: the bodies
         # depending on it are lowered again, never replayed.
@@ -270,7 +270,7 @@ def main():
         counts, _, result = elaborate(arguments.fsim, workspace, "work.tb")
         check(counts.get("missed unit changed", 0) > 0,
               f"vhdl: bodies depending on an edited package replayed: {counts}")
-        check(result == ["RESULT total=60 ticks=8 counter=7 pair=8 stack=11"],
+        check(result == ["RESULT total=60 ticks=8 counter=7 pair=8 stack=11 local=8"],
               f"vhdl after the dependency edit: {result}")
         # The package body the groups come from is edited: none replays.
         package = workspace / "calc_pkg.vhd"
@@ -284,7 +284,7 @@ def main():
         check(counts.get("replayed", 0) == 0
               and counts.get("missed unit changed", 0) > 0,
               f"vhdl: bodies of an edited package were replayed: {counts}")
-        check(result == ["RESULT total=60 ticks=8 counter=7 pair=9 stack=11"],
+        check(result == ["RESULT total=60 ticks=8 counter=7 pair=9 stack=11 local=8"],
               f"vhdl after the package edit: {result}")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)

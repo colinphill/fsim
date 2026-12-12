@@ -152,18 +152,21 @@ struct CachedProtectedStorage {
     friend bool operator==(const CachedProtectedStorage&, const CachedProtectedStorage&) = default;
 };
 
-// A container the lowering made once by itself (request object 5): a
-// package's VHDL support storage (the declaration at (`unit`, `ordinal`),
-// role `part`) or a heap's storage (the access type at (`unit`, `ordinal`),
-// its issued handles when `part` is 1, held by the occurrence `owner`
-// spells, empty: none), with its type and the span of its declaration (no
-// macro expansion).
+// A container the lowering made once by itself (request object 5), by
+// `kind`: 0 a package's VHDL support storage (the declaration at (`unit`,
+// `ordinal`), role `part`); 1 a heap's storage (the access type at
+// (`unit`, `ordinal`), its issued handles when `part` is 1, held by the
+// occurrence `owner` spells, empty: none); 2 the anchor of the protected
+// object the variable at (`unit`, `ordinal`) declares in the replaying
+// lowerer's occurrence, of protected type `type_name`. With its type and
+// the span of its declaration (no macro expansion).
 struct CachedMadeContainer {
-    bool heap { };
+    std::uint8_t kind { };
     std::uint32_t unit { };
     std::uint32_t ordinal { };
     std::uint32_t part { };
     std::string owner;
+    std::string type_name;
     runtime::simir::ContainerType type;
     std::string source_name;
     std::string physical_source_name;
