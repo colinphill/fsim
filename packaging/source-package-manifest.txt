@@ -1428,6 +1428,7 @@ src/runtime/vpi_time.cpp
 src/runtime/vpi_type_descriptor.cpp
 src/runtime/vpi_value.cpp
 src/runtime/vpi_value_control.cpp
+src/runtime/zeroed_register_allocator.hpp
 src/semantic/compiled_design.cpp
 src/semantic/compiled_design_linker.cpp
 src/semantic/compiled_design_linker_classes.cpp
@@ -6178,6 +6179,7 @@ tests/runtime/vpi_reference_plugin_c.c
 tests/runtime/vpi_reference_plugin_cpp.cpp
 tests/runtime/vpi_standard_startup_plugin.c
 tests/runtime/vpi_test_plugin.cpp
+tests/runtime/zeroed_register_allocator_test.cpp
 tests/scv/scv_artifact_test.cpp
 tests/scv/scv_backend_protocol_test.cpp
 tests/scv/scv_closure_test.cmake

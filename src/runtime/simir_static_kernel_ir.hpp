@@ -8,7 +8,7 @@
 #include "fsim/runtime/simir.hpp"
 #include "fsim/semantic/sva_plan.hpp"
 #include "simir_kernel_word_ops.hpp"
-#include "fsim/support/zero_pages.hpp"
+#include "zeroed_register_allocator.hpp"
 
 #include <array>
 #include <cstdint>
@@ -1578,71 +1578,6 @@ struct SvaNativePlan {
 };
 
 inline constexpr std::uint32_t no_variable_store = 0xffffffffU;
-
-/// The allocator of a compiled register file (C2 "register files on first
-/// run"): its storage comes zeroed from calloc, and an element written with
-/// the value its storage already holds is not written. A register file is
-/// mostly zero (a wide register's chunks, a program no process has invoked
-/// yet), so its pages are touched, and count toward the process's resident
-/// memory, only where a register is given a value. calloc takes fresh
-/// memory from the system untouched (mimalloc, which fsim links, and the C
-/// libraries' large blocks alike).
-template <typename T>
-struct ZeroedRegisterAllocator {
-    static_assert(std::is_trivially_copyable_v<T>);
-    using value_type = T;
-
-    ZeroedRegisterAllocator() noexcept = default;
-    template <typename U>
-    ZeroedRegisterAllocator(const ZeroedRegisterAllocator<U>&) noexcept { }
-
-    // From this size whole fresh pages (support::allocate_zero_pages): a
-    // reused heap block calloc must clear, touching its pages.
-    static constexpr std::size_t page_bytes = 65536U;
-
-    [[nodiscard]] T* allocate(const std::size_t count)
-    {
-        if (count == 0U) {
-            return nullptr;
-        }
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
-            throw std::bad_alloc { };
-        }
-        void* storage = count * sizeof(T) >= page_bytes
-            ? support::allocate_zero_pages(count * sizeof(T))
-            : std::calloc(count, sizeof(T));
-        if (storage == nullptr) {
-            throw std::bad_alloc { };
-        }
-        return static_cast<T*>(storage);
-    }
-
-    void deallocate(T* storage, const std::size_t count) noexcept
-    {
-        if (count * sizeof(T) >= page_bytes) {
-            support::free_zero_pages(storage, count * sizeof(T));
-        } else {
-            std::free(storage);
-        }
-    }
-
-    // Value-initialization and copies write the element only where its
-    // bytes differ (the storage may also hold a value a shrink left).
-    template <typename U, typename... Args>
-    void construct(U* at, Args&&... args)
-    {
-        const U value(std::forward<Args>(args)...);
-        if (std::memcmp(static_cast<const void*>(at), &value, sizeof(U)) != 0) {
-            ::new (static_cast<void*>(at)) U(value);
-        }
-    }
-
-    template <typename U>
-    friend bool operator==(const ZeroedRegisterAllocator&, const ZeroedRegisterAllocator<U>&) noexcept
-    {
-        return true;
-    }
-};
 
 using RegisterFile = std::vector<kernel_word::Word, ZeroedRegisterAllocator<kernel_word::Word>>;
 /// Register widths (a wide register's chunks are zero entries).

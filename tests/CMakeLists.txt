@@ -1621,6 +1621,19 @@ target_include_directories(
 target_link_libraries(fsim_cache_tests PRIVATE fsim_object_cache)
 add_test(NAME fsim.cache COMMAND fsim_cache_tests)
 
+# The static kernel's zeroed register-file allocator (Q-C2-5).
+add_executable(
+  fsim_zeroed_register_allocator_tests
+  runtime/zeroed_register_allocator_test.cpp
+)
+fsim_configure_test(fsim_zeroed_register_allocator_tests)
+target_link_libraries(fsim_zeroed_register_allocator_tests PRIVATE fsim::base)
+fsim_register_simple_test(
+  fsim.zeroed-register-allocator
+  fsim_zeroed_register_allocator_tests
+  "fast;static-kernel;positive"
+)
+
 # The static-kernel cached-object linker (Q-C2-7), on x86-64 hosts: ELF and
 # COFF objects both link and run on either.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND FSIM_WITH_LLVM)
