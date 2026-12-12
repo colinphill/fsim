@@ -24467,6 +24467,21 @@ frontend::SystemVerilogScalarKind Lowerer::hir_systemverilog_scalar_kind(
             }
         }
     }
+    // A real variable of an element of an instance array or of a loop
+    // generate (`g[0].c.r`, IEEE 1800-2023 23.6, 27.4), written as members
+    // selected from an indexed element, as hir_hierarchical_parameter reads
+    // it.
+    if (source.kind == semantic::sv::ExpressionKind::index
+        && semantic::sv::index_selects_members(source)) {
+        if (const auto path = hir_systemverilog_constant_path(expression_id)) {
+            if (const auto signal = hir_hierarchical_signal(*path, expression_id);
+                signal && *signal < design_.signal_info_.size()
+                && design_.signal_info_[*signal].systemverilog_scalar
+                    != Kind::None) {
+                return design_.signal_info_[*signal].systemverilog_scalar;
+            }
+        }
+    }
     // An element of a real array of another instance (`u.r[2]`).
     if (source.kind == semantic::sv::ExpressionKind::index
         && source.operands.size() == 2U) {
