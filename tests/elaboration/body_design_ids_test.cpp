@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+// The design ids a lowered body holds (REPLAN R8a, src/elaboration/
+// body_design_ids.hpp): typed operands at any depth and the listed
+// plain-integer ids are visited and relocated; body slots are not; an
+// operation whose ids cannot be relocated refuses. HIR ids spelled by unit
+// (REPLAN R8b, src/elaboration/hir_id_spelling.hpp) find the same
+// declaration in a link that orders the units otherwise, and a key two
+// units share spells nothing.
+
+#include "../../src/elaboration/body_design_ids.hpp"
+#include "../../src/elaboration/hir_id_spelling.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace s = fsim::runtime::simir;
+using fsim::elaboration::body_ids::DesignIdKind;
+using fsim::elaboration::body_ids::visit_operation_design_ids;
+
+struct Seen {
+    DesignIdKind kind;
+    std::uint32_t id;
+    friend bool operator==(const Seen&, const Seen&) = default;
+};
+
+// Relocates every id by +100 and records what it saw.
+std::pair<bool, std::vector<Seen>> relocate(s::Operation& operation)
+{
+    std::vector<Seen> seen;
+    const bool ok = visit_operation_design_ids(
+        operation, [&](const DesignIdKind kind, std::uint32_t& id) {
+            seen.push_back({ kind, id });
+            id += 100U;
+            return true;
+        });
+    return { ok, std::move(seen) };
+}
+
+void signal_operands()
+{
+    s::ReadSignal read;
+    read.signal = s::SignalRef::direct(5U);
+    read.clock = s::SignalRef::direct(6U);
+    s::Operation operation { read };
+    const auto [ok, seen] = relocate(operation);
+    assert(ok);
+    assert((seen == std::vector<Seen> { { DesignIdKind::signal, 5U },
+        { DesignIdKind::signal, 6U } }));
+    const auto& relocated = s::operation_get<s::ReadSignal>(operation);
+    assert(relocated.signal == s::SignalRef::direct(105U));
+    assert(relocated.clock && *relocated.clock == s::SignalRef::direct(106U));
+    assert(!relocated.gate);
+}
+
+void slots_are_not_design_ids()
+{
+    s::WriteBlocking write;
+    write.signal = s::SignalRef::slot(s::SignalSlot { 2U });
+    s::Operation operation { write };
+    const auto [ok, seen] = relocate(operation);
+    assert(ok && seen.empty());
+    assert(s::operation_get<s::WriteBlocking>(operation).signal
+        == s::SignalRef::slot(s::SignalSlot { 2U }));
+
+    s::Operation wait { s::WaitOn { std::vector<s::SignalRef> {
+        s::SignalRef::direct(1U), s::SignalRef::slot(s::SignalSlot { 3U }) } } };
+    const auto [wait_ok, wait_seen] = relocate(wait);
+    assert(wait_ok);
+    assert((wait_seen == std::vector<Seen> { { DesignIdKind::signal, 1U } }));
+    const auto& signals = s::operation_get<s::WaitOn>(wait).signals;
+    assert(signals.size() == 2U);
+    assert(signals[0] == s::SignalRef::direct(101U));
+    assert(signals[1] == s::SignalRef::slot(s::SignalSlot { 3U }));
+}
+
+void invocation()
+{
+    s::InvokeSubprogram invoke;
+    invoke.callee = 7U;
+    invoke.signals.push_back(s::SignalRef::direct(3U));
+    invoke.signals.push_back(s::SignalRef::slot(s::SignalSlot { 0U }));
+    invoke.containers.push_back(s::ContainerRef::direct(4U));
+    s::Operation operation { invoke };
+    const auto [ok, seen] = relocate(operation);
+    assert(ok);
+    assert((seen == std::vector<Seen> { { DesignIdKind::signal, 3U },
+        { DesignIdKind::container, 4U }, { DesignIdKind::subprogram, 7U } }));
+    const auto& relocated = s::operation_get<s::InvokeSubprogram>(operation);
+    assert(relocated.callee == 107U);
+    assert(relocated.signals[0] == s::SignalRef::direct(103U));
+    assert(relocated.signals[1] == s::SignalRef::slot(s::SignalSlot { 0U }));
+    assert(relocated.containers[0] == s::ContainerRef::direct(104U));
+}
+
+void plain_ids()
+{
+    s::ReadStringObject read;
+    read.object = 9U;
+    s::Operation operation { read };
+    const auto [ok, seen] = relocate(operation);
+    assert(ok);
+    assert((seen == std::vector<Seen> { { DesignIdKind::string_object, 9U } }));
+    assert(s::operation_get<s::ReadStringObject>(operation).object == 109U);
+
+    s::DebugPoint none;
+    s::Operation no_callee { none };
+    const auto [none_ok, none_seen] = relocate(no_callee);
+    assert(none_ok && none_seen.empty());
+
+    s::DebugPoint call;
+    call.callee_declaration = 12U;
+    s::Operation with_callee { call };
+    const auto [call_ok, call_seen] = relocate(with_callee);
+    assert(call_ok);
+    assert((call_seen
+        == std::vector<Seen> { { DesignIdKind::hir_declaration_plus_one, 12U } }));
+}
+
+void data_only_and_refusals()
+{
+    s::Operation constant { s::LoadConstant { } };
+    const auto [ok, seen] = relocate(constant);
+    assert(ok && seen.empty());
+
+    s::Operation coverage { s::CodeCoverageHit { } };
+    assert(!relocate(coverage).first);
+
+    s::ReadSignal read;
+    read.signal = s::SignalRef::direct(5U);
+    s::Operation refused { read };
+    assert(!visit_operation_design_ids(
+        refused, [](DesignIdKind, std::uint32_t&) { return false; }));
+}
+
+// Two packages, linked in either order: declarations interleaved.
+fsim::semantic::Model linked(const bool b_first, const bool duplicate = false)
+{
+    using namespace fsim::semantic;
+    Model model;
+    const auto source = model.intern_source_file("/p/pkgs.vhd", "0123456789abcdef");
+    const auto span = model.intern_source_span(source, "pkgs.vhd", { 1, 1, 1 }, { 2, 1, 2 });
+    const auto origin = model.add_origin(OriginKind::parsed, span, std::nullopt, "pkgs");
+    const auto add = [&](const char* name) {
+        return model.add_unit(Language::vhdl, UnitKind::vhdl_package, "work", name, { },
+            span, origin);
+    };
+    const auto first = add(b_first ? "b" : "a");
+    const auto second = add(b_first ? "a" : "b");
+    if (duplicate) {
+        (void)add("a");
+    }
+    const auto scope = [&](const UnitId unit) { return model.units()[unit.value()].scope; };
+    for (const char* row : { "0", "1" }) {
+        for (const auto unit : { first, second }) {
+            (void)model.add_declaration(scope(unit), DeclarationKind::constant,
+                model.units()[unit.value()].name + row, span, origin);
+        }
+    }
+    return model;
+}
+
+void unit_relative_spelling()
+{
+    using fsim::semantic::DeclarationId;
+    const auto a_first = linked(false);
+    const auto b_first = linked(true);
+    const fsim::elaboration::HirIdSpelling from { a_first };
+    const fsim::elaboration::HirIdSpelling to { b_first };
+    // Every declaration of one link names the declaration of the same name
+    // in the other, through its unit's key.
+    for (std::uint32_t id { }; id < a_first.declarations().size(); ++id) {
+        const auto spelled = from.spell(DeclarationId::from_index(id));
+        assert(spelled);
+        const auto unit = to.unit(from.unit_keys()[spelled->unit]);
+        assert(unit);
+        const auto found = to.declaration({ *unit, spelled->ordinal });
+        assert(found);
+        assert(b_first.declarations()[found->value()].name
+            == a_first.declarations()[id].name);
+        assert(found->value() != id || id == 0U || id == 3U);
+    }
+    assert(!to.declaration({ 0U, 2U }));
+    assert(!to.unit("no such unit"));
+
+    // A key two units share names neither.
+    const auto duplicated = linked(false, true);
+    const fsim::elaboration::HirIdSpelling ambiguous { duplicated };
+    assert(!ambiguous.unit(ambiguous.unit_keys()[0]));
+    assert(ambiguous.unit(ambiguous.unit_keys()[1]));
+    assert(!ambiguous.spell(DeclarationId::from_index(0U)));
+    assert(ambiguous.spell(DeclarationId::from_index(1U)));
+}
+
+} // namespace
+
+int main()
+{
+    signal_operands();
+    slots_are_not_design_ids();
+    invocation();
+    plain_ids();
+    data_only_and_refusals();
+    unit_relative_spelling();
+    return 0;
+}

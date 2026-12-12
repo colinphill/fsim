@@ -951,6 +951,7 @@ src/diagnostic/artifact_identity.cpp
 src/diagnostic/artifact_identity.hpp
 src/diagnostic/diagnostic.cpp
 src/diagnostic/thread_cpu_clock.hpp
+src/elaboration/body_design_ids.hpp
 src/elaboration/coverage_exclusion_persistence.cpp
 src/elaboration/coverage_external_exclusions.cpp
 src/elaboration/coverage_hir_fsm_hints.cpp
@@ -1009,6 +1010,8 @@ src/elaboration/hierarchy_vhdl_instance_worklist.cpp
 src/elaboration/hierarchy_vhdl_processes.cpp
 src/elaboration/hierarchy_vhdl_resolution.cpp
 src/elaboration/hierarchy_vhdl_subprograms.cpp
+src/elaboration/hir_id_spelling.cpp
+src/elaboration/hir_id_spelling.hpp
 src/elaboration/hir_output_conversion.hpp
 src/elaboration/lowerer_driver_regions.cpp
 src/elaboration/lowerer_driver_regions.hpp
@@ -1808,6 +1811,7 @@ tests/cmake/release_assertion_witness.cpp
 tests/compiler/cache_test.cpp
 tests/compiler/cache_wire_fixture_test.cpp
 tests/compiler/cached_object_linker_test.cpp
+tests/elaboration/body_design_ids_test.cpp
 tests/elaboration/coverage_exclusion_persistence_test.cpp
 tests/elaboration/coverage_external_exclusions_test.cpp
 tests/elaboration/coverage_instance_identity_test.cpp

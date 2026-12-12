@@ -1143,6 +1143,7 @@ add_library(
     src/elaboration/hierarchy_vhdl_resolution.cpp
     src/elaboration/hierarchy_vhdl_subprograms.cpp
     src/elaboration/hierarchy_builder.cpp
+    src/elaboration/hir_id_spelling.cpp
     src/elaboration/hierarchy_compiled_occurrence.cpp
     src/elaboration/hierarchy_coverage_monitors.cpp
     src/elaboration/hierarchy_resolution.cpp

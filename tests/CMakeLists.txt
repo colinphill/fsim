@@ -408,6 +408,17 @@ fsim_register_simple_test(
 )
 
 fsim_add_single_source_test_target(
+  fsim_body_design_ids_tests
+  elaboration/body_design_ids_test.cpp
+  fsim_elaborator
+)
+fsim_register_simple_test(
+  fsim.elaboration.body_design_ids
+  fsim_body_design_ids_tests
+  "fast;elaboration;r8;relocation;positive;negative"
+)
+
+fsim_add_single_source_test_target(
   fsim_coverage_source_control_tests
   elaboration/coverage_source_control_test.cpp
   fsim_elaboration
