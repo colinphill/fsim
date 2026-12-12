@@ -11,6 +11,10 @@
 # (`static-kernel-codegen restored=N of=N` under FSIM_PROFILE_PHASES): a
 # body field that is part of a template's code key but not of the image
 # makes the restored keys differ, and the run compiles everything again.
+# Restored code is linked without the code generator (Q-C2-7: the warm
+# manifest, `static-kernel-codegen linked-without-generator=N`), both after
+# `--aot` and in the run after a normal run (simulate_warm), whose code the
+# normal run compiled.
 
 if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
@@ -105,6 +109,19 @@ foreach(case_name IN LISTS cases)
     elaborate -q --top "${top}" --no-aot --optimization O2)
   run_fsim_step("${case_name}" simulate_reference simulate --engine v4)
   read_transcript(simulate_reference expected)
+  set(ENV{FSIM_PROFILE_PHASES} 1)
+  run_fsim_step("${case_name}" simulate_warm simulate --engine v4)
+  unset(ENV{FSIM_PROFILE_PHASES})
+  file(READ "${case_dir}/simulate_warm.stderr" warm_profile)
+  string(REGEX MATCH
+    "fsim-profile: static-kernel-codegen restored=([0-9]+) of=([0-9]+)"
+    restored "${warm_profile}")
+  if(restored AND NOT CMAKE_MATCH_1 EQUAL 0
+      AND NOT warm_profile MATCHES "static-kernel-codegen linked-without-generator=")
+    message(FATAL_ERROR
+      "${case_name} simulate_warm restored code through the code generator\n"
+      "${warm_profile}\nworkspace: ${case_dir}")
+  endif()
 
   run_fsim_step("${case_name}" elaborate_aot
     elaborate -q --top "${top}" --aot --aot-scope kernel --optimization O2)
@@ -122,11 +139,17 @@ foreach(case_name IN LISTS cases)
       "${case_name} simulate_restored did not restore every kernel template\n"
       "${restored_profile}\nworkspace: ${case_dir}")
   endif()
+  if(NOT restored_profile MATCHES
+      "static-kernel-codegen linked-without-generator=${CMAKE_MATCH_1} ")
+    message(FATAL_ERROR
+      "${case_name} simulate_restored did not link its code without the code generator\n"
+      "${restored_profile}\nworkspace: ${case_dir}")
+  endif()
   set(ENV{FSIM_VERIFY_ARTIFACT} 1)
   run_fsim_step("${case_name}" simulate_verified simulate --engine v4)
   unset(ENV{FSIM_VERIFY_ARTIFACT})
 
-  foreach(step IN ITEMS simulate_restored simulate_verified)
+  foreach(step IN ITEMS simulate_warm simulate_restored simulate_verified)
     read_transcript(${step} actual)
     if(NOT actual STREQUAL expected)
       message(FATAL_ERROR

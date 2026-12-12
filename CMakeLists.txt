@@ -624,6 +624,7 @@ add_library(
   src/project/project_language.cpp
   src/support/allocation_hooks.cpp
   src/support/environment.cpp
+  src/support/host_cpu.cpp
   src/support/parallel_jobs.cpp
   src/support/payload_checksum.cpp
   src/support/sha256.cpp
@@ -1863,6 +1864,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     target_compile_definitions(fsim_lowering PUBLIC FSIM_HAS_LLVM=1)
     # The generator module is loaded from beside fsim_simulation.
     target_sources(fsim_simulation PRIVATE
+      src/compiler/cached_object_linker.cpp
       src/compiler/static_kernel_codegen_loader.cpp)
     set_source_files_properties(
       src/compiler/static_kernel_codegen_loader.cpp

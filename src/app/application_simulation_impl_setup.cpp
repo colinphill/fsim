@@ -609,6 +609,8 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
                         : built.cache_path / "static-kernel.sqlite3",
                     compiler::StaticKernelAheadOfTimeScope::active(),
                     compiler::StaticKernelAheadOfTimeScope::jobs(),
+                    // The canonical templates' slot names the warm manifest.
+                    persisted_plan_slot(built, "native").key,
                 });
                 if (codegen != nullptr) {
                     *codegen = plan.spec->codegen;

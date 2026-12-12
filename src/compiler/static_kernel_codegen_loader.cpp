@@ -6,10 +6,15 @@
 #include "fsim/compiler/static_kernel_codegen.hpp"
 #include "fsim/compiler/object_cache.hpp"
 #include "fsim/platform/dynamic_library.hpp"
+#include "fsim/support/host_cpu.hpp"
 
 #include "../runtime/simir_static_kernel_native.hpp"
+#include "cached_object_linker.hpp"
+#include "static_kernel_warm_manifest.hpp"
 
 #include <cstdlib>
+#include <filesystem>
+#include <unordered_map>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -34,12 +39,15 @@ using runtime::simir::StaticKernelTemplate;
 
 using CreateCodegen = decltype(&fsim_static_kernel_codegen_create_v1);
 
+/// An address in this library (DynamicLibrary::open_beside).
+constexpr char module_anchor { };
+
 /// The generator module's entry, loaded once per process. The module stays
 /// loaded: generated code and the generators it made live in it.
 [[nodiscard]] CreateCodegen generator_entry()
 {
     static const CreateCodegen entry = [] {
-        static constexpr char anchor { };
+        const auto& anchor = module_anchor;
         std::string error;
         auto* const symbol = platform::DynamicLibrary::open_beside(&anchor,
             FSIM_STATIC_KERNEL_CODEGEN_MODULE,
@@ -60,6 +68,7 @@ public:
     explicit OnDemandStaticKernelCodegen(StaticKernelCodegenOptions options)
         : options_ { std::move(options) }
     {
+        options_.warm_manifest_key = warm_manifest_key(options_);
     }
 
     [[nodiscard]] StaticKernelCodegenCacheStatistics
@@ -67,8 +76,10 @@ public:
     {
         const std::scoped_lock compiling { compile_mutex_ };
         const std::scoped_lock lock { mutex_ };
-        return generator_ != nullptr ? generator_->cache_statistics()
-                                     : StaticKernelCodegenCacheStatistics { };
+        auto statistics = generator_ != nullptr ? generator_->cache_statistics()
+                                                : StaticKernelCodegenCacheStatistics { };
+        statistics.hits += warm_hits_;
+        return statistics;
     }
 
     [[nodiscard]] std::vector<StaticKernelNativeEntry> compile(
@@ -99,10 +110,24 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers) override
     {
+        // Code a run listed in the warm manifest is linked here, without
+        // the generator.
+        if (!loaded()) {
+            const std::scoped_lock compiling { compile_mutex_ };
+            if (auto entries = warm_available(templates, helpers)) {
+                return std::move(*entries);
+            }
+        }
         // Code stored by an earlier compilation (ahead of time or a run's)
         // is restored by the generator; a cache without the marker such a
         // compilation stores has none, as the generator would find.
         if (!loaded() && !holds_native_code()) {
+            if (!options_.warm_manifest_key.empty() && !options_.ahead_of_time) {
+                // The code this run compiles is listed for the next.
+                const std::scoped_lock compiling { compile_mutex_ };
+                warm_templates_.assign(templates.begin(), templates.end());
+                warm_manifest_.clear();
+            }
             if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
                 std::cerr << "fsim-profile: static-kernel-codegen restored=0 of="
                           << templates.size() << '\n';
@@ -119,6 +144,142 @@ public:
     }
 
 private:
+    /// The warm manifest's key (StaticKernelCodegenOptions
+    /// ::warm_manifest_key): the kernel's canonical templates, this host's
+    /// processor and the generator module that compiles for it. Empty when
+    /// any is unknown.
+    [[nodiscard]] static std::string warm_manifest_key(
+        const StaticKernelCodegenOptions& options)
+    {
+        if (options.warm_manifest_key.empty() || options.cache_root.empty()) {
+            return { };
+        }
+        const auto host = support::host_cpu_fingerprint();
+        if (host.empty()) {
+            return { };
+        }
+        const auto self = platform::DynamicLibrary::module_path(&module_anchor);
+        const auto module = self.empty()
+            ? std::filesystem::path { FSIM_STATIC_KERNEL_CODEGEN_MODULE }
+            : self.parent_path() / FSIM_STATIC_KERNEL_CODEGEN_MODULE;
+        std::error_code error;
+        const auto size = std::filesystem::file_size(module, error);
+        if (error) {
+            return { };
+        }
+        const auto written = std::filesystem::last_write_time(module, error);
+        if (error) {
+            return { };
+        }
+        CacheKeyBuilder key;
+        key.add("kind", std::string_view { warm_manifest::magic });
+        key.add("templates", options.warm_manifest_key);
+        key.add("host", host);
+        key.add("generator", std::to_string(size) + ";"
+                + std::to_string(written.time_since_epoch().count()));
+        return key.finish();
+    }
+
+    /// The templates' code from the warm manifest, linked here; none when
+    /// there is no manifest for them or any of it does not link (the
+    /// generator then restores what it finds).
+    [[nodiscard]] std::optional<std::vector<StaticKernelNativeEntry>> warm_available(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers)
+    {
+        if (options_.warm_manifest_key.empty() || options_.ahead_of_time
+            || !warm_templates_.empty()
+            || std::getenv("FSIM_STATIC_KERNEL_PERF_MAP") != nullptr) {
+            return std::nullopt;
+        }
+        const ObjectCache cache { options_.cache_root };
+        std::error_code error;
+        const auto text = cache.load_payload(options_.warm_manifest_key, error);
+        if (!text) {
+            return std::nullopt;
+        }
+        const auto manifest = warm_manifest::read(text->text());
+        if (!manifest || manifest->entries.size() != templates.size()) {
+            return std::nullopt;
+        }
+        std::vector<bool> used(manifest->objects.size(), false);
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto& entry = manifest->entries[index];
+            if (entry.check != warm_manifest::check(templates[index])) {
+                return std::nullopt;
+            }
+            if (entry.object) {
+                used[*entry.object] = true;
+            }
+        }
+        std::unordered_map<std::string, const void*> imports;
+        runtime::simir::enumerate_static_kernel_imports(helpers,
+            [](void* const context, const char* const name, const void* const address) {
+                static_cast<std::unordered_map<std::string, const void*>*>(context)
+                    ->insert_or_assign(name, address);
+            },
+            &imports);
+        auto linker = std::make_unique<CachedObjectLinker>(std::move(imports));
+        const auto add = [&](const std::string& key) {
+            std::error_code load_error;
+            const auto object = cache.load_payload(key, load_error);
+            return object
+                && linker->add(std::as_bytes(std::span { object->text().data(),
+                    object->text().size() }));
+        };
+        for (const auto& [key, symbol] : manifest->automata) {
+            if (!add(key)) {
+                return std::nullopt;
+            }
+        }
+        for (std::size_t object = 0U; object < manifest->objects.size(); ++object) {
+            if (used[object] && !add(manifest->objects[object])) {
+                return std::nullopt;
+            }
+        }
+        if (!linker->link()) {
+            return std::nullopt;
+        }
+        std::vector<StaticKernelNativeEntry> entries(templates.size(), nullptr);
+        std::size_t restored = 0U;
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto& entry = manifest->entries[index];
+            if (!entry.object) {
+                continue;
+            }
+            const auto* const code = linker->find(entry.symbol);
+            if (code == nullptr) {
+                return std::nullopt;
+            }
+            entries[index] = reinterpret_cast<StaticKernelNativeEntry>(
+                const_cast<void*>(code));
+            ++restored;
+        }
+        // Committed: the two-state templates' resume points, as the
+        // generator restores them.
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto& code = templates[index];
+            if (manifest->entries[index].object && code.two_state
+                && code.resume_points != nullptr) {
+                *code.resume_points = manifest->entries[index].resume_points;
+            }
+        }
+        warm_linker_ = std::move(linker);
+        warm_templates_.assign(templates.begin(), templates.end());
+        warm_manifest_.assign(text->text());
+        {
+            const std::scoped_lock lock { mutex_ };
+            warm_hits_ = restored;
+        }
+        if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+            std::cerr << "fsim-profile: static-kernel-codegen restored=" << restored
+                      << " of=" << templates.size() << '\n'
+                      << "fsim-profile: static-kernel-codegen linked-without-generator="
+                      << restored << " objects=" << manifest->objects.size() << '\n';
+        }
+        return entries;
+    }
+
     [[nodiscard]] bool loaded() const
     {
         const std::scoped_lock lock { mutex_ };
@@ -146,6 +307,10 @@ private:
                 throw std::runtime_error {
                     "the native code generator did not start" };
             }
+            if (!warm_templates_.empty()) {
+                // Its compilations keep the manifest current.
+                generator_->adopt_warm_manifest(warm_templates_, warm_manifest_);
+            }
         }
         return *generator_;
     }
@@ -157,6 +322,13 @@ private:
     mutable std::mutex compile_mutex_;
     mutable std::mutex mutex_;
     std::unique_ptr<StaticKernelCodegen> generator_;
+    /// The code linked from the warm manifest (warm_available), the
+    /// templates of the kernel's `available` answered without the
+    /// generator, and the manifest (empty when there was none).
+    std::unique_ptr<CachedObjectLinker> warm_linker_;
+    std::vector<StaticKernelTemplate> warm_templates_;
+    std::string warm_manifest_;
+    std::uint64_t warm_hits_ { };
 };
 
 thread_local std::size_t ahead_of_time_scopes { };

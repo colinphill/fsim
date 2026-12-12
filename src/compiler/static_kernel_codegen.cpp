@@ -13,6 +13,7 @@
 #include "fsim/support/native_filesystem.hpp"
 
 #include "../runtime/simir_static_kernel_native.hpp"
+#include "static_kernel_warm_manifest.hpp"
 #include "fsim/runtime/systemverilog_scalar.hpp"
 
 #include <llvm/ExecutionEngine/ObjectCache.h>
@@ -55,6 +56,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <thread>
 #include <span>
@@ -23492,6 +23494,7 @@ public:
         if (!options.cache_root.empty()) {
             cache_.emplace(options.cache_root);
         }
+        warm_key_ = std::move(options.warm_manifest_key);
         identity_ = codegen_identity();
         identity_hash_ = llvm::xxh3_128bits(llvm::ArrayRef {
             reinterpret_cast<const std::uint8_t*>(identity_.data()), identity_.size() });
@@ -23611,6 +23614,18 @@ public:
             entries[index] = find(keys[index], templates[index]);
             restored += entries[index] != nullptr ? 1U : 0U;
         }
+        if (!warm_key_.empty()) {
+            // What a later run links without this generator.
+            note_warm_templates(templates, std::move(keys));
+            if (warm_stored_.empty()) {
+                std::error_code error;
+                if (const auto stored = cache_->load_payload(warm_key_, error)) {
+                    warm_stored_ = stored->text();
+                }
+            }
+            warm_dirty_ = true;
+            flush_warm_manifest();
+        }
         write_perf_map(templates, entries);
         if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
             // The templates whose code was built ahead of time.
@@ -23654,6 +23669,156 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers, const std::size_t jobs)
     {
+        auto entries = compile_batch(templates, helpers, jobs);
+        flush_warm_manifest();
+        return entries;
+    }
+
+    void adopt_warm_manifest(std::span<const StaticKernelTemplate> templates,
+        const std::string_view text) override
+    {
+        if (warm_key_.empty() || !cache_) {
+            return;
+        }
+        // The templates' keys are not computed here (hashing every template
+        // costs a first run tens of milliseconds): a template with code has
+        // its key in its symbol, and the others' are learnt as they compile
+        // (learn_warm_keys).
+        std::vector<std::string> keys(templates.size());
+        // The records the manifest names are this run's code (the loader
+        // linked them): later compilations list them again.
+        if (const auto manifest = warm_manifest::read(text);
+            manifest && manifest->entries.size() == keys.size()) {
+            const auto prefix = symbol_name({ });
+            for (std::size_t index = 0U; index < keys.size(); ++index) {
+                const auto& entry = manifest->entries[index];
+                if (entry.object && entry.symbol.starts_with(prefix)
+                    && entry.symbol.size() > prefix.size()) {
+                    keys[index] = entry.symbol.substr(prefix.size());
+                    records_.try_emplace(keys[index],
+                        Record { manifest->objects[*entry.object], entry.resume_points });
+                }
+            }
+        }
+        note_warm_templates(templates, std::move(keys));
+        warm_stored_ = text;
+    }
+
+    /// The templates of the kernel's `available` (StaticKernelCodegenOptions
+    /// ::warm_manifest_key), in order, with the automata they call.
+    void note_warm_templates(std::span<const StaticKernelTemplate> templates,
+        std::vector<std::string> keys)
+    {
+        warm_checks_.clear();
+        warm_automata_.clear();
+        std::unordered_set<std::string> automata;
+        for (const auto& code : templates) {
+            warm_checks_.push_back(warm_manifest::check(code));
+            for (const auto& inst : code.body->code) {
+                if (inst.op != detail::KOp::sva_tick || inst.sub != 0U || inst.z == 0U) {
+                    continue;
+                }
+                auto symbol = sva_automaton_symbol(code.body->sva_plans.at(inst.z - 1U));
+                if (automata.insert(symbol).second) {
+                    warm_automata_.push_back(std::move(symbol));
+                }
+            }
+        }
+        warm_keys_ = std::move(keys);
+        warm_set_.clear();
+        warm_identities_.clear();
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            if (!warm_keys_[index].empty()) {
+                warm_set_.insert(warm_keys_[index]);
+            } else {
+                warm_identities_.try_emplace(warm_identity(templates[index]), index);
+            }
+        }
+    }
+
+    /// What makes a compiled template the kernel's warm template of the same
+    /// identity: its body and code options.
+    using WarmIdentity = std::tuple<const void*, const void*, unsigned>;
+    [[nodiscard]] static WarmIdentity warm_identity(const StaticKernelTemplate& code)
+    {
+        return { code.body, code.resume_points,
+            static_cast<unsigned>(code.tier) | (code.vhdl ? 0x100U : 0U)
+                | (code.two_state ? 0x200U : 0U) | (code.observer_hooks ? 0x400U : 0U) };
+    }
+
+    /// The keys of warm templates without one, from a batch's keys.
+    void learn_warm_keys(std::span<const StaticKernelTemplate> templates,
+        const std::vector<std::string>& keys)
+    {
+        if (warm_identities_.empty()) {
+            return;
+        }
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto found = warm_identities_.find(warm_identity(templates[index]));
+            if (found == warm_identities_.end()) {
+                continue;
+            }
+            warm_keys_[found->second] = keys[index];
+            warm_set_.insert(keys[index]);
+            warm_identities_.erase(found);
+        }
+    }
+
+    /// Stores the warm manifest when the code of its templates changed.
+    void flush_warm_manifest()
+    {
+        if (!warm_dirty_ || !cache_) {
+            return;
+        }
+        warm_dirty_ = false;
+        warm_manifest::Manifest manifest;
+        std::unordered_map<std::string_view, std::uint32_t> objects;
+        manifest.entries.resize(warm_keys_.size());
+        for (std::size_t index = 0U; index < warm_keys_.size(); ++index) {
+            auto& entry = manifest.entries[index];
+            entry.check = warm_checks_[index];
+            if (warm_keys_[index].empty()) {
+                continue;
+            }
+            const auto record = records_.find(warm_keys_[index]);
+            if (record == records_.end()) {
+                continue;
+            }
+            const auto [object, added] = objects.try_emplace(record->second.object,
+                static_cast<std::uint32_t>(manifest.objects.size()));
+            if (added) {
+                manifest.objects.push_back(record->second.object);
+            }
+            entry.object = object->second;
+            entry.symbol = symbol_name(warm_keys_[index]);
+            entry.resume_points = record->second.resume_points;
+        }
+        for (const auto& symbol : warm_automata_) {
+            manifest.automata.emplace_back(sva_object_key(symbol), symbol);
+        }
+        auto text = warm_manifest::write(manifest);
+        if (text == warm_stored_) {
+            return;
+        }
+        std::error_code error;
+        if (cache_->store(warm_key_, std::as_bytes(std::span { text.data(), text.size() }),
+                error)) {
+            warm_stored_ = std::move(text);
+        }
+    }
+
+    [[nodiscard]] std::string sva_object_key(const std::string& symbol) const
+    {
+        CacheKeyBuilder key;
+        key.add("codegen", identity_);
+        key.add("sva-automaton", symbol);
+        return key.finish();
+    }
+
+    std::vector<StaticKernelNativeEntry> compile_batch(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers, const std::size_t jobs)
+    {
         const auto started = std::chrono::steady_clock::now();
         std::vector<StaticKernelNativeEntry> entries(templates.size(), nullptr);
         std::vector<std::string> keys;
@@ -23664,9 +23829,15 @@ public:
             keys.push_back(template_key(templates[index]));
             entries[index] = find(keys.back(), templates[index]);
         }
+        learn_warm_keys(templates, keys);
         if (ahead_of_time_ && index_key_.empty()) {
             // A later run asks for this same set first (available).
             index_key_ = index_key(keys);
+            if (!warm_key_.empty()) {
+                // And links its code without the generator.
+                note_warm_templates(templates, keys);
+                warm_dirty_ = true;
+            }
         }
         std::size_t instructions = 0U;
         std::array<double, 3> tier_ms { };
@@ -23774,10 +23945,7 @@ private:
         auto& jit = *hot_jit_;
         define_helpers(jit, helpers);
         const auto object_key = [&](const std::string& symbol) {
-            CacheKeyBuilder key;
-            key.add("codegen", identity_);
-            key.add("sva-automaton", symbol);
-            return key.finish();
+            return sva_object_key(symbol);
         };
         std::vector<std::size_t> build;
         std::size_t loaded = 0U;
@@ -23943,137 +24111,20 @@ private:
             return;
         }
         llvm::orc::SymbolMap symbols;
-        const auto add = [&](const char* name, auto* function) {
-            symbols[jit.mangleAndIntern(name)] = llvm::orc::ExecutorSymbolDef(
-                llvm::orc::ExecutorAddr::fromPtr(
-                    reinterpret_cast<void*>(function)),
-                llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+        // The names and addresses are the runtime's
+        // (enumerate_static_kernel_imports): a cached object linked without
+        // this generator resolves the same ones.
+        const auto add = [](void* const context, const char* const name,
+                             const void* const address) {
+            auto& state = *static_cast<std::pair<llvm::orc::SymbolMap*,
+                llvm::orc::LLJIT*>*>(context);
+            (*state.first)[state.second->mangleAndIntern(name)]
+                = llvm::orc::ExecutorSymbolDef(
+                    llvm::orc::ExecutorAddr::fromPtr(address),
+                    llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
         };
-        for (std::size_t op = 0U; op < helpers.evaluate_ops.size(); ++op) {
-            const auto kind = static_cast<detail::KOp>(op);
-            if (helpers.evaluate_ops[op] != nullptr) {
-                add(instruction_helper_name("fsim_sk_evaluate_", kind).c_str(),
-                    helpers.evaluate_ops[op]);
-            }
-            if (helpers.effect_ops[op] != nullptr) {
-                add(instruction_helper_name("fsim_sk_effect_", kind).c_str(),
-                    helpers.effect_ops[op]);
-            }
-            if (helpers.wide_ops[op] != nullptr) {
-                add(instruction_helper_name("fsim_sk_wide_", kind).c_str(),
-                    helpers.wide_ops[op]);
-            }
-        }
-        add("fsim_sk_notify", helpers.notify);
-        add("fsim_sk_notify_field", helpers.notify_field);
-        add("fsim_sk_fail", helpers.fail);
-        add("fsim_sk_member_due", helpers.member_due);
-        add("fsim_sk_variable_store", helpers.variable_store);
-        add("fsim_sk_flush_writes", helpers.flush_writes);
-        add("fsim_sk_container_publish", helpers.container_publish);
-        add("fsim_sk_net_delay", helpers.net_delay);
-        add("fsim_sk_vital_delay", helpers.vital_delay);
-        add("fsim_sk_vital_check", helpers.vital_check);
-        add("fsim_sk_vital_memory", helpers.vital_memory);
-        add("fsim_sk_host_attribute", helpers.host_attribute);
-        add("fsim_sk_shaped", helpers.shaped);
-        add("fsim_sk_shaped_create", helpers.shaped_create);
-        add("fsim_sk_shaped_copy", helpers.shaped_copy);
-        add("fsim_sk_program_call", helpers.program_call);
-        add("fsim_sk_program_finish", helpers.program_finish);
-        add("fsim_sk_program_prepare", helpers.program_prepare);
-        add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
-        add("fsim_sk_sva_tick", helpers.sva_tick);
-        add("fsim_sk_sva_ensure", helpers.sva_ensure);
-        add("fsim_sk_sva_grow", helpers.sva_grow);
-        add("fsim_sk_sva_post", helpers.sva_post);
-        add("fsim_sk_sva_filter", helpers.sva_filter);
-        add("fsim_sk_sva_check", helpers.sva_check);
-        add("fsim_sk_sva_verify", helpers.sva_verify);
-        add("fsim_sk_sva_bind", helpers.sva_bind);
-        add("fsim_sk_sva_verify_outcome", helpers.sva_verify_outcome);
-        add("fsim_sk_sva_report_grow", helpers.sva_report_grow);
-        add("fsim_sk_dyn_grow", helpers.dyn_grow);
-        add("fsim_sk_dyn_reshape", helpers.dyn_reshape);
-        add("fsim_sk_dyn_warn", helpers.dyn_warn);
-        add("fsim_sk_str_reserve", helpers.str_reserve);
-        add("fsim_sk_str_nba", helpers.str_nba);
-        add("fsim_sk_string_object_load", helpers.string_object_load);
-        add("fsim_sk_string_object_store", helpers.string_object_store);
-        add("fsim_sk_plusarg", helpers.plusarg);
-        add("fsim_sk_dyn_text_reserve", helpers.dyn_text_reserve);
-        add("fsim_sk_dyn_scratch", helpers.dyn_scratch);
-        add("fsim_sk_dyn_stream_wide", helpers.dyn_stream_wide);
-        add("fsim_sk_scalar_fail", helpers.scalar_fail);
-        add("fsim_sk_coverage_record", helpers.coverage_record);
-        add("fsim_sk_str_format", helpers.str_format);
-        add("fsim_sk_str_radix", helpers.str_radix);
-        add("fsim_sk_str_method", helpers.str_method);
-        // E2 K2: one helper per file operation, and the computed report.
-        for (std::size_t op = 0U; op < helpers.file_ops.size(); ++op) {
-            if (helpers.file_ops[op] != nullptr) {
-                add((std::string { "fsim_sk_file_" } + detail::file_op_names[op]).c_str(),
-                    helpers.file_ops[op]);
-            }
-        }
-        add("fsim_sk_string_report", helpers.string_report);
-        add("fsim_sk_report", helpers.report);
-        add("fegetround", static_cast<int (*)()>(&::fegetround));
-        // The math library (KOp::scalar; the reference's std:: calls, and
-        // the library forms of rounding and remainder).
-        using Unary = double (*)(double);
-        using Binary = double (*)(double, double);
-        add("log", static_cast<Unary>(&::log));
-        add("log10", static_cast<Unary>(&::log10));
-        add("exp", static_cast<Unary>(&::exp));
-        add("sqrt", static_cast<Unary>(&::sqrt));
-        add("pow", static_cast<Binary>(&::pow));
-        add("floor", static_cast<Unary>(&::floor));
-        add("ceil", static_cast<Unary>(&::ceil));
-        add("round", static_cast<Unary>(&::round));
-        add("trunc", static_cast<Unary>(&::trunc));
-        add("fmod", static_cast<Binary>(&::fmod));
-        add("sin", static_cast<Unary>(&::sin));
-        add("cos", static_cast<Unary>(&::cos));
-        add("tan", static_cast<Unary>(&::tan));
-        add("asin", static_cast<Unary>(&::asin));
-        add("acos", static_cast<Unary>(&::acos));
-        add("atan", static_cast<Unary>(&::atan));
-        add("atan2", static_cast<Binary>(&::atan2));
-        add("hypot", static_cast<Binary>(&::hypot));
-        add("sinh", static_cast<Unary>(&::sinh));
-        add("cosh", static_cast<Unary>(&::cosh));
-        add("tanh", static_cast<Unary>(&::tanh));
-        add("asinh", static_cast<Unary>(&::asinh));
-        add("acosh", static_cast<Unary>(&::acosh));
-        add("atanh", static_cast<Unary>(&::atanh));
-        // llvm.memcpy of a run-time length (KOp::str).
-        add("memcpy", static_cast<void* (*)(void*, const void*, std::size_t)>(&std::memcpy));
-#if defined(__MINGW32__)
-        add("___chkstk_ms", &___chkstk_ms);
-#endif
-        for (std::size_t kind = 0U; kind < helpers.generic_ops.size(); ++kind) {
-            if (helpers.generic_ops[kind] != nullptr) {
-                add(("fsim_sk_generic_" + std::to_string(kind)).c_str(),
-                    helpers.generic_ops[kind]);
-            }
-            if (helpers.step_ops[kind] != nullptr) {
-                add(("fsim_sk_step_" + std::to_string(kind)).c_str(),
-                    helpers.step_ops[kind]);
-            }
-            if (helpers.thread_step_ops[kind] != nullptr) {
-                add(("fsim_sk_thread_step_" + std::to_string(kind)).c_str(),
-                    helpers.thread_step_ops[kind]);
-            }
-            if (helpers.hosted_step_ops[kind] != nullptr) {
-                add(("fsim_sk_hosted_step_" + std::to_string(kind)).c_str(),
-                    helpers.hosted_step_ops[kind]);
-            }
-            if (helpers.boundary_ops[kind] != nullptr) {
-                add(("fsim_sk_boundary_" + std::to_string(kind)).c_str(),
-                    helpers.boundary_ops[kind]);
-            }
-        }
+        std::pair<llvm::orc::SymbolMap*, llvm::orc::LLJIT*> state { &symbols, &jit };
+        runtime::simir::enumerate_static_kernel_imports(helpers, add, &state);
         if (auto error = jit.getMainJITDylib().define(
                 llvm::orc::absoluteSymbols(std::move(symbols)))) {
             throw std::runtime_error(error_text(std::move(error)));
@@ -24854,6 +24905,10 @@ private:
             if (ahead_of_time_) {
                 index_.push_back({ keys[index], object, resume_points });
             }
+            if (warm_set_.contains(keys[index])) {
+                warm_dirty_ = true;
+            }
+            records_.insert_or_assign(keys[index], Record { object, resume_points });
         }
         if (!ahead_of_time_ && !marker_stored_) {
             // Tells a later run there is code to restore
@@ -25010,6 +25065,18 @@ private:
     /// The plans' automata compiled or loaded (ensure_sva), by symbol.
     std::unordered_map<std::string, std::uint64_t> sva_known_;
     std::unordered_map<std::string, Record> records_;
+    /// The warm manifest (StaticKernelCodegenOptions::warm_manifest_key):
+    /// the templates of `available`, their checks and automata, and the
+    /// manifest text stored last.
+    std::string warm_key_;
+    std::vector<std::string> warm_keys_;
+    std::unordered_set<std::string> warm_set_;
+    /// Warm templates whose key is not known yet (learn_warm_keys).
+    std::map<std::tuple<const void*, const void*, unsigned>, std::size_t> warm_identities_;
+    std::vector<std::string> warm_checks_;
+    std::vector<std::string> warm_automata_;
+    std::string warm_stored_;
+    bool warm_dirty_ { };
     /// The index of an ahead-of-time build for this kernel was found.
     bool image_ { };
     std::atomic<std::uint64_t> cache_hits_ { };

@@ -24,6 +24,11 @@ struct StaticKernelCodegenOptions {
     /// Threads a batch of templates compiles on (0: one per hardware
     /// thread).
     std::uint32_t jobs { 1U };
+    /// The cache key of the kernel's canonical templates (the "native"
+    /// plan slot; empty: none). Code restored for them is listed under a
+    /// key made from it (the warm manifest), so a later run links that code
+    /// without loading the generator.
+    std::string warm_manifest_key;
 };
 
 /// LLVM native code generator for engine v4 static kernel templates. The

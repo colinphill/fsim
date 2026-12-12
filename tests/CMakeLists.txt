@@ -1621,6 +1621,25 @@ target_include_directories(
 target_link_libraries(fsim_cache_tests PRIVATE fsim_object_cache)
 add_test(NAME fsim.cache COMMAND fsim_cache_tests)
 
+# The static-kernel cached-object linker (Q-C2-7), on x86-64 hosts: ELF and
+# COFF objects both link and run on either.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND FSIM_WITH_LLVM)
+  add_executable(
+    fsim_cached_object_linker_tests
+    compiler/cached_object_linker_test.cpp
+    "${PROJECT_SOURCE_DIR}/src/compiler/cached_object_linker.cpp"
+  )
+  fsim_configure_test(fsim_cached_object_linker_tests)
+  target_include_directories(
+    fsim_cached_object_linker_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/compiler"
+  )
+  fsim_register_simple_test(
+    fsim.cached-object-linker
+    fsim_cached_object_linker_tests
+    "fast;cache;static-kernel;positive;negative"
+  )
+endif()
+
 add_executable(
   fsim_cache_wire_fixture_tests
   compiler/cache_wire_fixture_test.cpp

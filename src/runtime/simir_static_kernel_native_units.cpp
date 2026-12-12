@@ -9,7 +9,11 @@
 #include "fsim/runtime/string_methods.hpp"
 #include "fsim/support/parallel_for.hpp"
 
+#include <cfenv>
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <string>
 #include <algorithm>
 #include <atomic>
 #include <new>
@@ -4650,6 +4654,150 @@ void Interpreter::Impl::StaticKernel::build_partitions(
         }
         slot.silent = silent;
     }
+}
+
+} // namespace fsim::runtime::simir
+
+#if defined(__MINGW32__)
+extern "C" void ___chkstk_ms();
+#endif
+
+namespace fsim::runtime::simir {
+
+void enumerate_static_kernel_imports(const StaticKernelNativeHelpers& helpers,
+    void (*const add_import)(void* context, const char* name, const void* address),
+    void* const context)
+{
+    const auto add = [&](const char* const name, auto* const function) {
+        add_import(context, name, reinterpret_cast<const void*>(function));
+    };
+    const auto helper_name = [](const char* const prefix, const std::size_t op) {
+        return prefix + std::to_string(op);
+    };
+        for (std::size_t op = 0U; op < helpers.evaluate_ops.size(); ++op) {
+            if (helpers.evaluate_ops[op] != nullptr) {
+                add(helper_name("fsim_sk_evaluate_", op).c_str(),
+                    helpers.evaluate_ops[op]);
+            }
+            if (helpers.effect_ops[op] != nullptr) {
+                add(helper_name("fsim_sk_effect_", op).c_str(),
+                    helpers.effect_ops[op]);
+            }
+            if (helpers.wide_ops[op] != nullptr) {
+                add(helper_name("fsim_sk_wide_", op).c_str(),
+                    helpers.wide_ops[op]);
+            }
+        }
+        add("fsim_sk_notify", helpers.notify);
+        add("fsim_sk_notify_field", helpers.notify_field);
+        add("fsim_sk_fail", helpers.fail);
+        add("fsim_sk_member_due", helpers.member_due);
+        add("fsim_sk_variable_store", helpers.variable_store);
+        add("fsim_sk_flush_writes", helpers.flush_writes);
+        add("fsim_sk_container_publish", helpers.container_publish);
+        add("fsim_sk_net_delay", helpers.net_delay);
+        add("fsim_sk_vital_delay", helpers.vital_delay);
+        add("fsim_sk_vital_check", helpers.vital_check);
+        add("fsim_sk_vital_memory", helpers.vital_memory);
+        add("fsim_sk_host_attribute", helpers.host_attribute);
+        add("fsim_sk_shaped", helpers.shaped);
+        add("fsim_sk_shaped_create", helpers.shaped_create);
+        add("fsim_sk_shaped_copy", helpers.shaped_copy);
+        add("fsim_sk_program_call", helpers.program_call);
+        add("fsim_sk_program_finish", helpers.program_finish);
+        add("fsim_sk_program_prepare", helpers.program_prepare);
+        add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
+        add("fsim_sk_sva_tick", helpers.sva_tick);
+        add("fsim_sk_sva_ensure", helpers.sva_ensure);
+        add("fsim_sk_sva_grow", helpers.sva_grow);
+        add("fsim_sk_sva_post", helpers.sva_post);
+        add("fsim_sk_sva_filter", helpers.sva_filter);
+        add("fsim_sk_sva_check", helpers.sva_check);
+        add("fsim_sk_sva_verify", helpers.sva_verify);
+        add("fsim_sk_sva_bind", helpers.sva_bind);
+        add("fsim_sk_sva_verify_outcome", helpers.sva_verify_outcome);
+        add("fsim_sk_sva_report_grow", helpers.sva_report_grow);
+        add("fsim_sk_dyn_grow", helpers.dyn_grow);
+        add("fsim_sk_dyn_reshape", helpers.dyn_reshape);
+        add("fsim_sk_dyn_warn", helpers.dyn_warn);
+        add("fsim_sk_str_reserve", helpers.str_reserve);
+        add("fsim_sk_str_nba", helpers.str_nba);
+        add("fsim_sk_string_object_load", helpers.string_object_load);
+        add("fsim_sk_string_object_store", helpers.string_object_store);
+        add("fsim_sk_plusarg", helpers.plusarg);
+        add("fsim_sk_dyn_text_reserve", helpers.dyn_text_reserve);
+        add("fsim_sk_dyn_scratch", helpers.dyn_scratch);
+        add("fsim_sk_dyn_stream_wide", helpers.dyn_stream_wide);
+        add("fsim_sk_scalar_fail", helpers.scalar_fail);
+        add("fsim_sk_coverage_record", helpers.coverage_record);
+        add("fsim_sk_str_format", helpers.str_format);
+        add("fsim_sk_str_radix", helpers.str_radix);
+        add("fsim_sk_str_method", helpers.str_method);
+        // E2 K2: one helper per file operation, and the computed report.
+        for (std::size_t op = 0U; op < helpers.file_ops.size(); ++op) {
+            if (helpers.file_ops[op] != nullptr) {
+                add((std::string { "fsim_sk_file_" } + static_kernel_detail::file_op_names[op]).c_str(),
+                    helpers.file_ops[op]);
+            }
+        }
+        add("fsim_sk_string_report", helpers.string_report);
+        add("fsim_sk_report", helpers.report);
+        add("fegetround", static_cast<int (*)()>(&::fegetround));
+        // The math library (KOp::scalar; the reference's std:: calls, and
+        // the library forms of rounding and remainder).
+        using Unary = double (*)(double);
+        using Binary = double (*)(double, double);
+        add("log", static_cast<Unary>(&::log));
+        add("log10", static_cast<Unary>(&::log10));
+        add("exp", static_cast<Unary>(&::exp));
+        add("sqrt", static_cast<Unary>(&::sqrt));
+        add("pow", static_cast<Binary>(&::pow));
+        add("floor", static_cast<Unary>(&::floor));
+        add("ceil", static_cast<Unary>(&::ceil));
+        add("round", static_cast<Unary>(&::round));
+        add("trunc", static_cast<Unary>(&::trunc));
+        add("fmod", static_cast<Binary>(&::fmod));
+        add("sin", static_cast<Unary>(&::sin));
+        add("cos", static_cast<Unary>(&::cos));
+        add("tan", static_cast<Unary>(&::tan));
+        add("asin", static_cast<Unary>(&::asin));
+        add("acos", static_cast<Unary>(&::acos));
+        add("atan", static_cast<Unary>(&::atan));
+        add("atan2", static_cast<Binary>(&::atan2));
+        add("hypot", static_cast<Binary>(&::hypot));
+        add("sinh", static_cast<Unary>(&::sinh));
+        add("cosh", static_cast<Unary>(&::cosh));
+        add("tanh", static_cast<Unary>(&::tanh));
+        add("asinh", static_cast<Unary>(&::asinh));
+        add("acosh", static_cast<Unary>(&::acosh));
+        add("atanh", static_cast<Unary>(&::atanh));
+        // llvm.memcpy of a run-time length (KOp::str).
+        add("memcpy", static_cast<void* (*)(void*, const void*, std::size_t)>(&std::memcpy));
+#if defined(__MINGW32__)
+        add("___chkstk_ms", &___chkstk_ms);
+#endif
+        for (std::size_t kind = 0U; kind < helpers.generic_ops.size(); ++kind) {
+            if (helpers.generic_ops[kind] != nullptr) {
+                add(("fsim_sk_generic_" + std::to_string(kind)).c_str(),
+                    helpers.generic_ops[kind]);
+            }
+            if (helpers.step_ops[kind] != nullptr) {
+                add(("fsim_sk_step_" + std::to_string(kind)).c_str(),
+                    helpers.step_ops[kind]);
+            }
+            if (helpers.thread_step_ops[kind] != nullptr) {
+                add(("fsim_sk_thread_step_" + std::to_string(kind)).c_str(),
+                    helpers.thread_step_ops[kind]);
+            }
+            if (helpers.hosted_step_ops[kind] != nullptr) {
+                add(("fsim_sk_hosted_step_" + std::to_string(kind)).c_str(),
+                    helpers.hosted_step_ops[kind]);
+            }
+            if (helpers.boundary_ops[kind] != nullptr) {
+                add(("fsim_sk_boundary_" + std::to_string(kind)).c_str(),
+                    helpers.boundary_ops[kind]);
+            }
+        }
 }
 
 } // namespace fsim::runtime::simir

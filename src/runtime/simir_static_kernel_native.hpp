@@ -991,6 +991,15 @@ struct StaticKernelCodegenCacheStatistics {
     std::uint64_t discarded_entries { };
 };
 
+/// Every symbol generated static-kernel code may import, with its address in
+/// this process: the runtime helpers `helpers` holds (by their `fsim_sk_`
+/// names), the math library, memcpy and fegetround (and ___chkstk_ms under
+/// MinGW). The code generator defines them for its linker; cached objects
+/// linked without the generator resolve the same names.
+void enumerate_static_kernel_imports(const StaticKernelNativeHelpers& helpers,
+    void (*add)(void* context, const char* name, const void* address),
+    void* context);
+
 class StaticKernelCodegen {
 public:
     virtual ~StaticKernelCodegen() = default;
@@ -1024,6 +1033,14 @@ public:
     /// Ahead-of-time build (elaborate --aot): every template, including
     /// lazy and full-code templates, is compiled now and kept for later
     /// runs (available).
+    /// The templates of an `available` answered without this generator
+    /// from `manifest` (the warm manifest it stored): later compilations
+    /// keep the manifest current for them.
+    virtual void adopt_warm_manifest(
+        std::span<const StaticKernelTemplate> /*templates*/,
+        std::string_view /*manifest*/)
+    {
+    }
     [[nodiscard]] virtual bool ahead_of_time() const noexcept
     {
         return false;

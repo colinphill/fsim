@@ -571,6 +571,7 @@ include/fsim/support/expression_marker.hpp
 include/fsim/support/gate_driver.hpp
 include/fsim/support/generated_object_origin.hpp
 include/fsim/support/glob_match.hpp
+include/fsim/support/host_cpu.hpp
 include/fsim/support/identity128.hpp
 include/fsim/support/index_distance.hpp
 include/fsim/support/native_filesystem.hpp
@@ -940,9 +941,12 @@ src/cli/driver.cpp
 src/cocotb/Makefile.fsim
 src/cocotb/fsim_cocotb/__init__.py
 src/cocotb/fsim_cocotb/runner.py
+src/compiler/cached_object_linker.cpp
+src/compiler/cached_object_linker.hpp
 src/compiler/object_cache.cpp
 src/compiler/static_kernel_codegen.cpp
 src/compiler/static_kernel_codegen_loader.cpp
+src/compiler/static_kernel_warm_manifest.hpp
 src/diagnostic/artifact_identity.cpp
 src/diagnostic/artifact_identity.hpp
 src/diagnostic/diagnostic.cpp
@@ -1466,6 +1470,7 @@ src/semantic/vhdl_standard_declaration.cpp
 src/support/allocation_hooks.cpp
 src/support/allocation_hooks.def
 src/support/environment.cpp
+src/support/host_cpu.cpp
 src/support/parallel_jobs.cpp
 src/support/payload_checksum.cpp
 src/support/sha256.cpp
@@ -1801,6 +1806,7 @@ tests/cmake/RunUvmSaveRestartCase.cmake
 tests/cmake/release_assertion_witness.cpp
 tests/compiler/cache_test.cpp
 tests/compiler/cache_wire_fixture_test.cpp
+tests/compiler/cached_object_linker_test.cpp
 tests/elaboration/coverage_exclusion_persistence_test.cpp
 tests/elaboration/coverage_external_exclusions_test.cpp
 tests/elaboration/coverage_instance_identity_test.cpp
