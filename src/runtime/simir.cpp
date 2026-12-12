@@ -1000,6 +1000,10 @@ bool operation_list_detail::ShareAccess::set_debug_scopes(
     return true;
 }
 
+namespace {
+bool signal_remap_operation(const Operation& operation);
+} // namespace
+
 template<typename SignalRecord>
 bool operation_list_detail::ShareAccess::share_impl(
     const OperationList& representative, OperationList& candidate,
@@ -1375,6 +1379,35 @@ bool operation_list_detail::ShareAccess::share_impl(
         }
     }
 
+    // A signal operation that differs only by a renamed signal stays
+    // pending, made from the shared body on first read (C4 SV elaborate:
+    // copying them cost rs_thru_tb ~90 ms, and the snapshot stores them as
+    // a binding record anyway). Only over a body with no overrides of its
+    // own: the record renames the body's operations.
+    std::shared_ptr<OperationList::PendingBinding> pending_binding;
+    if (!operation_overrides.empty() && representative.storage_
+        && !representative.pending_binding_
+        && representative.operation_overrides().empty()) {
+        std::vector<InstructionIndex> positions;
+        std::erase_if(operation_overrides,
+            [&](const OperationList::OperationOverride& override) {
+                if (!signal_remap_operation(override.operation)) {
+                    return false;
+                }
+                positions.push_back(override.instruction);
+                return true;
+            });
+        if (!positions.empty()) {
+            pending_binding = std::make_shared<OperationList::PendingBinding>();
+            for (const auto& [canonical_signal, instance_signal] : assigned) {
+                if (canonical_signal != instance_signal) {
+                    pending_binding->remap.emplace_back(
+                        canonical_signal, instance_signal);
+                }
+            }
+            pending_binding->positions = std::move(positions);
+        }
+    }
     std::shared_ptr<OperationList::OperationOverrideList>
         shared_operation_overrides;
     if (!operation_overrides.empty()) {
@@ -1390,7 +1423,7 @@ bool operation_list_detail::ShareAccess::share_impl(
             = std::move(*candidate.storage_);
     }
     candidate.storage_ = representative.storage_;
-    candidate.pending_binding_.reset();
+    candidate.pending_binding_ = std::move(pending_binding);
     candidate.debug_overrides_ = std::move(debug_overrides);
     candidate.assert_overrides_ = std::move(assert_overrides);
     candidate.container_object_overrides_
@@ -1405,6 +1438,10 @@ bool operation_list_detail::ShareAccess::share_impl(
     for (const auto& override : candidate.operation_overrides()) {
         candidate.operation_override_filter_
             |= UINT64_C(1) << (override.instruction & 63U);
+    }
+    for (const auto position : candidate.pending_positions()) {
+        candidate.operation_override_filter_
+            |= UINT64_C(1) << (position & 63U);
     }
     candidate.advance_access_revision();
     if (assigned_signals != nullptr) {
@@ -1441,6 +1478,20 @@ bool operation_list_detail::ShareAccess::binding_record(
     const auto indices = instance_override_indices(operations);
     if (indices.empty() || !operations.storage_) {
         unexplained = indices;
+        return true;
+    }
+    if (operations.pending_binding_) {
+        // Sharing (or loading) already found the remap; the signal
+        // operations it renames are the pending positions. (A list with a
+        // pending record holds operation overrides only where the body's
+        // operation is not a signal one: replace() settles the record.)
+        remap = operations.pending_binding_->remap;
+        const auto& body = *operations.storage_;
+        for (const auto index : indices) {
+            if (!signal_remap_operation(body[index])) {
+                unexplained.push_back(index);
+            }
+        }
         return true;
     }
     // The body alone, and the instance spelled out; share_impl compares
