@@ -184,6 +184,10 @@ struct CachedBodyGroup {
     // secondary units; sorted. The store keeps an entry valid while each
     // has the content it was filled with. Not part of the group's encoding.
     std::vector<std::string> validity_units;
+    // The key the store keeps it under: its own key's text and the context
+    // its lowering read (Lowerer::body_cache_context). Not part of the
+    // group's encoding.
+    std::string store_key;
     std::vector<CachedBodyRequest> requests;
     std::vector<CachedBodyReference> references;
     // Programs in publication order; each design id replaced by its

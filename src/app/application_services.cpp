@@ -15,6 +15,29 @@
 namespace fsim::app {
 using namespace application_detail;
 
+namespace {
+
+// A design file a run loaded that changed before its VHDL HIR was read
+// (DesignArtifactChanged, Q-C4-9) is reported as FSIM-WS-006, not as an
+// unhandled command failure (audit F13).
+cli::Handler reporting_changed_design(cli::Handler handler) {
+  return [handler = std::move(handler)](
+             const cli::Invocation& invocation,
+             const project::Config& config,
+             diagnostic::Engine& diagnostics,
+             std::ostream& output,
+             std::ostream& error) {
+    try {
+      return handler(invocation, config, diagnostics, output, error);
+    } catch (const DesignArtifactChanged& changed) {
+      diagnostics.error("FSIM-WS-006", changed.what());
+      return 1;
+    }
+  };
+}
+
+} // namespace
+
 cli::Services make_cli_services(std::istream& input) {
   cli::Handler tcl =
       [&input](
@@ -31,15 +54,16 @@ cli::Services make_cli_services(std::istream& input) {
             output,
             error);
       };
+  tcl = reporting_changed_design(std::move(tcl));
   cli::Services services {
       handle_check,
       handle_build,
-      handle_run,
+      reporting_changed_design(handle_run),
       tcl,
       std::move(tcl),
       handle_workspace_compile,
       handle_workspace_elaborate,
-      handle_workspace_simulate,
+      reporting_changed_design(handle_workspace_simulate),
       handle_workspace_systemc_compile,
       handle_workspace_systemc_link,
       handle_coverage_merge,
@@ -62,8 +86,8 @@ cli::Services make_cli_services() {
 
 cli::Services make_stdio_cli_services() {
   auto services = make_cli_services();
-  services.stdio_run = handle_run_stdio;
-  services.stdio_simulate = handle_workspace_simulate_stdio;
+  services.stdio_run = reporting_changed_design(handle_run_stdio);
+  services.stdio_simulate = reporting_changed_design(handle_workspace_simulate_stdio);
   return services;
 }
 

@@ -959,6 +959,66 @@ std::optional<std::string> Lowerer::body_cache_made_name(
     return hir_vhdl_support_storage_name("package", { }, declaration, found->name, made.part);
 }
 
+std::optional<std::string> Lowerer::body_cache_context(
+    detail::LoweredBodyCacheState& state, std::vector<std::string>& units) const
+{
+    const auto& spelling = state.hir_spelling();
+    // The context's own unit list (its text names units by their place in
+    // it, and ends with their keys).
+    std::vector<std::uint32_t> local;
+    const auto unit_index = [&](const std::uint32_t unit) {
+        const auto found = std::ranges::find(local, unit);
+        if (found != local.end()) {
+            return static_cast<std::uint32_t>(found - local.begin());
+        }
+        local.push_back(unit);
+        return static_cast<std::uint32_t>(local.size() - 1U);
+    };
+    std::string text;
+    const auto put_text = [&](const std::string_view value) {
+        put_word32(text, static_cast<std::uint32_t>(value.size()));
+        text.append(value);
+    };
+    put_word32(text, static_cast<std::uint32_t>(language_));
+    put_word32(text, static_cast<std::uint32_t>(vhdl_standard_));
+    put_word32(text, vhdl_wide_integer_ ? 1U : 0U);
+    put_word32(text, static_cast<std::uint32_t>(systemverilog_standard_));
+    put_word32(text, static_cast<std::uint32_t>(process_kind_));
+    put_word32(text, static_cast<std::uint32_t>(process_.scheduling_domain));
+    put_text(process_.name);
+    put_text(hierarchy_);
+    put_text(unit_callable_body_scope_);
+    for (const auto scope : { hir_process_scope_, hir_debug_root_scope_ }) {
+        if (!scope.valid()) {
+            text.push_back('\0');
+            continue;
+        }
+        const auto spelled = spelling.spell(scope);
+        if (!spelled) {
+            return std::nullopt;
+        }
+        text.push_back('\1');
+        put_word32(text, unit_index(spelled->unit));
+        put_word32(text, spelled->ordinal);
+    }
+    if (occurrence_) {
+        const auto chain = spell_occurrence(
+            state, design_.occurrences_, spelling, *occurrence_, unit_index);
+        if (!chain) {
+            return std::nullopt;
+        }
+        text.push_back('\1');
+        put_text(*chain);
+    } else {
+        text.push_back('\0');
+    }
+    for (const auto unit : local) {
+        units.push_back(spelling.unit_keys()[unit]);
+        put_text(spelling.unit_keys()[unit]);
+    }
+    return text;
+}
+
 void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     const BodyCacheRecording& recording, const HirSharedNesting& nesting)
 {
@@ -1044,6 +1104,15 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     if (group.keys.empty() || !group.keys.front().program) {
         return refuse("no program");
     }
+    // Kept under its key and the context its lowering read; the context's
+    // units (the caller's) are units it depends on, themselves alone (not
+    // what they reference: the program names those by its references).
+    std::vector<std::string> context_units;
+    const auto context = body_cache_context(state, context_units);
+    if (!context) {
+        return refuse("context without a spelling");
+    }
+    group.store_key = group.keys.front().key + '\x1d' + *context;
 
     // Its package object requests, and the objects they returned.
     std::map<std::pair<DesignIdKind, std::uint32_t>, std::uint32_t> requested;
@@ -1529,6 +1598,8 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
                 group.validity_units.push_back(spelling.unit_keys()[unit]);
             }
         }
+        group.validity_units.insert(
+            group.validity_units.end(), context_units.begin(), context_units.end());
         std::ranges::sort(group.validity_units);
         group.validity_units.erase(
             std::ranges::unique(group.validity_units).begin(), group.validity_units.end());
@@ -1553,7 +1624,12 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     if (!text) {
         return std::nullopt;
     }
-    auto group = store.find(*text);
+    std::vector<std::string> context_units;
+    const auto context = body_cache_context(state, context_units);
+    if (!context) {
+        return std::nullopt;
+    }
+    auto group = store.find(*text + '\x1d' + *context);
     if (!group) {
         return std::nullopt;
     }
@@ -1561,6 +1637,41 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         store.count(std::string { "missed " } + std::string { why });
         return std::nullopt;
     };
+    if (group->keys.empty() || group->keys.front().key != *text) {
+        return miss("entry of another key");
+    }
+    // The programs it holds besides its own are lowered here for the first
+    // time, as when it was filled: a key this elaboration lowered before
+    // makes a lowering find that program instead (audit F5).
+    for (std::size_t index = 1U; index < group->keys.size(); ++index) {
+        if (group->keys[index].program
+            && state.program_by_key.contains(group->keys[index].key)) {
+            return miss("program lowered before");
+        }
+    }
+    // An entry that decodes but names what it does not hold is refused
+    // before anything is made (audit F9).
+    const auto in_range = [&](const DesignIdKind kind, std::uint32_t& id) {
+        return kind == DesignIdKind::hir_declaration_plus_one
+            ? id >= 1U && id - 1U < group->references.size()
+            : id < group->references.size();
+    };
+    if (group->keys.empty() || !group->keys.front().program
+        || !rewrite(group->programs, group->records, in_range)) {
+        return miss("entry out of range");
+    }
+    for (const auto& entry : group->keys) {
+        if (entry.program && *entry.program >= group->programs.size()) {
+            return miss("entry out of range");
+        }
+    }
+    for (const auto& value : group->references) {
+        if ((value.kind == Reference::Kind::requested && value.index >= group->requests.size())
+            || (value.kind == Reference::Kind::group_program
+                && value.index >= group->programs.size())) {
+            return miss("entry out of range");
+        }
+    }
     const auto& spelling = state.hir_spelling();
     std::vector<std::uint32_t> units;
     units.reserve(group->units.size());

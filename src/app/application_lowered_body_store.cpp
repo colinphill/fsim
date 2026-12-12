@@ -5,44 +5,95 @@
 #include "application_elaborator.hpp"
 #include "application_workspace_store.hpp"
 #include "fsim/platform/dynamic_library.hpp"
-#include "fsim/support/sha256.hpp"
+#include "fsim/compiler/cache_support.hpp"
+#include "fsim/support/path.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <system_error>
+#include <random>
 #include <utility>
+#include <vector>
 
 namespace fsim::app {
 
 namespace {
 
-    constexpr std::string_view kMagic { "fsim lowered bodies v1\n" };
+    constexpr std::string_view kMagic { "fsim lowered bodies v2\n" };
 
     // The build that lowers: the elaborator, the elaborated-design model
     // and this layer (its codec), by file, size and time.
+    // The fsim build that lowered a cache's bodies: every fsim library in
+    // the directories of the libraries lowering runs in (path, size and
+    // modification time; audit F7). Empty when one cannot be read: the
+    // cache is then not used.
     [[nodiscard]] std::string build_identity()
     {
-        std::string identity;
-        const auto add = [&](const void* address) {
+        std::vector<std::filesystem::path> directories;
+        for (const auto* address : { reinterpret_cast<const void*>(elaborator().elaborate),
+                 reinterpret_cast<const void*>(
+                     &elaboration::detail::LoweredBodyStoreScope::current),
+                 reinterpret_cast<const void*>(&build_identity) }) {
             const auto path = platform::DynamicLibrary::module_path(address);
+            if (path.empty()) {
+                return { };
+            }
+            auto directory = path.parent_path();
+            if (std::ranges::find(directories, directory) == directories.end()) {
+                directories.push_back(std::move(directory));
+            }
+        }
+        std::vector<std::string> lines;
+        for (const auto& directory : directories) {
             std::error_code error;
-            const auto size = std::filesystem::file_size(path, error);
-            const auto time = std::filesystem::last_write_time(path, error);
-            identity += path.string();
-            identity += ';';
-            identity += std::to_string(error ? 0U : size);
-            identity += ';';
-            identity += std::to_string(
-                error ? 0 : time.time_since_epoch().count());
+            std::filesystem::directory_iterator entries { directory, error };
+            for (; !error && entries != std::filesystem::directory_iterator { };
+                entries.increment(error)) {
+                const auto& entry = *entries;
+                // The fsim libraries (lib*.so*, *.dll, *.dylib).
+                const auto name = support::path_to_utf8(entry.path().filename());
+                if (!name.starts_with("libfsim")
+                    || (name.find(".so") == std::string::npos && !name.ends_with(".dll")
+                        && !name.ends_with(".dylib"))) {
+                    continue;
+                }
+                std::error_code stat_error;
+                if (!entry.is_regular_file(stat_error) || stat_error) {
+                    continue;
+                }
+                const auto size = std::filesystem::file_size(entry.path(), stat_error);
+                const auto time = std::filesystem::last_write_time(entry.path(), stat_error);
+                if (stat_error) {
+                    return { };
+                }
+                // In nanoseconds as a 64-bit count: libc++'s file clock
+                // counts in a 128-bit integer, which std::to_string does
+                // not take.
+                lines.push_back(support::path_to_utf8(entry.path()) + ';' + std::to_string(size)
+                    + ';'
+                    + std::to_string(static_cast<std::int64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            time.time_since_epoch())
+                            .count())));
+            }
+            if (error) {
+                return { };
+            }
+        }
+        if (lines.empty()) {
+            return { };
+        }
+        std::ranges::sort(lines);
+        std::string identity;
+        for (const auto& line : lines) {
+            identity += line;
             identity += '\n';
-        };
-        add(reinterpret_cast<const void*>(elaborator().elaborate));
-        add(reinterpret_cast<const void*>(
-            &elaboration::detail::LoweredBodyStoreScope::current));
-        add(reinterpret_cast<const void*>(&build_identity));
+        }
         return identity;
     }
 
@@ -80,6 +131,22 @@ namespace {
                 + package.source_digest + '\n';
         }
         return text;
+    }
+
+    // An entry's checksum (FNV-1a, 64 bits) over its key and its bytes
+    // after the checksum: a changed byte is found before the entry is
+    // decoded (audit F9, X6).
+    [[nodiscard]] std::uint64_t entry_checksum(
+        const std::string_view key, const std::string_view bytes) noexcept
+    {
+        std::uint64_t hash = 0xcbf2'9ce4'8422'2325ULL;
+        for (const auto part : { key, bytes }) {
+            for (const auto byte : part) {
+                hash ^= static_cast<unsigned char>(byte);
+                hash *= 0x0000'0100'0000'01b3ULL;
+            }
+        }
+        return hash;
     }
 
     void append_word(std::string& bytes, const std::uint64_t value)
@@ -363,13 +430,27 @@ namespace {
 } // namespace
 
 WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
-    std::filesystem::path cache_directory, const CheckedProject& project)
+    std::filesystem::path cache_directory, const CheckedProject& project,
+    std::string options, diagnostic::Engine* const warnings)
     : file_ { std::move(cache_directory) / "lowered-bodies.fsimcache" }
-    , identity_ { build_identity() + content_identity(project) }
+    , warnings_ { warnings }
     , project_ { &project }
 {
+    const auto build = build_identity();
+    if (build.empty()) {
+        count("refused unidentified build");
+        return;
+    }
+    enabled_ = true;
+    identity_ = build + content_identity(project);
+    options_ = std::move(options);
+    // This elaboration's own next file: elaborations of one workspace may
+    // run at once (audit F6).
+    std::random_device random;
     next_file_ = file_;
-    next_file_ += ".tmp";
+    next_file_ += "." + std::to_string(random()) + "-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+        + ".tmp";
     std::error_code size_error;
     const auto end = std::filesystem::file_size(file_, size_error);
     if (size_error || end == 0U) {
@@ -398,19 +479,31 @@ WorkspaceLoweredBodyStore::WorkspaceLoweredBodyStore(
         }
         entries.insert_or_assign(std::move(key), extent);
     }
-    input_ = std::move(input);
+    std::error_code stamp_error;
+    file_size_ = end;
+    file_time_ = std::filesystem::last_write_time(file_, stamp_error);
+    if (stamp_error) {
+        return;
+    }
     entries_ = std::move(entries);
     loaded_ = entries_.size();
 }
 
-bool WorkspaceLoweredBodyStore::read_entry(const Extent extent, std::string& bytes)
+bool WorkspaceLoweredBodyStore::read_entry(
+    const Extent extent, std::string& bytes, bool& replaced)
 {
-    if (input_ == nullptr) {
+    replaced = false;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file_, error);
+    const auto time = error ? std::filesystem::file_time_type { }
+                            : std::filesystem::last_write_time(file_, error);
+    if (error || size != file_size_ || time != file_time_) {
+        replaced = true;
         return false;
     }
-    input_->clear();
-    return input_->seekg(static_cast<std::streamoff>(extent.offset))
-        && read_bytes(*input_, extent.size, bytes);
+    std::ifstream input { file_, std::ios::binary };
+    return input && input.seekg(static_cast<std::streamoff>(extent.offset))
+        && read_bytes(input, extent.size, bytes);
 }
 
 WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore()
@@ -423,33 +516,61 @@ WorkspaceLoweredBodyStore::~WorkspaceLoweredBodyStore()
     }
 }
 
+void WorkspaceLoweredBodyStore::discard(const std::string_view key)
+{
+    count("entry unreadable");
+    if (dropped_keys_.empty() && warnings_ != nullptr) {
+        warnings_->warning("FSIM-CACHE-0002",
+            "discarded a corrupt lowered-body cache entry in '"
+                + support::path_to_utf8(file_) + "'; its body is lowered again");
+    }
+    dropped_keys_.emplace(key);
+    if (const auto found = entries_.find(key); found != entries_.end()) {
+        entries_.erase(found);
+    }
+}
+
 std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
     const std::string_view key)
 {
-    const auto found = entries_.find(key);
+    if (!enabled_) {
+        return nullptr;
+    }
+    const auto stored = std::string { key } + '\x1c' + options_;
+    const auto found = entries_.find(stored);
     if (found == entries_.end()) {
         return nullptr;
     }
     std::string bytes;
-    if (!read_entry(found->second, bytes)) {
-        count("entry unreadable");
-        entries_.erase(found);
+    bool replaced { };
+    if (!read_entry(found->second, bytes, replaced)) {
+        if (replaced) {
+            // Another elaboration replaced the file: its entries are not
+            // where the index says.
+            count("missed file replaced");
+            entries_.clear();
+            return nullptr;
+        }
+        discard(stored);
         return nullptr;
     }
-    // Its units' checksums, then the group.
+    // Its checksum, its units' checksums, then the group.
     std::string_view rest { bytes };
+    std::uint64_t entry_sum { };
+    if (!take_word(rest, entry_sum) || entry_sum != entry_checksum(stored, rest)) {
+        discard(stored);
+        return nullptr;
+    }
     std::uint64_t units { };
     if (!take_word(rest, units)) {
-        count("entry unreadable");
-        entries_.erase(found);
+        discard(stored);
         return nullptr;
     }
     for (std::uint64_t index { }; index < units; ++index) {
         std::string_view unit;
         std::string_view checksum;
         if (!take_text(rest, unit) || !take_text(rest, checksum)) {
-            count("entry unreadable");
-            entries_.erase(found);
+            discard(stored);
             return nullptr;
         }
         if (checksum != unit_checksum(*project_, unit)) {
@@ -459,8 +580,7 @@ std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
     }
     auto group = decode(rest);
     if (!group) {
-        count("entry unreadable");
-        entries_.erase(found);
+        discard(stored);
         return nullptr;
     }
     return group;
@@ -468,10 +588,11 @@ std::unique_ptr<elaboration::CachedBodyGroup> WorkspaceLoweredBodyStore::find(
 
 void WorkspaceLoweredBodyStore::fill(elaboration::CachedBodyGroup group)
 {
-    if (group.keys.empty()) {
+    if (!enabled_ || group.keys.empty()) {
         return;
     }
-    auto key = group.keys.front().key;
+    auto key = (group.store_key.empty() ? group.keys.front().key : group.store_key) + '\x1c'
+        + options_;
     if (added_keys_.contains(key)) {
         // Elaborated again in this build (a VPI-registered system call):
         // the next file has it.
@@ -500,16 +621,14 @@ void WorkspaceLoweredBodyStore::fill(elaboration::CachedBodyGroup group)
         append_text(bytes, checksum);
     }
     bytes += encoded;
-    if (!next_) {
-        std::error_code error;
-        std::filesystem::create_directories(file_.parent_path(), error);
-        next_ = std::make_unique<std::ofstream>(
-            next_file_, std::ios::binary | std::ios::trunc);
-        next_->write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-        write_text(*next_, identity_);
+    std::string entry;
+    append_word(entry, entry_checksum(key, bytes));
+    entry += bytes;
+    if (!next_ && !open_next()) {
+        return;
     }
     write_text(*next_, key);
-    write_text(*next_, bytes);
+    write_text(*next_, entry);
     entries_.erase(key);
     added_keys_.insert(std::move(key));
     ++added_;
@@ -545,36 +664,71 @@ void WorkspaceLoweredBodyStore::save()
         }
         std::cerr << '\n';
     }
-    if (!next_) {
+    // A corrupt entry found is not kept: the file is written again.
+    if (!enabled_ || (!next_ && (dropped_keys_.empty() || !open_next()))) {
         return;
     }
     std::error_code error;
-    {
-        auto& output = *next_;
-        std::string payload;
-        bool written = true;
-        for (const auto& [key, extent] : entries_) {
-            if (!read_entry(extent, payload)) {
-                written = false;
-                break;
-            }
-            write_text(output, key);
-            write_text(output, payload);
-        }
-        // Closed before the rename (a file open on Windows is not replaced).
-        input_.reset();
-        output.close();
-        written = written && !output.fail();
+    const auto drop = [&] {
         next_.reset();
-        if (!written) {
-            std::filesystem::remove(next_file_, error);
-            return;
+        std::error_code remove_error;
+        std::filesystem::remove(next_file_, remove_error);
+    };
+    // One elaboration at a time replaces the file, keeping what the file
+    // holds now (another elaboration's groups included) but the groups
+    // this one wrote again or found corrupt (audit F6).
+    const compiler::detail::CacheDirectoryLock lock {
+        file_.parent_path() / "lowered-bodies.lock", error, std::chrono::seconds { 10 } };
+    if (!lock.held()) {
+        count("not saved: cache locked");
+        return drop();
+    }
+    bool written = true;
+    {
+        std::error_code size_error;
+        const auto end = std::filesystem::file_size(file_, size_error);
+        std::ifstream current { file_, std::ios::binary };
+        std::string text(kMagic.size(), '\0');
+        std::uint64_t size { };
+        if (!size_error && end != 0U && current
+            && current.read(text.data(), static_cast<std::streamsize>(text.size()))
+            && text == kMagic && read_size(current, end, size)
+            && read_bytes(current, size, text) && text == identity_) {
+            std::string key;
+            std::string payload;
+            while (static_cast<std::uint64_t>(current.tellg()) < end) {
+                if (!read_size(current, end, size) || !read_bytes(current, size, key)
+                    || !read_size(current, end, size) || !read_bytes(current, size, payload)) {
+                    break;
+                }
+                if (added_keys_.contains(key) || dropped_keys_.contains(key)) {
+                    continue;
+                }
+                write_text(*next_, key);
+                write_text(*next_, payload);
+            }
         }
     }
-    std::filesystem::rename(next_file_, file_, error);
-    if (error) {
-        std::filesystem::remove(next_file_, error);
+    next_->close();
+    written = written && !next_->fail();
+    next_.reset();
+    if (!written || !compiler::detail::atomic_replace_file(next_file_, file_, error)) {
+        return drop();
     }
+}
+
+bool WorkspaceLoweredBodyStore::open_next()
+{
+    std::error_code error;
+    std::filesystem::create_directories(file_.parent_path(), error);
+    next_ = std::make_unique<std::ofstream>(next_file_, std::ios::binary | std::ios::trunc);
+    if (!*next_) {
+        next_.reset();
+        return false;
+    }
+    next_->write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
+    write_text(*next_, identity_);
+    return true;
 }
 
 } // namespace fsim::app

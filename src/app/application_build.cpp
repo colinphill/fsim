@@ -766,10 +766,46 @@ std::optional<BuiltProject> build_checked_project(
             return std::nullopt;
         }
     }
-    // The bodies an earlier elaborate of these objects lowered (REPLAN R8).
+    // The bodies an earlier elaborate of these objects lowered (REPLAN R8),
+    // under the elaboration settings that can change a lowering (audit F2,
+    // F12, X3; the tops need not be among them: a body's key holds the
+    // context of the caller that lowered it). Not for a design built from sources (their compile options
+    // have no per-unit checksum) or with SDF or timing generics (values
+    // the cache does not key).
     std::optional<WorkspaceLoweredBodyStore> lowered_bodies;
-    if (!config.build.cache_path.empty()) {
-        lowered_bodies.emplace(config.build.cache_path, *checked);
+    const bool from_sources = std::ranges::any_of(checked->hdl_sources,
+        [](const CheckedSource& source) { return !source.compiled; });
+    if (!config.build.cache_path.empty() && !from_sources
+        && config.project.sdf_inputs.empty() && config.project.timing_generics.empty()) {
+        std::string options;
+        const auto put = [&](const std::string_view name, const std::string_view value) {
+            options.append(name).append("=").append(value).append("\x1f");
+        };
+        for (const auto& [name, value] : config.project.generics) {
+            put("generic", name + '\x1e' + value);
+        }
+        for (const auto& binding : config.bindings) {
+            put("bind", binding.instance + '\x1e' + binding.target.value_or("\x1d")
+                    + '\x1e' + binding.resolver.value_or("\x1d"));
+        }
+        for (const auto& library : config.elaboration.search_libraries) {
+            put("search", library);
+        }
+        for (const auto& module : config.elaboration.vpi_modules) {
+            put("vpi", module);
+        }
+        for (const auto& setting : config.recorded_settings) {
+            put("setting", setting.key + '\x1e' + setting.value);
+        }
+        put("time_resolution", config.project.time_resolution);
+        put("delay_mode", project::to_string(config.run.delay_mode));
+        put("optimization", project::to_string(config.build.optimization));
+        put("code_coverage", code_coverage_enabled(config) ? "1" : "0");
+        for (const char* name : { "FSIM_VHDL_UNROLL_FOR_LIMIT", "FSIM_SV_UNROLL_FOR_LIMIT" }) {
+            const char* value = std::getenv(name);
+            put(name, value != nullptr ? value : "\x1d");
+        }
+        lowered_bodies.emplace(config.build.cache_path, *checked, std::move(options), &diagnostics);
     }
     const auto elaborate_design = [&] {
         ScopedPhaseProfile elaboration_phase { "elaboration" };

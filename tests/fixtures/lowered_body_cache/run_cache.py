@@ -76,10 +76,22 @@ def design_digest(workspace):
     return digest.hexdigest()
 
 
+MAGIC = b"fsim lowered bodies v2\n"
+
+
+def fnv64(data):
+    """An entry's checksum over its key and its bytes after the checksum
+    (application_lowered_body_store.cpp)."""
+    value = 0xcbf29ce484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x00000100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
 def cache_checksums(workspace):
     """The checksums the cache file records, by unit name."""
     data = (workspace / ".fsim" / "cache" / "lowered-bodies.fsimcache").read_bytes()
-    at = len(b"fsim lowered bodies v1\n")
+    at = len(MAGIC)
 
     def text(bytes_, at):
         (size,) = struct.unpack_from("<Q", bytes_, at)
@@ -90,6 +102,7 @@ def cache_checksums(workspace):
     while at < len(data):
         _, at = text(data, at)
         payload, at = text(data, at)
+        payload = payload[8:]  # the entry's checksum
         (count,) = struct.unpack_from("<Q", payload, 0)
         inner = 8
         for _ in range(count):
@@ -102,11 +115,11 @@ def cache_checksums(workspace):
 def cache_validity(workspace):
     """Each cached entry's units (their names), read from the cache file:
     magic, identity, then (key, payload) texts; a payload begins with its
-    units and their checksums (application_lowered_body_store.cpp)."""
+    checksum, then its units and their checksums
+    (application_lowered_body_store.cpp)."""
     data = (workspace / ".fsim" / "cache" / "lowered-bodies.fsimcache").read_bytes()
-    magic = b"fsim lowered bodies v1\n"
-    check(data.startswith(magic), "cache file magic")
-    at = len(magic)
+    check(data.startswith(MAGIC), "cache file magic")
+    at = len(MAGIC)
 
     def text(bytes_, at):
         (size,) = struct.unpack_from("<Q", bytes_, at)
@@ -117,6 +130,7 @@ def cache_validity(workspace):
     while at < len(data):
         _, at = text(data, at)
         payload, at = text(data, at)
+        payload = payload[8:]  # the entry's checksum
         (count,) = struct.unpack_from("<Q", payload, 0)
         inner = 8
         names = set()
@@ -138,7 +152,7 @@ def change_recorded_checksum(workspace, name):
     every entry, as if that unit alone had changed since the fill."""
     path = workspace / ".fsim" / "cache" / "lowered-bodies.fsimcache"
     data = path.read_bytes()
-    magic = b"fsim lowered bodies v1\n"
+    magic = MAGIC
 
     def text(bytes_, at):
         (size,) = struct.unpack_from("<Q", bytes_, at)
@@ -153,6 +167,7 @@ def change_recorded_checksum(workspace, name):
     while at < len(data):
         key, at = text(data, at)
         payload, at = text(data, at)
+        payload = payload[8:]  # the entry's checksum
         (count,) = struct.unpack_from("<Q", payload, 0)
         inner = 8
         units = b""
@@ -163,13 +178,40 @@ def change_recorded_checksum(workspace, name):
                 checksum = b"0" * len(checksum)
                 changed += 1
             units += put(unit) + put(checksum)
-        output += put(key) + put(payload[:8] + units + payload[inner:])
+        body = payload[:8] + units + payload[inner:]
+        output += put(key) + put(struct.pack("<Q", fnv64(key + body)) + body)
     check(changed > 0, f"no cache entry depends on {name}")
     path.write_bytes(output)
 
 
-def elaborate(fsim, workspace, top):
-    output = run(fsim, workspace, "elaborate", "-q", top, profile=True)
+def corrupt_entry(workspace):
+    """Changes a byte in the middle of the cache file's first entry (one
+    the decoder could read: only the entry's checksum finds it)."""
+    path = workspace / ".fsim" / "cache" / "lowered-bodies.fsimcache"
+    data = bytearray(path.read_bytes())
+    (size,) = struct.unpack_from("<Q", data, len(MAGIC))
+    at = len(MAGIC) + 8 + size
+    (key_size,) = struct.unpack_from("<Q", data, at)
+    at += 8 + key_size
+    (payload_size,) = struct.unpack_from("<Q", data, at)
+    data[at + 8 + payload_size // 2] ^= 0x5A
+    path.write_bytes(bytes(data))
+
+
+def uncached(fsim, workspace, *top):
+    """The design and result of `top` elaborated without the cache file,
+    which is then put back."""
+    path = workspace / ".fsim" / "cache" / "lowered-bodies.fsimcache"
+    kept = path.read_bytes()
+    path.unlink()
+    counts, digest, result = elaborate(fsim, workspace, *top)
+    check(counts.get("loaded") == 0, f"{top}: uncached run loaded entries: {counts}")
+    path.write_bytes(kept)
+    return digest, result
+
+
+def elaborate(fsim, workspace, *top):
+    output = run(fsim, workspace, "elaborate", "-q", *top, profile=True)
     counts = cache_counts(output)
     digest = design_digest(workspace)
     result = RESULT.findall(run(fsim, workspace, "simulate"))
@@ -250,6 +292,24 @@ def main():
               f"vhdl: an unrelated recompile dropped cached groups: {counts}")
         check(result == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11 local=8"],
               f"vhdl after an unrelated recompile: {result}")
+        # A changed byte in an entry is found by its checksum: the entry is
+        # reported (FSIM-CACHE-0002), dropped and lowered again; the next
+        # elaboration replays every group again (audit F9).
+        corrupt_entry(workspace)
+        output = run(arguments.fsim, workspace, "elaborate", "-q", "work.tb",
+                     profile=True)
+        counts = cache_counts(output)
+        check("FSIM-CACHE-0002" in output
+              and counts.get("entry unreadable") == 1
+              and counts.get("replayed") == filled - 1,
+              f"vhdl: a corrupt entry was not dropped: {counts}\n{output}")
+        check(RESULT.findall(run(arguments.fsim, workspace, "simulate"))
+              == ["RESULT total=30 ticks=8 counter=7 pair=8 stack=11 local=8"],
+              "vhdl after a corrupt entry")
+        counts = elaborate(arguments.fsim, workspace, "work.tb")[0]
+        check(counts.get("replayed") == filled
+              and counts.get("entry unreadable", 0) == 0,
+              f"vhdl: the corrupt entry was kept: {counts}")
         # Only the used package's checksum differs from the fill's (the
         # cache file rewritten; nothing recompiled): no entry replays.
         change_recorded_checksum(workspace, "dep_pkg")
@@ -286,6 +346,64 @@ def main():
               f"vhdl: bodies of an edited package were replayed: {counts}")
         check(result == ["RESULT total=60 ticks=8 counter=7 pair=9 stack=11 local=8"],
               f"vhdl after the package edit: {result}")
+        # A setting that changes lowering (a diagnostic loop-unroll limit)
+        # is part of every entry's key: nothing filled without it is
+        # replayed under it, and the entries of both settings are kept
+        # (audit F2, F12, X1).
+        filled = elaborate(arguments.fsim, workspace, "work.tb")[0].get("filled", 0)
+        filled = elaborate(arguments.fsim, workspace, "work.tb")[0].get("replayed", 0)
+        check(filled > 0, "vhdl: nothing replayed before the setting change")
+        os.environ["FSIM_VHDL_UNROLL_FOR_LIMIT"] = "3"
+        try:
+            counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb")
+            check(counts.get("replayed", 0) == 0 and counts.get("filled", 0) > 0,
+                  f"vhdl: entries replayed under another setting: {counts}")
+        finally:
+            del os.environ["FSIM_VHDL_UNROLL_FOR_LIMIT"]
+        counts = elaborate(arguments.fsim, workspace, "work.tb")[0]
+        check(counts.get("replayed") == filled,
+              f"vhdl: the default setting's entries were not kept: {counts}")
+        # Another top calls the package from its own process, in a
+        # VHDL-2019 design: the bodies tb filled are not replayed into it,
+        # and its design is the one elaborated without the cache (audit F1).
+        elaborate(arguments.fsim, workspace, "work.tb")
+        shutil.copy(FIXTURES / "tb_wide.vhd", workspace / "tb_wide.vhd")
+        run(arguments.fsim, workspace, "compile", "-q", "--standard", "2019",
+            "tb_wide.vhd")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb_wide")
+        check(counts.get("replayed", 0) == 0,
+              f"vhdl: tb's bodies replayed into another top: {counts}")
+        check(uncached(arguments.fsim, workspace, "work.tb_wide") == (digest, result),
+              "vhdl: tb_wide differs from its elaboration without the cache")
+        check(result == ["RESULT wide total=" + str(5 * 3 * 2) + " pair=" + str(2 + 2 + 5 + 1)],
+              f"vhdl tb_wide: {result}")
+        # The same caller, in a design with a VHDL-2019 unit (tb_wide as a
+        # second top): INTEGER is 64 bits for the whole design, so what tb
+        # filled alone is not replayed, and the design is the one
+        # elaborated without the cache (audit F1a, X4).
+        elaborate(arguments.fsim, workspace, "work.tb")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb", "work.tb_wide")
+        check(uncached(arguments.fsim, workspace, "work.tb", "work.tb_wide") == (digest, result),
+              f"vhdl: tb with tb_wide differs from its elaboration without the cache: {counts}")
+        counts, digest_again, _ = elaborate(arguments.fsim, workspace, "work.tb", "work.tb_wide")
+        check(counts.get("replayed", 0) > 0 and digest_again == digest,
+              f"vhdl: tb with tb_wide did not replay its own entries: {counts}")
+        # The calling process is renamed: nothing filled under its old name
+        # is replayed (a body's debug scope names its first caller), and the
+        # design is the one elaborated without the cache.
+        elaborate(arguments.fsim, workspace, "work.tb")
+        bench = workspace / "tb.vhd"
+        text = bench.read_text()
+        check("  process\n    variable total" in text, "vhdl tb fixture changed")
+        bench.write_text(text.replace("  process\n    variable total",
+                                      "  driver : process\n    variable total"))
+        run(arguments.fsim, workspace, "compile", "-q", "--standard", "2008", "tb.vhd")
+        counts, digest, result = elaborate(arguments.fsim, workspace, "work.tb")
+        check(counts.get("replayed", 0) == 0,
+              f"vhdl: bodies replayed under a renamed caller: {counts}")
+        check(uncached(arguments.fsim, workspace, "work.tb") == (digest, result),
+              "vhdl: tb with a renamed process differs from its elaboration "
+              "without the cache")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 

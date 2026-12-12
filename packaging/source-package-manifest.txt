@@ -4316,6 +4316,7 @@ tests/fixtures/lowered_body_cache/dep_sv.sv
 tests/fixtures/lowered_body_cache/other_pkg.vhd
 tests/fixtures/lowered_body_cache/run_cache.py
 tests/fixtures/lowered_body_cache/tb.vhd
+tests/fixtures/lowered_body_cache/tb_wide.vhd
 tests/fixtures/sdf/corpus/sdf21/mixed_resolution.sdf
 tests/fixtures/sdf/corpus/sdf21/profile.sdf
 tests/fixtures/sdf/corpus/sdf30/mixed_resolution.sdf

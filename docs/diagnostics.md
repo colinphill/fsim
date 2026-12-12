@@ -97,6 +97,7 @@ checkpoint failures through typed `VhdlVhpi*Error` enums and the bounded
 | `FSIM-WS-003` | error, note | A library object was written by an older fsim (format or schema identity differs from this build's). Elaboration reports it as an error; compile leaves the object out of its environment and, only when the compile then fails, adds a note naming the source files to recompile. |
 | `FSIM-WS-004` | error | A compiled object whose units hold a VHDL direct entity instantiation was analyzed under other project bindings (`fsim::bind`) than the elaboration's: the bindings changed since compile, so the box defaults analysis decided for a retargeted instance (IEEE 1076-2019 6.5.6.2) may not be those of its target. Recompile the named sources with the current bindings. |
 | `FSIM-WS-005` | error | The project directory (the directory the design's files resolve in) does not exist or is not a directory. |
+| `FSIM-WS-006` | error | The design file a simulation loaded changed or disappeared before the run read its VHDL HIR (it is read on first use); elaborate the design again. |
 | `FSIM-WORKSPACE-004` | error | Catalog object selection does not match validated compiled definitions or selects duplicates. |
 | `FSIM-WS-SC001` | error | Managed SystemC compilation has no source files or repeats the same source through equivalent paths. |
 | `FSIM-WS-SC002` | error | The SystemC workspace source identity, library catalog, managed artifact allocation, or commit cannot be resolved or published. |
@@ -2872,7 +2873,7 @@ transactional publication, public control/archive, and clean-room reader
 diagnostics by lifecycle. Reader failures publish no partial trace and retain
 one stable diagnostic from the five-code FST reader family.
 | `FSIM-CACHE-0001` | error | A parsed source could not be hashed or associated with its cache provenance. |
-| `FSIM-CACHE-0002` | warning | A corrupt static-kernel cache entry was discarded; the kernel is built without it. |
+| `FSIM-CACHE-0002` | warning | A corrupt static-kernel or lowered-body cache entry was discarded; the kernel is built, or the body lowered, without it. |
 
 ## Non-project artifacts
 

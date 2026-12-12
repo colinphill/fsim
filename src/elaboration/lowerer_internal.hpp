@@ -9891,6 +9891,13 @@ private:
     }
     // Spells `container`, a design object a shared-program key names, into
     // `sink` (REPLAN R8): false when it has no spelling.
+    // What a program's lowering reads from the lowerer that lowers it
+    // first, beyond its key (REPLAN R8, audit F1): the standards, the
+    // calling process's kind, domain and name, the hierarchy and its
+    // occurrence and scopes, spelled; their units go to `units`. None when
+    // one has no spelling.
+    [[nodiscard]] std::optional<std::string> body_cache_context(
+        detail::LoweredBodyCacheState& state, std::vector<std::string>& units) const;
     [[nodiscard]] bool body_cache_spell_container(detail::LoweredBodyCacheState& state,
         std::uint32_t container, KeyContainerSink& sink, unsigned depth = 0U) const;
     // A container made once outside any package object request, with the
