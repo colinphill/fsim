@@ -495,7 +495,7 @@ OperationList::Storage& OperationList::mutable_storage()
 bool OperationList::empty() const noexcept { return storage().empty(); }
 OperationList::size_type OperationList::capacity() const noexcept { return storage().capacity(); }
 OperationList::size_type OperationList::max_size() const noexcept { return storage().max_size(); }
-const Operation& OperationList::operator[](const size_type index) const noexcept
+const Operation& OperationList::operator[](const size_type index) const
 {
     if ((operation_override_filter_
             & (UINT64_C(1) << (index & 63U))) != 0U) {
@@ -1560,6 +1560,9 @@ bool operation_list_detail::ShareAccess::apply_binding_record(
             return false;
         }
     }
+    // A record already pending is applied first: this one renames what
+    // that one bound.
+    operations.settle_pending_binding();
     // The record stays pending (C4 run memory: a restored kernel member's
     // process list is never read whole, and applying every instance's
     // record copied 218k operations on SV rs_thru_tb): only the positions

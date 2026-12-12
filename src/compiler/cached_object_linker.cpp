@@ -39,6 +39,8 @@ constexpr std::uint16_t shn_undef = 0U;
 constexpr std::uint16_t shn_loreserve = 0xff00U;
 constexpr std::uint16_t shn_abs = 0xfff1U;
 constexpr std::uint8_t stb_local = 0U;
+constexpr std::uint8_t stb_global = 1U;
+constexpr std::uint8_t stb_weak = 2U;
 constexpr std::uint8_t stt_section = 3U;
 constexpr std::uint32_t r_x86_64_none = 0U;
 constexpr std::uint32_t r_x86_64_64 = 1U;
@@ -50,6 +52,13 @@ constexpr std::uint32_t r_x86_64_32s = 11U;
 constexpr std::uint32_t r_x86_64_pc64 = 24U;
 constexpr std::uint32_t r_x86_64_gotpcrelx = 41U;
 constexpr std::uint32_t r_x86_64_rex_gotpcrelx = 42U;
+// Not an ELF type: COFF IMAGE_REL_AMD64_ADDR32NB, S + A relative to the
+// image base (the mapping's start), as the unwind table (.pdata) uses.
+constexpr std::uint32_t r_image_relative32 = 0x10000U;
+// The largest section and the largest linked image: relocations reach at
+// most 2 GiB anyway.
+constexpr std::uint64_t section_limit = std::uint64_t { 1 } << 30U;
+constexpr std::size_t image_limit = std::size_t { 1 } << 31U;
 
 template <typename T>
 [[nodiscard]] bool read_at(const std::vector<std::byte>& bytes,
@@ -98,6 +107,8 @@ struct CachedObjectLinker::Object {
         Region region { Region::none };
         /// Offset in its region, then its address once linked.
         std::uintptr_t at { };
+        /// A COFF unwind table (.pdata), registered once linked.
+        bool unwind_table { };
     };
     struct Symbol {
         std::string_view name;
@@ -122,6 +133,10 @@ struct CachedObjectLinker::Object {
 struct CachedObjectLinker::Mapping {
     std::byte* base { };
     std::size_t size { };
+#if defined(_WIN32)
+    /// The registered unwind tables, removed before the code goes.
+    std::vector<RUNTIME_FUNCTION*> unwind_tables;
+#endif
 
     ~Mapping()
     {
@@ -129,6 +144,9 @@ struct CachedObjectLinker::Mapping {
             return;
         }
 #if defined(_WIN32)
+        for (auto* const functions : unwind_tables) {
+            (void)RtlDeleteFunctionTable(functions);
+        }
         VirtualFree(base, 0, MEM_RELEASE);
 #else
         munmap(base, size);
@@ -381,6 +399,7 @@ namespace {
     constexpr std::uint16_t rel_absolute = 0U;
     constexpr std::uint16_t rel_addr64 = 1U;
     constexpr std::uint16_t rel_addr32 = 2U;
+    constexpr std::uint16_t rel_addr32nb = 3U;
     constexpr std::uint16_t rel_rel32 = 4U;
     constexpr std::uint16_t rel_rel32_5 = 9U;
     std::uint16_t machine { };
@@ -478,6 +497,7 @@ namespace {
         section.region = (characteristics & scn_mem_execute) != 0U ? Region::code
             : (characteristics & scn_mem_write) != 0U              ? Region::writable
                                                                    : Region::constant;
+        section.unwind_table = name == ".pdata";
         if (uninitialized && section.region != Region::writable) {
             return false;
         }
@@ -559,6 +579,13 @@ namespace {
                 }
                 relocation.type = r_x86_64_64;
                 relocation.addend = addend;
+            } else if (type == rel_addr32nb) {
+                std::uint32_t addend { };
+                if (address + 4ULL > section.size || !read_at(bytes, field, addend)) {
+                    return false;
+                }
+                relocation.type = r_image_relative32;
+                relocation.addend = addend;
             } else if (type == rel_addr32 || (type >= rel_rel32 && type <= rel_rel32_5)) {
                 std::int32_t addend { };
                 if (address + 4ULL > section.size || !read_at(bytes, field, addend)) {
@@ -575,7 +602,7 @@ namespace {
                         - static_cast<std::int64_t>(type - rel_rel32);
                 }
             } else {
-                // (Image-relative and section-relative forms.)
+                // (Section-relative forms.)
                 return false;
             }
             parsed.relocations.push_back(relocation);
@@ -597,6 +624,25 @@ bool CachedObjectLinker::add(const std::span<const std::byte> object)
     if (!(elf ? parse_elf(*parsed) : parse_coff(*parsed))) {
         return false;
     }
+    // Loaded sections stay within the limit; a defined symbol lies within
+    // its loaded section.
+    for (const auto& section : parsed->sections) {
+        if (section.region != Region::none && section.size > section_limit) {
+            return false;
+        }
+    }
+    for (const auto& symbol : parsed->symbols) {
+        if (symbol.section == shn_undef || symbol.section == shn_abs) {
+            continue;
+        }
+        if (symbol.section >= parsed->sections.size()) {
+            return false;
+        }
+        const auto& section = parsed->sections[symbol.section];
+        if (section.region != Region::none && symbol.value > section.size) {
+            return false;
+        }
+    }
     objects_.push_back(std::move(parsed));
     return true;
 }
@@ -606,7 +652,8 @@ bool CachedObjectLinker::link()
     if (mapping_ != nullptr) {
         return false;
     }
-    // Global definitions, across the objects (the first wins).
+    // Global definitions, across the objects: the first strong one, else
+    // the first weak one.
     struct Definition {
         std::size_t object { };
         std::uint32_t symbol { };
@@ -618,7 +665,13 @@ bool CachedObjectLinker::link()
             const auto& symbol = symbols[index];
             if (symbol.binding != stb_local && symbol.section != shn_undef
                 && !symbol.name.empty()) {
-                globals.try_emplace(symbol.name, Definition { object, index });
+                const auto [found, added]
+                    = globals.try_emplace(symbol.name, Definition { object, index });
+                if (!added && symbol.binding == stb_global
+                    && objects_[found->second.object]->symbols[found->second.symbol].binding
+                        == stb_weak) {
+                    found->second = Definition { object, index };
+                }
             }
         }
     }
@@ -689,6 +742,9 @@ bool CachedObjectLinker::link()
             size = align_up(size, section.alignment);
             section.at = size;
             size += section.size;
+            if (size > image_limit) {
+                return false;
+            }
         }
     }
     constexpr std::size_t stub_size = 8U;
@@ -710,6 +766,12 @@ bool CachedObjectLinker::link()
         total += align_up(region_size[static_cast<std::size_t>(region)], page);
     }
     if (total == 0U) {
+        // Nothing to load (no objects, or none with code or data).
+        mapping_ = std::make_unique<Mapping>();
+        objects_.clear();
+        return true;
+    }
+    if (total > image_limit) {
         return false;
     }
     auto mapping = std::make_unique<Mapping>();
@@ -811,6 +873,10 @@ bool CachedObjectLinker::link()
             case r_x86_64_32s:
                 value = static_cast<std::int64_t>(*symbol) + addend;
                 break;
+            case r_image_relative32:
+                value = static_cast<std::int64_t>(*symbol) + addend
+                    - static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(base));
+                break;
             case r_x86_64_pc32:
             case r_x86_64_plt32:
             case r_x86_64_pc64: {
@@ -839,7 +905,7 @@ bool CachedObjectLinker::link()
                 std::memcpy(reinterpret_cast<void*>(place), &value, sizeof value);
                 continue;
             }
-            if (relocation.type == r_x86_64_32) {
+            if (relocation.type == r_x86_64_32 || relocation.type == r_image_relative32) {
                 if (value < 0 || value > std::numeric_limits<std::uint32_t>::max()) {
                     return false;
                 }
@@ -859,6 +925,34 @@ bool CachedObjectLinker::link()
         if (!mapping->protect(region_at[static_cast<std::size_t>(region)],
                 align_up(region_size[static_cast<std::size_t>(region)], page), region)) {
             return false;
+        }
+    }
+    // The unwind tables (.pdata), relative to the mapping's start, as the
+    // generator's own loader registers them (WindowsUnwindMemoryManager):
+    // without them nothing can walk through the code's frames. COFF code
+    // linked elsewhere (the linker's tests) runs without.
+    for (const auto& object : objects_) {
+        for (const auto& section : object->sections) {
+            if (!section.unwind_table || section.region == Region::none) {
+                continue;
+            }
+            // RUNTIME_FUNCTION: begin, end and unwind-data offsets.
+            constexpr std::size_t entry_size = 12U;
+            if (section.size % entry_size != 0U) {
+                return false;
+            }
+#if defined(_WIN32)
+            const auto count = static_cast<DWORD>(section.size / entry_size);
+            if (count == 0U) {
+                continue;
+            }
+            auto* const functions = reinterpret_cast<RUNTIME_FUNCTION*>(section.at);
+            if (!RtlAddFunctionTable(functions, count,
+                    static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(base)))) {
+                return false;
+            }
+            mapping->unwind_tables.push_back(functions);
+#endif
         }
     }
     for (const auto& [name, definition] : globals) {

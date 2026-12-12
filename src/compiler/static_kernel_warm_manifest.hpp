@@ -6,29 +6,156 @@
 #pragma once
 
 #include "../runtime/simir_static_kernel_native.hpp"
+#include "fsim/support/payload_checksum.hpp"
 
 #include <charconv>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace fsim::compiler::warm_manifest {
 
-inline constexpr std::string_view magic = "fsim-warm-manifest-v1\n";
+inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
 
 /// What a template's code depends on beyond the kernel's canonical
 /// templates (which the manifest's key names): a manifest entry is used only
-/// for a template with the same check.
+/// for a template with the same check. It digests the body fields the
+/// generator's content key (template_key) reads, so a restored body that
+/// differs from the one the code was compiled for never reuses that code
+/// (the generator's own lookup would miss and recompile); the directives'
+/// plans count by number here, their automata by their own cache keys.
 [[nodiscard]] inline std::string check(
+    const runtime::simir::StaticKernelTemplate& code, bool with_code = true);
+
+/// The check of an entry without code: the template's form only (nothing
+/// is linked for it, so nothing stale can run).
+[[nodiscard]] inline std::string shape_check(
     const runtime::simir::StaticKernelTemplate& code)
+{
+    return check(code, false);
+}
+
+/// An entry with code checks the digest (`with_code`), the others the form.
+[[nodiscard]] inline std::string check(
+    const runtime::simir::StaticKernelTemplate& code, const bool with_code)
 {
     const unsigned flags = (code.vhdl ? 1U : 0U) | (code.two_state ? 2U : 0U)
         | (code.observer_hooks ? 4U : 0U) | (code.resume_points != nullptr ? 8U : 0U);
+    // Fields gather in a buffer hashed per 64 KiB: a cr_fc template holds
+    // ~450k instructions, and an update per field cost ~90 ms a run.
+    support::Xxh64 digest;
+    std::string buffer;
+    constexpr std::size_t chunk = std::size_t { 1 } << 16U;
+    buffer.reserve(chunk + 64U);
+    const auto flush = [&] {
+        digest.update(std::string_view { buffer });
+        buffer.clear();
+    };
+    const auto append = [&](const auto& value) {
+        static_assert(std::is_trivially_copyable_v<std::decay_t<decltype(value)>>);
+        buffer.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        if (buffer.size() >= chunk) {
+            flush();
+        }
+    };
+    const auto append_all = [&](const auto& values) {
+        append(values.size());
+        for (const auto& value : values) {
+            append(value);
+        }
+    };
+    std::size_t instructions = code.body != nullptr ? code.body->code.size() : 0U;
+    if (!with_code) {
+        return std::to_string(static_cast<unsigned>(code.tier)) + "."
+            + std::to_string(flags) + "." + std::to_string(instructions);
+    }
+    if (code.body != nullptr) {
+        const auto& body = *code.body;
+        append(body.code.size());
+        for (const auto& inst : body.code) {
+            append(inst.op);
+            append(inst.sub);
+            append(inst.flags);
+            append(inst.width);
+            append(inst.d);
+            append(inst.x);
+            append(inst.y);
+            append(inst.z);
+            append(inst.offset);
+            append(inst.aux);
+            append(inst.imm_a);
+            append(inst.imm_b);
+        }
+        append(body.register_count());
+        append_all(body.register_widths);
+        append(body.indices.size());
+        for (const auto& index : body.indices) {
+            append(index.index);
+            append(index.left);
+            append(index.right);
+            append(index.base_offset);
+            append(index.strict);
+        }
+        append(body.parts.size());
+        for (const auto& part : body.parts) {
+            append(part.left);
+            append(part.right);
+            append(part.base);
+            append(part.base_offset);
+            append(part.width);
+            append(part.increasing);
+            append(part.source_descending);
+        }
+        append(body.concat.size());
+        for (const auto& operand : body.concat) {
+            append(operand.reg);
+            append(operand.width);
+            append(operand.unknown);
+        }
+        append_all(body.wide_base);
+        append_all(body.string_operands);
+        append_all(body.coverage_counters);
+        append_all(body.string_formats);
+        append(body.string_bytes.size());
+        flush();
+        digest.update(std::string_view { body.string_bytes });
+        append(body.wide_constants.size());
+        for (const auto& word : body.wide_constants) {
+            append(word.a);
+            append(word.b);
+        }
+        append(body.sva_plans.size());
+        append(body.entry);
+        append_all(body.return_targets);
+        append(body.shadow_base);
+        append_all(body.tracked);
+        append_all(body.u_mode);
+        append_all(body.u_operand_begin);
+        append_all(body.u_operands);
+        append(body.call_stack_base);
+        append_all(body.resume_entries);
+        if (code.observer_hooks) {
+            append_all(body.statement_starts);
+            append_all(body.variable_stores);
+            append_all(body.container_publishes);
+        }
+    }
+    if (!code.two_state && code.resume_points != nullptr) {
+        append_all(*code.resume_points);
+    }
+    flush();
+    static constexpr char digits[] = "0123456789abcdef";
+    const auto value = digest.finish();
+    std::string hex(16U, '0');
+    for (std::size_t nibble = 0U; nibble < 16U; ++nibble) {
+        hex[nibble] = digits[(value >> (60U - 4U * nibble)) & 15U];
+    }
     return std::to_string(static_cast<unsigned>(code.tier)) + "."
-        + std::to_string(flags) + "."
-        + std::to_string(code.body != nullptr ? code.body->code.size() : 0U);
+        + std::to_string(flags) + "." + std::to_string(instructions) + "." + hex;
 }
 
 struct Entry {

@@ -116,7 +116,12 @@ foreach(case_name IN LISTS cases)
   string(REGEX MATCH
     "fsim-profile: static-kernel-codegen restored=([0-9]+) of=([0-9]+)"
     restored "${warm_profile}")
-  if(restored AND NOT CMAKE_MATCH_1 EQUAL 0
+  if(NOT restored)
+    message(FATAL_ERROR
+      "${case_name} simulate_warm reported no restored code\n"
+      "${warm_profile}\nworkspace: ${case_dir}")
+  endif()
+  if(FSIM_WARM_LINK AND NOT CMAKE_MATCH_1 EQUAL 0
       AND NOT warm_profile MATCHES "static-kernel-codegen linked-without-generator=")
     message(FATAL_ERROR
       "${case_name} simulate_warm restored code through the code generator\n"
@@ -139,7 +144,7 @@ foreach(case_name IN LISTS cases)
       "${case_name} simulate_restored did not restore every kernel template\n"
       "${restored_profile}\nworkspace: ${case_dir}")
   endif()
-  if(NOT restored_profile MATCHES
+  if(FSIM_WARM_LINK AND NOT restored_profile MATCHES
       "static-kernel-codegen linked-without-generator=${CMAKE_MATCH_1} ")
     message(FATAL_ERROR
       "${case_name} simulate_restored did not link its code without the code generator\n"

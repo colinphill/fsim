@@ -7,6 +7,7 @@
 #include "fsim/compiler/object_cache.hpp"
 #include "fsim/platform/dynamic_library.hpp"
 #include "fsim/support/host_cpu.hpp"
+#include "fsim/support/native_filesystem.hpp"
 
 #include "../runtime/simir_static_kernel_native.hpp"
 #include "cached_object_linker.hpp"
@@ -163,11 +164,11 @@ private:
             ? std::filesystem::path { FSIM_STATIC_KERNEL_CODEGEN_MODULE }
             : self.parent_path() / FSIM_STATIC_KERNEL_CODEGEN_MODULE;
         std::error_code error;
-        const auto size = std::filesystem::file_size(module, error);
+        const auto size = support::native_fs::file_size(module, error);
         if (error) {
             return { };
         }
-        const auto written = std::filesystem::last_write_time(module, error);
+        const auto written = support::native_fs::last_write_time(module, error);
         if (error) {
             return { };
         }
@@ -198,15 +199,28 @@ private:
         if (!text) {
             return std::nullopt;
         }
+        // A manifest that does not link here is reported (the generator
+        // then restores the code).
+        const auto refuse = [](const char* const reason)
+            -> std::optional<std::vector<StaticKernelNativeEntry>> {
+            if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+                std::cerr << "fsim-profile: static-kernel-codegen warm-link-refused="
+                          << reason << '\n';
+            }
+            return std::nullopt;
+        };
         const auto manifest = warm_manifest::read(text->text());
         if (!manifest || manifest->entries.size() != templates.size()) {
-            return std::nullopt;
+            return refuse("manifest");
         }
         std::vector<bool> used(manifest->objects.size(), false);
         for (std::size_t index = 0U; index < templates.size(); ++index) {
             const auto& entry = manifest->entries[index];
-            if (entry.check != warm_manifest::check(templates[index])) {
-                return std::nullopt;
+            // Only code that is linked needs the digest.
+            if (entry.check
+                != (entry.object ? warm_manifest::check(templates[index])
+                                 : warm_manifest::shape_check(templates[index]))) {
+                return refuse("check");
             }
             if (entry.object) {
                 used[*entry.object] = true;
@@ -229,16 +243,16 @@ private:
         };
         for (const auto& [key, symbol] : manifest->automata) {
             if (!add(key)) {
-                return std::nullopt;
+                return refuse("object");
             }
         }
         for (std::size_t object = 0U; object < manifest->objects.size(); ++object) {
             if (used[object] && !add(manifest->objects[object])) {
-                return std::nullopt;
+                return refuse("object");
             }
         }
         if (!linker->link()) {
-            return std::nullopt;
+            return refuse("link");
         }
         std::vector<StaticKernelNativeEntry> entries(templates.size(), nullptr);
         std::size_t restored = 0U;
@@ -249,7 +263,7 @@ private:
             }
             const auto* const code = linker->find(entry.symbol);
             if (code == nullptr) {
-                return std::nullopt;
+                return refuse("symbol");
             }
             entries[index] = reinterpret_cast<StaticKernelNativeEntry>(
                 const_cast<void*>(code));

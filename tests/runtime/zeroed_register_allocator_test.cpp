@@ -133,6 +133,39 @@ int main()
         small.resize(large);
         check(small[3] == 0U && all_zero(small, 2U), "a reserve then a shrink and grow value-initializes");
     }
+    {
+        // The operations that hand storage over without the allocator, or
+        // shift values in place.
+        Words words(large);
+        words[5] = 5U;
+        words.assign(large * 2U, 0U);
+        check(words.size() == large * 2U && all_zero(words),
+            "assign of more than the capacity value-initializes");
+        words[7] = 7U;
+        words.resize(1U);
+        words.resize(large * 2U);
+        check(all_zero(words), "after assign, a shrink then grow value-initializes");
+        words.assign(large, 3U);
+        words.assign(large, 0U);
+        check(all_zero(words), "assign within the capacity writes zeros over values");
+        words[20] = 20U;
+        words.insert(words.begin(), 4U, 0U);
+        check(words[24] == 20U && words[0] == 0U && all_zero(words, 25U),
+            "insert shifts values and fills zeros");
+        words.erase(words.begin(), words.begin() + 10);
+        check(words[14] == 20U && words[0] == 0U, "erase shifts values");
+        words.resize(15U);
+        words.shrink_to_fit();
+        words.resize(large);
+        check(words[14] == 20U && all_zero(words, 15U),
+            "shrink_to_fit then a grow value-initializes");
+        Words moved { std::move(words), ZeroedRegisterAllocator<std::uint64_t> { } };
+        moved[30] = 30U;
+        moved.resize(16U);
+        moved.resize(large);
+        check(moved[14] == 20U && all_zero(moved, 15U),
+            "the allocator-extended move keeps value-initialization right");
+    }
     if (failures == 0) {
         std::puts("zeroed register allocator: ok");
     }

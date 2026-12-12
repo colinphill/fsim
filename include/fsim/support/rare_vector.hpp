@@ -5,7 +5,9 @@
 #include <type_traits>
 #include <initializer_list>
 #include <memory>
+#include <iterator>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -261,18 +263,20 @@ public:
     {
         return storage().end();
     }
-    [[nodiscard]] iterator begin()
+    // Reading through a non-const vector allocates nothing: an absent
+    // vector's iterators are value-initialized (equal, an empty range).
+    [[nodiscard]] iterator begin() noexcept
     {
-        return mutable_storage().begin();
+        return values_ ? values_->begin() : iterator { };
     }
-    [[nodiscard]] iterator end()
+    [[nodiscard]] iterator end() noexcept
     {
-        return mutable_storage().end();
+        return values_ ? values_->end() : iterator { };
     }
     [[nodiscard]] auto rbegin() const noexcept { return storage().rbegin(); }
     [[nodiscard]] auto rend() const noexcept { return storage().rend(); }
-    [[nodiscard]] auto rbegin() { return mutable_storage().rbegin(); }
-    [[nodiscard]] auto rend() { return mutable_storage().rend(); }
+    [[nodiscard]] auto rbegin() noexcept { return std::reverse_iterator<iterator> { end() }; }
+    [[nodiscard]] auto rend() noexcept { return std::reverse_iterator<iterator> { begin() }; }
     [[nodiscard]] const T& operator[](const size_type index) const noexcept
     {
         return (*values_)[index];
@@ -287,16 +291,19 @@ public:
     }
     [[nodiscard]] T& at(const size_type index)
     {
-        return mutable_storage().at(index);
+        if (!values_) {
+            return empty_storage_at(index);
+        }
+        return values_->at(index);
     }
     [[nodiscard]] const T& front() const { return storage().front(); }
-    [[nodiscard]] T& front() { return mutable_storage().front(); }
+    [[nodiscard]] T& front() { return values_->front(); }
     [[nodiscard]] const T& back() const { return storage().back(); }
-    [[nodiscard]] T& back() { return mutable_storage().back(); }
+    [[nodiscard]] T& back() { return values_->back(); }
     [[nodiscard]] const T* data() const noexcept { return storage().data(); }
-    [[nodiscard]] T* data()
+    [[nodiscard]] T* data() noexcept
     {
-        return mutable_storage().data();
+        return values_ ? values_->data() : nullptr;
     }
 
     void clear() noexcept { values_.reset(); }
@@ -337,24 +344,36 @@ public:
     }
     iterator erase(const_iterator position)
     {
-        return mutable_storage().erase(position);
+        return values_->erase(position);
     }
     iterator erase(const_iterator first, const_iterator last)
     {
-        return mutable_storage().erase(first, last);
+        if (!values_) {
+            // Only the empty range of an absent vector.
+            return iterator { };
+        }
+        return values_->erase(first, last);
     }
+    // A position in an absent vector (from begin() or end() of either
+    // constness) is its start: the vector is made, then inserted into.
     template <typename Iterator>
     iterator insert(const_iterator position, Iterator first, Iterator last)
     {
-        return mutable_storage().insert(position, first, last);
+        const auto at = offset_of(position);
+        auto& storage = mutable_storage();
+        return storage.insert(storage.cbegin() + at, first, last);
     }
     iterator insert(const_iterator position, const T& value)
     {
-        return mutable_storage().insert(position, value);
+        const auto at = offset_of(position);
+        auto& storage = mutable_storage();
+        return storage.insert(storage.cbegin() + at, value);
     }
     iterator insert(const_iterator position, T&& value)
     {
-        return mutable_storage().insert(position, std::move(value));
+        const auto at = offset_of(position);
+        auto& storage = mutable_storage();
+        return storage.insert(storage.cbegin() + at, std::move(value));
     }
     template <typename Iterator>
     void assign(Iterator first, Iterator last)
@@ -372,6 +391,17 @@ public:
     }
     void swap(RareVector& other) noexcept { values_.swap(other.values_); }
 
+    [[nodiscard]] typename Storage::difference_type offset_of(
+        const const_iterator position) const noexcept
+    {
+        return values_ ? position - values_->cbegin()
+                       : typename Storage::difference_type { 0 };
+    }
+    [[noreturn]] static T& empty_storage_at(const size_type index)
+    {
+        (void)empty_storage().at(index);
+        throw std::out_of_range { "RareVector::at" };
+    }
     [[nodiscard]] const Storage& storage() const noexcept
     {
         return values_ ? *values_ : empty_storage();

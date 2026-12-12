@@ -584,7 +584,9 @@ public:
     [[nodiscard]] size_type capacity() const noexcept;
     [[nodiscard]] size_type max_size() const noexcept;
 
-    [[nodiscard]] const Operation& operator[](size_type index) const noexcept;
+    // Not noexcept: the first read of a position a pending binding record
+    // renames makes the record's operations.
+    [[nodiscard]] const Operation& operator[](size_type index) const;
     [[nodiscard]] Operation& operator[](size_type index);
     [[nodiscard]] const Operation& at(size_type index) const;
     [[nodiscard]] Operation& at(size_type index);

@@ -23713,7 +23713,9 @@ public:
         warm_automata_.clear();
         std::unordered_set<std::string> automata;
         for (const auto& code : templates) {
-            warm_checks_.push_back(warm_manifest::check(code));
+            // The digest is made when the template's code is listed
+            // (flush_warm_manifest).
+            warm_checks_.emplace_back();
             for (const auto& inst : code.body->code) {
                 if (inst.op != detail::KOp::sva_tick || inst.sub != 0U || inst.z == 0U) {
                     continue;
@@ -23724,6 +23726,7 @@ public:
                 }
             }
         }
+        warm_templates_.assign(templates.begin(), templates.end());
         warm_keys_ = std::move(keys);
         warm_set_.clear();
         warm_identities_.clear();
@@ -23761,6 +23764,8 @@ public:
             warm_keys_[found->second] = keys[index];
             warm_set_.insert(keys[index]);
             warm_identities_.erase(found);
+            // A template found in the cache lists its code too.
+            warm_dirty_ = true;
         }
     }
 
@@ -23776,14 +23781,19 @@ public:
         manifest.entries.resize(warm_keys_.size());
         for (std::size_t index = 0U; index < warm_keys_.size(); ++index) {
             auto& entry = manifest.entries[index];
-            entry.check = warm_checks_[index];
-            if (warm_keys_[index].empty()) {
-                continue;
-            }
-            const auto record = records_.find(warm_keys_[index]);
+            const auto record = warm_keys_[index].empty()
+                ? records_.end()
+                : records_.find(warm_keys_[index]);
             if (record == records_.end()) {
+                entry.check = warm_manifest::shape_check(warm_templates_[index]);
                 continue;
             }
+            // Made once per template: a large template's digest reads
+            // every instruction.
+            if (warm_checks_[index].empty()) {
+                warm_checks_[index] = warm_manifest::check(warm_templates_[index]);
+            }
+            entry.check = warm_checks_[index];
             const auto [object, added] = objects.try_emplace(record->second.object,
                 static_cast<std::uint32_t>(manifest.objects.size()));
             if (added) {
@@ -25074,6 +25084,9 @@ private:
     /// Warm templates whose key is not known yet (learn_warm_keys).
     std::map<std::tuple<const void*, const void*, unsigned>, std::size_t> warm_identities_;
     std::vector<std::string> warm_checks_;
+    /// The warm templates (their bodies are the kernel's, which outlives
+    /// this generator's use of them), for the checks made at a flush.
+    std::vector<StaticKernelTemplate> warm_templates_;
     std::vector<std::string> warm_automata_;
     std::string warm_stored_;
     bool warm_dirty_ { };

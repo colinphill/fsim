@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Links the native objects the static-kernel code generator cached into this
 // process without the generator (Q-C2-7: a run that only restores cached
-// code does not load LLVM). x86-64 ELF relocatable objects; anything else
+// code does not load LLVM). x86-64 ELF or COFF relocatable objects; anything else
 // is refused, and the caller restores through the generator instead.
 #pragma once
 
