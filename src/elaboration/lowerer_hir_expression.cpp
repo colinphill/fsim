@@ -20804,6 +20804,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             // Before its first sample the expression has its initial value
             // (16.9.3): a constant's own value, and zero for a 2-state one.
             if (signal && *signal < design_.signals_.size()) {
+                guard_design_write();
                 auto& initial = design_.signals_[*signal].initial_value;
                 const auto width = initial.width();
                 if (const auto constant

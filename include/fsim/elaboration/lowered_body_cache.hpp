@@ -50,18 +50,37 @@ struct CachedBodyReference {
         signal_declaration,
         container_declaration,
         string_declaration,
+        // A container made before the group as storage of the HIR
+        // declaration at (`index` unit, `ordinal`) in role `part`: the one
+        // container of that declaration and role in the design's
+        // declaration storage (DeclarationStorageKey, StorageRole `part`),
+        // or in a package's VHDL support storage (role `part`: the
+        // initialized flag, the value).
+        container_storage,
+        container_support,
+        // A container of a protected object made before the group: member
+        // `part` of the one protected object of the HIR declaration at
+        // (`index` unit, `ordinal`).
+        protected_member,
+        // A container the group's member storage `index` made: its member
+        // `part` (CachedProtectedStorage).
+        made_member,
     };
     Kind kind { Kind::requested };
     std::string text;
     std::uint32_t index { };
     std::uint32_t ordinal { };
+    // The role (container_storage, container_support) or member
+    // (protected_member, made_member).
+    std::uint32_t part { };
 
     friend bool operator==(const CachedBodyReference&, const CachedBodyReference&) = default;
 };
 
 // A package object request (Lowerer::request_package_*): `object` 0
 // constant signal, 1 container, 2 string, 3 protected object, of the
-// declaration at (`unit`, `ordinal`).
+// declaration at (`unit`, `ordinal`); or 4: the group's member storage
+// `ordinal` (CachedProtectedStorage), made in this order among them.
 struct CachedBodyRequest {
     std::uint8_t object { };
     std::uint32_t unit { };
@@ -95,6 +114,28 @@ struct CachedVpiCallee {
     friend bool operator==(const CachedVpiCallee&, const CachedVpiCallee&) = default;
 };
 
+// The storage of a protected object's private variables, which a body
+// makes at the object's first use (Lowerer::hir_vhdl_protected_object_storage):
+// the object (anchor container, reference `anchor`) and per variable its
+// declaration (reference), and its container's type and shape or, for a
+// variable of protected type, that type's name (a nested object).
+struct CachedProtectedMember {
+    std::uint32_t declaration { };
+    std::optional<std::string> nested_type;
+    runtime::simir::ContainerType type;
+    std::vector<runtime::simir::ContainerDimension> dimensions;
+    bool signed_value { };
+    std::uint32_t width { };
+
+    friend bool operator==(const CachedProtectedMember&, const CachedProtectedMember&) = default;
+};
+struct CachedProtectedStorage {
+    std::uint32_t anchor { };
+    std::vector<CachedProtectedMember> members;
+
+    friend bool operator==(const CachedProtectedStorage&, const CachedProtectedStorage&) = default;
+};
+
 struct CachedBodyGroup {
     // The units its HIR ids are spelled by (logical keys,
     // HirIdSpelling::unit_key).
@@ -109,6 +150,8 @@ struct CachedBodyGroup {
     std::vector<CachedBodyKey> keys;
     // In the order the lowering recorded them.
     std::vector<CachedVpiCallee> vpi_callees;
+    // Indexed by the member storage requests (object 4).
+    std::vector<CachedProtectedStorage> protected_storage;
 };
 
 /// Keeps entries between elaborations (the application's store).

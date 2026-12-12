@@ -1089,6 +1089,9 @@ struct VhdlProtectedObjectInfo {
     // occurrence's path and the declaration), not a hierarchical name
     // (gate BE H5).
     bool storage_key_name { };
+    // The declaration this is the object of (a package's or an
+    // architecture's shared variable); none for one a lowering made.
+    std::optional<semantic::DeclarationId> hir_declaration;
 };
 
 /// The interface-handle table of the hierarchy builder (instance path ->

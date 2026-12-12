@@ -89,6 +89,11 @@ def fill_then_replay(fsim, workspace, top):
     check(filled.get("filled", 0) > 0 and filled.get("loaded") == 0,
           f"{top}: first elaboration filled nothing: {filled}")
     check(first_result, f"{top}: no RESULT line")
+    # Every group these fixtures lower can be cached: package objects,
+    # a protected object and a constant's storage included.
+    refused = {key: value for key, value in filled.items()
+               if key.startswith("refused")}
+    check(not refused, f"{top}: groups refused: {refused}")
     replayed, second_digest, second_result = elaborate(fsim, workspace, top)
     check(replayed.get("loaded") == filled["filled"]
           and replayed.get("replayed") == filled["filled"]
@@ -118,7 +123,8 @@ def main():
         run(arguments.fsim, workspace, "compile", "-q", "--standard", "2008",
             "calc_pkg.vhd", "tb.vhd")
         result = fill_then_replay(arguments.fsim, workspace, "work.tb")
-        check(result == ["RESULT total=30 ticks=8"], f"vhdl: {result}")
+        check(result == ["RESULT total=30 ticks=8 counter=7 pair=8"],
+              f"vhdl: {result}")
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 

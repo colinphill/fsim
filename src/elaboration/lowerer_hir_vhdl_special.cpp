@@ -2349,6 +2349,57 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     return true;
 }
 
+std::vector<ContainerObjectId> Lowerer::make_hir_vhdl_protected_member_storage(
+    const ContainerObjectId anchor,
+    const std::span<const HirVhdlProtectedMemberSpec> members)
+{
+    const auto& first = design_.vhdl_protected_object_info_[
+        *design_.protected_object_first_anchored(anchor)];
+    const auto object_name = first.name;
+    // A private protected variable of a keyed object is keyed too.
+    const bool keyed_name = first.storage_key_name;
+    const auto owner = ElaboratedDesign::owner_of(design_.container_owners_, anchor);
+    std::vector<VhdlProtectedMemberInfo> created;
+    std::vector<ContainerObjectId> made;
+    created.reserve(members.size());
+    made.reserve(members.size());
+    for (const auto& member : members) {
+        const auto name = object_name + "." + member.name;
+        if (member.nested_type) {
+            const auto nested = create_hir_vhdl_protected_anchor(
+                name, *member.nested_type, member.source, owner);
+            design_.vhdl_protected_object_info_.back().storage_key_name
+                = keyed_name;
+            created.push_back(VhdlProtectedMemberInfo {
+                member.name, false, 0U, 0U, nested, member.source });
+            made.push_back(nested);
+            continue;
+        }
+        guard_design_write();
+        const auto storage = static_cast<ContainerObjectId>(
+            design_.container_objects_.size());
+        ElaboratedDesign::record_owner(design_.container_owners_,
+            design_.container_object_info_.size(), owner); // gate BE H5
+        design_.container_object_info_.push_back(ContainerObjectInfo {
+            storage, name, member.type, member.source,
+            false, frontend::PortDirection::Unknown, std::nullopt });
+        design_.container_object_info_.back().vhdl_value_dimensions
+            = member.dimensions;
+        design_.container_objects_.push_back(ContainerObject {
+            name, default_container_value(member.type), std::nullopt });
+        design_.container_by_name_.emplace(name, storage);
+        created.push_back(VhdlProtectedMemberInfo {
+            member.name, member.signed_value, 0U, member.width,
+            storage, member.source });
+        made.push_back(storage);
+    }
+    // Creating nested objects may have moved the registry.
+    auto& object = design_.vhdl_protected_object_info_[
+        *design_.protected_object_first_anchored(anchor)];
+    object.members.insert(object.members.end(), created.begin(), created.end());
+    return made;
+}
+
 std::optional<std::vector<Lowerer::HirVhdlProtectedMember>>
 Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
     const semantic::vhdl::TypeDefinition& body)
@@ -2385,14 +2436,16 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
     }
     collect(body);
     // Member storage is created the first time the object is used. A
-    // private variable of protected type is an object of its own.
+    // private variable of protected type is an object of its own. What each
+    // variable's storage is is decided first (reporting what has none), then
+    // made (make_hir_vhdl_protected_member_storage, which a lowered-body
+    // cache replay runs again from what this decided).
     if (object->members.size() == 1U) {
         const auto object_name = object->name;
-        // A private protected variable of a keyed object is keyed too.
-        const bool keyed_name = object->storage_key_name;
         // A pool's private variables hold one value per object.
         const bool pooled = hir_vhdl_protected_pool_anchor(anchor);
-        std::vector<VhdlProtectedMemberInfo> created;
+        std::vector<HirVhdlProtectedMemberSpec> specs;
+        specs.reserve(member_ids.size());
         for (const auto member_id : member_ids) {
             const auto* member = find_vhdl_declaration(
                 *specialized_hir_unit_, member_id);
@@ -2405,25 +2458,21 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 : std::nullopt;
             hir_process_scope_ = saved_scope;
             const auto name = object_name + "." + member->name;
+            HirVhdlProtectedMemberSpec spec;
+            spec.declaration = member_id;
+            spec.name = member->name;
+            spec.source = hir_source_span(member->source);
             if (subtype && hir_vhdl_subtype_protected_type(*subtype)) {
                 if (pooled) {
                     report("FSIM-ELAB-VHPROTECTED-025",
                         "protected private variable '" + name
                             + "' of an allocated protected object is not "
                               "supported",
-                        hir_source_span(member->source));
+                        spec.source);
                     return std::nullopt;
                 }
-                const auto nested = create_hir_vhdl_protected_anchor(
-                    name, subtype->type_mark.spelling,
-                    hir_source_span(member->source),
-                    ElaboratedDesign::owner_of(
-                        design_.container_owners_, anchor));
-                design_.vhdl_protected_object_info_.back().storage_key_name
-                    = keyed_name;
-                created.push_back(VhdlProtectedMemberInfo {
-                    member->name, false, 0U, 0U, nested,
-                    hir_source_span(member->source) });
+                spec.nested_type = subtype->type_mark.spelling;
+                specs.push_back(std::move(spec));
                 continue;
             }
             const bool file
@@ -2437,7 +2486,7 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 report("FSIM-ELAB-VHPROTECTED-017",
                     "protected private variable '" + name
                         + "' has no packed representation",
-                    hir_source_span(member->source));
+                    spec.source);
                 return std::nullopt;
             }
             ContainerType type;
@@ -2459,22 +2508,12 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 type.index_right = 0;
                 type.dimensions.push_back({ 0, 0 });
             }
-            guard_design_write();
-            const auto storage = static_cast<ContainerObjectId>(
-                design_.container_objects_.size());
-            ElaboratedDesign::record_owner(design_.container_owners_,
-                design_.container_object_info_.size(), ElaboratedDesign::owner_of(design_.container_owners_, anchor)); // gate BE H5
-            design_.container_object_info_.push_back(ContainerObjectInfo {
-                storage, name, type, hir_source_span(member->source),
-                false, frontend::PortDirection::Unknown, std::nullopt });
             if (!file && !pooled
                 && type.element_kind != ContainerElementKind::String) {
                 // An array variable's index ranges, read where its subtype
                 // was (the protected body).
                 const auto shape
                     = hir_vhdl_subtype_shape(*subtype, member->scope);
-                auto& dimensions
-                    = design_.container_object_info_.back().vhdl_value_dimensions;
                 const auto fits = [](const std::int64_t bound) {
                     return bound >= std::numeric_limits<std::int32_t>::min()
                         && bound <= std::numeric_limits<std::int32_t>::max();
@@ -2482,28 +2521,29 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 if (shape && shape->complete() && !shape->null()) {
                     for (const auto& range : shape->ranges) {
                         if (!fits(range->left) || !fits(range->right)) {
-                            dimensions.clear();
+                            spec.dimensions.clear();
                             break;
                         }
-                        dimensions.emplace_back(
+                        spec.dimensions.emplace_back(
                             static_cast<std::int32_t>(range->left),
                             static_cast<std::int32_t>(range->right));
                     }
                 }
             }
-            design_.container_objects_.push_back(ContainerObject {
-                name, default_container_value(type), std::nullopt });
-            design_.container_by_name_.emplace(name, storage);
-            created.push_back(VhdlProtectedMemberInfo {
-                member->name, !file && subtype->signed_value, 0U, *width,
-                storage, hir_source_span(member->source) });
+            spec.type = std::move(type);
+            spec.signed_value = !file && subtype->signed_value;
+            spec.width = static_cast<std::uint32_t>(*width);
+            specs.push_back(std::move(spec));
         }
+        const auto objects = design_object_count();
+        const auto writes = design_writes_noted();
+        auto made = make_hir_vhdl_protected_member_storage(anchor, specs);
+        body_cache_note_protected_storage(
+            anchor, std::move(specs), std::move(made), objects, writes);
         // Creating nested objects may have moved the registry.
         // BD2 E1 R2c: the same lookup after the registry grew.
         object = &design_.vhdl_protected_object_info_[
             *design_.protected_object_first_anchored(anchor)];
-        object->members.insert(
-            object->members.end(), created.begin(), created.end());
     }
     if (object->members.size() != member_ids.size() + 1U) {
         return std::nullopt;

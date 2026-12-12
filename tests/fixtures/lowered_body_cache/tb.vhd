@@ -12,8 +12,11 @@ begin
     for i in 1 to 4 loop
       accumulate(total, i);
     end loop;
+    bump(3);
+    bump(4);
     report "RESULT total=" & integer'image(total) & " ticks="
-      & integer'image(with_ticks(1));
+      & integer'image(with_ticks(1)) & " counter="
+      & integer'image(counter.get) & " pair=" & integer'image(pair_sum(1));
     wait;
   end process;
 end architecture;

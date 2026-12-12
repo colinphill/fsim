@@ -29719,6 +29719,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     + ":" + object_type->vhdl->name;
             object.declaration_span = compiled_source_span(
                 *compiled_, declaration.source);
+            object.hir_declaration = declaration.id;
 
             // The body completes the declaration of the same package: each
             // instance of a generic package has its own (IEEE 1076-2008

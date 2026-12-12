@@ -1747,7 +1747,8 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
     const auto published_before = nesting.published;
     const BodyCacheMark mark { first_program, signals_before, containers_before,
         strings_before, cached_before, published_before, diagnostics_.size(),
-        design_writes_noted(), hir_cached_design_writes_ };
+        design_writes_noted(), hir_cached_design_writes_,
+        hir_request_design_objects_, hir_request_design_writes_ };
     struct Lowered {
         std::optional<HirSharedSubprogram> program;
         bool recursive { };

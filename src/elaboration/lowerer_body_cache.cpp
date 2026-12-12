@@ -69,6 +69,42 @@ namespace detail {
         DeclarationObjects container_objects;
         DeclarationObjects string_objects;
 
+        // The containers the design keeps by declaration and role: its
+        // declaration storage (source 0) and a package's VHDL support
+        // storage (source 1), each (source, declaration, role) with its one
+        // container or ambiguous. Read again when either table grew; an
+        // answer is checked against the table by its full key.
+        struct RoleObjects {
+            static constexpr std::size_t kUnread = static_cast<std::size_t>(-1);
+            std::size_t storage_read { kUnread };
+            std::size_t support_read { kUnread };
+            struct Entry {
+                std::uint32_t container { kAmbiguous };
+                DeclarationStorageKey key;
+            };
+            std::unordered_map<std::uint64_t, Entry> by_role;
+            std::unordered_map<std::uint32_t, std::uint64_t> role_of;
+            static constexpr std::uint64_t kAmbiguousRole = ~std::uint64_t { };
+
+            [[nodiscard]] static std::uint64_t pack(const std::uint8_t source,
+                const std::uint32_t declaration, const std::uint8_t role) noexcept
+            {
+                return (std::uint64_t { source } << 40U)
+                    | (std::uint64_t { role } << 32U) | declaration;
+            }
+        };
+        RoleObjects role_objects;
+
+        // The VHDL protected objects of each HIR declaration (one, or
+        // ambiguous) and the member each container is of, as far as the
+        // table was read; read again when it grew or an answer missed.
+        struct ProtectedMembers {
+            std::size_t read { RoleObjects::kUnread };
+            std::unordered_map<std::uint32_t, std::uint32_t> by_declaration;
+            std::unordered_map<std::uint32_t, std::uint64_t> member_of;
+        };
+        ProtectedMembers protected_members;
+
         // The keys replayed groups entered (not the groups' own).
         std::unordered_map<std::string, ElaboratedDesign::CachedSubprogramKey> replayed_keys;
 
@@ -198,6 +234,196 @@ namespace {
         return state.string_objects;
     }
 
+    // The role index read up to now (LoweredBodyCacheState::RoleObjects).
+    template <typename Storage, typename Support>
+    detail::LoweredBodyCacheState::RoleObjects& role_objects(
+        detail::LoweredBodyCacheState& state, const Storage& storage,
+        const Support& support, const bool again = false)
+    {
+        auto& roles = state.role_objects;
+        if (!again && roles.storage_read == storage.size()
+            && roles.support_read == support.size()) {
+            return roles;
+        }
+        using Roles = detail::LoweredBodyCacheState::RoleObjects;
+        roles.by_role.clear();
+        roles.role_of.clear();
+        const auto add = [&](const std::uint64_t packed, const std::uint32_t container,
+                             const DeclarationStorageKey& key) {
+            const auto [found, inserted]
+                = roles.by_role.try_emplace(packed, Roles::Entry { container, key });
+            if (!inserted && found->second.container != container) {
+                found->second.container = LoweredBodyCacheState::kAmbiguous;
+            }
+            const auto [at, fresh] = roles.role_of.try_emplace(container, packed);
+            if (!fresh && at->second != packed) {
+                at->second = Roles::kAmbiguousRole;
+            }
+        };
+        for (const auto& [key, container] : storage) {
+            add(Roles::pack(0U, key.declaration.value(),
+                    static_cast<std::uint8_t>(key.role)),
+                static_cast<std::uint32_t>(container), key);
+        }
+        // A package's support storage alone (no occurrence, no instance
+        // path): an instance's is the instance's.
+        for (const auto& [key, container] : support) {
+            const auto& [occurrence, instances, declaration, role] = key;
+            if (occurrence != ~std::uint64_t { } || !instances.empty()
+                || declaration > 0xffff'fffeU) {
+                continue;
+            }
+            add(Roles::pack(1U, static_cast<std::uint32_t>(declaration), role),
+                static_cast<std::uint32_t>(container), DeclarationStorageKey { });
+        }
+        roles.storage_read = storage.size();
+        roles.support_read = support.size();
+        return roles;
+    }
+
+    // The one container of (`source`, `declaration`, `role`), checked
+    // against its table.
+    template <typename Storage, typename Support>
+    [[nodiscard]] std::optional<std::uint32_t> role_container(
+        detail::LoweredBodyCacheState& state, const Storage& storage,
+        const Support& support, const std::uint8_t source,
+        const std::uint32_t declaration, const std::uint8_t role)
+    {
+        using Roles = detail::LoweredBodyCacheState::RoleObjects;
+        for (const auto again : { false, true }) {
+            const auto& roles = role_objects(state, storage, support, again);
+            const auto found = roles.by_role.find(Roles::pack(source, declaration, role));
+            if (found == roles.by_role.end()
+                || found->second.container == LoweredBodyCacheState::kAmbiguous) {
+                return std::nullopt;
+            }
+            const auto container = found->second.container;
+            if (source == 0U) {
+                const auto at = storage.find(found->second.key);
+                if (at != storage.end() && at->second == container) {
+                    return container;
+                }
+            } else {
+                const auto at = support.find(std::tuple { ~std::uint64_t { },
+                    std::vector<std::uint64_t> { }, std::uint64_t { declaration }, role });
+                if (at != support.end() && at->second == container) {
+                    return container;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The (source, declaration, role) `container` is the one container of.
+    struct ContainerRole {
+        std::uint8_t source { };
+        std::uint32_t declaration { };
+        std::uint8_t role { };
+    };
+    template <typename Storage, typename Support>
+    [[nodiscard]] std::optional<ContainerRole> container_role(
+        detail::LoweredBodyCacheState& state, const Storage& storage,
+        const Support& support, const std::uint32_t container)
+    {
+        using Roles = detail::LoweredBodyCacheState::RoleObjects;
+        const auto& roles = role_objects(state, storage, support);
+        const auto found = roles.role_of.find(container);
+        if (found == roles.role_of.end() || found->second == Roles::kAmbiguousRole) {
+            return std::nullopt;
+        }
+        const ContainerRole value { static_cast<std::uint8_t>(found->second >> 40U),
+            static_cast<std::uint32_t>(found->second & 0xffff'ffffU),
+            static_cast<std::uint8_t>((found->second >> 32U) & 0xffU) };
+        if (role_container(state, storage, support, value.source, value.declaration,
+                value.role)
+            != container) {
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    template <typename Infos>
+    detail::LoweredBodyCacheState::ProtectedMembers& protected_members(
+        detail::LoweredBodyCacheState& state, const Infos& infos, const bool again)
+    {
+        auto& members = state.protected_members;
+        if (!again && members.read == infos.size()) {
+            return members;
+        }
+        using Roles = detail::LoweredBodyCacheState::RoleObjects;
+        members.by_declaration.clear();
+        members.member_of.clear();
+        for (std::size_t object { }; object < infos.size(); ++object) {
+            const auto& info = infos[object];
+            if (!info.hir_declaration) {
+                continue;
+            }
+            const auto declaration = info.hir_declaration->value();
+            const auto [found, inserted] = members.by_declaration.try_emplace(
+                declaration, static_cast<std::uint32_t>(object));
+            if (!inserted) {
+                found->second = LoweredBodyCacheState::kAmbiguous;
+            }
+            for (std::size_t member { }; member < info.members.size(); ++member) {
+                const auto packed = (std::uint64_t { declaration } << 32U) | member;
+                const auto [at, fresh] = members.member_of.try_emplace(
+                    static_cast<std::uint32_t>(info.members[member].storage), packed);
+                if (!fresh && at->second != packed) {
+                    at->second = Roles::kAmbiguousRole;
+                }
+            }
+        }
+        members.read = infos.size();
+        return members;
+    }
+
+    // The container of member `member` of the one protected object of
+    // `declaration`.
+    template <typename Infos>
+    [[nodiscard]] std::optional<std::uint32_t> protected_member_container(
+        detail::LoweredBodyCacheState& state, const Infos& infos,
+        const std::uint32_t declaration, const std::uint32_t member)
+    {
+        for (const auto again : { false, true }) {
+            const auto& members = protected_members(state, infos, again);
+            const auto found = members.by_declaration.find(declaration);
+            if (found == members.by_declaration.end()
+                || found->second == LoweredBodyCacheState::kAmbiguous
+                || found->second >= infos.size()) {
+                continue;
+            }
+            const auto& info = infos[found->second];
+            if (info.hir_declaration && info.hir_declaration->value() == declaration
+                && member < info.members.size()) {
+                return static_cast<std::uint32_t>(info.members[member].storage);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The (declaration, member) `container` is the protected member of.
+    template <typename Infos>
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    container_member(detail::LoweredBodyCacheState& state, const Infos& infos,
+        const std::uint32_t container)
+    {
+        using Roles = detail::LoweredBodyCacheState::RoleObjects;
+        for (const auto again : { false, true }) {
+            const auto& members = protected_members(state, infos, again);
+            const auto found = members.member_of.find(container);
+            if (found == members.member_of.end() || found->second == Roles::kAmbiguousRole) {
+                continue;
+            }
+            const auto declaration = static_cast<std::uint32_t>(found->second >> 32U);
+            const auto member = static_cast<std::uint32_t>(found->second & 0xffff'ffffU);
+            if (protected_member_container(state, infos, declaration, member) == container) {
+                return std::pair { declaration, member };
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] DesignIdKind object_kind(const Reference::Kind kind) noexcept
     {
         return kind == Reference::Kind::signal_declaration ? DesignIdKind::signal
@@ -286,6 +512,15 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     if (made != hir_cached_design_objects_ - mark.cached) {
         return refuse("design objects");
     }
+    // What the body made once by itself (a protected object's member
+    // storage, a constant's or file's support storage, heap storage) a
+    // replay, which only makes the requests again, would not make.
+    if (hir_cached_design_objects_ - mark.cached
+            != hir_request_design_objects_ - mark.request_objects
+        || hir_cached_design_writes_ - mark.cached_writes
+            != hir_request_design_writes_ - mark.request_writes) {
+        return refuse("objects the body made once");
+    }
     // Every other design write the lowering made is one a replay makes
     // again: those of its package object requests, its keys and shapes.
     if (design_writes_noted() - mark.writes
@@ -331,6 +566,11 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     std::map<std::pair<DesignIdKind, std::uint32_t>, std::uint32_t> requested;
     for (std::size_t index { }; index < recording.requests.size(); ++index) {
         const auto [object, declaration] = recording.requests[index];
+        if (object == 4U) {
+            // Member storage (`declaration`: its index), spelled below.
+            group.requests.push_back(CachedBodyRequest { object, 0U, declaration });
+            continue;
+        }
         const auto spelled = spelling.spell(HirTable::declaration, declaration);
         if (!spelled) {
             return refuse("request declaration without a spelling");
@@ -343,24 +583,41 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         }
     }
 
-    std::map<std::tuple<Reference::Kind, std::string, std::uint32_t, std::uint32_t>,
+    std::map<std::tuple<Reference::Kind, std::string, std::uint32_t, std::uint32_t,
+                 std::uint32_t>,
         std::uint32_t>
         reference_index;
     const auto reference = [&](Reference value) {
         const auto [found, inserted] = reference_index.try_emplace(
-            std::tuple { value.kind, value.text, value.index, value.ordinal },
+            std::tuple { value.kind, value.text, value.index, value.ordinal, value.part },
             static_cast<std::uint32_t>(group.references.size()));
         if (inserted) {
             group.references.push_back(std::move(value));
         }
         return found->second;
     };
+    // The containers its member storage made.
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> made_members;
+    for (std::uint32_t storage { }; storage < recording.protected_storage.size(); ++storage) {
+        const auto& containers = recording.protected_storage[storage].made;
+        for (std::uint32_t member { }; member < containers.size(); ++member) {
+            made_members.try_emplace(static_cast<std::uint32_t>(containers[member]),
+                std::pair { storage, member });
+        }
+    }
     const char* refusal = nullptr;
     const auto spell_id = [&](const DesignIdKind kind, std::uint32_t& id) {
         switch (kind) {
         case DesignIdKind::signal:
         case DesignIdKind::container:
         case DesignIdKind::string_object: {
+            if (kind == DesignIdKind::container) {
+                if (const auto found = made_members.find(id); found != made_members.end()) {
+                    id = reference({ Reference::Kind::made_member, { },
+                        found->second.first, 0U, found->second.second });
+                    return true;
+                }
+            }
             if (const auto found = requested.find(std::pair { kind, id });
                 found != requested.end()) {
                 id = reference({ Reference::Kind::requested, { }, found->second, 0U });
@@ -374,6 +631,32 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
                     || !objects.object(declared->second)
                 ? std::nullopt
                 : spelling.spell(HirTable::declaration, declared->second);
+            // A container of a declaration in a role (a protected object,
+            // a constant's initialized flag).
+            if (!spelled && kind == DesignIdKind::container) {
+                if (const auto role = container_role(state,
+                        design_.declaration_containers_, design_.vhdl_support_storage_, id)) {
+                    if (const auto declaration
+                        = spelling.spell(HirTable::declaration, role->declaration)) {
+                        id = reference({ role->source == 0U
+                                    ? Reference::Kind::container_storage
+                                    : Reference::Kind::container_support,
+                            { }, unit_index(declaration->unit), declaration->ordinal,
+                            role->role });
+                        return true;
+                    }
+                }
+                if (const auto member = container_member(
+                        state, design_.vhdl_protected_object_info_, id)) {
+                    if (const auto declaration
+                        = spelling.spell(HirTable::declaration, member->first)) {
+                        id = reference({ Reference::Kind::protected_member, { },
+                            unit_index(declaration->unit), declaration->ordinal,
+                            member->second });
+                        return true;
+                    }
+                }
+            }
             if (!spelled) {
                 refusal = kind == DesignIdKind::signal
                     ? "signal without a declaration of its own"
@@ -420,6 +703,29 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
         }
         return true;
     };
+
+    // Its member storage: the object and what each variable's storage is.
+    for (const auto& storage : recording.protected_storage) {
+        auto anchor = static_cast<std::uint32_t>(storage.anchor);
+        if (!spell_id(DesignIdKind::container, anchor)) {
+            return refuse(refusal != nullptr ? refusal : "member storage object");
+        }
+        CachedProtectedStorage cached { anchor, { } };
+        cached.members.reserve(storage.members.size());
+        for (const auto& member : storage.members) {
+            const auto declaration
+                = spelling.spell(HirTable::declaration, member.declaration.value());
+            if (!declaration) {
+                return refuse("member without a spelling");
+            }
+            cached.members.push_back(CachedProtectedMember {
+                reference({ Reference::Kind::declaration, { },
+                    unit_index(declaration->unit), declaration->ordinal }),
+                member.nested_type, member.type, member.dimensions, member.signed_value,
+                member.width });
+        }
+        group.protected_storage.push_back(std::move(cached));
+    }
 
     group.programs.reserve(count);
     group.records.reserve(count);
@@ -480,6 +786,33 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
             case Reference::Kind::external_program:
                 id = state.program_by_key.at(value.text);
                 return true;
+            case Reference::Kind::made_member:
+                id = static_cast<std::uint32_t>(
+                    recording.protected_storage.at(value.index).made.at(value.part));
+                return true;
+            case Reference::Kind::container_storage:
+            case Reference::Kind::container_support:
+            case Reference::Kind::protected_member: {
+                const auto unit = spelling.unit(group.units[value.index]);
+                const auto declaration = unit
+                    ? spelling.find(HirTable::declaration,
+                          SpelledHirId { *unit, value.ordinal })
+                    : std::nullopt;
+                const auto object = !declaration ? std::nullopt
+                    : value.kind == Reference::Kind::protected_member
+                    ? protected_member_container(state,
+                          design_.vhdl_protected_object_info_, *declaration, value.part)
+                    : role_container(state, design_.declaration_containers_,
+                          design_.vhdl_support_storage_,
+                          value.kind == Reference::Kind::container_storage ? 0U : 1U,
+                          *declaration, static_cast<std::uint8_t>(value.part));
+                if (!object) {
+                    ok = false;
+                    return false;
+                }
+                id = *object;
+                return true;
+            }
             case Reference::Kind::signal_declaration:
             case Reference::Kind::container_declaration:
             case Reference::Kind::string_declaration: {
@@ -572,6 +905,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         switch (value.kind) {
         case Reference::Kind::requested:
         case Reference::Kind::group_program:
+        case Reference::Kind::made_member:
             continue;
         case Reference::Kind::external_program: {
             const auto found = state.program_by_key.find(value.text);
@@ -589,7 +923,10 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         if (value.index >= units.size()) {
             return miss("unit index");
         }
-        const auto declared_object = value.kind == Reference::Kind::signal_declaration
+        const auto declared_object = value.kind == Reference::Kind::container_storage
+            || value.kind == Reference::Kind::container_support
+            || value.kind == Reference::Kind::protected_member
+            || value.kind == Reference::Kind::signal_declaration
             || value.kind == Reference::Kind::container_declaration
             || value.kind == Reference::Kind::string_declaration;
         const auto found = spelling.find(
@@ -599,11 +936,31 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             return miss("HIR id");
         }
         if (declared_object) {
-            const auto object
-                = objects_of(object_kind(value.kind))
-                      .object(*found);
+            std::optional<std::uint32_t> object;
+            switch (value.kind) {
+            case Reference::Kind::protected_member:
+                object = protected_member_container(
+                    state, design_.vhdl_protected_object_info_, *found, value.part);
+                break;
+            case Reference::Kind::container_storage:
+            case Reference::Kind::container_support:
+                object = role_container(state, design_.declaration_containers_,
+                    design_.vhdl_support_storage_,
+                    value.kind == Reference::Kind::container_storage ? 0U : 1U, *found,
+                    static_cast<std::uint8_t>(value.part));
+                break;
+            default:
+                object = objects_of(object_kind(value.kind)).object(*found);
+                break;
+            }
             if (!object) {
-                return miss("object of a declaration");
+                return miss(value.kind == Reference::Kind::protected_member
+                        ? "protected member of a declaration"
+                        : value.kind == Reference::Kind::container_storage
+                        ? "storage of a declaration"
+                        : value.kind == Reference::Kind::container_support
+                        ? "support storage of a declaration"
+                        : "object of a declaration");
             }
             resolved[index] = *object;
             continue;
@@ -620,9 +977,77 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             return miss("call reference");
         }
     }
+    // Its member storage, as the lowering decided it: each object (named
+    // before, by an earlier request or by earlier member storage) without
+    // member storage yet, and each variable's declaration.
+    if (!group->protected_storage.empty() && specialized_hir_unit_ == nullptr) {
+        return miss("member storage outside a unit");
+    }
+    std::vector<std::vector<HirVhdlProtectedMemberSpec>> member_specs;
+    member_specs.reserve(group->protected_storage.size());
+    for (const auto& storage : group->protected_storage) {
+        if (storage.anchor >= group->references.size()) {
+            return miss("member storage object");
+        }
+        const auto& anchor = group->references[storage.anchor];
+        switch (anchor.kind) {
+        case Reference::Kind::requested:
+        case Reference::Kind::made_member:
+            break;
+        case Reference::Kind::container_declaration:
+        case Reference::Kind::container_storage:
+        case Reference::Kind::container_support:
+        case Reference::Kind::protected_member: {
+            const auto object = design_.protected_object_first_anchored(
+                static_cast<ContainerObjectId>(resolved[storage.anchor]));
+            if (!object
+                || design_.vhdl_protected_object_info_[*object].members.size() != 1U) {
+                return miss("member storage of an object");
+            }
+            break;
+        }
+        default:
+            return miss("member storage object");
+        }
+        std::vector<HirVhdlProtectedMemberSpec> specs;
+        specs.reserve(storage.members.size());
+        for (const auto& member : storage.members) {
+            if (member.declaration >= group->references.size()
+                || group->references[member.declaration].kind
+                    != Reference::Kind::declaration) {
+                return miss("member declaration");
+            }
+            const auto id = semantic::DeclarationId::from_index(resolved[member.declaration]);
+            const auto* declaration
+                = specialized_hir_unit_->design().vhdl_hir.find_declaration(id);
+            if (declaration == nullptr) {
+                return miss("member declaration");
+            }
+            specs.push_back(HirVhdlProtectedMemberSpec { id, declaration->name,
+                member.nested_type, member.type, member.dimensions, member.signed_value,
+                member.width, hir_source_span(declaration->source) });
+        }
+        member_specs.push_back(std::move(specs));
+    }
     std::vector<semantic::DeclarationId> declarations;
     declarations.reserve(group->requests.size());
-    for (const auto& request : group->requests) {
+    for (std::size_t index { }; index < group->requests.size(); ++index) {
+        const auto& request = group->requests[index];
+        if (request.object == 4U) {
+            // Member storage after what names its object.
+            if (request.ordinal >= group->protected_storage.size()) {
+                return miss("member storage index");
+            }
+            const auto& anchor
+                = group->references[group->protected_storage[request.ordinal].anchor];
+            if ((anchor.kind == Reference::Kind::requested && anchor.index >= index)
+                || (anchor.kind == Reference::Kind::made_member
+                    && anchor.index >= request.ordinal)) {
+                return miss("member storage order");
+            }
+            declarations.emplace_back();
+            continue;
+        }
         if (request.unit >= units.size()) {
             return miss("unit index");
         }
@@ -634,13 +1059,44 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
         declarations.push_back(*found);
     }
 
-    // Its package object requests, in order.
+    // Its package object requests and member storage, in order.
     std::vector<std::optional<std::uint32_t>> results;
     results.reserve(group->requests.size());
+    std::vector<std::vector<ContainerObjectId>> made(group->protected_storage.size());
     for (std::size_t index { }; index < group->requests.size(); ++index) {
         const auto declaration = declarations[index];
         std::optional<std::uint32_t> result;
         switch (group->requests[index].object) {
+        case 4U: {
+            const auto storage = group->requests[index].ordinal;
+            const auto& value = group->references[group->protected_storage[storage].anchor];
+            std::optional<ContainerObjectId> anchor;
+            if (value.kind == Reference::Kind::requested) {
+                if (const auto earlier = results[value.index]) {
+                    anchor = static_cast<ContainerObjectId>(*earlier);
+                }
+            } else if (value.kind == Reference::Kind::made_member) {
+                if (value.part < made[value.index].size()) {
+                    anchor = made[value.index][value.part];
+                }
+            } else {
+                anchor = static_cast<ContainerObjectId>(
+                    resolved[group->protected_storage[storage].anchor]);
+            }
+            const auto object = anchor
+                ? design_.protected_object_first_anchored(*anchor)
+                : std::nullopt;
+            if (!object
+                || design_.vhdl_protected_object_info_[*object].members.size() != 1U) {
+                // The requests before it are made: the lowering made this
+                // object, with no member storage.
+                return miss("member storage of a requested object");
+            }
+            made[storage] = make_hir_vhdl_protected_member_storage(
+                *anchor, member_specs[storage]);
+            results.emplace_back();
+            continue;
+        }
         case 0U:
             result = request_package_constant_signal(declaration);
             break;
@@ -668,6 +1124,11 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
             resolved[index] = *results[value.index];
         } else if (value.kind == Reference::Kind::group_program) {
             resolved[index] = static_cast<std::uint32_t>(first + value.index);
+        } else if (value.kind == Reference::Kind::made_member) {
+            if (value.index >= made.size() || value.part >= made[value.index].size()) {
+                return miss("made member");
+            }
+            resolved[index] = static_cast<std::uint32_t>(made[value.index][value.part]);
         }
     }
 

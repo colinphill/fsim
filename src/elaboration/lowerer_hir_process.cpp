@@ -6612,6 +6612,10 @@ std::optional<Process> Lowerer::lower_hir_process_body(
     // The reads of the final attempt through hierarchical names belong to
     // the process that is published with its identifier.
     if (lowered) {
+        if (!hierarchical_marks_.empty() || !hir_assertion_controls_.sites.empty()
+            || !hir_assertion_controls_.lists.empty()) {
+            guard_design_write();
+        }
         for (auto& mark : hierarchical_marks_) {
             mark.process = lowered->id;
             design_.hierarchical_reads_.push_back(std::move(mark));

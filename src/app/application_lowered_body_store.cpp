@@ -121,6 +121,7 @@ namespace {
             writer.write(reference.text);
             writer.write(reference.index);
             writer.write(reference.ordinal);
+            writer.write(reference.part);
         }
         writer.write(group.programs);
         writer.u64(group.records.size());
@@ -156,6 +157,19 @@ namespace {
             writer.write(callee.site);
             writer.write(callee.declaration);
         }
+        writer.u64(group.protected_storage.size());
+        for (const auto& storage : group.protected_storage) {
+            writer.write(storage.anchor);
+            writer.u64(storage.members.size());
+            for (const auto& member : storage.members) {
+                writer.write(member.declaration);
+                writer.write(member.nested_type);
+                writer.write(member.type);
+                writer.write(member.dimensions);
+                writer.write(member.signed_value);
+                writer.write(member.width);
+            }
+        }
         if (!writer.complete()) {
             return { };
         }
@@ -187,9 +201,9 @@ namespace {
             std::uint8_t kind { };
             if (!reader.read(kind)
                 || kind > static_cast<std::uint8_t>(
-                       elaboration::CachedBodyReference::Kind::string_declaration)
+                       elaboration::CachedBodyReference::Kind::made_member)
                 || !reader.read(reference.text) || !reader.read(reference.index)
-                || !reader.read(reference.ordinal)) {
+                || !reader.read(reference.ordinal) || !reader.read(reference.part)) {
                 return nullptr;
             }
             reference.kind = static_cast<elaboration::CachedBodyReference::Kind>(kind);
@@ -239,6 +253,24 @@ namespace {
             if (!reader.read(callee.statement) || !reader.read(callee.site)
                 || !reader.read(callee.declaration)) {
                 return nullptr;
+            }
+        }
+        if (!reader.u64(count) || count > reader.remaining()) {
+            return nullptr;
+        }
+        group->protected_storage.resize(count);
+        for (auto& storage : group->protected_storage) {
+            if (!reader.read(storage.anchor) || !reader.u64(count)
+                || count > reader.remaining()) {
+                return nullptr;
+            }
+            storage.members.resize(count);
+            for (auto& member : storage.members) {
+                if (!reader.read(member.declaration) || !reader.read(member.nested_type)
+                    || !reader.read(member.type) || !reader.read(member.dimensions)
+                    || !reader.read(member.signed_value) || !reader.read(member.width)) {
+                    return nullptr;
+                }
             }
         }
         if (reader.remaining() != 0U || group->programs.size() != group->records.size()) {

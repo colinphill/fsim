@@ -2835,7 +2835,7 @@ Lowerer::hir_class_property_profile(
             HirClassPropertyProfile result;
             result.identity
                 = semantic::sv::has_own_static_storage(index.at(*owner))
-                ? design_.record_class_static_storage(*owner,
+                ? record_class_static_storage(*owner,
                       found->declaration.value(),
                       index.at(*owner).specialization_identity, found->name)
                 : found->canonical_identity;
@@ -2981,7 +2981,7 @@ Lowerer::hir_class_property_profile(
             // stores them by specialization.
             if (selected->static_storage
                 && semantic::sv::has_own_static_storage(owner)) {
-                specialized_identity = design_.record_class_static_storage(
+                specialized_identity = record_class_static_storage(
                     *specialization, selected->declaration.value(),
                     owner.specialization_identity, selected->name);
             }
@@ -9215,7 +9215,7 @@ bool Lowerer::lower_hir_class_static_property_initializer(
     // properties (IEEE 1800-2017 8.25).
     const auto identity
         = semantic::sv::has_own_static_storage(index.at(specialization))
-        ? design_.record_class_static_storage(specialization,
+        ? record_class_static_storage(specialization,
               property.declaration.value(),
               index.at(specialization).specialization_identity,
               property.name)
@@ -9962,7 +9962,7 @@ std::optional<ContainerType> Lowerer::hir_class_specialized_container_type(
     // the class descriptor builds them with the type the kernel reads, by
     // declaring specialization and name.
     if (type && type->fixed && !type->aggregate_value) {
-        design_.record_class_container_type(specialized != nullptr
+        record_class_container_type(specialized != nullptr
                 ? support::member_identity(
                       specialized->owner_specialization, specialized->name)
                 : std::string { identity },
@@ -10114,7 +10114,7 @@ Lowerer::hir_class_static_container_binding(
     if (specialization) {
         const auto& owner = class_specializations().at(*specialization);
         if (semantic::sv::has_own_static_storage(owner)) {
-            identity = design_.record_class_static_storage(*specialization,
+            identity = record_class_static_storage(*specialization,
                 property->declaration.value(), owner.specialization_identity,
                 property->name);
         }

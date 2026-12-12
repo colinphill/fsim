@@ -3756,6 +3756,24 @@ private:
     [[nodiscard]] std::optional<std::vector<HirVhdlProtectedMember>>
     hir_vhdl_protected_object_storage(ContainerObjectId anchor,
         const semantic::vhdl::TypeDefinition& body);
+    // A private variable's storage as its object's first use decides it:
+    // the container's type and shape, or, for a variable of protected type,
+    // that type's name (an object of its own). What the lowered-body cache
+    // keeps, and a replay makes again (REPLAN R8).
+    struct HirVhdlProtectedMemberSpec {
+        semantic::DeclarationId declaration;
+        std::string name;
+        std::optional<std::string> nested_type;
+        ContainerType type;
+        std::vector<runtime::simir::ContainerDimension> dimensions;
+        bool signed_value { };
+        std::uint32_t width { };
+        frontend::SourceSpan source;
+    };
+    // Makes the storage of the private variables of the object of `anchor`
+    // (which has none yet); the containers made, in member order.
+    std::vector<ContainerObjectId> make_hir_vhdl_protected_member_storage(
+        ContainerObjectId anchor, std::span<const HirVhdlProtectedMemberSpec> members);
     // Creates the object a variable of protected type declares and
     // initializes its private variables; nullopt when not protected.
     [[nodiscard]] std::optional<bool> initialize_hir_vhdl_protected_object(
@@ -8660,16 +8678,54 @@ private:
     std::uint64_t profile_serial_ { next_lowerer_profile_serial() };
 
     static void guard_design_write() { note_design_write(); }
+    // The design's class tables, noting the write when the entry is new
+    // (a lowering that finds it writes nothing).
+    std::string record_class_static_storage(const std::uint32_t specialization,
+        const std::uint32_t property, const std::string_view specialization_identity,
+        const std::string_view name) const
+    {
+        if (!design_.class_static_storage_rows_.contains(
+                std::pair { specialization, property })) {
+            guard_design_write();
+        }
+        return design_.record_class_static_storage(
+            specialization, property, specialization_identity, name);
+    }
+    void record_class_container_type(
+        std::string identity, runtime::simir::ContainerType type) const
+    {
+        if (!design_.class_container_types_.contains(identity)) {
+            guard_design_write();
+        }
+        design_.record_class_container_type(std::move(identity), std::move(type));
+    }
     // The package object callbacks. A first request for a declaration can
     // materialize a design object; the builder notes that write.
     // The design objects a package object request makes: materialized once
     // per declaration, so a lowering made again finds them (counted in
     // hir_cached_design_objects_, lower_hir_shared_keyed).
+    // The objects and writes of the outermost request alone are counted in
+    // hir_request_design_objects_/_writes_: a replay makes the requests
+    // again, but not what a body made once by itself (body_cache_fill).
     template <typename Request>
     [[nodiscard]] auto cached_design_objects(const Request& request) const
     {
+        struct Depth {
+            bool outermost { Lowerer::hir_request_depth_++ == 0U };
+            Depth() = default;
+            Depth(const Depth&) = delete;
+            Depth& operator=(const Depth&) = delete;
+            ~Depth() { --Lowerer::hir_request_depth_; }
+        } depth;
+        const auto objects = design_object_count();
+        const auto writes = design_writes_noted();
         const CachedDesignObjectScope scope { *this };
-        return request();
+        auto result = request();
+        if (depth.outermost) {
+            hir_request_design_objects_ += design_object_count() - objects;
+            hir_request_design_writes_ += design_writes_noted() - writes;
+        }
+        return result;
     }
     // Counts the design objects made while it lives (the outermost scope
     // alone) in hir_cached_design_objects_: objects made once, which a
@@ -9732,6 +9788,14 @@ private:
         // The design writes (note_design_write) a replay makes again
         // without lowering: a key entered, a signal shape met.
         std::size_t replayable_writes { };
+        // The member storage the lowering made (request object 4): the
+        // anchor, what it made and the containers it made.
+        struct ProtectedStorage {
+            ContainerObjectId anchor { };
+            std::vector<HirVhdlProtectedMemberSpec> members;
+            std::vector<ContainerObjectId> made;
+        };
+        std::vector<ProtectedStorage> protected_storage;
     };
     // The design as an outermost program lowering began.
     struct BodyCacheMark {
@@ -9744,6 +9808,8 @@ private:
         std::size_t diagnostics { };
         std::size_t writes { };
         std::uint64_t cached_writes { };
+        std::uint64_t request_objects { };
+        std::uint64_t request_writes { };
     };
     // The cache's state, or null when this elaboration has no store.
     [[nodiscard]] detail::LoweredBodyCacheState* body_cache_state() const;
@@ -9761,6 +9827,27 @@ private:
     // Program `program` was published under `key`.
     void body_cache_note_program(
         runtime::simir::SubprogramId program, const CallableKey& key) const;
+    // Member storage made by a body outside any package object request,
+    // with the design objects and writes counted from `objects`/`writes`:
+    // recorded as a request the replay makes again (body_cache_fill counts
+    // them as a request's).
+    void body_cache_note_protected_storage(ContainerObjectId anchor,
+        std::vector<HirVhdlProtectedMemberSpec> members,
+        std::vector<ContainerObjectId> made, std::size_t objects,
+        std::size_t writes) const
+    {
+        if (hir_request_depth_ != 0U || hir_shared_nesting_ == nullptr
+            || hir_shared_nesting_->recording == nullptr) {
+            return;
+        }
+        auto& recording = *hir_shared_nesting_->recording;
+        recording.requests.emplace_back(std::uint8_t { 4U },
+            static_cast<std::uint32_t>(recording.protected_storage.size()));
+        recording.results.push_back(std::nullopt);
+        recording.protected_storage.push_back({ anchor, std::move(members), std::move(made) });
+        hir_request_design_objects_ += design_object_count() - objects;
+        hir_request_design_writes_ += design_writes_noted() - writes;
+    }
     // A design write a replay of the group being recorded makes again.
     void body_cache_note_replayable_write() const noexcept
     {
@@ -10521,6 +10608,11 @@ private:
     // The design writes those requests made (note_design_write).
     static inline std::uint64_t hir_cached_design_writes_ { };
     static inline std::uint32_t hir_cached_design_object_depth_ { };
+    // Of those, the objects and writes package object requests made
+    // (cached_design_objects), and the requests in progress.
+    static inline std::uint64_t hir_request_design_objects_ { };
+    static inline std::uint64_t hir_request_design_writes_ { };
+    static inline std::uint32_t hir_request_depth_ { };
     // (hir-frames: the container objects outermost scopes counted, as
     // [first, end) ranges.)
     static inline std::vector<std::pair<std::size_t, std::size_t>>
