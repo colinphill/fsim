@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -199,6 +202,31 @@ public:
             }
         }
         return result;
+    }
+
+    // Calls visit(part, values, identifier) for each part in order: its
+    // values, and for an identifier part its text (REPLAN R8c spells a key
+    // part by part).
+    template <typename Visit>
+    void for_each_part(Visit&& visit) const
+    {
+        std::size_t identifier { };
+        for (std::size_t index { }; index < words_.size();) {
+            const auto word = words_[index++];
+            const auto part = static_cast<Part>(word & 0xffU);
+            const auto count = std::min(static_cast<std::size_t>(word >> 8U),
+                words_.size() - index);
+            const std::span<const std::uint64_t> values { words_.data() + index, count };
+            index += count;
+            std::optional<std::string_view> text;
+            if (count == 0U && index < words_.size()
+                && words_[index] == identifier_marker
+                && identifier < identifiers_.size()) {
+                ++index;
+                text = identifiers_[identifier++];
+            }
+            visit(part, values, text);
+        }
     }
 
     // The parts in readable form, for trace output only.

@@ -368,6 +368,24 @@ std::optional<std::string> contextual_operation_slot(
 struct SignalShapeEncoder {
     std::vector<std::int64_t> numbers;
     std::string_view untyped;
+    // Which numbers are HIR ids or a signal (REPLAN R8c).
+    std::vector<std::uint32_t> type_positions;
+    std::vector<std::uint32_t> declaration_positions;
+    bool names_signal { };
+
+    void type_id(const std::optional<std::uint32_t>& value)
+    {
+        number(value.has_value());
+        if (value) {
+            type_positions.push_back(static_cast<std::uint32_t>(numbers.size()));
+            number(*value);
+        }
+    }
+    void declaration_id(const std::uint32_t value)
+    {
+        declaration_positions.push_back(static_cast<std::uint32_t>(numbers.size()));
+        number(value);
+    }
 
     void number(const auto value)
     {
@@ -419,7 +437,7 @@ struct SignalShapeEncoder {
         range(value.integer_base_range);
         number(value.vhdl_integer_storage_width);
         number(value.builtin_nominal);
-        optional(value.hir_type);
+        type_id(value.hir_type);
         number(value.builtin_declaration);
         spelling_only(!value.vhdl_resolution_function.empty(),
             "vhdl resolution function");
@@ -537,10 +555,15 @@ struct SignalShapeEncoder {
             "systemverilog user nettype");
         number(info.systemverilog_net_kind);
         number(info.declared_type_id.has_value());
-        number(info.declared_type_id ? info.declared_type_id->value() : 0U);
+        if (info.declared_type_id) {
+            type_positions.push_back(static_cast<std::uint32_t>(numbers.size()));
+            number(info.declared_type_id->value());
+        } else {
+            number(0U);
+        }
         number(info.vhdl_resolution_functions.size());
         for (const auto function : info.vhdl_resolution_functions) {
-            number(function.value());
+            declaration_id(function.value());
         }
         number(info.is_signed);
         range(info.packed_range);
@@ -550,7 +573,7 @@ struct SignalShapeEncoder {
         members(info.packed_members, named);
         range(info.integer_range);
         number(info.builtin_nominal);
-        optional(info.hir_type);
+        type_id(info.hir_type);
         number(info.enumeration_literals.size());
         spelling_only(!named && !info.enumeration_literals.empty(),
             "enumeration literals without a type id");
@@ -564,13 +587,15 @@ struct SignalShapeEncoder {
         for (const auto& binding : info.vhdl_mode_view_bindings) {
             number(binding.kind);
             spelling_only(!binding.view_declaration, "mode view without a declaration");
-            optional(binding.view_declaration
-                    ? std::optional<std::uint32_t> { binding.view_declaration->value() }
-                    : std::nullopt);
+            number(binding.view_declaration.has_value());
+            if (binding.view_declaration) {
+                declaration_id(binding.view_declaration->value());
+            }
             number(binding.converse);
             number(binding.elements.size());
             for (const auto& element : binding.elements) {
                 number(element.direction);
+                names_signal = true;
                 number(element.signal);
                 number(element.lsb_offset);
                 number(element.width);
@@ -606,6 +631,8 @@ std::variant<std::uint32_t, std::string_view> Lowerer::hir_signal_shape(
     }
     guard_design_write();
     const auto shape = static_cast<std::uint32_t>(design_.signal_shapes_.size());
+    design_.signal_shape_ids_.push_back({ key, std::move(encoder.type_positions),
+        std::move(encoder.declaration_positions), encoder.names_signal });
     design_.signal_shapes_.emplace(std::move(key), shape);
     return shape;
 }

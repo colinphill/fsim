@@ -5,13 +5,17 @@
 // operation whose ids cannot be relocated refuses. HIR ids spelled by unit
 // (REPLAN R8b, src/elaboration/hir_id_spelling.hpp) find the same
 // declaration in a link that orders the units otherwise, and a key two
-// units share spells nothing.
+// units share spells nothing. A shared-program key spelled for another link
+// (REPLAN R8c, persisted_callable_key.hpp) is the same in both links, and a
+// key naming an object of one design has no spelling.
 
 #include "../../src/elaboration/body_design_ids.hpp"
 #include "../../src/elaboration/hir_id_spelling.hpp"
+#include "../../src/elaboration/persisted_callable_key.hpp"
 
 #include <cassert>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -195,6 +199,70 @@ void unit_relative_spelling()
     assert(ambiguous.spell(DeclarationId::from_index(1U)));
 }
 
+// The id of the declaration named `name` in a link.
+std::uint64_t declaration_named(const fsim::semantic::Model& model, const std::string& name)
+{
+    for (const auto& declaration : model.declarations()) {
+        if (declaration.name == name) {
+            return declaration.id.value();
+        }
+    }
+    assert(false);
+    return 0U;
+}
+
+void persisted_keys()
+{
+    using fsim::elaboration::CallableKey;
+    using Part = CallableKey::Part;
+    const auto a_first = linked(false);
+    const auto b_first = linked(true);
+    // One program's key in a link: a function body of width 8 reading
+    // package instance b0, a signal formal of a shape whose resolution
+    // function is b1.
+    const auto key_in = [](const fsim::semantic::Model& model, const char* body) {
+        CallableKey key;
+        key.add(Part::package_body);
+        key.add(Part::callable, (declaration_named(model, body) << 32U) | 8U);
+        key.add(Part::package_instance, declaration_named(model, "b0"));
+        key.add(Part::signal_formal, 0U, 0U);
+        key.add(Part::language, 1);
+        return key;
+    };
+    const auto shapes_in = [](const fsim::semantic::Model& model) {
+        return std::vector<fsim::elaboration::SignalShapeIds> { { { 5,
+            static_cast<std::int64_t>(declaration_named(model, "b1")), 7 },
+            { }, { 1U }, false } };
+    };
+    const fsim::elaboration::HirIdSpelling from { a_first };
+    const fsim::elaboration::HirIdSpelling to { b_first };
+    const auto from_shapes = shapes_in(a_first);
+    const auto to_shapes = shapes_in(b_first);
+    const auto spelled = fsim::elaboration::persisted_shared_key(
+        key_in(a_first, "a1"), from, from_shapes);
+    const auto again = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, "a1"), to, to_shapes);
+    assert(spelled && again && *spelled == *again);
+    assert(spelled->units.size() == 2U);
+    const auto other = fsim::elaboration::persisted_shared_key(
+        key_in(b_first, "a0"), to, to_shapes);
+    assert(other && other->bytes != spelled->bytes);
+
+    // A shape naming a signal, an occurrence, a protected member by object.
+    auto signal_shapes = to_shapes;
+    signal_shapes[0].names_signal = true;
+    assert(!fsim::elaboration::persisted_shared_key(key_in(b_first, "a1"), to, signal_shapes));
+    auto occurrence = key_in(b_first, "a1");
+    occurrence.add(Part::occurrence, 3U);
+    assert(!fsim::elaboration::persisted_shared_key(occurrence, to, to_shapes));
+    auto member = key_in(b_first, "a1");
+    member.add(Part::protected_member, declaration_named(b_first, "a0"));
+    assert(!fsim::elaboration::persisted_shared_key(member, to, to_shapes));
+    // With container slots (the marker part) a member is its declaration.
+    member.add(Part::protected_member);
+    assert(fsim::elaboration::persisted_shared_key(member, to, to_shapes));
+}
+
 } // namespace
 
 int main()
@@ -205,5 +273,6 @@ int main()
     plain_ids();
     data_only_and_refusals();
     unit_relative_spelling();
+    persisted_keys();
     return 0;
 }

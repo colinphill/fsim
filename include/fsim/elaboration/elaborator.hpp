@@ -56,6 +56,17 @@ struct ClassSpecialization;
 
 namespace fsim::elaboration {
 
+// A signal shape's numbers (ElaboratedDesign::signal_shapes_), and which of
+// them are HIR ids or a signal (REPLAN R8c: a persisted key spells a shape
+// by its numbers, with its HIR ids spelled by unit; a shape naming a signal
+// is not persisted).
+struct SignalShapeIds {
+    std::vector<std::int64_t> numbers;
+    std::vector<std::uint32_t> type_positions;
+    std::vector<std::uint32_t> declaration_positions;
+    bool names_signal { };
+};
+
 namespace detail {
 class ElaboratedDesignProcessAccess;
 class RuntimeProcessProgramTableBuilder;
@@ -3004,6 +3015,8 @@ private:
     // resolution kind, port mode, read-only), exactly and never a spelling
     // (owner 12-06); a sharing key names a shape by its index here.
     std::map<std::vector<std::int64_t>, std::uint32_t> signal_shapes_;
+    // Each shape's numbers by index (SignalShapeIds).
+    std::vector<SignalShapeIds> signal_shape_ids_;
     std::vector<SubprogramRecord> subprogram_records_;
     // The interface instance handle each interface port of a child
     // occurrence is bound to, and each handle's interface instance

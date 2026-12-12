@@ -1050,6 +1050,8 @@ src/elaboration/lowerer_internal.hpp
 src/elaboration/lowerer_sensitivity.cpp
 src/elaboration/lowerer_vhdl_vital_names.hpp
 src/elaboration/operation_signal_remap.cpp
+src/elaboration/persisted_callable_key.cpp
+src/elaboration/persisted_callable_key.hpp
 src/elaboration/scoped_bindings.hpp
 src/elaboration/sdf_net_delay_dual_write.cpp
 src/elaboration/sdf_net_delay_dual_write.hpp
