@@ -490,7 +490,7 @@ bool visit_runtime_paths(
             Share::instance_override_indices(process.operations)) {
             // Only coverage and debug operations carry paths; test the kind
             // on the stored operation before expanding instance fields.
-            if (const auto& stored = std::as_const(process.operations)[index];
+            if (const auto& stored = process.operations.unbound(index);
                 !runtime::simir::operation_holds<
                     runtime::simir::CoverageControl>(stored)
                 && !runtime::simir::operation_holds<

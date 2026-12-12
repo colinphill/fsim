@@ -1592,7 +1592,12 @@ const Interpreter::Impl::OperationBodyKinds* Interpreter::Impl::body_kinds(
     operations.visit_operation_override_positions(
         [&](const std::size_t position) {
             const auto& replaced = body[position];
-            const auto& own_operation = operations[position];
+            // A pending binding record's position reads as the body's
+            // operation (its kind and waits are the body's); only a sampled
+            // read's signals are renamed, here, so reading the summary never
+            // applies the record (C4 run memory).
+            const auto& own_operation = operations.unbound(position);
+            const bool renamed = &own_operation == &replaced;
             --counts[static_kernel_detail::operation_kind_ordinal(replaced)];
             ++counts[static_kernel_detail::operation_kind_ordinal(own_operation)];
             waits -= transaction_wait(replaced) ? 1U : 0U;
@@ -1604,6 +1609,15 @@ const Interpreter::Impl::OperationBodyKinds* Interpreter::Impl::body_kinds(
                 ++read;
             }
             if (auto own = sampled(own_operation, position)) {
+                if (renamed) {
+                    own->signal = operations.bound_signal(own->signal);
+                    if (own->clock) {
+                        own->clock = operations.bound_signal(*own->clock);
+                    }
+                    if (own->gate) {
+                        own->gate = operations.bound_signal(*own->gate);
+                    }
+                }
                 scratch.sampled_reads.push_back(*own);
             }
         });

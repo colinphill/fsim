@@ -3545,9 +3545,11 @@ void Simulation::Impl::register_concurrent_assertions()
             *interpreter, process_info.runtime_index);
         for (std::size_t instruction = 0U;
              instruction < process.operations().size(); ++instruction) {
+            // (unbound: a request is never a position a pending binding
+            // record renames, and reading it never applies the record.)
             const auto* const request
                 = runtime::simir::operation_get_if<runtime::simir::HostRequest>(
-                    &process.operations()[instruction]);
+                    &process.operations().unbound(instruction));
             if (request == nullptr) {
                 continue;
             }

@@ -663,6 +663,13 @@ public:
     /// Resolve a signal operand from the canonical program into this
     /// instance's elaborated signal identity.
     [[nodiscard]] SignalId signal(SignalId canonical) const noexcept;
+    /// The operation as stored, before a pending binding record renames
+    /// its signal operands: exact for everything else (kind, registers,
+    /// constants), and reading it never applies the record.
+    [[nodiscard]] const Operation& unbound(size_type index) const noexcept;
+    /// `canonical` as this instance names it: through a pending binding
+    /// record, else signal().
+    [[nodiscard]] SignalId bound_signal(SignalId canonical) const noexcept;
 
     /// Return an artifact/debugger-visible operation with all per-instance
     /// metadata and signal operands restored.
@@ -671,6 +678,11 @@ public:
     /// reference when no instance field applies to it, otherwise fills
     /// scratch with expanded(index) and returns scratch.
     [[nodiscard]] const Operation& expanded_ref(
+        size_type index, Operation& scratch) const;
+    /// expanded_ref() before a pending binding record renames signal
+    /// operands: exact for a scan that never reads a signal operand, and
+    /// it never applies the record.
+    [[nodiscard]] const Operation& expanded_unbound_ref(
         size_type index, Operation& scratch) const;
     [[nodiscard]] const DebugPoint& debug_point(
         size_type index, const DebugPoint& canonical) const noexcept;
@@ -700,10 +712,25 @@ public:
     template <typename Visit>
     void visit_operation_override_positions(Visit&& visit) const
     {
-        for (const auto& replaced : operation_overrides()) {
-            visit(static_cast<size_type>(replaced.instruction));
+        // Overrides and a pending binding record's positions never share a
+        // position; both ascend.
+        const auto& replaced = operation_overrides();
+        const auto pending = pending_positions();
+        auto left = replaced.begin();
+        auto right = pending.begin();
+        while (left != replaced.end() || right != pending.end()) {
+            if (right == pending.end()
+                || (left != replaced.end() && left->instruction < *right)) {
+                visit(static_cast<size_type>(left->instruction));
+                ++left;
+            } else {
+                visit(static_cast<size_type>(*right));
+                ++right;
+            }
         }
     }
+    /// Always empty: an instance's renamed signals are operation overrides
+    /// or a pending binding record (the list keeps no remap of its own).
     [[nodiscard]] const std::vector<std::pair<SignalId, SignalId>>&
     signal_remap() const noexcept;
 
@@ -735,6 +762,9 @@ private:
     };
 
     using OperationOverrideList = std::vector<OperationOverride>;
+    /// A decoded binding record not applied yet (C4 run memory): the
+    /// operations it renames are made on first read.
+    struct PendingBinding;
 
     [[nodiscard]] const Storage& storage() const noexcept;
     [[nodiscard]] Storage& mutable_storage();
@@ -743,9 +773,12 @@ private:
     void advance_access_revision() noexcept;
     void reset(Storage operations);
     void apply_instance_fields(Operation& operation, size_type index) const;
+    [[nodiscard]] std::span<const InstructionIndex> pending_positions() const noexcept;
+    /// Turns a pending binding record into operation overrides (before an
+    /// edit).
+    void settle_pending_binding();
 
     std::shared_ptr<Storage> storage_;
-    std::vector<std::pair<SignalId, SignalId>> signal_remap_;
     std::vector<DebugOverride> debug_overrides_;
     std::vector<AssertOverride> assert_overrides_;
     std::vector<ContainerObjectOverride> container_object_overrides_;
@@ -756,6 +789,9 @@ private:
     std::vector<DebugScopeOverride> debug_scope_overrides_;
     std::uint64_t operation_override_filter_ { };
     std::uint64_t access_revision_ { };
+    // Immutable once made, so copies share it; its operations are made
+    // once, on first read, from any thread.
+    std::shared_ptr<const PendingBinding> pending_binding_;
 
     friend bool share_process_operations(
         const Process&, Process&, std::span<const Signal>, Storage*);

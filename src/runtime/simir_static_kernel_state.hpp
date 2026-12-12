@@ -339,9 +339,12 @@ struct WriterRegion {
 /// drops.
 [[nodiscard]] inline bool has_probe_points(const OperationList& operations)
 {
+    // Only a debug point can be one, and only debug points are expanded:
+    // a list's pending binding record stays pending (C4 run memory).
     Operation scratch;
     for (std::size_t op = 0U; op < operations.size(); ++op) {
-        if (probe_only_point(operations.expanded_ref(op, scratch))) {
+        if (operation_holds<DebugPoint>(operations.unbound(op))
+            && probe_only_point(operations.expanded_ref(op, scratch))) {
             return true;
         }
     }
@@ -1133,7 +1136,7 @@ private:
                 = operations_source->processes.program_view(process).operations();
             Operation scratch;
             for (std::size_t at = 0U; at < stored.size(); ++at) {
-                if (operation_holds<Kind>(stored[at])
+                if (operation_holds<Kind>(stored.unbound(at))
                     && holds(stored.expanded_ref(at, scratch))) {
                     return true;
                 }

@@ -17,9 +17,10 @@ namespace fsim::runtime::simir {
 /// and the positions its own operation overrides replace. Positions are
 /// visited in ascending order, as a full scan visits them.
 ///
-/// `select` must depend only on what instance fields leave unchanged (the
-/// operation's alternative and its constant fields), so that a stored
-/// operation and its expansion agree.
+/// `select` must depend only on what instance fields and binding records
+/// leave unchanged (the operation's alternative and its constant fields,
+/// not its signal operands), so that a stored operation and its expansion
+/// agree.
 template <typename Select>
 class SharedBodyOperationScan {
 public:
@@ -92,7 +93,10 @@ private:
                 if (next < kept.size() && kept[next] == replaced) {
                     ++next;
                 }
-                if (select_(operations[replaced])) {
+                // (unbound: a pending binding record renames only signal
+                // operands, which `select_` does not read; testing never
+                // applies it.)
+                if (select_(operations.unbound(replaced))) {
                     at(replaced);
                 }
             });

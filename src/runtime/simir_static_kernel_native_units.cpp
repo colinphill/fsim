@@ -2077,7 +2077,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 const auto& operations
                     = impl_.processes.program_view(member.process).operations();
                 for (std::size_t at = 0U; at < operations.size(); ++at) {
-                    if (operation_holds<InvokeSubprogram>(operations[at])) {
+                    if (operation_holds<InvokeSubprogram>(operations.unbound(at))) {
                         add(operations.expanded_ref(at, scratch), at);
                     }
                 }

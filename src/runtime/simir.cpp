@@ -378,6 +378,65 @@ OperationList& OperationList::operator=(Storage&& operations)
     return *this;
 }
 
+struct OperationList::PendingBinding {
+    std::vector<std::pair<SignalId, SignalId>> remap;
+    std::vector<InstructionIndex> positions;
+    mutable std::once_flag once;
+    mutable std::vector<Operation> bound;
+
+    /// The renamed operation at `index`, or null when the record renames
+    /// none there.
+    [[nodiscard]] const Operation* find(
+        size_type index, const Storage& stored) const;
+    void make(const Storage& stored) const;
+};
+
+std::span<const InstructionIndex> OperationList::pending_positions() const noexcept
+{
+    if (!pending_binding_) {
+        return { };
+    }
+    return pending_binding_->positions;
+}
+
+const Operation& OperationList::unbound(const size_type index) const noexcept
+{
+    if ((operation_override_filter_
+            & (UINT64_C(1) << (index & 63U))) != 0U) {
+        if (const auto* override = find_override(
+                operation_overrides(), index)) {
+            return override->operation;
+        }
+    }
+    return storage()[index];
+}
+
+SignalId OperationList::bound_signal(const SignalId canonical) const noexcept
+{
+    if (pending_binding_) {
+        const auto& remap = pending_binding_->remap;
+        const auto found = std::ranges::lower_bound(remap, canonical, { },
+            &std::pair<SignalId, SignalId>::first);
+        return found != remap.end() && found->first == canonical
+            ? found->second
+            : canonical;
+    }
+    return signal(canonical);
+}
+
+void OperationList::settle_pending_binding()
+{
+    if (!pending_binding_) {
+        return;
+    }
+    const auto pending = std::move(pending_binding_);
+    pending_binding_.reset();
+    pending->make(storage());
+    for (std::size_t at = 0U; at < pending->positions.size(); ++at) {
+        replace(pending->positions[at], pending->bound[at]);
+    }
+}
+
 const OperationList::Storage& OperationList::storage() const noexcept
 {
     static const Storage empty;
@@ -394,7 +453,6 @@ OperationList::operation_overrides() const noexcept
 void OperationList::reset(Storage operations)
 {
     storage_ = std::make_shared<Storage>(std::move(operations));
-    signal_remap_.clear();
     debug_overrides_.clear();
     assert_overrides_.clear();
     container_object_overrides_.clear();
@@ -402,6 +460,7 @@ void OperationList::reset(Storage operations)
     coverage_hit_overrides_.clear();
     debug_scope_overrides_.clear();
     operation_override_filter_ = 0;
+    pending_binding_.reset();
     advance_access_revision();
 }
 
@@ -415,12 +474,12 @@ OperationList::Storage& OperationList::mutable_storage()
     if (!storage_) {
         storage_ = std::make_shared<Storage>();
     }
-    if (storage_.use_count() != 1 || !signal_remap_.empty()
+    if (storage_.use_count() != 1
         || !debug_overrides_.empty() || !assert_overrides_.empty()
         || !container_object_overrides_.empty()
         || !operation_overrides().empty()
         || !coverage_hit_overrides_.empty()
-        || !debug_scope_overrides_.empty()) {
+        || !debug_scope_overrides_.empty() || pending_binding_) {
         Storage expanded;
         expanded.reserve(size());
         for (size_type index = 0; index < size(); ++index) {
@@ -443,6 +502,11 @@ const Operation& OperationList::operator[](const size_type index) const noexcept
         if (const auto* override = find_override(
                 operation_overrides(), index)) {
             return override->operation;
+        }
+        if (pending_binding_) {
+            if (const auto* bound = pending_binding_->find(index, storage())) {
+                return *bound;
+            }
         }
     }
     return storage()[index];
@@ -484,39 +548,14 @@ OperationList::instance_operation_overrides() const
     add_overrides(container_object_overrides_);
     add_overrides(operation_overrides());
     add_overrides(coverage_hit_overrides_);
+    for (const auto position : pending_positions()) {
+        indices.push_back(position);
+    }
 
-    if (!signal_remap_.empty() || !debug_scope_overrides_.empty()) {
+    if (!debug_scope_overrides_.empty()) {
         for (size_type index = 0; index < size(); ++index) {
-            bool affected = false;
-            visit_operation(
-                [&](const auto& operation) {
-                    using Type = std::decay_t<decltype(operation)>;
-                    const auto is_remapped = [this](const SignalId signal_id) {
-                        return signal(signal_id) != signal_id;
-                    };
-                    if constexpr (std::is_same_v<Type, ReadSignal>) {
-                        affected = is_remapped(operation.signal.id())
-                            || (operation.clock
-                                && is_remapped(operation.clock->id()))
-                            || (operation.gate
-                                && is_remapped(operation.gate->id()));
-                    } else if constexpr (
-                        std::is_same_v<Type, WriteBlocking>
-                        || std::is_same_v<Type, WriteUpdate>
-                        || std::is_same_v<Type, WriteProjected>
-                        || std::is_same_v<Type, WriteBlockingSlice>
-                        || std::is_same_v<Type, WriteUpdateSlice>
-                        || std::is_same_v<Type, WriteProjectedSlice>
-                        || std::is_same_v<
-                            Type, WriteUpdateDynamicPartSlice>) {
-                        affected = is_remapped(operation.signal.id());
-                    } else if constexpr (std::is_same_v<Type, DebugPoint>) {
-                        affected = debug_scope(operation.scope)
-                            != operation.scope;
-                    }
-                },
-                storage()[index]);
-            if (affected) {
+            const auto* const point = operation_get_if<DebugPoint>(&storage()[index]);
+            if (point != nullptr && debug_scope(point->scope) != point->scope) {
                 indices.push_back(index);
             }
         }
@@ -558,6 +597,7 @@ void OperationList::replace(const size_type index, Operation operation)
     if (index >= size()) {
         throw std::out_of_range { "SimIR operation index is out of range" };
     }
+    settle_pending_binding();
     auto* overrides = operation_overrides_.get();
     std::shared_ptr<OperationOverrideList> detached;
     if (!operation_overrides_ || operation_overrides_.use_count() > 1) {
@@ -594,7 +634,8 @@ void OperationList::replace_sorted(
     if (operations.empty()) {
         return;
     }
-    if (operation_overrides_ && !operation_overrides_->empty()) {
+    if ((operation_overrides_ && !operation_overrides_->empty())
+        || pending_binding_) {
         for (auto& [index, operation] : operations) {
             replace(index, std::move(operation));
         }
@@ -621,12 +662,7 @@ void OperationList::replace_sorted(
 
 SignalId OperationList::signal(const SignalId canonical) const noexcept
 {
-    const auto found = std::ranges::lower_bound(
-        signal_remap_, canonical, { },
-        &std::pair<SignalId, SignalId>::first);
-    return found != signal_remap_.end() && found->first == canonical
-        ? found->second
-        : canonical;
+    return canonical;
 }
 
 const DebugPoint& OperationList::debug_point(
@@ -718,11 +754,10 @@ const Operation& OperationList::expanded_ref(
     const size_type index, Operation& scratch) const
 {
     const auto& stored = at(index);
-    // apply_instance_fields rewrites signal operands through
-    // signal_remap_ and four alternatives through their override tables;
-    // an operation override already replaced the stored operation above.
-    const bool unchanged = signal_remap_.empty()
-        && (!operation_holds<DebugPoint>(stored)
+    // apply_instance_fields rewrites four alternatives through their
+    // override tables; an operation override (or a pending binding record)
+    // already replaced the stored operation above.
+    const bool unchanged = (!operation_holds<DebugPoint>(stored)
             || (debug_overrides_.empty() && debug_scope_overrides_.empty()))
         && (!operation_holds<Assert>(stored) || assert_overrides_.empty())
         && (!operation_holds<ReadContainerObject>(stored)
@@ -736,6 +771,19 @@ const Operation& OperationList::expanded_ref(
     return scratch;
 }
 
+const Operation& OperationList::expanded_unbound_ref(
+    const size_type index, Operation& scratch) const
+{
+    if (!pending_binding_
+        || !std::ranges::binary_search(pending_binding_->positions,
+            static_cast<InstructionIndex>(index))) {
+        return expanded_ref(index, scratch);
+    }
+    // A renamed position holds a signal read or write, which no instance
+    // field rewrites.
+    return storage()[index];
+}
+
 bool OperationList::shares_body_with(const OperationList& other) const noexcept
 {
     return storage_ == other.storage_;
@@ -743,10 +791,10 @@ bool OperationList::shares_body_with(const OperationList& other) const noexcept
 
 std::shared_ptr<const OperationList::Storage> OperationList::plain_storage() const noexcept
 {
-    if (!storage_ || !signal_remap_.empty() || !debug_overrides_.empty()
+    if (!storage_ || !debug_overrides_.empty()
         || !assert_overrides_.empty() || !container_object_overrides_.empty()
         || !operation_overrides().empty() || !coverage_hit_overrides_.empty()
-        || !debug_scope_overrides_.empty()) {
+        || !debug_scope_overrides_.empty() || pending_binding_) {
         return nullptr;
     }
     return storage_;
@@ -754,7 +802,7 @@ std::shared_ptr<const OperationList::Storage> OperationList::plain_storage() con
 
 bool OperationList::has_operation_overrides() const noexcept
 {
-    return !operation_overrides().empty();
+    return !operation_overrides().empty() || !pending_positions().empty();
 }
 
 bool OperationList::instance_values_shared() const noexcept
@@ -766,7 +814,8 @@ bool OperationList::instance_values_shared() const noexcept
 const std::vector<std::pair<SignalId, SignalId>>&
 OperationList::signal_remap() const noexcept
 {
-    return signal_remap_;
+    static const std::vector<std::pair<SignalId, SignalId>> none;
+    return none;
 }
 
 bool operation_list_detail::ShareAccess::shareable(
@@ -869,39 +918,8 @@ operation_list_detail::ShareAccess::instance_override_indices(
     add_overrides(operations.container_object_overrides_);
     add_overrides(operations.operation_overrides());
     add_overrides(operations.coverage_hit_overrides_);
-    if (!operations.signal_remap_.empty()) {
-        for (OperationList::size_type index = 0; index < operations.size();
-             ++index) {
-            bool affected = false;
-            visit_operation(
-                [&](const auto& operation) {
-                    using Type = std::decay_t<decltype(operation)>;
-                    const auto is_remapped = [&](const SignalId signal_id) {
-                        return operations.signal(signal_id) != signal_id;
-                    };
-                    if constexpr (std::is_same_v<Type, ReadSignal>) {
-                        affected = is_remapped(operation.signal.id())
-                            || (operation.clock
-                                && is_remapped(operation.clock->id()))
-                            || (operation.gate
-                                && is_remapped(operation.gate->id()));
-                    } else if constexpr (
-                        std::is_same_v<Type, WriteBlocking>
-                        || std::is_same_v<Type, WriteUpdate>
-                        || std::is_same_v<Type, WriteProjected>
-                        || std::is_same_v<Type, WriteBlockingSlice>
-                        || std::is_same_v<Type, WriteUpdateSlice>
-                        || std::is_same_v<Type, WriteProjectedSlice>
-                        || std::is_same_v<
-                            Type, WriteUpdateDynamicPartSlice>) {
-                        affected = is_remapped(operation.signal.id());
-                    }
-                },
-                operations.storage()[index]);
-            if (affected) {
-                indices.push_back(index);
-            }
-        }
+    for (const auto position : operations.pending_positions()) {
+        indices.push_back(position);
     }
     std::ranges::sort(indices);
     indices.erase(std::ranges::unique(indices).begin(), indices.end());
@@ -941,7 +959,9 @@ bool operation_list_detail::ShareAccess::has_instruction_override(
         });
     };
     return has(operations.debug_overrides_)
-        || has(operations.operation_overrides());
+        || has(operations.operation_overrides())
+        || std::ranges::binary_search(operations.pending_positions(),
+            static_cast<InstructionIndex>(index));
 }
 
 void operation_list_detail::ShareAccess::remap_debug_scope(
@@ -1370,7 +1390,7 @@ bool operation_list_detail::ShareAccess::share_impl(
             = std::move(*candidate.storage_);
     }
     candidate.storage_ = representative.storage_;
-    candidate.signal_remap_.clear();
+    candidate.pending_binding_.reset();
     candidate.debug_overrides_ = std::move(debug_overrides);
     candidate.assert_overrides_ = std::move(assert_overrides);
     candidate.container_object_overrides_
@@ -1489,8 +1509,14 @@ bool operation_list_detail::ShareAccess::apply_binding_record(
             return false;
         }
     }
+    // The record stays pending (C4 run memory: a restored kernel member's
+    // process list is never read whole, and applying every instance's
+    // record copied 218k operations on SV rs_thru_tb): only the positions
+    // it renames are found here; their operations are made on first read.
     std::vector<std::pair<OperationList::size_type, Operation>> overrides;
     overrides.reserve(unexplained.size());
+    std::vector<InstructionIndex> positions;
+    Operation scratch;
     auto next = unexplained.begin();
     for (OperationList::size_type index = 0;
          index < operations.size(); ++index) {
@@ -1503,9 +1529,9 @@ bool operation_list_detail::ShareAccess::apply_binding_record(
         if (remap.empty() || !signal_remap_operation(stored)) {
             continue;
         }
-        auto operation = stored;
+        scratch = stored;
         bool changed { };
-        remap_program_signals(operation, [&](const SignalId canonical) {
+        remap_program_signals(scratch, [&](const SignalId canonical) {
             const auto found = std::ranges::lower_bound(remap, canonical, { },
                 &std::pair<SignalId, SignalId>::first);
             if (found == remap.end() || found->first != canonical) {
@@ -1515,11 +1541,53 @@ bool operation_list_detail::ShareAccess::apply_binding_record(
             return found->second;
         });
         if (changed) {
-            overrides.emplace_back(index, std::move(operation));
+            positions.push_back(static_cast<InstructionIndex>(index));
         }
     }
     operations.replace_sorted(std::move(overrides));
+    if (!positions.empty()) {
+        auto pending = std::make_shared<OperationList::PendingBinding>();
+        pending->remap = remap;
+        for (const auto position : positions) {
+            operations.operation_override_filter_
+                |= UINT64_C(1) << (position & 63U);
+        }
+        pending->positions = std::move(positions);
+        operations.pending_binding_ = std::move(pending);
+    }
     return true;
+}
+
+const Operation* OperationList::PendingBinding::find(
+    const size_type index, const Storage& stored) const
+{
+    const auto found = std::ranges::lower_bound(
+        positions, static_cast<InstructionIndex>(index));
+    if (found == positions.end() || *found != index) {
+        return nullptr;
+    }
+    make(stored);
+    return &bound[static_cast<std::size_t>(found - positions.begin())];
+}
+
+void OperationList::PendingBinding::make(const Storage& stored) const
+{
+    std::call_once(once, [&] {
+        std::vector<Operation> made;
+        made.reserve(positions.size());
+        for (const auto position : positions) {
+            auto operation = stored[position];
+            remap_program_signals(operation, [&](const SignalId canonical) {
+                const auto found = std::ranges::lower_bound(remap, canonical, { },
+                    &std::pair<SignalId, SignalId>::first);
+                return found != remap.end() && found->first == canonical
+                    ? found->second
+                    : canonical;
+            });
+            made.push_back(std::move(operation));
+        }
+        bound = std::move(made);
+    });
 }
 
 bool operation_list_detail::ShareAccess::share(

@@ -9907,22 +9907,24 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
         const auto logic9 = [&](const RegisterId reg) {
             return reg < kinds.size() && kinds[reg] == ValueKind::logic9;
         };
+        // The scans read kinds, constants and registers, never a signal
+        // operand: a pending binding record stays pending (C4 run memory).
         Operation scratch;
         for (std::size_t op = 0U; op < operations.size() && !weak; ++op) {
-            scan_operation(operations.expanded_ref(op, scratch), logic9);
+            scan_operation(operations.expanded_unbound_ref(op, scratch), logic9);
             noted([&] {
                 return "process " + std::string { program.name() } + " operation "
                     + std::to_string(op) + " ("
                     + visit_operation([](const auto& o) {
                           return std::string { unsupported_operation_reason<
                               std::decay_t<decltype(o)>>() };
-                      }, operations.expanded_ref(op, scratch))
+                      }, operations.expanded_unbound_ref(op, scratch))
                     + ")";
             });
         }
         constants_escape(operations.size(),
             [&](const std::size_t at) -> const Operation& {
-                return operations.expanded_ref(at, scratch);
+                return operations.expanded_unbound_ref(at, scratch);
             },
             [&] { return "process " + std::string { program.name() }; });
     }
@@ -9969,7 +9971,7 @@ bool Interpreter::Impl::StaticKernel::design_may_hold_weak()
                 = member.operations_source->processes.program_view(member.process);
             const auto& operations = program.operations();
             scan_member(operations.size(),
-                [&](const std::size_t at) -> const Operation& { return operations[at]; });
+                [&](const std::size_t at) -> const Operation& { return operations.unbound(at); });
         } else {
             const auto& operations = member.operations();
             scan_member(operations.size(),

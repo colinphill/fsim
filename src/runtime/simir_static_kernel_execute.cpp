@@ -2318,8 +2318,12 @@ void Interpreter::Impl::StaticKernel::plan_sva_table()
             // operations: the scan does not copy them (operations()).
             const auto& operations = member.operations_source->processes
                 .program_view(member.process).operations();
+            // Only directive reads are expanded: a pending binding record
+            // stays pending (C4 run memory).
             for (std::size_t op = 0U; op < operations.size(); ++op) {
-                note(operations.expanded_ref(op, scratch));
+                if (operation_holds<SvaOperation>(operations.unbound(op))) {
+                    note(operations.expanded_ref(op, scratch));
+                }
             }
         } else {
             for (const auto& operation : member.operations()) {

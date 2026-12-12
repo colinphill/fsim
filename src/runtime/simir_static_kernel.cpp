@@ -731,7 +731,7 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         const auto& operations = program.operations();
         // (An instance field never changes an operation's kind.)
         for (std::size_t at = 0U; at < operations.size(); ++at) {
-            if (operation_holds<WaitRegion>(operations[at])) {
+            if (operation_holds<WaitRegion>(operations.unbound(at))) {
                 return true;
             }
         }
