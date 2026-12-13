@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_path_resolution.hpp"
 #include "application_standard_library_artifact.hpp"
 #include "application_systemc_bridge.hpp"
 #include "application_internal.hpp"
@@ -467,7 +468,8 @@ std::optional<std::string> source_canonical_key(
     const std::filesystem::path& path)
 {
     std::error_code error;
-    const auto resolved = support::native_fs::weakly_canonical(path, error);
+    // (Once per directory in a command's scope: plan B1.)
+    const auto resolved = resolved_weakly_canonical(path, error);
     if (error) {
         return std::nullopt;
     }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_path_resolution.hpp"
 #include "application_workspace_store_internal.hpp"
 
 #include "fsim/support/native_filesystem.hpp"
@@ -92,7 +93,8 @@ std::optional<std::string> source_identity(
         error = "cannot resolve source path: " + code.message();
         return std::nullopt;
     }
-    const auto canonical = support::native_fs::weakly_canonical(absolute, code);
+    // (Once per directory in a command's scope: plan B1.)
+    const auto canonical = application_detail::resolved_weakly_canonical(absolute, code);
     if (code) {
         error = "cannot identify source path: " + code.message();
         return std::nullopt;
