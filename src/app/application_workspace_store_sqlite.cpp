@@ -8,7 +8,21 @@
 #include "fsim/library/artifact.hpp"
 #include "fsim/support/sqlite_database.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
+#include <sys/vfs.h>
+#endif
+
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -62,6 +76,58 @@ constexpr std::array<std::pair<std::string_view, const char*>, 6> kSchema { {
         "dependency_primary_name_form INTEGER NOT NULL)" },
 } };
 
+// Whether `directory` is on a file system of this machine, which WAL's
+// shared memory needs; an unknown file system counts as not local.
+[[nodiscard]] bool local_file_system(const std::filesystem::path& directory) noexcept
+{
+#if defined(_WIN32)
+    const auto root = directory.root_name().native();
+    // A UNC path (\\server\share) is remote; a drive letter is asked.
+    if (root.size() != 2U || root[1] != L':')
+        return false;
+    const std::wstring drive = root + L"\\";
+    switch (GetDriveTypeW(drive.c_str())) {
+    case DRIVE_FIXED:
+    case DRIVE_REMOVABLE:
+    case DRIVE_RAMDISK:
+        return true;
+    default:
+        return false;
+    }
+#elif defined(__APPLE__)
+    struct statfs information { };
+    return statfs(directory.c_str(), &information) == 0
+        && (information.f_flags & MNT_LOCAL) != 0;
+#else
+    struct statfs information { };
+    if (statfs(directory.c_str(), &information) != 0)
+        return false;
+    switch (static_cast<std::uint32_t>(information.f_type)) {
+    case 0xEF53U: // ext2, ext3, ext4
+    case 0x58465342U: // xfs
+    case 0x9123683EU: // btrfs
+    case 0x01021994U: // tmpfs
+    case 0x858458F6U: // ramfs
+    case 0x2FC12FC1U: // zfs
+    case 0xF2F52010U: // f2fs
+    case 0x794C7630U: // overlayfs
+    case 0xCA451A4EU: // bcachefs
+    case 0x52654973U: // reiserfs
+    case 0x3153464AU: // jfs
+    case 0x00003434U: // nilfs2
+    case 0x0000F15FU: // ecryptfs
+    case 0x00004D44U: // vfat, msdos
+    case 0x2011BAB0U: // exfat
+    case 0x7366746EU: // ntfs3
+    case 0x5346544EU: // ntfs
+    case 0x0000482BU: // hfsplus
+        return true;
+    default:
+        return false;
+    }
+#endif
+}
+
 } // namespace
 
 bool Database::open(const LibraryLocation& location, const OpenMode mode, std::string& error)
@@ -73,7 +139,8 @@ bool Database::open(const LibraryLocation& location, const OpenMode mode, std::s
     }
     const auto path = location.directory / "library.sqlite3";
     std::error_code code;
-    if (support::native_fs::exists(path, code)) {
+    const bool existed = support::native_fs::exists(path, code);
+    if (existed) {
         const auto size = support::native_fs::file_size(path, code);
         if (code || size > 256U * 1024U * 1024U) {
             error = "workspace library catalog exceeds its size limit";
@@ -88,9 +155,58 @@ bool Database::open(const LibraryLocation& location, const OpenMode mode, std::s
     // SQLite's default synchronous=FULL: with a rollback journal, NORMAL
     // leaves a small chance of a corrupt catalog after a power loss, which
     // the owner's rule excludes (audit C1 12-13).
-    return connection.open(path, open_mode,
-               { static_cast<std::int64_t>(kMaximumTextBytes), 65536, 32 }, error)
-        && execute("PRAGMA foreign_keys=ON", error);
+    if (!connection.open(path, open_mode,
+            { static_cast<std::int64_t>(kMaximumTextBytes), 65536, 32 }, error)
+        || !execute("PRAGMA foreign_keys=ON", error))
+        return false;
+    // A workspace library's catalog on a local file system commits in WAL
+    // mode with synchronous=NORMAL, and no connection checkpoints the log
+    // when it closes (owner 12-13): a commit needs no sync and cannot
+    // corrupt the catalog; a power loss may undo the last commits. The log
+    // (library.sqlite3-wal, -shm) stays beside the catalog and is
+    // checkpointed past the auto-checkpoint size. A standard or mapped
+    // library (read-only installs, shared directories) and a catalog on a
+    // network or unknown file system (WAL's shared memory does not cross
+    // machines) keep the rollback journal and synchronous=FULL; NORMAL with
+    // a rollback journal could corrupt the catalog (audit C1 12-13). Opening
+    // reads the mode only: a catalog switches after a validated commit
+    // (prefer_write_ahead_log), so a refused catalog is left as it was.
+    if (location.mapped || standard_library_name(location.name)
+        || !local_file_system(location.directory))
+        return true;
+    connection.keep_log_on_close();
+    write_ahead_log_allowed_ = mode != OpenMode::read_only;
+    existed_ = existed;
+    if (!write_ahead_log_allowed_)
+        return true;
+    std::string ignored;
+    {
+        Statement journal { *this, "PRAGMA journal_mode", ignored };
+        if (journal && journal.step(ignored) == support::sqlite::Step::row) {
+            const auto current = journal.text(0, ignored);
+            write_ahead_log_ = current && *current == "wal";
+        }
+    }
+    return !write_ahead_log_ || execute("PRAGMA synchronous=NORMAL", error);
+}
+
+void Database::prefer_write_ahead_log() noexcept
+{
+    // A new catalog keeps the rollback journal for its first commit:
+    // switching at once cost more syncs than that commit saves (bf888:
+    // +10 ms per new library).
+    if (!write_ahead_log_allowed_ || !existed_ || write_ahead_log_)
+        return;
+    std::string ignored;
+    std::optional<std::string> selected;
+    {
+        Statement journal { *this, "PRAGMA journal_mode=WAL", ignored };
+        if (journal && journal.step(ignored) == support::sqlite::Step::row)
+            selected = journal.text(0, ignored);
+    }
+    write_ahead_log_ = selected && *selected == "wal";
+    if (write_ahead_log_)
+        (void)execute("PRAGMA synchronous=NORMAL", ignored);
 }
 
 bool Database::execute(const char* sql, std::string& error)

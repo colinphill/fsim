@@ -398,10 +398,13 @@ void test_source_replacement_and_group_selection()
         assert(std::ranges::any_of(catalog->artifacts,
             [&](const auto& record) { return record.path == name; }));
     }
-    // Nothing else is left beside the catalog: no pending files, no trees.
+    // Nothing else is left beside the catalog: no pending files, no trees
+    // (a WAL catalog keeps its log beside it, owner 12-13).
     for (const auto& entry : fs::directory_iterator { catalog->location.directory }) {
         const auto name = fsim::support::path_to_utf8(entry.path().filename());
-        assert(name == "library.sqlite3" || name == ".writer-lock" || name.ends_with(".fsimobj"));
+        assert(name == "library.sqlite3" || name == "library.sqlite3-wal"
+            || name == "library.sqlite3-shm" || name == ".writer-lock"
+            || name.ends_with(".fsimobj"));
     }
     const auto imported = std::ranges::find(catalog->artifacts, first.id,
         &workspace::ArtifactRecord::id);

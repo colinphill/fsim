@@ -58,6 +58,11 @@ public:
     void fail(std::string& error) const;
     [[nodiscard]] sqlite3* handle() const noexcept { return handle_; }
     [[nodiscard]] const std::string& context() const noexcept { return context_; }
+    // The connection's close leaves a WAL database's log in place instead
+    // of checkpointing it (SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE): commits of
+    // short-lived connections then never wait for a sync; the log is
+    // checkpointed when it grows past the auto-checkpoint size.
+    void keep_log_on_close() noexcept;
 
 private:
     std::string context_ { "SQLite database" };

@@ -4,6 +4,7 @@
 #include "fsim/support/payload_checksum.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -276,18 +277,66 @@ void sizes_and_threads(const std::filesystem::path& directory)
         assert(value == 1);
 }
 
+// Q-SNAP-1 (owner 12-13): an elaborate with --jobs > 1 streams payloads
+// concurrently, so the order of their chunks in the file depends on thread
+// timing. Accepted: the file bytes may differ, the payloads read back are
+// the same whichever order wrote them.
+void insertion_order(const std::filesystem::path& directory)
+{
+    std::string error;
+    std::vector<std::string> payloads;
+    for (int stream = 0; stream < 2; ++stream) {
+        std::string bytes(9U * 1024U * 1024U + static_cast<std::size_t>(stream) * 7U, 'r');
+        for (std::size_t at = 0U; at < bytes.size(); at += 4091U)
+            bytes[at] = static_cast<char>('a' + (at / 4091U + static_cast<std::size_t>(stream)) % 26U);
+        payloads.push_back(std::move(bytes));
+    }
+    const auto write = [&](const std::filesystem::path& path, const std::array<std::size_t, 2> order) {
+        auto writer = fsim::artifact::ContainerWriter::create(
+            path, "fsim-design", fsim::artifact::ContainerPages::bulk, error);
+        assert(writer);
+        for (const auto stream : order) {
+            assert(writer->put_stream("stream-" + std::to_string(stream),
+                [&](std::ostream& output) {
+                    output.write(payloads[stream].data(),
+                        static_cast<std::streamsize>(payloads[stream].size()));
+                    return true;
+                }, error));
+        }
+        assert(writer->publish(error));
+    };
+    const auto first = directory / "first.fsimdesign";
+    const auto second = directory / "second.fsimdesign";
+    write(first, { 0U, 1U });
+    write(second, { 1U, 0U });
+    const auto bytes = [](const std::filesystem::path& path) {
+        std::ifstream input { path, std::ios::binary };
+        return std::string { std::istreambuf_iterator<char> { input }, { } };
+    };
+    assert(bytes(first) != bytes(second));
+    auto one = fsim::artifact::ContainerReader::open(first, "fsim-design", error);
+    auto two = fsim::artifact::ContainerReader::open(second, "fsim-design", error);
+    assert(one && two);
+    for (std::size_t stream = 0U; stream < payloads.size(); ++stream) {
+        const auto name = "stream-" + std::to_string(stream);
+        assert(one->read(name, payloads[stream].size(), error) == payloads[stream]);
+        assert(two->read(name, payloads[stream].size(), error) == payloads[stream]);
+    }
+}
+
 } // namespace
 
 int main()
 {
     const auto directory = scratch_directory();
-    for (const auto* name : { "round-trip", "replace", "foreign", "damaged", "threads" })
+    for (const auto* name : { "round-trip", "replace", "foreign", "damaged", "threads", "order" })
         std::filesystem::create_directories(directory / name);
     round_trip(directory / "round-trip");
     replace_and_abandon(directory / "replace");
     rejects_foreign_files(directory / "foreign");
     refuses_damaged(directory / "damaged");
     sizes_and_threads(directory / "threads");
+    insertion_order(directory / "order");
     std::filesystem::remove_all(directory);
     return 0;
 }

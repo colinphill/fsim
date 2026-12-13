@@ -474,6 +474,14 @@ bool Store::delete_library(const std::string_view name, std::string& error) cons
         error = "cannot delete workspace library catalog: " + code.message();
         return false;
     }
+    // A WAL catalog's log stays beside it (owner 12-13).
+    for (const auto* sibling : { "library.sqlite3-wal", "library.sqlite3-shm" }) {
+        support::native_fs::remove(location->directory / sibling, code);
+        if (code) {
+            error = "cannot delete workspace library catalog: " + code.message();
+            return false;
+        }
+    }
     lock.reset();
     if (!location->mapped)
         support::native_fs::remove(location->directory, code);

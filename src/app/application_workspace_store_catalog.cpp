@@ -112,7 +112,9 @@ public:
             return;
         std::error_code code;
         support::native_fs::remove(path_, code);
-        support::native_fs::remove(path_.parent_path() / "library.sqlite3-journal", code);
+        for (const auto* sibling : { "library.sqlite3-journal", "library.sqlite3-wal",
+                 "library.sqlite3-shm" })
+            support::native_fs::remove(path_.parent_path() / sibling, code);
     }
 
     void retain() { retained_ = true; }
@@ -526,21 +528,26 @@ bool save_catalog(const LibraryCatalog& catalog, std::string& error)
     // The catalog keeps artifacts in analysis order: a recompiled artifact
     // moves to the end.
     int analyzed = 0;
-    CatalogInserts inserts { database, error };
-    if (!inserts.ready())
-        return false;
-    for (const auto& record : catalog.artifacts) {
-        if (!valid_record(record, error)
-            || !insert_record(inserts, record, analyzed++, *base, error))
+    {
+        CatalogInserts inserts { database, error };
+        if (!inserts.ready())
             return false;
-    }
-    for (const auto& obsolete : catalog.obsolete) {
-        if (!insert_obsolete(inserts.obsolete, obsolete, error))
-            return false;
+        for (const auto& record : catalog.artifacts) {
+            if (!valid_record(record, error)
+                || !insert_record(inserts, record, analyzed++, *base, error))
+                return false;
+        }
+        for (const auto& obsolete : catalog.obsolete) {
+            if (!insert_obsolete(inserts.obsolete, obsolete, error))
+                return false;
+        }
     }
     if (!database.execute("COMMIT", error))
         return false;
     pending.retain();
+    // The committed catalog was validated above: it may now take the WAL
+    // mode its next commits use (owner 12-13).
+    database.prefer_write_ahead_log();
     return true;
 }
 

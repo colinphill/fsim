@@ -26,8 +26,19 @@ public:
     [[nodiscard]] bool execute(const char*, std::string& error);
     [[nodiscard]] bool validate_schema(std::string& error);
     [[nodiscard]] bool initialize_schema(std::string& error);
+    // After a committed write to a catalog that existed before this
+    // connection: switches it to WAL for its next commits where the
+    // catalog may use WAL (owner 12-13; never before the catalog was
+    // validated, never for a new catalog's first commit). A refused or busy
+    // switch leaves the rollback journal.
+    void prefer_write_ahead_log() noexcept;
     support::sqlite::Database connection { "workspace library catalog" };
     std::size_t decoded_bytes { 0U };
+
+private:
+    bool write_ahead_log_allowed_ { false };
+    bool existed_ { false };
+    bool write_ahead_log_ { false };
 };
 
 class Statement final {

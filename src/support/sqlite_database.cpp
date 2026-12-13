@@ -99,6 +99,12 @@ bool Database::open(const std::filesystem::path& path, const OpenMode mode,
     return execute("PRAGMA trusted_schema=OFF", error);
 }
 
+void Database::keep_log_on_close() noexcept
+{
+    if (handle_)
+        sqlite3_db_config(handle_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+}
+
 bool Database::close(std::string& error)
 {
     if (!handle_)
