@@ -22,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -70,6 +71,20 @@ public:
         : options_ { std::move(options) }
     {
         options_.warm_manifest_key = warm_manifest_key(options_);
+        // A run whose cache holds no native code compiles some: the
+        // generator module loads on a thread while the kernel is planned
+        // and its members compile (Q-C4-4 step 2). generator_entry's static
+        // makes a later use wait for it; a failed load is the later use's
+        // to report.
+        if (!options_.ahead_of_time && !options_.cache_root.empty()
+            && !holds_native_code()) {
+            preload_ = std::jthread { [] {
+                try {
+                    static_cast<void>(generator_entry());
+                } catch (...) {
+                }
+            } };
+        }
     }
 
     [[nodiscard]] StaticKernelCodegenCacheStatistics
@@ -345,6 +360,9 @@ private:
     std::vector<StaticKernelTemplate> warm_templates_;
     std::string warm_manifest_;
     std::uint64_t warm_hits_ { };
+    /// Loads the generator module ahead of its first use (constructor);
+    /// joined first on destruction.
+    std::jthread preload_;
 };
 
 thread_local std::size_t ahead_of_time_scopes { };

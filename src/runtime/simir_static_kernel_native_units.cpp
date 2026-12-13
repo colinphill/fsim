@@ -1780,7 +1780,10 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             }
             return it->second;
         };
-        for (std::size_t unit = 0U; unit < units.size(); ++unit) {
+        // (Each unit's canonical body is its own: on the build's threads,
+        // Q-C4-4 step 2; the grouping below stays in unit order.)
+        std::vector<std::uint64_t> shape_hash(units.size());
+        support::parallel_for(units.size(), [&](std::size_t, const std::size_t unit) {
             auto& state = canonicals[unit];
             canonicalize_unit(*units[unit].body, slot_of_offset, state.body,
                 state.bindings, state.binding_of);
@@ -1801,7 +1804,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 inst.imm_a = 0U;
             }
             canonical.coverage_counters.clear();
-        }
+            shape_hash[unit] = hash_body(canonical, true);
+        }, 8U);
         // Units are grouped by shape (constants and field offsets may differ)
         // and then by their exact canonical body: a 64-bit hash of the fields
         // picks the bucket and an exact comparison of the same fields decides.
@@ -1813,7 +1817,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> shapes_by_hash;
             for (std::size_t unit = 0U; unit < units.size(); ++unit) {
                 const auto& body = *canonicals[unit].body;
-                auto& bucket = shapes_by_hash[hash_body(body, true)];
+                auto& bucket = shapes_by_hash[shape_hash[unit]];
                 const auto found = std::ranges::find_if(bucket, [&](const std::uint32_t shape) {
                     return same_body(*canonicals[shapes[shape].front()].body, body, true);
                 });
