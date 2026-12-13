@@ -3450,6 +3450,28 @@ private:
     };
     void compile_or_copy_body(std::uint32_t index, bool shareable,
         std::map<BodyShareKey, BodyTemplate>& templates);
+    /// The pieces of compile_or_copy_body, which compile_members also runs
+    /// on several threads (Q-C4-4). The key a member shares its body by.
+    [[nodiscard]] std::optional<BodyShareKey> body_share_key(std::uint32_t index,
+        bool shareable) const;
+    /// Copy counts of one member (applied to body_copies_ and the others in
+    /// member order).
+    struct BodyCopyTally {
+        std::size_t copies { };
+        std::size_t refusals { };
+        const char* refused { };
+    };
+    /// Gives member `index` the template's body: false when the copy is
+    /// refused (verify mode compiles it too and keeps its own on a
+    /// difference).
+    bool copy_body(std::uint32_t index, const BodyTemplate& source, BodyCopyTally& tally);
+    /// Compiles member `index`'s own body (CompileFailure propagates);
+    /// true when the body can be its key's template.
+    bool compile_body(std::uint32_t index);
+    [[nodiscard]] BodyTemplate make_body_template(std::uint32_t index) const;
+    /// FSIM_KERNEL_DUMP: a compiled member's operations and instructions.
+    void dump_compiled_member(std::uint32_t index) const;
+    void apply_copy_tally(const BodyCopyTally& tally);
     /// `refused` names the first difference found (profile output).
     [[nodiscard]] std::optional<static_kernel_detail::CompiledBody> copy_compiled_body(
         const BodyTemplate& source, std::uint32_t index, const char*& refused) const;
@@ -3492,12 +3514,12 @@ private:
         const Member& member) const;
     /// Gives member `index` kernel containers of storage dynamic for its
     /// reference-format registers (container_registers); the values move
-    /// into them at commit_dynamic_containers, or the containers are given
-    /// back (release_dynamic_containers from `containers` and `headers`).
+    /// into them at commit_dynamic_containers, or the member lets them go
+    /// (release_dynamic_containers: they stay unused, so the ids do not
+    /// depend on which members compile).
     void hold_dynamic_containers(std::uint32_t index);
     void commit_dynamic_containers(std::uint32_t index);
-    void release_dynamic_containers(std::uint32_t index, std::size_t containers,
-        std::size_t headers);
+    void release_dynamic_containers(std::uint32_t index);
     /// A behavioral member's string file (Member::string_file) for the
     /// compile, given back with the dynamic containers; false when the
     /// member has no string registers.
@@ -3583,10 +3605,17 @@ private:
     /// generically with accesses of the leaves (expand_family_accesses).
     bool expand_family_accesses(std::uint32_t member);
     /// Set by compile_once when a proxy access went generic, with the
-    /// register widths and the registers read in place.
-    bool family_generic_ { };
-    std::vector<std::uint32_t> family_widths_;
-    std::vector<std::uint8_t> family_in_place_;
+    /// register widths and the registers read in place. Per compiling
+    /// thread: compile_members compiles members in parallel (Q-C4-4).
+    static thread_local bool family_generic_;
+    static thread_local std::vector<std::uint32_t> family_widths_;
+    static thread_local std::vector<std::uint8_t> family_in_place_;
+    /// Guards what concurrent compiles share (compile_members, Q-C4-4):
+    /// prune_cache_, member_projects_cache_, the assertion table flags and
+    /// the host request drain, the wide-member and generic-operation counts.
+    mutable std::mutex compile_shared_;
+    /// Marks the assertion table used (and its reports) for compiled code.
+    void mark_sva_table(bool reports);
     /// Runs the queued members until none is queued, then the queued
     /// resolutions of nets of user-defined nettypes (drain_nettype_
     /// resolutions), whose changes may queue members again.
@@ -6969,7 +6998,8 @@ private:
     std::size_t body_copies_ { };
     std::size_t body_copy_refusals_ { };
     std::map<std::string, std::size_t> body_copy_refusal_reasons_;
-    std::string compile_failure_detail_;
+    /// Per compiling thread (compile_members, Q-C4-4).
+    static thread_local std::string compile_failure_detail_;
     std::size_t wide_members_ { };
     std::size_t wide_member_ops_ { };
     std::size_t wide_member_total_ops_ { };

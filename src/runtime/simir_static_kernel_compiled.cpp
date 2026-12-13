@@ -16,6 +16,7 @@
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/sva_storage.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/parallel_for.hpp"
 #include "fsim/support/trace.hpp"
 
 #include <algorithm>
@@ -981,20 +982,17 @@ bool Interpreter::Impl::StaticKernel::hold_string_file(const std::uint32_t index
     return true;
 }
 
-void Interpreter::Impl::StaticKernel::release_dynamic_containers(
-    const std::uint32_t index, const std::size_t containers, const std::size_t headers)
+void Interpreter::Impl::StaticKernel::release_dynamic_containers(const std::uint32_t index)
 {
+    // The containers stay, unused: every member's ids are the same whichever
+    // members compile, so members compile in any order (Q-C4-4).
     auto& member = members_[index];
-    if (member.string_file != no_slot && member.string_file >= containers) {
-        member.string_file = no_slot;
-    }
+    member.string_file = no_slot;
     for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
         if (member.dynamic_containers[id] && id < member.container_registers.size()) {
             member.container_registers[id] = no_container;
         }
     }
-    containers_.resize(containers);
-    dynamic_headers_.truncate(headers);
 }
 
 namespace {
@@ -1145,6 +1143,67 @@ void Interpreter::Impl::StaticKernel::note_program_copy_reads(const Member& memb
     }
 }
 
+void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t index) const
+{
+    std::cerr << "fsim-kernel-dump: " << profile_names_[index]
+              << " kind=" << static_cast<int>(members_[index].kind)
+              << '\n';
+    // Its operations, with the fields packed actuals read.
+    const auto& listed = std::as_const(members_[index]).operations();
+    for (std::size_t at = 0U; at < listed.size(); ++at) {
+        std::cerr << "  simir " << at << ' ';
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            std::cerr << typeid(op).name();
+            if constexpr (std::is_same_v<T, VhdlShaped>) {
+                std::cerr << " shaped=" << static_cast<int>(op.operation)
+                          << " target=" << op.target << " source=" << op.source
+                          << " value=" << op.value << " width=" << op.width
+                          << " operands=";
+                for (const auto reg : op.operands) {
+                    std::cerr << reg << ',';
+                }
+                std::cerr << " directions=";
+                for (const auto direction : op.directions) {
+                    std::cerr << int(direction) << ',';
+                }
+            } else if constexpr (std::is_same_v<T, LoadConstant>) {
+                std::cerr << " destination=" << op.destination
+                          << " value=" << op.value.to_msb_string();
+            } else if constexpr (std::is_same_v<T, CopyRegister>) {
+                std::cerr << " destination=" << op.destination
+                          << " source=" << op.source;
+            } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+                std::cerr << " destination=" << op.destination
+                          << " source=" << op.source;
+            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                std::cerr << " callee=" << op.callee << " copies=";
+                for (const auto& copy : op.copies) {
+                    std::cerr << int(copy.kind) << (copy.out ? "o" : "i")
+                              << copy.caller << ">" << copy.callee << "w"
+                              << copy.width << ',';
+                }
+            }
+        }, listed[at]);
+        std::cerr << '\n';
+    }
+    for (const auto& inst : members_[index].compiled->code) {
+        std::cerr << "  op=" << static_cast<int>(inst.op)
+                  << " sub=" << static_cast<int>(inst.sub)
+                  << " d=" << inst.d << " x=" << inst.x
+                  << " y=" << inst.y << " z=" << inst.z
+                  << " off=" << inst.offset << " w=" << inst.width
+                  << " imm=" << inst.imm_a << '/' << inst.imm_b;
+        // The operation it came from (mangled type name).
+        if (inst.x < std::as_const(members_[index]).operations().size()) {
+            std::cerr << " operation=" << visit_operation(
+                [](const auto& op) { return typeid(op).name(); },
+                std::as_const(members_[index]).operations()[inst.x]);
+        }
+        std::cerr << '\n';
+    }
+}
+
 void Interpreter::Impl::StaticKernel::compile_members()
 {
     std::map<std::string, std::size_t> failures;
@@ -1263,7 +1322,6 @@ void Interpreter::Impl::StaticKernel::compile_members()
             restored_bodies = std::move(entries);
         }
     }
-    std::string recorded_bodies;
     std::uint64_t recorded_count = 0U;
     // compile_or_copy_body: the first compiled member of each stored body
     // (and specialization recipe).
@@ -1281,6 +1339,151 @@ void Interpreter::Impl::StaticKernel::compile_members()
     if (specialize) {
         apply_packed_actuals(early_specialized, early_size);
     }
+    // Each member's body record, joined in member order at the end.
+    std::vector<std::string> recorded_entries;
+    if (recorded_bodies_) {
+        recorded_entries.resize(members_.size());
+    }
+    // A compiled member's bookkeeping, and a member that did not compile.
+    const auto finish = [&](const std::uint32_t index, const bool holds_dynamic) {
+        if (recorded_bodies_) {
+            BodyWriter writer { recorded_entries[index] };
+            writer.put(index);
+            writer.put(members_[index].process);
+            writer.put(static_cast<std::uint64_t>(std::as_const(members_[index]).operations().size()));
+            writer.put(members_[index].compiled.has_value());
+            if (members_[index].compiled) {
+                writer.body(*members_[index].compiled);
+            }
+            ++recorded_count;
+        }
+        if (holds_dynamic) {
+            if (members_[index].compiled) {
+                commit_dynamic_containers(index);
+            } else {
+                release_dynamic_containers(index);
+            }
+        }
+        if (members_[index].compiled) {
+            // compile() admits frames only when they are no-ops.
+            members_[index].frames_elided = (members_[index].vhdl
+                || members_[index].kind == StaticKernelMemberKind::behavioral)
+                && members_[index].compiled->frame_stack_base == 0U;
+            // Generic instructions read memories through the static
+            // container-register bindings.
+            for (std::size_t reg = 0U;
+                 reg < members_[index].compiled->containers.size()
+                 && reg < members_[index].container_registers.size(); ++reg) {
+                members_[index].container_registers[reg]
+                    = members_[index].compiled->containers[reg];
+            }
+            ++compiled_members_;
+            if (dump != nullptr && dumped < 6U
+                && index < profile_names_.size()
+                && profile_names_[index].find(dump) != std::string::npos) {
+                ++dumped;
+                dump_compiled_member(index);
+            }
+        }
+    };
+    const auto fail = [&](const std::uint32_t index, const bool holds_dynamic,
+                          const char* const reason) {
+        if (holds_dynamic) {
+            release_dynamic_containers(index);
+        }
+        not_compiled_reason_[index] = reason;
+        if (failures[reason]++ == 0U && profile_) {
+            profile_not_compiled_example(index, reason);
+        }
+    };
+    // Parallel member compilation (Q-C4-4, review-1210/q-c4-4-parallel-
+    // compile.md). The loop below decides, specializes and holds every
+    // member in member order, as a serial build does, and compiles there
+    // the members whose compile another member's reads depend on: the
+    // drivers of programs (member_projects reads their operations),
+    // resolvers, conversions and contextual programs. The other
+    // members' compiles touch only their own member and kernel tables that
+    // are fixed by then (or guarded, compile_shared_): they run after the
+    // loop on the build's threads, then their results are committed in
+    // member order. A shared stored body's template is still its first
+    // member in member order whose compile qualifies; the bodies and
+    // records are those a serial build makes.
+    const bool parallel = dump == nullptr && support::ParallelJobsScope::jobs() > 1U;
+    std::vector<std::uint8_t> drives;
+    if (parallel) {
+        drives.assign(members_.size(), 0U);
+        for (const auto& member : members_) {
+            if (member.driver != no_slot && member.driver < drives.size()) {
+                drives[member.driver] = 1U;
+            }
+        }
+    }
+    struct Deferred {
+        std::uint32_t index { };
+        bool holds_dynamic { };
+        bool shareable { };
+        std::optional<BodyShareKey> key;
+        bool follower { };
+        bool template_ok { };
+        bool done { };
+        const char* failure { };
+        std::string detail;
+        BodyCopyTally tally;
+    };
+    std::vector<Deferred> deferred;
+    // Deferred members by key, in member order (the first is the leader
+    // unless the key's template was made before).
+    std::map<BodyShareKey, std::vector<std::size_t>> deferred_groups;
+    // (A program, added after the processes, compiles after its invoking
+    // process, its driver, as in member order; its compile writes only its
+    // own program_specializations_ entry besides its member.)
+    const auto deferrable = [&](const std::uint32_t index) {
+        const auto& member = members_[index];
+        return member.contextual_representatives.empty()
+            && (member.driver == no_slot || member.driver < index)
+            && !member.resolver
+            && !member.conversion && !member.binds_windows
+            && drives[index] == 0U
+            && (index >= member_pinned_.size() || member_pinned_[index] == 0U);
+    };
+    const auto compile_deferred = [&](Deferred& entry) {
+        compile_failure_detail_.clear();
+        try {
+            entry.template_ok = compile_body(entry.index);
+        } catch (const CompileFailure& failure) {
+            entry.failure = failure.reason;
+            entry.detail = compile_failure_detail_;
+        }
+    };
+    const auto serial_deferred = [&](Deferred& entry) {
+        compile_failure_detail_.clear();
+        try {
+            compile_or_copy_body(entry.index, entry.shareable, body_templates);
+        } catch (const CompileFailure& failure) {
+            entry.failure = failure.reason;
+            entry.detail = compile_failure_detail_;
+        }
+    };
+    // A member compiled in the loop whose key has deferred members: they
+    // come first in member order, so they compile (or copy) now.
+    const auto settle_group = [&](const BodyShareKey& key) {
+        const auto found = deferred_groups.find(key);
+        if (found == deferred_groups.end() || body_templates.contains(key)) {
+            return;
+        }
+        for (const auto at : found->second) {
+            auto& entry = deferred[at];
+            serial_deferred(entry);
+            entry.done = true;
+            if (entry.failure != nullptr) {
+                compile_failure_detail_ = entry.detail;
+                fail(entry.index, entry.holds_dynamic, entry.failure);
+            } else {
+                finish(entry.index, entry.holds_dynamic);
+            }
+        }
+        deferred_groups.erase(found);
+    };
     for (std::uint32_t index = 0U; index < members_.size(); ++index) {
         if (!compile_once && members_[index].kind == StaticKernelMemberKind::once) {
             not_compiled_reason_[index] = "once";
@@ -1424,9 +1627,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
         }
         // The member's queues and dynamic arrays become kernel containers
         // for the compile (in member order, so a restored body names the
-        // same ones); a member that does not compile gives them back.
-        const auto containers_before = containers_.size();
-        const auto headers_before = dynamic_headers_.size();
+        // same ones); a member that does not compile leaves them unused.
         bool holds_dynamic = !members_[index].dynamic_containers.empty();
         if (holds_dynamic) {
             hold_dynamic_containers(index);
@@ -1470,116 +1671,88 @@ void Interpreter::Impl::StaticKernel::compile_members()
                 spill_resident_stack(static_cast<std::uint32_t>(index));
                 // (A specialized member shares only a recipe the specializer
                 // shares: one of its own names its own operations.)
-                compile_or_copy_body(index,
-                    !holds_dynamic
-                        && (!specialized_here
-                            || members_[index].specialize_recipe != nullptr),
-                    body_templates);
-            }
-            if (recorded_bodies_) {
-                BodyWriter writer { recorded_bodies };
-                writer.put(index);
-                writer.put(members_[index].process);
-                writer.put(static_cast<std::uint64_t>(std::as_const(members_[index]).operations().size()));
-                writer.put(members_[index].compiled.has_value());
-                if (members_[index].compiled) {
-                    writer.body(*members_[index].compiled);
-                }
-                ++recorded_count;
-            }
-            if (holds_dynamic) {
-                if (members_[index].compiled) {
-                    commit_dynamic_containers(index);
-                } else {
-                    release_dynamic_containers(index, containers_before,
-                        headers_before);
-                }
-            }
-            if (members_[index].compiled) {
-                // compile() admits frames only when they are no-ops.
-                members_[index].frames_elided = (members_[index].vhdl
-                    || members_[index].kind == StaticKernelMemberKind::behavioral)
-                    && members_[index].compiled->frame_stack_base == 0U;
-                // Generic instructions read memories through the static
-                // container-register bindings.
-                for (std::size_t reg = 0U;
-                     reg < members_[index].compiled->containers.size()
-                     && reg < members_[index].container_registers.size(); ++reg) {
-                    members_[index].container_registers[reg]
-                        = members_[index].compiled->containers[reg];
-                }
-                ++compiled_members_;
-                if (dump != nullptr && dumped < 6U
-                    && index < profile_names_.size()
-                    && profile_names_[index].find(dump) != std::string::npos) {
-                    ++dumped;
-                    std::cerr << "fsim-kernel-dump: " << profile_names_[index]
-                              << " kind=" << static_cast<int>(members_[index].kind)
-                              << '\n';
-                    // Its operations, with the fields packed actuals read.
-                    const auto& listed = std::as_const(members_[index]).operations();
-                    for (std::size_t at = 0U; at < listed.size(); ++at) {
-                        std::cerr << "  simir " << at << ' ';
-                        visit_operation([&](const auto& op) {
-                            using T = std::decay_t<decltype(op)>;
-                            std::cerr << typeid(op).name();
-                            if constexpr (std::is_same_v<T, VhdlShaped>) {
-                                std::cerr << " shaped=" << static_cast<int>(op.operation)
-                                          << " target=" << op.target << " source=" << op.source
-                                          << " value=" << op.value << " width=" << op.width
-                                          << " operands=";
-                                for (const auto reg : op.operands) {
-                                    std::cerr << reg << ',';
-                                }
-                                std::cerr << " directions=";
-                                for (const auto direction : op.directions) {
-                                    std::cerr << int(direction) << ',';
-                                }
-                            } else if constexpr (std::is_same_v<T, LoadConstant>) {
-                                std::cerr << " destination=" << op.destination
-                                          << " value=" << op.value.to_msb_string();
-                            } else if constexpr (std::is_same_v<T, CopyRegister>) {
-                                std::cerr << " destination=" << op.destination
-                                          << " source=" << op.source;
-                            } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
-                                std::cerr << " destination=" << op.destination
-                                          << " source=" << op.source;
-                            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
-                                std::cerr << " callee=" << op.callee << " copies=";
-                                for (const auto& copy : op.copies) {
-                                    std::cerr << int(copy.kind) << (copy.out ? "o" : "i")
-                                              << copy.caller << ">" << copy.callee << "w"
-                                              << copy.width << ',';
-                                }
-                            }
-                        }, listed[at]);
-                        std::cerr << '\n';
+                const bool shareable = !holds_dynamic
+                    && (!specialized_here
+                        || members_[index].specialize_recipe != nullptr);
+                if (parallel && deferrable(index)) {
+                    auto& entry = deferred.emplace_back();
+                    entry.index = index;
+                    entry.holds_dynamic = holds_dynamic;
+                    entry.shareable = shareable;
+                    entry.key = body_share_key(index, shareable);
+                    // (Its operations materialize here, not on a worker.)
+                    (void)std::as_const(members_[index]).operations().size();
+                    if (entry.key) {
+                        auto& group = deferred_groups[*entry.key];
+                        entry.follower = !group.empty()
+                            || body_templates.contains(*entry.key);
+                        group.push_back(deferred.size() - 1U);
                     }
-                    for (const auto& inst : members_[index].compiled->code) {
-                        std::cerr << "  op=" << static_cast<int>(inst.op)
-                                  << " sub=" << static_cast<int>(inst.sub)
-                                  << " d=" << inst.d << " x=" << inst.x
-                                  << " y=" << inst.y << " z=" << inst.z
-                                  << " off=" << inst.offset << " w=" << inst.width
-                                  << " imm=" << inst.imm_a << '/' << inst.imm_b;
-                        // The operation it came from (mangled type name).
-                        if (inst.x < std::as_const(members_[index]).operations().size()) {
-                            std::cerr << " operation=" << visit_operation(
-                                [](const auto& op) { return typeid(op).name(); },
-                                std::as_const(members_[index]).operations()[inst.x]);
-                        }
-                        std::cerr << '\n';
+                    continue;
+                }
+                if (parallel) {
+                    if (const auto key = body_share_key(index, shareable)) {
+                        settle_group(*key);
                     }
                 }
+                compile_or_copy_body(index, shareable, body_templates);
             }
+            finish(index, holds_dynamic);
         } catch (const CompileFailure& failure) {
-            if (holds_dynamic) {
-                release_dynamic_containers(index, containers_before,
-                    headers_before);
+            fail(index, holds_dynamic, failure.reason);
+        }
+    }
+    // The deferred members: leaders and members of no key first, then the
+    // members that copy (or compile, a copy refused) once their template
+    // is fixed; a key whose leader made no template goes on in member
+    // order as the loop would.
+    {
+        std::vector<std::size_t> round;
+        for (std::size_t at = 0U; at < deferred.size(); ++at) {
+            if (!deferred[at].done && !deferred[at].follower) {
+                round.push_back(at);
             }
-            not_compiled_reason_[index] = failure.reason;
-            if (failures[failure.reason]++ == 0U && profile_) {
-                profile_not_compiled_example(index, failure.reason);
+        }
+        support::parallel_for(round.size(), [&](std::size_t, const std::size_t at) {
+            compile_deferred(deferred[round[at]]);
+        }, 4U);
+        round.clear();
+        for (auto& [key, positions] : deferred_groups) {
+            auto& leader = deferred[positions.front()];
+            if (!body_templates.contains(key) && leader.failure == nullptr
+                && leader.template_ok) {
+                body_templates.emplace(key, make_body_template(leader.index));
+            }
+            if (!body_templates.contains(key)) {
+                // (Rare: in member order, the first that qualifies makes it.)
+                for (std::size_t at = leader.follower ? 0U : 1U; at < positions.size(); ++at) {
+                    serial_deferred(deferred[positions[at]]);
+                }
+                continue;
+            }
+            for (const auto at : positions) {
+                if (deferred[at].follower) {
+                    round.push_back(at);
+                }
+            }
+        }
+        std::ranges::sort(round);
+        support::parallel_for(round.size(), [&](std::size_t, const std::size_t at) {
+            auto& entry = deferred[round[at]];
+            if (!copy_body(entry.index, body_templates.find(*entry.key)->second, entry.tally)) {
+                compile_deferred(entry);
+            }
+        }, 4U);
+        for (auto& entry : deferred) {
+            if (entry.done) {
+                continue;
+            }
+            apply_copy_tally(entry.tally);
+            if (entry.failure != nullptr) {
+                compile_failure_detail_ = entry.detail;
+                fail(entry.index, entry.holds_dynamic, entry.failure);
+            } else {
+                finish(entry.index, entry.holds_dynamic);
             }
         }
     }
@@ -1587,7 +1760,9 @@ void Interpreter::Impl::StaticKernel::compile_members()
         recorded_bodies_->assign(bodies_magic);
         BodyWriter writer { *recorded_bodies_ };
         writer.put(recorded_count);
-        recorded_bodies_->append(recorded_bodies);
+        for (const auto& entry : recorded_entries) {
+            recorded_bodies_->append(entry);
+        }
     }
     // A program copy's reads (compile_once) whatever gave it its body: a
     // restored or copied body did not compile here.
@@ -1599,6 +1774,9 @@ void Interpreter::Impl::StaticKernel::compile_members()
     // Program-call sites are planned at their first calls (REPLAN C1 B1).
     reset_program_sites();
     if (profile_) {
+        std::cerr << "fsim-kernel: compile jobs=" << support::ParallelJobsScope::jobs()
+                  << " deferred=" << deferred.size() << " of=" << members_.size()
+                  << '\n';
         std::cerr << "fsim-kernel: wide members=" << wide_members_
                   << " wide_ops=" << wide_member_ops_
                   << " total_ops=" << wide_member_total_ops_ << '\n';
@@ -1613,10 +1791,26 @@ void Interpreter::Impl::StaticKernel::compile_members()
     }
 }
 
-void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t index,
-    const bool shareable, std::map<BodyShareKey, BodyTemplate>& templates)
+thread_local bool Interpreter::Impl::StaticKernel::family_generic_ { };
+thread_local std::vector<std::uint32_t> Interpreter::Impl::StaticKernel::family_widths_;
+thread_local std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::family_in_place_;
+thread_local std::string Interpreter::Impl::StaticKernel::compile_failure_detail_;
+
+void Interpreter::Impl::StaticKernel::mark_sva_table(const bool reports)
 {
-    auto& member = members_[index];
+    const std::scoped_lock shared { compile_shared_ };
+    sva_table_used_ = true;
+    if (reports) {
+        sva_reports_used_ = true;
+        impl_.ensure_host_request_drain();
+    }
+}
+
+std::optional<Interpreter::Impl::StaticKernel::BodyShareKey>
+Interpreter::Impl::StaticKernel::body_share_key(const std::uint32_t index,
+    const bool shareable) const
+{
+    const auto& member = members_[index];
     // Members whose body binds per activation, copies windows (operations
     // of its own), threads, containers or programs of their own compile it
     // themselves.
@@ -1627,46 +1821,61 @@ void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t i
         && member.subprogram == no_slot && member.string_file == no_slot
         && member.dynamic_containers.empty()
         && (index >= member_pinned_.size() || member_pinned_[index] == 0U);
-    std::optional<BodyShareKey> key;
     if (keyed) {
         const auto program = impl_.processes.program_view(member.process);
         const auto& list = program.operations();
         if (list.instance_values_shared()) {
-            key = BodyShareKey { list.body_identity(), member.specialize_recipe };
+            return BodyShareKey { list.body_identity(), member.specialize_recipe };
         }
     }
-    if (key) {
-        if (const auto found = templates.find(*key); found != templates.end()) {
-            const char* refused = nullptr;
-            if (auto copy = copy_compiled_body(found->second, index, refused)) {
-                if (semantic::lookup_verify_enabled()) {
-                    // The oracle: the member's own compile gives the copy.
-                    std::optional<CompiledBody> fresh;
-                    try {
-                        fresh = compile(index);
-                    } catch (const CompileFailure&) {
-                    }
-                    const auto differs = fresh
-                        ? compiled_body_difference(*fresh, *copy) : std::string { "presence" };
-                    if (!differs.empty()) {
-                        std::cerr << "fsim-kernel: copied body differs member=" << index
-                                  << " source=" << found->second.member << " field=" << differs
-                                  << '\n';
-                        semantic::lookup_mismatch("static kernel copied compiled body");
-                        member.compiled = std::move(fresh);
-                        return;
-                    }
-                }
-                member.compiled = std::move(copy);
-                ++body_copies_;
-                return;
+    return std::nullopt;
+}
+
+bool Interpreter::Impl::StaticKernel::copy_body(const std::uint32_t index,
+    const BodyTemplate& source, BodyCopyTally& tally)
+{
+    auto& member = members_[index];
+    const char* refused = nullptr;
+    if (auto copy = copy_compiled_body(source, index, refused)) {
+        if (semantic::lookup_verify_enabled()) {
+            // The oracle: the member's own compile gives the copy.
+            std::optional<CompiledBody> fresh;
+            try {
+                fresh = compile(index);
+            } catch (const CompileFailure&) {
             }
-            ++body_copy_refusals_;
-            if (profile_) {
-                ++body_copy_refusal_reasons_[refused != nullptr ? refused : "none"];
+            const auto differs = fresh
+                ? compiled_body_difference(*fresh, *copy) : std::string { "presence" };
+            if (!differs.empty()) {
+                std::cerr << "fsim-kernel: copied body differs member=" << index
+                          << " source=" << source.member << " field=" << differs
+                          << '\n';
+                semantic::lookup_mismatch("static kernel copied compiled body");
+                member.compiled = std::move(fresh);
+                return true;
             }
         }
+        member.compiled = std::move(copy);
+        ++tally.copies;
+        return true;
     }
+    ++tally.refusals;
+    tally.refused = refused != nullptr ? refused : "none";
+    return false;
+}
+
+void Interpreter::Impl::StaticKernel::apply_copy_tally(const BodyCopyTally& tally)
+{
+    body_copies_ += tally.copies;
+    body_copy_refusals_ += tally.refusals;
+    if (profile_ && tally.refusals != 0U) {
+        ++body_copy_refusal_reasons_[tally.refused];
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::compile_body(const std::uint32_t index)
+{
+    auto& member = members_[index];
     const auto operations = std::as_const(member).operations().size();
     const auto registers = member.registers.size();
     const auto origin = member.origin.size();
@@ -1674,35 +1883,59 @@ void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t i
     // A template keeps the operations, registers and positions it compiled
     // from (no family expansion or call split) and names no per-member
     // table: containers, coverage counters, assertion plans.
-    if (key && member.compiled && !templates.contains(*key) && !family_generic_
+    return member.compiled && !family_generic_
         && std::as_const(member).operations().size() == operations && member.registers.size() == registers
         && member.origin.size() == origin && member.compiled->bound_fields.empty()
         && member.compiled->containers.empty() && member.compiled->coverage_counters.empty()
         && member.compiled->sva_plans.empty()
         && std::ranges::none_of(member.compiled->code, [](const KInst& inst) {
                return inst.op == KOp::sva_tick || inst.op == KOp::sva_outcome;
-           })) {
-        BodyTemplate entry;
-        entry.member = index;
-        const auto program = impl_.processes.program_view(member.process);
-        const auto& list = program.operations();
-        list.visit_operation_override_positions(
-            [&](const OperationList::size_type at) { entry.overrides.push_back(at); });
-        Operation scratch;
-        auto next = entry.overrides.begin();
-        for (OperationList::size_type at = 0U; at < list.size(); ++at) {
-            if (next != entry.overrides.end() && *next == at) {
-                ++next;
-                continue;
-            }
-            visit_operation_signal_operands(list.expanded_ref(at, scratch), [&](const SignalId signal) {
-                auto& at_positions = entry.shared_positions[signal];
-                if (at_positions.empty() || at_positions.back() != at) {
-                    at_positions.push_back(at);
-                }
-            });
+           });
+}
+
+Interpreter::Impl::StaticKernel::BodyTemplate
+Interpreter::Impl::StaticKernel::make_body_template(const std::uint32_t index) const
+{
+    BodyTemplate entry;
+    entry.member = index;
+    const auto program = impl_.processes.program_view(members_[index].process);
+    const auto& list = program.operations();
+    list.visit_operation_override_positions(
+        [&](const OperationList::size_type at) { entry.overrides.push_back(at); });
+    Operation scratch;
+    auto next = entry.overrides.begin();
+    for (OperationList::size_type at = 0U; at < list.size(); ++at) {
+        if (next != entry.overrides.end() && *next == at) {
+            ++next;
+            continue;
         }
-        templates.emplace(*key, std::move(entry));
+        visit_operation_signal_operands(list.expanded_ref(at, scratch), [&](const SignalId signal) {
+            auto& at_positions = entry.shared_positions[signal];
+            if (at_positions.empty() || at_positions.back() != at) {
+                at_positions.push_back(at);
+            }
+        });
+    }
+    return entry;
+}
+
+void Interpreter::Impl::StaticKernel::compile_or_copy_body(const std::uint32_t index,
+    const bool shareable, std::map<BodyShareKey, BodyTemplate>& templates)
+{
+    const auto key = body_share_key(index, shareable);
+    if (key) {
+        if (const auto found = templates.find(*key); found != templates.end()) {
+            BodyCopyTally tally;
+            const bool done = copy_body(index, found->second, tally);
+            apply_copy_tally(tally);
+            if (done) {
+                return;
+            }
+        }
+    }
+    const bool template_ok = compile_body(index);
+    if (key && template_ok && !templates.contains(*key)) {
+        templates.emplace(*key, make_body_template(index));
     }
 }
 
@@ -2752,13 +2985,18 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         if (member.body_identity != nullptr) {
             const std::tuple key { member.body_identity, member.body_begin,
                 member.body_end };
+            // (A pure function of the key: concurrent compiles may both
+            // compute it, and the first stored stays.)
+            std::unique_lock shared { compile_shared_ };
             if (const auto found = prune_cache_.find(key);
                 found != prune_cache_.end()) {
                 skip = found->second.skip;
                 live_at_entry = found->second.live_at_entry;
                 constant_fills = found->second.constant_fills;
             } else {
+                shared.unlock();
                 prune_operations(member_index, skip, live_at_entry, &constant_fills);
+                shared.lock();
                 prune_cache_.emplace(key, PruneResult { skip, live_at_entry, constant_fills });
             }
         } else {
@@ -2869,9 +3107,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         inst.x = pc;
         inst.y = 0U;
         inst.aux = sva_site_count();
-        sva_table_used_ = true;
-        sva_reports_used_ = true;
-        impl_.ensure_host_request_drain();
+        mark_sva_table(true);
     };
     // Private arrays are bound from the start; design memories bind at
     // ReadContainerObject.
@@ -3038,6 +3274,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     std::erase_if(name, [](const char c) {
                         return std::isdigit(static_cast<unsigned char>(c)) != 0;
                     });
+                    const std::scoped_lock shared { compile_shared_ };
                     ++profile_generic_ops_["polymorphic " + name + " r"
                         + std::to_string(reg) + " " + std::to_string(width[reg])
                         + "/" + std::to_string(value) + " at "
@@ -3561,6 +3798,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             ++total_ops;
         }
         if (wide_ops != 0U) {
+            const std::scoped_lock shared { compile_shared_ };
             ++wide_members_;
             wide_member_ops_ += wide_ops;
             wide_member_total_ops_ += total_ops;
@@ -6848,7 +7086,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         // offset the read kind, z the $past depth, imm_a the
                         // chunks and, from bit 32, 1 for a Logic9 ring,
                         // imm_b the default's constants), coerced to Logic4.
-                        sva_table_used_ = true;
+                        mark_sva_table(false);
                         inst.op = KOp::wide_load;
                         inst.d = op.destination;
                         inst.width = width[op.destination];
@@ -8311,7 +8549,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // kernel's sampled words (the generic classification
                     // above kept the forms this cannot express).
                     inst.op = KOp::sva_sampled_load;
-                    sva_table_used_ = true;
+                    mark_sva_table(false);
                     inst.d = narrow(op.destination);
                     inst.width = w(op.destination);
                     inst.sub = static_cast<std::uint8_t>(op.kind);
@@ -8400,7 +8638,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 // inline load of its record (the classification above left
                 // the other forms to the operation step).
                 inst.op = KOp::sva_sampled_load;
-                sva_table_used_ = true;
+                mark_sva_table(false);
                 inst.d = narrow(op.destination);
                 inst.aux = 16U;
                 inst.sub = std::is_same_v<T, SignalEvent> ? 0U
@@ -9101,7 +9339,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     throw reject("operation");
                 }
                 inst.op = KOp::sva_sampled_load;
-                sva_table_used_ = true;
+                mark_sva_table(false);
                 inst.d = narrow(op.destination);
                 inst.aux = 4U;
                 inst.sub = op.function == SystemVerilogMathFunction::Stime ? 1U
@@ -9125,7 +9363,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // inline load of the control word of site x of the
                     // member's process (StaticKernelSvaTable::controls).
                     inst.op = KOp::sva_sampled_load;
-                    sva_table_used_ = true;
+                    mark_sva_table(false);
                     inst.d = narrow(op.result);
                     inst.width = 32U;
                     inst.aux = 8U;
@@ -9144,7 +9382,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // the request's memo entry (StaticKernel::
                     // execute_sva_memo).
                     inst.op = KOp::sva_tick;
-                    sva_table_used_ = true;
+                    mark_sva_table(false);
                     inst.sub = op.kind == SvaKind::request ? 1U
                         : op.kind == SvaKind::local        ? 2U
                         : op.kind == SvaKind::answer       ? 3U
@@ -9186,7 +9424,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     return;
                 }
                 inst.op = op.kind == SvaKind::tick ? KOp::sva_tick : KOp::sva_outcome;
-                sva_table_used_ = true;
+                mark_sva_table(false);
                 inst.d = narrow(op.result);
                 inst.width = 32U;
                 inst.x = pc;
@@ -9219,6 +9457,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.imm_b = static_cast<std::uint64_t>(op.disabled)
                             | (static_cast<std::uint64_t>(op.guard_count) << 32U);
                     } else if (profile_) {
+                        const std::scoped_lock shared { compile_shared_ };
                         ++profile_generic_ops_["sva_tick_host:" + reason];
                     }
                 }

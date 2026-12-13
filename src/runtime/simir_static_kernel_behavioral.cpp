@@ -13007,11 +13007,17 @@ bool Interpreter::Impl::StaticKernel::member_projects(
     const std::uint32_t member_index, const SignalId signal) const
 {
     const auto key = (std::uint64_t { member_index } << 32U) | signal;
-    if (const auto cached = member_projects_cache_.find(key);
-        cached != member_projects_cache_.end()) {
-        return cached->second;
+    {
+        // (Compiles run in parallel, Q-C4-4: the answer is a pure function
+        // of the key.)
+        const std::scoped_lock shared { compile_shared_ };
+        if (const auto cached = member_projects_cache_.find(key);
+            cached != member_projects_cache_.end()) {
+            return cached->second;
+        }
     }
     const auto remember = [&](const bool value) {
+        const std::scoped_lock shared { compile_shared_ };
         member_projects_cache_.emplace(key, value);
         return value;
     };
