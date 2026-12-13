@@ -395,6 +395,13 @@ public:
         Interpreter& interpreter,
         std::shared_ptr<const ProcessProgramTemplate> common,
         ProcessInstanceProgram instance);
+    /// add_program for a dormant static-kernel member (the kernel runs it):
+    /// without an initialization it is admitted without its interpreter
+    /// record until something needs it (Q-C4-7 s1).
+    [[nodiscard]] static ProcessId add_kernel_member_program(
+        Interpreter& interpreter,
+        std::shared_ptr<const ProcessProgramTemplate> common,
+        ProcessInstanceProgram instance);
     /// Add `substitute` as the process `original` stands for (a fused
     /// cone's sink, the static kernel's host): it runs the substitute and
     /// registers what the original's operations register.

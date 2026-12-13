@@ -881,7 +881,16 @@ struct Interpreter::Impl : SchedulerBatchTask {
 
     class ProcessTable {
     public:
-        enum class SlotKind : std::uint8_t { full, compact_constant };
+        enum class SlotKind : std::uint8_t { full, compact_constant, compact_member };
+        /// A static-kernel member's process before anything needs its
+        /// interpreter record (Q-C4-7 s1): the kernel runs it natively and
+        /// reads only its program; promote() makes the full record (status
+        /// waiting, waiting on static, no trigger, pc 0) on first access.
+        struct KernelMemberEntry {
+            std::unique_ptr<ProcessProgramStorage> program_storage;
+            std::uint32_t generation { };
+            SchedulerPhase execution_phase { SchedulerPhase::active };
+        };
 
         template <bool IsConst>
         class FullIterator {
@@ -928,8 +937,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
             void skip_compact()
             {
                 while (table_ != nullptr && id_ < table_->slots_.size()
-                    && table_->slots_[id_].kind
-                        == SlotKind::compact_constant) {
+                    && table_->slots_[id_].kind != SlotKind::full) {
                     ++id_;
                 }
             }
@@ -967,6 +975,20 @@ struct Interpreter::Impl : SchedulerBatchTask {
         [[nodiscard]] bool frozen() const noexcept { return frozen_; }
         void push_back(ProcessState&& process);
         void push_compact(ConstantDriverStartupEntry&& process);
+        /// A static-kernel member admitted without its interpreter record.
+        void push_compact_member(ProcessId id, KernelMemberEntry&& member);
+        [[nodiscard]] bool is_compact_member(ProcessId id) const noexcept
+        {
+            return id < slots_.size() && slots_[id].kind == SlotKind::compact_member;
+        }
+        /// A process's generation without promoting it.
+        [[nodiscard]] std::uint64_t generation(ProcessId id) const;
+        /// Compact members promoted to full records (a native run expects
+        /// none): for profiles and tests.
+        [[nodiscard]] std::size_t member_promotions() const noexcept
+        {
+            return member_promotions_;
+        }
         /// A process's random number generator state (IEEE 1800-2023
         /// 18.14): one address-stable value per process, whatever its slot
         /// kind, so the static kernel and the run state read it without
@@ -1009,6 +1031,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
                     slot.scheduling_domain,
                     process.execution_phase
                 };
+            }
+            if (slot.kind == SlotKind::compact_member) {
+                return { slot.scheduling_domain,
+                    compact_members_[slot.index].execution_phase };
             }
             const auto& compact = compact_constants_[slot.index];
             return {
@@ -1055,6 +1081,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
         // random_state(id): a deque, so a reference stays valid as processes
         // join the table.
         std::deque<std::uint64_t> random_states_;
+        // Compact static-kernel members (address-stable like
+        // compact_constants_; a promoted one is a tombstone).
+        std::deque<KernelMemberEntry> compact_members_;
+        std::size_t member_promotions_ { };
         std::size_t active_compact_constants_ { };
         ProcessStateStorage<ProcessState> stable_full_;
         bool frozen_ { };
@@ -4003,6 +4033,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
     /// pc to where execute returns); false when it has none.
     bool run_hosted_tier(ProcessState& process);
     void execute_compact_constant(ConstantDriverStartupEntry& process);
+    // add_program is admitting a dormant static-kernel member
+    // (InterpreterProgramAccess::add_kernel_member_program).
+    bool admitting_kernel_member { };
     void execute_compact_startup_write(
         ConstantDriverStartupEntry& process);
     void execute_static_cohort(std::span<const ProcessId> processes);

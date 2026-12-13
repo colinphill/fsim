@@ -1097,6 +1097,23 @@ ProcessId InterpreterProgramAccess::add_program(
         program, std::move(common), nullptr, &instance, true);
 }
 
+ProcessId InterpreterProgramAccess::add_kernel_member_program(
+    Interpreter& interpreter,
+    std::shared_ptr<const ProcessProgramTemplate> common,
+    ProcessInstanceProgram instance)
+{
+    auto& impl = *interpreter.impl_;
+    impl.admitting_kernel_member = true;
+    try {
+        const auto id = add_program(interpreter, std::move(common), std::move(instance));
+        impl.admitting_kernel_member = false;
+        return id;
+    } catch (...) {
+        impl.admitting_kernel_member = false;
+        throw;
+    }
+}
+
 ProcessId InterpreterProgramAccess::add_substituted_process(
     Interpreter& interpreter, Process substitute, const Process& original)
 {

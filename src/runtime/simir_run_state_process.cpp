@@ -580,6 +580,16 @@ void chunk_io(RunStateArchive& ar, Impl& impl, Tables& tables,
             if (kind > kind_driver_owner) {
                 ar.fail("bad process kind");
             }
+            // A compact process (a constant driver, a static-kernel member
+            // without its record) keeps its random state in the process
+            // table (Q-C4-7 s1).
+            if (ar.ok() && kind == kind_compact) {
+                if (ar.loading() && index >= impl.processes.size()) {
+                    ar.fail("process table differs from the design");
+                    return;
+                }
+                ar.io(impl.processes.random_state(id));
+            }
             continue;
         }
         if (kind > kind_driver_owner) {

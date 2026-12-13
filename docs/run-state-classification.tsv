@@ -576,6 +576,7 @@ interp.impl	assertion_starts_bound	D	set again when a library registers an asser
 interp.impl	kernel_environment_revision	D	bumped when a kernel frame-environment input changes; a run-state load bumps it
 interp.impl	vhdl_pending_disconnects	P	pending null transactions of VHDL drivers (14.7.2), read by the VHPI projected-waveform walk; saved in host.run beside the disconnect events
 interp.impl	split_gate_drivers	D	gate drivers a vpi_put_delays split; rebuilt by replaying the split from the plan journal (wave AE: the journal records gate splits and a restart replays its run-time steps)
+interp.impl	admitting_kernel_member	W	set only while add_kernel_member_program admits a process (before start), false at rest
 interp.signal_hot	initial_value	P	the signal's current value (updated in place despite the name)
 interp.signal_hot	resolution	Cfg	signal declaration from the artifact
 interp.signal_hot	value_kind	Cfg	signal declaration from the artifact
@@ -962,7 +963,7 @@ kernel.impl	debug_write_pending_	S	scratch: all clear whenever debug_writes_ is 
 kernel.impl	debug_write_flag_	S	scratch: nonzero only while debug_writes_ holds a slot, so clear at every save point
 kernel.impl	next_child_process_	P	kernel dynamic state (S5)
 kernel.impl	running_thread_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
-kernel.impl	random_states_	D	per member, a pointer to its process's random state (ProcessColdState, never moved), built on first use; a running fork child's entry is restored when the child stops running
+kernel.impl	random_states_	D	per member, a pointer to its process's random state (the process table's, never moved), built on first use; a running fork child's entry is restored when the child stops running
 kernel.impl	random_live_	W	a running fork child's random state, copied in when it starts running and back when it stops (ThreadRandom in run_thread); dead while random_live_thread_ is empty
 kernel.impl	random_live_thread_	S	no_slot for every member at every save point (no thread runs): the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	touched_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not

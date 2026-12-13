@@ -89,7 +89,8 @@ void Interpreter::Impl::discard_scheduler_work() noexcept
     for (ProcessId id = 0U; id < processes.size(); ++id) {
         if (auto* compact = processes.compact_constant(id)) {
             compact->queued = false;
-        } else {
+        } else if (!processes.is_compact_member(id)) {
+            // (A compact static-kernel member is never queued.)
             processes[id].queued = false;
         }
     }
@@ -377,6 +378,53 @@ void Interpreter::Impl::ProcessTable::push_compact(
     ++active_compact_constants_;
 }
 
+void Interpreter::Impl::ProcessTable::push_compact_member(
+    const ProcessId id, KernelMemberEntry&& member)
+{
+    if (frozen_ || id != slots_.size()) {
+        throw std::logic_error {
+            "compact static-kernel members are admitted before start, in id order"
+        };
+    }
+    const auto scheduling_domain = member.program_storage->program_template != nullptr
+        ? member.program_storage->program_template->scheduling_domain
+        : ProcessSchedulingDomain::generic;
+    if (slots_.size() == slots_.capacity()) {
+        slots_.reserve(std::max<std::size_t>(4U, slots_.capacity() * 2U));
+    }
+    const auto index = compact_members_.size();
+    random_states_.push_back(0U);
+    try {
+        compact_members_.push_back(std::move(member));
+        try {
+            slots_.push_back(Slot { SlotKind::compact_member, scheduling_domain, index });
+        } catch (...) {
+            compact_members_.pop_back();
+            throw;
+        }
+    } catch (...) {
+        random_states_.pop_back();
+        throw;
+    }
+}
+
+std::uint64_t Interpreter::Impl::ProcessTable::generation(const ProcessId id) const
+{
+    if (id >= slots_.size()) {
+        throw std::out_of_range { "invalid SimIR process ID" };
+    }
+    const auto& slot = slots_[id];
+    switch (slot.kind) {
+    case SlotKind::full:
+        return full_state(slot.index).generation;
+    case SlotKind::compact_constant:
+        return compact_constants_[slot.index].generation;
+    case SlotKind::compact_member:
+        return compact_members_[slot.index].generation;
+    }
+    return 0U;
+}
+
 void Interpreter::Impl::ProcessTable::freeze_initial_storage()
 {
     frozen_ = true;
@@ -403,6 +451,34 @@ Interpreter::Impl::ProcessTable::promote(const std::size_t id)
     auto& slot = slots_[id];
     if (slot.kind == SlotKind::full) {
         return full_state(slot.index);
+    }
+    if (slot.kind == SlotKind::compact_member) {
+        // The record a dormant member is admitted with
+        // (add_process_program_impl, initialize false).
+        auto& member = compact_members_[slot.index];
+        ProcessState promoted;
+        promoted.id = static_cast<ProcessId>(id);
+        promoted.generation = member.generation;
+        promoted.execution_phase = member.execution_phase;
+        promoted.static_trigger_mask = 0U;
+        promoted.waiting_on_static = true;
+        promoted.status = ProcessStatus::waiting;
+        promoted.has_callable_frame_push = std::ranges::any_of(
+            ProcessProgramView { *member.program_storage->program_template,
+                member.program_storage->instance_program }
+                .operations(),
+            [](const Operation& operation) {
+                return operation_holds<CallableFramePush>(operation);
+            });
+        promoted.cold().design_process = static_cast<ProcessId>(id);
+        const auto scheduling_domain = slot.scheduling_domain;
+        const auto full_index = stable_full_.size();
+        stable_full_.push_back(std::move(promoted));
+        full_state(full_index).cold().retained_program_storage
+            = std::move(member.program_storage);
+        slot = Slot { SlotKind::full, scheduling_domain, full_index };
+        ++member_promotions_;
+        return full_state(full_index);
     }
 
     const auto compact_index = slot.index;
@@ -463,6 +539,9 @@ Interpreter::Impl::ProcessTable::operator[](const std::size_t index)
     if (index >= slots_.size()) {
         throw std::out_of_range { "invalid SimIR process ID" };
     }
+    if (slots_[index].kind == SlotKind::compact_member) {
+        return promote(index);
+    }
     if (slots_[index].kind != SlotKind::full) {
         throw std::logic_error {
             "compact process access requires explicit promotion"
@@ -476,6 +555,11 @@ Interpreter::Impl::ProcessTable::operator[](const std::size_t index) const
 {
     if (index >= slots_.size()) {
         throw std::out_of_range { "invalid SimIR process ID" };
+    }
+    if (slots_[index].kind == SlotKind::compact_member) {
+        // Promotion makes the record a compact member stands for (logically
+        // const: the process does not change).
+        return const_cast<ProcessTable*>(this)->promote(index);
     }
     if (slots_[index].kind != SlotKind::full) {
         throw std::logic_error {
@@ -533,6 +617,10 @@ ProcessProgramView Interpreter::Impl::ProcessTable::program_view(
     if (slot.kind == SlotKind::full) {
         return full_state(slot.index).program();
     }
+    if (slot.kind == SlotKind::compact_member) {
+        const auto& storage = *compact_members_[slot.index].program_storage;
+        return ProcessProgramView { *storage.program_template, storage.instance_program };
+    }
     const auto& compact = compact_constants_[slot.index];
     const auto& storage = *compact.program_storage;
     return ProcessProgramView {
@@ -550,7 +638,9 @@ const Process& Interpreter::Impl::ProcessTable::public_program(
     if (slots_[id].kind == SlotKind::full) {
         return full_state(slots_[id].index).cold().public_program();
     }
-    auto& storage = *compact_constants_[slots_[id].index].program_storage;
+    auto& storage = slots_[id].kind == SlotKind::compact_member
+        ? *compact_members_[slots_[id].index].program_storage
+        : *compact_constants_[slots_[id].index].program_storage;
     if (!storage.public_program_facade) {
         storage.public_program_facade
             = std::make_unique<Process>(program_view(id).materialize());
@@ -617,6 +707,9 @@ bool Interpreter::Impl::ProcessTable::public_facade_materialized(
         return full_state(slot.index).cold()
             .program_storage().public_program_facade != nullptr;
     }
+    if (slot.kind == SlotKind::compact_member) {
+        return compact_members_[slot.index].program_storage->public_program_facade != nullptr;
+    }
     return compact_constants_[slot.index].program_storage
         ->public_program_facade != nullptr;
 }
@@ -628,7 +721,9 @@ void Interpreter::Impl::ProcessTable::add_profile_updates(
         compact->profile_updates += count;
         return;
     }
-    full_state_if_present(id)->cold().profile_updates += count;
+    if (auto* state = full_state_if_present(id)) {
+        state->cold().profile_updates += count;
+    }
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::profile_updates(
@@ -637,7 +732,8 @@ std::uint64_t Interpreter::Impl::ProcessTable::profile_updates(
     if (const auto* compact = compact_constant(id)) {
         return compact->profile_updates;
     }
-    return full_state_if_present(id)->cold().profile_updates;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_updates : 0U;
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::profile_total_nanoseconds(
@@ -646,7 +742,8 @@ std::uint64_t Interpreter::Impl::ProcessTable::profile_total_nanoseconds(
     if (const auto* compact = compact_constant(id)) {
         return compact->profile_total_nanoseconds;
     }
-    return full_state_if_present(id)->cold().profile_total_nanoseconds;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_total_nanoseconds : 0U;
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::profile_calls(
@@ -655,7 +752,8 @@ std::uint64_t Interpreter::Impl::ProcessTable::profile_calls(
     if (const auto* compact = compact_constant(id)) {
         return compact->profile_calls;
     }
-    return full_state_if_present(id)->cold().profile_calls;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_calls : 0U;
 }
 
 std::uint64_t
@@ -665,7 +763,8 @@ Interpreter::Impl::ProcessTable::profile_interpreter_operations(
     if (const auto* compact = compact_constant(id)) {
         return compact->profile_interpreter_operations;
     }
-    return full_state_if_present(id)->cold().profile_interpreter_operations;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_interpreter_operations : 0U;
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::interpreter_operations(
@@ -674,23 +773,22 @@ std::uint64_t Interpreter::Impl::ProcessTable::interpreter_operations(
     if (const auto* compact = compact_constant(id)) {
         return compact->interpreter_operations;
     }
-    return full_state_if_present(id)->cold().interpreter_operations;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().interpreter_operations : 0U;
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::profile_native_resumes(
     const ProcessId id) const
 {
-    return compact_constant(id) != nullptr
-        ? 0U
-        : full_state_if_present(id)->cold().profile_native_resumes;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_native_resumes : 0U;
 }
 
 std::uint64_t Interpreter::Impl::ProcessTable::profile_native_nanoseconds(
     const ProcessId id) const
 {
-    return compact_constant(id) != nullptr
-        ? 0U
-        : full_state_if_present(id)->cold().profile_native_nanoseconds;
+    const auto* state = full_state_if_present(id);
+    return state != nullptr ? state->cold().profile_native_nanoseconds : 0U;
 }
 
 bool Interpreter::Impl::ProcessTable::has_executor(

@@ -2324,7 +2324,7 @@ void ElaboratedDesign::populate_interpreter(
                 instance.initialize
                     = runtime::simir::startup_initializer_phase(
                         instance.startup_phase);
-                (void)runtime::simir::InterpreterProgramAccess::add_program(
+                (void)runtime::simir::InterpreterProgramAccess::add_kernel_member_program(
                     *interpreter, common, std::move(instance));
                 continue;
             }

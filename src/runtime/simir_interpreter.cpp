@@ -2616,6 +2616,16 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             std::move(program_storage));
         processes.push_compact(std::move(compact));
         processes.random_state(id) = static_process_random_state(id);
+    } else if (admitting_kernel_member && !initialize && !late_process_registration) {
+        // A dormant static-kernel member: its record is made on first use
+        // (ProcessTable::promote; Q-C4-7 s1).
+        Impl::ProcessTable::KernelMemberEntry member;
+        member.generation = process_generation;
+        member.execution_phase = execution_phase;
+        member.program_storage = std::make_unique<ProcessProgramStorage>(
+            std::move(program_storage));
+        processes.push_compact_member(id, std::move(member));
+        processes.random_state(id) = static_process_random_state(id);
     } else {
         Impl::ProcessState state;
         state.generation = process_generation;

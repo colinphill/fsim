@@ -232,7 +232,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::spawn_thread(
     if (parent == no_slot) {
         members_[member].root_thread = index;
         thread.generation = static_cast<std::uint32_t>(
-            impl_.get_process(members_[member].process).generation);
+            impl_.processes.generation(members_[member].process));
     } else {
         if (impl_.next_process_generation == 0U) {
             throw std::overflow_error { "SimIR process generation overflow" };
