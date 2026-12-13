@@ -17,7 +17,7 @@ FSIM=../../build/dev/fsim
 "$FSIM" library objects work
 ```
 
-The catalog at `.fsim/libraries/work/library.sqlite3` connects named units to
+The catalog at `.fsim/libraries/work/library.fsimcat` connects named units to
 managed artifacts. Each primary HDL unit has its own artifact where practical;
 associated package classes and supporting definitions travel with their owner.
 Recompile a source with the same command to replace its previous definitions.

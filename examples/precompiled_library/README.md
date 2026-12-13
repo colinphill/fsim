@@ -18,7 +18,7 @@ fsim simulate --snapshot consumer --trace precompiled_library.vcd
 ```
 
 The mapping is saved in `.fsim/libraries.toml`. The external directory contains
-`library.sqlite3` and fsim-generated artifacts. Create the mapping before
+`library.fsimcat` and fsim-generated artifacts. Create the mapping before
 compiling into the target library. Repeating compilation replaces the previous
 definitions transactionally; the user does not select artifact filenames.
 

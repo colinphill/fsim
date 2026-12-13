@@ -24,22 +24,22 @@ case "$*" in
   'compile --library work top.sv')
     test -f top.sv
     mkdir -p .fsim/libraries/work
-    printf '%s\n' fixture > .fsim/libraries/work/library.sqlite3
+    printf '%s\n' fixture > .fsim/libraries/work/library.fsimcat
     ;;
   'library objects work')
-    test -f .fsim/libraries/work/library.sqlite3
+    test -f .fsim/libraries/work/library.fsimcat
     printf '%s\n' archive_top
     ;;
   'elaborate work.archive_top'|'elaborate work.archive_top --snapshot retained')
     test ! -f top.sv
-    test -f .fsim/libraries/work/library.sqlite3
+    test -f .fsim/libraries/work/library.fsimcat
     snapshot=default
     if [ "$#" -eq 4 ]; then snapshot="$4"; fi
     mkdir -p .fsim/snapshots
     printf '%s\n' fixture > ".fsim/snapshots/$snapshot.fsimdesign"
     ;;
   'library delete work')
-    test -f .fsim/libraries/work/library.sqlite3
+    test -f .fsim/libraries/work/library.fsimcat
     rm -r .fsim/libraries/work
     ;;
   'simulate --engine interpreter'|'simulate --snapshot retained --engine interpreter')

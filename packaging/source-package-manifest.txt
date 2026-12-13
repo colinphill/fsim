@@ -893,8 +893,6 @@ src/app/application_workspace_store_catalog.cpp
 src/app/application_workspace_store_internal.hpp
 src/app/application_workspace_store_io.cpp
 src/app/application_workspace_store_snapshot.cpp
-src/app/application_workspace_store_sqlite.cpp
-src/app/application_workspace_store_sqlite.hpp
 src/app/application_workspace_store_transaction.cpp
 src/app/application_workspace_systemc.cpp
 src/app/application_workspace_systemc.hpp

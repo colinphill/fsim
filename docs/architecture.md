@@ -840,7 +840,7 @@ definitions, compiler/linker options, and external libraries rather than
 publishing a bundled-source fallback that cannot reproduce the producer build.
 
 Workspace execution stores each managed library under `.fsim/libraries/<name>`
-(its `library.sqlite3` catalog beside one `.fsimobj` file per object) and each
+(its `library.fsimcat` catalog beside one `.fsimobj` file per object) and each
 snapshot as `.fsim/snapshots/<name>.fsimdesign`. Every artifact is one plain
 container file (schema 2: header, chunks, index, footer) holding its payloads
 as checksummed chunks; none is read-only, and none

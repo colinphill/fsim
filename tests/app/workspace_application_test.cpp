@@ -739,7 +739,7 @@ void test_external_library_mapping_and_current_directory()
     assert_output(listed, "support");
     assert_output(listed, "mapped");
     invoke({ "library", "unmap", "support" });
-    assert(fs::exists(external / "library.sqlite3"));
+    assert(fs::exists(external / "library.fsimcat"));
     invoke({ "library", "map", "support", mapping });
     elaborate({ "mapped_top" });
     assert_output(simulate(), "WORKSPACE_MAPPED");
@@ -755,7 +755,7 @@ void test_external_library_mapping_and_current_directory()
 
     invoke({ "library", "delete", "support" });
     assert(fs::exists(external / "unrelated.txt"));
-    assert(!fs::exists(external / "library.sqlite3"));
+    assert(!fs::exists(external / "library.fsimcat"));
     assert(only_standard_libraries(invoke({ "library", "list" }).output));
     assert(unit_names(catalog(consumer_store, "support")).empty());
     assert_output(invoke({ "simulate" }), "WORKSPACE_MAPPED");
@@ -773,7 +773,7 @@ void test_map_empty_directory_then_compile()
         fs::create_directories(path);
     fs::current_path(producer);
     invoke({ "library", "map", "vendor", "../shared/vendor" });
-    assert(fs::exists(shared / "library.sqlite3"));
+    assert(fs::exists(shared / "library.fsimcat"));
     assert_output(invoke({ "library", "list" }), "vendor");
     write_file("cells.sv", module("vendor_top", "EMPTY_MAPPED"));
     invoke({ "compile", "--library", "vendor", "--quiet", "cells.sv" });

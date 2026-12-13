@@ -6,12 +6,12 @@
 
 #include "../../src/app/application_workspace_selection.hpp"
 
-#include "sqlite3.h"
 #include "../../src/app/application_internal.hpp"
 #include "../../src/app/application_workspace.hpp"
 #include "../../src/app/application_workspace_internal.hpp"
 #include "../../src/app/application_workspace_objects.hpp"
 #include "../../src/app/application_workspace_store.hpp"
+#include "../../src/app/application_workspace_store_internal.hpp"
 #include "fsim/app/application.hpp"
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/project/project.hpp"
@@ -275,42 +275,12 @@ void reverse_catalog_revision_ids(const std::filesystem::path& root,
     const workspace::LibraryCatalog& catalog)
 {
     assert(catalog.artifacts.size() == 2U);
-    const auto& first = catalog.artifacts[0].id;
-    const auto& second = catalog.artifacts[1].id;
-    const auto database = root / ".fsim/libraries/work/library.sqlite3";
-    sqlite3* handle { };
-    const auto database_name = fsim::support::path_to_utf8(database);
-    assert(sqlite3_open_v2(database_name.c_str(), &handle,
-               SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
-    const auto execute = [&](const std::string& sql) {
-        char* error { };
-        const auto status = sqlite3_exec(handle, sql.c_str(), nullptr, nullptr,
-            &error);
-        if (error) {
-            std::cerr << error << '\n';
-            sqlite3_free(error);
-        }
-        assert(status == SQLITE_OK);
-    };
-    execute("BEGIN IMMEDIATE");
-    for (const auto& [table, column] : {
-             std::pair { "artifacts", "id" },
-             std::pair { "sources", "owner" },
-             std::pair { "units", "owner" },
-             std::pair { "dependencies", "owner" } }) {
-        const auto update = [&](const std::string& old_id,
-                                const std::string& new_id) {
-            execute(std::string { "UPDATE " } + table + " SET " + column
-                + "='" + new_id + "' WHERE " + column + "='" + old_id + "'");
-        };
-        const std::string temporary = "r00000000000000000000000000000000";
-        update(first, temporary);
-        update(second, first);
-        update(temporary, second);
-    }
-    // Each row keeps its unit-named file; only the ids trade places.
-    execute("COMMIT");
-    assert(sqlite3_close(handle) == SQLITE_OK);
+    // The two records trade ids; each keeps its unit-named file.
+    auto reversed = catalog;
+    std::swap(reversed.artifacts[0].id, reversed.artifacts[1].id);
+    reversed.location.directory = root / ".fsim/libraries/work";
+    std::string error;
+    assert(workspace::detail::write_catalog_unchecked(reversed, error));
 }
 
 void check_revision_order_independence(const std::filesystem::path& root)

@@ -11,7 +11,7 @@
 // edition's trees (third_party/ieee-derived or ieee-1076-2019,
 // third_party/synopsys-derived, fsim's clean-room VITAL declarations in
 // src/vhdl/vital) into the managed libraries STD and IEEE of a workspace
-// directory (gate BD build D2): <output>/.fsim/libraries/{std,ieee} hold a library.sqlite3
+// directory (gate BD build D2): <output>/.fsim/libraries/{std,ieee} hold a library.fsimcat
 // catalog and one .fsimobj object per design unit, the form `fsim library
 // map` reads, and <output>/standard-library.key the key they were built with.
 // The sources are copied to <output>/src/<library>/ so that the objects name

@@ -87,7 +87,7 @@ endforeach()
 file(READ "${FSIM_SOURCE_DIR}/docs/workspace-mode.md" FSIM_WORKSPACE_GUIDE)
 foreach(FSIM_TOKEN IN ITEMS
     "The current working directory is the workspace"
-    ".fsim/libraries/<name>" "library.sqlite3" ".fsim/libraries.toml"
+    ".fsim/libraries/<name>" "library.fsimcat" ".fsim/libraries.toml"
     "fsim compile --library work" "fsim elaborate work.tb" "fsim simulate"
     "--snapshot regression" "fsim library map vendor"
     "fsim library delete-object vendor OBJECT_ID"

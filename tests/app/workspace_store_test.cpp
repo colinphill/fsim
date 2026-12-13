@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../../src/app/application_workspace_store.hpp"
+#include "../../src/app/application_workspace_store_internal.hpp"
 
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
@@ -178,150 +179,6 @@ void write_v1_database(const fs::path& path,
     execute_sql(path, sql.c_str());
 }
 
-std::string encode_path(const fs::path& path)
-{
-    constexpr char digits[] = "0123456789abcdef";
-    const auto utf8 = fsim::support::path_to_utf8(path);
-    std::string encoded;
-    encoded.reserve(utf8.size() * 2U);
-    for (const char character : utf8) {
-        const auto byte = static_cast<unsigned char>(character);
-        encoded += digits[byte >> 4U];
-        encoded += digits[byte & 0x0fU];
-    }
-    return encoded;
-}
-
-std::optional<fs::path> decode_path(const std::string_view encoded)
-{
-    if (encoded.empty() || encoded.size() % 2U != 0U)
-        return std::nullopt;
-    const auto value = [](const char digit) -> int {
-        if (digit >= '0' && digit <= '9')
-            return digit - '0';
-        if (digit >= 'a' && digit <= 'f')
-            return digit - 'a' + 10;
-        if (digit >= 'A' && digit <= 'F')
-            return digit - 'A' + 10;
-        return -1;
-    };
-    std::string utf8;
-    utf8.reserve(encoded.size() / 2U);
-    for (std::size_t offset = 0U; offset < encoded.size(); offset += 2U) {
-        const int high = value(encoded[offset]);
-        const int low = value(encoded[offset + 1U]);
-        if (high < 0 || low < 0)
-            return std::nullopt;
-        utf8 += static_cast<char>((high << 4) | low);
-    }
-    return fsim::support::path_from_utf8(utf8);
-}
-
-int leave_hot_journal(const fs::path& database_path)
-{
-    sqlite3* database = nullptr;
-    const int opened = sqlite3_open_v2(
-        fsim::support::native_fs::utf8_for_native_io(database_path).c_str(), &database,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nullptr);
-    if (opened != SQLITE_OK) {
-        if (database)
-            sqlite3_close(database);
-        return 10;
-    }
-    const int updated = sqlite3_exec(database,
-        "BEGIN IMMEDIATE; UPDATE metadata SET version=99 WHERE version=8",
-        nullptr, nullptr, nullptr);
-    if (updated != SQLITE_OK || sqlite3_changes(database) != 1
-        || sqlite3_db_cacheflush(database) != SQLITE_OK) {
-        sqlite3_exec(database, "ROLLBACK", nullptr, nullptr, nullptr);
-        sqlite3_close(database);
-        return 11;
-    }
-    // Exit without SQLite cleanup to model a writer process interrupted after
-    // its rollback journal is durable and before COMMIT.
-    std::_Exit(0);
-}
-
-#if defined(_WIN32)
-std::wstring quote_windows_argument(const std::wstring_view argument)
-{
-    std::wstring result { L"\"" };
-    std::size_t backslashes = 0U;
-    for (const wchar_t character : argument) {
-        if (character == L'\\') {
-            ++backslashes;
-            continue;
-        }
-        if (character == L'\"') {
-            result.append(backslashes * 2U + 1U, L'\\');
-            result += character;
-        } else {
-            result.append(backslashes, L'\\');
-            result += character;
-        }
-        backslashes = 0U;
-    }
-    result.append(backslashes * 2U, L'\\');
-    result += L'\"';
-    return result;
-}
-#endif
-
-fs::path current_executable([[maybe_unused]] const char* argument_zero)
-{
-#if defined(_WIN32)
-    std::wstring path(32768U, L'\0');
-    const auto size = GetModuleFileNameW(nullptr, path.data(),
-        static_cast<DWORD>(path.size()));
-    assert(size != 0U && size < path.size());
-    path.resize(size);
-    return fs::path { path };
-#else
-    return fs::absolute(fs::path { argument_zero });
-#endif
-}
-
-bool launch_hot_journal_child(const fs::path& executable, const fs::path& database)
-{
-    const auto encoded = encode_path(database);
-#if defined(_WIN32)
-    std::wstring command = quote_windows_argument(executable.native());
-    command += L" --leave-hot-journal ";
-    for (const char character : encoded)
-        command += static_cast<wchar_t>(character);
-    std::vector<wchar_t> mutable_command(command.begin(), command.end());
-    mutable_command.push_back(L'\0');
-    STARTUPINFOW startup { };
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process { };
-    if (!CreateProcessW(executable.c_str(), mutable_command.data(), nullptr, nullptr,
-            FALSE, 0, nullptr, nullptr, &startup, &process))
-        return false;
-    const auto waited = WaitForSingleObject(process.hProcess, INFINITE);
-    DWORD exit_code = 1U;
-    const bool completed = waited == WAIT_OBJECT_0
-        && GetExitCodeProcess(process.hProcess, &exit_code);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return completed && exit_code == 0U;
-#else
-    const auto child = fork();
-    if (child < 0)
-        return false;
-    if (child == 0) {
-        execl(executable.c_str(), executable.c_str(), "--leave-hot-journal",
-            encoded.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    int status = 0;
-    pid_t waited;
-    do {
-        waited = waitpid(child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
-}
-
 std::string read_bytes(const fs::path& path)
 {
     std::ifstream input { path, std::ios::binary };
@@ -340,24 +197,6 @@ std::string source_key(const fs::path& root, const std::string_view name)
 }
 
 // The text values one column query of a catalog returns, in order.
-std::vector<std::string> sql_texts(const fs::path& path, const char* sql)
-{
-    sqlite3* database = nullptr;
-    assert(sqlite3_open_v2(fsim::support::path_to_utf8(path).c_str(), &database,
-        SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
-    sqlite3_stmt* statement = nullptr;
-    assert(sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK);
-    std::vector<std::string> result;
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const auto* text = sqlite3_column_text(statement, 0);
-        result.emplace_back(reinterpret_cast<const char*>(text),
-            static_cast<std::size_t>(sqlite3_column_bytes(statement, 0)));
-    }
-    assert(sqlite3_finalize(statement) == SQLITE_OK);
-    assert(sqlite3_close(database) == SQLITE_OK);
-    return result;
-}
-
 void test_source_replacement_and_group_selection()
 {
     TemporaryWorkspace temporary;
@@ -402,8 +241,7 @@ void test_source_replacement_and_group_selection()
     // (a WAL catalog keeps its log beside it, owner 12-13).
     for (const auto& entry : fs::directory_iterator { catalog->location.directory }) {
         const auto name = fsim::support::path_to_utf8(entry.path().filename());
-        assert(name == "library.sqlite3" || name == "library.sqlite3-wal"
-            || name == "library.sqlite3-shm" || name == ".writer-lock"
+        assert(name == "library.fsimcat" || name == ".writer-lock"
             || name.ends_with(".fsimobj"));
     }
     const auto imported = std::ranges::find(catalog->artifacts, first.id,
@@ -494,9 +332,14 @@ void test_vhdl_identifier_form_round_trip_and_v1_rejection()
     assert(std::ranges::any_of(stored_units, [&](const auto& owned) {
         return owned.unit.name_form == fsim::library::VhdlIdentifierForm::extended;
     }));
-    const auto database = catalog->location.directory / "library.sqlite3";
-    execute_sql(database,
-        "UPDATE units SET name_form=3 WHERE name='ctx' AND name_form=1");
+    auto invalid_form = *catalog;
+    for (auto& owned : invalid_form.artifacts.front().units) {
+        if (owned.unit.name == "ctx"
+            && owned.unit.name_form == fsim::library::VhdlIdentifierForm::basic) {
+            owned.unit.name_form = static_cast<fsim::library::VhdlIdentifierForm>(3);
+        }
+    }
+    assert(workspace::detail::write_catalog_unchecked(invalid_form, error));
     assert(!store.read_library("work", error));
     assert(error.find("invalid VHDL identifier form") != std::string::npos);
 
@@ -515,7 +358,7 @@ void test_vhdl_identifier_form_round_trip_and_v1_rejection()
     const auto old_location = legacy_transaction->catalog().location;
     assert(legacy_transaction->commit(original, error));
     legacy_transaction.reset();
-    assert(fs::remove(old_database));
+    assert(fs::remove(old_database.parent_path() / "library.fsimcat"));
     write_v1_database(old_database, old_location, original);
 
     // A catalog written by an older fsim is not migrated.
@@ -625,53 +468,60 @@ void test_mapping_and_corrupt_metadata()
     const auto locations = consumer.library_locations(error);
     assert(locations && locations->size() == 1U && locations->front().name == "support");
     assert(consumer.unmap_library("support", error));
-    assert(fs::exists(location / "library.sqlite3"));
+    assert(fs::exists(location / "library.fsimcat"));
     assert(consumer.map_library("support", location, error));
     std::ofstream { location / "unrelated.txt" } << "keep me";
     assert(consumer.delete_library("support", error));
     assert(fs::exists(location / "unrelated.txt"));
-    assert(!fs::exists(location / "library.sqlite3"));
+    assert(!fs::exists(location / "library.fsimcat"));
     assert(consumer.library_locations(error)->empty());
 
     transaction = consumer.begin_library("work", error);
     record = artifact(*transaction, { key("top.sv") }, { { unit("top"), key("top.sv") } });
-    const auto database = transaction->catalog().location.directory / "library.sqlite3";
+    const auto library_directory = transaction->catalog().location.directory;
+    const auto database = library_directory / "library.fsimcat";
     assert(transaction->commit(record, error));
     transaction.reset();
-    execute_sql(database, "UPDATE metadata SET version=99");
+    const auto good = read_bytes(database);
+    const auto write_bytes = [&](const std::string& bytes) {
+        std::ofstream output { database, std::ios::binary | std::ios::trunc };
+        output << bytes;
+    };
+    // Another schema number (the checksum no longer matches either): the
+    // read refuses the catalog and leaves it as it was.
+    auto other_schema = good;
+    other_schema[8] = static_cast<char>(99);
+    write_bytes(other_schema);
     const auto modified = fs::last_write_time(database);
     assert(!consumer.read_library("work", error));
     assert(fs::last_write_time(database) == modified);
-    execute_sql(database, "UPDATE metadata SET version=8; CREATE TABLE foreign_data(value TEXT)");
-    assert(!consumer.read_library("work", error));
-    assert(error.find("schema") != std::string::npos);
-    execute_sql(database, "DROP TABLE foreign_data");
-    execute_sql(database, "UPDATE metadata SET version=8; UPDATE artifacts SET path='../outside'");
-    assert(!consumer.read_library("work", error));
-    assert(error.find("unsafe") != std::string::npos);
-    execute_sql(database, "UPDATE artifacts SET path='nested/top.fsimobj'");
-    assert(!consumer.read_library("work", error));
-    assert(error.find("unsafe") != std::string::npos);
-    // A catalog of absolute source keys asks for the library to be
+    // A damaged or truncated catalog, or one with trailing bytes.
+    for (const auto& damaged : { good.substr(0U, good.size() - 3U), good + "x",
+             std::string { good }.replace(good.size() / 2U, 1U, 1U,
+                 static_cast<char>(good[good.size() / 2U] ^ 0x20)) }) {
+        write_bytes(damaged);
+        assert(!consumer.read_library("work", error));
+        assert(error.find("damaged") != std::string::npos);
+    }
+    // An artifact path outside the library, or nested in it, is refused.
+    for (const auto* unsafe : { "../outside", "nested/top.fsimobj" }) {
+        write_bytes(good);
+        auto catalog = consumer.read_library("work", error);
+        assert(catalog);
+        catalog->artifacts.front().path = unsafe;
+        assert(workspace::detail::write_catalog_unchecked(*catalog, error));
+        assert(!consumer.read_library("work", error));
+        assert(error.find("unsafe") != std::string::npos);
+    }
+    // A library an older fsim compiled (an SQLite catalog) asks to be
     // recompiled (no migration).
-    execute_sql(database, "UPDATE metadata SET version=6");
+    fs::remove(database);
+    write_v1_database(library_directory / "library.sqlite3",
+        workspace::LibraryLocation { "work", library_directory, false },
+        record);
     assert(!consumer.read_library("work", error));
     assert(error.find("older fsim") != std::string::npos
-        && error.find("absolute source keys") != std::string::npos
         && error.find("recompile this library") != std::string::npos);
-    // Catalogs without obsolete-unit records, binding digests, unit digests
-    // or analysis order, and of the read-only tree layout, ask for
-    // recompilation.
-    for (const auto* older : { "UPDATE metadata SET version=7",
-             "UPDATE metadata SET version=5",
-             "UPDATE metadata SET version=4",
-             "UPDATE metadata SET version=3",
-             "UPDATE metadata SET version=2" }) {
-        execute_sql(database, older);
-        assert(!consumer.read_library("work", error));
-        assert(error.find("older fsim") != std::string::npos
-            && error.find("recompile this library") != std::string::npos);
-    }
     assert(!consumer.delete_library("work", error));
 }
 
@@ -692,10 +542,9 @@ void test_relative_source_keys_and_copied_library()
     // The catalog stores each source key relative to the library's own
     // directory (.fsim/libraries/lib), and reads it back as the source's
     // canonical identity.
-    const auto database = library / "library.sqlite3";
-    const std::vector<std::string> stored { "../../../src/top.sv" };
-    assert(sql_texts(database, "SELECT source FROM sources") == stored);
-    assert(sql_texts(database, "SELECT source FROM units") == stored);
+    const auto catalog_bytes = read_bytes(library / "library.fsimcat");
+    assert(catalog_bytes.find("../../../src/top.sv") != std::string::npos);
+    assert(catalog_bytes.find(top) == std::string::npos);
     auto catalog = store.read_library("lib", error);
     assert(catalog && catalog->artifacts.size() == 1U);
     assert(catalog->artifacts.front().sources == std::vector<std::string> { top });
@@ -742,8 +591,10 @@ void test_relative_source_keys_and_copied_library()
     assert(catalog->artifacts.front().sources == std::vector<std::string> { relocated });
 }
 
-void test_writer_recovers_hot_journal_without_changing_reader_mode(
-    const fs::path& executable)
+// A writer that stopped before publishing leaves its temporary catalog
+// file: readers and the next writer read the published catalog, and the
+// next commit publishes over it.
+void test_interrupted_writer_leaves_published_catalog()
 {
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
@@ -752,31 +603,21 @@ void test_writer_recovers_hot_journal_without_changing_reader_mode(
     auto transaction = store.begin_library("work", error);
     assert(transaction && error.empty());
     auto original = artifact(*transaction, { key("top.sv") }, { { unit("top"), key("top.sv") } });
-    const auto database = transaction->catalog().location.directory / "library.sqlite3";
+    const auto directory = transaction->catalog().location.directory;
     assert(transaction->commit(std::move(original), error));
     transaction.reset();
-
-    const auto journal = database.parent_path() / "library.sqlite3-journal";
-    assert(launch_hot_journal_child(executable, database));
-    assert(fs::exists(journal));
-    const auto database_before_reader = read_bytes(database);
-    const auto journal_before_reader = read_bytes(journal);
-    assert(!journal_before_reader.empty());
-
-    // A plain read remains read-only: it reports the hot journal and leaves
-    // both files byte-for-byte intact. Recovery belongs to the locked writer.
-    const auto unreadable = store.read_library("work", error);
-    assert(!unreadable && error.find("readonly") != std::string::npos);
-    assert(read_bytes(database) == database_before_reader);
-    assert(read_bytes(journal) == journal_before_reader);
-
-    auto recovered_writer = store.begin_library("work", error);
-    assert(recovered_writer && error.empty());
-    assert(recovered_writer->catalog().artifacts.size() == 1U);
-    recovered_writer.reset();
-    assert(!fs::exists(journal));
-    const auto recovered = store.read_library("work", error);
-    assert(recovered && error.empty() && recovered->artifacts.size() == 1U);
+    const auto published = read_bytes(directory / "library.fsimcat");
+    {
+        std::ofstream stray { directory / "library.fsimcat.0123456789abcdef.tmp",
+            std::ios::binary };
+        stray << published.substr(0U, published.size() / 2U);
+    }
+    const auto read = store.read_library("work", error);
+    assert(read && error.empty() && read->artifacts.size() == 1U);
+    auto writer = store.begin_library("work", error);
+    assert(writer && error.empty() && writer->catalog().artifacts.size() == 1U);
+    writer.reset();
+    assert(read_bytes(directory / "library.fsimcat") == published);
 }
 
 void test_snapshot_replacement_and_workspace_boundary()
@@ -891,10 +732,7 @@ void test_serialized_writers_and_symlinks()
 
 int main(int argc, char** argv)
 {
-    if (argc == 3 && std::string_view { argv[1] } == "--leave-hot-journal") {
-        const auto database = decode_path(argv[2]);
-        return database ? leave_hot_journal(*database) : 12;
-    }
+    static_cast<void>(argv);
     assert(argc == 1);
     test_source_replacement_and_group_selection();
     test_vhdl_identifier_form_round_trip_and_v1_rejection();
@@ -902,8 +740,7 @@ int main(int argc, char** argv)
     test_native_invalidation_and_delete();
     test_mapping_and_corrupt_metadata();
     test_relative_source_keys_and_copied_library();
-    test_writer_recovers_hot_journal_without_changing_reader_mode(
-        current_executable(argv[0]));
+    test_interrupted_writer_leaves_published_catalog();
     test_snapshot_replacement_and_workspace_boundary();
     test_serialized_writers_and_symlinks();
 }

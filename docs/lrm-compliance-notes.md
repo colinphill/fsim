@@ -2639,7 +2639,7 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
   default specialization (t = 12). xsim agrees (s=44, a=18).
 ## Library catalog source keys, NUMERIC_STD truncation warnings of "/", rem and mod, VITAL memories in saved runs, STD.ENV assertion controls in the kernel (BD2 wave m41 wW)
 
-- A workspace library's catalog (`library.sqlite3`, schema 7) stores each
+- A workspace library's catalog (`library.fsimcat`, schema 7) stores each
   source key relative to that library's own directory, for user and
   standard libraries alike; a library directory copied elsewhere keeps its
   units valid (F143). A catalog of schema 6 or older (absolute source keys)

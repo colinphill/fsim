@@ -1856,7 +1856,7 @@ The current working directory is the workspace. Its `.fsim` directory owns
 local libraries at `.fsim/libraries/<name>`, snapshots, and caches. Use
 `library map NAME DIRECTORY` to select an external library directory before
 compiling into it. `.fsim/libraries.toml` stores mappings, while each library's
-`library.sqlite3` catalog stores named-unit, artifact, source, and dependency
+`library.fsimcat` catalog stores named-unit, artifact, source, and dependency
 identities. Compiled packages and contexts are available to later compilation
 without reparsing their old sources. Provider changes make affected consumers
 stale until they are recompiled.

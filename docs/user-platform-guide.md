@@ -27,7 +27,7 @@ supported without a real final-release run and an updated support matrix.
 
 The native integration set is fixed to Accellera SystemC 3.0.2, the governed
 SCV 2.0.1 source and its recorded compatibility patches, and Tcl 9.0.4 or a later 9.0
-patch release. SQLite 3.53.4 is bundled for workspace library catalogs; a
+patch release. SQLite 3.53.4 is bundled for the derived caches; a
 system SQLite installation is unnecessary. The old fsim SystemC facade and custom kernel are not supported.
 The current plug-in ABI is the official Accellera bridge described in the
 [SystemC guide](systemc-subset.md).
@@ -181,7 +181,7 @@ The workspace is exactly the current working directory. Local libraries use
 `.fsim/libraries/<name>`, mappings use `.fsim/libraries.toml`, snapshots use
 `.fsim/snapshots/<name>.fsimdesign`, and derived caches default to `.fsim/cache`
 (one SQLite file per cache). A mapped library directory owns its own
-`library.sqlite3` catalog and managed artifact files.
+`library.fsimcat` catalog and managed artifact files.
 Catalogs and snapshots are persistent state; caches can be regenerated.
 
 Use this recovery order:
@@ -195,7 +195,7 @@ Use this recovery order:
    Preserve `.fsim/libraries`, `.fsim/snapshots`, and mapped directories.
 4. Repeat the failed phase. For a rejected library object, recompile its source
    with the current build and recompile stale consumers. Re-elaborate to replace
-   a rejected snapshot. Do not edit SQLite records or artifact metadata.
+   a rejected snapshot. Do not edit library catalogs, cache records or artifact metadata.
 
 `fsim library objects NAME` lists managed IDs and definitions.
 `fsim library delete-object NAME OBJECT_ID` removes a selected object;
@@ -273,7 +273,7 @@ editing their schemas. Coverage merge/report retain their output-file options.
 The removed fsim SystemC facade/custom kernel must be replaced with official
 Accellera 3.0.2 modules and the current bridge macros. The sole
 `fsim_plugin_init_v1` symbol remains the current ABI entry point despite its
-stable suffix. SQLite catalogs, snapshots, native caches, checkpoints, and
+stable suffix. Library catalogs, snapshots, native caches, checkpoints, and
 plugins each retain their own current-version validation; no in-place
 conversion of older development state is promised.
 

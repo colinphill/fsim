@@ -300,7 +300,7 @@ std::optional<std::vector<LibraryLocation>> Store::library_locations(
                 return std::nullopt;
             }
             if (!code && valid_name(name) && support::native_fs::is_directory(status)
-                && support::native_fs::exists(iterator->path() / "library.sqlite3", code))
+                && detail::catalog_exists(iterator->path(), code))
                 names.insert(name);
             if (!code)
                 iterator.increment(code);
@@ -353,7 +353,7 @@ std::optional<LibraryCatalog> Store::read_library(
     const auto local = managed_directory() / "libraries" / name;
     std::error_code code;
     if (!mappings->contains(std::string { name })
-        && !support::native_fs::exists(local / "library.sqlite3", code) && !code) {
+        && !detail::catalog_exists(local, code) && !code) {
         if (!detail::safe_descendant(root_,
                 std::filesystem::path { ".fsim/libraries" } / name, error))
             return std::nullopt;

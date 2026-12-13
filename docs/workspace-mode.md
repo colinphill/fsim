@@ -12,7 +12,7 @@ workspace/
     libraries.toml
     libraries/
       work/
-        library.sqlite3
+        library.fsimcat
         counter.fsimobj
         counter-rtl.fsimobj
         util_pkg-body.fsimobj
@@ -24,7 +24,10 @@ workspace/
       systemc.sqlite3
 ```
 
-Every artifact and cache is a single SQLite file. Objects are named after
+Every artifact is a single file: a library catalog (`library.fsimcat`, fsim's
+own format: written to a temporary file, synced and renamed into place, so a
+reader sees the previous or the new catalog), objects and snapshots (fsim
+containers); each cache is a single SQLite file. Objects are named after
 their primary unit (`<entity>-<architecture>` for an architecture,
 `<package>-body` for a package body). No file is read-only, so deleting the
 `.fsim` directory removes all workspace state, and deleting `.fsim/cache` only
@@ -32,10 +35,12 @@ causes regeneration. Artifacts record the locations and content digests of their
 sources, never the source text.
 
 `work` is the default compilation library. Other local libraries use
-`.fsim/libraries/<name>`. Each library's SQLite catalog records the source
+`.fsim/libraries/<name>`. Each library's catalog records the source
 ownership, named HDL definitions or SystemC factories, dependencies, and
 managed artifact locations. Use fsim commands to update that state; artifact
-filenames and database contents are implementation details.
+filenames and catalog contents are implementation details. A library
+whose catalog is an older fsim's SQLite `library.sqlite3` is refused with
+advice to recompile it.
 
 ## Compile, elaborate, and simulate
 
@@ -150,7 +155,7 @@ fsim elaborate work.tb --search-library vendor
 
 fsim stores the mapping in `.fsim/libraries.toml`; relative paths are resolved
 against the workspace directory. The mapped directory itself contains
-`library.sqlite3` and the library's managed artifacts. Another workspace can
+`library.fsimcat` and the library's managed artifacts. Another workspace can
 map that directory under the same logical library name and use its compiled
 definitions without the original sources.
 

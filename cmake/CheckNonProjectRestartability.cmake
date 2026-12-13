@@ -150,11 +150,11 @@ fsim_require_restart_tokens(tests/app/workspace_store_test.cpp
 fsim_require_restart_tokens(src/support/sqlite_database.cpp
   "SQLITE_OPEN_READONLY" "SQLITE_DBCONFIG_DEFENSIVE"
   "PRAGMA trusted_schema=OFF")
-fsim_require_restart_tokens(src/app/application_workspace_store_sqlite.cpp
-  "PRAGMA foreign_keys=ON"
-  "workspace library catalog has an unsupported schema")
+fsim_require_restart_tokens(src/app/application_workspace_store_catalog.cpp
+  "FSIMCAT1" "atomic_replace_file"
+  "is damaged; recompile this library")
 fsim_require_restart_tokens(docs/workspace-mode.md
-  ".fsim/libraries/<name>" "library.sqlite3" ".fsim/libraries.toml"
+  ".fsim/libraries/<name>" "library.fsimcat" ".fsim/libraries.toml"
   "fsim elaborate work.tb" "fsim simulate"
   "Failed compilation preserves" "Existing snapshots retain")
 

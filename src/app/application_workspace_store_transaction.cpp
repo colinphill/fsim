@@ -386,7 +386,7 @@ std::unique_ptr<LibraryTransaction> Store::begin_library(
     std::error_code code;
     std::optional<LibraryCatalog> catalog;
     if (!location->mapped
-        && !support::native_fs::exists(location->directory / "library.sqlite3", code)
+        && !detail::catalog_exists(location->directory, code)
         && !code) {
         catalog.emplace(LibraryCatalog { *location, { } });
     } else {
@@ -469,14 +469,10 @@ bool Store::delete_library(const std::string_view name, std::string& error) cons
     }
     detail::collect_artifacts(location->directory, { });
     std::error_code code;
-    support::native_fs::remove(location->directory / "library.sqlite3", code);
-    if (code) {
-        error = "cannot delete workspace library catalog: " + code.message();
-        return false;
-    }
-    // A WAL catalog's log stays beside it (owner 12-13).
-    for (const auto* sibling : { "library.sqlite3-wal", "library.sqlite3-shm" }) {
-        support::native_fs::remove(location->directory / sibling, code);
+    // The catalog, and an older fsim's SQLite catalog and its journals.
+    for (const auto* file : { "library.fsimcat", "library.sqlite3", "library.sqlite3-journal",
+             "library.sqlite3-wal", "library.sqlite3-shm" }) {
+        support::native_fs::remove(location->directory / file, code);
         if (code) {
             error = "cannot delete workspace library catalog: " + code.message();
             return false;

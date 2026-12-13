@@ -83,7 +83,7 @@ fsim_load_source_package_exclusions("${FSIM_SOURCE_DIR}")
 foreach(FSIM_GENERATED IN ITEMS
     .aws .claude agentwork fsim-compliance-policy-probe
     src/app/example.cpp.orig
-    .fsim .fsim/libraries/work/library.sqlite3
+    .fsim .fsim/libraries/work/library.fsimcat
     examples/sample/.fsim/snapshots/default/runtime.bin)
   fsim_source_package_is_excluded("${FSIM_GENERATED}" FSIM_EXCLUDED)
   if(NOT FSIM_EXCLUDED)

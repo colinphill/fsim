@@ -119,7 +119,7 @@ inline constexpr std::string_view standard_library_key_file_name
     const StandardLibraryArtifactKey& key, std::string& error);
 
 /// The precompiled libraries STD and IEEE of `standard`: managed libraries
-/// (a library.sqlite3 catalog and one .fsimobj object per design unit, the
+/// (a library.fsimcat catalog and one .fsimobj object per design unit, the
 /// `fsim library map` form) under standard_library_artifact_directory()
 /// /vhdl-<edition>/.fsim/libraries, built at fsim build time. A missing
 /// directory or key file, or a key different from

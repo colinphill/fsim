@@ -14,6 +14,12 @@ using LibraryMappings = std::map<std::string, std::filesystem::path>;
 
 constexpr std::size_t kMaximumRecords = 1000000U;
 constexpr std::size_t kMaximumTextBytes = 1024U * 1024U;
+// A library's catalog (owner 12-13: fsim's own file, not SQLite) and the
+// SQLite catalog of an older fsim, which is refused (no migration).
+constexpr std::string_view kCatalogFile = "library.fsimcat";
+constexpr std::string_view kLegacyCatalogFile = "library.sqlite3";
+// Whether `directory` holds a library catalog (this fsim's or an older one).
+[[nodiscard]] bool catalog_exists(const std::filesystem::path& directory, std::error_code& code);
 
 [[nodiscard]] bool ensure_directory(
     const std::filesystem::path&, std::string& error);
@@ -73,6 +79,9 @@ enum class CatalogAccess {
     const LibraryLocation&, std::string_view language, std::string_view kind,
     std::string& error);
 [[nodiscard]] bool save_catalog(const LibraryCatalog&, std::string& error);
+// Writes `catalog` without validating its records (tests of the reader's
+// refusals); save_catalog validates.
+[[nodiscard]] bool write_catalog_unchecked(const LibraryCatalog&, std::string& error);
 [[nodiscard]] bool merge_records(LibraryCatalog&,
     const std::vector<ArtifactRecord>& replacements,
     std::span<const std::string> replaced_sources, std::string& error);

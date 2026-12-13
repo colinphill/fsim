@@ -474,7 +474,7 @@ The current tree contains:
   LLVM native-object reuse plus cold/warm/prune telemetry beneath the
   configured application cache;
 - buffered VCD output;
-- managed workspace libraries, SQLite catalogs, snapshots, and a command-line driver;
+- managed workspace libraries with their catalog files, snapshots, and a command-line driver;
 - an executable versioned C session API for build, hierarchy/value access,
   simulation control, and synchronous callbacks;
 - versioned SystemC plug-in ABI, dynamic-library loading, typed factory
@@ -727,7 +727,7 @@ ANSI sequences. The Tcl console and its structured command catalog are
 documented in the [Tcl guide](docs/tcl.md).
 
 Compilation assigns artifact names and records named units in
-`.fsim/libraries/work/library.sqlite3`. Recompiling a source replaces its
+`.fsim/libraries/work/library.fsimcat`. Recompiling a source replaces its
 published definitions; failed compilation preserves the previous library.
 Each primary HDL unit has its own managed artifact where practical, with
 package classes and supporting definitions retained with their owner.

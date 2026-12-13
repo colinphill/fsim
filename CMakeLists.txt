@@ -1650,7 +1650,6 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_workspace_selection.cpp
       src/app/application_workspace_store.cpp
       src/app/application_workspace_store_io.cpp
-      src/app/application_workspace_store_sqlite.cpp
       src/app/application_workspace_store_catalog.cpp
       src/app/application_workspace_store_transaction.cpp
       src/app/application_workspace_store_snapshot.cpp

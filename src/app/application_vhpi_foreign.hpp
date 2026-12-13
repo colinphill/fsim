@@ -90,7 +90,7 @@ public:
 using VhpiLibraryDirectories = std::function<
     std::vector<std::pair<std::string, std::filesystem::path>>()>;
 /// One VHDL design unit the workspace library catalog lists for a library
-/// (`library.sqlite3`): `kind` is the catalog's kind (`entity`,
+/// (`library.fsimcat`): `kind` is the catalog's kind (`entity`,
 /// `architecture`, `package`, `package_body`, `configuration`), and
 /// `primary_name` the entity of an architecture or the package of a body.
 struct VhpiCatalogUnit {
