@@ -3528,9 +3528,16 @@ private:
             return true;
         };
         const auto parts = selected_parts(name);
+        // (R9: a lookup only for a designator some declaration could
+        // answer; verify mode looks up every one and compares.)
+        refresh_generic_names();
         if (parts.size() > 1U) {
             // `I.F` through a package instance (4.9) selects F of the
             // instance, whose profile follows the instance's generic map.
+            if (!instance_names_.contains(parts.front().index()) && !lookup_verify_enabled()) {
+                return std::ranges::any_of(name.overloads, generic)
+                    || (name.selected && generic(*name.selected));
+            }
             const auto prefix = lookup_.visible(parts.front(), scope, regions_.begin(source));
             // An instance whose generic-mapped package copy (4.9) is made
             // (its nested scope is declared in the instance's own region)
@@ -3548,9 +3555,43 @@ private:
             return instance || std::ranges::any_of(name.overloads, generic)
                 || (name.selected && generic(*name.selected));
         }
+        if (!generic_names_.contains(designator.index())) {
+            if (lookup_verify_enabled()
+                && std::ranges::any_of(
+                    lookup_.visible(designator, scope, regions_.begin(source)).candidates, generic)) {
+                lookup_mismatch("Typing::generic_named: a generic subprogram outside the name set");
+            }
+            return false;
+        }
         return std::ranges::any_of(
             lookup_.visible(designator, scope, regions_.begin(source)).candidates, generic);
     }
+
+    // The names of the generic subprogram instances and of the package
+    // instances the design declares (generic_named), built again when the
+    // declaration table grew.
+    void refresh_generic_names()
+    {
+        const auto& declarations = design_.vhdl_hir.declarations();
+        if (declarations.size() == generic_names_for_) {
+            return;
+        }
+        generic_names_.clear();
+        instance_names_.clear();
+        using Form = vhdl::DeclarationForm;
+        for (const auto& declaration : declarations) {
+            if (declaration.form == Form::generic_function_instance
+                || declaration.form == Form::generic_procedure_instance) {
+                generic_names_.insert(support::vhdl_symbol(declaration.name).index());
+            } else if (declaration.form == Form::package_instance) {
+                instance_names_.insert(support::vhdl_symbol(declaration.name).index());
+            }
+        }
+        generic_names_for_ = declarations.size();
+    }
+    std::unordered_set<std::uint64_t> generic_names_;
+    std::unordered_set<std::uint64_t> instance_names_;
+    std::size_t generic_names_for_ { static_cast<std::size_t>(-1) };
 
     /// Whether `e` is a range `L to R` / `L downto R` (5.2.1): the parser
     /// gives it as a binary node with a stored direction.
