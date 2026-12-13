@@ -18,6 +18,8 @@
 #endif
 
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
@@ -320,6 +322,16 @@ constexpr std::size_t kSmallestUnit = 9U * 4U + 2U;
                 return std::nullopt;
         }
     }
+    // The limits the reader applies: records in all, and the file size.
+    std::size_t records = catalog.obsolete.size();
+    for (const auto& record : catalog.artifacts) {
+        records += 1U + record.sources.size() + record.units.size()
+            + record.dependencies.size();
+    }
+    if (records > kMaximumRecords) {
+        error = "workspace library catalog exceeds its record limit";
+        return std::nullopt;
+    }
     if (!output.count(catalog.obsolete.size(), error))
         return std::nullopt;
     for (const auto& obsolete : catalog.obsolete) {
@@ -332,6 +344,10 @@ constexpr std::size_t kSmallestUnit = 9U * 4U + 2U;
     if (!output.text(checksum, error))
         return std::nullopt;
     output.raw(kCatalogEnd);
+    if (output.bytes().size() > kMaximumCatalogBytes) {
+        error = "workspace library catalog exceeds its size limit";
+        return std::nullopt;
+    }
     return std::move(output.bytes());
 }
 
@@ -369,7 +385,15 @@ constexpr std::size_t kSmallestUnit = 9U * 4U + 2U;
     std::string name;
     if (!input.u32(version))
         return corrupt();
-    if (version != kCatalogSchemaVersion || !input.text(name) || name != location.name) {
+    if (version != kCatalogSchemaVersion) {
+        error = "workspace library '" + location.name + "' has catalog schema "
+            + std::to_string(version) + "; this fsim reads schema "
+            + std::to_string(kCatalogSchemaVersion) + ": recompile this library: delete the "
+            "directory '" + support::path_to_utf8(location.directory)
+            + "', and compile its sources again";
+        return std::nullopt;
+    }
+    if (!input.text(name) || name != location.name) {
         error = "workspace library catalog version or logical library name does not match";
         return std::nullopt;
     }
@@ -403,10 +427,14 @@ constexpr std::size_t kSmallestUnit = 9U * 4U + 2U;
         std::size_t sources { };
         if (!input.count(sources, 4U))
             return corrupt();
-        for (std::size_t at = 0; at < sources; ++at) {
-            std::string stored;
+        // In the order the SQLite catalog gave them: by stored key.
+        std::vector<std::string> stored_sources(sources);
+        for (auto& stored : stored_sources) {
             if (!input.text(stored))
                 return corrupt();
+        }
+        std::ranges::sort(stored_sources);
+        for (const auto& stored : stored_sources) {
             record.sources.push_back(keys(stored));
         }
         std::size_t units { };
@@ -435,9 +463,7 @@ constexpr std::size_t kSmallestUnit = 9U * 4U + 2U;
             error = "workspace library catalog has dangling or excessive records";
             return std::nullopt;
         }
-        // In the order the SQLite catalog gave them: sources by stored key
-        // (their keys loaded), units by identity.
-        std::ranges::sort(record.sources);
+        // Units in the order the SQLite catalog gave them: by identity.
         std::ranges::sort(record.units, {}, [](const OwnedUnit& owned) {
             return unit_identity(owned.unit);
         });
@@ -567,25 +593,36 @@ std::optional<LibraryCatalog> load_catalog(const LibraryLocation& location,
         error = "cannot inspect workspace library catalog: " + code.message();
         return std::nullopt;
     }
-    const auto size = support::native_fs::file_size(path, code);
-    if (code || size > kMaximumCatalogBytes) {
+    // The size and the bytes come from one open file: a writer renames a
+    // whole new catalog over the path, so the open file is one catalog
+    // (audit 12-13: sizing the path first raced with that rename). An open
+    // that fails while a writer replaces the file (Windows) is retried.
+    const auto unreadable = [&] {
+        error = "cannot read workspace library catalog '" + support::path_to_utf8(path) + "'";
+        return std::nullopt;
+    };
+    std::ifstream input;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        input = support::native_fs::open_ifstream(path, std::ios::binary);
+        if (input || !support::native_fs::exists(path, code) || code)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds { 100 });
+    }
+    if (!input)
+        return unreadable();
+    input.seekg(0, std::ios::end);
+    const auto end = input.tellg();
+    input.seekg(0, std::ios::beg);
+    if (end < 0 || !input)
+        return unreadable();
+    if (static_cast<std::uintmax_t>(end) > kMaximumCatalogBytes) {
         error = "workspace library catalog exceeds its size limit";
         return std::nullopt;
     }
-    std::string bytes;
-    {
-        auto input = support::native_fs::open_ifstream(path, std::ios::binary);
-        if (!input) {
-            error = "cannot read workspace library catalog '" + support::path_to_utf8(path) + "'";
-            return std::nullopt;
-        }
-        bytes.resize(static_cast<std::size_t>(size));
-        input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (input.gcount() != static_cast<std::streamsize>(bytes.size())) {
-            error = "cannot read workspace library catalog '" + support::path_to_utf8(path) + "'";
-            return std::nullopt;
-        }
-    }
+    std::string bytes(static_cast<std::size_t>(end), '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (input.gcount() != static_cast<std::streamsize>(bytes.size()))
+        return unreadable();
     return decode_catalog(location, bytes, error);
 }
 
@@ -609,8 +646,9 @@ namespace {
         return false;
     std::error_code code;
     if (!compiler::detail::atomic_replace_file(temporary, catalog_path(catalog.location), code)) {
-        support::native_fs::remove(temporary, code);
         error = "cannot publish workspace library catalog: " + code.message();
+        std::error_code ignored;
+        support::native_fs::remove(temporary, ignored);
         return false;
     }
     return true;

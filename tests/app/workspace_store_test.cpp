@@ -4,6 +4,7 @@
 
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/payload_checksum.hpp"
 
 #include <sqlite3.h>
 
@@ -238,7 +239,6 @@ void test_source_replacement_and_group_selection()
             [&](const auto& record) { return record.path == name; }));
     }
     // Nothing else is left beside the catalog: no pending files, no trees
-    // (a WAL catalog keeps its log beside it, owner 12-13).
     for (const auto& entry : fs::directory_iterator { catalog->location.directory }) {
         const auto name = fsim::support::path_to_utf8(entry.path().filename());
         assert(name == "library.fsimcat" || name == ".writer-lock"
@@ -487,13 +487,27 @@ void test_mapping_and_corrupt_metadata()
         std::ofstream output { database, std::ios::binary | std::ios::trunc };
         output << bytes;
     };
-    // Another schema number (the checksum no longer matches either): the
-    // read refuses the catalog and leaves it as it was.
+    // Another schema number, with a matching checksum: the read refuses
+    // the catalog with advice to recompile, and leaves it as it was.
     auto other_schema = good;
     other_schema[8] = static_cast<char>(99);
+    {
+        // The trailer: u32 size, "xxh64:" + 16 hex digits, "FSIMCEND".
+        constexpr std::size_t trailer = 4U + 22U + 8U;
+        const auto body = other_schema.substr(0U, other_schema.size() - trailer);
+        const auto checksum = fsim::support::payload_checksum(body);
+        assert(checksum.size() == 22U);
+        other_schema = body;
+        for (unsigned shift = 0U; shift < 32U; shift += 8U)
+            other_schema.push_back(static_cast<char>((checksum.size() >> shift) & 0xffU));
+        other_schema += checksum;
+        other_schema += "FSIMCEND";
+    }
     write_bytes(other_schema);
     const auto modified = fs::last_write_time(database);
     assert(!consumer.read_library("work", error));
+    assert(error.find("schema 99") != std::string::npos
+        && error.find("recompile this library") != std::string::npos);
     assert(fs::last_write_time(database) == modified);
     // A damaged or truncated catalog, or one with trailing bytes.
     for (const auto& damaged : { good.substr(0U, good.size() - 3U), good + "x",
@@ -607,9 +621,9 @@ void test_interrupted_writer_leaves_published_catalog()
     assert(transaction->commit(std::move(original), error));
     transaction.reset();
     const auto published = read_bytes(directory / "library.fsimcat");
+    const auto stray_path = directory / "library.fsimcat.0123456789abcdef.tmp";
     {
-        std::ofstream stray { directory / "library.fsimcat.0123456789abcdef.tmp",
-            std::ios::binary };
+        std::ofstream stray { stray_path, std::ios::binary };
         stray << published.substr(0U, published.size() / 2U);
     }
     const auto read = store.read_library("work", error);
@@ -618,6 +632,9 @@ void test_interrupted_writer_leaves_published_catalog()
     assert(writer && error.empty() && writer->catalog().artifacts.size() == 1U);
     writer.reset();
     assert(read_bytes(directory / "library.fsimcat") == published);
+    // Deleting the library removes the stray temporary catalog too.
+    assert(store.delete_library("work", error));
+    assert(!fs::exists(stray_path));
 }
 
 void test_snapshot_replacement_and_workspace_boundary()

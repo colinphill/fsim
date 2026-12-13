@@ -758,18 +758,20 @@ void inject_vhdl_standard_libraries(
         // dependency records come from the environment's packages
         // (vhdl_package_dependencies records every compiler package of the
         // linked design).
-        const auto served_by_environment = [&](const std::vector<std::string>& packages) {
+        // The packages (library, name) the environment serves, else none.
+        const auto served_by_environment = [&](const std::vector<std::string>& packages)
+            -> std::optional<std::vector<std::pair<std::string, std::string>>> {
             if (environment == nullptr || closure == nullptr || packages.empty()) {
-                return false;
+                return std::nullopt;
             }
             diagnostic::Engine quiet;
-            const auto needed = (*closure)(standard, packages, quiet);
+            auto needed = (*closure)(standard, packages, quiet);
             if (!needed || needed->empty()) {
-                return false;
+                return std::nullopt;
             }
             const std::string edition { frontend::to_string(standard) };
             const auto revision = standard_library_package_revision(standard);
-            return std::ranges::all_of(*needed, [&](const auto& package) {
+            const bool all_served = std::ranges::all_of(*needed, [&](const auto& package) {
                 return std::ranges::any_of(environment->vhdl_units(),
                     [&](const semantic::vhdl::Unit& unit) {
                         return unit.kind == semantic::vhdl::UnitKind::package
@@ -782,9 +784,30 @@ void inject_vhdl_standard_libraries(
                                 == support::ascii_lower(package.second);
                     });
             });
+            return all_served ? std::move(needed) : std::nullopt;
         };
-        if (!kept.empty()
-            && !served_by_environment(std::vector<std::string> { kept.begin(), kept.end() })) {
+        const auto served = kept.empty()
+            ? std::nullopt
+            : served_by_environment(std::vector<std::string> { kept.begin(), kept.end() });
+        if (served) {
+            // The records a load would make (the lowered-body store keys on
+            // them): one per package of the closure.
+            const auto key = expected_standard_library_artifact_key(standard);
+            for (const auto& [library, name] : *served) {
+                const auto package = support::ascii_lower(library) + "." + support::ascii_lower(name);
+                checked.precompiled_vhdl_package_dependencies.push_back({
+                    std::string { frontend::to_string(standard) },
+                    predefined_environment(standard,
+                        support::ascii_lower(library) == "std"
+                            ? std::string_view { "std" }
+                            : std::string_view { "ieee" })
+                        .identity,
+                    package,
+                    standard_library_package_revision(standard),
+                    key.sources_digest });
+            }
+        }
+        if (!kept.empty() && !served) {
             const std::vector<std::string> packages { kept.begin(), kept.end() };
             auto libraries = load_standard_libraries(standard, packages, diagnostics);
             if (!libraries) {

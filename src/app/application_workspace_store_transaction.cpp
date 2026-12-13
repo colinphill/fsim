@@ -478,6 +478,23 @@ bool Store::delete_library(const std::string_view name, std::string& error) cons
             return false;
         }
     }
+    // A writer that stopped before publishing left its temporary catalog
+    // (library.fsimcat.<revision>.tmp).
+    std::vector<std::filesystem::path> stray;
+    for (auto entry = support::native_fs::directory_iterator(location->directory, code);
+         !code && entry != std::filesystem::directory_iterator { }; entry.increment(code)) {
+        const auto entry_name = support::path_to_utf8(entry->path().filename());
+        if (entry_name.starts_with("library.fsimcat.") && entry_name.ends_with(".tmp"))
+            stray.push_back(entry->path());
+    }
+    code.clear();
+    for (const auto& path : stray) {
+        support::native_fs::remove(path, code);
+        if (code) {
+            error = "cannot delete workspace library catalog: " + code.message();
+            return false;
+        }
+    }
     lock.reset();
     if (!location->mapped)
         support::native_fs::remove(location->directory, code);
