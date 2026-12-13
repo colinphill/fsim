@@ -1989,7 +1989,7 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::call_inside(
         }
         return std::nullopt;
     }
-    const auto& stack = thread == running_thread_ ? member.call_stack : state.call_stack;
+    const auto& stack = thread == running_thread_ ? member.call_stack.storage() : state.call_stack;
     for (std::size_t entry = 0U; entry < stack.size(); ++entry) {
         if (inside(stack[entry])) {
             return static_cast<std::uint32_t>(entry);
@@ -2011,11 +2011,11 @@ void Interpreter::Impl::StaticKernel::unwind_thread_calls(
     auto& member = members_[state.member];
     const bool running = thread == running_thread_;
     const auto swap_state = [&] {
-        std::swap(member.call_stack, state.call_stack);
-        std::swap(member.frames, state.frames);
+        member.call_stack.swap(state.call_stack);
+        member.frames.swap(state.frames);
         std::swap(member.frame_bytes, state.frame_bytes);
-        std::swap(member.saved_arrays, state.saved_arrays);
-        std::swap(member.saved_array_marks, state.saved_array_marks);
+        member.saved_arrays.swap(state.saved_arrays);
+        member.saved_array_marks.swap(state.saved_array_marks);
     };
     if (!running) {
         swap_state();
@@ -9873,7 +9873,7 @@ PackedLogic4 Interpreter::Impl::StaticKernel::debug_register(
         // chain are elided: it has no outer activation of one callable.
         // The frames a compiled body holds are in its own stack, which the
         // reference's list gets only when the body is left.
-        const auto* frames = &member.frames;
+        const auto* frames = &member.frames.storage();
         std::vector<Member::Frame> compiled_frames;
         if (member.compiled && !member.generic_mode
             && member.compiled->frame_stack_base != 0U) {
@@ -10582,11 +10582,11 @@ void Interpreter::Impl::StaticKernel::run_thread_body(const std::uint32_t index)
             | static_cast<std::uint64_t>(threads_[index].order)) };
     // The member's call stack and automatic frames belong to the running
     // thread; registers and strings are shared by all of its threads.
-    std::swap(member.call_stack, threads_[index].call_stack);
-    std::swap(member.frames, threads_[index].frames);
+    member.call_stack.swap(threads_[index].call_stack);
+    member.frames.swap(threads_[index].frames);
     std::swap(member.frame_bytes, threads_[index].frame_bytes);
-    std::swap(member.saved_arrays, threads_[index].saved_arrays);
-    std::swap(member.saved_array_marks, threads_[index].saved_array_marks);
+    member.saved_arrays.swap(threads_[index].saved_arrays);
+    member.saved_array_marks.swap(threads_[index].saved_array_marks);
     // An isolated child runs with its own frame; the shared one is restored
     // when it parks.
     std::optional<CallableContext> shared_frame;
@@ -10654,11 +10654,11 @@ void Interpreter::Impl::StaticKernel::run_thread_body(const std::uint32_t index)
             load_context(member, *shared_frame);
         }
         auto& thread = threads_[index];
-        std::swap(member.call_stack, thread.call_stack);
-        std::swap(member.frames, thread.frames);
+        member.call_stack.swap(thread.call_stack);
+        member.frames.swap(thread.frames);
         std::swap(member.frame_bytes, thread.frame_bytes);
-        std::swap(member.saved_arrays, thread.saved_arrays);
-        std::swap(member.saved_array_marks, thread.saved_array_marks);
+        member.saved_arrays.swap(thread.saved_arrays);
+        member.saved_array_marks.swap(thread.saved_array_marks);
         thread.pc = resume;
     };
     // An invoked program halted (invoke_subprogram): the thread ends at

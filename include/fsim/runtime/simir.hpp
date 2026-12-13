@@ -59,14 +59,14 @@ using fsim::support::RareVector;
 
 class InterpreterProgramAccess;
 
-template <typename T>
-auto archive_fields(const RareVector<T>& values)
+template <typename T, bool R>
+auto archive_fields(const RareVector<T, R>& values)
 {
     return std::tie(values.storage());
 }
 
-template <typename T>
-auto archive_fields(RareVector<T>& values)
+template <typename T, bool R>
+auto archive_fields(RareVector<T, R>& values)
 {
     return std::tie(values.mutable_storage());
 }

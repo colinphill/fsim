@@ -60,8 +60,8 @@ namespace detail {
     struct IsStdVector<std::vector<T, A>> : std::true_type { };
     template <typename T>
     struct IsRareVector : std::false_type { };
-    template <typename T>
-    struct IsRareVector<support::RareVector<T>> : std::true_type { };
+    template <typename T, bool R>
+    struct IsRareVector<support::RareVector<T, R>> : std::true_type { };
     template <typename T>
     struct IsStdOptional : std::false_type { };
     template <typename T>

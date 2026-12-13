@@ -487,9 +487,9 @@ template <typename T> void RunStateArchive::io(T& value)
 
 /// A vector held out of line until it holds something (C4 run memory):
 /// saved as the vector it stands for.
-template <typename T> struct RunStateCodec<support::RareVector<T>> {
+template <typename T, bool R> struct RunStateCodec<support::RareVector<T, R>> {
     using is_codec = void;
-    static void io(RunStateArchive& archive, support::RareVector<T>& values)
+    static void io(RunStateArchive& archive, support::RareVector<T, R>& values)
     {
         if (archive.saving()) {
             archive.io(run_state_detail::mutable_ref(values.storage()));

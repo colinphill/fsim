@@ -1016,23 +1016,6 @@ private:
     };
 
     struct Member {
-        ProcessId process { };
-        StaticKernelMemberKind kind { };
-        /// A shared subprogram program's member (gate BF P1): its
-        /// SubprogramId, else no_slot. Nothing schedules it: an invoking
-        /// thread runs it to its ReturnSubprogram (invoke_subprogram), and
-        /// `process` names the invoking process meanwhile, whose reports
-        /// and failures the program's are.
-        std::uint32_t subprogram { static_kernel_detail::no_slot };
-        /// A program member specialized on constant arguments (REPLAN R7
-        /// S7): its program_specializations_ entry, else no_slot.
-        std::uint32_t program_specialization { static_kernel_detail::no_slot };
-        /// Its program runs an activation (a recursive invocation keeps
-        /// that activation's state aside).
-        bool subprogram_active { };
-        /// A program member whose activations may run without a thread
-        /// (direct_activation): 0 not decided yet, 1 yes, 2 no.
-        std::uint8_t direct_activation { };
         /// By operation: the invocation's lean_sites_ index plus one (0 not
         /// planned yet; lean_invocation).
         support::RareVector<std::uint32_t> lean_site_at;
@@ -1048,9 +1031,6 @@ private:
         support::RareVector<SignalId> contextual_representatives;
         support::RareVector<std::uint32_t> read_slots;
         static_kernel_detail::RareMap<std::uint32_t, std::vector<std::uint32_t>> invoke_slots;
-        /// The representatives name distinct kernel slots none of its
-        /// operations names directly: compiled fields map back to slots.
-        bool contextual_compilable { };
         /// The attribute queries ('EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT,
         /// 'LAST_ACTIVE) that named slot k, by position (REPLAN R3 step 4b).
         static_kernel_detail::RareMap<std::uint32_t, std::uint32_t> attribute_slots;
@@ -1089,11 +1069,6 @@ private:
         /// assignment drives the activation's actual.
         static_kernel_detail::RareMap<std::uint32_t, std::uint32_t> write_slots;
         support::RareVector<std::uint32_t> written_slots;
-        /// A program that drives signals (step 4d) runs as one member per
-        /// invoking process, whose drivers its assignments edit (IEEE
-        /// 1076-2008 10.5.2.1: a procedure executes in its caller's
-        /// process): the scheduled member of that process, else no_slot.
-        std::uint32_t driver { static_kernel_detail::no_slot };
         /// The running activation's actual per slot, and per slot its
         /// kernel slot's arena offset and index.
         support::RareVector<SignalId> bound_signals;
@@ -1103,94 +1078,22 @@ private:
         /// containers), which its container operations name
         /// (container_object_of).
         support::RareVector<ContainerObjectId> bound_containers;
-        /// Its operations invoke a program with window registers (REPLAN R4
-        /// static link), which the kernel passes as copies
-        /// (add_subprogram_members): its operations are not its program's.
-        bool binds_windows { };
-        /// A VHDL process (delta rounds); otherwise SystemVerilog.
-        bool vhdl { };
-        /// A VHDL-2019 process: reports and assertions follow the std.env
-        /// controls (report_vhdl).
-        bool vhdl_2019 { };
-        bool run_at_start { };
-        /// A behavioral thread that starts in the delta after time zero's.
-        bool start_late { };
-        /// A behavioral thread armed at its first static wait before the
-        /// once members run (prepare_behavioral).
-        bool prearmed { };
-        /// The thread the member started as (spawn_thread without a parent).
-        std::uint32_t root_thread { static_kernel_detail::no_slot };
-        /// A behavioral process that is not initialized (an implicit
-        /// signal's driver): armed on its static sensitivity without
-        /// running, then run from its first operation (prepare_behavioral).
-        bool start_waiting { };
-        /// always_comb/always_latch (ProcessStartupPhase::after_procedures):
-        /// starts after the initial and always procedures.
-        bool after_procedures { };
-        /// A final procedure (IEEE 1800-2023 9.2.3): never starts with the
-        /// others; run_finals schedules it at the end of simulation.
-        bool final_block { };
-        /// A package static initializer (run_startup_member).
-        bool package_startup { };
-        /// A VHDL update-commit program (run_resolver): never starts; the
-        /// host's update commit runs one pass per resolution or conversion.
-        bool resolver { };
         /// The mirrored inputs a resolver member reads (run_resolver), once
         /// known.
         support::RareOptional<std::vector<std::uint32_t>> resolver_inputs;
-        /// The scheduler region its threads resume in (IEEE 1800-2023 4.4.2):
-        /// a concurrent assertion's process runs in the Observed region, a
-        /// program's in the Reactive region. Such threads run from the
-        /// hosted region lists (ready_thread), outside the kernel's rounds.
-        SchedulerPhase phase { SchedulerPhase::active };
-        /// Runs assertion operations (sampled reads, SvaOperation) or leaves
-        /// the Active region (WaitRegion). Such a member compiles like any
-        /// other behavioral member (the monitor step and the sampled read
-        /// are effect calls into the assertion services); the flag keeps the
-        /// kernel from closing over the host's regions (`closed_`).
-        bool assertion { };
-        /// A non-final process of a program (program_members_), and whether
-        /// its thread has ended (the reference's halted program process).
-        std::optional<std::uint32_t> program_owner;
-        bool program_ended { };
-        /// Dead logic: never scheduled; materialize evaluates it from the
-        /// slots in lazy_inputs (its whole sensitivity) when a slot it
-        /// writes is read. lazy_stamp is the lazy_epoch_ of its last run.
-        bool lazy { };
         support::RareVector<std::uint32_t> lazy_inputs;
         std::uint64_t lazy_stamp { };
-        /// VHDL delta collapsing (plan_delta_collapse): the planner admitted
-        /// the member; collapse_inputs are its sensitivity slots (they cover
-        /// every read) and collapse_outputs the slots it drives.
-        bool collapse { };
         support::RareVector<std::uint32_t> collapse_inputs;
         support::RareVector<std::uint32_t> collapse_outputs;
-        /// StaticKernelMemberSpec::first_delta: what it writes changes at
-        /// most once per time step, by the update phase of its first delta.
-        bool first_delta { };
-        /// A port-association conversion (StaticKernelMemberSpec::
-        /// conversion_target): never scheduled; run_conversions runs it in
-        /// the update phase that changes one of its sources.
-        bool conversion { };
-        std::uint32_t body_begin { };
-        std::uint32_t body_end { };
-        /// Where expand_family_accesses appended its operations to a member
-        /// that is not compiled whole (0: none); the operations between
-        /// body_end and here are not part of the compiled body.
-        std::uint32_t family_expansion_begin { };
         /// Operations (sorted positions) that expand_family_accesses made of a
         /// wide dynamic write's later 64-bit pieces: they continue the update
         /// of the piece before them (flag_continues).
         support::RareVector<std::uint32_t> piece_continuations;
-        std::uint32_t exit_alt { static_kernel_detail::no_slot };
-        std::uint32_t level { };
         /// The member's operations (operations()). A member restored from
         /// the kernel image without changes to its program's copies them
         /// from operations_source's process table on first use.
         mutable std::vector<Operation> operations_;
         mutable const Impl* operations_source { };
-        /// build_fresh inlined the calls of the body (static_kernel_inline_calls).
-        bool inlined_calls { };
         /// Per operation, the index in dpi_sites_ of an imported DPI call
         /// (plan_dpi_sites), else no_slot; empty when the member has none.
         support::RareVector<std::uint32_t> dpi_site_at;
@@ -1282,16 +1185,6 @@ private:
         /// not hold), copy-on-write as the reference's register file keeps
         /// it; null for the kernel's arrays. Empty when there is none.
         support::RareVector<SharedContainerValue> dynamic_containers;
-        /// The kernel holds this compiled member's reference-format
-        /// registers (commit_dynamic_containers): a run of its reference
-        /// operations borrows them (HeldContainerLoan).
-        bool holds_kernel_dynamic { };
-        /// Those registers are lent to a run of its reference operations
-        /// (HeldContainerLoan). A compiled member's reference-format
-        /// registers (reference_containers) stay so all the time (their
-        /// operations run through KOp::generic), so `dynamic_containers`
-        /// is not empty between loans.
-        bool kernel_dynamic_lent { };
         /// Per container register (plan_reference_containers): 1 when the
         /// compiled member keeps it in the reference's format (a type the
         /// kernel holds no native container for, a binding of a host
@@ -1324,7 +1217,7 @@ private:
         /// recipe of its own (compile_or_copy_body keys copies by it).
         const void* specialize_recipe { };
         /// Runtime-owned call stack and automatic callable frames.
-        std::vector<InstructionIndex> call_stack;
+        support::RareVector<InstructionIndex, true> call_stack;
         struct Frame {
             std::uint32_t identity { };
             /// The call-stack depth of the call it saves for (the number of
@@ -1351,7 +1244,7 @@ private:
         /// registers, one per such compiled frame in the same order, merged
         /// into the reference's frames when the member leaves compiled code
         /// (export_compiled_frames).
-        std::vector<Frame> frames;
+        support::RareVector<Frame, true> frames;
         std::size_t frame_bytes { };
         /// Contents of private arrays an automatic frame lists, saved at
         /// CallableFramePush and restored at CallableFramePop of the
@@ -1363,14 +1256,14 @@ private:
             std::uint32_t container { };
             std::vector<std::uint64_t> words;
         };
-        std::vector<SavedArray> saved_arrays;
+        support::RareVector<SavedArray, true> saved_arrays;
         /// Where each private frame's arrays start in saved_arrays, and the
         /// call-stack depth of its call (as Frame::depth).
         struct ArrayMark {
             std::size_t mark { };
             std::uint32_t depth { };
         };
-        std::vector<ArrayMark> saved_array_marks;
+        support::RareVector<ArrayMark, true> saved_array_marks;
         support::RareVector<std::uint32_t> private_frame_identities;
         [[nodiscard]] bool private_frame(const std::uint32_t identity) const
         {
@@ -1381,68 +1274,10 @@ private:
         /// inline CompiledBody (832 B) made every member carry it.
         support::RareOptional<CompiledBody> compiled;
         NativeUnit native;
-        /// Every register's X plane and 'U' mask is zero, so two-state code
-        /// may run; rechecked after any other run.
-        bool registers_known { };
-        /// Handovers to full code (FastRun::two_state_runs counts the runs);
-        /// a member that keeps meeting X or 'U' values stops running
-        /// two-state code.
-        std::uint32_t two_state_deopts { };
-        bool two_state_off { };
-        /// While two-state code is off: full runs since it went off, and
-        /// the count at which known registers turn it back on (doubling
-        /// each time; X before a reset need not last).
-        std::uint32_t off_runs { };
-        std::uint32_t off_retry { 256U };
-        std::uint32_t partition_key { static_kernel_detail::no_slot };
-        /// The body assigns one signal more than once in a run, so an
-        /// intermediate value is visible to the members it wakes.
-        bool rewrites_signal { };
-        /// An Active-region update of a slot it reads wakes it again
-        /// (build_fresh); it is not partitioned.
-        bool wakes_itself { };
-        std::uint32_t partition { static_kernel_detail::no_slot };
-        std::uint32_t position { };
-        /// split_gate_delay took the member out of this partition's pass: the
-        /// partition still polls its inputs (DissolvedPartition::retired)
-        /// and schedules it, so a graft that moves its reads moves that
-        /// polling too.
-        std::uint32_t retired_partition { static_kernel_detail::no_slot };
-        /// VHDL delta mode: the next run starts at operation 0.
-        bool fresh { };
-        /// VHDL: where the process prologue enters the body (the original
-        /// body_begin, before specialization).
-        std::uint32_t prologue_end { };
-        /// VHDL delta mode: a register holds a value compiled code cannot
-        /// represent, so the member runs on the reference evaluator.
-        bool generic_mode { };
-        /// The thread whose call stack the compiled body still holds since
-        /// its last run (Thread::stack_resident), or no_slot.
-        std::uint32_t resident_thread { static_kernel_detail::no_slot };
-        /// Automatic frames are no-ops (isolated callables, no recursion);
-        /// both tiers skip them so a deoptimization can continue mid-call.
-        bool frames_elided { };
-        /// Threads of this member can hold an automatic callable frame
-        /// across a suspension (static_kernel_fork_holds_suspended_frame):
-        /// each thread keeps its callable contexts (Thread::contexts), and
-        /// the member runs on the operation tier.
-        bool thread_contexts { };
-        /// A Fork gives its children copies of the register frame
-        /// (isolate_register_frame: an assertion attempt's locals): each
-        /// such child keeps its own frame (Thread::isolated), and the member
-        /// runs on the operation tier, whose registers are the frame.
-        bool isolated_forks { };
         /// Behavioral members: string registers shared by the member's
         /// threads (fsim's KernelString, which generated code reads and
         /// writes in place), and the signal/edge list of WaitSensitivity.
         support::RareVector<KernelString> strings;
-        /// The kernel container record of storage `strings` through which
-        /// compiled code reaches `strings` (KOp::str), and the scratch
-        /// string register a concatenation that reads its destination after
-        /// the first operand builds its result in (always left empty); both
-        /// no_slot until hold_string_file.
-        std::uint32_t string_file { static_kernel_detail::no_slot };
-        std::uint32_t string_scratch { static_kernel_detail::no_slot };
         support::RareVector<Sensitivity> wait_sensitivity;
         /// VHDL members with a specialized body (specialize_member): the
         /// original operation each operation stands for; empty otherwise.
@@ -1467,6 +1302,70 @@ private:
             }
             return pc < stripped_origin.size() ? stripped_origin[pc] : pc;
         }
+        /// The debug points (by operation) some thread of the member has
+        /// reached.
+        support::RareVector<std::uint8_t> debug_hit;
+        mutable support::RareVector<std::uint64_t> debug_defined;
+        // (Scalars last, 4-byte then 1-byte, so the struct has no
+        // padding holes: about 52k members on the SV rs_thru_tb run, Q-C4-7b.)
+        ProcessId process { };
+        /// A shared subprogram program's member (gate BF P1): its
+        /// SubprogramId, else no_slot. Nothing schedules it: an invoking
+        /// thread runs it to its ReturnSubprogram (invoke_subprogram), and
+        /// `process` names the invoking process meanwhile, whose reports
+        /// and failures the program's are.
+        std::uint32_t subprogram { static_kernel_detail::no_slot };
+        /// A program member specialized on constant arguments (REPLAN R7
+        /// S7): its program_specializations_ entry, else no_slot.
+        std::uint32_t program_specialization { static_kernel_detail::no_slot };
+        /// A program that drives signals (step 4d) runs as one member per
+        /// invoking process, whose drivers its assignments edit (IEEE
+        /// 1076-2008 10.5.2.1: a procedure executes in its caller's
+        /// process): the scheduled member of that process, else no_slot.
+        std::uint32_t driver { static_kernel_detail::no_slot };
+        /// The thread the member started as (spawn_thread without a parent).
+        std::uint32_t root_thread { static_kernel_detail::no_slot };
+        /// A non-final process of a program (program_members_), and whether
+        /// its thread has ended (the reference's halted program process).
+        std::optional<std::uint32_t> program_owner;
+        std::uint32_t body_begin { };
+        std::uint32_t body_end { };
+        /// Where expand_family_accesses appended its operations to a member
+        /// that is not compiled whole (0: none); the operations between
+        /// body_end and here are not part of the compiled body.
+        std::uint32_t family_expansion_begin { };
+        std::uint32_t exit_alt { static_kernel_detail::no_slot };
+        std::uint32_t level { };
+        /// Handovers to full code (FastRun::two_state_runs counts the runs);
+        /// a member that keeps meeting X or 'U' values stops running
+        /// two-state code.
+        std::uint32_t two_state_deopts { };
+        /// While two-state code is off: full runs since it went off, and
+        /// the count at which known registers turn it back on (doubling
+        /// each time; X before a reset need not last).
+        std::uint32_t off_runs { };
+        std::uint32_t off_retry { 256U };
+        std::uint32_t partition_key { static_kernel_detail::no_slot };
+        std::uint32_t partition { static_kernel_detail::no_slot };
+        std::uint32_t position { };
+        /// split_gate_delay took the member out of this partition's pass: the
+        /// partition still polls its inputs (DissolvedPartition::retired)
+        /// and schedules it, so a graft that moves its reads moves that
+        /// polling too.
+        std::uint32_t retired_partition { static_kernel_detail::no_slot };
+        /// VHDL: where the process prologue enters the body (the original
+        /// body_begin, before specialization).
+        std::uint32_t prologue_end { };
+        /// The thread whose call stack the compiled body still holds since
+        /// its last run (Thread::stack_resident), or no_slot.
+        std::uint32_t resident_thread { static_kernel_detail::no_slot };
+        /// The kernel container record of storage `strings` through which
+        /// compiled code reaches `strings` (KOp::str), and the scratch
+        /// string register a concatenation that reads its destination after
+        /// the first operand builds its result in (always left empty); both
+        /// no_slot until hold_string_file.
+        std::uint32_t string_file { static_kernel_detail::no_slot };
+        std::uint32_t string_scratch { static_kernel_detail::no_slot };
         /// Debugger plan: the operation of the last debug point any thread
         /// of the member reached, and the registers that may have been
         /// written before it (debug_register_defined).
@@ -1476,11 +1375,114 @@ private:
         /// may have been written are taken (a frame's formals and locals are
         /// written before its entry point, IEEE 1800-2023 37.43).
         std::uint32_t debug_reached_pc { static_kernel_detail::no_slot };
-        /// The debug points (by operation) some thread of the member has
-        /// reached.
-        support::RareVector<std::uint8_t> debug_hit;
-        mutable support::RareVector<std::uint64_t> debug_defined;
         mutable std::uint32_t debug_defined_pc { static_kernel_detail::no_slot };
+        StaticKernelMemberKind kind { };
+        /// Its program runs an activation (a recursive invocation keeps
+        /// that activation's state aside).
+        bool subprogram_active { };
+        /// A program member whose activations may run without a thread
+        /// (direct_activation): 0 not decided yet, 1 yes, 2 no.
+        std::uint8_t direct_activation { };
+        /// The representatives name distinct kernel slots none of its
+        /// operations names directly: compiled fields map back to slots.
+        bool contextual_compilable { };
+        /// Its operations invoke a program with window registers (REPLAN R4
+        /// static link), which the kernel passes as copies
+        /// (add_subprogram_members): its operations are not its program's.
+        bool binds_windows { };
+        /// A VHDL process (delta rounds); otherwise SystemVerilog.
+        bool vhdl { };
+        /// A VHDL-2019 process: reports and assertions follow the std.env
+        /// controls (report_vhdl).
+        bool vhdl_2019 { };
+        bool run_at_start { };
+        /// A behavioral thread that starts in the delta after time zero's.
+        bool start_late { };
+        /// A behavioral thread armed at its first static wait before the
+        /// once members run (prepare_behavioral).
+        bool prearmed { };
+        /// A behavioral process that is not initialized (an implicit
+        /// signal's driver): armed on its static sensitivity without
+        /// running, then run from its first operation (prepare_behavioral).
+        bool start_waiting { };
+        /// always_comb/always_latch (ProcessStartupPhase::after_procedures):
+        /// starts after the initial and always procedures.
+        bool after_procedures { };
+        /// A final procedure (IEEE 1800-2023 9.2.3): never starts with the
+        /// others; run_finals schedules it at the end of simulation.
+        bool final_block { };
+        /// A package static initializer (run_startup_member).
+        bool package_startup { };
+        /// A VHDL update-commit program (run_resolver): never starts; the
+        /// host's update commit runs one pass per resolution or conversion.
+        bool resolver { };
+        /// The scheduler region its threads resume in (IEEE 1800-2023 4.4.2):
+        /// a concurrent assertion's process runs in the Observed region, a
+        /// program's in the Reactive region. Such threads run from the
+        /// hosted region lists (ready_thread), outside the kernel's rounds.
+        SchedulerPhase phase { SchedulerPhase::active };
+        /// Runs assertion operations (sampled reads, SvaOperation) or leaves
+        /// the Active region (WaitRegion). Such a member compiles like any
+        /// other behavioral member (the monitor step and the sampled read
+        /// are effect calls into the assertion services); the flag keeps the
+        /// kernel from closing over the host's regions (`closed_`).
+        bool assertion { };
+        bool program_ended { };
+        /// Dead logic: never scheduled; materialize evaluates it from the
+        /// slots in lazy_inputs (its whole sensitivity) when a slot it
+        /// writes is read. lazy_stamp is the lazy_epoch_ of its last run.
+        bool lazy { };
+        /// VHDL delta collapsing (plan_delta_collapse): the planner admitted
+        /// the member; collapse_inputs are its sensitivity slots (they cover
+        /// every read) and collapse_outputs the slots it drives.
+        bool collapse { };
+        /// StaticKernelMemberSpec::first_delta: what it writes changes at
+        /// most once per time step, by the update phase of its first delta.
+        bool first_delta { };
+        /// A port-association conversion (StaticKernelMemberSpec::
+        /// conversion_target): never scheduled; run_conversions runs it in
+        /// the update phase that changes one of its sources.
+        bool conversion { };
+        /// build_fresh inlined the calls of the body (static_kernel_inline_calls).
+        bool inlined_calls { };
+        /// The kernel holds this compiled member's reference-format
+        /// registers (commit_dynamic_containers): a run of its reference
+        /// operations borrows them (HeldContainerLoan).
+        bool holds_kernel_dynamic { };
+        /// Those registers are lent to a run of its reference operations
+        /// (HeldContainerLoan). A compiled member's reference-format
+        /// registers (reference_containers) stay so all the time (their
+        /// operations run through KOp::generic), so `dynamic_containers`
+        /// is not empty between loans.
+        bool kernel_dynamic_lent { };
+        /// Every register's X plane and 'U' mask is zero, so two-state code
+        /// may run; rechecked after any other run.
+        bool registers_known { };
+        bool two_state_off { };
+        /// The body assigns one signal more than once in a run, so an
+        /// intermediate value is visible to the members it wakes.
+        bool rewrites_signal { };
+        /// An Active-region update of a slot it reads wakes it again
+        /// (build_fresh); it is not partitioned.
+        bool wakes_itself { };
+        /// VHDL delta mode: the next run starts at operation 0.
+        bool fresh { };
+        /// VHDL delta mode: a register holds a value compiled code cannot
+        /// represent, so the member runs on the reference evaluator.
+        bool generic_mode { };
+        /// Automatic frames are no-ops (isolated callables, no recursion);
+        /// both tiers skip them so a deoptimization can continue mid-call.
+        bool frames_elided { };
+        /// Threads of this member can hold an automatic callable frame
+        /// across a suspension (static_kernel_fork_holds_suspended_frame):
+        /// each thread keeps its callable contexts (Thread::contexts), and
+        /// the member runs on the operation tier.
+        bool thread_contexts { };
+        /// A Fork gives its children copies of the register frame
+        /// (isolate_register_frame: an assertion attempt's locals): each
+        /// such child keeps its own frame (Thread::isolated), and the member
+        /// runs on the operation tier, whose registers are the frame.
+        bool isolated_forks { };
     };
 
     struct Partition {

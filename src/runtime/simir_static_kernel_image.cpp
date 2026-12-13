@@ -97,8 +97,8 @@ struct is_optional<support::RareOptional<T>> : std::true_type { };
 // as the vector.
 template <typename T>
 struct is_rare_vector : std::false_type { };
-template <typename T>
-struct is_rare_vector<support::RareVector<T>> : std::true_type { };
+template <typename T, bool R>
+struct is_rare_vector<support::RareVector<T, R>> : std::true_type { };
 
 template <typename T>
 struct is_pair : std::false_type { };

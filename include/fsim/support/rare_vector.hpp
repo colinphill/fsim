@@ -186,7 +186,10 @@ private:
 
 /// Vector semantics with one pointer of dormant storage. Use this only for
 /// fields which are empty on the overwhelming majority of their owning nodes.
-template <typename T>
+/// With `Retain`, storage once made stays (clear, pop_back and resize to 0
+/// keep its capacity): for stacks a few owners push and pop often (a kernel
+/// member's call stack and frames, Q-C4-7b).
+template <typename T, bool Retain = false>
 class RareVector {
 public:
     using value_type = T;
@@ -311,7 +314,16 @@ public:
         return values_ ? values_->data() : nullptr;
     }
 
-    void clear() noexcept { values_.reset(); }
+    void clear() noexcept
+    {
+        if constexpr (Retain) {
+            if (values_) {
+                values_->clear();
+            }
+        } else {
+            values_.reset();
+        }
+    }
     void reserve(const size_type capacity)
     {
         if (capacity != 0U) {
@@ -395,6 +407,16 @@ public:
         }
     }
     void swap(RareVector& other) noexcept { values_.swap(other.values_); }
+    /// Exchanges the elements with a plain vector (a kernel thread's stack
+    /// moving in and out of its member, Q-C4-7b).
+    void swap(Storage& other)
+    {
+        if (!values_ && other.empty()) {
+            return;
+        }
+        mutable_storage().swap(other);
+        release_if_empty();
+    }
 
     [[nodiscard]] typename Storage::difference_type offset_of(
         const const_iterator position) const noexcept
@@ -442,8 +464,10 @@ private:
     }
     void release_if_empty() noexcept
     {
-        if (values_ && values_->empty()) {
-            values_.reset();
+        if constexpr (!Retain) {
+            if (values_ && values_->empty()) {
+                values_.reset();
+            }
         }
     }
 
