@@ -1668,6 +1668,17 @@ template <typename Input>
     output.source = source(input.span);
     const auto scope = coverage_scope(input.owner_identity);
     output.owner_scope = scope;
+    // The variable declared at the instance's own source position in its
+    // owner's scope (a typed identity: one span, one declaration).
+    if (!input.class_member_template) {
+        for (const auto& declaration : hir_.declarations()) {
+            if (declaration.scope == scope && declaration.source == output.source
+                && declaration.form == sv::DeclarationForm::variable) {
+                output.variable = declaration.id;
+                break;
+            }
+        }
+    }
     const auto parent = model_.scopes().at(scope.value()).origin;
     output.origin = model_.add_origin(
         semantic::OriginKind::parsed,

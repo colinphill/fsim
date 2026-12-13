@@ -1491,9 +1491,6 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         }
         return std::nullopt;
     };
-    const auto coverage_owner
-        = std::string { compiled_systemverilog_library(unit) }
-        + "." + unit.name;
     const auto is_covergroup_object
         = [&](const semantic::sv::Declaration& value) {
               const auto& instances
@@ -1502,9 +1499,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                   instances,
                   [&](const semantic::sv::CovergroupInstance& instance) {
                       return !instance.class_member_template
-                          && instance.owner_identity == coverage_owner
-                          && instance.name == value.name
-                          && instance.source == value.source;
+                          && instance.variable == std::optional { value.id };
                   });
           };
     const auto compiled_interface_type = [&](
@@ -1743,16 +1738,16 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             || unit.kind == semantic::sv::UnitKind::program) {
             for (const auto& instance :
                 compiled_->systemverilog_hir.covergroup_instances()) {
+                // The instance its variable declares (Q-R8-3): its identity
+                // is the owner's, a '.', then the variable's own part.
                 if (instance.class_member_template
-                    || instance.owner_identity != coverage_owner
-                    || instance.name != declaration.name
-                    || instance.source != declaration.source
-                    || !instance.runtime_identity.starts_with(
-                        coverage_owner + ".")) {
+                    || instance.variable != std::optional { declaration_id }
+                    || instance.runtime_identity.size() <= instance.owner_identity.size()
+                    || instance.runtime_identity[instance.owner_identity.size()] != '.') {
                     continue;
                 }
                 const auto suffix = std::string_view { instance.runtime_identity }
-                                        .substr(coverage_owner.size());
+                                        .substr(instance.owner_identity.size());
                 auto& occurrences = design_.systemverilog_covergroup_occurrences_;
                 auto runtime_identity = path + std::string { suffix };
                 if (std::ranges::find(occurrences, runtime_identity,

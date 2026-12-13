@@ -2778,6 +2778,12 @@ struct CovergroupInstance {
     bool cross_inventory_initialized { };
     SourceSpanId source;
     OriginId origin;
+    /// The variable of a module, interface or program the instance is
+    /// declared by (IEEE 1800-2023 19.4): elaboration names each
+    /// occurrence's instance from it (Q-R8-3, audit F14), never by matching
+    /// the owner's `library.name` text. Unset for a class member template
+    /// and a procedural construction.
+    std::optional<DeclarationId> variable;
 };
 
 struct CompilationContext {

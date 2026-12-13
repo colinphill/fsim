@@ -30551,22 +30551,28 @@ std::string Lowerer::hir_covergroup_instance_identity(
             && unit->systemverilog->kind != semantic::sv::UnitKind::program)) {
         return identity;
     }
-    const auto owner
-        = unit->systemverilog->library + "." + unit->systemverilog->name;
-    if (!identity.starts_with(owner + ".")) {
-        return identity;
-    }
+    // The instance of this identity (the coverage key) whose variable this
+    // unit declares (Q-R8-3, audit F14): its occurrence's copy is named by
+    // the occurrence path and the variable's own part of the identity.
     const auto& instances = design.systemverilog_hir.covergroup_instances();
-    const bool module_instance = std::ranges::any_of(instances,
+    const auto found = std::ranges::find_if(instances,
         [&](const semantic::sv::CovergroupInstance& instance) {
-            return !instance.class_member_template
-                && instance.owner_identity == owner
-                && instance.runtime_identity == identity;
+            if (instance.class_member_template || !instance.variable
+                || instance.runtime_identity != identity) {
+                return false;
+            }
+            const auto variable = design.find_declaration(*instance.variable);
+            const auto* const scope = variable && variable->systemverilog != nullptr
+                ? design.find_scope(variable->systemverilog->scope)
+                : nullptr;
+            return scope != nullptr && scope->unit == specialized_hir_unit_->unit();
         });
-    if (!module_instance) {
+    if (found == instances.end()
+        || found->runtime_identity.size() <= found->owner_identity.size()
+        || found->runtime_identity[found->owner_identity.size()] != '.') {
         return identity;
     }
-    return hir_instance_path() + identity.substr(owner.size());
+    return hir_instance_path() + identity.substr(found->owner_identity.size());
 }
 
 std::string Lowerer::hir_scope_hierarchy() const

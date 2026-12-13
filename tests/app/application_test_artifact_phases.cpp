@@ -43,7 +43,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSemanticStateSchema == 10);
     static_assert(app::kDesignIrStateSchema == 31);
     static_assert(app::kCompiledHirBundleSchema == 16);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 57);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 58);
     static_assert(app::kSystemVerilogCoverageStateSchema == 11);
     static_assert(app::kSystemVerilogUvmStateSchema == 4);
     static_assert(app::kVhdlHirStateSchema == 42);
