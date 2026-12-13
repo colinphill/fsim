@@ -7090,6 +7090,9 @@ if(TARGET fsim)
   if(FSIM_WITH_LLVM)
     list(APPEND compliance_engines v4)
   endif()
+  # The engines share each fixture's compile and elaboration
+  # (run_compliance.cmake, FSIM_ENGINES).
+  string(REPLACE ";" "," compliance_engine_list "${compliance_engines}")
   foreach(compliance_fixture IN LISTS compliance_fixtures)
     get_filename_component(compliance_name "${compliance_fixture}" NAME_WE)
     foreach(compliance_engine IN LISTS compliance_engines)
@@ -7101,6 +7104,7 @@ if(TARGET fsim)
           "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
           "-DFSIM_FIXTURE=${compliance_fixture}"
           "-DFSIM_ENGINE=${compliance_engine}"
+          "-DFSIM_ENGINES=${compliance_engine_list}"
           -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
       set_tests_properties("${compliance_test}" PROPERTIES
         LABELS "application;compliance"

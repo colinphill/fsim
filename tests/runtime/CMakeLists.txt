@@ -189,7 +189,12 @@ add_dependencies(
   fsim_runtime_tests fsim_vpi_reference_c_plugin
   fsim_vpi_reference_cpp_plugin)
 fsim_configure_test(fsim_runtime_tests)
-add_test(NAME fsim.runtime COMMAND fsim_runtime_tests)
+# The whole run skips the selections registered alone below (each runs once).
+add_test(NAME fsim.runtime COMMAND fsim_runtime_tests --except
+  text_files package_static_startup executor_provenance_contract
+  aggregate_proxy_sampled_data_matches_packed_reference
+  aggregate_proxy_leaf_write_differential aggregate_proxy_driver_family
+  aggregate_proxy_driver_region_registration vpi_reference_plugins)
 add_test(NAME fsim.runtime.text_files COMMAND fsim_runtime_tests text_files)
 set_tests_properties(
   fsim.runtime.text_files

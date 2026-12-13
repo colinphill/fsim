@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -11,7 +12,18 @@ int main(const int argc, const char* const* argv)
 {
     using namespace fsim::tests::runtime;
     try {
-        if (argc == 2) {
+        // `--except NAME...` runs every test but the named selections (the
+        // ones ctest also registers alone, so fsim.runtime does not run them
+        // a second time).
+        const bool excepting = argc >= 2 && std::string_view { argv[1] } == "--except";
+        std::set<std::string_view> except;
+        for (int at = excepting ? 2 : argc; at < argc; ++at) {
+            except.insert(argv[at]);
+        }
+        const auto run = [&](const std::string_view name) {
+            return !except.contains(name);
+        };
+        if (argc == 2 && !excepting) {
             const std::string_view selection { argv[1] };
             if (selection == "vpi_reference_plugins") {
                 test_systemverilog_vpi_reference_plugins();
@@ -66,7 +78,7 @@ int main(const int argc, const char* const* argv)
             std::cout << "runtime selected test passed: " << selection << '\n';
             return EXIT_SUCCESS;
         }
-        if (argc != 1) {
+        if (argc != 1 && !excepting) {
             throw std::runtime_error { "invalid runtime test selection" };
         }
         // FSIM-CONFORMANCE CF-COMMON-SCHEDULER-001 source=SRC-COCOTB expectation=execute
@@ -76,9 +88,13 @@ int main(const int argc, const char* const* argv)
         test_logic();
         test_packed_values();
         test_sensitivity_ranges();
-        test_region_graph();
+        if (run("region_graph")) {
+            test_region_graph();
+        }
         test_process_state_storage();
-        test_executor_provenance_contract();
+        if (run("executor_provenance_contract")) {
+            test_executor_provenance_contract();
+        }
         test_systemverilog_scalar_values();
         test_vhdl_vhpi_host_abi();
         test_vhdl_vhpi_error_and_handles();
@@ -108,7 +124,9 @@ int main(const int argc, const char* const* argv)
         test_systemverilog_vpi_callback_lifecycle();
         test_systemverilog_vpi_callback_rest_state();
         test_systemverilog_vpi_checkpoint_restart_and_artifact();
-        test_systemverilog_vpi_reference_plugins();
+        if (run("vpi_reference_plugins")) {
+            test_systemverilog_vpi_reference_plugins();
+        }
         test_systemverilog_vpi_control();
         test_systemverilog_vpi_reset_and_finish_control();
         test_systemverilog_vpi_assertion_api();
@@ -121,12 +139,16 @@ int main(const int argc, const char* const* argv)
         test_systemverilog_scalar_text_and_time();
         test_systemverilog_scalar_execution_surfaces();
         test_systemverilog_chandle_registry();
-        test_systemverilog_byte_strings();
+        if (run("byte_strings")) {
+            test_systemverilog_byte_strings();
+        }
         test_vhdl_psl_attempt_engine();
         test_vhdl_psl_attempt_limits();
         test_scheduler_phase_order();
         test_scheduler_private_region_scheduler_contract();
-        test_package_static_startup_runtime();
+        if (run("package_static_startup")) {
+            test_package_static_startup_runtime();
+        }
         test_scheduler_stop_resume();
         test_scheduler_ownership_and_failure_containment();
         test_scheduler_batch_contract();
@@ -148,7 +170,9 @@ int main(const int argc, const char* const* argv)
         test_simir_wide_truth_and_comparison();
         test_simir_wildcard_case_matching();
         test_simir_wildcard_equality();
-        test_simir_vhdl_matching_equality();
+        if (run("vhdl_matching_equality")) {
+            test_simir_vhdl_matching_equality();
+        }
         test_simir_wide_reduction_and_shift();
         test_simir_signed_shift_counts();
         test_simir_wide_unsigned_arithmetic();
@@ -171,20 +195,44 @@ int main(const int argc, const char* const* argv)
         test_simir_timed_dynamic_wait_rearm();
         test_simir_nested_calls();
         test_simir_mutable_strings();
-        test_simir_text_files();
+        if (run("text_files")) {
+            test_simir_text_files();
+        }
         test_simir_containers();
-        test_element_alias_observation_atomicity();
-        test_aggregate_force_release_observation_atomicity();
-        test_aggregate_force_release_followup();
-        test_generic_queue_ordering_control();
-        test_aggregate_proxy_leaf_publications_are_not_coalesced();
-        test_aggregate_proxy_leaf_write_differential();
-        test_aggregate_proxy_sampled_data_matches_packed_reference();
-        test_aggregate_proxy_sampled_clock_matches_packed_reference();
-        test_aggregate_proxy_driver_family();
-        test_aggregate_proxy_driver_region_registration();
+        if (run("element_alias_observation_atomicity")) {
+            test_element_alias_observation_atomicity();
+        }
+        if (run("aggregate_force_release_observation_atomicity")) {
+            test_aggregate_force_release_observation_atomicity();
+        }
+        if (run("aggregate_force_release_followup")) {
+            test_aggregate_force_release_followup();
+        }
+        if (run("generic_queue_ordering_control")) {
+            test_generic_queue_ordering_control();
+        }
+        if (run("aggregate_proxy_leaf_publications_are_not_coalesced")) {
+            test_aggregate_proxy_leaf_publications_are_not_coalesced();
+        }
+        if (run("aggregate_proxy_leaf_write_differential")) {
+            test_aggregate_proxy_leaf_write_differential();
+        }
+        if (run("aggregate_proxy_sampled_data_matches_packed_reference")) {
+            test_aggregate_proxy_sampled_data_matches_packed_reference();
+        }
+        if (run("aggregate_proxy_sampled_clock_matches_packed_reference")) {
+            test_aggregate_proxy_sampled_clock_matches_packed_reference();
+        }
+        if (run("aggregate_proxy_driver_family")) {
+            test_aggregate_proxy_driver_family();
+        }
+        if (run("aggregate_proxy_driver_region_registration")) {
+            test_aggregate_proxy_driver_region_registration();
+        }
         test_simir_retained_commit_hook_phase_and_alias_materialization();
-        test_simir_resolved_driver_hook_maturity_and_reentrancy();
+        if (run("resolved_driver_hook_maturity_and_reentrancy")) {
+            test_simir_resolved_driver_hook_maturity_and_reentrancy();
+        }
         test_systemverilog_class_heap();
         test_systemverilog_uvm_object();
         test_systemverilog_uvm_object_policies();
