@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_phase_profile.hpp"
 #include "application_internal.hpp"
 #include "application_path_resolution.hpp"
 #include "application_standard_library_artifact_internal.hpp"
@@ -931,6 +932,10 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     std::vector<workspace::ArtifactRecord>* published_records = nullptr,
     const bool commit = true)
 {
+    // FSIM_PROFILE_PHASES: the compile's stages (R9 step 0); check_project_pass
+    // splits compile_check further.
+    const application_detail::ScopedPhaseProfile whole { "workspace_compile" };
+    std::optional<application_detail::ScopedPhaseProfile> stage;
     // The paths this compile reads and writes resolve once each (C4).
     const PathResolutionScope path_resolution;
     // Workspace objects and libraries are checksummed compiled HIR; the new
@@ -977,6 +982,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         ? workspace::Store(config.base_directory, workspace::StandardLibraryStore { })
         : workspace::Store(config.base_directory);
     std::string error;
+    stage.reset();
+    stage.emplace("compile_catalogs");
     auto transaction = store.begin_library(sources.library, error);
     if (!transaction) {
         workspace_error(diagnostics, std::move(error));
@@ -1068,6 +1075,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     };
     std::optional<CompilationWorkspace> checked_workspace;
     for (;;) {
+    stage.reset();
+    stage.emplace("compile_environment");
     outdated.clear();
     imported.reset();
     for (;;) {
@@ -1131,6 +1140,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         uvm_library->loaded = load_uvm;
         uvm_library->needed = false;
     }
+    stage.reset();
+    stage.emplace("compile_check");
     if (uvm_library && !load_uvm) {
         // A pass that ends because a source names the library reports
         // nothing; any other result's diagnostics are the compile's.
@@ -1159,6 +1170,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         report_skipped();
         return 1;
     }
+    stage.reset();
+    stage.emplace("compile_partition");
     auto groups = partition_workspace_objects(*checked_workspace, config, diagnostics);
     if (!groups) {
         return 1;
@@ -1216,6 +1229,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     records.reserve(groups->size());
     // The checked project's cache source mappings, the same for every
     // object of this compile (R9: computed once, not per object).
+    stage.reset();
+    stage.emplace("compile_publish");
     const auto provenance_mappings = compiled_cache_source_mappings(
         checked, config.base_directory, diagnostics);
     if (!provenance_mappings) {
@@ -1293,6 +1308,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         && !check_vhdl_analysis_rules(checked, *groups, sources, diagnostics)) {
         return 1;
     }
+    stage.reset();
+    stage.emplace("compile_commit");
     auto& target = catalogs->front();
     replace_catalog_sources(target, replaced_sources, records);
     for (std::size_t index = 0; index < records.size(); ++index) {

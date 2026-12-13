@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_phase_profile.hpp"
 #include "application_internal.hpp"
 #include "application_systemc_bridge.hpp"
 #include "application_standard_library_artifact.hpp"
@@ -366,6 +367,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
     // check_project_for_object); null: none is mapped (the library's own
     // build, or no source set selects a UVM release).
     UvmLibraryRequest* uvm_library = nullptr) {
+  // FSIM_PROFILE_PHASES: one interval per stage of the check (R9 step 0).
+  std::optional<application_detail::ScopedPhaseProfile> stage;
   const auto uvm_release = selected_uvm_release(config, diagnostics);
   if (!uvm_release) {
     return std::nullopt;
@@ -560,6 +563,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
     }
   }
 
+  stage.reset();
+  stage.emplace("check_parse");
   std::vector<std::optional<ParsedSnapshot>> parsed_inputs(
       groups.size());
   std::vector<std::exception_ptr> parse_failures(groups.size());
@@ -637,6 +642,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
     worker.get();
   }
 
+  stage.reset();
+  stage.emplace("check_units");
   // The mapped UVM library (owner D2-Q9): a source's unit of one of its
   // packages duplicates it (FSIM-UVM-LIBRARY-001); a source naming one of
   // its packages (`uvm_pkg::`, IEEE 1800-2017 26.3) while the environment
@@ -1178,6 +1185,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
           unit.vhdl_compatibility_profile = vhdl_compatibility_profile();
       }
   }
+  stage.reset();
+  stage.emplace("check_validate_syntax");
   (void)validate_vhdl_profile_compatibility(
       checked.parsed, diagnostics);
   if (bootstrap_standard) {
@@ -1275,6 +1284,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   if (diagnostics.has_error()) {
     return std::nullopt;
   }
+  stage.reset();
+  stage.emplace("check_build_hir");
   checked.semantics = build_semantic_model(
       checked.parsed,
       checked.hdl_sources,
@@ -1321,6 +1332,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   if (diagnostics.has_error()) {
     return std::nullopt;
   }
+  stage.reset();
+  stage.emplace("check_link");
   const auto source_identities = compiled_source_unit_identities(
       checked, config, source_owners);
   semantic::refresh_compiled_design_metadata(checked);
@@ -1388,6 +1401,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
         binding.target ? std::optional<std::string_view> { *binding.target }
                        : std::nullopt));
   }
+  stage.reset();
+  stage.emplace("check_names");
   std::vector<semantic::DeclarationId> library_named_type_marks;
   if (!semantic::analyze_vhdl_names(checked, checked.source_units,
           diagnostics, available_primaries, instance_bindings,
@@ -1397,6 +1412,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   // The mode views and view-based interfaces (IEEE 1076-2019 6.5.2), on
   // the view names analysis stored (gate BD2 K3).
   compose_vhdl_mode_views(checked, checked.source_units);
+  stage.reset();
+  stage.emplace("check_validate_hir");
   (void)validate_vhdl_mode_view_hir(
       checked.vhdl_hir, diagnostics);
   if (diagnostics.has_error()) {
@@ -1417,6 +1434,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   vhdl_folding_deferral.reset();
   std::optional<semantic::VhdlTypingAuthority> vhdl_typing_authority;
   vhdl_typing_authority.emplace();
+  stage.reset();
+  stage.emplace("check_normalize");
   if (!semantic::normalize_compiled_design(checked)) {
     diagnostics.error(
         "FSIM-SEM-0002",
