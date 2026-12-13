@@ -3875,7 +3875,7 @@ void Interpreter::Impl::StaticKernel::capture_activation(const Member& member,
             }
         }
     }
-    state.reference = member.registers;
+    state.reference = member.registers.values();
     state.strings = member.strings;
     state.containers = member.dynamic_containers;
     state.generic_mode = member.generic_mode;

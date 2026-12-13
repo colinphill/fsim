@@ -232,6 +232,14 @@ public:
         } else if constexpr (std::is_same_v<T, Member::Frame>) {
             // No thread has run, so no automatic frame is saved.
             ok_ = false;
+        } else if constexpr (std::is_same_v<T, MemberRegisterFile>) {
+            // An unheld register file is all default values.
+            if (value.defaults()) {
+                out_.put(value.size());
+                out_.put(1U);
+            } else {
+                write(value.values());
+            }
         } else if constexpr (std::is_same_v<T, std::vector<PackedLogic4>>) {
             // Register files before the first run: mostly empty values.
             const bool empty = std::ranges::all_of(value,
@@ -350,6 +358,27 @@ public:
             return true;
         } else if constexpr (std::is_same_v<T, Member::Frame>) {
             return false;
+        } else if constexpr (std::is_same_v<T, MemberRegisterFile>) {
+            // Default registers stay counted, not held, until one is used.
+            std::uint64_t count { };
+            bool empty { };
+            if (!in_.get(count) || !in_.get(empty)
+                || (!empty && count > in_.remaining())
+                || count > (std::uint64_t { 1 } << 32U)) {
+                return false;
+            }
+            if (empty) {
+                value.assign_defaults(static_cast<std::size_t>(count));
+                return true;
+            }
+            auto& values = value.values();
+            values.resize(static_cast<std::size_t>(count));
+            for (auto& element : values) {
+                if (!in_.packed(element)) {
+                    return false;
+                }
+            }
+            return true;
         } else if constexpr (std::is_same_v<T, std::vector<PackedLogic4>>) {
             std::uint64_t count { };
             bool empty { };

@@ -895,6 +895,126 @@ private:
         bool observed { };
     };
 
+    /// A member's register file (Q-C4-7 s1): until a step of the member is
+    /// interpreted its registers are the default values the image records
+    /// as "empty", which a native run never reads; they are counted, not
+    /// held, until an element is touched (SystemVerilog rs_thru_tb: 17.8 MB
+    /// of 52,000 members' default registers).
+    class MemberRegisterFile {
+    public:
+        using value_type = PackedLogic4;
+        using iterator = std::vector<PackedLogic4>::iterator;
+        using const_iterator = std::vector<PackedLogic4>::const_iterator;
+
+        MemberRegisterFile() = default;
+        MemberRegisterFile(std::vector<PackedLogic4> values) // NOLINT(google-explicit-constructor)
+            : values_ { std::move(values) }
+        {
+        }
+        MemberRegisterFile& operator=(std::vector<PackedLogic4> values)
+        {
+            values_ = std::move(values);
+            count_ = 0U;
+            held_ = true;
+            return *this;
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept { return held_ ? values_.size() : count_; }
+        [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
+        /// Every register is the default value and none is held.
+        [[nodiscard]] bool defaults() const noexcept { return !held_; }
+        /// `count` default registers, not held.
+        void assign_defaults(const std::size_t count)
+        {
+            values_ = { };
+            count_ = count;
+            held_ = false;
+        }
+        [[nodiscard]] std::vector<PackedLogic4>& values()
+        {
+            hold();
+            return values_;
+        }
+        [[nodiscard]] const std::vector<PackedLogic4>& values() const
+        {
+            hold();
+            return values_;
+        }
+        [[nodiscard]] PackedLogic4& operator[](const std::size_t index) { return values()[index]; }
+        [[nodiscard]] const PackedLogic4& operator[](const std::size_t index) const
+        {
+            return values()[index];
+        }
+        [[nodiscard]] PackedLogic4& at(const std::size_t index) { return values().at(index); }
+        [[nodiscard]] const PackedLogic4& at(const std::size_t index) const
+        {
+            return values().at(index);
+        }
+        [[nodiscard]] PackedLogic4* data() { return values().data(); }
+        [[nodiscard]] const PackedLogic4* data() const { return values().data(); }
+        [[nodiscard]] iterator begin() { return values().begin(); }
+        [[nodiscard]] iterator end() { return values().end(); }
+        [[nodiscard]] const_iterator begin() const { return values().begin(); }
+        [[nodiscard]] const_iterator end() const { return values().end(); }
+        void resize(const std::size_t count) { values().resize(count); }
+        void resize(const std::size_t count, const PackedLogic4& value)
+        {
+            values().resize(count, value);
+        }
+        void assign(const std::size_t count, const PackedLogic4& value)
+        {
+            values_.assign(count, value);
+            count_ = 0U;
+            held_ = true;
+        }
+        template <typename Iterator>
+        void assign(Iterator first, Iterator last)
+        {
+            values_.assign(first, last);
+            count_ = 0U;
+            held_ = true;
+        }
+        void push_back(const PackedLogic4& value) { values().push_back(value); }
+        void reserve(const std::size_t count) { values().reserve(count); }
+        template <typename... Args>
+        iterator insert(Args&&... args)
+        {
+            return values().insert(std::forward<Args>(args)...);
+        }
+        void clear() noexcept
+        {
+            values_.clear();
+            count_ = 0U;
+            held_ = true;
+        }
+        [[nodiscard]] friend bool operator==(
+            const MemberRegisterFile& left, const MemberRegisterFile& right)
+        {
+            if (left.defaults() && right.defaults()) {
+                return left.size() == right.size();
+            }
+            return left.values() == right.values();
+        }
+        // A saved run state holds the registers as the vector they stand for.
+        [[nodiscard]] friend auto archive_fields(MemberRegisterFile& file)
+        {
+            return std::tie(file.values());
+        }
+
+    private:
+        void hold() const
+        {
+            if (!held_) {
+                values_.assign(count_, PackedLogic4 { });
+                count_ = 0U;
+                held_ = true;
+            }
+        }
+        mutable std::vector<PackedLogic4> values_;
+        mutable std::size_t count_ { };
+        mutable bool held_ { true };
+    };
+
     struct Member {
         ProcessId process { };
         StaticKernelMemberKind kind { };
@@ -1149,7 +1269,7 @@ private:
             operations_.assign(operations_shared->begin(), operations_shared->end());
             operations_shared.reset();
         }
-        std::vector<PackedLogic4> registers;
+        MemberRegisterFile registers;
         /// Register value kinds (VHDL delta mode; empty means Logic4).
         support::RareVector<ValueKind> register_kinds;
         support::RareVector<std::uint32_t> container_registers;
