@@ -62,6 +62,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #endif
 
+#include <thread>
 #include <algorithm>
 #include <exception>
 #include <stdexcept>
@@ -491,12 +492,14 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
     }
     if ((built.cone_fusion || built.kernel_access.admit) && kernel) {
         // An ahead-of-time build plans and builds the kernel on the --jobs
-        // threads; a simulation that plans its own kernel does so serially.
+        // threads; a simulation that plans its own kernel uses the
+        // machine's (Q-C4-4 (a), owner 12-12: the plan and member build
+        // stages run in parallel on a first run as they do ahead of time).
 #if defined(FSIM_HAS_LLVM)
         const support::ParallelJobsScope jobs {
             compiler::StaticKernelAheadOfTimeScope::active()
                 ? compiler::StaticKernelAheadOfTimeScope::jobs()
-                : 1U };
+                : std::min(4U, std::max(1U, std::thread::hardware_concurrency())) };
 #endif
         auto plan = [&] {
             const application_detail::ScopedPhaseProfile planning {
