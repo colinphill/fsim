@@ -87,7 +87,13 @@ namespace {
 
         constexpr std::size_t path_size = 1024U * 1024U;
         constexpr std::uint32_t path_count = 96U;
-        constexpr std::size_t path_binding_offset = 21U;
+        // The inline path table (the records' path binding, a u64-length
+        // string) starts with its own magic; the records before it are a
+        // sparse aggregate whose layout this test does not restate.
+        const auto path_binding_offset
+            = base_state->find(app::hierarchy_path_codec::kMagic);
+        assert(path_binding_offset != std::string::npos
+            && path_binding_offset >= 8U);
         const auto append_u32 = [](std::string& bytes,
                                     const std::uint32_t value) {
             for (unsigned shift = 0U; shift < 32U; shift += 8U) {
@@ -124,7 +130,8 @@ namespace {
             std::uint64_t old_path_binding_size { };
             for (unsigned index = 0U; index < 8U; ++index) {
                 old_path_binding_size |= static_cast<std::uint64_t>(
-                    static_cast<unsigned char>((*base_state)[13U + index]))
+                    static_cast<unsigned char>(
+                        (*base_state)[path_binding_offset - 8U + index]))
                     << (8U * index);
             }
             assert(old_path_binding_size <= base_state->size()
@@ -141,7 +148,7 @@ namespace {
                 base_state->size() - suffix_offset);
         }
         for (unsigned index = 0U; index < 8U; ++index) {
-            state[13U + index] = static_cast<char>(
+            state[path_binding_offset - 8U + index] = static_cast<char>(
                 (static_cast<std::uint64_t>(new_path_binding_size)
                     >> (8U * index))
                 & 0xffU);
@@ -1367,13 +1374,21 @@ SC_FSIM_EXPORT_AS(IncrementalTop, "first");
         wrong_external_diagnostics));
 
     auto invalid_reference_state = *external_state;
+    // The records are a sparse aggregate (field mask after magic and
+    // schema): the external path mode, the binding (the table digest, a
+    // u64-length string) and the top path reference (field 2) are present.
+    assert((static_cast<unsigned char>(invalid_reference_state[12U]) & 0x07U)
+        == 0x07U);
+    const auto binding_offset
+        = invalid_reference_state.find(canonical_paths.payload->digest);
+    assert(binding_offset != std::string::npos && binding_offset >= 8U);
     std::uint64_t binding_size { };
     for (unsigned index = 0U; index < 8U; ++index) {
-        binding_size |= static_cast<std::uint64_t>(
-            static_cast<unsigned char>(invalid_reference_state[13U + index]))
+        binding_size |= static_cast<std::uint64_t>(static_cast<unsigned char>(
+                            invalid_reference_state[binding_offset - 8U + index]))
             << (8U * index);
     }
-    const auto top_offset = 21U + static_cast<std::size_t>(binding_size);
+    const auto top_offset = binding_offset + static_cast<std::size_t>(binding_size);
     assert(top_offset + 4U <= invalid_reference_state.size());
     invalid_reference_state.replace(top_offset, 4U, 4U,
         static_cast<char>(0xfeU));
@@ -1383,7 +1398,8 @@ SC_FSIM_EXPORT_AS(IncrementalTop, "first");
         invalid_reference_diagnostics));
     auto wrong_digest_state = *external_state;
     assert(binding_size == canonical_paths.payload->digest.size());
-    wrong_digest_state[21U] = wrong_digest_state[21U] == '0' ? '1' : '0';
+    wrong_digest_state[binding_offset]
+        = wrong_digest_state[binding_offset] == '0' ? '1' : '0';
     diagnostic::Engine wrong_digest_diagnostics;
     assert(!app::deserialize_design_ir_state(wrong_digest_state,
         "wrong-digest-design-ir", canonical_paths.payload->paths,
@@ -1475,16 +1491,30 @@ SC_FSIM_EXPORT_AS(IncrementalTop, "first");
     auto empty_top_state = app::serialize_design_ir_state(
         empty_top_design, empty_top_diagnostics);
     assert(empty_top_state && !empty_top_diagnostics.has_error());
+    // Sparse records: the inline path mode (0) and the unset top (field 2)
+    // are left out; the binding (the inline table, found by its magic)
+    // follows the mask.
+    assert((static_cast<unsigned char>((*empty_top_state)[12U]) & 0x07U)
+        == 0x02U);
+    const auto inline_binding_offset
+        = empty_top_state->find(app::hierarchy_path_codec::kMagic);
+    assert(inline_binding_offset != std::string::npos
+        && inline_binding_offset >= 8U);
     std::uint64_t inline_binding_size { };
     for (unsigned index = 0U; index < 8U; ++index) {
         inline_binding_size |= static_cast<std::uint64_t>(
-            static_cast<unsigned char>((*empty_top_state)[13U + index]))
+            static_cast<unsigned char>(
+                (*empty_top_state)[inline_binding_offset - 8U + index]))
             << (8U * index);
     }
-    const auto empty_top_offset
-        = 21U + static_cast<std::size_t>(inline_binding_size);
-    assert(empty_top_offset + 4U <= empty_top_state->size());
-    empty_top_state->replace(empty_top_offset, 4U, 4U, '\0');
+    const auto empty_top_offset = inline_binding_offset
+        + static_cast<std::size_t>(inline_binding_size);
+    assert(empty_top_offset <= empty_top_state->size());
+    // A top naming path 0, the empty path: present in the mask, then its
+    // reference after the binding.
+    (*empty_top_state)[12U] = static_cast<char>(
+        static_cast<unsigned char>((*empty_top_state)[12U]) | 0x04U);
+    empty_top_state->insert(empty_top_offset, 4U, '\0');
     assert(!app::deserialize_design_ir_state(*empty_top_state,
         "empty-top-design-ir", empty_top_diagnostics));
     empty_top_design.mutable_top() = empty_top_id;

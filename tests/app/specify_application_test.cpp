@@ -6,7 +6,9 @@
 #include "fsim/app/artifact_schema.hpp"
 #include "fsim/app/design_artifact.hpp"
 #include "fsim/runtime/vcd_writer.hpp"
+#include "fsim/elaboration/elaborator.hpp"
 
+#include <boost/pfr/core.hpp>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -98,14 +100,20 @@ std::size_t runtime_roots_count_offset(const std::string_view bytes)
         bytes, offset, sizeof(std::uint32_t));
     assert(schema == fsim::app::kRuntimeStateSchema);
     // Standalone runtime state embeds a canonical path table, followed by a
-    // vector of 32-bit path references. The DTO then begins with its top
-    // placeholder string and roots vector.
+    // vector of 32-bit path references. The DTO is a sparse aggregate: its
+    // field mask, without the empty top path placeholder (field 0), then
+    // the roots vector (field 1).
     const auto path_mode = read_little_endian(
         bytes, offset, sizeof(std::uint8_t));
     assert(path_mode == 0U);
     skip_table_string(bytes, offset); // Inline path table.
     skip_length_framed_bytes(bytes, offset, sizeof(std::uint32_t));
-    skip_table_string(bytes, offset); // Top path placeholder.
+    constexpr std::size_t state_mask_bytes = (boost::pfr::tuple_size_v<
+        fsim::elaboration::ElaboratedDesignState> + 7U) / 8U;
+    const auto first_mask_byte = read_little_endian(
+        bytes, offset, sizeof(std::uint8_t));
+    assert((first_mask_byte & 1U) == 0U && (first_mask_byte & 2U) != 0U);
+    offset += state_mask_bytes - 1U;
     const auto roots_count_offset = offset;
     const auto roots_count = read_little_endian(
         bytes, offset, sizeof(std::uint64_t));

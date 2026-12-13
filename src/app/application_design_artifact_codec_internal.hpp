@@ -1859,6 +1859,56 @@ namespace codec_detail {
         { T::from_index(index) } -> std::same_as<T>;
     };
 
+    // Sparse aggregates: an aggregate of four or more fields is written as
+    // a mask of which fields differ from a default-constructed value, then
+    // those fields only (analysis plan step A, 12-13: an object spent most of
+    // its bytes and decode time on empty names, vectors and strings).
+    template <typename Value>
+    concept SparseAggregate = std::is_aggregate_v<Value>
+        && std::is_default_constructible_v<Value>
+        && boost::pfr::tuple_size_v<Value> >= 4U;
+
+    template <typename Value>
+    [[nodiscard]] const Value& sparse_defaults()
+    {
+        static const Value defaults {};
+        return defaults;
+    }
+
+    // Whether a field equals its default, for the kinds that can be skipped
+    // (a nested aggregate is always written; its own mask skips its fields).
+    template <typename Field>
+    [[nodiscard]] bool sparse_default(const Field& field, const Field& base) noexcept
+    {
+        if constexpr (std::is_floating_point_v<Field>) {
+            if constexpr (sizeof(Field) == sizeof(std::uint64_t)) {
+                return std::bit_cast<std::uint64_t>(field)
+                    == std::bit_cast<std::uint64_t>(base);
+            } else if constexpr (sizeof(Field) == sizeof(std::uint32_t)) {
+                return std::bit_cast<std::uint32_t>(field)
+                    == std::bit_cast<std::uint32_t>(base);
+            } else {
+                return false;
+            }
+        } else if constexpr (std::is_integral_v<Field> || std::is_enum_v<Field>) {
+            return field == base;
+        } else if constexpr (DenseId<Field>) {
+            return field.value() == base.value();
+        } else if constexpr (std::same_as<Field, std::string>) {
+            return field.empty() && base.empty();
+        } else if constexpr (IsVector<Field>::value) {
+            if constexpr (requires { field.empty(); }) {
+                return field.empty() && base.empty();
+            } else {
+                return false;
+            }
+        } else if constexpr (IsOptional<Field>::value || IsSharedPtr<Field>::value) {
+            return !field && !base;
+        } else {
+            return false;
+        }
+    }
+
     template <typename T>
     concept StorageWrapper = requires(T value) {
         value.storage;
@@ -2518,6 +2568,27 @@ namespace codec_detail {
                 std::apply(
                     [&](const auto&... fields) { (write(fields), ...); },
                     archive_fields(value));
+            } else if constexpr (SparseAggregate<Value>) {
+                constexpr std::size_t count = boost::pfr::tuple_size_v<Value>;
+                const auto& base = sparse_defaults<Value>();
+                std::array<std::uint8_t, (count + 7U) / 8U> mask { };
+                [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+                    ((sparse_default(boost::pfr::get<Index>(value),
+                          boost::pfr::get<Index>(base))
+                         ? void()
+                         : void(mask[Index / 8U] |= static_cast<std::uint8_t>(
+                               1U << (Index % 8U)))),
+                        ...);
+                }(std::make_index_sequence<count> { });
+                for (const auto byte_of_mask : mask) {
+                    write(byte_of_mask);
+                }
+                [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+                    ((((mask[Index / 8U] >> (Index % 8U)) & 1U) != 0U
+                         ? write(boost::pfr::get<Index>(value))
+                         : void()),
+                        ...);
+                }(std::make_index_sequence<count> { });
             } else if constexpr (std::is_aggregate_v<Value>) {
                 boost::pfr::for_each_field(
                     value, [&](const auto& field) { write(field); });
@@ -3419,8 +3490,40 @@ namespace codec_detail {
                     return ok;
                 } else if constexpr (std::is_aggregate_v<Value>) {
                     bool ok = true;
-                    boost::pfr::for_each_field(
-                        value, [&](auto& field) { ok = ok && read(field); });
+                    if constexpr (SparseAggregate<Value>) {
+                        constexpr std::size_t count = boost::pfr::tuple_size_v<Value>;
+                        std::array<std::uint8_t, (count + 7U) / 8U> mask { };
+                        for (auto& byte_of_mask : mask) {
+                            ok = ok && read(byte_of_mask);
+                        }
+                        if (ok && count % 8U != 0U
+                            && (mask.back() >> (count % 8U)) != 0U) {
+                            return fail("design state contains an invalid field mask");
+                        }
+                        const auto& base = sparse_defaults<Value>();
+                        [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+                            ((ok = ok
+                                  && ([&](auto& field, const auto& fallback) {
+                                         if (((mask[Index / 8U] >> (Index % 8U)) & 1U) != 0U) {
+                                             return read(field);
+                                         }
+                                         if (!sparse_default(field, fallback)) {
+                                             if constexpr (std::is_copy_assignable_v<
+                                                               std::remove_cvref_t<decltype(field)>>) {
+                                                 field = fallback;
+                                             } else {
+                                                 return fail("design state omits a field it must write");
+                                             }
+                                         }
+                                         return true;
+                                     })(boost::pfr::get<Index>(value),
+                                         boost::pfr::get<Index>(base))),
+                                ...);
+                        }(std::make_index_sequence<count> { });
+                    } else {
+                        boost::pfr::for_each_field(
+                            value, [&](auto& field) { ok = ok && read(field); });
+                    }
                     if constexpr (std::same_as<
                                       Value, runtime::simir::Process>) {
                         if (ok && runtime_process_layout_sharing_) {

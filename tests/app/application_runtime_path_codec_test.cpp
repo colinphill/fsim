@@ -7,6 +7,8 @@
 #include "fsim/app/design_artifact.hpp"
 #include "fsim/support/sha256.hpp"
 
+#include <boost/pfr/core.hpp>
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -827,18 +829,23 @@ void test_required_empty_and_bad_reference_rejections()
     assert(first_reference + 4U <= valid->size());
     const auto path_count = static_cast<std::size_t>(read_u64(
         *valid, kBindingBytesOffset + binding_size));
-    // The cleared top path is a new string-table entry: reference 0, then
-    // its length.
+    // The state is a sparse aggregate: its field mask comes first, and the
+    // cleared top path (field 0, an empty placeholder) is left out.
     const auto state_offset = first_reference + path_count * 4U;
-    assert(state_offset + 16U <= valid->size());
-    assert(read_u64(*valid, state_offset) == 0U);
-    assert(read_u64(*valid, state_offset + 8U) == 0U);
+    constexpr std::size_t kStateMaskBytes
+        = (boost::pfr::tuple_size_v<ElaboratedDesignState> + 7U) / 8U;
+    assert(state_offset + kStateMaskBytes <= valid->size());
+    assert((static_cast<unsigned char>((*valid)[state_offset]) & 1U) == 0U);
 
-    auto nonempty_placeholder = valid->substr(0U, state_offset + 8U);
-    nonempty_placeholder.resize(state_offset + 17U);
-    write_u64(nonempty_placeholder, state_offset + 8U, 1U);
-    nonempty_placeholder[state_offset + 16U] = 'x';
-    nonempty_placeholder.append(valid->substr(state_offset + 16U));
+    // A placeholder that is present and not empty: the top path written as
+    // a reference to string-table entry 0 (the path binding), which keeps
+    // the numbering of every later entry.
+    auto nonempty_placeholder = valid->substr(0U, state_offset + kStateMaskBytes);
+    nonempty_placeholder[state_offset] = static_cast<char>(
+        static_cast<unsigned char>(nonempty_placeholder[state_offset]) | 1U);
+    nonempty_placeholder.resize(state_offset + kStateMaskBytes + 8U);
+    write_u64(nonempty_placeholder, state_offset + kStateMaskBytes, 1U);
+    nonempty_placeholder.append(valid->substr(state_offset + kStateMaskBytes));
     assert(!codec::deserialize_runtime_path_state(
         nonempty_placeholder, "runtime-nonempty-placeholder", nullptr,
         diagnostics));

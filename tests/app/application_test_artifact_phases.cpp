@@ -39,14 +39,14 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 152);
-    static_assert(app::kSemanticStateSchema == 9);
-    static_assert(app::kDesignIrStateSchema == 30);
-    static_assert(app::kCompiledHirBundleSchema == 15);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 56);
-    static_assert(app::kSystemVerilogCoverageStateSchema == 10);
-    static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 41);
+    static_assert(app::kRuntimeStateSchema == 153);
+    static_assert(app::kSemanticStateSchema == 10);
+    static_assert(app::kDesignIrStateSchema == 31);
+    static_assert(app::kCompiledHirBundleSchema == 16);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 57);
+    static_assert(app::kSystemVerilogCoverageStateSchema == 11);
+    static_assert(app::kSystemVerilogUvmStateSchema == 4);
+    static_assert(app::kVhdlHirStateSchema == 42);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -459,9 +459,9 @@ end architecture;
             return diagnostic.code == "FSIM-ART-0001"
                 && diagnostic.message
                 == "unsupported .fsimobj identity: found format 12, "
-                   "portable-unit schema 16, and compiled-HIR schema 15; "
+                   "portable-unit schema 16, and compiled-HIR schema 16; "
                    "required format 11, portable-unit schema 16, and "
-                   "compiled-HIR schema 15; regenerate .fsimobj with this "
+                   "compiled-HIR schema 16; regenerate .fsimobj with this "
                    "fsim build";
         }));
     output.str({ });
@@ -592,7 +592,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 29; required schema 30")
+                       "found schema 30; required schema 31")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -607,7 +607,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 30")
+                       "found schema 3; required schema 31")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -1488,7 +1488,7 @@ end architecture;
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message
                 == "unsupported design state FSIMUVM1 identity: found "
-                   "schema 4; required schema 3; regenerate .fsimdesign "
+                   "schema 5; required schema 4; regenerate .fsimdesign "
                    "with this fsim build";
         }));
     auto v2_uvm = *uvm_bytes;

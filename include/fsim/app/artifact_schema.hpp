@@ -9,16 +9,16 @@
 
 namespace fsim::app {
 
-inline constexpr std::uint32_t kRuntimeStateSchema = 152;
+inline constexpr std::uint32_t kRuntimeStateSchema = 153;
 /// The specializations' VPI tables payload (Q-C4-7 s2a).
-inline constexpr std::uint32_t kVpiTablesStateSchema = 1;
-inline constexpr std::uint32_t kSemanticStateSchema = 9;
-inline constexpr std::uint32_t kDesignIrStateSchema = 30;
-inline constexpr std::uint32_t kCompiledHirBundleSchema = 15;
-inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 56;
-inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 10;
-inline constexpr std::uint32_t kSystemVerilogUvmStateSchema = 3;
-inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 10;
-inline constexpr std::uint32_t kVhdlHirStateSchema = 41;
+inline constexpr std::uint32_t kVpiTablesStateSchema = 2;
+inline constexpr std::uint32_t kSemanticStateSchema = 10;
+inline constexpr std::uint32_t kDesignIrStateSchema = 31;
+inline constexpr std::uint32_t kCompiledHirBundleSchema = 16;
+inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 57;
+inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 11;
+inline constexpr std::uint32_t kSystemVerilogUvmStateSchema = 4;
+inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 11;
+inline constexpr std::uint32_t kVhdlHirStateSchema = 42;
 
 } // namespace fsim::app

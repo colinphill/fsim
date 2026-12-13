@@ -14,6 +14,7 @@
 #include "fsim/semantic/compiled_design_normalization.hpp"
 
 #include "../../src/app/application_internal.hpp"
+#include "../../src/app/application_design_artifact_codec_internal.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -54,15 +55,22 @@ void append_u64(std::string& bytes, const std::uint64_t value)
 }
 
 template <typename Record>
+// `state_fields`: the field count of the state aggregate, which the codec
+// writes as a sparse aggregate (a field mask first; only the first field,
+// the oversized vector, present); 0 for a bundle's hand-written layout.
 std::string oversized_first_vector_state(
     const std::string_view magic,
     const std::uint32_t schema,
-    const std::size_t preceding_strings = 0U)
+    const std::size_t preceding_strings = 0U,
+    const std::size_t state_fields = 0U)
 {
     std::string bytes { magic };
     append_u32(bytes, schema);
     for (std::size_t index = 0; index < preceding_strings; ++index) {
         append_u64(bytes, 0U);
+    }
+    for (std::size_t index = 0; index < (state_fields + 7U) / 8U; ++index) {
+        bytes.push_back(index == 0U ? '\x01' : '\0');
     }
     const auto count = static_cast<std::uint64_t>(
         fsim::app::kCompiledHirDecodeBudgetBytes
@@ -2538,20 +2546,24 @@ endmodule
     fsim::diagnostic::Engine semantic_budget_diagnostics;
     assert(!fsim::app::deserialize_semantic_state(
         oversized_first_vector_state<fsim::semantic::SourceFile>(
-            "FSIMSEM1", fsim::app::kSemanticStateSchema),
+            "FSIMSEM1", fsim::app::kSemanticStateSchema, 0U,
+            boost::pfr::tuple_size_v<fsim::semantic::ModelRecords>),
         "semantic-budget", semantic_budget_diagnostics));
     assert(has_decode_budget_diagnostic(semantic_budget_diagnostics));
     fsim::diagnostic::Engine systemverilog_budget_diagnostics;
     assert(!fsim::app::deserialize_systemverilog_constraint_hir_state(
         oversized_first_vector_state<fsim::semantic::sv::Unit>(
-            "FSIMSVCH", fsim::app::kSystemVerilogConstraintHirStateSchema),
+            "FSIMSVCH", fsim::app::kSystemVerilogConstraintHirStateSchema, 0U,
+            boost::pfr::tuple_size_v<
+                fsim::app::codec_detail::SystemVerilogConstraintHirState>),
         "systemverilog-budget", empty_semantics,
         systemverilog_budget_diagnostics));
     assert(has_decode_budget_diagnostic(systemverilog_budget_diagnostics));
     fsim::diagnostic::Engine vhdl_budget_diagnostics;
     assert(!fsim::app::deserialize_vhdl_hir_state(
         oversized_first_vector_state<fsim::semantic::vhdl::Unit>(
-            "FSIMVHIR", fsim::app::kVhdlHirStateSchema),
+            "FSIMVHIR", fsim::app::kVhdlHirStateSchema, 0U,
+            boost::pfr::tuple_size_v<fsim::app::codec_detail::VhdlHirState>),
         "vhdl-budget", empty_semantics, vhdl_budget_diagnostics));
     assert(has_decode_budget_diagnostic(vhdl_budget_diagnostics));
     fsim::diagnostic::Engine bundle_budget_diagnostics;
