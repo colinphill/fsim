@@ -534,7 +534,7 @@ public:
 
     [[nodiscard]] std::uint32_t next_random() override
     {
-        return Impl::next_random(process_);
+        return impl_.next_random(process_);
     }
     void warn(const std::string_view message) override
     {

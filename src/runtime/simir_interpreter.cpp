@@ -2612,10 +2612,10 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             ? Process::full_static_trigger_mask
             : 0U;
         compact.waiting_on_static = !initialize;
-        compact.random_state = static_process_random_state(id);
         compact.program_storage = std::make_unique<ProcessProgramStorage>(
             std::move(program_storage));
         processes.push_compact(std::move(compact));
+        processes.random_state(id) = static_process_random_state(id);
     } else {
         Impl::ProcessState state;
         state.generation = process_generation;
@@ -2626,7 +2626,6 @@ ProcessId Interpreter::Impl::add_process_program_impl(
                   [](const Operation& operation) {
                       return operation_holds<CallableFramePush>(operation);
                   });
-        state.cold().random_state = static_process_random_state(id);
         state.cold().design_process = id;
         state.execution_phase = execution_phase;
         state.static_trigger_mask = initialize
@@ -2639,6 +2638,7 @@ ProcessId Interpreter::Impl::add_process_program_impl(
         state.cold().local_program_storage
             = std::move(program_storage);
         processes.push_back(std::move(state));
+        processes.random_state(id) = static_process_random_state(id);
     }
     static_fanout_dirty = true;
     // A member of the running static kernel is woken by the kernel: it has
@@ -5295,11 +5295,11 @@ ProcessId Interpreter::add_foreign_driver_owner(const ProcessId model)
     owner.id = id;
     owner.cold().inherit_driver_owner_program(source.cold(), model, id);
     owner.cold().design_process = source.cold().design_process;
-    owner.cold().random_state = impl.static_process_random_state(id);
     owner.execution_phase = source.execution_phase;
     owner.static_trigger_mask = 0U;
     owner.status = ProcessStatus::waiting;
     impl.processes.push_back(std::move(owner));
+    impl.processes.random_state(id) = impl.static_process_random_state(id);
     impl.static_kernel_adopt_fork_child(model, id);
     // A reset's twin makes the same owner with the same id
     // (replay_foreign_structure_onto; IEEE 1076-2019 20.9).

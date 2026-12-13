@@ -677,7 +677,6 @@ process.cold	design_process	Cfg	program binding from the artifact
 process.cold	deferred_executor	Cfg	program binding from the artifact
 process.cold	current_source	Cfg	program binding from the artifact
 process.cold	current_scope	Cfg	program binding from the artifact
-process.cold	random_state	P	process cold state
 process.cold	vital_state	P+ids	see the process.* rows
 process.cold	dynamic_wait_state	P+ids	see the process.* rows
 process.cold	callable_frames	P+ids	see the process.* rows

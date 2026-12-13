@@ -332,9 +332,15 @@ void Interpreter::Impl::ProcessTable::push_back(ProcessState&& process)
             4U, slots_.capacity() * 2U);
         slots_.reserve(next_capacity);
     }
-    stable_full_.push_back(std::move(process));
-    slots_.push_back(
-        Slot { SlotKind::full, scheduling_domain, full_index });
+    random_states_.push_back(0U);
+    try {
+        stable_full_.push_back(std::move(process));
+        slots_.push_back(
+            Slot { SlotKind::full, scheduling_domain, full_index });
+    } catch (...) {
+        random_states_.pop_back();
+        throw;
+    }
 }
 
 void Interpreter::Impl::ProcessTable::push_compact(
@@ -353,12 +359,19 @@ void Interpreter::Impl::ProcessTable::push_compact(
         slots_.reserve(next_capacity);
     }
     const auto compact_index = compact_constants_.size();
-    compact_constants_.push_back(std::move(process));
+    random_states_.push_back(0U);
+    try {
+        compact_constants_.push_back(std::move(process));
+    } catch (...) {
+        random_states_.pop_back();
+        throw;
+    }
     try {
         slots_.push_back(Slot {
             SlotKind::compact_constant, scheduling_domain, compact_index });
     } catch (...) {
         compact_constants_.pop_back();
+        random_states_.pop_back();
         throw;
     }
     ++active_compact_constants_;
@@ -418,7 +431,6 @@ Interpreter::Impl::ProcessTable::promote(const std::size_t id)
     promoted.killed = compact.killed;
     promoted.suspended_status = compact.suspended_status;
     promoted.cold().design_process = compact.id;
-    promoted.cold().random_state = compact.random_state;
     promoted.cold().current_source = compact.current_source;
     promoted.cold().current_scope = compact.current_scope;
     promoted.cold().track_interpreter_operations
@@ -3224,7 +3236,7 @@ void Interpreter::Impl::apply_time_format(const PackedLogic4& units_value,
 [[nodiscard]] std::uint32_t Interpreter::Impl::next_random(
     Interpreter::Impl::ProcessState& process) noexcept
 {
-    return next_random(process.cold().random_state);
+    return next_random(processes.random_state(process.id));
 }
 
 [[nodiscard]] std::uint32_t Interpreter::Impl::next_random(
@@ -3265,7 +3277,7 @@ Interpreter::Impl::known_random_bound(const PackedLogic4& value)
     const std::optional<PackedLogic4>& maximum,
     const std::optional<PackedLogic4>& minimum)
 {
-    return random_value(get_process(process_id).cold().random_state, kind,
+    return random_value(processes.random_state(process_id), kind,
         maximum, minimum);
 }
 

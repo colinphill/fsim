@@ -1130,7 +1130,7 @@ std::uint64_t* const* Interpreter::Impl::StaticKernel::build_random_state_table(
     random_live_thread_.assign(members_.size(), no_slot);
     for (std::size_t member = 0U; member < members_.size(); ++member) {
         random_states_[member]
-            = &impl_.get_process(members_[member].process).cold().random_state;
+            = &impl_.processes.random_state(members_[member].process);
     }
     return random_states_.data();
 }
@@ -1216,7 +1216,7 @@ std::uint64_t& Interpreter::Impl::StaticKernel::record_random_state(
     const auto& thread = threads_[record.thread];
     // A root thread draws from its process's stream (next_member_random).
     return thread.parent == no_slot
-        ? impl_.get_process(id).cold().random_state
+        ? impl_.processes.random_state(id)
         : thread_random_state(record.thread);
 }
 
@@ -6034,7 +6034,7 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     std::uint64_t child_stream = waiting_child ? threads_[waiting].random_state : 0U;
     random_states_[record.callee_member] = waiting_child ? &child_stream
         : waiting != no_slot
-        ? &impl_.get_process(members_[threads_[waiting].member].process).cold().random_state
+        ? &impl_.processes.random_state(members_[threads_[waiting].member].process)
         : outer_random;
     load_activation(callee, record.state);
     callee.process = record.process;

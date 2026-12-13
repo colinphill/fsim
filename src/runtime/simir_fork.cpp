@@ -722,7 +722,7 @@ void Interpreter::Impl::complete_process(
     if (const auto* get = fsim::runtime::simir::operation_get_if<ProcessGetRandState>(
             &operation)) {
         auto& target = process_from_handle(process, get->source);
-        const auto state = encode_random_state(target.cold().random_state);
+        const auto state = encode_random_state(processes.random_state(target.id));
         if (process.executor) {
             process.executor->write_string_register(get->destination, state);
         } else {
@@ -742,7 +742,7 @@ void Interpreter::Impl::complete_process(
             process.pc = instruction;
             fail(process, "process random-state token is malformed");
         }
-        target.cold().random_state = *state;
+        processes.random_state(target.id) = *state;
         process.status = ProcessStatus::running;
         return true;
     }
@@ -757,7 +757,7 @@ void Interpreter::Impl::complete_process(
             process.pc = instruction;
             fail(process, "process srandom seed must be a known 32-bit value");
         }
-        target.cold().random_state = static_cast<std::uint32_t>(word.aval);
+        processes.random_state(target.id) = static_cast<std::uint32_t>(word.aval);
         process.status = ProcessStatus::running;
         return true;
     }
@@ -972,7 +972,7 @@ void Interpreter::Impl::spawn_fork(
         }
         // A new dynamic thread's generator is seeded with the next value of
         // its parent's (IEEE 1800-2023 18.14.1, hierarchical seeding).
-        child.cold().random_state = next_random(get_process(parent_id));
+        const auto child_random_state = next_random(get_process(parent_id));
         child.cold().fork_parent = parent_id;
         child.cold().fork_site = instruction;
         child.cold().fork_depth = parent.cold().dynamic_call_stack.size();
@@ -986,6 +986,7 @@ void Interpreter::Impl::spawn_fork(
             const bool sensitive
                 = !child.program().static_sensitivity().empty();
             processes.push_back(std::move(child));
+            processes.random_state(child_id) = child_random_state;
             static_kernel_adopt_fork_child(parent_id, child_id);
             static_fanout_dirty = static_fanout_dirty || sensitive;
             register_static_sensitivity_cohort(child_id);

@@ -528,7 +528,7 @@ struct Interpreter::Impl::ProcessRandomizeStorage final : RandomizeStorage {
     }
     [[nodiscard]] std::uint32_t next_random() override
     {
-        return Impl::next_random(state);
+        return owner.next_random(state);
     }
     [[nodiscard]] std::string scope() override
     {

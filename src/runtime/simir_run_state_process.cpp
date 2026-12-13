@@ -308,9 +308,12 @@ void owned_io(RunStateArchive& ar, std::unique_ptr<T>& pointer, Visit&& visit)
     }
 }
 
-void cold_io(RunStateArchive& ar, Impl::ProcessColdState& cold, Tables& tables)
+void cold_io(RunStateArchive& ar, Impl::ProcessColdState& cold, std::uint64_t& random_state,
+    Tables& tables)
 {
-    FSIM_RS_IO("process.cold", random_state, ar, cold);
+    // The process's random state, which the process table holds for every
+    // slot kind (Q-C4-7 s1), saved where the cold state's was.
+    ar.io(random_state);
     FSIM_RS_CUSTOM("process.cold", vital_state);
     owned_io(ar, cold.vital_state,
         [&](Impl::ProcessVitalState& vital) { vital_io(ar, vital); });
@@ -419,7 +422,8 @@ void cold_io(RunStateArchive& ar, Impl::ProcessColdState& cold, Tables& tables)
     FSIM_RS_IO("process.cold", container_binding_base, ar, cold);
 }
 
-void state_io(RunStateArchive& ar, ProcessState& state, Tables& tables)
+void state_io(RunStateArchive& ar, ProcessState& state, std::uint64_t& random_state,
+    Tables& tables)
 {
     FSIM_RS_IO("process.state", id, ar, state);
     FSIM_RS_IO("process.state", pc, ar, state);
@@ -465,7 +469,7 @@ void state_io(RunStateArchive& ar, ProcessState& state, Tables& tables)
         }
     }
     FSIM_RS_CUSTOM("process.state", cold_state);
-    cold_io(ar, state.cold(), tables);
+    cold_io(ar, state.cold(), random_state, tables);
 }
 
 [[nodiscard]] std::optional<ProcessId> owner_model(const ProcessState& state)
@@ -598,9 +602,10 @@ void chunk_io(RunStateArchive& ar, Impl& impl, Tables& tables,
             if (state == nullptr) {
                 state = &impl.processes.promote_state(id);
             }
-            state_io(ar, *state, tables);
+            state_io(ar, *state, impl.processes.random_state(id), tables);
         } else {
-            state_io(ar, *impl.processes.full_state_if_present(id), tables);
+            state_io(ar, *impl.processes.full_state_if_present(id),
+                impl.processes.random_state(id), tables);
         }
     }
 }

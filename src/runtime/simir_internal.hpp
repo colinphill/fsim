@@ -655,7 +655,6 @@ struct Interpreter::Impl : SchedulerBatchTask {
         support::RareOptional<ProcessDeferredExecutor> deferred_executor;
         SourceLocation current_source;
         std::string current_scope;
-        std::uint64_t random_state { };
         // Most processes never execute VITAL operations. Keep their timing
         // and delay maps outside the ordinary per-instance state.
         std::unique_ptr<ProcessVitalState> vital_state;
@@ -866,7 +865,6 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::uint64_t profile_total_nanoseconds { };
         SourceLocation current_source;
         std::string current_scope;
-        std::uint64_t random_state { };
         std::unique_ptr<ProcessProgramStorage> program_storage;
         std::unique_ptr<ProcessStartupWriteBank> startup_write_bank;
         SignalId signal { };
@@ -969,6 +967,15 @@ struct Interpreter::Impl : SchedulerBatchTask {
         [[nodiscard]] bool frozen() const noexcept { return frozen_; }
         void push_back(ProcessState&& process);
         void push_compact(ConstantDriverStartupEntry&& process);
+        /// A process's random number generator state (IEEE 1800-2023
+        /// 18.14): one address-stable value per process, whatever its slot
+        /// kind, so the static kernel and the run state read it without
+        /// promoting a compact process (Q-C4-7 s1).
+        [[nodiscard]] std::uint64_t& random_state(ProcessId id) { return random_states_.at(id); }
+        [[nodiscard]] std::uint64_t random_state(ProcessId id) const
+        {
+            return random_states_.at(id);
+        }
         void freeze_initial_storage();
         [[nodiscard]] ProcessState& operator[](std::size_t index);
         [[nodiscard]] const ProcessState& operator[](std::size_t index) const;
@@ -1045,6 +1052,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
         // corresponding process. The slot switches to full storage and the
         // descriptor becomes a small tombstone until Interpreter teardown.
         std::deque<ConstantDriverStartupEntry> compact_constants_;
+        // random_state(id): a deque, so a reference stays valid as processes
+        // join the table.
+        std::deque<std::uint64_t> random_states_;
         std::size_t active_compact_constants_ { };
         ProcessStateStorage<ProcessState> stable_full_;
         bool frozen_ { };
@@ -4280,8 +4290,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     [[nodiscard]] static std::string encode_random_state(std::uint64_t state);
     [[nodiscard]] static std::optional<std::uint64_t> decode_random_state(
         std::string_view text);
-    [[nodiscard]] static std::uint32_t next_random(
-        ProcessState& process) noexcept;
+    [[nodiscard]] std::uint32_t next_random(ProcessState& process) noexcept;
     /// The next draw of a process random stream held outside a
     /// ProcessState (a kernel fork child's).
     [[nodiscard]] static std::uint32_t next_random(
