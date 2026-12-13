@@ -1583,8 +1583,95 @@ using RegisterFile = std::vector<kernel_word::Word, ZeroedRegisterAllocator<kern
 /// Register widths (a wide register's chunks are zero entries).
 using RegisterWidths = std::vector<std::uint32_t, ZeroedRegisterAllocator<std::uint32_t>>;
 
+/// A compiled body's instructions (Q-C4-7 s3). A body restored from a
+/// kernel image keeps its instructions encoded until something reads them:
+/// a member that runs natively never does (SystemVerilog rs_thru_tb: ~25 MB
+/// of KInst), the bytecode tier and a deoptimization decode them once.
+class KInstCode {
+public:
+    using value_type = KInst;
+    using iterator = std::vector<KInst>::iterator;
+    using const_iterator = std::vector<KInst>::const_iterator;
+
+    KInstCode() = default;
+    KInstCode(std::vector<KInst> code) // NOLINT(google-explicit-constructor)
+        : code_ { std::move(code) }
+    {
+    }
+    KInstCode& operator=(std::vector<KInst> code)
+    {
+        code_ = std::move(code);
+        encoded_.clear();
+        count_ = 0U;
+        held_ = true;
+        return *this;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return held_ ? code_.size() : count_; }
+    [[nodiscard]] bool empty() const noexcept { return size() == 0U; }
+    /// The heap it holds, in instructions (the encoded bytes while not
+    /// decoded, rounded up): for memory reports.
+    [[nodiscard]] std::size_t capacity() const noexcept
+    {
+        return held_ ? code_.capacity()
+                     : (encoded_.capacity() + sizeof(KInst) - 1U) / sizeof(KInst);
+    }
+    /// Instructions kept as `count` encoded ones (BodyWriter::grouped's
+    /// bytes), decoded on first use.
+    void hold_encoded(std::string encoded, const std::size_t count)
+    {
+        code_ = { };
+        encoded_ = std::move(encoded);
+        count_ = count;
+        held_ = false;
+    }
+    /// The encoded bytes, while not decoded.
+    [[nodiscard]] const std::string* encoded() const noexcept
+    {
+        return held_ ? nullptr : &encoded_;
+    }
+    [[nodiscard]] std::vector<KInst>& values()
+    {
+        hold();
+        return code_;
+    }
+    [[nodiscard]] const std::vector<KInst>& values() const
+    {
+        hold();
+        return code_;
+    }
+    [[nodiscard]] KInst& operator[](const std::size_t index) { return values()[index]; }
+    [[nodiscard]] const KInst& operator[](const std::size_t index) const { return values()[index]; }
+    [[nodiscard]] KInst& back() { return values().back(); }
+    [[nodiscard]] const KInst& back() const { return values().back(); }
+    [[nodiscard]] KInst* data() { return values().data(); }
+    [[nodiscard]] const KInst* data() const { return values().data(); }
+    [[nodiscard]] iterator begin() { return values().begin(); }
+    [[nodiscard]] iterator end() { return values().end(); }
+    [[nodiscard]] const_iterator begin() const { return values().begin(); }
+    [[nodiscard]] const_iterator end() const { return values().end(); }
+    void push_back(const KInst& inst) { values().push_back(inst); }
+    void reserve(const std::size_t count) { values().reserve(count); }
+    void resize(const std::size_t count) { values().resize(count); }
+    void clear() noexcept
+    {
+        code_.clear();
+        encoded_.clear();
+        count_ = 0U;
+        held_ = true;
+    }
+
+private:
+    // Decodes the held bytes (simir_static_kernel_compiled.cpp).
+    void hold() const;
+    mutable std::vector<KInst> code_;
+    mutable std::string encoded_;
+    mutable std::size_t count_ { };
+    mutable bool held_ { true };
+};
+
 struct CompiledBody {
-    std::vector<KInst> code;
+    KInstCode code;
     /// A contextual program's body (REPLAN R3 step 4): by instruction, the
     /// slot operands holding a slot k of the program instead of a kernel
     /// slot (bound_field_d: d, bound_field_x: x); the running activation's

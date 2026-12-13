@@ -1402,6 +1402,16 @@ public:
             group(four);
         }
     }
+    /// A body's instructions: their encoded bytes as they are while not
+    /// decoded (KInstCode), else encoded.
+    void grouped(const static_kernel_detail::KInstCode& code)
+    {
+        if (const auto* encoded = code.encoded()) {
+            out_.append(*encoded);
+            return;
+        }
+        grouped(code.values());
+    }
     /// Instructions: three groups each (opcode, sub, flags, width; d, x, y,
     /// z; offset, aux and the two immediates).
     void grouped(const std::vector<KInst>& code)
@@ -1824,6 +1834,26 @@ public:
         }
         values.assign(bytes_.data() + at_, bytes_.data() + at_ + count);
         at_ += static_cast<std::size_t>(count);
+        return true;
+    }
+    /// A body's instructions, kept encoded (KInstCode): read past, their
+    /// bytes kept.
+    bool grouped(static_kernel_detail::KInstCode& code)
+    {
+        const auto begin = at_;
+        std::uint64_t count { };
+        // Each instruction takes at least three bytes.
+        if (!get(count) || count > (bytes_.size() - at_) / 3U) {
+            return false;
+        }
+        std::array<std::uint64_t, 4U> four { };
+        for (std::uint64_t inst = 0U; inst < count * 3U; ++inst) {
+            if (!group(four)) {
+                return false;
+            }
+        }
+        code.hold_encoded(std::string { bytes_.substr(begin, at_ - begin) },
+            static_cast<std::size_t>(count));
         return true;
     }
     bool body(static_kernel_detail::CompiledBody& body)

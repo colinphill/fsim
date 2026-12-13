@@ -39,6 +39,22 @@
 
 namespace fsim::runtime::simir {
 
+void static_kernel_detail::KInstCode::hold() const
+{
+    if (held_) {
+        return;
+    }
+    // The bytes decoded once when they were read: a failure is a defect.
+    static_kernel_compiled_detail::BodyReader reader { encoded_ };
+    if (!reader.grouped(code_) || code_.size() != count_) {
+        throw std::logic_error { "a kernel body's encoded instructions do not decode" };
+    }
+    encoded_ = { };
+    count_ = 0U;
+    held_ = true;
+}
+
+
 using namespace static_kernel_detail;
 using namespace static_kernel_compiled_detail;
 namespace kw = kernel_word;
