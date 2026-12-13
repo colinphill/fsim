@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/artifact/object.hpp"
 #include "application_internal.hpp"
 #include "application_path_resolution.hpp"
 #include "application_phase_profile.hpp"
@@ -94,6 +95,8 @@ int handle_workspace_elaborate(const cli::Invocation& invocation, const project:
 {
     // The paths this elaboration reads resolve once each (C4).
     const PathResolutionScope path_resolution;
+    // Each selected object's metadata is read once (plan B2).
+    const artifact::ObjectReadScope object_reads;
     // Workspace objects and libraries are checksummed compiled HIR.
     const semantic::TrustedCompiledHirLoad trusted_objects;
     workspace::Store store(config.base_directory);

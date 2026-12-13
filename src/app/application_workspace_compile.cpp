@@ -938,6 +938,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     std::optional<application_detail::ScopedPhaseProfile> stage;
     // The paths this compile reads and writes resolve once each (C4).
     const PathResolutionScope path_resolution;
+    // Each selected object's metadata is read once (plan B2).
+    const artifact::ObjectReadScope object_reads;
     // Workspace objects and libraries are checksummed compiled HIR; the new
     // object's state is still checked when it is serialized.
     const semantic::TrustedCompiledHirLoad trusted_objects;

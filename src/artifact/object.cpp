@@ -9,9 +9,13 @@
 #include "fsim/support/path.hpp"
 #include "fsim/support/payload_checksum.hpp"
 #include "fsim/support/sha256.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <cctype>
 #include <limits>
 #include <span>
@@ -798,22 +802,92 @@ std::optional<ObjectMetadata> deserialize_object_metadata(
       ? std::optional{std::move(metadata)} : std::nullopt;
 }
 
+namespace {
+
+struct StoredMetadata {
+  std::uintmax_t size{};
+  std::filesystem::file_time_type written{};
+  std::string bytes;
+  ObjectMetadata metadata;
+};
+
+struct MetadataStore {
+  std::mutex mutex;
+  std::unordered_map<std::filesystem::path::string_type, StoredMetadata> objects;
+};
+
+std::atomic<MetadataStore*> active_metadata_store{nullptr};
+
+std::optional<std::string> read_metadata_bytes(
+    const std::filesystem::path& object, std::string& failure) {
+  auto reader = ContainerReader::open(object, kObjectArtifactKind, failure);
+  return reader
+      ? reader->read(kObjectMetadataFilename, kMaximumMetadataBytes, failure)
+      : std::nullopt;
+}
+
+}  // namespace
+
+ObjectReadScope::ObjectReadScope() {
+  auto store = std::make_unique<MetadataStore>();
+  MetadataStore* expected = nullptr;
+  if (active_metadata_store.compare_exchange_strong(expected, store.get())) {
+    store.release();
+    owner_ = true;
+  }
+}
+
+ObjectReadScope::~ObjectReadScope() {
+  if (owner_) {
+    delete active_metadata_store.exchange(nullptr);
+  }
+}
+
 std::optional<ObjectMetadata> load_object_metadata(
     const std::filesystem::path& object,
     diagnostic::Engine& diagnostics) {
+  auto* const store = active_metadata_store.load(std::memory_order_acquire);
+  // The file's stamp, taken before it is read: a change during the read
+  // makes the next call read it again.
+  std::error_code stamp_error;
+  const auto size = store != nullptr
+      ? support::native_fs::file_size(object, stamp_error) : std::uintmax_t{};
+  const auto written = store != nullptr && !stamp_error
+      ? support::native_fs::last_write_time(object, stamp_error)
+      : std::filesystem::file_time_type{};
+  const bool stamped = store != nullptr && !stamp_error;
+  if (stamped) {
+    const std::scoped_lock lock{store->mutex};
+    if (const auto found = store->objects.find(object.native());
+        found != store->objects.end() && found->second.size == size
+        && found->second.written == written) {
+      if (semantic::lookup_verify_enabled()) {
+        std::string failure;
+        const auto fresh = read_metadata_bytes(object, failure);
+        if (!fresh || *fresh != found->second.bytes) {
+          semantic::lookup_mismatch("artifact::load_object_metadata stored copy");
+        }
+      }
+      return found->second.metadata;
+    }
+  }
   std::string failure;
-  auto reader = ContainerReader::open(object, kObjectArtifactKind, failure);
-  auto bytes = reader
-      ? reader->read(kObjectMetadataFilename, kMaximumMetadataBytes, failure)
-      : std::nullopt;
+  auto bytes = read_metadata_bytes(object, failure);
   if (!bytes) {
     error(diagnostics, kIoCode, "cannot read .fsimobj metadata: " + failure,
         support::path_to_utf8(object));
     return std::nullopt;
   }
-  return deserialize_object_metadata(
+  auto metadata = deserialize_object_metadata(
       *bytes, support::path_to_utf8(object), diagnostics);
+  if (metadata && stamped) {
+    const std::scoped_lock lock{store->mutex};
+    store->objects.insert_or_assign(object.native(),
+        StoredMetadata{size, written, std::move(*bytes), *metadata});
+  }
+  return metadata;
 }
+
 
 std::optional<std::string> object_outdated(const std::filesystem::path& object) {
   std::string failure;

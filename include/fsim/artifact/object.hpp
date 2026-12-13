@@ -100,6 +100,24 @@ inline constexpr std::string_view kSourceCoverageMagic = "fsim-source-coverage-v
     const std::filesystem::path& object,
     diagnostic::Engine& diagnostics);
 
+// While an ObjectReadScope lives (one command: a workspace compile, an
+// elaborate's selection), load_object_metadata reads each object's metadata
+// once: a later call returns the stored copy while the file keeps its size
+// and modification time (analysis plan B2: a compile opened every object it
+// selected three or four times). A failed read is not stored. Verify mode
+// (FSIM_VERIFY_LOOKUP_INDEXES=1) reads the bytes again on every hit and
+// compares them. A nested scope uses the outer one's store.
+class ObjectReadScope final {
+public:
+  ObjectReadScope();
+  ~ObjectReadScope();
+  ObjectReadScope(const ObjectReadScope&) = delete;
+  ObjectReadScope& operator=(const ObjectReadScope&) = delete;
+
+private:
+  bool owner_{};
+};
+
 // Describes the format identity (object format, portable-unit and
 // compiled-HIR schemas) of an object written by a different fsim build, or
 // nullopt when the identity is current or the metadata cannot be read at all

@@ -2065,6 +2065,8 @@ int handle_elaborate(const cli::Invocation& invocation,
 {
     // The paths this elaboration reads resolve once each (C4).
     const application_detail::PathResolutionScope path_resolution;
+    // Each selected object's metadata is read once (plan B2).
+    const artifact::ObjectReadScope object_reads;
     // The VITAL cells of the SDF files annotate their timing generics while
     // the design is built (IEEE 1076.4-2000 5.1.1).
     auto build_config = config;
