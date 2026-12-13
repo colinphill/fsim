@@ -29,9 +29,13 @@ struct OwnedDriverDemotionTestAccess {
     {
         const auto* const compact
             = interpreter.impl_->processes.compact_constant(process);
+        // No operation body is stored: a banked driver has no program
+        // storage until a caller needs its program, and then its storage
+        // holds no operations (the bank describes them; Q-C4-7c).
         return compact != nullptr
             && compact->startup_write_bank != nullptr
-            && compact->program_storage->instance_program.operations.empty();
+            && (compact->program_storage == nullptr
+                || compact->program_storage->instance_program.operations.empty());
     }
 
     static std::optional<CopyRegister> startup_constant_copy(
@@ -207,11 +211,13 @@ struct OwnedDriverDemotionTestAccess {
 
     static std::pair<std::size_t, std::size_t> per_process_payload_bytes()
     {
+        // A banked constant driver holds its entry and bank; its
+        // ProcessProgramStorage is made only when a caller needs the exact
+        // program (Q-C4-7c), which the admission test checks.
         return {
             sizeof(Interpreter::Impl::ProcessState)
                 + sizeof(Interpreter::Impl::ProcessColdState),
             sizeof(Interpreter::Impl::ConstantDriverStartupEntry)
-                + sizeof(ProcessProgramStorage)
                 + sizeof(ProcessStartupWriteBank),
         };
     }
@@ -257,8 +263,12 @@ struct OwnedDriverDemotionTestAccess {
     {
         const auto& descriptors
             = interpreter.impl_->processes.compact_constants_;
+        // Promotion moved the descriptor's process into full state (a banked
+        // descriptor also has no program storage before promotion).
         return compact_index < descriptors.size()
-            && descriptors[compact_index].program_storage == nullptr;
+            && descriptors[compact_index].program_storage == nullptr
+            && interpreter.impl_->processes.compact_constant(
+                   descriptors[compact_index].id) == nullptr;
     }
 
     static void seed_compact_profile_counters(
@@ -940,6 +950,9 @@ void test_constant_driver_startup_bank()
     require(OwnedDriverDemotionTestAccess::full_state_count(interpreter) == 1U
             && full_payload_bytes > compact_payload_bytes,
         "compact admission avoids a full execution record and its cold sidecar");
+    require(OwnedDriverDemotionTestAccess::program_storage_identity(
+                interpreter, 0U) == nullptr,
+        "a banked constant driver makes no program storage before a caller needs its program");
     require(OwnedDriverDemotionTestAccess::program_operation_count(
                 interpreter, 0U) == 4U
             && !OwnedDriverDemotionTestAccess::public_facade_materialized(

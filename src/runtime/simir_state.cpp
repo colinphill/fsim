@@ -352,8 +352,10 @@ void Interpreter::Impl::ProcessTable::push_compact(
             "compact constant processes are admitted before start"
         };
     }
-    const auto scheduling_domain
-        = process.program_storage->program_template->scheduling_domain;
+    const auto& program_template = process.program_storage != nullptr
+        ? process.program_storage->program_template
+        : process.startup_write_bank->program_template;
+    const auto scheduling_domain = program_template->scheduling_domain;
     if (slots_.size() == slots_.capacity()) {
         const auto next_capacity = std::max<std::size_t>(
             4U, slots_.capacity() * 2U);
@@ -511,6 +513,9 @@ Interpreter::Impl::ProcessTable::promote(const std::size_t id)
         restored_startup_body.emplace(
             compact.startup_write_bank->operations());
     }
+    // A banked driver's program storage is made here, before full state is
+    // published, for the same reason (Q-C4-7c).
+    auto& compact_program = compact_storage(compact);
     ProcessState promoted;
     promoted.id = compact.id;
     promoted.generation = compact.generation;
@@ -542,7 +547,7 @@ Interpreter::Impl::ProcessTable::promote(const std::size_t id)
     const auto full_index = stable_full_.size();
     stable_full_.push_back(std::move(promoted));
     if (restored_startup_body) {
-        compact.program_storage->instance_program.operations
+        compact_program.instance_program.operations
             = std::move(*restored_startup_body);
     }
     full_state(full_index).cold().retained_program_storage
@@ -627,6 +632,21 @@ Interpreter::Impl::ProcessTable::full_state_if_present(
     return std::addressof(full_state(slots_[id].index));
 }
 
+ProcessProgramStorage& Interpreter::Impl::ProcessTable::compact_storage(
+    const ConstantDriverStartupEntry& compact) const
+{
+    if (compact.program_storage == nullptr) {
+        // A banked driver: its program as it was admitted, with the
+        // operations its bank describes left to the program view.
+        const auto& bank = *compact.startup_write_bank;
+        auto storage = std::make_unique<ProcessProgramStorage>();
+        storage->program_template = bank.program_template;
+        storage->instance_program = instance_from_head(bank.instance);
+        compact.program_storage = std::move(storage);
+    }
+    return *compact.program_storage;
+}
+
 ProcessProgramView Interpreter::Impl::ProcessTable::program_view(
     const ProcessId id) const
 {
@@ -642,7 +662,12 @@ ProcessProgramView Interpreter::Impl::ProcessTable::program_view(
         return ProcessProgramView { *storage.program_template, storage.instance_program };
     }
     const auto& compact = compact_constants_[slot.index];
-    const auto& storage = *compact.program_storage;
+    if (compact.program_storage == nullptr && compact.startup_write_bank != nullptr) {
+        // A banked driver's view reads its bank: no storage is made for it
+        // (Q-C4-7c).
+        return ProcessProgramView { *compact.startup_write_bank };
+    }
+    const auto& storage = compact_storage(compact);
     return ProcessProgramView {
         *storage.program_template, storage.instance_program,
         compact.startup_write_bank.get()
@@ -660,7 +685,7 @@ const Process& Interpreter::Impl::ProcessTable::public_program(
     }
     auto& storage = slots_[id].kind == SlotKind::compact_member
         ? *compact_members_[slots_[id].index].program_storage
-        : *compact_constants_[slots_[id].index].program_storage;
+        : compact_storage(compact_constants_[slots_[id].index]);
     if (!storage.public_program_facade) {
         storage.public_program_facade
             = std::make_unique<Process>(program_view(id).materialize());
@@ -730,8 +755,8 @@ bool Interpreter::Impl::ProcessTable::public_facade_materialized(
     if (slot.kind == SlotKind::compact_member) {
         return compact_members_[slot.index].program_storage->public_program_facade != nullptr;
     }
-    return compact_constants_[slot.index].program_storage
-        ->public_program_facade != nullptr;
+    const auto& storage = compact_constants_[slot.index].program_storage;
+    return storage != nullptr && storage->public_program_facade != nullptr;
 }
 
 void Interpreter::Impl::ProcessTable::add_profile_updates(

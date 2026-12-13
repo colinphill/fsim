@@ -80,11 +80,15 @@ struct ProcessInstanceRare {
     [[nodiscard]] bool empty() const noexcept;
 };
 
-struct ProcessInstanceProgram {
+/// An instance program's fields but its operations. A banked constant
+/// driver keeps only this (and its template) in its startup write bank,
+/// whose data describes the operations; its ProcessProgramStorage is made
+/// only when a caller needs a public facade or promotes it (Q-C4-7c, owner
+/// 12-13). ProcessProgramView reads the instance through this part.
+struct ProcessInstanceHead {
     ProcessId id { };
     std::string name;
     std::vector<Sensitivity> static_sensitivity;
-    OperationList operations;
     std::vector<Process::DriverRegion> driver_regions;
     /// Absent while every rare field has its default (rare_fields()).
     support::RareOptional<ProcessInstanceRare> rare;
@@ -107,11 +111,23 @@ struct ProcessInstanceProgram {
     /// The rare fields to change (made when absent; a record left at its
     /// defaults is kept, as a copy of one with them would be).
     [[nodiscard]] ProcessInstanceRare& edit_rare_fields();
+};
+
+struct ProcessInstanceProgram : ProcessInstanceHead {
+    OperationList operations;
 
     ProcessInstanceProgram() = default;
     explicit ProcessInstanceProgram(Process process);
     explicit ProcessInstanceProgram(const ProcessProgramView& process);
 };
+
+/// Moves every field but the operations out of `program`.
+[[nodiscard]] ProcessInstanceHead take_instance_head(
+    ProcessInstanceProgram&& program);
+/// The instance program of `head` with no operations (a banked driver's
+/// program view takes them from its bank).
+[[nodiscard]] ProcessInstanceProgram instance_from_head(
+    const ProcessInstanceHead& head);
 
 /// Stable heap-owned program identity shared by compact and full process
 /// state. ProcessProgramView borrows the template and instance inside this
@@ -157,6 +173,10 @@ struct ProcessStartupWriteBank {
     };
     std::size_t operation_count { };
     std::shared_ptr<ProcessStartupWriteBodyCache> body_cache;
+    /// The driver's program template and instance fields, from which its
+    /// ProcessProgramStorage is made on demand (Q-C4-7c).
+    std::shared_ptr<const ProcessProgramTemplate> program_template;
+    ProcessInstanceHead instance;
 
     [[nodiscard]] OperationList materialize_operations() const;
     [[nodiscard]] std::shared_ptr<const OperationList>
@@ -220,6 +240,10 @@ public:
         const ProcessProgramTemplate& common,
         const ProcessInstanceProgram& instance,
         const ProcessStartupWriteBank* startup_write_bank = nullptr) noexcept;
+    /// A banked constant driver's view: its instance fields and template
+    /// from the bank, which also describes its operations (Q-C4-7c).
+    explicit ProcessProgramView(
+        const ProcessStartupWriteBank& startup_write_bank) noexcept;
     explicit ProcessProgramView(const Process& facade) noexcept;
     ProcessProgramView(const ProcessProgramView& original,
         const ProcessProgramOverlay& overlay) noexcept;
@@ -316,7 +340,9 @@ private:
     [[nodiscard]] Process materialize_impl(bool cache_startup_body) const;
 
     const ProcessProgramTemplate* common_ { };
-    const ProcessInstanceProgram* instance_ { };
+    const ProcessInstanceHead* instance_ { };
+    /// The instance's own operations; absent for a banked view.
+    const OperationList* instance_operations_ { };
     const Process* facade_ { };
     const ProcessProgramOverlay* overlay_ { };
     const ProcessStartupWriteBank* startup_write_bank_ { };

@@ -128,13 +128,13 @@ bool ProcessProgramTemplate::matches(
         && scheduling_domain == process.scheduling_domain();
 }
 
-const ProcessInstanceRare& ProcessInstanceProgram::rare_fields() const noexcept
+const ProcessInstanceRare& ProcessInstanceHead::rare_fields() const noexcept
 {
     static const ProcessInstanceRare defaults;
     return rare ? *rare : defaults;
 }
 
-ProcessInstanceRare& ProcessInstanceProgram::edit_rare_fields()
+ProcessInstanceRare& ProcessInstanceHead::edit_rare_fields()
 {
     if (!rare) {
         rare = ProcessInstanceRare { };
@@ -162,21 +162,24 @@ bool ProcessInstanceRare::empty() const noexcept
 }
 
 ProcessInstanceProgram::ProcessInstanceProgram(Process process)
-    : id { process.id }
-    , name { std::move(process.name) }
-    , static_sensitivity { std::move(process.static_sensitivity) }
+    : ProcessInstanceHead {
+        .id = process.id,
+        .name = std::move(process.name),
+        .static_sensitivity = std::move(process.static_sensitivity),
+        .driver_regions = std::move(process.driver_regions),
+        .rare = { },
+        .drive_strength = process.drive_strength,
+        .initialize = process.initialize,
+        .observed = process.observed,
+        .reactive = process.reactive,
+        .program_owner = process.program_owner,
+        .postponed = process.postponed,
+        .final = process.final,
+        .startup_phase = process.startup_phase,
+        .origin = process.origin,
+        .gate_driver_slot = process.gate_driver_slot,
+    }
     , operations { std::move(process.operations) }
-    , driver_regions { std::move(process.driver_regions) }
-    , drive_strength { process.drive_strength }
-    , initialize { process.initialize }
-    , observed { process.observed }
-    , reactive { process.reactive }
-    , program_owner { process.program_owner }
-    , postponed { process.postponed }
-    , final { process.final }
-    , startup_phase { process.startup_phase }
-    , origin { process.origin }
-    , gate_driver_slot { process.gate_driver_slot }
 {
     ProcessInstanceRare fields;
     fields.switch_source = process.switch_source;
@@ -203,21 +206,24 @@ ProcessInstanceProgram::ProcessInstanceProgram(Process process)
 
 ProcessInstanceProgram::ProcessInstanceProgram(
     const ProcessProgramView& process)
-    : id { process.id() }
-    , name { process.name() }
-    , static_sensitivity { process.static_sensitivity() }
+    : ProcessInstanceHead {
+        .id = process.id(),
+        .name = process.name(),
+        .static_sensitivity = process.static_sensitivity(),
+        .driver_regions = process.driver_regions(),
+        .rare = { },
+        .drive_strength = process.drive_strength(),
+        .initialize = process.initialize(),
+        .observed = process.observed(),
+        .reactive = process.reactive(),
+        .program_owner = process.program_owner(),
+        .postponed = process.postponed(),
+        .final = process.final(),
+        .startup_phase = process.startup_phase(),
+        .origin = process.origin(),
+        .gate_driver_slot = process.gate_driver_slot(),
+    }
     , operations { process.operations() }
-    , driver_regions { process.driver_regions() }
-    , drive_strength { process.drive_strength() }
-    , initialize { process.initialize() }
-    , observed { process.observed() }
-    , reactive { process.reactive() }
-    , program_owner { process.program_owner() }
-    , postponed { process.postponed() }
-    , final { process.final() }
-    , startup_phase { process.startup_phase() }
-    , origin { process.origin() }
-    , gate_driver_slot { process.gate_driver_slot() }
 {
     ProcessInstanceRare fields;
     fields.switch_source = process.switch_source();
@@ -248,7 +254,16 @@ ProcessProgramView::ProcessProgramView(
     const ProcessStartupWriteBank* const startup_write_bank) noexcept
     : common_ { &common }
     , instance_ { &instance }
+    , instance_operations_ { &instance.operations }
     , startup_write_bank_ { startup_write_bank }
+{
+}
+
+ProcessProgramView::ProcessProgramView(
+    const ProcessStartupWriteBank& startup_write_bank) noexcept
+    : common_ { startup_write_bank.program_template.get() }
+    , instance_ { &startup_write_bank.instance }
+    , startup_write_bank_ { &startup_write_bank }
 {
 }
 
@@ -342,39 +357,39 @@ const OperationList& ProcessStartupWriteBank::operations() const
             }
         }
         if (!candidate) {
-            OperationList instance = *representative;
-            if (instance.size() != operation_count) {
+            OperationList body = *representative;
+            if (body.size() != operation_count) {
                 throw std::logic_error {
                     "shared startup write body changed its operation count"
                 };
             }
             const auto statement_offset = statement_point ? 1U : 0U;
-            instance.replace(0U, entry_point);
+            body.replace(0U, entry_point);
             if (statement_point) {
-                instance.replace(1U, *statement_point);
+                body.replace(1U, *statement_point);
             }
-            instance.replace(1U + statement_offset,
+            body.replace(1U + statement_offset,
                 LoadConstant { 0U, value });
             const auto copy_offset
                 = 2U + statement_offset;
             if (constant_copy) {
-                instance.replace(copy_offset, *constant_copy);
+                body.replace(copy_offset, *constant_copy);
             }
             const auto write_index = copy_offset
                 + static_cast<std::size_t>(constant_copy.has_value());
             const auto write_source
                 = constant_copy ? constant_copy->destination : 0U;
             if (slice) {
-                instance.replace(write_index,
+                body.replace(write_index,
                     WriteUpdateSlice {
                         SignalRef::direct(signal), write_source, offset, update_domain
                     });
             } else {
-                instance.replace(write_index,
+                body.replace(write_index,
                     WriteUpdate { SignalRef::direct(signal), write_source, update_domain });
             }
             candidate = std::make_shared<const OperationList>(
-                std::move(instance));
+                std::move(body));
         }
     }
     std::shared_ptr<const OperationList> expected;
@@ -617,7 +632,7 @@ const OperationList& ProcessProgramView::operations() const
         return facade_->operations;
     }
     return startup_write_bank_ != nullptr
-        ? startup_write_bank_->operations() : instance_->operations;
+        ? startup_write_bank_->operations() : *instance_operations_;
 }
 
 const std::vector<Process::DriverRegion>&
@@ -1154,6 +1169,18 @@ void InterpreterProgramAccess::set_trusted_text_report_hook(
     Interpreter& interpreter, Interpreter::ReportHook hook)
 {
     interpreter.impl_->report_hook.set_trusted_text_hook(std::move(hook));
+}
+
+ProcessInstanceHead take_instance_head(ProcessInstanceProgram&& program)
+{
+    return std::move(static_cast<ProcessInstanceHead&>(program));
+}
+
+ProcessInstanceProgram instance_from_head(const ProcessInstanceHead& head)
+{
+    ProcessInstanceProgram program;
+    static_cast<ProcessInstanceHead&>(program) = head;
+    return program;
 }
 
 } // namespace fsim::runtime::simir

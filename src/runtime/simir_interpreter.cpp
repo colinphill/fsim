@@ -2612,8 +2612,18 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             ? Process::full_static_trigger_mask
             : 0U;
         compact.waiting_on_static = !initialize;
-        compact.program_storage = std::make_unique<ProcessProgramStorage>(
-            std::move(program_storage));
+        if (compact.startup_write_bank != nullptr) {
+            // The bank describes the operations: the template and the
+            // instance's other fields wait in it until a caller needs the
+            // program (Q-C4-7c).
+            compact.startup_write_bank->program_template
+                = std::move(program_storage.program_template);
+            compact.startup_write_bank->instance = take_instance_head(
+                std::move(program_storage.instance_program));
+        } else {
+            compact.program_storage = std::make_unique<ProcessProgramStorage>(
+                std::move(program_storage));
+        }
         processes.push_compact(std::move(compact));
         processes.random_state(id) = static_process_random_state(id);
     } else if (admitting_kernel_member && !initialize && !late_process_registration) {

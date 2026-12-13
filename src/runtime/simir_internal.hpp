@@ -865,7 +865,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::uint64_t profile_total_nanoseconds { };
         SourceLocation current_source;
         std::string current_scope;
-        std::unique_ptr<ProcessProgramStorage> program_storage;
+        /// Absent for a banked driver until a caller needs its exact
+        /// program (ProcessTable::compact_storage; Q-C4-7c).
+        mutable std::unique_ptr<ProcessProgramStorage> program_storage;
         std::unique_ptr<ProcessStartupWriteBank> startup_write_bank;
         SignalId signal { };
         std::uint32_t offset { };
@@ -1013,6 +1015,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
         [[nodiscard]] const ProcessState* full_state_if_present(
             ProcessId id) const noexcept;
         [[nodiscard]] ProcessProgramView program_view(ProcessId id) const;
+        /// A compact constant driver's program storage, made from its
+        /// startup write bank on first use for a banked driver (Q-C4-7c).
+        [[nodiscard]] ProcessProgramStorage& compact_storage(
+            const ConstantDriverStartupEntry& compact) const;
         /// Hot per-slot copy of the program's scheduling domain.
         [[nodiscard]] ProcessSchedulingDomain scheduling_domain(
             const ProcessId id) const
