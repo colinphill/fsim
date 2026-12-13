@@ -17,6 +17,7 @@
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/project/project.hpp"
 
+#include <deque>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -606,16 +607,19 @@ private:
             collected, step, element));
     }
 
-    SubtypeIndication specialized_subtype(SubtypeIndication subtype) const
+    const SubtypeIndication& specialized_subtype(const SubtypeIndication& subtype) const
     {
-        return specialized_subtype(std::move(subtype), specialization_.scope());
+        return specialized_subtype(subtype, specialization_.scope());
     }
 
     // A subtype written in a nested region (a block's `p'subtype`) names
     // that region's declarations (IEEE 1076-2008 12.1).
     // The specialization is fixed for this validator, so each subtype and
     // scope resolves once.
-    SubtypeIndication specialized_subtype(SubtypeIndication subtype,
+    // (By reference: a validated package asked for the same subtypes
+    // ~10^5 times and copied each one in and out, deep dive F4/E. An entry
+    // stays where it is: the buckets are deques.)
+    const SubtypeIndication& specialized_subtype(const SubtypeIndication& subtype,
         const semantic::ScopeId scope) const
     {
         const auto use_scope = scope.valid() ? scope : specialization_.scope();
@@ -633,8 +637,8 @@ private:
         auto result = semantic::CompiledDesignResolver { specialization_ }
                           .effective_vhdl_subtype(subtype, use_scope)
                           .value_or(subtype);
-        bucket.push_back({ std::move(subtype), use_scope, result });
-        return result;
+        bucket.push_back({ subtype, use_scope, std::move(result) });
+        return bucket.back().result;
     }
 
     // Whether `candidate` is a callable declaration whose return identifier
@@ -899,9 +903,9 @@ private:
                     == semantic::vhdl::DeclarationForm::function
                 && function->vhdl->callable
                 && function->vhdl->callable->return_type) {
-                const auto return_subtype = specialized_subtype(
+                const auto& return_subtype = specialized_subtype(
                     *function->vhdl->callable->return_type);
-                const auto actual_subtype = specialized_subtype(subtype);
+                const auto& actual_subtype = specialized_subtype(subtype);
                 const auto return_type = subtype_type(return_subtype);
                 const auto actual_type = subtype_type(actual_subtype);
                 const auto return_root = return_type
@@ -2077,7 +2081,7 @@ private:
         const auto profile_scope = use_scope.valid()
             ? use_scope
             : specialization_.scope();
-        const auto subtype = specialized_subtype(original);
+        const auto& subtype = specialized_subtype(original);
         auto result = builtin_profile(subtype, profile_scope);
         if (result.kind == ProfileKind::unknown) {
             result = builtin_profile(original, profile_scope);
@@ -2540,7 +2544,7 @@ private:
 
     void collect_subtype(const SubtypeIndication& original)
     {
-        const auto subtype = specialized_subtype(original);
+        const auto& subtype = specialized_subtype(original);
         if (const auto id = subtype_type(subtype)) {
             collect_type(*id);
         }
@@ -3347,7 +3351,7 @@ private:
         if (!declaration.subtype) {
             return;
         }
-        const auto subtype = specialized_subtype(*declaration.subtype);
+        const auto& subtype = specialized_subtype(*declaration.subtype);
         // Legality belongs to the syntax-owned subtype indication.  The
         // effective subtype deliberately inherits constraints from named
         // subtypes and generic-type actuals; validating that flattened view
@@ -8524,7 +8528,7 @@ private:
             const auto lengths = [&](const SubtypeIndication& written,
                                      const semantic::ScopeId scope) {
                 std::vector<std::optional<std::int64_t>> result;
-                const auto effective = specialized_subtype(written, scope);
+                const auto& effective = specialized_subtype(written, scope);
                 for (const auto& constraint : effective.constraints) {
                     if (constraint.kind != semantic::vhdl::RangeKind::array_index) {
                         continue;
@@ -12516,7 +12520,7 @@ private:
             if (!indexed_object) {
                 return std::nullopt;
             }
-            const auto subtype = specialized_subtype(
+            const auto& subtype = specialized_subtype(
                 *declaration->vhdl->subtype);
             const auto selected_profile = profile(subtype);
             if (selected_profile.kind != ProfileKind::array) {
@@ -15069,7 +15073,7 @@ private:
         semantic::ScopeId scope;
         SubtypeIndication result;
     };
-    mutable std::unordered_map<std::size_t, std::vector<SpecializedSubtype>>
+    mutable std::unordered_map<std::size_t, std::deque<SpecializedSubtype>>
         specialized_subtypes_;
     // The array part of profile() by definition, bound scope, globally_ and
     // mark_scope_ (profile).
