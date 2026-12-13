@@ -2040,7 +2040,12 @@ enum class AnchoredSlot : std::uint8_t {
     instance_target_selected,
     /// Overload `part` (its position in Name::overloads) of that name.
     instance_target_overload,
-    last = instance_target_overload,
+    /// Expression::folded_from: the declaration a name or call denoted
+    /// before normalization folded it into a literal; the unit still depends
+    /// on its package (IEEE 1076-2019 13.5), so a reloaded object keeps it
+    /// (step A0: it was dropped at projection and never restored).
+    expression_folded_from,
+    last = expression_folded_from,
 };
 
 /// The part of a context_name_* slot: the context item's position in

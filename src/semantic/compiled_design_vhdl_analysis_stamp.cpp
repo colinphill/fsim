@@ -458,6 +458,7 @@ struct UnitStamp {
     case AnchoredSlot::expression_type_declared:
     case AnchoredSlot::expression_name_selected:
     case AnchoredSlot::expression_name_overload:
+    case AnchoredSlot::expression_folded_from:
         return items.expressions;
     case AnchoredSlot::binding_generic_formal_selected:
     case AnchoredSlot::binding_port_formal_selected:
@@ -700,6 +701,10 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         if (expression.resolved_declaration) {
             add(AnchoredSlot::expression_resolved_declaration, item,
                 targets.declaration(*expression.resolved_declaration, unit.id));
+        }
+        if (expression.folded_from) {
+            add(AnchoredSlot::expression_folded_from, item,
+                targets.declaration(*expression.folded_from, unit.id));
         }
         if (expression.qualified_type_mark
             && expression.qualified_type_mark->selected) {
@@ -1184,6 +1189,8 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         return "instance target.selected";
     case AnchoredSlot::instance_target_overload:
         return "instance target.overloads";
+    case AnchoredSlot::expression_folded_from:
+        return "folded_from";
     }
     return "?";
 }
@@ -1728,6 +1735,10 @@ std::string rebind_vhdl_declaration_anchors(
         }
         case AnchoredSlot::expression_resolved_declaration:
             expressions.at(write.position).resolved_declaration
+                = DeclarationId::from_index(write.target);
+            break;
+        case AnchoredSlot::expression_folded_from:
+            expressions.at(write.position).folded_from
                 = DeclarationId::from_index(write.target);
             break;
         case AnchoredSlot::expression_qualified_mark_selected: {

@@ -41,6 +41,7 @@ namespace vhdl = fsim::semantic::vhdl;
 constexpr std::string_view package_a = R"(
 package pa is
   type t is (red, green, blue);
+  constant k : integer := 5;
   function f(x : integer) return integer;
   function f(x : real) return integer;
   procedure p(x : integer);
@@ -66,6 +67,7 @@ end package body;
 constexpr std::string_view package_a_reordered = R"(
 package pa is
   type t is (red, green, blue);
+  constant k : integer := 5;
   function f(x : real) return integer;
   function f(x : integer) return integer;
   procedure p(x : integer);
@@ -99,6 +101,7 @@ architecture rtl of eb is
   signal c : t := green;
   constant d : time := time'value("5 ns");
   constant q : time := time'(2 ns);
+  constant w : integer := k;
 begin
   process
   begin
@@ -322,6 +325,28 @@ struct Place {
     return design.vhdl_hir.statements().at(items.statements.at(ordinal));
 }
 
+// The ordinal in B's items of the expression normalization folded from a
+// declaration of liba (the constant k), and that declaration's name.
+[[nodiscard]] std::optional<std::uint32_t> folded_from_liba(
+    semantic::CompiledDesign& design)
+{
+    const auto& unit = architecture_b(design);
+    const auto& items = items_of(design, unit);
+    for (std::uint32_t ordinal { }; ordinal < items.expressions.size();
+         ++ordinal) {
+        const auto& expression
+            = design.vhdl_hir.expressions()[items.expressions[ordinal]];
+        if (expression.folded && expression.folded_from) {
+            const auto target = place_of(design, *expression.folded_from);
+            if (in_library(*target.unit, "liba")
+                && target.declaration->name == "k") {
+                return ordinal;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // The three places gate BD's TIME work reads Expression::denoted_provided_type
 // and SubtypeIndication::provided_type from.
 void check_time_marks(semantic::CompiledDesign& design)
@@ -416,6 +441,18 @@ void cross_library(const std::filesystem::path& directory)
             && procedure.declaration->name == "p",
         "the link rebinds the procedure call to liba's p");
     check_time_marks(linked);
+
+    // A folded name keeps the declaration it denoted (IEEE 1076-2019 13.5):
+    // the object drops liba's ID, the link restores it from its anchor.
+    const auto folded = folded_from_liba(checked);
+    require(folded.has_value(), "normalization folds k and keeps liba's k");
+    auto object_b_again = library_object(checked, { "libb" });
+    require(!expression_at(object_b_again, *folded).folded_from,
+        "the libb object holds no ID of liba's k");
+    auto relinked = link(std::move(object_b_again),
+        library_object(checked, { "liba", "std", "ieee" }));
+    require(folded_from_liba(relinked) == folded,
+        "the link restores the folded expression's liba.k");
 }
 
 void stale(const std::filesystem::path& directory)
