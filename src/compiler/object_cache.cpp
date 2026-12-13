@@ -172,7 +172,7 @@ struct LockOwner {
     DWORD written = 0;
     const bool ok =
         WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)
-        && written == static_cast<DWORD>(text.size()) && FlushFileBuffers(file);
+        && written == static_cast<DWORD>(text.size());
     const auto native_error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(file);
     if (!ok) {
@@ -201,11 +201,9 @@ struct LockOwner {
         ::close(descriptor);
         return false;
     }
-    if (::fsync(descriptor) != 0) {
-        error = std::error_code{errno, std::generic_category()};
-        ::close(descriptor);
-        return false;
-    }
+    // Not synced (owner 12-13: consistent, not durable): an application
+    // crash leaves the record; an OS crash may leave it empty, and an empty
+    // owner record is recovered by age (old_enough), as an unreadable one is.
     ::close(descriptor);
 #endif
     error.clear();

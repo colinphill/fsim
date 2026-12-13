@@ -338,52 +338,74 @@ bool insert_obsolete(Database& database, const ObsoleteUnit& obsolete, std::stri
         && bind_unit(query, 14, obsolete.dependency, error) && query.finish(error);
 }
 
-bool insert_record(Database& database, const ArtifactRecord& record,
+// The catalog's inserts, prepared once per save (deep dive F16: a commit
+// prepared four statements per record, 39,784 over the UVVM sequence).
+struct CatalogInserts {
+    explicit CatalogInserts(Database& database, std::string& error)
+        : artifact { database,
+            "INSERT INTO artifacts(id, kind, path, fingerprint, analyzed, bindings) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            error }
+        , source { database, "INSERT INTO sources VALUES(?, ?)", error }
+        , unit { database,
+            "INSERT INTO units(identity, owner, language, kind, name, primary_name, "
+            "architecture, artifact, checksum, standard, profile, name_form, "
+            "primary_name_form, source, content_digest) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            error }
+        , dependency { database,
+            "INSERT INTO dependencies(owner, ordinal, library, language, kind, name, "
+            "primary_name, architecture, artifact, checksum, standard, profile, "
+            "name_form, primary_name_form, fingerprint) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", error }
+    {
+    }
+    [[nodiscard]] bool ready() const
+    {
+        return artifact && source && unit && dependency;
+    }
+    Statement artifact;
+    Statement source;
+    Statement unit;
+    Statement dependency;
+};
+
+bool insert_record(CatalogInserts& inserts, const ArtifactRecord& record,
     const int analyzed, const std::filesystem::path& base, std::string& error)
 {
-    Statement artifact { database,
-        "INSERT INTO artifacts(id, kind, path, fingerprint, analyzed, bindings) "
-        "VALUES(?, ?, ?, ?, ?, ?)",
-        error };
+    auto& artifact = inserts.artifact;
     if (!artifact || !artifact.bind(1, record.id, error)
         || !artifact.bind(2, static_cast<int>(record.kind), error)
         || !artifact.bind(3, support::path_to_utf8(record.path), error)
         || !artifact.bind(4, record.fingerprint, error)
         || !artifact.bind(5, analyzed, error)
-        || !artifact.bind(6, record.bindings_digest, error) || !artifact.finish(error))
+        || !artifact.bind(6, record.bindings_digest, error) || !artifact.finish(error)
+        || !artifact.reset(error))
         return false;
     for (const auto& source : record.sources) {
-        Statement query { database, "INSERT INTO sources VALUES(?, ?)", error };
-        if (!query || !query.bind(1, record.id, error)
+        auto& query = inserts.source;
+        if (!query.bind(1, record.id, error)
             || !query.bind(2, stored_source_key(base, source), error)
-            || !query.finish(error))
+            || !query.finish(error) || !query.reset(error))
             return false;
     }
     for (const auto& owned : record.units) {
-        Statement query { database,
-            "INSERT INTO units(identity, owner, language, kind, name, primary_name, "
-            "architecture, artifact, checksum, standard, profile, name_form, "
-            "primary_name_form, source, content_digest) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            error };
-        if (!query || !query.bind(1, unit_identity(owned.unit), error)
+        auto& query = inserts.unit;
+        if (!query.bind(1, unit_identity(owned.unit), error)
             || !query.bind(2, record.id, error) || !bind_unit(query, 3, owned.unit, error)
             || !query.bind(14, stored_source_key(base, owned.source_key), error)
             || !query.bind_digest(15, owned.content_digest, error)
-            || !query.finish(error))
+            || !query.finish(error) || !query.reset(error))
             return false;
     }
     int ordinal = 0;
     for (const auto& dependency : record.dependencies) {
-        Statement query { database,
-            "INSERT INTO dependencies(owner, ordinal, library, language, kind, name, "
-            "primary_name, architecture, artifact, checksum, standard, profile, "
-            "name_form, primary_name_form, fingerprint) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", error };
-        if (!query || !query.bind(1, record.id, error)
+        auto& query = inserts.dependency;
+        if (!query.bind(1, record.id, error)
             || !query.bind(2, ordinal++, error) || !query.bind(3, dependency.library, error)
             || !bind_unit(query, 4, dependency.unit, error)
-            || !query.bind(15, dependency.fingerprint, error) || !query.finish(error))
+            || !query.bind(15, dependency.fingerprint, error) || !query.finish(error)
+            || !query.reset(error))
             return false;
     }
     return true;
@@ -502,9 +524,12 @@ bool save_catalog(const LibraryCatalog& catalog, std::string& error)
     // The catalog keeps artifacts in analysis order: a recompiled artifact
     // moves to the end.
     int analyzed = 0;
+    CatalogInserts inserts { database, error };
+    if (!inserts.ready())
+        return false;
     for (const auto& record : catalog.artifacts) {
         if (!valid_record(record, error)
-            || !insert_record(database, record, analyzed++, *base, error))
+            || !insert_record(inserts, record, analyzed++, *base, error))
             return false;
     }
     for (const auto& obsolete : catalog.obsolete) {

@@ -39,6 +39,8 @@ public:
     [[nodiscard]] bool bind(int, int, std::string& error);
     [[nodiscard]] bool bind_digest(int, std::uint64_t, std::string& error);
     [[nodiscard]] bool finish(std::string& error);
+    // Clears the bindings and rewinds, for the statement's next row.
+    [[nodiscard]] bool reset(std::string& error);
     [[nodiscard]] std::optional<std::string> text(int, std::string& error);
     [[nodiscard]] std::optional<int> integer(int, std::string& error);
     [[nodiscard]] std::optional<std::uint64_t> digest(int, std::string& error);

@@ -85,9 +85,13 @@ bool Database::open(const LibraryLocation& location, const OpenMode mode, std::s
         open_mode = support::sqlite::Database::OpenMode::read_write_existing;
     else if (mode == OpenMode::read_write_create)
         open_mode = support::sqlite::Database::OpenMode::read_write_create;
+    // Consistent, not durable (owner 12-13): a commit cannot corrupt the
+    // catalog, but a power loss may undo the last one (rerun that compile).
+    // FULL synced the rollback journal twice per commit.
     return connection.open(path, open_mode,
                { static_cast<std::int64_t>(kMaximumTextBytes), 65536, 32 }, error)
-        && execute("PRAGMA foreign_keys=ON", error);
+        && execute("PRAGMA foreign_keys=ON", error)
+        && (mode == OpenMode::read_only || execute("PRAGMA synchronous=NORMAL", error));
 }
 
 bool Database::execute(const char* sql, std::string& error)
@@ -183,6 +187,11 @@ std::optional<std::uint64_t> Statement::digest(
 bool Statement::finish(std::string& error)
 {
     return statement_.finish(error);
+}
+
+bool Statement::reset(std::string& error)
+{
+    return statement_.reset(error);
 }
 
 std::optional<std::string> Statement::text(const int index, std::string& error)
