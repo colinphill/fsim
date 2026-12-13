@@ -692,6 +692,10 @@ struct Expression {
     // unresolved names, and names through a type parameter, leave this
     // disengaged.
     std::optional<TypeId> nominal_type_target;
+    // A get_inst_coverage marker's covergroup: the variable that declares
+    // its instance (CovergroupInstance::variable, Q-R8-3b); unset for a
+    // class member's covergroup.
+    std::optional<DeclarationId> marker_covergroup_variable;
     // The data type of a `type(data_type)` operator (IEEE 1800-2017 6.23); at
     // most one element. `type(expression)` keeps the expression as operand.
     std::vector<TypeReference> type_operand;
@@ -1005,6 +1009,10 @@ struct Statement {
     // Statement::task_marker); `task` is empty then.
     support::ExpressionMarker task_marker { support::ExpressionMarker::none };
     std::string task_marker_argument;
+    // A covergroup sample, start or stop marker's covergroup: the variable
+    // that declares its instance (CovergroupInstance::variable, Q-R8-3b);
+    // unset for a class member's covergroup.
+    std::optional<DeclarationId> task_covergroup_variable;
     // The kind of the task a task call names.
     CallKind task_call_kind { CallKind::user };
     // The system task a system task call names (IEEE 1800-2023 20.1, 21.1),

@@ -5128,6 +5128,7 @@ private:
     };
     [[nodiscard]] std::optional<HirCoverageOption> hir_coverage_option(
         const std::string& identity,
+        std::optional<semantic::DeclarationId> variable,
         std::span<const semantic::ExpressionId> operands) const;
     // The option an sv_coverage_option read `expression` is of.
     [[nodiscard]] std::optional<HirCoverageOption> hir_coverage_option_read(
@@ -10582,7 +10583,8 @@ private:
     // spec` (HierarchyBuilder records the same); any other identity (a
     // covergroup type, a class member's, a package's) is unchanged.
     [[nodiscard]] std::string hir_covergroup_instance_identity(
-        const std::string& identity) const;
+        const std::string& identity,
+        std::optional<semantic::DeclarationId> variable) const;
     mutable bool hierarchical_reference_used_ { };
     mutable bool hierarchical_signal_reference_used_ { };
     // The state a template store decides by (hierarchical references used

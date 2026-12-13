@@ -26483,7 +26483,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const std::array<semantic::ExpressionId, 2U> operands {
                     *arguments[0].actual, *arguments[1].actual };
                 const auto option = hir_coverage_option(
-                    input.task_marker_argument, operands);
+                    input.task_marker_argument, input.task_covergroup_variable, operands);
                 if (!option) {
                     return false;
                 }
@@ -26523,7 +26523,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 process_.operations.emplace_back(HostRequest {
                     CoverageControlRequest { start,
                         hir_covergroup_instance_identity(
-                            input.task_marker_argument) },
+                            input.task_marker_argument,
+                            input.task_covergroup_variable) },
                     { },
                     false,
                 });
@@ -26606,7 +26607,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     scalar_kinds.push_back(scalar_kind);
                 }
                 process_.operations.emplace_back(CoverageSample {
-                    hir_covergroup_instance_identity(input.task_marker_argument),
+                    hir_covergroup_instance_identity(input.task_marker_argument,
+                        input.task_covergroup_variable),
                     std::move(actuals),
                     std::move(widths),
                     std::move(signed_actuals),
@@ -30537,10 +30539,10 @@ std::string Lowerer::hir_instance_path() const
     return receiver.path_from(hierarchy_);
 }
 
-std::string Lowerer::hir_covergroup_instance_identity(
-    const std::string& identity) const
+std::string Lowerer::hir_covergroup_instance_identity(const std::string& identity,
+    const std::optional<semantic::DeclarationId> variable) const
 {
-    if (specialized_hir_unit_ == nullptr || identity.empty()) {
+    if (specialized_hir_unit_ == nullptr || identity.empty() || !variable) {
         return identity;
     }
     const auto& design = specialized_hir_unit_->design();
@@ -30551,28 +30553,27 @@ std::string Lowerer::hir_covergroup_instance_identity(
             && unit->systemverilog->kind != semantic::sv::UnitKind::program)) {
         return identity;
     }
-    // The instance of this identity (the coverage key) whose variable this
-    // unit declares (Q-R8-3, audit F14): its occurrence's copy is named by
-    // the occurrence path and the variable's own part of the identity.
+    // The instance its variable declares (Q-R8-3b): when this unit declares
+    // the variable, each occurrence has its own copy, named by the
+    // occurrence path and the variable's own part of the identity.
+    const auto declaration = design.find_declaration(*variable);
+    const auto* const scope = declaration && declaration->systemverilog != nullptr
+        ? design.find_scope(declaration->systemverilog->scope)
+        : nullptr;
+    if (scope == nullptr || scope->unit != specialized_hir_unit_->unit()) {
+        return identity;
+    }
     const auto& instances = design.systemverilog_hir.covergroup_instances();
     const auto found = std::ranges::find_if(instances,
         [&](const semantic::sv::CovergroupInstance& instance) {
-            if (instance.class_member_template || !instance.variable
-                || instance.runtime_identity != identity) {
-                return false;
-            }
-            const auto variable = design.find_declaration(*instance.variable);
-            const auto* const scope = variable && variable->systemverilog != nullptr
-                ? design.find_scope(variable->systemverilog->scope)
-                : nullptr;
-            return scope != nullptr && scope->unit == specialized_hir_unit_->unit();
+            return !instance.class_member_template && instance.variable == variable;
         });
     if (found == instances.end()
         || found->runtime_identity.size() <= found->owner_identity.size()
         || found->runtime_identity[found->owner_identity.size()] != '.') {
         return identity;
     }
-    return hir_instance_path() + identity.substr(found->owner_identity.size());
+    return hir_instance_path() + found->runtime_identity.substr(found->owner_identity.size());
 }
 
 std::string Lowerer::hir_scope_hierarchy() const

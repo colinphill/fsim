@@ -10338,6 +10338,7 @@ Lowerer::lower_hir_systemverilog_packed_array_pattern(
 
 std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option(
     const std::string& identity,
+    const std::optional<semantic::DeclarationId> variable,
     const std::span<const semantic::ExpressionId> operands) const
 {
     if (operands.size() < 2U || identity.empty()) {
@@ -10350,7 +10351,7 @@ std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option(
         || *option > static_cast<std::int64_t>(support::last_coverage_option)) {
         return std::nullopt;
     }
-    return HirCoverageOption { hir_covergroup_instance_identity(identity),
+    return HirCoverageOption { hir_covergroup_instance_identity(identity, variable),
         static_cast<std::uint32_t>(*item),
         static_cast<support::CoverageOption>(*option) };
 }
@@ -10372,6 +10373,7 @@ std::optional<Lowerer::HirCoverageOption> Lowerer::hir_coverage_option_read(
         return std::nullopt;
     }
     return hir_coverage_option(expression->systemverilog->marker_argument,
+        expression->systemverilog->marker_covergroup_variable,
         expression->systemverilog->operands);
 }
 
@@ -10474,7 +10476,8 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_coverage_call(
             destination,
             instance ? CoverageQueryKind::covergroup_instance
                      : CoverageQueryKind::covergroup_type,
-            instance ? hir_covergroup_instance_identity(source.marker_argument)
+            instance ? hir_covergroup_instance_identity(source.marker_argument,
+                           source.marker_covergroup_variable)
                      : source.marker_argument,
             static_cast<std::uint32_t>(*item),
         });

@@ -2127,6 +2127,53 @@ namespace systemverilog_hir_detail {
 
 } // namespace systemverilog_hir_detail
 
+namespace {
+
+// The coverage markers name their covergroup by the instance identity the
+// frontend gave both: each gets the declaring variable of that instance,
+// which elaboration selects it by (Q-R8-3b). After the executable HIR is
+// complete (its statements and expressions hold the markers).
+void attach_covergroup_variables(semantic::sv::Hir& hir)
+{
+    std::unordered_map<std::string, semantic::DeclarationId> variables;
+    for (const auto& instance : hir.covergroup_instances()) {
+        if (instance.variable) {
+            variables.emplace(instance.runtime_identity, *instance.variable);
+        }
+    }
+    if (variables.empty()) {
+        return;
+    }
+    const auto variable_of = [&](const std::string& identity)
+        -> std::optional<semantic::DeclarationId> {
+        const auto found = variables.find(identity);
+        return found == variables.end() ? std::nullopt : std::optional { found->second };
+    };
+    for (auto& statement : hir.mutable_statements()) {
+        using support::ExpressionMarker;
+        switch (statement.task_marker) {
+        case ExpressionMarker::sv_coverage_sample_procedural:
+        case ExpressionMarker::sv_coverage_sample_explicit:
+        case ExpressionMarker::sv_coverage_sample_event:
+        case ExpressionMarker::sv_coverage_control_start:
+        case ExpressionMarker::sv_coverage_control_stop:
+        case ExpressionMarker::sv_coverage_option_assign:
+            statement.task_covergroup_variable = variable_of(statement.task_marker_argument);
+            break;
+        default:
+            break;
+        }
+    }
+    for (auto& expression : hir.mutable_expressions()) {
+        if (expression.marker == support::ExpressionMarker::sv_coverage_query_instance
+            || expression.marker == support::ExpressionMarker::sv_coverage_option) {
+            expression.marker_covergroup_variable = variable_of(expression.marker_argument);
+        }
+    }
+}
+
+} // namespace
+
 semantic::sv::Hir build_systemverilog_hir(
     const frontend::ParsedDesign& parsed,
     semantic::Model& semantics)
@@ -2139,6 +2186,7 @@ semantic::sv::Hir build_systemverilog_hir(
     sv::intern_names(result);
     complete_systemverilog_executable_hir(
         parsed, semantics, result, builder);
+    attach_covergroup_variables(result);
     sv::intern_names(result);
     sv::bind_hierarchical_names(result, semantics);
     return result;

@@ -24,7 +24,7 @@ static_assert(fsim::app::kRuntimeStateSchema == 153);
 static_assert(fsim::app::kSemanticStateSchema == 10);
 static_assert(fsim::app::kDesignIrStateSchema == 31);
 static_assert(fsim::app::kCompiledHirBundleSchema == 16);
-static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 58);
+static_assert(fsim::app::kSystemVerilogConstraintHirStateSchema == 59);
 static_assert(fsim::app::kSystemVerilogCoverageStateSchema == 11);
 static_assert(fsim::app::kSystemVerilogUvmStateSchema == 4);
 static_assert(fsim::app::kVhdlHirStateSchema == 42);
