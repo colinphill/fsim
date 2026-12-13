@@ -2505,19 +2505,15 @@ void Interpreter::Impl::StaticKernel::take_sva_reports(
 void Interpreter::Impl::StaticKernel::note_sva_code(
     const std::size_t index)
 {
+    // (Asked of the code without decoding it: KInstCode::contains.)
     const auto& compiled = members_[index].compiled;
     if (compiled
-        && std::ranges::any_of(compiled->code, [](const KInst& inst) {
-               return inst.op == KOp::sva_tick || inst.op == KOp::sva_outcome
-                   || inst.op == KOp::sva_sampled_load
-                   || inst.op == KOp::sva_report;
-           })) {
+        && (compiled->code.contains(KOp::sva_tick) || compiled->code.contains(KOp::sva_outcome)
+            || compiled->code.contains(KOp::sva_sampled_load)
+            || compiled->code.contains(KOp::sva_report))) {
         sva_table_used_ = true;
     }
-    if (compiled
-        && std::ranges::any_of(compiled->code, [](const KInst& inst) {
-               return inst.op == KOp::sva_report;
-           })) {
+    if (compiled && compiled->code.contains(KOp::sva_report)) {
         sva_reports_used_ = true;
         impl_.ensure_host_request_drain();
     }

@@ -17,6 +17,8 @@
 #include <new>
 #include <limits>
 #include <optional>
+#include <bitset>
+#include <algorithm>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -1617,13 +1619,24 @@ public:
                      : (encoded_.capacity() + sizeof(KInst) - 1U) / sizeof(KInst);
     }
     /// Instructions kept as `count` encoded ones (BodyWriter::grouped's
-    /// bytes), decoded on first use.
-    void hold_encoded(std::string encoded, const std::size_t count)
+    /// bytes) with the operations among them, decoded on first use.
+    void hold_encoded(std::string encoded, const std::size_t count,
+        const std::bitset<256>& operations)
     {
         code_ = { };
         encoded_ = std::move(encoded);
         count_ = count;
+        operations_ = operations;
         held_ = false;
+    }
+    /// Whether an instruction has operation `op` (answered without decoding
+    /// encoded instructions).
+    [[nodiscard]] bool contains(const KOp op) const
+    {
+        if (!held_) {
+            return operations_.test(static_cast<std::size_t>(op));
+        }
+        return std::ranges::any_of(code_, [op](const KInst& inst) { return inst.op == op; });
     }
     /// The encoded bytes, while not decoded.
     [[nodiscard]] const std::string* encoded() const noexcept
@@ -1667,6 +1680,7 @@ private:
     mutable std::vector<KInst> code_;
     mutable std::string encoded_;
     mutable std::size_t count_ { };
+    std::bitset<256> operations_;
     mutable bool held_ { true };
 };
 

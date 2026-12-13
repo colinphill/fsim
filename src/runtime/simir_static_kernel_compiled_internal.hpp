@@ -1847,13 +1847,21 @@ public:
             return false;
         }
         std::array<std::uint64_t, 4U> four { };
+        std::bitset<256> operations;
         for (std::uint64_t inst = 0U; inst < count * 3U; ++inst) {
             if (!group(four)) {
                 return false;
             }
+            // The first group of an instruction leads with its operation.
+            if (inst % 3U == 0U) {
+                if (four[0] >= operations.size()) {
+                    return false;
+                }
+                operations.set(static_cast<std::size_t>(four[0]));
+            }
         }
         code.hold_encoded(std::string { bytes_.substr(begin, at_ - begin) },
-            static_cast<std::size_t>(count));
+            static_cast<std::size_t>(count), operations);
         return true;
     }
     bool body(static_kernel_detail::CompiledBody& body)
