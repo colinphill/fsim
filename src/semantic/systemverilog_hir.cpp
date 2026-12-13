@@ -1355,11 +1355,6 @@ std::string class_hir_error(const Model& semantics,
 
 void Hir::note_mutation() noexcept { ++revision_; }
 
-const std::vector<Unit>& Hir::units() const noexcept { return units_; }
-const std::vector<Declaration>& Hir::declarations() const noexcept {
-    return declarations_;
-}
-const std::vector<TypeDefinition>& Hir::types() const noexcept { return types_; }
 
 const Declaration* Hir::find_declaration(const DeclarationId id) const noexcept
 {
@@ -1493,13 +1488,13 @@ std::shared_ptr<const Hir::ExpressionLoader> Hir::DeferredExpressions::pending()
 template <typename Fill>
 void Hir::DeferredExpressions::load(const Fill& fill) const
 {
-    if (!state_) {
+    if (ready()) {
         return;
     }
     const std::lock_guard lock { state_->mutex };
-    if (!state_->done) {
+    if (!state_->done.load(std::memory_order_relaxed)) {
         fill(state_->loader);
-        state_->done = true;
+        state_->done.store(true, std::memory_order_release);
     }
 }
 
@@ -1524,7 +1519,9 @@ void Hir::load_expressions() const
 
 const Expression* Hir::find_expression(const ExpressionId id) const
 {
-    load_expressions();
+    if (!deferred_expressions_.ready()) {
+        load_expressions();
+    }
     if (const auto* record = expression_ids_.find(expressions_, id, structure_generation_)) {
         return record;
     }
@@ -1625,30 +1622,6 @@ const Expression* Hir::find_interned_constant(
     return position < interned_->records.size()
         ? &interned_->records[position]
         : nullptr;
-}
-const std::vector<Expression>& Hir::expressions() const {
-    load_expressions();
-    return expressions_;
-}
-const std::vector<Statement>& Hir::statements() const noexcept {
-    return statements_;
-}
-const std::vector<Process>& Hir::processes() const noexcept {
-    return processes_;
-}
-const std::vector<ClassDeclaration>& Hir::classes() const noexcept {
-    return classes_;
-}
-const std::vector<Instance>& Hir::instances() const noexcept {
-    return instances_;
-}
-const std::vector<UdpDeclaration>& Hir::udps() const noexcept { return udps_; }
-const std::vector<DpiDeclaration>& Hir::dpi_declarations() const noexcept {
-    return dpi_declarations_;
-}
-const std::vector<CovergroupInstance>&
-Hir::covergroup_instances() const noexcept {
-    return covergroup_instances_;
 }
 std::vector<Unit>& Hir::mutable_units() noexcept {
     note_mutation();

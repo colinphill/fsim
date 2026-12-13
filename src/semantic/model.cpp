@@ -485,38 +485,6 @@ ProcessId Model::add_process_identity(
     return id;
 }
 
-const std::vector<SourceFile>& Model::source_files() const noexcept {
-    return source_files_;
-}
-const std::vector<Expansion>& Model::expansions() const noexcept {
-    return expansions_;
-}
-const std::vector<SourceSpan>& Model::source_spans() const noexcept {
-    return source_spans_;
-}
-const std::vector<Origin>& Model::origins() const noexcept { return origins_; }
-const std::vector<Scope>& Model::scopes() const noexcept { return scopes_; }
-const std::vector<Unit>& Model::units() const noexcept { return units_; }
-const std::vector<Type>& Model::types() const noexcept { return types_; }
-const std::vector<Value>& Model::values() const noexcept { return values_; }
-const std::vector<Instance>& Model::instances() const noexcept {
-    return instances_;
-}
-const std::vector<Declaration>& Model::declarations() const noexcept {
-    return declarations_;
-}
-const std::vector<ExpressionIdentity>&
-Model::expression_identities() const noexcept {
-    return expression_identities_;
-}
-const std::vector<StatementIdentity>&
-Model::statement_identities() const noexcept {
-    return statement_identities_;
-}
-const std::vector<ProcessIdentity>&
-Model::process_identities() const noexcept {
-    return process_identities_;
-}
 
 const SourceSpan* find_source_span(
     const Model& model, const SourceSpanId id) noexcept

@@ -677,22 +677,22 @@ public:
         SourceSpanId source,
         OriginId origin);
 
-    [[nodiscard]] const std::vector<SourceFile>& source_files() const noexcept;
-    [[nodiscard]] const std::vector<Expansion>& expansions() const noexcept;
-    [[nodiscard]] const std::vector<SourceSpan>& source_spans() const noexcept;
-    [[nodiscard]] const std::vector<Origin>& origins() const noexcept;
-    [[nodiscard]] const std::vector<Scope>& scopes() const noexcept;
-    [[nodiscard]] const std::vector<Unit>& units() const noexcept;
-    [[nodiscard]] const std::vector<Type>& types() const noexcept;
-    [[nodiscard]] const std::vector<Value>& values() const noexcept;
-    [[nodiscard]] const std::vector<Instance>& instances() const noexcept;
-    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept;
+    [[nodiscard]] const std::vector<SourceFile>& source_files() const noexcept { return source_files_; }
+    [[nodiscard]] const std::vector<Expansion>& expansions() const noexcept { return expansions_; }
+    [[nodiscard]] const std::vector<SourceSpan>& source_spans() const noexcept { return source_spans_; }
+    [[nodiscard]] const std::vector<Origin>& origins() const noexcept { return origins_; }
+    [[nodiscard]] const std::vector<Scope>& scopes() const noexcept { return scopes_; }
+    [[nodiscard]] const std::vector<Unit>& units() const noexcept { return units_; }
+    [[nodiscard]] const std::vector<Type>& types() const noexcept { return types_; }
+    [[nodiscard]] const std::vector<Value>& values() const noexcept { return values_; }
+    [[nodiscard]] const std::vector<Instance>& instances() const noexcept { return instances_; }
+    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept { return declarations_; }
     [[nodiscard]] const std::vector<ExpressionIdentity>&
-    expression_identities() const noexcept;
+    expression_identities() const noexcept { return expression_identities_; }
     [[nodiscard]] const std::vector<StatementIdentity>&
-    statement_identities() const noexcept;
+    statement_identities() const noexcept { return statement_identities_; }
     [[nodiscard]] const std::vector<ProcessIdentity>&
-    process_identities() const noexcept;
+    process_identities() const noexcept { return process_identities_; }
 
 private:
     struct FileKey {

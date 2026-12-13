@@ -379,11 +379,6 @@ void Hir::note_mutation(const HirTable table) noexcept
     table_revisions_[static_cast<std::size_t>(table)] = ++revision_;
 }
 
-const std::vector<Unit>& Hir::units() const noexcept { return units_; }
-const std::vector<Declaration>& Hir::declarations() const noexcept {
-    return declarations_;
-}
-const std::vector<TypeDefinition>& Hir::types() const noexcept { return types_; }
 
 const Declaration* Hir::find_declaration(const DeclarationId id) const noexcept
 {
@@ -413,21 +408,6 @@ const Process* Hir::find_process(const ProcessId id) const noexcept
 const Instance* Hir::find_instance(const InstanceId id) const noexcept
 {
     return instance_ids_.find(instances_, id, structure_generation_);
-}
-const std::vector<OverloadSet>& Hir::overload_sets() const noexcept {
-    return overload_sets_;
-}
-const std::vector<Expression>& Hir::expressions() const noexcept {
-    return expressions_;
-}
-const std::vector<Statement>& Hir::statements() const noexcept {
-    return statements_;
-}
-const std::vector<Process>& Hir::processes() const noexcept {
-    return processes_;
-}
-const std::vector<Instance>& Hir::instances() const noexcept {
-    return instances_;
 }
 
 std::vector<Unit>& Hir::mutable_units() noexcept {

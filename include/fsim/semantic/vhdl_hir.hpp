@@ -2485,9 +2485,9 @@ public:
         revision_ = source.revision_;
     }
 
-    [[nodiscard]] const std::vector<Unit>& units() const noexcept;
-    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept;
-    [[nodiscard]] const std::vector<TypeDefinition>& types() const noexcept;
+    [[nodiscard]] const std::vector<Unit>& units() const noexcept { return units_; }
+    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept { return declarations_; }
+    [[nodiscard]] const std::vector<TypeDefinition>& types() const noexcept { return types_; }
     /// The declaration or type with `id`, or nullptr.
     [[nodiscard]] const Declaration* find_declaration(
         DeclarationId id) const noexcept;
@@ -2500,11 +2500,11 @@ public:
         StatementId id) const noexcept;
     [[nodiscard]] const Process* find_process(ProcessId id) const noexcept;
     [[nodiscard]] const Instance* find_instance(InstanceId id) const noexcept;
-    [[nodiscard]] const std::vector<OverloadSet>& overload_sets() const noexcept;
-    [[nodiscard]] const std::vector<Expression>& expressions() const noexcept;
-    [[nodiscard]] const std::vector<Statement>& statements() const noexcept;
-    [[nodiscard]] const std::vector<Process>& processes() const noexcept;
-    [[nodiscard]] const std::vector<Instance>& instances() const noexcept;
+    [[nodiscard]] const std::vector<OverloadSet>& overload_sets() const noexcept { return overload_sets_; }
+    [[nodiscard]] const std::vector<Expression>& expressions() const noexcept { return expressions_; }
+    [[nodiscard]] const std::vector<Statement>& statements() const noexcept { return statements_; }
+    [[nodiscard]] const std::vector<Process>& processes() const noexcept { return processes_; }
+    [[nodiscard]] const std::vector<Instance>& instances() const noexcept { return instances_; }
 
     std::vector<Unit>& mutable_units() noexcept;
     std::vector<Declaration>& mutable_declarations() noexcept;

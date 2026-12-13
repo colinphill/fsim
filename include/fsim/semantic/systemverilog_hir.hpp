@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include "fsim/semantic/model.hpp"
 #include "fsim/support/dpi_identity.hpp"
@@ -3573,9 +3574,9 @@ public:
     }
     void note_structure_changed() noexcept { ++structure_generation_; }
 
-    [[nodiscard]] const std::vector<Unit>& units() const noexcept;
-    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept;
-    [[nodiscard]] const std::vector<TypeDefinition>& types() const noexcept;
+    [[nodiscard]] const std::vector<Unit>& units() const noexcept { return units_; }
+    [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept { return declarations_; }
+    [[nodiscard]] const std::vector<TypeDefinition>& types() const noexcept { return types_; }
     /// The declaration or type with `id`, or nullptr.
     [[nodiscard]] const Declaration* find_declaration(
         DeclarationId id) const noexcept;
@@ -3594,16 +3595,24 @@ public:
         StatementId id) const noexcept;
     [[nodiscard]] const Process* find_process(ProcessId id) const noexcept;
     [[nodiscard]] const Instance* find_instance(InstanceId id) const noexcept;
-    [[nodiscard]] const std::vector<Expression>& expressions() const;
-    [[nodiscard]] const std::vector<Statement>& statements() const noexcept;
-    [[nodiscard]] const std::vector<Process>& processes() const noexcept;
-    [[nodiscard]] const std::vector<ClassDeclaration>& classes() const noexcept;
-    [[nodiscard]] const std::vector<Instance>& instances() const noexcept;
-    [[nodiscard]] const std::vector<UdpDeclaration>& udps() const noexcept;
+    // (Inline: a table that is not deferred, or already read in, costs one
+    // load per call; it is read per id lookup, deep dive F1.)
+    [[nodiscard]] const std::vector<Expression>& expressions() const
+    {
+        if (!deferred_expressions_.ready()) {
+            load_expressions();
+        }
+        return expressions_;
+    }
+    [[nodiscard]] const std::vector<Statement>& statements() const noexcept { return statements_; }
+    [[nodiscard]] const std::vector<Process>& processes() const noexcept { return processes_; }
+    [[nodiscard]] const std::vector<ClassDeclaration>& classes() const noexcept { return classes_; }
+    [[nodiscard]] const std::vector<Instance>& instances() const noexcept { return instances_; }
+    [[nodiscard]] const std::vector<UdpDeclaration>& udps() const noexcept { return udps_; }
     [[nodiscard]] const std::vector<DpiDeclaration>&
-    dpi_declarations() const noexcept;
+    dpi_declarations() const noexcept { return dpi_declarations_; }
     [[nodiscard]] const std::vector<CovergroupInstance>&
-    covergroup_instances() const noexcept;
+    covergroup_instances() const noexcept { return covergroup_instances_; }
 
     std::vector<Unit>& mutable_units() noexcept;
     std::vector<Declaration>& mutable_declarations() noexcept;
@@ -3640,6 +3649,12 @@ private:
         ~DeferredExpressions() = default;
         // The loader while the table is not filled.
         [[nodiscard]] std::shared_ptr<const ExpressionLoader> pending() const;
+        // Whether the table needs no load: none was deferred, or it was
+        // read in.
+        [[nodiscard]] bool ready() const noexcept
+        {
+            return !state_ || state_->done.load(std::memory_order_acquire);
+        }
         // Runs `fill` once for this HIR, under the lock.
         template <typename Fill>
         void load(const Fill& fill) const;
@@ -3648,7 +3663,7 @@ private:
         struct State {
             ExpressionLoader loader;
             std::mutex mutex;
-            bool done { };
+            std::atomic<bool> done { };
         };
         std::shared_ptr<State> state_;
     };
