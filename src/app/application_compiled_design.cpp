@@ -4,6 +4,7 @@
 #include "application_design_artifact_codec_internal.hpp"
 #include "application_standard_library_artifact.hpp"
 
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
@@ -1051,6 +1052,55 @@ bool relocate_compiled_design_sources(
     const auto mapping_index = prepare_source_mappings(mappings, diagnostics);
     if (!mapping_index) {
         return false;
+    }
+    // Every mapping keeps its name (a design normalized to its own
+    // producers, an object loaded where it was published): when every
+    // name the pass would relocate already maps to itself, nothing
+    // changes, and the semantic model is not rebuilt (R9, E4). An unmapped
+    // name takes the full pass, which reports it; verify mode always does.
+    if (!semantic::lookup_verify_enabled()
+        && std::ranges::all_of(mappings, [](const library::SourceNameMapping& mapping) {
+               return mapping.producer_name == mapping.logical_name;
+           })) {
+        const auto unchanged = [&](const std::string& name) {
+            const auto projection = project_source_name(name, *mapping_index);
+            return projection.valid && projection.value == name;
+        };
+        bool same = true;
+        for (const auto& file : design.semantics.source_files()) {
+            same = same && unchanged(file.physical_name);
+        }
+        for (const auto& expansion : design.semantics.expansions()) {
+            const auto projection
+                = project_expansion_description(expansion.description, *mapping_index);
+            same = same && projection.valid && projection.value == expansion.description;
+        }
+        for (const auto& span : design.semantics.source_spans()) {
+            same = same && unchanged(span.logical_name);
+        }
+        for (const auto& dependency : design.dependencies()) {
+            same = same && unchanged(dependency.logical_name);
+        }
+        for (const auto& unit : design.systemverilog_hir.units()) {
+            for (const auto& dependency : unit.source_dependencies) {
+                same = same && unchanged(dependency);
+            }
+        }
+        for (const auto& unit : design.vhdl_hir.units()) {
+            for (const auto& dependency : unit.source_dependencies) {
+                same = same && unchanged(dependency);
+            }
+        }
+        if (same) {
+            // The full pass's check that equal names keep one content.
+            std::vector<SourceIdentity> identities;
+            identities.reserve(design.semantics.source_files().size());
+            for (const auto& file : design.semantics.source_files()) {
+                identities.push_back(source_identity(file));
+            }
+            return validate_relocated_source_identities(
+                identities, design.semantics.source_files(), diagnostics);
+        }
     }
     auto records = std::move(design.semantics).take_records();
     std::vector<std::string> producer_source_names;
