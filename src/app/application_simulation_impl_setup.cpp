@@ -492,9 +492,10 @@ std::unique_ptr<runtime::simir::Interpreter> create_simulation_interpreter(
     }
     if ((built.cone_fusion || built.kernel_access.admit) && kernel) {
         // An ahead-of-time build plans and builds the kernel on the --jobs
-        // threads; a simulation that plans its own kernel uses the
-        // machine's (Q-C4-4 (a), owner 12-12: the plan and member build
-        // stages run in parallel on a first run as they do ahead of time).
+        // threads; a simulation that plans its own kernel uses up to 4
+        // (Q-C4-4 (a), owner 12-12: the plan and member build stages run
+        // in parallel on a first run as they do ahead of time; more threads
+        // raised the SV first run's peak RSS for no further gain).
 #if defined(FSIM_HAS_LLVM)
         const support::ParallelJobsScope jobs {
             compiler::StaticKernelAheadOfTimeScope::active()

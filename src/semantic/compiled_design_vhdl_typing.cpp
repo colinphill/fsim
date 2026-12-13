@@ -3534,7 +3534,8 @@ private:
         if (parts.size() > 1U) {
             // `I.F` through a package instance (4.9) selects F of the
             // instance, whose profile follows the instance's generic map.
-            if (!instance_names_.contains(parts.front().index()) && !lookup_verify_enabled()) {
+            const bool skip_prefix = !instance_names_.contains(parts.front().index());
+            if (skip_prefix && !lookup_verify_enabled()) {
                 return std::ranges::any_of(name.overloads, generic)
                     || (name.selected && generic(*name.selected));
             }
@@ -3552,6 +3553,9 @@ private:
                     : std::nullopt;
                 return !(copy && copy->root == *found->nested_scope);
             });
+            if (skip_prefix && instance) {
+                lookup_mismatch("Typing::generic_named: a package instance outside the name set");
+            }
             return instance || std::ranges::any_of(name.overloads, generic)
                 || (name.selected && generic(*name.selected));
         }
@@ -3582,9 +3586,11 @@ private:
         for (const auto& declaration : declarations) {
             if (declaration.form == Form::generic_function_instance
                 || declaration.form == Form::generic_procedure_instance) {
-                generic_names_.insert(support::vhdl_symbol(declaration.name).index());
+                // (Keyed as the regions key a declaration: an extended
+                // identifier by its spelling; audit F1.)
+                generic_names_.insert(declaration_symbol(declaration).index());
             } else if (declaration.form == Form::package_instance) {
-                instance_names_.insert(support::vhdl_symbol(declaration.name).index());
+                instance_names_.insert(declaration_symbol(declaration).index());
             }
         }
         generic_names_for_ = declarations.size();

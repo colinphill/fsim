@@ -1058,8 +1058,10 @@ bool relocate_compiled_design_sources(
     // name the pass would relocate already maps to itself, nothing
     // changes, and the semantic model is not rebuilt (R9, E4). An unmapped
     // name takes the full pass, which reports it; verify mode always does.
-    if (!semantic::lookup_verify_enabled()
-        && std::ranges::all_of(mappings, [](const library::SourceNameMapping& mapping) {
+    // (In verify mode the decision is taken too, and the full pass below
+    // checks it: audit F2.)
+    bool verify_unchanged = false;
+    if (std::ranges::all_of(mappings, [](const library::SourceNameMapping& mapping) {
                return mapping.producer_name == mapping.logical_name;
            })) {
         const auto unchanged = [&](const std::string& name) {
@@ -1091,15 +1093,37 @@ bool relocate_compiled_design_sources(
                 same = same && unchanged(dependency);
             }
         }
-        if (same) {
+        if (same && semantic::lookup_verify_enabled()) {
+            verify_unchanged = true;
+        } else if (same) {
             // The full pass's check that equal names keep one content.
             std::vector<SourceIdentity> identities;
             identities.reserve(design.semantics.source_files().size());
             for (const auto& file : design.semantics.source_files()) {
                 identities.push_back(source_identity(file));
             }
-            return validate_relocated_source_identities(
-                identities, design.semantics.source_files(), diagnostics);
+            if (!validate_relocated_source_identities(
+                    identities, design.semantics.source_files(), diagnostics)) {
+                return false;
+            }
+            // The full pass leaves current lookup indexes (audit F3).
+            if (!design.lookup_indexes_current()) {
+                design.refresh_lookup_indexes();
+            }
+            return true;
+        }
+    }
+    // The names the early exit would have kept, for verify mode's check.
+    std::vector<std::string> kept_names;
+    if (verify_unchanged) {
+        for (const auto& file : design.semantics.source_files()) {
+            kept_names.push_back(file.physical_name);
+        }
+        for (const auto& span : design.semantics.source_spans()) {
+            kept_names.push_back(span.logical_name);
+        }
+        for (const auto& dependency : design.dependencies()) {
+            kept_names.push_back(dependency.logical_name);
         }
     }
     auto records = std::move(design.semantics).take_records();
@@ -1214,6 +1238,24 @@ bool relocate_compiled_design_sources(
         return false;
     }
     design.refresh_lookup_indexes();
+    // Verify mode: the early exit's decision kept every name the full pass
+    // left (audit F2).
+    if (verify_unchanged) {
+        std::vector<std::string> relocated;
+        for (const auto& file : design.semantics.source_files()) {
+            relocated.push_back(file.physical_name);
+        }
+        for (const auto& span : design.semantics.source_spans()) {
+            relocated.push_back(span.logical_name);
+        }
+        for (const auto& dependency : design.dependencies()) {
+            relocated.push_back(dependency.logical_name);
+        }
+        if (relocated != kept_names) {
+            semantic::lookup_mismatch(
+                "relocate_compiled_design_sources: an identity relocation changed a name");
+        }
+    }
     return true;
 }
 
