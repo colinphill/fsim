@@ -58,9 +58,15 @@ inline constexpr std::string_view uvm_library_name = "uvm";
 // library uvm name by fingerprint); nothing when none depends on uvm.
 void append_dependent_uvm_library_catalog(WorkspaceCatalogs& catalogs);
 
+// With `library_names` (a VHDL compile's references, lowercase), only the
+// catalogs of the libraries it names, the target's, and the libraries their
+// artifacts depend on, transitively: a VHDL unit of another library is
+// visible only through its library's name (IEEE 1076-2019 13.2), so no
+// other catalog can contribute (deep dive F11).
 [[nodiscard]] std::optional<WorkspaceCatalogs> workspace_catalogs(
     const workspace::Store&, const workspace::LibraryCatalog* target,
-    diagnostic::Engine&);
+    diagnostic::Engine&,
+    const std::unordered_set<std::string>* library_names = nullptr);
 [[nodiscard]] std::vector<WorkspaceObjectSelection> workspace_object_selections(
     const workspace::Store&, const WorkspaceCatalogs&,
     std::string_view replacement_library, std::span<const std::string> replaced_sources,

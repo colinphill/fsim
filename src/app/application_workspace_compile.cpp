@@ -1004,7 +1004,11 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
                    << sources.library << "'\n";
         }
     }
-    auto catalogs = workspace_catalogs(store, &transaction->catalog(), diagnostics);
+    // A VHDL compile reads only the catalogs its sources can name (deep
+    // dive F11); the verify-mode full-environment compile reads all.
+    auto catalogs = workspace_catalogs(store, &transaction->catalog(), diagnostics,
+        references != nullptr && references->libraries_by_name
+            ? &references->names : nullptr);
     if (!catalogs) {
         return 1;
     }

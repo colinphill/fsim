@@ -528,7 +528,8 @@ bool workspace_error(diagnostic::Engine& diagnostics, std::string message,
 }
 
 std::optional<WorkspaceCatalogs> workspace_catalogs(const workspace::Store& store,
-    const workspace::LibraryCatalog* target, diagnostic::Engine& diagnostics)
+    const workspace::LibraryCatalog* target, diagnostic::Engine& diagnostics,
+    const std::unordered_set<std::string>* const library_names)
 {
     std::string error;
     // Each catalog is read (and so validated) below, except the target's,
@@ -543,17 +544,69 @@ std::optional<WorkspaceCatalogs> workspace_catalogs(const workspace::Store& stor
     if (target) {
         result.push_back(*target);
     }
-    for (const auto& location : *locations) {
-        if (target && location.name == target->location.name) {
-            continue;
+    if (library_names == nullptr) {
+        for (const auto& location : *locations) {
+            if (target && location.name == target->location.name) {
+                continue;
+            }
+            auto catalog = store.read_library(location.name, error);
+            if (!catalog) {
+                workspace_error(diagnostics, std::move(error));
+                return std::nullopt;
+            }
+            result.push_back(std::move(*catalog));
         }
-        auto catalog = store.read_library(location.name, error);
-        if (!catalog) {
-            workspace_error(diagnostics, std::move(error));
-            return std::nullopt;
-        }
-        result.push_back(std::move(*catalog));
+        return result;
     }
+    // The named libraries, then the libraries the artifacts read so far
+    // depend on, in workspace order each round.
+    std::unordered_set<std::string> wanted;
+    for (const auto& location : *locations) {
+        if (library_names->contains(support::ascii_lower(location.name))) {
+            wanted.insert(location.name);
+        }
+    }
+    std::unordered_set<std::string> read;
+    if (target) {
+        read.insert(target->location.name);
+    }
+    const auto want_dependencies = [&](const workspace::LibraryCatalog& catalog) {
+        for (const auto& artifact : catalog.artifacts) {
+            for (const auto& dependency : artifact.dependencies) {
+                wanted.insert(dependency.library);
+            }
+        }
+    };
+    if (target) {
+        want_dependencies(*target);
+    }
+    for (bool more = true; more;) {
+        more = false;
+        for (const auto& location : *locations) {
+            if (read.contains(location.name) || !wanted.contains(location.name)) {
+                continue;
+            }
+            auto catalog = store.read_library(location.name, error);
+            if (!catalog) {
+                workspace_error(diagnostics, std::move(error));
+                return std::nullopt;
+            }
+            read.insert(location.name);
+            want_dependencies(*catalog);
+            result.push_back(std::move(*catalog));
+            more = true;
+        }
+    }
+    // In workspace order after the target, as reading every catalog gives
+    // them (the environment's object order follows it).
+    std::unordered_map<std::string, std::size_t> position;
+    for (std::size_t at = 0; at < locations->size(); ++at) {
+        position.emplace((*locations)[at].name, at);
+    }
+    std::stable_sort(result.begin() + (target ? 1 : 0), result.end(),
+        [&](const workspace::LibraryCatalog& left, const workspace::LibraryCatalog& right) {
+            return position.at(left.location.name) < position.at(right.location.name);
+        });
     return result;
 }
 
