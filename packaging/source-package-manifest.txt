@@ -922,6 +922,7 @@ src/app/tcl_transcript.cpp
 src/app/tcl_transcript.hpp
 src/app/tcl_workspace_commands.cpp
 src/artifact/container.cpp
+src/artifact/container_format.hpp
 src/artifact/coverage_database.cpp
 src/artifact/coverage_database_codec.cpp
 src/artifact/coverage_database_merge.cpp

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "fsim/support/sqlite_database.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -19,11 +18,11 @@
 namespace fsim::artifact {
 
 // Every fsim artifact (object, design snapshot, exported library) is one
-// SQLite file: a `meta` table of text properties and named payloads stored
-// as ordered chunks. Chunks keep each value below SQLite's value limit and
-// bound the memory a streamed payload needs.
-inline constexpr std::int32_t kContainerApplicationId = 0x4653494D; // "FSIM"
-inline constexpr std::int32_t kContainerSchema = 1;
+// plain file of text properties and named payloads stored as ordered chunks
+// (src/artifact/container_format.hpp; schema 2, analysis plan B3, 12-13: it
+// was a SQLite database). Chunks bound the memory a streamed payload needs.
+// A file of another schema is not read: regenerate the artifact.
+inline constexpr std::int32_t kContainerSchema = 2;
 /// The largest chunk a container may hold (readers accept up to this).
 inline constexpr std::size_t kContainerChunkBytes = 16U * 1024U * 1024U;
 /// The chunk size of a streamed payload (put_stream), which buffers one
@@ -33,9 +32,9 @@ inline constexpr std::size_t kContainerChunkBytes = 16U * 1024U * 1024U;
 inline constexpr std::size_t kContainerWriteChunkBytes = 4U * 1024U * 1024U;
 static_assert(kContainerWriteChunkBytes <= kContainerChunkBytes);
 
-// SQLite page size of a new container. Objects are many and mostly small,
-// so they use small pages; snapshots and libraries hold large payloads,
-// which read about a third faster from 64 KiB pages.
+// The expected size of a new container's payloads: objects are many and
+// mostly small (compact), snapshots and libraries hold large payloads
+// (bulk). Schema 2 lays both out the same way.
 enum class ContainerPages : std::uint8_t { compact, bulk };
 
 struct ContainerEntry {
@@ -77,11 +76,19 @@ public:
     [[nodiscard]] std::unique_ptr<std::streambuf> open_chunks(
         std::string_view name, std::string& error);
 
+    ContainerReader(ContainerReader&&) noexcept;
+    ContainerReader& operator=(ContainerReader&&) noexcept;
+    ContainerReader(const ContainerReader&) = delete;
+    ContainerReader& operator=(const ContainerReader&) = delete;
+    ~ContainerReader();
+
+    struct State;
+
 private:
-    ContainerReader(std::filesystem::path, support::sqlite::Database);
+    ContainerReader(std::filesystem::path, std::unique_ptr<State>);
 
     std::filesystem::path path_;
-    support::sqlite::Database database_;
+    std::unique_ptr<State> state_;
 };
 
 class ContainerWriter final {
@@ -119,20 +126,22 @@ public:
         return destination_;
     }
 
+    struct State;
+
 private:
     class ChunkBuffer;
 
     ContainerWriter(std::filesystem::path destination, std::filesystem::path temporary,
-        support::sqlite::Database);
+        std::unique_ptr<State>);
     [[nodiscard]] bool put_chunk(std::string_view name, std::uint64_t ordinal,
         std::string_view bytes, std::string& error);
     [[nodiscard]] bool put_entry(const ContainerEntry&, std::string& error);
 
     std::filesystem::path destination_;
     std::filesystem::path temporary_;
-    support::sqlite::Database database_;
-    // Serializes the statements of concurrent put/put_stream calls.
-    std::unique_ptr<std::mutex> statements_ = std::make_unique<std::mutex>();
+    // The open file and what its index will hold; its mutex serializes the
+    // writes of concurrent put/put_stream calls.
+    std::unique_ptr<State> state_;
     bool published_ {};
 };
 

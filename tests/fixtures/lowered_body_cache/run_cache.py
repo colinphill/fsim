@@ -22,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 
@@ -56,23 +55,50 @@ def cache_counts(output):
     return counts
 
 
+def container_contents(path):
+    """The meta properties and payloads of an fsim container file (schema 2,
+    src/artifact/container_format.hpp): header, chunks, index, footer."""
+    data = path.read_bytes()
+    if data[:8] != b"FSIMART\0" or data[-8:] != b"FSIMEND\0":
+        raise SystemExit(f"{path} is not an fsim container")
+    index_offset, index_size, _ = struct.unpack_from("<QQQ", data, len(data) - 32)
+    index = memoryview(data)[index_offset:index_offset + index_size]
+    at = 0
+
+    def u64():
+        nonlocal at
+        (value,) = struct.unpack_from("<Q", index, at)
+        at += 8
+        return value
+
+    def string():
+        nonlocal at
+        size = u64()
+        value = bytes(index[at:at + size])
+        at += size
+        return value
+
+    meta = [(string(), string()) for _ in range(u64())]
+    payloads = []
+    for _ in range(u64()):
+        name = string()
+        u64()  # size
+        string()  # checksum
+        extents = [(u64(), u64()) for _ in range(u64())]
+        payloads.append((name, b"".join(data[offset:offset + length]
+                                        for offset, length in extents)))
+    return meta, payloads
+
+
 def design_digest(workspace):
     design = workspace / ".fsim" / "snapshots" / "default.fsimdesign"
-    connection = sqlite3.connect(f"file:{design}?mode=ro", uri=True)
+    meta, payloads = container_contents(design)
     digest = hashlib.sha256()
-    try:
-        tables = connection.execute(
-            "select name from sqlite_master where type='table' "
-            "order by name").fetchall()
-        for (table,) in tables:
-            rows = connection.execute(f'select * from "{table}"').fetchall()
-            for row in sorted(rows, key=repr):
-                digest.update(repr((table,) + tuple(
-                    hashlib.sha256(value).hexdigest()
-                    if isinstance(value, bytes) else value
-                    for value in row)).encode())
-    finally:
-        connection.close()
+    for key, value in meta:
+        digest.update(repr(("meta", key, value)).encode())
+    for name, payload in payloads:
+        digest.update(repr(("payload", name,
+                            hashlib.sha256(payload).hexdigest())).encode())
     return digest.hexdigest()
 
 

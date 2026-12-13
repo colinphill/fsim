@@ -841,8 +841,9 @@ publishing a bundled-source fallback that cannot reproduce the producer build.
 
 Workspace execution stores each managed library under `.fsim/libraries/<name>`
 (its `library.sqlite3` catalog beside one `.fsimobj` file per object) and each
-snapshot as `.fsim/snapshots/<name>.fsimdesign`. Every artifact is one SQLite
-file holding its payloads as checksummed blobs; none is read-only, and none
+snapshot as `.fsim/snapshots/<name>.fsimdesign`. Every artifact is one plain
+container file (schema 2: header, chunks, index, footer) holding its payloads
+as checksummed chunks; none is read-only, and none
 holds source text. Compilation gives each HDL primary unit its own object,
 named after the unit (`<entity>-<architecture>`, `<package>-body`), while
 retaining its required compilation context in the compiled-HIR bundle. SV

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../../src/artifact/container_format.hpp"
 #include "fsim/artifact/container.hpp"
-#include "fsim/support/sqlite_database.hpp"
+#include "fsim/support/native_filesystem.hpp"
+#include "fsim/support/payload_checksum.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <string>
 #include <utility>
@@ -52,38 +57,66 @@ inline void rewrite_container_payloads(const std::filesystem::path& path,
     assert(writer->publish(error));
 }
 
+// Rewrites a container's index in place (its chunks stay), recomputing the
+// index checksum: only fsim's own checks of the payloads can find the edit.
+inline void edit_container_index(const std::filesystem::path& path,
+    const std::function<void(artifact::container_format::Index&)>& edit)
+{
+    namespace format = artifact::container_format;
+    std::string bytes;
+    {
+        auto input = support::native_fs::open_ifstream(path, std::ios::binary);
+        assert(input);
+        bytes.assign(std::istreambuf_iterator<char> { input }, std::istreambuf_iterator<char> { });
+    }
+    assert(bytes.size() >= format::kHeaderBytes + format::kFooterBytes);
+    const auto footer = format::decode_footer(
+        std::string_view { bytes }.substr(bytes.size() - format::kFooterBytes));
+    assert(footer);
+    auto index = format::decode_index(
+        std::string_view { bytes }.substr(static_cast<std::size_t>(footer->index_offset),
+            static_cast<std::size_t>(footer->index_size)),
+        footer->index_offset);
+    assert(index);
+    edit(*index);
+    const auto index_bytes = format::encode_index(*index);
+    bytes.resize(static_cast<std::size_t>(footer->index_offset));
+    bytes += index_bytes;
+    bytes += format::encode_footer({ footer->index_offset, index_bytes.size(),
+        support::Xxh64::digest(index_bytes) });
+    auto output = support::native_fs::open_ofstream(path, std::ios::binary | std::ios::trunc);
+    assert(output);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    assert(output);
+}
+
 // Records a payload size without storing that many bytes, for tests of the
 // size checks readers apply before reading any chunk.
 inline void forge_container_payload_size(const std::filesystem::path& path,
     const std::string& name, const std::uint64_t size)
 {
-    std::string error;
-    support::sqlite::Database database { "container under test" };
-    assert(database.open(path, support::sqlite::Database::OpenMode::read_write_existing,
-        { }, error));
-    {
-        support::sqlite::Statement update { database,
-            "UPDATE payloads SET size = ?1 WHERE name = ?2", error };
-        assert(update && update.bind_integer(1, static_cast<std::int64_t>(size), error)
-            && update.bind_text(2, name, error) && update.finish(error));
-    }
-    assert(database.close(error));
+    bool found = false;
+    edit_container_index(path, [&](artifact::container_format::Index& index) {
+        for (auto& payload : index.payloads) {
+            if (payload.name == name) {
+                payload.size = size;
+                found = true;
+            }
+        }
+    });
+    assert(found);
 }
 
 // Drops one payload, as a damaged or partial artifact would.
 inline void remove_container_payload(const std::filesystem::path& path,
     const std::string& name)
 {
-    std::string error;
-    support::sqlite::Database database { "container under test" };
-    assert(database.open(path, support::sqlite::Database::OpenMode::read_write_existing,
-        { }, error));
-    for (const auto* sql : { "DELETE FROM payloads WHERE name = ?1",
-             "DELETE FROM chunks WHERE name = ?1" }) {
-        support::sqlite::Statement remove { database, sql, error };
-        assert(remove && remove.bind_text(1, name, error) && remove.finish(error));
-    }
-    assert(database.close(error));
+    edit_container_index(path, [&](artifact::container_format::Index& index) {
+        std::erase_if(index.payloads,
+            [&](const artifact::container_format::Payload& payload) {
+                return payload.name == name;
+            });
+    });
 }
 
 // The bytes of one container payload, unchecked by any fsim format.
