@@ -92,6 +92,9 @@ int main()
             // Names Windows spells its own way when they do not exist.
             root / "Dir" / "Sub" / "missing.",
             root / "Dir" / "Sub" / "nul",
+            root / "Dir" / "Sub" / "NUL.txt",
+            root / "Dir" / "Sub" / "com1",
+            root / "Dir" / "Sub" / "Con .vhd",
 #endif
         };
         for (const auto& query : queries) {

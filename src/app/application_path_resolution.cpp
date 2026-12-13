@@ -60,6 +60,37 @@ std::optional<std::filesystem::path> plain_leaf(const std::filesystem::path& pat
 #endif
 }
 
+#ifdef _WIN32
+// A reserved DOS device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9, the
+// superscript-digit COM/LPT forms, CONIN$, CONOUT$), with or without an
+// extension or trailing spaces: Windows resolves it as the device, which
+// FindFirstFileW reports as an entry of any directory. It resolves whole.
+[[nodiscard]] bool device_name(const std::wstring_view leaf) noexcept
+{
+    auto stem = leaf.substr(0, leaf.find(L'.'));
+    while (!stem.empty() && stem.back() == L' ') {
+        stem.remove_suffix(1);
+    }
+    std::wstring upper;
+    for (const wchar_t character : stem) {
+        upper.push_back(character >= L'a' && character <= L'z'
+                ? static_cast<wchar_t>(character - L'a' + L'A')
+                : character);
+    }
+    if (upper == L"CON" || upper == L"PRN" || upper == L"AUX" || upper == L"NUL"
+        || upper == L"CONIN$" || upper == L"CONOUT$") {
+        return true;
+    }
+    if (upper.size() == 4U
+        && (upper.starts_with(L"COM") || upper.starts_with(L"LPT"))) {
+        const wchar_t digit = upper[3];
+        return (digit >= L'0' && digit <= L'9') || digit == L'\u00B9'
+            || digit == L'\u00B2' || digit == L'\u00B3';
+    }
+    return false;
+}
+#endif
+
 // The spelling the resolution gives `leaf` inside the resolved directory
 // `parent`, or nothing when the entry must resolve whole: a symbolic link (a
 // reparse point on Windows) or an entry that cannot be inspected. On POSIX a
@@ -71,7 +102,8 @@ std::optional<std::filesystem::path> composed_leaf(
     const std::filesystem::path& parent, const std::filesystem::path& leaf)
 {
 #ifdef _WIN32
-    if (leaf.native().find_first_of(L"*?") != std::wstring::npos) {
+    if (leaf.native().find_first_of(L"*?") != std::wstring::npos
+        || device_name(leaf.native())) {
         return std::nullopt;
     }
     WIN32_FIND_DATAW found { };
