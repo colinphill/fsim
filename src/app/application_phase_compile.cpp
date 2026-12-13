@@ -130,7 +130,8 @@ bool publish_workspace_object(
     const std::filesystem::path& destination,
     diagnostic::Engine& diagnostics,
     const std::vector<std::filesystem::path>* roots,
-    const std::vector<library::SourceNameMapping>* const provenance_mappings) {
+    const std::vector<library::SourceNameMapping>* const provenance_mappings,
+    PublishSourceMemo* const source_memo) {
   if (config.source_sets.size() != 1
       || config.source_sets.front().language == project::Language::systemc) {
     diagnostics.error(
@@ -173,8 +174,19 @@ bool publish_workspace_object(
       [&](const library::VhdlPackageDependency& dependency) {
         return dependency.standard != metadata.standard;
       });
-  const auto object_reference = [&](const std::filesystem::path& path) {
-    return source_reference(path, config.base_directory, diagnostics);
+  const auto object_reference = [&](const std::filesystem::path& path)
+      -> std::optional<std::filesystem::path> {
+    if (source_memo != nullptr) {
+      if (const auto found = source_memo->references.find(path);
+          found != source_memo->references.end()) {
+        return found->second;
+      }
+    }
+    auto reference = source_reference(path, config.base_directory, diagnostics);
+    if (reference && source_memo != nullptr) {
+      source_memo->references.emplace(path, *reference);
+    }
+    return reference;
   };
   for (const auto& include : source_set.include_directories) {
     auto reference = object_reference(include);
@@ -225,19 +237,32 @@ bool publish_workspace_object(
           {support::path_to_utf8(path), support::path_to_utf8(*logical)});
       continue;
     }
-    // The text is read once to confirm it is what was compiled and to take
-    // its coverage facts; only its path and digest are stored.
-    auto contents = read_checked_source(
-        path, expected_digests.at(path), diagnostics);
-    if (!contents.has_value()) {
-      return false;
+    // The text is read once per compile to confirm it is what was compiled
+    // and to take its coverage facts; only its path and digest are stored.
+    const auto memo_key = std::pair { path, expected_digests.at(path) };
+    std::optional<artifact::ObjectSourceCoverage> coverage;
+    if (source_memo != nullptr) {
+      if (const auto found = source_memo->coverage.find(memo_key);
+          found != source_memo->coverage.end()) {
+        coverage = found->second;
+      }
+    }
+    if (!coverage) {
+      auto contents = read_checked_source(
+          path, expected_digests.at(path), diagnostics);
+      if (!contents.has_value()) {
+        return false;
+      }
+      coverage = source_coverage(*contents, metadata.language);
+      if (source_memo != nullptr) {
+        source_memo->coverage.emplace(memo_key, *coverage);
+      }
     }
     const auto logical_name = support::path_to_utf8(*logical);
     metadata.sources.push_back({
         logical_name, { }, expected_digests.at(path), metadata.language,
         metadata.standard, metadata.compatibility_profile});
-    metadata.source_coverage.push_back(
-        source_coverage(*contents, metadata.language));
+    metadata.source_coverage.push_back(std::move(*coverage));
     source_mappings.push_back({support::path_to_utf8(path), logical_name});
   }
   std::optional<std::vector<library::SourceNameMapping>> computed_mappings;

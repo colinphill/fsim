@@ -4,9 +4,11 @@
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/artifact/design.hpp"
+#include "fsim/artifact/object.hpp"
 #include "fsim/cli/driver.hpp"
 #include "fsim/library/source_mapping.hpp"
 
+#include <map>
 #include <string_view>
 
 namespace fsim::app {
@@ -48,6 +50,17 @@ int handle_workspace_library(const cli::Invocation&, const project::Config&,
 int handle_workspace_snapshot_info(const cli::Invocation&,
     const project::Config&, diagnostic::Engine&, std::ostream&, std::ostream&);
 
+// The source facts publish_workspace_object finds once per compile and
+// reuses for each of its objects (deep dive F8: an SV compile re-read and
+// SHA-256'd every source for every object, 19 times per file): a source's
+// logical reference, and the coverage facts of its text once that text was
+// read again and matched the digest it was compiled with.
+struct PublishSourceMemo {
+    std::map<std::filesystem::path, std::filesystem::path> references;
+    std::map<std::pair<std::filesystem::path, std::string>,
+        artifact::ObjectSourceCoverage> coverage;
+};
+
 // Publish a single selected compiled object using the checked source receipts.
 // With `roots`, the object records only those checked sources (and their
 // includes): the compilation unit its design units were parsed in.
@@ -58,7 +71,8 @@ bool publish_workspace_object(const project::Config&, const CheckedProject&,
     // The checked project's cache source mappings
     // (compiled_cache_source_mappings), when the caller publishes several
     // objects of one compile: computed once (R9).
-    const std::vector<library::SourceNameMapping>* provenance_mappings = nullptr);
+    const std::vector<library::SourceNameMapping>* provenance_mappings = nullptr,
+    PublishSourceMemo* source_memo = nullptr);
 
 } // namespace application_detail
 } // namespace fsim::app

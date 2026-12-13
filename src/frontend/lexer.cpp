@@ -121,7 +121,9 @@ class Lexer {
 
   [[nodiscard]] SourceSpan span(SourceLocation begin,
                                 SourceLocation end) const {
-    return SourceSpan{source_.name, begin, end, source_.name, {}};
+    // One interned name per lexer, copied into each span (it interned the
+    // path twice per token: deep dive F12).
+    return SourceSpan{name_, begin, end, name_, {}};
   }
 
   char advance() {
@@ -1015,6 +1017,7 @@ class Lexer {
   }
 
   SourceText source_;
+  SourceName name_{source_.name};
   Language language_;
   VhdlStandard vhdl_standard_;
   std::size_t index_{};

@@ -1618,6 +1618,7 @@ tests/app/line_directive_application_test.cpp
 tests/app/mixed_conversion_application_test.cpp
 tests/app/named_event_application_test.cpp
 tests/app/ordering_interaction_application_test.cpp
+tests/app/path_resolution_test.cpp
 tests/app/path_test_support.cpp
 tests/app/path_test_support.hpp
 tests/app/pla_application_test.cpp

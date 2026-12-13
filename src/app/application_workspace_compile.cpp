@@ -1233,6 +1233,8 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     // object of this compile (R9: computed once, not per object).
     stage.reset();
     stage.emplace("compile_publish");
+    // Each source is re-read and its references made once (deep dive F8).
+    PublishSourceMemo source_memo;
     const auto provenance_mappings = compiled_cache_source_mappings(
         checked, config.base_directory, diagnostics);
     if (!provenance_mappings) {
@@ -1276,7 +1278,7 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         const auto digests = compiled_unit_content_digests(
             *projection.design, sources.library);
         if (!publish_workspace_object(config, checked, std::move(*projection.design),
-                path, diagnostics, &roots, &*provenance_mappings)) {
+                path, diagnostics, &roots, &*provenance_mappings, &source_memo)) {
             return false;
         }
         const auto metadata = artifact::load_object_metadata(path, diagnostics);

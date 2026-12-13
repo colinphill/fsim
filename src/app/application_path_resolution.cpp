@@ -5,6 +5,10 @@
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -29,39 +33,56 @@ struct Memo {
 
 std::atomic<Memo*> active_memo { nullptr };
 
-// The last component of `path` when resolving it is resolving its parent and
-// appending it (analysis plan B1, 12-13): a plain name (not ".", ".." or
-// empty) whose entry is not a symbolic link, or does not exist. A source,
-// object or catalog path then costs one lstat instead of one readlink per
-// component; every directory resolves once per scope. Otherwise nothing.
-// On Windows a path resolves in one call (GetFinalPathNameByHandle), which
-// also gives each component its on-disk case that a composed path would not
-// have: there every path resolves whole, as before.
+// Resolving a path whose last component is a plain name (not ".", ".." or
+// empty) resolves its parent, through the scope's memo, and appends that
+// name (analysis plan B1, 12-13): every directory resolves once per scope
+// and a file costs one query of its own entry instead of one per component.
 std::optional<std::filesystem::path> plain_leaf(const std::filesystem::path& path)
 {
-#ifdef _WIN32
-    static_cast<void>(path);
-    return std::nullopt;
-#else
     const auto leaf = path.filename();
     if (leaf.empty() || leaf == "." || leaf == ".." || !path.has_parent_path()
         || path.parent_path() == path) {
         return std::nullopt;
     }
     return leaf;
-#endif
 }
 
-// Whether `entry` (a resolved directory joined with a plain leaf) names no
-// symbolic link: a real entry, or none.
-bool not_a_link(const std::filesystem::path& entry)
+// The spelling the resolution gives `leaf` inside the resolved directory
+// `parent`, or nothing when the entry must resolve whole: a symbolic link (a
+// reparse point on Windows) or an entry that cannot be inspected. A missing
+// entry keeps its spelling, as weakly_canonical keeps a missing tail. On
+// Windows the resolution spells a name as the directory stores it (its
+// case), which FindFirstFileW reports; a leaf with a wildcard character is
+// left to the full resolution.
+std::optional<std::filesystem::path> composed_leaf(
+    const std::filesystem::path& parent, const std::filesystem::path& leaf)
 {
-    std::error_code code;
-    const auto status = support::native_fs::symlink_status(entry, code);
-    if (code) {
-        return code == std::errc::no_such_file_or_directory;
+#ifdef _WIN32
+    if (leaf.native().find_first_of(L"*?") != std::wstring::npos) {
+        return std::nullopt;
     }
-    return !support::native_fs::is_symlink(status);
+    WIN32_FIND_DATAW found { };
+    const HANDLE search = FindFirstFileW(
+        support::path_for_native_io(parent / leaf).c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) {
+        const auto failure = GetLastError();
+        return failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND
+            ? std::optional { leaf } : std::nullopt;
+    }
+    FindClose(search);
+    if ((found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+        return std::nullopt;
+    }
+    return std::filesystem::path { found.cFileName };
+#else
+    std::error_code code;
+    const auto status = support::native_fs::symlink_status(parent / leaf, code);
+    if (code) {
+        return code == std::errc::no_such_file_or_directory
+            ? std::optional { leaf } : std::nullopt;
+    }
+    return support::native_fs::is_symlink(status) ? std::nullopt : std::optional { leaf };
+#endif
 }
 
 } // namespace
@@ -103,9 +124,9 @@ std::filesystem::path resolved_absolute_path(const std::filesystem::path& path)
     }
     std::optional<std::filesystem::path> result;
     if (const auto leaf = plain_leaf(path)) {
-        auto entry = resolved_absolute_path(path.parent_path()) / *leaf;
-        if (not_a_link(entry)) {
-            result = std::move(entry);
+        const auto parent = resolved_absolute_path(path.parent_path());
+        if (const auto spelled = composed_leaf(parent, *leaf)) {
+            result = parent / *spelled;
             if (semantic::lookup_verify_enabled()
                 && support::detail::normalized_absolute_path(path) != *result) {
                 semantic::lookup_mismatch(
@@ -148,9 +169,11 @@ std::filesystem::path resolved_weakly_canonical(
     if (const auto leaf = plain_leaf(path)) {
         std::error_code parent_error;
         const auto parent = resolved_weakly_canonical(path.parent_path(), parent_error);
-        if (!parent_error && not_a_link(parent / *leaf)) {
-            result.path = parent / *leaf;
-            composed = true;
+        if (!parent_error) {
+            if (const auto spelled = composed_leaf(parent, *leaf)) {
+                result.path = parent / *spelled;
+                composed = true;
+            }
         }
     }
     if (!composed) {

@@ -174,8 +174,15 @@ application_detail::load_object_workspace(
     if (!metadata.has_value()) {
       return std::nullopt;
     }
-    if (metadata->compilation_digest
-        != artifact::compute_object_compilation_digest(*metadata)) {
+    // load_object_metadata verified a well-formed digest against the
+    // object's inputs and units (validate_metadata); only a malformed one is
+    // left to reject here (it was recomputed per load: deep dive F14).
+    const auto& digest = metadata->compilation_digest;
+    if (digest.size() != 64U
+        || !std::ranges::all_of(digest, [](const unsigned char character) {
+               return (character >= '0' && character <= '9')
+                   || (character >= 'a' && character <= 'f');
+           })) {
       diagnostics.error(
           "FSIM-ART-0005",
           ".fsimobj compilation digest mismatch: "

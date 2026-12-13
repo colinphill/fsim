@@ -1228,6 +1228,19 @@ set_tests_properties(fsim.application.workspace-application-bytecode
 target_link_libraries(fsim_workspace_store_tests PRIVATE fsim_sqlite)
 target_link_libraries(fsim_workspace_selection_tests PRIVATE fsim_sqlite)
 
+# Path resolution in a command's scope (analysis plan B1): composed
+# (parent + leaf) and whole resolutions agree, Windows included.
+fsim_add_single_source_test_target(
+  fsim_path_resolution_tests
+  app/path_resolution_test.cpp
+  fsim_application
+)
+fsim_register_simple_test(
+  fsim.application.path-resolution
+  fsim_path_resolution_tests
+  "fast;application;paths;workspace"
+)
+
 fsim_add_single_source_test_target(
   fsim_hierarchy_path_artifact_tests
   app/hierarchy_path_artifact_test.cpp

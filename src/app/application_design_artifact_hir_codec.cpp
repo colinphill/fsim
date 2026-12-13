@@ -68,13 +68,17 @@ namespace codec_detail {
         const T& value,
         const semantic::Model& semantics)
     {
-        // Nested values continue on a new stack segment when the stack is
-        // nearly used up, so the nesting depth is bounded by memory.
-        if (!support::stack_growth_detail::has_room()) {
-            return support::with_stack(
-                [&] { return valid_vhdl_hir_links(value, semantics); });
-        }
         using Value = std::remove_cv_t<T>;
+        // Nested values continue on a new stack segment when the stack is
+        // nearly used up, so the nesting depth is bounded by memory. A
+        // scalar or string does not nest (deep dive F3).
+        if constexpr (!(std::is_arithmetic_v<Value> || std::is_enum_v<Value>
+                          || std::same_as<Value, std::string>)) {
+            if (!support::stack_growth_detail::has_room()) {
+                return support::with_stack(
+                    [&] { return valid_vhdl_hir_links(value, semantics); });
+            }
+        }
         if constexpr (requires { value.generated_text; }) {
             if (!semantic::sv::generated_text_kind_valid(
                     value.generated_text)) {

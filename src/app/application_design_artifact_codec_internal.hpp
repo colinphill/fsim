@@ -2273,13 +2273,20 @@ namespace codec_detail {
             if (!failure_.empty()) {
                 return;
             }
+            using Value = std::remove_cv_t<T>;
             // Nested values continue on a new stack segment when the stack
             // is nearly used up, so the nesting depth is bounded by memory.
-            if (!support::stack_growth_detail::has_room()) {
-                support::with_stack([&] { write(value); });
-                return;
+            // A scalar or string does not nest: only the others are checked
+            // (the check ran per value, 4-14% of each command: redundant-work
+            // deep dive F3).
+            if constexpr (!(std::same_as<Value, bool> || std::is_enum_v<Value>
+                              || std::is_integral_v<Value>
+                              || std::same_as<Value, std::string>)) {
+                if (!support::stack_growth_detail::has_room()) {
+                    support::with_stack([&] { write(value); });
+                    return;
+                }
             }
-            using Value = std::remove_cv_t<T>;
             if constexpr (std::same_as<Value, bool>) {
                 byte(value ? '\1' : '\0');
             } else if constexpr (std::is_enum_v<Value>) {
@@ -2951,8 +2958,11 @@ namespace codec_detail {
             using Value = std::remove_cv_t<T>;
             // Nested values continue on a new stack segment when the stack
             // is nearly used up, so the nesting depth is bounded by memory.
-            if (!support::stack_growth_detail::has_room()) {
-                return support::with_stack([&] { return read_structured(value); });
+            // An enumeration or string does not nest (deep dive F3).
+            if constexpr (!(std::is_enum_v<Value> || std::same_as<Value, std::string>)) {
+                if (!support::stack_growth_detail::has_room()) {
+                    return support::with_stack([&] { return read_structured(value); });
+                }
             }
             const bool result = [&]() {
                 if constexpr (std::is_enum_v<Value>) {
