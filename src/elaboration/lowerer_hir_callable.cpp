@@ -12444,8 +12444,7 @@ bool Lowerer::lower_hir_class_task_call(
             // module is not this branch's.
             std::vector<std::string> scopes;
             if (systemverilog_interface_handles_ != nullptr
-                && disable_target_labels_ != nullptr
-                && disable_target_labels_->contains(profile->forkjoin.name)) {
+                && hir_disable_label(false, profile->forkjoin.name)) {
                 // Every path carrying the handle, from the table's reverse
                 // index (gate BE H3; no scan of the table).
                 std::vector<std::string> names;

@@ -1522,7 +1522,7 @@ void Hir::load_expressions() const
     });
 }
 
-const Expression* Hir::find_expression(const ExpressionId id) const noexcept
+const Expression* Hir::find_expression(const ExpressionId id) const
 {
     load_expressions();
     if (const auto* record = expression_ids_.find(expressions_, id, structure_generation_)) {
@@ -1626,7 +1626,7 @@ const Expression* Hir::find_interned_constant(
         ? &interned_->records[position]
         : nullptr;
 }
-const std::vector<Expression>& Hir::expressions() const noexcept {
+const std::vector<Expression>& Hir::expressions() const {
     load_expressions();
     return expressions_;
 }
@@ -1662,7 +1662,7 @@ std::vector<TypeDefinition>& Hir::mutable_types() noexcept {
     note_mutation();
     return types_;
 }
-std::vector<Expression>& Hir::mutable_expressions() noexcept {
+std::vector<Expression>& Hir::mutable_expressions() {
     load_expressions();
     note_mutation();
     return expressions_;

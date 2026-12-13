@@ -25,7 +25,7 @@ namespace fsim::app {
 
 namespace {
 
-    constexpr std::string_view kMagic { "fsim lowered bodies v2\n" };
+    constexpr std::string_view kMagic { "fsim lowered bodies v3\n" };
     // The file's size past which a save keeps only the entries that
     // elaboration used or added (settings and callers no longer in use
     // stop taking space; audit X7). cr_fc's 127 groups take ~4 MB.
@@ -290,6 +290,12 @@ namespace {
                 writer.write(member.width);
             }
         }
+        writer.u64(group.disable_labels.size());
+        for (const auto& label : group.disable_labels) {
+            writer.write(label.declared);
+            writer.write(label.label);
+            writer.write(label.found);
+        }
         writer.u64(group.made_containers.size());
         for (const auto& made : group.made_containers) {
             writer.write(made.kind);
@@ -406,6 +412,16 @@ namespace {
                     || !reader.read(member.signed_value) || !reader.read(member.width)) {
                     return nullptr;
                 }
+            }
+        }
+        if (!reader.u64(count) || count > reader.remaining()) {
+            return nullptr;
+        }
+        group->disable_labels.resize(count);
+        for (auto& label : group->disable_labels) {
+            if (!reader.read(label.declared) || !reader.read(label.label)
+                || !reader.read(label.found)) {
+                return nullptr;
             }
         }
         if (!reader.u64(count) || count > reader.remaining()) {

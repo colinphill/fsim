@@ -1316,10 +1316,13 @@ std::optional<BuiltProject> load_design_artifact(
         semantics.emplace(std::move(compiled_hir->semantics));
         constraint_hir.emplace(std::move(compiled_hir->systemverilog_hir));
         // Its expression table likewise waits until something reads an
-        // expression (classes, randomization, VPI; Q-C4-7 s2): read from
+        // expression (VPI, a late class lookup; Q-C4-7 s2): read from
         // the design file again, verified against the checksum this load
         // verified. The pages freed here serve the run's own allocations.
-        if (defer_vhdl_hir) {
+        // (A design with classes or covergroups reads them at once: it
+        // keeps the table it decoded; audit F4.)
+        if (defer_vhdl_hir && constraint_hir->classes().empty()
+            && constraint_hir->covergroup_instances().empty()) {
             std::error_code absolute_error;
             auto design_path = std::filesystem::absolute(directory, absolute_error);
             if (absolute_error) {
@@ -1343,19 +1346,16 @@ std::optional<BuiltProject> load_design_artifact(
                               *bytes, support::path_to_utf8(artifact), engine)
                         : std::nullopt;
                     if (!expressions) {
-                        // Read where no error can be returned (a const
-                        // lookup): the run cannot go on without the table.
-                        std::fprintf(stderr,
-                            "fsim: fatal: the design %s changed or is missing since it "
-                            "was loaded (its SystemVerilog expressions cannot be read "
-                            "again): elaborate the design again\n",
-                            support::path_to_utf8(design_path).c_str());
+                        std::string detail;
                         for (const auto& item : engine.diagnostics()) {
-                            std::fprintf(stderr, "fsim: %s: %s\n",
-                                item.code.c_str(), item.message.c_str());
+                            detail += "; " + item.code + ": " + item.message;
                         }
-                        std::fflush(stderr);
-                        std::abort();
+                        throw DesignArtifactChanged { "the design "
+                            + support::path_to_utf8(design_path)
+                            + " changed or is missing since it was loaded "
+                              "(its SystemVerilog expressions cannot be read "
+                              "again): elaborate the design again"
+                            + detail };
                     }
                     return std::move(*expressions);
                 });

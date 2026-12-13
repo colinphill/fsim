@@ -686,8 +686,7 @@ void Lowerer::emit_disable_scope_marker(
     const frontend::SourceSpan& span,
     const bool task)
 {
-    if (disable_target_labels_ == nullptr
-        || !disable_target_labels_->contains(std::string { label })) {
+    if (!hir_disable_label(false, label)) {
         return;
     }
     std::string scope;

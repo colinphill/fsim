@@ -981,6 +981,10 @@ struct Interpreter::Impl : SchedulerBatchTask {
         {
             return id < slots_.size() && slots_[id].kind == SlotKind::compact_member;
         }
+        /// A static-kernel member promoted during the run put back as it was
+        /// admitted (a restore whose image holds it compact; audit F1):
+        /// false when `id` was not a promoted member.
+        bool demote_promoted_member(ProcessId id);
         /// A process's generation without promoting it.
         [[nodiscard]] std::uint64_t generation(ProcessId id) const;
         /// Compact members promoted to full records (a native run expects
@@ -1085,6 +1089,8 @@ struct Interpreter::Impl : SchedulerBatchTask {
         // compact_constants_; a promoted one is a tombstone).
         std::deque<KernelMemberEntry> compact_members_;
         std::size_t member_promotions_ { };
+        // Promoted members by id: their compact entry (a tombstone).
+        std::unordered_map<ProcessId, std::size_t> promoted_members_;
         std::size_t active_compact_constants_ { };
         ProcessStateStorage<ProcessState> stable_full_;
         bool frozen_ { };

@@ -768,6 +768,17 @@ namespace {
 
 } // namespace
 
+bool Lowerer::hir_disable_label(const bool declared, const std::string_view label) const
+{
+    const auto* const labels = declared ? disable_declared_labels_ : disable_target_labels_;
+    const bool found = labels != nullptr && labels->contains(std::string { label });
+    if (hir_shared_nesting_ != nullptr && hir_shared_nesting_->recording != nullptr) {
+        hir_shared_nesting_->recording->disable_labels.push_back(
+            { declared, std::string { label }, found });
+    }
+    return found;
+}
+
 bool Lowerer::body_cache_spell_container(LoweredBodyCacheState& state,
     const std::uint32_t container, KeyContainerSink& sink, const unsigned depth) const
 {
@@ -1004,22 +1015,6 @@ std::optional<std::string> Lowerer::body_cache_context(
     } else {
         put_text({ });
     }
-    // The design's SystemVerilog disable labels decide whether a named
-    // block keeps its markers and whether a disable is lowered (audit C3):
-    // the sets, sorted.
-    for (const auto* const labels : { disable_target_labels_, disable_declared_labels_ }) {
-        if (labels == nullptr) {
-            text.push_back('\0');
-            continue;
-        }
-        std::vector<std::string_view> sorted { labels->begin(), labels->end() };
-        std::ranges::sort(sorted);
-        text.push_back('\1');
-        put_word32(text, static_cast<std::uint32_t>(sorted.size()));
-        for (const auto label : sorted) {
-            put_text(label);
-        }
-    }
     for (const auto scope : { hir_process_scope_, hir_debug_root_scope_ }) {
         if (!scope.valid()) {
             text.push_back('\0');
@@ -1099,6 +1094,13 @@ void Lowerer::body_cache_fill(const BodyCacheMark& mark,
     }
     const auto& spelling = state.hir_spelling();
     CachedBodyGroup group;
+    // The disable labels it asked about, each once.
+    for (const auto& label : recording.disable_labels) {
+        const CachedBodyGroup::DisableLabel cached { label.declared, label.label, label.found };
+        if (std::ranges::find(group.disable_labels, cached) == group.disable_labels.end()) {
+            group.disable_labels.push_back(cached);
+        }
+    }
     std::unordered_map<std::uint32_t, std::uint32_t> group_units;
     const auto unit_index = [&](const std::uint32_t unit) {
         const auto [found, inserted] = group_units.try_emplace(
@@ -1677,6 +1679,14 @@ std::optional<runtime::simir::SubprogramId> Lowerer::body_cache_replay(
     };
     if (group->keys.empty() || group->keys.front().key != *text) {
         return miss("entry of another key");
+    }
+    // Each disable label its lowering asked about has the answer it had.
+    for (const auto& label : group->disable_labels) {
+        const auto* const labels
+            = label.declared ? disable_declared_labels_ : disable_target_labels_;
+        if ((labels != nullptr && labels->contains(label.label)) != label.found) {
+            return miss("disable label changed");
+        }
     }
     // The programs it holds besides its own are lowered here for the first
     // time, as when it was filled: a key this elaboration lowered before

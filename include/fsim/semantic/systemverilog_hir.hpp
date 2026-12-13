@@ -3585,15 +3585,16 @@ public:
     /// The only type definition named `name` (exact), or nullptr (indexed).
     [[nodiscard]] const TypeDefinition* unique_type_named(
         std::string_view name) const noexcept;
-    [[nodiscard]] const Expression* find_expression(
-        ExpressionId id) const noexcept;
+    /// (Not noexcept: a deferred expression table is read on first use,
+    /// and its loader may report that the design file changed.)
+    [[nodiscard]] const Expression* find_expression(ExpressionId id) const;
     /// The statement, process or instance with `id`, or nullptr (indexed;
     /// gate BD2 E1 H8).
     [[nodiscard]] const Statement* find_statement(
         StatementId id) const noexcept;
     [[nodiscard]] const Process* find_process(ProcessId id) const noexcept;
     [[nodiscard]] const Instance* find_instance(InstanceId id) const noexcept;
-    [[nodiscard]] const std::vector<Expression>& expressions() const noexcept;
+    [[nodiscard]] const std::vector<Expression>& expressions() const;
     [[nodiscard]] const std::vector<Statement>& statements() const noexcept;
     [[nodiscard]] const std::vector<Process>& processes() const noexcept;
     [[nodiscard]] const std::vector<ClassDeclaration>& classes() const noexcept;
@@ -3607,7 +3608,7 @@ public:
     std::vector<Unit>& mutable_units() noexcept;
     std::vector<Declaration>& mutable_declarations() noexcept;
     std::vector<TypeDefinition>& mutable_types() noexcept;
-    std::vector<Expression>& mutable_expressions() noexcept;
+    std::vector<Expression>& mutable_expressions();
     std::vector<Statement>& mutable_statements() noexcept;
     std::vector<Process>& mutable_processes() noexcept;
     std::vector<ClassDeclaration>& mutable_classes() noexcept;

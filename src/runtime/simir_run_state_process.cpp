@@ -588,6 +588,10 @@ void chunk_io(RunStateArchive& ar, Impl& impl, Tables& tables,
                     ar.fail("process table differs from the design");
                     return;
                 }
+                // A member the run promoted is back as it was admitted.
+                if (ar.loading()) {
+                    static_cast<void>(impl.processes.demote_promoted_member(id));
+                }
                 ar.io(impl.processes.random_state(id));
             }
             continue;

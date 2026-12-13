@@ -25128,8 +25128,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             const auto last = dot == std::string::npos
                 ? spelling
                 : spelling.substr(dot + 1U);
-            if (disable_declared_labels_ != nullptr
-                && disable_declared_labels_->contains(last)) {
+            if (hir_disable_label(true, last)) {
                 const auto path = hir_named_scope_path();
                 std::vector<std::string> scopes;
                 for (auto count = path.size(); count > 0U; --count) {

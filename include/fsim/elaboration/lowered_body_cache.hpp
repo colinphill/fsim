@@ -202,6 +202,16 @@ struct CachedBodyGroup {
     std::vector<CachedProtectedStorage> protected_storage;
     // Indexed by the made container requests (object 5).
     std::vector<CachedMadeContainer> made_containers;
+    // The SystemVerilog disable labels the lowering asked about (a named
+    // block's markers, a disable, a fork's): replayed only while each still
+    // has the answer it had (audit C3, F2; Lowerer::hir_disable_label).
+    struct DisableLabel {
+        bool declared { };
+        std::string label;
+        bool found { };
+        friend bool operator==(const DisableLabel&, const DisableLabel&) = default;
+    };
+    std::vector<DisableLabel> disable_labels;
 };
 
 /// Keeps entries between elaborations (the application's store).

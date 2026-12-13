@@ -408,6 +408,25 @@ void Interpreter::Impl::ProcessTable::push_compact_member(
     }
 }
 
+bool Interpreter::Impl::ProcessTable::demote_promoted_member(const ProcessId id)
+{
+    const auto found = promoted_members_.find(id);
+    if (found == promoted_members_.end() || id >= slots_.size()
+        || slots_[id].kind != SlotKind::full) {
+        return false;
+    }
+    auto& slot = slots_[id];
+    auto& state = full_state(slot.index);
+    auto& member = compact_members_[found->second];
+    member.program_storage = std::move(state.cold().retained_program_storage);
+    // The record the run left (VITAL history, ...) goes; the stable
+    // storage keeps an empty one in its place.
+    state = ProcessState { };
+    slot = Slot { SlotKind::compact_member, slot.scheduling_domain, found->second };
+    promoted_members_.erase(found);
+    return true;
+}
+
 std::uint64_t Interpreter::Impl::ProcessTable::generation(const ProcessId id) const
 {
     if (id >= slots_.size()) {
@@ -476,6 +495,7 @@ Interpreter::Impl::ProcessTable::promote(const std::size_t id)
         stable_full_.push_back(std::move(promoted));
         full_state(full_index).cold().retained_program_storage
             = std::move(member.program_storage);
+        promoted_members_.insert_or_assign(static_cast<ProcessId>(id), slot.index);
         slot = Slot { SlotKind::full, scheduling_domain, full_index };
         ++member_promotions_;
         return full_state(full_index);

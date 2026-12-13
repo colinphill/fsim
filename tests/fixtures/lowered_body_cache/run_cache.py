@@ -76,7 +76,7 @@ def design_digest(workspace):
     return digest.hexdigest()
 
 
-MAGIC = b"fsim lowered bodies v2\n"
+MAGIC = b"fsim lowered bodies v3\n"
 
 
 def fnv64(data):

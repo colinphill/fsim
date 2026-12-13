@@ -9815,6 +9815,13 @@ private:
     // The package object requests of an outermost program lowering, in
     // order, with what each returned.
     struct BodyCacheRecording {
+        // The disable labels the lowering asked about, with the answers.
+        struct DisableLabel {
+            bool declared { };
+            std::string label;
+            bool found { };
+        };
+        std::vector<DisableLabel> disable_labels;
         // A program of it named an object or the instance by a hierarchy
         // path (an external or hierarchical name, %m): what that resolves
         // to depends on units no key or validity unit names (audit C2).
@@ -10502,6 +10509,10 @@ private:
     };
     std::vector<NamedBlockControl> named_block_controls_;
     const std::unordered_set<std::string>* disable_target_labels_ { };
+    // Whether the design declares (`declared`) or disables (else) a block
+    // or task named `label` (systemverilog_disable_labels), noted for the
+    // lowered-body cache entry being recorded.
+    [[nodiscard]] bool hir_disable_label(bool declared, std::string_view label) const;
     // The register holding a queue's last index while one of its element
     // indices is lowered; `$` reads it (IEEE 1800-2017 7.10.1).
     std::optional<runtime::simir::RegisterId> hir_queue_last_index_;
