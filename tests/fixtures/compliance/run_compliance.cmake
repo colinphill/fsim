@@ -179,7 +179,13 @@ if(engine_count GREATER 1 AND FSIM_ENGINE IN_LIST engines)
   set(prepared "${CMAKE_CURRENT_BINARY_DIR}/fsim-compliance-prepared-${fixture_name}")
   get_filename_component(fsim_directory "${FSIM_EXECUTABLE}" DIRECTORY)
   file(MD5 "${FSIM_EXECUTABLE}" key)
+  # The fsim libraries and the precompiled standard libraries (build tree:
+  # beside fsim; install: under ../lib and ../share).
   file(GLOB fsim_libraries "${fsim_directory}/*fsim*" "${fsim_directory}/../lib/*fsim*")
+  file(GLOB_RECURSE standard_keys
+    "${fsim_directory}/share/fsim/lib/*/standard-library.key"
+    "${fsim_directory}/../share/fsim/lib/*/standard-library.key")
+  list(APPEND fsim_libraries ${standard_keys})
   list(SORT fsim_libraries)
   foreach(library IN LISTS fsim_libraries)
     if(NOT IS_DIRECTORY "${library}")
@@ -198,6 +204,14 @@ if(engine_count GREATER 1 AND FSIM_ENGINE IN_LIST engines)
       string(APPEND key ";${digest}")
     endif()
   endforeach()
+  # Every FSIM_* setting of this run (lanes differ by them: verify, plain,
+  # bytecode, P1+b0), audit F1.
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E environment
+    OUTPUT_VARIABLE environment_text)
+  string(REPLACE "\n" ";" environment_lines "${environment_text}")
+  list(FILTER environment_lines INCLUDE REGEX "^FSIM_")
+  list(SORT environment_lines)
+  string(APPEND key ";${environment_lines}")
   string(MD5 key "${key}")
   file(LOCK "${prepared}.lock" GUARD PROCESS TIMEOUT 1200
     RESULT_VARIABLE lock_result)

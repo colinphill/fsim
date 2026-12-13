@@ -68,6 +68,9 @@ struct ContainerReader::State {
         std::string& out)
     {
         if (!bytes.empty()) {
+            if (offset > bytes.size() || length > bytes.size() - offset) {
+                return false;
+            }
             out.assign(bytes, static_cast<std::size_t>(offset),
                 static_cast<std::size_t>(length));
             return true;
@@ -195,10 +198,12 @@ std::optional<ContainerReader> ContainerReader::open(
         return std::nullopt;
     }
     const auto footer = format::decode_footer(footer_bytes);
+    // (Compared by subtraction: a crafted footer cannot wrap the sum.)
     if (!footer || footer->index_offset < format::kHeaderBytes
         || footer->index_size > format::kMaximumIndexBytes
-        || footer->index_offset + footer->index_size + format::kFooterBytes
-            != state->file_size) {
+        || footer->index_offset > state->file_size - format::kFooterBytes
+        || footer->index_size
+            != state->file_size - format::kFooterBytes - footer->index_offset) {
         error = state->context + ": container index is damaged";
         return std::nullopt;
     }

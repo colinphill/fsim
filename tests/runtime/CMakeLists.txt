@@ -345,8 +345,18 @@ set_tests_properties(
 # but their runtime witness is registered here. Attach the setup ownership in
 # the creating directory so selecting any driver executes this witness exactly
 # once before the driver's de-duplicated completion check.
+# fsim.runtime skips the selections registered alone (--except), so they
+# witness the same closures (audit F2).
 set_tests_properties(
   fsim.runtime
+  fsim.runtime.text_files
+  fsim.runtime.package_static_startup
+  fsim.runtime.executor_provenance_contract
+  fsim.runtime.aggregate_proxy_sampled_data
+  fsim.runtime.aggregate_proxy_leaf_write_differential
+  fsim.runtime.aggregate_proxy_driver_family
+  fsim.runtime.aggregate_proxy_driver_region_registration
+  fsim.runtime.vpi_reference_plugins
   PROPERTIES
     FIXTURES_SETUP
       "fsim_compatibility_smoke_closure_witnesses;fsim_verilog_systemverilog_standard_mode_closure_witnesses;fsim_systemverilog_closure_witnesses;fsim_verilog_closure_witnesses"

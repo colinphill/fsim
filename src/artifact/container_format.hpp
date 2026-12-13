@@ -128,6 +128,7 @@ public:
     }
 
     [[nodiscard]] bool done() const noexcept { return at_ == bytes_.size(); }
+    [[nodiscard]] std::size_t remaining() const noexcept { return bytes_.size() - at_; }
 
 private:
     std::string_view bytes_;
@@ -190,7 +191,10 @@ private:
     Reader reader { bytes };
     Index index;
     std::uint64_t count {};
-    if (!reader.u64(count) || count > bytes.size()) {
+    // Each count is bounded by the bytes left over the smallest record it
+    // counts, before anything is allocated for it (a crafted index cannot
+    // ask for more than it holds).
+    if (!reader.u64(count) || count > reader.remaining() / 16U) {
         return std::nullopt;
     }
     index.meta.resize(static_cast<std::size_t>(count));
@@ -199,7 +203,7 @@ private:
             return std::nullopt;
         }
     }
-    if (!reader.u64(count) || count > bytes.size()) {
+    if (!reader.u64(count) || count > reader.remaining() / 32U) {
         return std::nullopt;
     }
     index.payloads.resize(static_cast<std::size_t>(count));
@@ -207,7 +211,7 @@ private:
         std::uint64_t extents {};
         if (!reader.string(payload.name) || !reader.u64(payload.size)
             || !reader.string(payload.checksum) || !reader.u64(extents)
-            || extents > bytes.size()) {
+            || extents > reader.remaining() / 16U) {
             return std::nullopt;
         }
         payload.extents.resize(static_cast<std::size_t>(extents));
@@ -219,6 +223,18 @@ private:
                 || extent.length > file_size - extent.offset) {
                 return std::nullopt;
             }
+        }
+    }
+    // Readers search the index by name: each list strictly ascending (sorted,
+    // no name twice).
+    for (std::size_t at = 1U; at < index.meta.size(); ++at) {
+        if (!(index.meta[at - 1U].first < index.meta[at].first)) {
+            return std::nullopt;
+        }
+    }
+    for (std::size_t at = 1U; at < index.payloads.size(); ++at) {
+        if (!(index.payloads[at - 1U].name < index.payloads[at].name)) {
+            return std::nullopt;
         }
     }
     return reader.done() ? std::optional { std::move(index) } : std::nullopt;

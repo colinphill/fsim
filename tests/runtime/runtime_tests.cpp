@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime_test_support.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -17,7 +19,26 @@ int main(const int argc, const char* const* argv)
         // a second time).
         const bool excepting = argc >= 2 && std::string_view { argv[1] } == "--except";
         std::set<std::string_view> except;
+        static constexpr std::string_view selections[] {
+            "vpi_reference_plugins", "region_graph", "text_files", "byte_strings",
+            "vhdl_matching_equality", "executor_provenance_contract",
+            "generic_queue_ordering_control", "package_static_startup",
+            "aggregate_proxy_driver_family", "aggregate_proxy_driver_region_registration",
+            "aggregate_proxy_leaf_publications_are_not_coalesced",
+            "aggregate_proxy_leaf_write_differential",
+            "aggregate_proxy_sampled_data_matches_packed_reference",
+            "aggregate_proxy_sampled_clock_matches_packed_reference",
+            "resolved_driver_hook_maturity_and_reentrancy",
+            "element_alias_observation_atomicity",
+            "aggregate_force_release_observation_atomicity",
+            "aggregate_force_release_followup",
+        };
         for (int at = excepting ? 2 : argc; at < argc; ++at) {
+            // (A name that selects nothing is a typo in the registration.)
+            if (std::ranges::find(selections, std::string_view { argv[at] })
+                == std::end(selections)) {
+                throw std::runtime_error { "unknown runtime test selection after --except" };
+            }
             except.insert(argv[at]);
         }
         const auto run = [&](const std::string_view name) {
