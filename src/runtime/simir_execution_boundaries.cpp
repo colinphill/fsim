@@ -1952,7 +1952,7 @@ void Interpreter::Impl::handle_boundary(
         }
         coverage_sample_hook(
             sample->instance_identity, actuals, sample->signed_actuals,
-            sample->scalar_kinds,
+            sample->scalar_kinds, sample->enum_values,
             sample->trigger, scheduler.now(), scheduler.delta());
         return;
     }

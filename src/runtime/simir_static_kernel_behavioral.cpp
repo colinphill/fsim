@@ -8323,7 +8323,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 actuals.push_back(packed_register(actual));
             }
             impl_.coverage_sample_hook(op.instance_identity, actuals,
-                op.signed_actuals, op.scalar_kinds, op.trigger, kernel_now(),
+                op.signed_actuals, op.scalar_kinds, op.enum_values, op.trigger, kernel_now(),
                 kernel_delta());
         } else if constexpr (std::is_same_v<T, CoverageQuery>) {
             if (op.kind > CoverageQueryKind::covergroup_instance

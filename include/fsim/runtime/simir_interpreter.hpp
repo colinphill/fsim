@@ -59,6 +59,8 @@ public:
         std::span<const PackedLogic4>,
         std::span<const std::uint8_t>,
         std::span<const frontend::SystemVerilogScalarKind>,
+        // Per actual, its enumeration's named values (may be empty).
+        std::span<const std::vector<std::uint64_t>>,
         CoverageSampleTrigger,
         SimulationTick,
         std::uint64_t)>;

@@ -26548,6 +26548,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 std::vector<std::uint8_t> signed_actuals;
                 std::vector<frontend::SystemVerilogScalarKind>
                     scalar_kinds;
+                // An enumeration actual's named values: its coverpoint's
+                // automatic bins (IEEE 1800-2023 19.5.3).
+                std::vector<std::vector<std::uint64_t>> enum_values;
+                bool any_enumeration { };
                 actuals.reserve(input.task_arguments.size());
                 widths.reserve(input.task_arguments.size());
                 signed_actuals.reserve(input.task_arguments.size());
@@ -26605,6 +26609,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             = frontend::SystemVerilogScalarKind::Real;
                     }
                     scalar_kinds.push_back(scalar_kind);
+                    auto& named = enum_values.emplace_back();
+                    if (const auto type
+                        = hir_systemverilog_value_type(*argument.actual)) {
+                        const auto profile
+                            = hir_systemverilog_enumeration_type_profile(
+                                { }, *type, hir_process_scope_);
+                        if (profile && profile->width == *width
+                            && profile->width <= 64U) {
+                            named = profile->values;
+                            any_enumeration = true;
+                        }
+                    }
+                }
+                if (!any_enumeration) {
+                    enum_values.clear();
                 }
                 process_.operations.emplace_back(CoverageSample {
                     hir_covergroup_instance_identity(input.task_marker_argument,
@@ -26614,6 +26633,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     std::move(signed_actuals),
                     std::move(scalar_kinds),
                     trigger,
+                    std::move(enum_values),
                 });
                 return true;
             }

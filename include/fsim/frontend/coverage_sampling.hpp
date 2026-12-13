@@ -41,6 +41,11 @@ struct SystemVerilogCoverageSampleValue {
     bool signed_value { };
     SystemVerilogScalarKind scalar_kind { SystemVerilogScalarKind::None };
     std::uint64_t scalar_bits { };
+    // The named values of the coverpoint's enumeration type, each at the
+    // type's width (empty: not an enumeration). Automatic bins are then
+    // one per named value (IEEE 1800-2023 19.5.3). Not owned: the sampler
+    // reads it only during the sample.
+    std::span<const std::uint64_t> enum_values;
 
     [[nodiscard]] bool is_real() const noexcept
     {
@@ -54,6 +59,8 @@ struct SystemVerilogCoverageSampleValue {
 struct SystemVerilogCoverageSampleResult {
     std::vector<std::string> hit_bin_identities;
     std::optional<std::string> selected_bin_identity;
+    // This sample made the coverpoint's automatic bins (its first sample).
+    bool automatic_bins_created { };
     bool ignored { };
     bool illegal { };
     bool threshold_reached { };

@@ -148,6 +148,7 @@ void Interpreter::Impl::ExecutionContext::sample_coverage(
         actuals,
         sample.signed_actuals,
         sample.scalar_kinds,
+        sample.enum_values,
         sample.trigger,
         owner.scheduler.now(),
         owner.scheduler.delta());

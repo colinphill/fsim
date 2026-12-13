@@ -1212,7 +1212,7 @@ void test_simir_postponed_process_ordering()
         LoadConstant { 0, wide_sample },
         CoverageSample { "work.sample@wide", { 0 }, { 137 }, { 1 },
             { frontend::SystemVerilogScalarKind::None },
-            CoverageSampleTrigger::procedural },
+            CoverageSampleTrigger::procedural, { } },
         CoverageQuery { 0, CoverageQueryKind::overall_type },
         CoverageQuery { 1, CoverageQueryKind::covergroup_instance,
             "work.sample@wide#0" },
@@ -1235,7 +1235,9 @@ void test_simir_postponed_process_ordering()
             const std::span<const PackedLogic4> actuals,
             const std::span<const std::uint8_t> signed_actuals,
             const std::span<const frontend::SystemVerilogScalarKind> scalar_kinds,
+            const std::span<const std::vector<std::uint64_t>> enum_values,
             const CoverageSampleTrigger trigger, SimulationTick, std::uint64_t) {
+            require(enum_values.empty(), "a non-enumeration sample carries no named values");
             require(
                 identity == "work.sample@wide"
                     && actuals.size() == 1

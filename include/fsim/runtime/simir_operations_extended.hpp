@@ -1147,6 +1147,10 @@ struct CoverageSample {
     std::vector<std::uint8_t> signed_actuals;
     std::vector<frontend::SystemVerilogScalarKind> scalar_kinds;
     CoverageSampleTrigger trigger { CoverageSampleTrigger::explicit_sample };
+    // Per actual, the named values of its enumeration type at the type's
+    // width, or none: the automatic bins of an enumeration coverpoint
+    // (IEEE 1800-2023 19.5.3). Empty when no actual is an enumeration.
+    std::vector<std::vector<std::uint64_t>> enum_values;
 };
 
 enum class CoverageQueryKind : std::uint8_t {

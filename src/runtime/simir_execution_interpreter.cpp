@@ -2215,7 +2215,7 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             }
             coverage_sample_hook(
                 op.instance_identity, actuals, op.signed_actuals,
-                op.scalar_kinds,
+                op.scalar_kinds, op.enum_values,
                 op.trigger, scheduler.now(), scheduler.delta());
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, CoverageQuery>) {

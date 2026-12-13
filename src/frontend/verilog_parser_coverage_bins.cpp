@@ -44,7 +44,10 @@ void VerilogParser::structure_coverpoint_bins(
             && keyword != "illegal_bins") {
             continue;
         }
-        saw_bin_declaration = true;
+        // Automatic bins are made unless the coverpoint declares bins:
+        // ignore and illegal bins only exclude values from them (IEEE
+        // 1800-2023 19.5.3, 19.5.5 example cg23, 19.5.6).
+        saw_bin_declaration = saw_bin_declaration || keyword == "bins";
         const auto name_index = keyword_index + 1U;
         const auto assignment = find_top_level(statement, TokenKind::Assign);
         if (name_index >= statement.size()
@@ -488,6 +491,7 @@ void VerilogParser::structure_coverpoint_bins(
         }
         SystemVerilogCoverageBin automatic;
         automatic.selection = SystemVerilogCoverageBinSelection::Automatic;
+        automatic.declaration_index = next_bin_index++;
         automatic.name = "$auto";
         automatic.source_name = "$auto";
         automatic.weight = declaration.effective_weight;

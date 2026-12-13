@@ -2,6 +2,7 @@
 #include "fsim/frontend/coverage_sampling.hpp"
 #include "fsim/frontend/coverage_cross_inventory.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
+#include "fsim/frontend/coverage_options.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
@@ -150,21 +151,367 @@ namespace {
         return identity;
     }
 
-    bool record_hit(
+    // Automatic bins (IEEE 1800-2023 19.5.3). The coverpoint's values
+    // (2^M of an M-bit expression, signed ones in two's complement order,
+    // or the named values of an enumeration) less those of its ignore and
+    // illegal bins (19.5.5, 19.5.6) are split over N bins: one per named
+    // value of an enumeration, otherwise N = min(values, auto_bin_max), each
+    // of the first N-1 taking floor(values/N) consecutive values and the
+    // last the rest. A value with an X or Z bit is in no automatic bin.
+    using AutomaticNumber = boost::multiprecision::cpp_int;
+
+    [[nodiscard]] AutomaticNumber plane_number(
+        const std::string_view plane, const bool signed_value)
+    {
+        AutomaticNumber result;
+        for (const char bit : plane) {
+            result <<= 1;
+            if (bit == '1')
+                result += 1;
+        }
+        if (signed_value && !plane.empty() && plane.front() == '1')
+            result -= AutomaticNumber { 1 } << plane.size();
+        return result;
+    }
+
+    // `value` (its low `width` bits) in the domain of an M-bit coverpoint.
+    [[nodiscard]] AutomaticNumber domain_number(
+        AutomaticNumber value, const std::uint32_t width, const bool signed_value)
+    {
+        const AutomaticNumber modulus = AutomaticNumber { 1 } << width;
+        value %= modulus;
+        if (value < 0)
+            value += modulus;
+        if (signed_value && boost::multiprecision::bit_test(value, width - 1U))
+            value -= modulus;
+        return value;
+    }
+
+    [[nodiscard]] std::optional<AutomaticNumber> automatic_number(
+        const SystemVerilogCoverageSampleValue& sample)
+    {
+        if (sample.is_real() || sample.width == 0U || sample_has_unknown(sample))
+            return std::nullopt;
+        if (!sample.value_bits.empty()) {
+            return plane_number(normalized_coverage_plane(sample.value_bits,
+                                    sample.width, sample.signed_value, '0'),
+                sample.signed_value);
+        }
+        return domain_number(
+            AutomaticNumber { static_cast<std::uint64_t>(sample.value) },
+            sample.width, sample.signed_value);
+    }
+
+    using AutomaticInterval = std::pair<AutomaticNumber, AutomaticNumber>;
+
+    struct AutomaticDomain {
+        AutomaticNumber low;
+        AutomaticNumber high;
+        // Sorted, disjoint, inside [low, high].
+        std::vector<AutomaticInterval> excluded;
+        bool enumeration { };
+        // An enumeration's named values less the excluded ones, ascending.
+        std::vector<AutomaticNumber> enumeration_values;
+        AutomaticNumber count;
+    };
+
+    // The values one bin value names, as intervals in the domain; none when
+    // it cannot be enumerated here (a real value, an X/Z bit, a wildcard of
+    // more than 16 free bits).
+    [[nodiscard]] std::optional<std::vector<AutomaticInterval>> bin_value_intervals(
+        const SystemVerilogCoverageBinValue& value, const AutomaticDomain& domain,
+        const std::uint32_t width, const bool signed_value)
+    {
+        if (value.exact_real_bits || value.range_left_real_bits
+            || value.range_right_real_bits)
+            return std::nullopt;
+        std::vector<AutomaticInterval> result;
+        if (value.wildcard) {
+            const auto plane = [&](const std::string& bits, const std::uint64_t scalar) {
+                return normalized_coverage_plane(
+                    bits.empty() ? scalar_coverage_plane(scalar, std::min(width, 64U)) : bits,
+                    width, false, '0');
+            };
+            const auto pattern = plane(value.wildcard_value_bits, value.wildcard_value);
+            const auto mask = plane(value.wildcard_mask_bits, value.wildcard_mask);
+            std::vector<std::size_t> free;
+            for (std::size_t index = 0U; index < mask.size(); ++index) {
+                if (mask[index] == '1')
+                    free.push_back(index);
+            }
+            if (free.size() > 16U)
+                return std::nullopt;
+            for (std::uint32_t choice = 0U; choice < (1U << free.size()); ++choice) {
+                auto bits = pattern;
+                for (std::size_t at = 0U; at < free.size(); ++at)
+                    bits[free[at]] = ((choice >> at) & 1U) != 0U ? '1' : '0';
+                const auto number = plane_number(bits, signed_value);
+                result.emplace_back(number, number);
+            }
+            return result;
+        }
+        if (value.exact_value || !value.exact_bits.empty()) {
+            if (value.exact_unknown_bits.find('1') != std::string::npos)
+                return std::nullopt;
+            const auto number = value.exact_bits.empty()
+                ? domain_number(AutomaticNumber { *value.exact_value }, width, signed_value)
+                : domain_number(plane_number(value.exact_bits, value.exact_signed),
+                      width, signed_value);
+            result.emplace_back(number, number);
+            return result;
+        }
+        const bool left_known = value.range_left || !value.range_left_bits.empty();
+        const bool right_known = value.range_right || !value.range_right_bits.empty();
+        if (!(left_known || value.range_left_open) || !(right_known || value.range_right_open))
+            return std::nullopt;
+        auto low = value.range_left_open ? domain.low
+            : value.range_left_bits.empty() ? AutomaticNumber { *value.range_left }
+                                            : plane_number(value.range_left_bits,
+                                                  value.range_left_signed);
+        auto high = value.range_right_open ? domain.high
+            : value.range_right_bits.empty() ? AutomaticNumber { *value.range_right }
+                                             : plane_number(value.range_right_bits,
+                                                   value.range_right_signed);
+        if (!value.range_left_open && !value.range_left_inclusive)
+            ++low;
+        if (!value.range_right_open && !value.range_right_inclusive)
+            --high;
+        if (high < low)
+            std::swap(low, high);
+        low = std::max(low, domain.low);
+        high = std::min(high, domain.high);
+        if (low <= high)
+            result.emplace_back(std::move(low), std::move(high));
+        return result;
+    }
+
+    [[nodiscard]] bool automatic_excluded(
+        const AutomaticDomain& domain, const AutomaticNumber& value)
+    {
+        const auto found = std::ranges::upper_bound(domain.excluded, value, { },
+            [](const AutomaticInterval& interval) -> const AutomaticNumber& {
+                return interval.first;
+            });
+        return found != domain.excluded.begin() && value <= std::prev(found)->second;
+    }
+
+    [[nodiscard]] AutomaticDomain automatic_domain(
+        const SystemVerilogCoverageDeclaration& coverpoint,
+        const SystemVerilogCoverageSampleValue& sample)
+    {
+        AutomaticDomain domain;
+        const auto width = sample.width;
+        const AutomaticNumber span = AutomaticNumber { 1 } << width;
+        domain.low = sample.signed_value ? -(span >> 1) : AutomaticNumber { 0 };
+        domain.high = domain.low + span - 1;
+        for (const auto& bin : coverpoint.bins) {
+            // A value set filtered by `with` is not enumerated here.
+            if (bin.kind == SystemVerilogCoverageBinKind::Regular
+                || bin.selection != SystemVerilogCoverageBinSelection::Explicit
+                || !bin.transitions.empty() || !bin.with_tokens.empty())
+                continue;
+            for (const auto& value : bin.values) {
+                if (auto intervals = bin_value_intervals(
+                        value, domain, width, sample.signed_value)) {
+                    for (auto& interval : *intervals) {
+                        if (interval.first >= domain.low && interval.second <= domain.high)
+                            domain.excluded.push_back(std::move(interval));
+                    }
+                }
+            }
+        }
+        std::ranges::sort(domain.excluded);
+        std::vector<AutomaticInterval> merged;
+        for (auto& interval : domain.excluded) {
+            if (!merged.empty() && interval.first <= merged.back().second + 1) {
+                merged.back().second = std::max(merged.back().second, interval.second);
+            } else {
+                merged.push_back(std::move(interval));
+            }
+        }
+        domain.excluded = std::move(merged);
+        if (!sample.enum_values.empty()) {
+            domain.enumeration = true;
+            for (const auto named : sample.enum_values) {
+                auto number = domain_number(
+                    AutomaticNumber { named }, width, sample.signed_value);
+                if (!automatic_excluded(domain, number))
+                    domain.enumeration_values.push_back(std::move(number));
+            }
+            std::ranges::sort(domain.enumeration_values);
+            const auto [first, last] = std::ranges::unique(domain.enumeration_values);
+            domain.enumeration_values.erase(first, last);
+            domain.count = domain.enumeration_values.size();
+            return domain;
+        }
+        domain.count = span;
+        for (const auto& interval : domain.excluded)
+            domain.count -= interval.second - interval.first + 1;
+        return domain;
+    }
+
+    // The domain value of rank `rank` among the values not excluded.
+    [[nodiscard]] AutomaticNumber automatic_value_at(
+        const AutomaticDomain& domain, const AutomaticNumber& rank)
+    {
+        AutomaticNumber value = domain.low + rank;
+        for (const auto& interval : domain.excluded) {
+            if (interval.first > value)
+                break;
+            value += interval.second - interval.first + 1;
+        }
+        return value;
+    }
+
+    [[nodiscard]] const SystemVerilogCoverageBin* automatic_bin(
+        const SystemVerilogCoverageDeclaration& coverpoint)
+    {
+        const auto found = std::ranges::find(coverpoint.bins,
+            SystemVerilogCoverageBinSelection::Automatic,
+            &SystemVerilogCoverageBin::selection);
+        return found == coverpoint.bins.end() ? nullptr : &*found;
+    }
+
+    [[nodiscard]] AutomaticNumber automatic_low(const SystemVerilogCoverageBinHit& hit)
+    {
+        return hit.automatic_value_bits.empty()
+            ? AutomaticNumber { hit.automatic_value.value_or(0) }
+            : plane_number(hit.automatic_value_bits, hit.automatic_signed);
+    }
+
+    // Makes the automatic bins of `coverpoint` in `instance` the first time
+    // it is sampled (every sample of the covergroup samples each
+    // coverpoint, its iff aside, so a coverpoint its iff never admits has
+    // them too). False on a resource error.
+    bool ensure_automatic_bins(
         SystemVerilogCovergroupInstance& instance,
         const SystemVerilogCovergroupDeclaration& declaration,
         const SystemVerilogCoverageDeclaration& coverpoint,
+        const SystemVerilogCoverageSampleValue& sample,
+        bool& created,
+        std::vector<Diagnostic>& diagnostics)
+    {
+        const auto* const bin = automatic_bin(coverpoint);
+        if (bin == nullptr || sample.is_real() || sample.width == 0U)
+            return true;
+        const auto exists = std::ranges::any_of(instance.bin_hits,
+            [&](const SystemVerilogCoverageBinHit& hit) {
+                return hit.coverage_declaration_index == coverpoint.declaration_index
+                    && hit.bin_declaration_index == bin->declaration_index;
+            });
+        if (exists)
+            return true;
+        const auto domain = automatic_domain(coverpoint, sample);
+        if (domain.count == 0)
+            return true;
+        std::uint32_t maximum { 64U };
+        if (domain.enumeration) {
+            maximum = std::numeric_limits<std::uint32_t>::max();
+        } else {
+            const auto options = instance.options
+                ? *instance.options
+                : systemverilog_covergroup_initial_options(declaration, instance.name);
+            maximum = coverpoint.declaration_index < options.items.size()
+                ? options.items[coverpoint.declaration_index].auto_bin_max
+                : options.covergroup.auto_bin_max;
+            maximum = std::max(maximum, 1U);
+        }
+        const AutomaticNumber bins = std::min(domain.count, AutomaticNumber { maximum });
+        if (bins + instance.bin_hits.size() > kSystemVerilogCoverageMaximumStateRecords) {
+            diagnostics.push_back(Diagnostic {
+                DiagnosticSeverity::Error,
+                "FSIM-SV-COV-005",
+                "the automatic bins of coverpoint '" + coverpoint.name
+                    + "' exceed the governed coverage state budget",
+                bin->span,
+                { } });
+            return false;
+        }
+        const auto count = static_cast<std::size_t>(bins);
+        const AutomaticNumber size = domain.count / bins;
+        const auto prefix = bin_identity(declaration, coverpoint, *bin, nullptr);
+        instance.bin_hits.reserve(instance.bin_hits.size() + count);
+        for (std::size_t index = 0U; index < count; ++index) {
+            AutomaticNumber low;
+            AutomaticNumber high;
+            if (domain.enumeration) {
+                low = domain.enumeration_values[index];
+                high = low;
+            } else {
+                const AutomaticNumber first = size * index;
+                const AutomaticNumber last = index + 1U == count
+                    ? AutomaticNumber { domain.count - 1 }
+                    : AutomaticNumber { first + size - 1 };
+                low = automatic_value_at(domain, first);
+                high = automatic_value_at(domain, last);
+            }
+            SystemVerilogCoverageBinHit hit;
+            hit.coverage_declaration_index = coverpoint.declaration_index;
+            hit.bin_declaration_index = bin->declaration_index;
+            hit.identity = prefix + "[" + low.str()
+                + (low == high ? std::string { } : ":" + high.str()) + "]";
+            if (sample.width <= 64U) {
+                hit.automatic_value = static_cast<std::int64_t>(low);
+            } else {
+                const AutomaticNumber modulus = AutomaticNumber { 1 } << sample.width;
+                const AutomaticNumber raw = low < 0 ? low + modulus : low;
+                hit.automatic_value_bits.resize(sample.width);
+                for (std::uint32_t offset = 0U; offset < sample.width; ++offset) {
+                    hit.automatic_value_bits[offset]
+                        = boost::multiprecision::bit_test(raw, sample.width - offset - 1U)
+                        ? '1' : '0';
+                }
+            }
+            hit.automatic_width = sample.width;
+            hit.automatic_signed = sample.signed_value;
+            hit.at_least = bin->at_least;
+            hit.covered = hit.hit_count >= hit.at_least;
+            instance.bin_hits.push_back(std::move(hit));
+        }
+        created = true;
+        return true;
+    }
+
+    // The automatic bin `sample` falls in: the named value's for an
+    // enumeration, else the one whose first value is the greatest not above
+    // it.
+    [[nodiscard]] SystemVerilogCoverageBinHit* automatic_bucket(
+        SystemVerilogCovergroupInstance& instance,
+        const SystemVerilogCoverageDeclaration& coverpoint,
         const SystemVerilogCoverageBin& bin,
-        const SystemVerilogCoverageSampleValue& value,
+        const SystemVerilogCoverageSampleValue& sample)
+    {
+        const auto value = automatic_number(sample);
+        if (!value)
+            return nullptr;
+        SystemVerilogCoverageBinHit* best { };
+        AutomaticNumber best_low;
+        for (auto& hit : instance.bin_hits) {
+            if (hit.coverage_declaration_index != coverpoint.declaration_index
+                || hit.bin_declaration_index != bin.declaration_index)
+                continue;
+            auto low = automatic_low(hit);
+            if (!sample.enum_values.empty()) {
+                if (low == *value)
+                    return &hit;
+                continue;
+            }
+            if (low <= *value && (best == nullptr || low > best_low)) {
+                best = &hit;
+                best_low = std::move(low);
+            }
+        }
+        return sample.enum_values.empty() ? best : nullptr;
+    }
+
+    bool record_hit(
+        SystemVerilogCovergroupInstance& instance,
+        const SystemVerilogCoverageDeclaration& coverpoint,
+        const SystemVerilogCoverageBin& bin,
+        std::string identity,
         SystemVerilogCoverageSampleResult& result,
         std::vector<Diagnostic>& diagnostics)
     {
-        const auto automatic_value
-            = bin.selection == SystemVerilogCoverageBinSelection::Automatic
-            ? &value
-            : nullptr;
-        auto identity = bin_identity(
-            declaration, coverpoint, bin, automatic_value);
         auto hit = std::ranges::find(
             instance.bin_hits, identity, &SystemVerilogCoverageBinHit::identity);
         if (hit == instance.bin_hits.end()) {
@@ -172,13 +519,6 @@ namespace {
             created.coverage_declaration_index = coverpoint.declaration_index;
             created.bin_declaration_index = bin.declaration_index;
             created.identity = identity;
-            if (automatic_value != nullptr) {
-                created.automatic_value = value.value;
-                created.automatic_value_bits = value.value_bits;
-                created.automatic_unknown_bits = value.unknown_bits;
-                created.automatic_width = value.width;
-                created.automatic_signed = value.signed_value;
-            }
             created.hit_count = 1U;
             created.at_least = bin.at_least;
             created.covered = created.hit_count >= created.at_least;
@@ -1337,16 +1677,21 @@ namespace {
                 return std::nullopt;
             }
             const auto& coverpoint = declaration.coverage_declarations[*operand.resolved_declaration_index];
+            const auto& selected_identity
+                = *sampled_coverpoint->result.selected_bin_identity;
             const auto selected_bin = std::ranges::find_if(
                 coverpoint.bins,
                 [&](const SystemVerilogCoverageBin& bin) {
-                    const auto automatic_value = bin.selection
+                    const auto identity
+                        = bin_identity(declaration, coverpoint, bin, nullptr);
+                    // An automatic bin's identity is its own with the
+                    // values it holds appended.
+                    return bin.selection
                             == SystemVerilogCoverageBinSelection::Automatic
-                        ? &input->value
-                        : nullptr;
-                    return bin_identity(
-                               declaration, coverpoint, bin, automatic_value)
-                        == *sampled_coverpoint->result.selected_bin_identity;
+                        ? selected_identity.size() > identity.size()
+                            && selected_identity.starts_with(identity)
+                            && selected_identity[identity.size()] == '['
+                        : identity == selected_identity;
                 });
             if (selected_bin == coverpoint.bins.end())
                 return std::nullopt;
@@ -1567,6 +1912,9 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
         != SystemVerilogCoverageDeclarationKind::Coverpoint) {
         return result;
     }
+    if (!ensure_automatic_bins(instance, declaration, coverpoint, value,
+            result.automatic_bins_created, diagnostics))
+        return result;
     if (!guard_allows(coverpoint.iff_tokens, value))
         return result;
 
@@ -1659,12 +2007,15 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
     }
     if (!selected)
         return result;
-    const auto automatic_value
-        = selected->selection == SystemVerilogCoverageBinSelection::Automatic
-        ? &value
-        : nullptr;
-    result.selected_bin_identity = bin_identity(
-        declaration, coverpoint, *selected, automatic_value);
+    if (selected->selection == SystemVerilogCoverageBinSelection::Automatic) {
+        const auto* const bucket = automatic_bucket(instance, coverpoint, *selected, value);
+        if (bucket == nullptr)
+            return result;
+        result.selected_bin_identity = bucket->identity;
+    } else {
+        result.selected_bin_identity = bin_identity(
+            declaration, coverpoint, *selected, nullptr);
+    }
     if (!selected->transitions.empty()) {
         reset_transition_bin(instance, coverpoint, *selected);
     }
@@ -1675,10 +2026,9 @@ SystemVerilogCoverageSampleResult sample_systemverilog_coverpoint(
 
     if (!record_hit(
             instance,
-            declaration,
             coverpoint,
             *selected,
-            value,
+            *result.selected_bin_identity,
             result,
             diagnostics)) {
         return result;
@@ -1777,6 +2127,7 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
     }
 
     result.coverpoints.reserve(inputs.size());
+    bool automatic_bins_created { };
     for (const auto& input : inputs) {
         result.coverpoints.push_back({ input.coverage_declaration_index,
             sample_systemverilog_coverpoint(
@@ -1785,6 +2136,17 @@ SystemVerilogCovergroupSampleResult sample_systemverilog_covergroup(
                 input.coverage_declaration_index,
                 input.value,
                 diagnostics) });
+        automatic_bins_created = automatic_bins_created
+            || result.coverpoints.back().result.automatic_bins_created;
+    }
+    // A cross of automatic bins has its bins once they exist (19.6): the
+    // inventory adds them, keeping every state it holds.
+    if (automatic_bins_created) {
+        instance.cross_inventory_initialized = false;
+        if (!initialize_systemverilog_cross_inventory(
+                instance, declaration, diagnostics)) {
+            return result;
+        }
     }
 
     for (const auto& cross : declaration.coverage_declarations) {

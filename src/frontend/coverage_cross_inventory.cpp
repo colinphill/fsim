@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace fsim::frontend {
@@ -20,6 +21,10 @@ struct FactorBin {
     const SystemVerilogCoverageBin* bin { };
     std::string identity;
     bool excluded { };
+    // An automatic bin's values (19.5.3): from its first value to the next
+    // automatic bin's first value, exclusive; none for the last.
+    std::optional<std::int64_t> automatic_low;
+    std::optional<std::int64_t> automatic_next;
 };
 
 std::optional<std::int64_t> scalar_number(std::string spelling)
@@ -37,9 +42,10 @@ std::optional<std::int64_t> scalar_number(std::string spelling)
 }
 
 bool bin_intersects(
-    const SystemVerilogCoverageBin& bin,
+    const FactorBin& factor,
     const std::span<const Token> tokens)
 {
+    const auto& bin = *factor.bin;
     std::vector<std::int64_t> endpoints;
     for (const auto& token : tokens) {
         if (token.kind != TokenKind::Number) continue;
@@ -52,6 +58,10 @@ bool bin_intersects(
     const auto selected_right = endpoints.back();
     const auto selected_lower = std::min(selected_left, selected_right);
     const auto selected_upper = std::max(selected_left, selected_right);
+    if (factor.automatic_low) {
+        return *factor.automatic_low <= selected_upper
+            && (!factor.automatic_next || *factor.automatic_next > selected_lower);
+    }
     return std::ranges::any_of(
         bin.values,
         [&](const SystemVerilogCoverageBinValue& value) {
@@ -161,7 +171,7 @@ bool selection_matches(
     if (suffix == tokens.size()) return true;
     return suffix + 1U < tokens.size()
         && tokens[suffix].text == "intersect"
-        && bin_intersects(*factor->bin, tokens.subspan(suffix + 1U));
+        && bin_intersects(*factor, tokens.subspan(suffix + 1U));
 }
 
 std::string factor_identity(
@@ -201,7 +211,10 @@ bool initialize_systemverilog_cross_inventory(
     std::vector<Diagnostic>& diagnostics)
 {
     if (instance.cross_inventory_initialized) return true;
+    // Called again once automatic bins exist: the states made before stay.
     auto states = instance.cross_bin_state;
+    std::unordered_set<std::string> existing;
+    for (const auto& state : states) existing.insert(state.identity);
     for (const auto& cross : declaration.coverage_declarations) {
         if (cross.kind != SystemVerilogCoverageDeclarationKind::Cross) continue;
         for (const auto& bin : cross.bins) {
@@ -209,6 +222,7 @@ bool initialize_systemverilog_cross_inventory(
             state.coverage_declaration_index = cross.declaration_index;
             state.bin_declaration_index = bin.declaration_index;
             state.identity = cross_identity(declaration, cross, &bin, { });
+            if (existing.contains(state.identity)) continue;
             state.weight = bin.weight;
             state.goal = bin.goal;
             state.at_least = bin.at_least;
@@ -229,6 +243,30 @@ bool initialize_systemverilog_cross_inventory(
                 *operand.resolved_declaration_index];
             std::vector<FactorBin> bins;
             for (const auto& bin : coverpoint.bins) {
+                if (bin.selection == SystemVerilogCoverageBinSelection::Automatic) {
+                    // The automatic bins the coverpoint's first sample made,
+                    // in value order.
+                    const auto first = bins.size();
+                    for (const auto& hit : instance.bin_hits) {
+                        if (hit.coverage_declaration_index
+                                != coverpoint.declaration_index
+                            || hit.bin_declaration_index != bin.declaration_index)
+                            continue;
+                        FactorBin factor { operand.name, &bin, hit.identity, false,
+                            std::nullopt, std::nullopt };
+                        factor.automatic_low = hit.automatic_value_bits.empty()
+                            ? hit.automatic_value
+                            : std::nullopt;
+                        bins.push_back(std::move(factor));
+                    }
+                    for (auto at = first; at + 1U < bins.size(); ++at)
+                        bins[at].automatic_next = bins[at + 1U].automatic_low;
+                    if (bins.size() == first) {
+                        finite = false;
+                        break;
+                    }
+                    continue;
+                }
                 if (bin.selection != SystemVerilogCoverageBinSelection::Explicit
                     || !bin.transitions.empty()) {
                     finite = false;
@@ -236,7 +274,8 @@ bool initialize_systemverilog_cross_inventory(
                 }
                 bins.push_back({ operand.name, &bin,
                     factor_identity(declaration, coverpoint, bin),
-                    bin.kind != SystemVerilogCoverageBinKind::Regular });
+                    bin.kind != SystemVerilogCoverageBinKind::Regular,
+                    std::nullopt, std::nullopt });
             }
             if (!finite || bins.empty()) {
                 finite = false;
@@ -275,6 +314,7 @@ bool initialize_systemverilog_cross_inventory(
             SystemVerilogCoverageCrossBinState state;
             state.coverage_declaration_index = cross.declaration_index;
             state.identity = cross_identity(declaration, cross, nullptr, tuple);
+            if (existing.contains(state.identity)) return true;
             for (const auto& factor : tuple) {
                 state.operand_bin_identities.push_back(factor.identity);
                 state.excluded = state.excluded || factor.excluded;

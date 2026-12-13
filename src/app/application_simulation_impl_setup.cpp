@@ -2076,6 +2076,7 @@ Simulation::Impl::Impl(
             const std::span<const runtime::PackedLogic4> actuals,
             const std::span<const std::uint8_t> signed_actuals,
             const std::span<const frontend::SystemVerilogScalarKind> scalar_kinds,
+            const std::span<const std::vector<std::uint64_t>> enum_values,
             const runtime::simir::CoverageSampleTrigger trigger,
             const runtime::SimulationTick time, const std::uint64_t delta) {
             auto& coverage = built.systemverilog_coverage;
@@ -2166,6 +2167,9 @@ Simulation::Impl::Impl(
                 sample.width = static_cast<std::uint32_t>(value.width());
                 sample.signed_value = signed_actuals[actual_index] != 0U;
                 sample.scalar_kind = scalar_kinds[actual_index];
+                if (actual_index < enum_values.size()) {
+                    sample.enum_values = enum_values[actual_index];
+                }
                 if (sample.is_real()) {
                     if (value.is_logic9()
                         || (sample.scalar_kind

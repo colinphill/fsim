@@ -526,8 +526,19 @@ endmodule
         bin_instance, bin_group, 0U, 4, sample_diagnostics);
     const auto fallback = sample_systemverilog_coverpoint(
         bin_instance, bin_group, 0U, 9, sample_diagnostics);
+    // The automatic coverpoint samples the `int` formal (32-bit signed):
+    // 64 automatic bins of 2^26 values (IEEE 1800-2023 19.5.3), so 7 is in
+    // [0:67108863] with 67108863, and 67108864 starts the next bin (checked
+    // on xsim 2025.2.1: 1/64 then 2/64 coverage).
+    const auto int_sample = [](const std::int64_t value) {
+        return SystemVerilogCoverageSampleValue { value, 0U, 32U, { }, { }, true };
+    };
     const auto automatic = sample_systemverilog_coverpoint(
-        bin_instance, bin_group, 1U, 7, sample_diagnostics);
+        bin_instance, bin_group, 1U, int_sample(7), sample_diagnostics);
+    const auto same_bucket = sample_systemverilog_coverpoint(
+        bin_instance, bin_group, 1U, int_sample(67108863), sample_diagnostics);
+    const auto next_bucket = sample_systemverilog_coverpoint(
+        bin_instance, bin_group, 1U, int_sample(67108864), sample_diagnostics);
     require(
         low_first.hit_bin_identities.size() == 1
             && low_second.hit_bin_identities == low_first.hit_bin_identities
@@ -535,8 +546,15 @@ endmodule
             && illegal.illegal && illegal.hit_bin_identities.size() == 1
             && fallback.hit_bin_identities.size() == 1
             && automatic.hit_bin_identities.size() == 1
-            && automatic.hit_bin_identities.front().ends_with("$auto[7]")
-            && bin_instance.bin_hits.size() == 4
+            && automatic.automatic_bins_created
+            && automatic.hit_bin_identities.front().ends_with("$auto[0:67108863]")
+            && same_bucket.hit_bin_identities == automatic.hit_bin_identities
+            && !same_bucket.automatic_bins_created
+            && next_bucket.hit_bin_identities.size() == 1
+            && next_bucket.hit_bin_identities.front().ends_with(
+                "$auto[67108864:134217727]")
+            // low, forbidden and other, then the 64 automatic bins.
+            && bin_instance.bin_hits.size() == 3U + 64U
             && bin_instance.bin_hits[0].hit_count == 2
             && bin_instance.illegal_bin_reports.size() == 1
             && sample_diagnostics.size() == 1
@@ -815,20 +833,30 @@ endmodule
         SystemVerilogCoverageSampleValue {
             0, 0U, 137U, known_wide, wide_automatic_unknown, false },
         wide_automatic_diagnostics);
+    // 137-bit unsigned: 64 automatic bins of 2^131 values (IEEE 1800-2023
+    // 19.5.3). 2^136 and 2^135 (equal low words) start bins 32 and 16, kept
+    // as exact planes.
+    const auto wide_automatic_bin = [&](const SystemVerilogCoverageSampleResult& result)
+        -> const SystemVerilogCoverageBinHit* {
+        if (result.hit_bin_identities.size() != 1U)
+            return nullptr;
+        const auto found = std::ranges::find(wide_automatic_instance.bin_hits,
+            result.hit_bin_identities.front(), &SystemVerilogCoverageBinHit::identity);
+        return found == wide_automatic_instance.bin_hits.end() ? nullptr : &*found;
+    };
+    const auto* const wide_first_bin = wide_automatic_bin(wide_automatic_first);
+    const auto* const wide_second_bin = wide_automatic_bin(wide_automatic_second);
     require(
-        wide_automatic_first.hit_bin_identities.size() == 1U
-            && wide_automatic_second.hit_bin_identities.size() == 1U
+        wide_first_bin != nullptr && wide_second_bin != nullptr
             && wide_automatic_first.hit_bin_identities
                 != wide_automatic_second.hit_bin_identities
             && wide_automatic_rejected.hit_bin_identities.empty()
-            && wide_automatic_instance.bin_hits.size() == 2U
-            && wide_automatic_instance.bin_hits[0].automatic_value == 0
-            && wide_automatic_instance.bin_hits[1].automatic_value == 0
-            && wide_automatic_instance.bin_hits[0].automatic_value_bits
-                == wide_automatic_first_value
-            && wide_automatic_instance.bin_hits[1].automatic_value_bits
-                == wide_automatic_second_value
-            && wide_automatic_instance.bin_hits[0].automatic_width == 137U
+            && wide_automatic_instance.bin_hits.size() == 64U
+            && !wide_first_bin->automatic_value
+            && wide_first_bin->automatic_value_bits == wide_automatic_first_value
+            && wide_second_bin->automatic_value_bits == wide_automatic_second_value
+            && wide_first_bin->hit_count == 1U && wide_second_bin->hit_count == 1U
+            && wide_first_bin->automatic_width == 137U
             && wide_automatic_instance.previous_samples.size() == 1U
             && wide_automatic_instance.previous_samples[0].value_bits
                 == known_wide
@@ -1470,15 +1498,19 @@ endmodule
     std::vector<Diagnostic> option_sample_diagnostics;
     const auto zero_weight = sample_systemverilog_coverpoint(
         option_instance, option_group, 0U, 1, option_sample_diagnostics);
+    // The `int` formal: 32-bit signed (64 automatic bins, 19.5.3).
+    const SystemVerilogCoverageSampleValue threshold_value { 2, 0U, 32U, { }, { }, true };
     const auto threshold_first = sample_systemverilog_coverpoint(
-        option_instance, option_group, 1U, 2, option_sample_diagnostics);
+        option_instance, option_group, 1U, threshold_value, option_sample_diagnostics);
     const auto threshold_second = sample_systemverilog_coverpoint(
-        option_instance, option_group, 1U, 2, option_sample_diagnostics);
+        option_instance, option_group, 1U, threshold_value, option_sample_diagnostics);
     // option.weight 0 only removes the coverpoint from the instance's
     // coverage (19.7): its bins are still sampled.
-    const auto threshold_hit = std::ranges::find(option_instance.bin_hits,
-        threshold_point.declaration_index,
-        &SystemVerilogCoverageBinHit::coverage_declaration_index);
+    const auto threshold_hit = threshold_second.hit_bin_identities.size() == 1U
+        ? std::ranges::find(option_instance.bin_hits,
+              threshold_second.hit_bin_identities.front(),
+              &SystemVerilogCoverageBinHit::identity)
+        : option_instance.bin_hits.end();
     const auto zero_weight_hit = std::ranges::find(option_instance.bin_hits,
         excluded_point.declaration_index,
         &SystemVerilogCoverageBinHit::coverage_declaration_index);
@@ -1487,7 +1519,8 @@ endmodule
             && zero_weight.hit_bin_identities.size() == 1
             && !threshold_first.threshold_reached
             && threshold_second.threshold_reached
-            && option_instance.bin_hits.size() == 2
+            // The zero-weight bin, then the automatic coverpoint's 64 bins.
+            && option_instance.bin_hits.size() == 1U + 64U
             && zero_weight_hit != option_instance.bin_hits.end()
             && zero_weight_hit->hit_count == 1
             && !zero_weight_hit->covered
