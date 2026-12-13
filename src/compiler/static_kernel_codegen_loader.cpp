@@ -71,19 +71,29 @@ public:
         : options_ { std::move(options) }
     {
         options_.warm_manifest_key = warm_manifest_key(options_);
-        // A run whose cache holds no native code compiles some: the
-        // generator module loads on a thread while the kernel is planned
-        // and its members compile (Q-C4-4 step 2). generator_entry's static
-        // makes a later use wait for it; a failed load is the later use's
-        // to report.
-        if (!options_.ahead_of_time && !options_.cache_root.empty()
-            && !holds_native_code()) {
-            preload_ = std::jthread { [] {
-                try {
-                    static_cast<void>(generator_entry());
-                } catch (...) {
-                }
-            } };
+    }
+    /// A kernel that expects to compile (StaticKernel::compile_members):
+    /// unless this cache holds native code (a later run restores or links
+    /// it), the generator module loads on a thread while the members
+    /// compile. generator_entry's static makes the first use wait for it;
+    /// a failed load is that use's to report.
+    void preload() override
+    {
+        if (options_.ahead_of_time || preload_.joinable() || loaded()
+            || holds_native_code()) {
+            return;
+        }
+        preload_ = std::jthread { [] {
+            try {
+                static_cast<void>(generator_entry());
+            } catch (...) {
+            }
+        } };
+    }
+    void join_preload() noexcept override
+    {
+        if (preload_.joinable()) {
+            preload_.join();
         }
     }
 

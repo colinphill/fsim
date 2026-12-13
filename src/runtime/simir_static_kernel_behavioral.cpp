@@ -7457,7 +7457,7 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
     // The running thread's (run_thread swaps it into the member).
     [[nodiscard]] std::vector<InstructionIndex> call_stack() override
     {
-        return kernel.members_[member].call_stack;
+        return kernel.members_[member].call_stack.storage();
     }
     void report(const std::string_view message, const AssertionSeverity severity,
         const SourceLocation& source, const bool standalone) override
@@ -9878,7 +9878,7 @@ PackedLogic4 Interpreter::Impl::StaticKernel::debug_register(
         if (member.compiled && !member.generic_mode
             && member.compiled->frame_stack_base != 0U) {
             const auto& body = *member.compiled;
-            compiled_frames = member.frames;
+            compiled_frames = member.frames.storage();
             export_compiled_frames(
                 static_cast<std::uint32_t>(found - members_.begin()), body,
                 body.registers, body.frame_entries.entries,
@@ -10868,9 +10868,9 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         verify_before->generic = pending_generic_.size();
         verify_before->elements = nba_.size();
         // The thread's own (run_thread swapped them into the member).
-        verify_before->saved_arrays = member.saved_arrays;
-        verify_before->saved_array_marks = member.saved_array_marks;
-        verify_before->runtime_frames = member.frames;
+        verify_before->saved_arrays = member.saved_arrays.storage();
+        verify_before->saved_array_marks = member.saved_array_marks.storage();
+        verify_before->runtime_frames = member.frames.storage();
         shadow_ = &verify_shadow.emplace();
     }
     run_behavioral_code(member_index, start);

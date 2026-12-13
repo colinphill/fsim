@@ -1045,6 +1045,11 @@ public:
     {
         return false;
     }
+    /// Starts loading the generator module on a thread when the caller
+    /// expects a compile (a first run, Q-C4-4 step 2); join_preload waits
+    /// for it (before an exit without teardown). Both do nothing by default.
+    virtual void preload() { }
+    virtual void join_preload() noexcept { }
     /// compile, appending the generator's profile lines (FSIM_PROFILE_PHASES)
     /// to `report` instead of writing them: the background compiler hands
     /// them to the kernel's thread, which writes them whole between its own

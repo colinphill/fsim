@@ -2276,6 +2276,24 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         if (!restored_bodies_) {
             recorded_bodies_ = std::move(spec.record_compiled_bodies);
         }
+        // A kernel with a member the run's first activation compiles (a
+        // combinational or sequential member's template is due at its first
+        // run under the default FSIM_STATIC_KERNEL_LAZY_RUNS) expects the
+        // generator: it loads while the members compile (Q-C4-4 step 2).
+        // Behavioral templates wait for enough interpreted work, which a
+        // short testbench never does: those alone load nothing early.
+        if (spec.codegen && std::getenv("FSIM_STATIC_KERNEL_GENERIC") == nullptr) {
+            const char* runs = std::getenv("FSIM_STATIC_KERNEL_LAZY_RUNS");
+            const bool first_run_compiles = runs == nullptr
+                || std::strtoul(runs, nullptr, 10) <= 1U;
+            if (first_run_compiles
+                && std::ranges::any_of(members_, [](const Member& member) {
+                       return member.kind == StaticKernelMemberKind::combinational
+                           || member.kind == StaticKernelMemberKind::sequential;
+                   })) {
+                spec.codegen->preload();
+            }
+        }
         compile_members();
         // Members now hold their queues and dynamic arrays as kernel
         // containers (storage dynamic).

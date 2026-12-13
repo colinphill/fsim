@@ -501,6 +501,9 @@ public:
     void stop_background_work() noexcept
     {
         stop_lazy_compiler();
+        if (codegen_) {
+            codegen_->join_preload();
+        }
         // An exit without teardown never runs the destructor's reports.
         if (!body_touch_probe_.empty()) {
             report_body_touch();

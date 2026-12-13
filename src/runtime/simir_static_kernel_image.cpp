@@ -70,7 +70,8 @@ using namespace static_kernel_compiled_detail;
 
 namespace {
 
-constexpr std::string_view image_magic { "fsim-static-kernel-image-v18" };
+// v19 (12-13): Member field order (Q-C4-7b) and container ids kept by failed members (Q-C4-4).
+constexpr std::string_view image_magic { "fsim-static-kernel-image-v19" };
 
 template <typename T>
 struct is_vector : std::false_type { };

@@ -78,7 +78,8 @@ namespace {
 
 namespace {
 
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v18" };
+// v19 (12-13): container ids kept by failed members (Q-C4-4).
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v19" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.
