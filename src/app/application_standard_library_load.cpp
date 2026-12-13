@@ -34,29 +34,20 @@ std::string primary_key(
 
 } // namespace
 
-std::optional<semantic::CompiledDesign> load_precompiled_standard_libraries(
-    const frontend::VhdlStandard standard,
-    const std::span<const std::string> packages,
-    diagnostic::Engine& diagnostics)
-{
-    const auto root = checked_standard_library_root(standard, diagnostics);
-    if (!root) {
-        return std::nullopt;
-    }
-    const workspace::Store store(*root, workspace::StandardLibraryStore { });
-    const auto catalogs = workspace_catalogs(store, nullptr, diagnostics);
-    if (!catalogs) {
-        return std::nullopt;
-    }
+namespace {
 
-    // The requested packages' objects and, through the catalogs' recorded
-    // dependencies, those they depend on.
+// The objects (catalog rank, artifact index) of the requested packages and,
+// through the catalogs' recorded dependencies, of those they depend on.
+std::set<std::pair<std::size_t, std::size_t>> standard_library_closure(
+    const std::vector<workspace::LibraryCatalog>& catalogs,
+    const std::span<const std::string> packages)
+{
     std::set<std::string> wanted { packages.begin(), packages.end() };
     std::set<std::pair<std::size_t, std::size_t>> selected;
     for (bool grew = true; grew;) {
         grew = false;
-        for (std::size_t rank = 0; rank < catalogs->size(); ++rank) {
-            const auto& catalog = (*catalogs)[rank];
+        for (std::size_t rank = 0; rank < catalogs.size(); ++rank) {
+            const auto& catalog = catalogs[rank];
             for (std::size_t index = 0; index < catalog.artifacts.size(); ++index) {
                 const auto& artifact = catalog.artifacts[index];
                 if (artifact.kind != workspace::ArtifactKind::Hdl
@@ -79,6 +70,55 @@ std::optional<semantic::CompiledDesign> load_precompiled_standard_libraries(
             }
         }
     }
+    return selected;
+}
+
+} // namespace
+
+std::optional<std::vector<std::pair<std::string, std::string>>>
+precompiled_standard_library_packages(const frontend::VhdlStandard standard,
+    const std::span<const std::string> packages, diagnostic::Engine& diagnostics)
+{
+    const auto root = checked_standard_library_root(standard, diagnostics);
+    if (!root) {
+        return std::nullopt;
+    }
+    const workspace::Store store(*root, workspace::StandardLibraryStore { });
+    const auto catalogs = workspace_catalogs(store, nullptr, diagnostics);
+    if (!catalogs) {
+        return std::nullopt;
+    }
+    std::vector<std::pair<std::string, std::string>> result;
+    for (const auto& [rank, index] : standard_library_closure(*catalogs, packages)) {
+        const auto& catalog = (*catalogs)[rank];
+        for (const auto& owned : catalog.artifacts[index].units) {
+            if (owned.unit.language == "vhdl" && owned.unit.kind == "package"
+                && owned.unit.primary_name.empty()) {
+                result.emplace_back(catalog.location.name, owned.unit.name);
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<semantic::CompiledDesign> load_precompiled_standard_libraries(
+    const frontend::VhdlStandard standard,
+    const std::span<const std::string> packages,
+    diagnostic::Engine& diagnostics)
+{
+    const auto root = checked_standard_library_root(standard, diagnostics);
+    if (!root) {
+        return std::nullopt;
+    }
+    const workspace::Store store(*root, workspace::StandardLibraryStore { });
+    const auto catalogs = workspace_catalogs(store, nullptr, diagnostics);
+    if (!catalogs) {
+        return std::nullopt;
+    }
+
+    // The requested packages' objects and, through the catalogs' recorded
+    // dependencies, those they depend on.
+    const auto selected = standard_library_closure(*catalogs, packages);
 
     std::vector<WorkspaceObjectSelection> selections;
     for (const auto& [rank, index] : selected) {

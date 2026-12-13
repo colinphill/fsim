@@ -1090,11 +1090,30 @@ struct UvmLibraryRequest {
 [[nodiscard]] std::optional<CompilationWorkspace> load_uvm_library(
     const UvmLibraryRequest& request, diagnostic::Engine& diagnostics);
 
+// The library and name of every package an edition's precompiled STD and
+// IEEE give for `packages` (precompiled_standard_library_packages).
+using StandardLibraryClosure = std::function<
+    std::optional<std::vector<std::pair<std::string, std::string>>>(
+        frontend::VhdlStandard standard, std::span<const std::string> packages,
+        diagnostic::Engine& diagnostics)>;
+
+// With `environment` and `closure`, the packages the environment already
+// holds for the edition (same revision) are not loaded again (A2).
 void inject_vhdl_standard_libraries(
     CompilationWorkspace& checked,
     diagnostic::Engine& diagnostics,
     const StandardLibraryLoader& load_standard_libraries,
-    bool complete_environment = false);
+    bool complete_environment = false,
+    const semantic::CompiledDesign* environment = nullptr,
+    const StandardLibraryClosure* closure = nullptr);
+
+// The library and name of every package of the precompiled STD and IEEE of
+// an edition that `packages` ("library.package") need: the packages and,
+// through the catalogs' recorded dependencies, those they depend on (the
+// objects load_precompiled_standard_libraries would load).
+[[nodiscard]] std::optional<std::vector<std::pair<std::string, std::string>>>
+precompiled_standard_library_packages(frontend::VhdlStandard standard,
+    std::span<const std::string> packages, diagnostic::Engine& diagnostics);
 
 [[nodiscard]] std::vector<library::VhdlPackageDependency>
 vhdl_package_dependencies(const CheckedProject& checked);

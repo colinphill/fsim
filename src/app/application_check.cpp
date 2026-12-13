@@ -1201,8 +1201,10 @@ static std::optional<CompilationWorkspace> check_project_pass(
       unit.standard_package_revision = revision;
     }
   } else {
+    const StandardLibraryClosure closure { precompiled_standard_library_packages };
     inject_vhdl_standard_libraries(checked, diagnostics,
-        load_precompiled_standard_libraries, complete_vhdl_environment);
+        load_precompiled_standard_libraries, complete_vhdl_environment,
+        imported, &closure);
   }
   for (const auto& mapped : checked.mapped_libraries) {
     if (!validate_vhdl_package_dependencies(

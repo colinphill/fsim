@@ -582,7 +582,9 @@ void inject_vhdl_standard_libraries(
     CompilationWorkspace& checked,
     diagnostic::Engine& diagnostics,
     const StandardLibraryLoader& load_standard_libraries,
-    const bool complete_environment)
+    const bool complete_environment,
+    const semantic::CompiledDesign* const environment,
+    const StandardLibraryClosure* const closure)
 {
     stamp_vhdl_predefined_context(checked.parsed);
     const auto root = library_root();
@@ -749,7 +751,40 @@ void inject_vhdl_standard_libraries(
             }
             kept.insert(artifact_package_key(package));
         }
-        if (!kept.empty()) {
+        // A compile environment that already holds every package of the
+        // edition's precompiled libraries these need (the same revision)
+        // serves them: they are not loaded a second time, and the link of
+        // the environment needs no projection (analysis plan step A2). Their
+        // dependency records come from the environment's packages
+        // (vhdl_package_dependencies records every compiler package of the
+        // linked design).
+        const auto served_by_environment = [&](const std::vector<std::string>& packages) {
+            if (environment == nullptr || closure == nullptr || packages.empty()) {
+                return false;
+            }
+            diagnostic::Engine quiet;
+            const auto needed = (*closure)(standard, packages, quiet);
+            if (!needed || needed->empty()) {
+                return false;
+            }
+            const std::string edition { frontend::to_string(standard) };
+            const auto revision = standard_library_package_revision(standard);
+            return std::ranges::all_of(*needed, [&](const auto& package) {
+                return std::ranges::any_of(environment->vhdl_units(),
+                    [&](const semantic::vhdl::Unit& unit) {
+                        return unit.kind == semantic::vhdl::UnitKind::package
+                            && unit.primary_name.empty()
+                            && unit.standard == edition
+                            && unit.standard_package_revision == revision
+                            && support::ascii_lower(unit.library)
+                                == support::ascii_lower(package.first)
+                            && support::ascii_lower(unit.name)
+                                == support::ascii_lower(package.second);
+                    });
+            });
+        };
+        if (!kept.empty()
+            && !served_by_environment(std::vector<std::string> { kept.begin(), kept.end() })) {
             const std::vector<std::string> packages { kept.begin(), kept.end() };
             auto libraries = load_standard_libraries(standard, packages, diagnostics);
             if (!libraries) {
