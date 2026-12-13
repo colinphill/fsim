@@ -5,16 +5,22 @@
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fsim::app::application_detail {
 namespace {
@@ -39,21 +45,28 @@ std::atomic<Memo*> active_memo { nullptr };
 // and a file costs one query of its own entry instead of one per component.
 std::optional<std::filesystem::path> plain_leaf(const std::filesystem::path& path)
 {
+#if defined(__APPLE__)
+    // Darwin's realpath gives a name its stored case and Unicode form, which
+    // a composed path would not have: every path resolves whole there.
+    static_cast<void>(path);
+    return std::nullopt;
+#else
     const auto leaf = path.filename();
     if (leaf.empty() || leaf == "." || leaf == ".." || !path.has_parent_path()
         || path.parent_path() == path) {
         return std::nullopt;
     }
     return leaf;
+#endif
 }
 
 // The spelling the resolution gives `leaf` inside the resolved directory
 // `parent`, or nothing when the entry must resolve whole: a symbolic link (a
-// reparse point on Windows) or an entry that cannot be inspected. A missing
-// entry keeps its spelling, as weakly_canonical keeps a missing tail. On
-// Windows the resolution spells a name as the directory stores it (its
-// case), which FindFirstFileW reports; a leaf with a wildcard character is
-// left to the full resolution.
+// reparse point on Windows) or an entry that cannot be inspected. On POSIX a
+// missing entry keeps its spelling, as weakly_canonical keeps a missing
+// tail. On Windows the resolution spells a name as the directory stores it
+// (its case), which FindFirstFileW reports; a missing entry, or a leaf with
+// a wildcard character, is left to the full resolution.
 std::optional<std::filesystem::path> composed_leaf(
     const std::filesystem::path& parent, const std::filesystem::path& leaf)
 {
@@ -65,9 +78,9 @@ std::optional<std::filesystem::path> composed_leaf(
     const HANDLE search = FindFirstFileW(
         support::path_for_native_io(parent / leaf).c_str(), &found);
     if (search == INVALID_HANDLE_VALUE) {
-        const auto failure = GetLastError();
-        return failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND
-            ? std::optional { leaf } : std::nullopt;
+        // A missing entry resolves whole: Windows spells a missing name
+        // its own way (a trailing dot or space dropped, a device name).
+        return std::nullopt;
     }
     FindClose(search);
     if ((found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {

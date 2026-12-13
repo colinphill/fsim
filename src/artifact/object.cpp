@@ -883,7 +883,10 @@ std::optional<ObjectMetadata> load_object_metadata(
   if (metadata && stamped) {
     const std::scoped_lock lock{store->mutex};
     store->objects.insert_or_assign(object.native(),
-        StoredMetadata{size, written, std::move(*bytes), *metadata});
+        StoredMetadata{size, written,
+            // (Only verify mode reads the stored bytes again.)
+            semantic::lookup_verify_enabled() ? std::move(*bytes) : std::string{},
+            *metadata});
   }
   return metadata;
 }

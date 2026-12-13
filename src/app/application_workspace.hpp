@@ -8,8 +8,11 @@
 #include "fsim/cli/driver.hpp"
 #include "fsim/library/source_mapping.hpp"
 
+#include <filesystem>
 #include <map>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace fsim::app {
 

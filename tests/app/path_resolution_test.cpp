@@ -82,6 +82,17 @@ int main()
             root / "Dir" / "Missing" / "deeper.vhd",
             root / "Dir" / "Sub" / ".." / "Sub" / "File.vhd",
             root / "Dir" / "." / "Sub" / "File.vhd",
+            // Shapes that resolve whole: a trailing separator, a ".." leaf,
+            // a path through a regular file, the root.
+            root / "Dir" / "Sub" / "",
+            root / "Dir" / "Sub" / "..",
+            root / "Dir" / "Sub" / "File.vhd" / "inside.vhd",
+            root.root_path(),
+#ifdef _WIN32
+            // Names Windows spells its own way when they do not exist.
+            root / "Dir" / "Sub" / "missing.",
+            root / "Dir" / "Sub" / "nul",
+#endif
         };
         for (const auto& query : queries) {
             const PathResolutionScope scope;
@@ -91,6 +102,11 @@ int main()
         for (const auto& query : queries) {
             expect_same(query);
         }
+    }
+    {
+        // A relative path is never stored: it resolves whole each time.
+        const PathResolutionScope scope;
+        expect_same(fs::path { "relative" } / "File.vhd");
     }
     // Links resolve whole (where this system lets the test make them).
     fs::create_symlink(root / "Dir" / "Sub" / "File.vhd",
