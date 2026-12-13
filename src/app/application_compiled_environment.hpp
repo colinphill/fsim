@@ -78,8 +78,11 @@ compiled_package_assertions(const semantic::CompiledDesign&,
 compiled_source_unit_identities(CompilationWorkspace&,
     const project::Config&, std::span<const ParsedSourceUnitOwner>);
 
+// Links the compile environment `imported` into `checked`. When nothing of it
+// is left out (no unit is defined again, no compiler package duplicated), it
+// is moved, not projected (analysis plan A2).
 [[nodiscard]] bool install_compiled_environment(
-    CompilationWorkspace&, const semantic::CompiledDesign&,
+    CompilationWorkspace&, semantic::CompiledDesign& imported,
     diagnostic::Engine&);
 
 // The units of `local` in the named (mapped) libraries that no design of

@@ -355,7 +355,7 @@ static std::optional<CompilationWorkspace> check_project_pass(
     diagnostic::Engine& diagnostics,
     const bool complete_vhdl_environment = false,
     const bool allow_external_vhdl_architecture_primary = false,
-    const semantic::CompiledDesign* imported = nullptr,
+    semantic::CompiledDesign* imported = nullptr,
     const std::span<const CompiledUnitAvailability> available_units = { },
     // Building a standard library artifact (IEEE 1076-2019 16): the sources
     // are the standard libraries' own packages of this edition, so they are
@@ -1560,7 +1560,7 @@ static std::optional<CompilationWorkspace> check_project_impl(
     }
     return std::nullopt;
   }
-  const auto library = load_uvm_library(*request, diagnostics);
+  auto library = load_uvm_library(*request, diagnostics);
   if (!library) {
     return std::nullopt;
   }
@@ -1587,6 +1587,24 @@ application_detail::check_project_for_object(
     const project::Config& config,
     diagnostic::Engine& diagnostics,
     const semantic::CompiledDesign* imported,
+    const std::span<const CompiledUnitAvailability> available_units,
+    const std::optional<frontend::VhdlStandard> bootstrap_standard,
+    UvmLibraryRequest* uvm_library)
+{
+  std::optional<semantic::CompiledDesign> copy;
+  if (imported != nullptr) {
+    copy.emplace(*imported);
+  }
+  return check_project_for_object(config, diagnostics,
+      copy ? &*copy : static_cast<semantic::CompiledDesign*>(nullptr),
+      available_units, bootstrap_standard, uvm_library);
+}
+
+std::optional<application_detail::CompilationWorkspace>
+application_detail::check_project_for_object(
+    const project::Config& config,
+    diagnostic::Engine& diagnostics,
+    semantic::CompiledDesign* imported,
     const std::span<const CompiledUnitAvailability> available_units,
     const std::optional<frontend::VhdlStandard> bootstrap_standard,
     UvmLibraryRequest* uvm_library)

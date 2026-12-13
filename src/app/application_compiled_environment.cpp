@@ -472,7 +472,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
 }
 
 bool install_compiled_environment(CompilationWorkspace& checked,
-    const semantic::CompiledDesign& imported, diagnostic::Engine& diagnostics)
+    semantic::CompiledDesign& imported, diagnostic::Engine& diagnostics)
 {
     std::vector<semantic::UnitId> selected;
     selected.reserve(imported.semantics.units().size());
@@ -579,8 +579,31 @@ bool install_compiled_environment(CompilationWorkspace& checked,
         udps.push_back({ std::string { library_name(declaration.library) },
             declaration.name });
     }
-    auto environment = semantic::extract_compiled_objects(
-        imported, selected, classes, udps);
+    // Every unit kept (the usual case once the environment serves the
+    // compiler packages): the environment itself, moved. A projection also
+    // drops the source records no kept record names; it stays the path when
+    // the environment and this design name one source file (the served
+    // VHDL-2019 STD sources both hold), so the link sees one record of it.
+    // (One file under two names: the design's own path and the object's
+    // relocated name; its content digest is the same.)
+    const auto shares_a_source = [&] {
+        std::unordered_set<std::string_view> own;
+        for (const auto& file : checked.semantics.source_files()) {
+            own.insert(file.physical_name);
+            if (!file.content_digest.empty()) {
+                own.insert(file.content_digest);
+            }
+        }
+        return std::ranges::any_of(imported.semantics.source_files(),
+            [&](const semantic::SourceFile& file) {
+                return own.contains(file.physical_name)
+                    || (!file.content_digest.empty() && own.contains(file.content_digest));
+            });
+    };
+    auto environment = selected.size() == imported.semantics.units().size()
+            && !shares_a_source()
+        ? semantic::CompiledLinkResult { std::move(imported), { } }
+        : semantic::extract_compiled_objects(imported, selected, classes, udps);
     if (!environment.ok()) {
         diagnostics.error("FSIM-SEM-0003",
             "cannot project compiled library environment: " + environment.error);

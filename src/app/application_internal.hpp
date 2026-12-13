@@ -1561,10 +1561,21 @@ bool compile_object(
 // its `loaded` is set; otherwise a source naming one of its packages sets its
 // `needed` and the check stops without diagnostics, so the caller loads the
 // library into the environment and checks again.
+// `imported` is the compile environment; the check moves it into the
+// checked design when it installs it (the caller does not read it after).
 std::optional<CompilationWorkspace> check_project_for_object(
     const project::Config& config,
     diagnostic::Engine& diagnostics,
-    const semantic::CompiledDesign* imported = nullptr,
+    semantic::CompiledDesign* imported = nullptr,
+    std::span<const CompiledUnitAvailability> available_units = { },
+    std::optional<frontend::VhdlStandard> bootstrap_standard = std::nullopt,
+    UvmLibraryRequest* uvm_library = nullptr);
+// The same check against a copy of a caller-kept environment (tests and
+// callers that check several projects against one environment).
+std::optional<CompilationWorkspace> check_project_for_object(
+    const project::Config& config,
+    diagnostic::Engine& diagnostics,
+    const semantic::CompiledDesign* imported,
     std::span<const CompiledUnitAvailability> available_units = { },
     std::optional<frontend::VhdlStandard> bootstrap_standard = std::nullopt,
     UvmLibraryRequest* uvm_library = nullptr);
