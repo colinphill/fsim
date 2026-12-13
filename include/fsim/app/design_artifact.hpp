@@ -139,6 +139,14 @@ deserialize_trusted_vhdl_hir_state(
     std::string source_name,
     diagnostic::Engine& diagnostics);
 
+/// The SystemVerilog HIR expression table of a compiled-HIR bundle, decoded
+/// trusted: a trusted load reads it again on first use (Q-C4-7 s2).
+[[nodiscard]] std::optional<std::vector<semantic::sv::Expression>>
+deserialize_trusted_systemverilog_hir_expressions(
+    std::string_view bundle,
+    std::string source_name,
+    diagnostic::Engine& diagnostics);
+
 /// Reads only the identity headers of a compiled-HIR bundle: a description
 /// of the first schema (bundle or inner state) that differs from this
 /// build's, or nullopt when every header is current or the bytes are not a

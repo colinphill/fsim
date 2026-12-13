@@ -1623,7 +1623,7 @@ public:
     void hold_encoded(std::string encoded, const std::size_t count,
         const std::bitset<256>& operations)
     {
-        code_ = { };
+        std::vector<KInst> { }.swap(code_);
         encoded_ = std::move(encoded);
         count_ = count;
         operations_ = operations;

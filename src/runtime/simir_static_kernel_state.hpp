@@ -926,7 +926,7 @@ private:
         /// `count` default registers, not held.
         void assign_defaults(const std::size_t count)
         {
-            values_ = { };
+            std::vector<PackedLogic4> { }.swap(values_);
             count_ = count;
             held_ = false;
         }

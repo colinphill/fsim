@@ -1073,6 +1073,38 @@ std::optional<std::string_view> compiled_hir_bundle_vhdl_state(
     return vhdl_hir_state;
 }
 
+std::optional<std::vector<semantic::sv::Expression>>
+deserialize_trusted_systemverilog_hir_expressions(
+    const std::string_view bundle,
+    std::string source_name,
+    diagnostic::Engine& diagnostics)
+{
+    // The bundle's layout (serialize_compiled_hir_bundle_parts): the
+    // SystemVerilog state is the second inner state.
+    codec_detail::Reader reader { bundle };
+    std::uint32_t schema { };
+    std::string_view semantic_state;
+    std::string_view systemverilog_state;
+    if (!reader.raw("FSIMCHIR") || !reader.read(schema)
+        || schema != kCompiledHirBundleSchema
+        || !reader.string_slice(semantic_state)
+        || !reader.string_slice(systemverilog_state)) {
+        return std::nullopt;
+    }
+    return translate_decode_allocation_failure<std::vector<semantic::sv::Expression>>(
+        source_name, diagnostics,
+        [&]() -> std::optional<std::vector<semantic::sv::Expression>> {
+            auto budget = DecodeBudget::for_payload(systemverilog_state.size());
+            auto state = codec_detail::deserialize<codec_detail::SystemVerilogConstraintHirState>(
+                "FSIMSVCH", kSystemVerilogConstraintHirStateSchema, systemverilog_state,
+                source_name + ":systemverilog-hir", diagnostics, &budget);
+            if (!state) {
+                return std::nullopt;
+            }
+            return std::move(state->expressions);
+        });
+}
+
 std::optional<semantic::vhdl::Hir> deserialize_trusted_vhdl_hir_state(
     const std::string_view state,
     std::string source_name,

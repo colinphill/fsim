@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <mutex>
 #include "fsim/semantic/model.hpp"
 #include "fsim/support/dpi_identity.hpp"
 #include "fsim/support/builtin_method.hpp"
@@ -3615,8 +3616,41 @@ public:
     std::vector<DpiDeclaration>& mutable_dpi_declarations() noexcept;
     std::vector<CovergroupInstance>& mutable_covergroup_instances() noexcept;
 
+    /// Reads the expression table again, when first needed.
+    using ExpressionLoader = std::function<std::vector<Expression>()>;
+    /// Drops the expression table; the first access to an expression
+    /// fills it from `loader` (a trusted design load, Q-C4-7 s2: a run
+    /// without classes, randomization or VPI never reads one). A copy of a
+    /// deferring HIR defers likewise.
+    void defer_expressions(ExpressionLoader loader);
+
 private:
     void note_mutation() noexcept;
+    // Fills a deferred expression table (defer_expressions).
+    void load_expressions() const;
+    class DeferredExpressions {
+    public:
+        DeferredExpressions() = default;
+        explicit DeferredExpressions(ExpressionLoader loader);
+        DeferredExpressions(const DeferredExpressions& other);
+        DeferredExpressions& operator=(const DeferredExpressions& other);
+        DeferredExpressions(DeferredExpressions&&) noexcept = default;
+        DeferredExpressions& operator=(DeferredExpressions&&) noexcept = default;
+        ~DeferredExpressions() = default;
+        // The loader while the table is not filled.
+        [[nodiscard]] std::shared_ptr<const ExpressionLoader> pending() const;
+        // Runs `fill` once for this HIR, under the lock.
+        template <typename Fill>
+        void load(const Fill& fill) const;
+
+    private:
+        struct State {
+            ExpressionLoader loader;
+            std::mutex mutex;
+            bool done { };
+        };
+        std::shared_ptr<State> state_;
+    };
 
     std::vector<Unit> units_;
     std::vector<Declaration> declarations_;
@@ -3643,6 +3677,7 @@ private:
     std::uint64_t structure_generation_ { };
     struct InternedConstants;
     mutable std::shared_ptr<InternedConstants> interned_;
+    DeferredExpressions deferred_expressions_;
 };
 
 /// What applying packed dimensions declared over a named type did.

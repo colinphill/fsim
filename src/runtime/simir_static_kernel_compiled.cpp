@@ -49,7 +49,7 @@ void static_kernel_detail::KInstCode::hold() const
     if (!reader.grouped(code_) || code_.size() != count_) {
         throw std::logic_error { "a kernel body's encoded instructions do not decode" };
     }
-    encoded_ = { };
+    std::string { }.swap(encoded_);
     count_ = 0U;
     held_ = true;
 }

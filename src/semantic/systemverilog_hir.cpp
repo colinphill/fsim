@@ -1454,8 +1454,77 @@ const TypeDefinition* TypeNameIndex::unique(
         });
 }
 
+Hir::DeferredExpressions::DeferredExpressions(ExpressionLoader loader)
+    : state_ { std::make_shared<State>() }
+{
+    state_->loader = std::move(loader);
+}
+
+Hir::DeferredExpressions::DeferredExpressions(const DeferredExpressions& other)
+{
+    // A copy of a HIR whose table is not filled copies the empty table: it
+    // defers to the same loader, with a state of its own.
+    if (const auto loader = other.pending()) {
+        state_ = std::make_shared<State>();
+        state_->loader = *loader;
+    }
+}
+
+Hir::DeferredExpressions& Hir::DeferredExpressions::operator=(
+    const DeferredExpressions& other)
+{
+    if (this != &other) {
+        DeferredExpressions copy { other };
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+std::shared_ptr<const Hir::ExpressionLoader> Hir::DeferredExpressions::pending() const
+{
+    if (!state_) {
+        return nullptr;
+    }
+    const std::lock_guard lock { state_->mutex };
+    return state_->done ? nullptr
+                        : std::make_shared<const ExpressionLoader>(state_->loader);
+}
+
+template <typename Fill>
+void Hir::DeferredExpressions::load(const Fill& fill) const
+{
+    if (!state_) {
+        return;
+    }
+    const std::lock_guard lock { state_->mutex };
+    if (!state_->done) {
+        fill(state_->loader);
+        state_->done = true;
+    }
+}
+
+void Hir::defer_expressions(ExpressionLoader loader)
+{
+    // (A fresh vector: `= { }` would keep the capacity.)
+    std::vector<Expression> { }.swap(expressions_);
+    note_mutation();
+    deferred_expressions_ = DeferredExpressions { std::move(loader) };
+}
+
+void Hir::load_expressions() const
+{
+    deferred_expressions_.load([this](const ExpressionLoader& loader) {
+        // Logically const: the table the HIR stands for is read in.
+        auto& self = const_cast<Hir&>(*this);
+        self.expressions_ = loader();
+        self.note_mutation();
+        self.note_structure_changed();
+    });
+}
+
 const Expression* Hir::find_expression(const ExpressionId id) const noexcept
 {
+    load_expressions();
     if (const auto* record = expression_ids_.find(expressions_, id, structure_generation_)) {
         return record;
     }
@@ -1558,6 +1627,7 @@ const Expression* Hir::find_interned_constant(
         : nullptr;
 }
 const std::vector<Expression>& Hir::expressions() const noexcept {
+    load_expressions();
     return expressions_;
 }
 const std::vector<Statement>& Hir::statements() const noexcept {
@@ -1593,6 +1663,7 @@ std::vector<TypeDefinition>& Hir::mutable_types() noexcept {
     return types_;
 }
 std::vector<Expression>& Hir::mutable_expressions() noexcept {
+    load_expressions();
     note_mutation();
     return expressions_;
 }

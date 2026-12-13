@@ -1315,6 +1315,51 @@ std::optional<BuiltProject> load_design_artifact(
     if (compiled_hir) {
         semantics.emplace(std::move(compiled_hir->semantics));
         constraint_hir.emplace(std::move(compiled_hir->systemverilog_hir));
+        // Its expression table likewise waits until something reads an
+        // expression (classes, randomization, VPI; Q-C4-7 s2): read from
+        // the design file again, verified against the checksum this load
+        // verified. The pages freed here serve the run's own allocations.
+        if (defer_vhdl_hir) {
+            std::error_code absolute_error;
+            auto design_path = std::filesystem::absolute(directory, absolute_error);
+            if (absolute_error) {
+                design_path = directory;
+            }
+            constraint_hir->defer_expressions(
+                [design_path = std::move(design_path),
+                    artifact = compiled_hir_index->artifact,
+                    checksum = std::string { compiled_hir_index->checksum }] {
+                    application_detail::ScopedPhaseProfile decode_phase {
+                        "sv_hir_expressions_decode"
+                    };
+                    diagnostic::Engine engine;
+                    auto reopened = artifact::open_design(design_path, engine);
+                    auto bytes = reopened
+                        ? read_design_payload(*reopened, artifact, checksum,
+                              engine, kCompiledHirDecodeBudgetBytes)
+                        : std::nullopt;
+                    auto expressions = bytes
+                        ? deserialize_trusted_systemverilog_hir_expressions(
+                              *bytes, support::path_to_utf8(artifact), engine)
+                        : std::nullopt;
+                    if (!expressions) {
+                        // Read where no error can be returned (a const
+                        // lookup): the run cannot go on without the table.
+                        std::fprintf(stderr,
+                            "fsim: fatal: the design %s changed or is missing since it "
+                            "was loaded (its SystemVerilog expressions cannot be read "
+                            "again): elaborate the design again\n",
+                            support::path_to_utf8(design_path).c_str());
+                        for (const auto& item : engine.diagnostics()) {
+                            std::fprintf(stderr, "fsim: %s: %s\n",
+                                item.code.c_str(), item.message.c_str());
+                        }
+                        std::fflush(stderr);
+                        std::abort();
+                    }
+                    return std::move(*expressions);
+                });
+        }
         if (!defer_vhdl_hir) {
             vhdl_hir.emplace(std::move(compiled_hir->vhdl_hir));
         } else {
