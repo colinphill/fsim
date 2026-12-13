@@ -5,6 +5,7 @@
 #include "fsim/app/built_project.hpp"
 #include "fsim/artifact/design.hpp"
 #include "fsim/cli/driver.hpp"
+#include "fsim/library/source_mapping.hpp"
 
 #include <string_view>
 
@@ -53,7 +54,11 @@ int handle_workspace_snapshot_info(const cli::Invocation&,
 bool publish_workspace_object(const project::Config&, const CheckedProject&,
     semantic::CompiledDesign, const std::filesystem::path&,
     diagnostic::Engine&,
-    const std::vector<std::filesystem::path>* roots = nullptr);
+    const std::vector<std::filesystem::path>* roots = nullptr,
+    // The checked project's cache source mappings
+    // (compiled_cache_source_mappings), when the caller publishes several
+    // objects of one compile: computed once (R9).
+    const std::vector<library::SourceNameMapping>* provenance_mappings = nullptr);
 
 } // namespace application_detail
 } // namespace fsim::app

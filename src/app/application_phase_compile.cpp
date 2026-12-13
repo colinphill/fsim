@@ -129,7 +129,8 @@ bool publish_workspace_object(
     semantic::CompiledDesign compiled_bundle,
     const std::filesystem::path& destination,
     diagnostic::Engine& diagnostics,
-    const std::vector<std::filesystem::path>* roots) {
+    const std::vector<std::filesystem::path>* roots,
+    const std::vector<library::SourceNameMapping>* const provenance_mappings) {
   if (config.source_sets.size() != 1
       || config.source_sets.front().language == project::Language::systemc) {
     diagnostics.error(
@@ -239,17 +240,22 @@ bool publish_workspace_object(
         source_coverage(*contents, metadata.language));
     source_mappings.push_back({support::path_to_utf8(path), logical_name});
   }
-  auto provenance_mappings = compiled_cache_source_mappings(
-      checked, config.base_directory, diagnostics);
-  if (!provenance_mappings) {
-    return false;
+  std::optional<std::vector<library::SourceNameMapping>> computed_mappings;
+  if (provenance_mappings == nullptr) {
+    computed_mappings = compiled_cache_source_mappings(
+        checked, config.base_directory, diagnostics);
+    if (!computed_mappings) {
+      return false;
+    }
   }
-  for (auto& mapping : *provenance_mappings) {
+  for (const auto& mapping : provenance_mappings != nullptr
+           ? *provenance_mappings
+           : *computed_mappings) {
     const auto existing = std::ranges::find(
         source_mappings, mapping.producer_name,
         &library::SourceNameMapping::producer_name);
     if (existing == source_mappings.end()) {
-      source_mappings.push_back(std::move(mapping));
+      source_mappings.push_back(mapping);
     }
   }
 

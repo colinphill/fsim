@@ -1214,6 +1214,13 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     }
     std::vector<workspace::ArtifactRecord> records;
     records.reserve(groups->size());
+    // The checked project's cache source mappings, the same for every
+    // object of this compile (R9: computed once, not per object).
+    const auto provenance_mappings = compiled_cache_source_mappings(
+        checked, config.base_directory, diagnostics);
+    if (!provenance_mappings) {
+        return 1;
+    }
     // Each object is published before the next is projected, so only one
     // projection is held beside the checked design.
     const auto published = semantic::extract_compiled_object_set(checked, selections, supporting,
@@ -1252,7 +1259,7 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         const auto digests = compiled_unit_content_digests(
             *projection.design, sources.library);
         if (!publish_workspace_object(config, checked, std::move(*projection.design),
-                path, diagnostics, &roots)) {
+                path, diagnostics, &roots, &*provenance_mappings)) {
             return false;
         }
         const auto metadata = artifact::load_object_metadata(path, diagnostics);

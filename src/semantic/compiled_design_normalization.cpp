@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/compiled_design_normalization.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/support/symbol.hpp"
@@ -2933,7 +2935,10 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
         ActiveIndexes(const ActiveIndexes&) = delete;
         ActiveIndexes& operator=(const ActiveIndexes&) = delete;
     } active { &*indexes };
-    if (!design.valid()) {
+    // A structural oracle: under a trusted load of checksummed objects it
+    // runs in verify mode only (R9; the new object is checked when it is
+    // serialized).
+    if ((!TrustedCompiledHirLoad::active() || lookup_verify_enabled()) && !design.valid()) {
         return false;
     }
     auto& systemverilog_expressions
@@ -2983,7 +2988,10 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
             canonicalize(defparam.dependencies);
         }
     }
-    if (!design.valid()) {
+    // A structural oracle: under a trusted load of checksummed objects it
+    // runs in verify mode only (R9; the new object is checked when it is
+    // serialized).
+    if ((!TrustedCompiledHirLoad::active() || lookup_verify_enabled()) && !design.valid()) {
         return false;
     }
     try {
