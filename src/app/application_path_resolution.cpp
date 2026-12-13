@@ -67,7 +67,8 @@ std::optional<std::filesystem::path> plain_leaf(const std::filesystem::path& pat
 // FindFirstFileW reports as an entry of any directory. It resolves whole.
 [[nodiscard]] bool device_name(const std::wstring_view leaf) noexcept
 {
-    auto stem = leaf.substr(0, leaf.find(L'.'));
+    // The name before an extension or a colon (`NUL.txt`, `NUL:`).
+    auto stem = leaf.substr(0, leaf.find_first_of(L".:"));
     while (!stem.empty() && stem.back() == L' ') {
         stem.remove_suffix(1);
     }

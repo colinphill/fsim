@@ -1010,6 +1010,59 @@ void test_operation_override_copy_isolation_and_artifact_bytes()
 
 } // namespace
 
+// A record whose default member initializer is not its value-initialized
+// form, as a version field is (audit S1 12-13).
+struct SparseProbe {
+    std::uint32_t version { 7U };
+    std::string text;
+    std::vector<std::uint32_t> items;
+    std::uint32_t count { };
+};
+
+void test_sparse_aggregates_write_defaults_that_are_not_value_initialized()
+{
+    namespace codec = fsim::app::codec_detail;
+    fsim::diagnostic::Engine diagnostics;
+    const auto bytes = codec::serialize("PROB", 1U, SparseProbe { }, diagnostics);
+    assert(bytes && !diagnostics.has_error());
+    // magic (4), schema (4), mask (1), version (4): `version` is written
+    // although it equals its default; the empty and zero fields are not.
+    assert(bytes->size() == 4U + 4U + 1U + 4U);
+    assert(static_cast<unsigned char>((*bytes)[8]) == 0x01U);
+    const auto decoded = codec::deserialize<SparseProbe>(
+        "PROB", 1U, *bytes, "sparse-probe", diagnostics);
+    assert(decoded && decoded->version == 7U && decoded->text.empty()
+        && decoded->count == 0U);
+
+    // A version left out is value-initialized (0), not the reader's default.
+    std::string omitted = bytes->substr(0U, 9U);
+    omitted[8] = '\0';
+    const auto zero = codec::deserialize<SparseProbe>(
+        "PROB", 1U, omitted, "sparse-probe-omitted", diagnostics);
+    assert(zero && zero->version == 0U);
+
+    // A field present with its value-initialized value is not canonical.
+    std::string present_zero = bytes->substr(0U, 8U);
+    present_zero.push_back('\x09');
+    for (int index = 0; index < 4; ++index) {
+        present_zero.push_back(index == 0 ? '\x07' : '\0');
+    }
+    for (int index = 0; index < 4; ++index) {
+        present_zero.push_back('\0');
+    }
+    fsim::diagnostic::Engine rejected;
+    assert(!codec::deserialize<SparseProbe>(
+        "PROB", 1U, present_zero, "sparse-probe-noncanonical", rejected));
+    assert(rejected.has_error());
+
+    // A mask bit past the last field is rejected.
+    std::string past_end = *bytes;
+    past_end[8] = static_cast<char>(0x11U);
+    fsim::diagnostic::Engine past_end_diagnostics;
+    assert(!codec::deserialize<SparseProbe>(
+        "PROB", 1U, past_end, "sparse-probe-mask", past_end_diagnostics));
+}
+
 int main()
 {
     test_runtime_shared_body_roundtrip();
@@ -1020,4 +1073,5 @@ int main()
     test_empty_body_partition();
     test_default_codec_uses_expanded_operation_content();
     test_operation_override_copy_isolation_and_artifact_bytes();
+    test_sparse_aggregates_write_defaults_that_are_not_value_initialized();
 }

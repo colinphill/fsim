@@ -60,7 +60,9 @@ namespace codec_detail {
     // therefore allocate this multiple of its own size: a large design's
     // HIR (X_DSP48E1's 154 MB of VITAL path aggregates) decodes, while the
     // allocations stay linear in the input bytes.
-    inline constexpr std::size_t kDecodeAllocationBytesPerPayloadByte = 8U;
+    // Sparse aggregates (12-13) leave out value-initialized fields, so a
+    // record can take a few bytes for its whole sizeof: the multiple is 32.
+    inline constexpr std::size_t kDecodeAllocationBytesPerPayloadByte = 32U;
 
     class DecodeBudget final {
     public:
@@ -292,7 +294,8 @@ namespace codec_detail {
 
     // Serialization-only view of a Model's records; the fields mirror
     // semantic::ModelRecords one for one, so the wire bytes are identical to
-    // serializing a ModelRecords copy.
+    // serializing a ModelRecords copy (a sparse aggregate's mask treats an
+    // empty span as an empty vector).
     struct ModelRecordsView {
         std::span<const semantic::SourceFile> source_files;
         std::span<const semantic::Expansion> expansions;
@@ -1860,54 +1863,56 @@ namespace codec_detail {
     };
 
     // Sparse aggregates: an aggregate of four or more fields is written as
-    // a mask of which fields differ from a default-constructed value, then
+    // a mask of which fields are not value-initialized (`Field{}`), then
     // those fields only (analysis plan step A, 12-13: an object spent most of
-    // its bytes and decode time on empty names, vectors and strings).
+    // its bytes and decode time on empty names, vectors and strings). The
+    // test is value-initialization, never the record's default member
+    // initializers: a default such as a version constant is written, so the
+    // wire format does not depend on the reading build's defaults (audit
+    // S1/S2 12-13).
     template <typename Value>
     concept SparseAggregate = std::is_aggregate_v<Value>
         && std::is_default_constructible_v<Value>
         && boost::pfr::tuple_size_v<Value> >= 4U;
 
-    template <typename Value>
-    [[nodiscard]] const Value& sparse_defaults()
-    {
-        static const Value defaults {};
-        return defaults;
-    }
-
-    // Whether a field equals its default, for the kinds that can be skipped
-    // (a nested aggregate is always written; its own mask skips its fields).
+    // Whether a field is value-initialized, for the kinds that can be left
+    // out; a kind not listed here (a nested aggregate, a variant, ...) is
+    // always written, and its own mask leaves out its fields.
     template <typename Field>
-    [[nodiscard]] bool sparse_default(const Field& field, const Field& base) noexcept
+    [[nodiscard]] bool sparse_value_initialized(const Field& field) noexcept
     {
         if constexpr (std::is_floating_point_v<Field>) {
             if constexpr (sizeof(Field) == sizeof(std::uint64_t)) {
-                return std::bit_cast<std::uint64_t>(field)
-                    == std::bit_cast<std::uint64_t>(base);
+                return std::bit_cast<std::uint64_t>(field) == 0U;
             } else if constexpr (sizeof(Field) == sizeof(std::uint32_t)) {
-                return std::bit_cast<std::uint32_t>(field)
-                    == std::bit_cast<std::uint32_t>(base);
+                return std::bit_cast<std::uint32_t>(field) == 0U;
             } else {
                 return false;
             }
         } else if constexpr (std::is_integral_v<Field> || std::is_enum_v<Field>) {
-            return field == base;
+            return field == Field {};
         } else if constexpr (DenseId<Field>) {
-            return field.value() == base.value();
-        } else if constexpr (std::same_as<Field, std::string>) {
-            return field.empty() && base.empty();
-        } else if constexpr (IsVector<Field>::value) {
-            if constexpr (requires { field.empty(); }) {
-                return field.empty() && base.empty();
+            return field.value() == Field {}.value();
+        } else if constexpr (std::same_as<Field, std::string>
+            || IsVector<Field>::value || IsSpan<Field>::value) {
+            if constexpr (requires { field.size(); }) {
+                return field.size() == 0U;
             } else {
                 return false;
             }
         } else if constexpr (IsOptional<Field>::value || IsSharedPtr<Field>::value) {
-            return !field && !base;
+            return !field;
         } else {
             return false;
         }
     }
+
+    // Whether a field of this kind may be left out at all.
+    template <typename Field>
+    inline constexpr bool sparse_omissible = std::is_floating_point_v<Field>
+        || std::is_integral_v<Field> || std::is_enum_v<Field> || DenseId<Field>
+        || std::same_as<Field, std::string> || IsVector<Field>::value
+        || IsSpan<Field>::value || IsOptional<Field>::value || IsSharedPtr<Field>::value;
 
     template <typename T>
     concept StorageWrapper = requires(T value) {
@@ -2570,11 +2575,9 @@ namespace codec_detail {
                     archive_fields(value));
             } else if constexpr (SparseAggregate<Value>) {
                 constexpr std::size_t count = boost::pfr::tuple_size_v<Value>;
-                const auto& base = sparse_defaults<Value>();
                 std::array<std::uint8_t, (count + 7U) / 8U> mask { };
                 [&]<std::size_t... Index>(std::index_sequence<Index...>) {
-                    ((sparse_default(boost::pfr::get<Index>(value),
-                          boost::pfr::get<Index>(base))
+                    ((sparse_value_initialized(boost::pfr::get<Index>(value))
                          ? void()
                          : void(mask[Index / 8U] |= static_cast<std::uint8_t>(
                                1U << (Index % 8U)))),
@@ -3500,24 +3503,33 @@ namespace codec_detail {
                             && (mask.back() >> (count % 8U)) != 0U) {
                             return fail("design state contains an invalid field mask");
                         }
-                        const auto& base = sparse_defaults<Value>();
+                        // A canonical encoding only: a present field is
+                        // not value-initialized, and only an omissible kind
+                        // is absent (it is then value-initialized here).
                         [&]<std::size_t... Index>(std::index_sequence<Index...>) {
                             ((ok = ok
-                                  && ([&](auto& field, const auto& fallback) {
+                                  && ([&](auto& field) {
+                                         using Field = std::remove_cvref_t<decltype(field)>;
                                          if (((mask[Index / 8U] >> (Index % 8U)) & 1U) != 0U) {
-                                             return read(field);
-                                         }
-                                         if (!sparse_default(field, fallback)) {
-                                             if constexpr (std::is_copy_assignable_v<
-                                                               std::remove_cvref_t<decltype(field)>>) {
-                                                 field = fallback;
-                                             } else {
-                                                 return fail("design state omits a field it must write");
+                                             if (!read(field)) {
+                                                 return false;
                                              }
+                                             if constexpr (sparse_omissible<Field>) {
+                                                 if (sparse_value_initialized(field)) {
+                                                     return fail("design state writes a field it must leave out");
+                                                 }
+                                             }
+                                             return true;
                                          }
-                                         return true;
-                                     })(boost::pfr::get<Index>(value),
-                                         boost::pfr::get<Index>(base))),
+                                         if constexpr (sparse_omissible<Field>) {
+                                             if (!sparse_value_initialized(field)) {
+                                                 field = Field {};
+                                             }
+                                             return true;
+                                         } else {
+                                             return fail("design state omits a field it must write");
+                                         }
+                                     })(boost::pfr::get<Index>(value))),
                                 ...);
                         }(std::make_index_sequence<count> { });
                     } else {
@@ -4081,7 +4093,7 @@ namespace codec_detail {
     {
         Reader reader { bytes, budget };
         std::uint32_t schema { };
-        Value value;
+        Value value {};
         if (!reader.raw(magic) || !reader.read(schema)
             || schema != expected_schema || !reader.read(value)
             || reader.remaining() != 0) {
@@ -4116,7 +4128,7 @@ namespace codec_detail {
     {
         Reader reader { input, size, budget };
         std::uint32_t schema { };
-        Value value;
+        Value value {};
         if (!reader.raw(magic) || !reader.read(schema)
             || schema != expected_schema || !reader.read(value)
             || reader.remaining() != 0) {

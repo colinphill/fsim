@@ -208,6 +208,8 @@ if(engine_count GREATER 1 AND FSIM_ENGINE IN_LIST engines)
   # bytecode, P1+b0), audit F1.
   execute_process(COMMAND "${CMAKE_COMMAND}" -E environment
     OUTPUT_VARIABLE environment_text)
+  # A value may hold ";": keep it inside its line (audit A1 12-13).
+  string(REPLACE ";" "<semicolon>" environment_text "${environment_text}")
   string(REPLACE "\n" ";" environment_lines "${environment_text}")
   list(FILTER environment_lines INCLUDE REGEX "^FSIM_")
   list(SORT environment_lines)

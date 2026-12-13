@@ -703,8 +703,19 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
                 targets.declaration(*expression.resolved_declaration, unit.id));
         }
         if (expression.folded_from) {
-            add(AnchoredSlot::expression_folded_from, item,
-                targets.declaration(*expression.folded_from, unit.id));
+            // The declaration a folded literal stands for only adds a 13.5
+            // reference: one that is not an item of a unit (nothing makes it
+            // one today) stays unanchored, as before d5cca726, rather than
+            // failing the compile (audit F2 12-13).
+            std::optional<Target> target;
+            try {
+                target = targets.declaration(*expression.folded_from, unit.id);
+            } catch (const std::logic_error&) {
+                target.reset();
+            }
+            if (target) {
+                add(AnchoredSlot::expression_folded_from, item, *target);
+            }
         }
         if (expression.qualified_type_mark
             && expression.qualified_type_mark->selected) {

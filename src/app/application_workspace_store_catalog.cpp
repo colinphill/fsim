@@ -326,16 +326,13 @@ bool read_obsolete(Database& database, LibraryCatalog& catalog, std::size_t& cou
     return status == support::sqlite::Step::done;
 }
 
-bool insert_obsolete(Database& database, const ObsoleteUnit& obsolete, std::string& error)
+bool insert_obsolete(Statement& query, const ObsoleteUnit& obsolete, std::string& error)
 {
-    Statement query { database,
-        "INSERT INTO obsolete VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-        "?, ?, ?, ?, ?)",
-        error };
-    return query && query.bind(1, unit_identity(obsolete.unit), error)
+    return query.bind(1, unit_identity(obsolete.unit), error)
         && bind_unit(query, 2, obsolete.unit, error)
         && query.bind(13, obsolete.dependency_library, error)
-        && bind_unit(query, 14, obsolete.dependency, error) && query.finish(error);
+        && bind_unit(query, 14, obsolete.dependency, error) && query.finish(error)
+        && query.reset(error);
 }
 
 // The catalog's inserts, prepared once per save (deep dive F16: a commit
@@ -358,16 +355,21 @@ struct CatalogInserts {
             "primary_name, architecture, artifact, checksum, standard, profile, "
             "name_form, primary_name_form, fingerprint) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", error }
+        , obsolete { database,
+            "INSERT INTO obsolete VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?)",
+            error }
     {
     }
     [[nodiscard]] bool ready() const
     {
-        return artifact && source && unit && dependency;
+        return artifact && source && unit && dependency && obsolete;
     }
     Statement artifact;
     Statement source;
     Statement unit;
     Statement dependency;
+    Statement obsolete;
 };
 
 bool insert_record(CatalogInserts& inserts, const ArtifactRecord& record,
@@ -533,7 +535,7 @@ bool save_catalog(const LibraryCatalog& catalog, std::string& error)
             return false;
     }
     for (const auto& obsolete : catalog.obsolete) {
-        if (!insert_obsolete(database, obsolete, error))
+        if (!insert_obsolete(inserts.obsolete, obsolete, error))
             return false;
     }
     if (!database.execute("COMMIT", error))
