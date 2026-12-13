@@ -2315,9 +2315,10 @@ void HierarchyBuilder::finish()
     // signal shapes serve the lowering alone; the design does not keep
     // them (REPLAN R8).
     design_.lowered_body_cache_.reset();
-    design_.subprogram_keys_ = { };
-    design_.signal_shapes_ = { };
-    design_.signal_shape_ids_ = { };
+    // (Fresh containers: `= { }` would keep a vector's capacity.)
+    decltype(design_.subprogram_keys_) { }.swap(design_.subprogram_keys_);
+    decltype(design_.signal_shapes_) { }.swap(design_.signal_shapes_);
+    decltype(design_.signal_shape_ids_) { }.swap(design_.signal_shape_ids_);
 }
 
 ResolutionKind HierarchyBuilder::native_resolution(
