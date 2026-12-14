@@ -4,6 +4,7 @@
 .clang-format
 .gitattributes
 .github/scripts/install-windows-llvm-mingw.ps1
+.github/scripts/measure-windows-compile-memory.ps1
 .github/scripts/setup-msvc.ps1
 .github/workflows/ci.yml
 .gitignore

@@ -203,6 +203,16 @@ jobs:
             | Tee-Object -FilePath "${{ matrix.retained_log }}" -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Measure compile memory (peak working set and commit)
+        if: matrix.configuration == 'Release'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:LLVM_MINGW_ROOT/bin;$env:LLVM_MINGW_ROOT/busybox/bin;$env:PATH"
+          & ./.github/scripts/measure-windows-compile-memory.ps1 `
+            -BuildDir "${{ matrix.build_dir }}" `
+            -LogPath "${{ matrix.retained_log }}"
+
       - name: Create deterministic Windows binary archive
         id: windows_archive
         if: matrix.configuration == 'Release'
