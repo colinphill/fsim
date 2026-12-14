@@ -6110,9 +6110,16 @@ Interpreter::Impl::StaticKernel::invoke_boundary(const std::uint32_t index,
     const std::uint32_t pc, const InvokeSubprogram& operation)
 {
     const auto member_index = threads_[index].member;
-    // The containers the kernel holds for a member on the reference tier are
-    // lent in the reference's format meanwhile, as for its steps.
-    const HeldContainerLoan held_containers { *this, member_index };
+    // The containers the invocation passes (its container actuals, in and
+    // out) are lent in the reference's format meanwhile; the activation
+    // reads and writes no other container of the caller.
+    std::vector<ContainerRegisterId> actual_containers;
+    for (const auto& copy : operation.copies) {
+        if (copy.kind == SubprogramRegisterKind::container) {
+            actual_containers.push_back(static_cast<ContainerRegisterId>(copy.caller));
+        }
+    }
+    const HeldContainerLoan held_containers { *this, member_index, actual_containers };
     SubprogramResults results;
     if (const auto id = threads_[index].awaited_activation; id != no_slot) {
         auto& record = *parked_activations_[id];

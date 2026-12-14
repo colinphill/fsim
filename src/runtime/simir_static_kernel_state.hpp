@@ -4952,6 +4952,12 @@ private:
         bool active { };
         int exceptions { };
         HeldContainerLoan(StaticKernel& owner, std::uint32_t index);
+        /// Lends only `registers` (the container actuals of an invocation,
+        /// in and out): the reference code an activation runs reads and
+        /// writes those of the caller's containers alone (owner 12-14 heap
+        /// work H1: a whole loan per call converted every container).
+        HeldContainerLoan(StaticKernel& owner, std::uint32_t index,
+            std::span<const ContainerRegisterId> registers);
         HeldContainerLoan(const HeldContainerLoan&) = delete;
         HeldContainerLoan& operator=(const HeldContainerLoan&) = delete;
         ~HeldContainerLoan();

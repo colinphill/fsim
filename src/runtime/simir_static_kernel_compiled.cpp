@@ -970,6 +970,48 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
     }
 }
 
+Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
+    StaticKernel& owner, const std::uint32_t index,
+    const std::span<const ContainerRegisterId> registers)
+    : kernel { owner }
+    , member { index }
+    , exceptions { std::uncaught_exceptions() }
+{
+    auto& state = kernel.members_[member];
+    if (!state.holds_kernel_dynamic || state.kernel_dynamic_lent) {
+        return;
+    }
+    active = true;
+    state.kernel_dynamic_lent = true;
+    if (state.dynamic_containers.size() < state.container_registers.size()) {
+        state.dynamic_containers.resize(state.container_registers.size());
+    }
+    std::size_t lent { };
+    for (const auto id : registers) {
+        if (id >= state.container_registers.size()
+            || state.dynamic_containers[id]) {
+            continue;
+        }
+        const auto container = state.container_registers[id];
+        if (container >= kernel.containers_.size()
+            || kernel.containers_[container].storage
+                != StaticKernelContainerStorage::dynamic) {
+            continue;
+        }
+        state.dynamic_containers[id] = std::make_shared<ContainerValue>(
+            static_kernel_detail::dynamic_value(
+                kernel.dynamic_headers_[kernel.containers_[container].dynamic_header],
+                kernel.containers_[container].type));
+        ++lent;
+    }
+    ++kernel.container_loans_;
+    kernel.loaned_containers_ += lent;
+    if (kernel.profile_) {
+        ++kernel.profile_container_loans_;
+        kernel.profile_loaned_containers_ += lent;
+    }
+}
+
 Interpreter::Impl::StaticKernel::HeldContainerLoan::~HeldContainerLoan()
 {
     if (!active) {
