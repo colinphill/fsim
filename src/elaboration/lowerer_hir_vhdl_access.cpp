@@ -2124,9 +2124,50 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                     == semantic::vhdl::ValueDomain::string)
             || (allocated_array != nullptr
                 && allocated_array->array_dimensions.size() == 1U);
+        // The element constraint of an array of unconstrained arrays
+        // (`new t_slv_array(0 to n-1)(w-1 downto 0)`, 5.3.2.2): its ranges,
+        // which a shaped heap of such arrays takes after the index ranges.
+        std::vector<semantic::vhdl::RangeConstraint> allocator_element_constraints;
+        const auto element_constraint_node = [&](const semantic::ExpressionId id) {
+            const auto node = specialized_hir_unit_->find_expression(id);
+            return node && node->vhdl != nullptr
+                && node->vhdl->marker
+                    == support::ExpressionMarker::vhdl_element_constraint;
+        };
+        if (allocator_subtype && allocator_subtype->vhdl != nullptr) {
+            for (const auto operand_id : allocator_subtype->vhdl->operands) {
+                if (!element_constraint_node(operand_id)) {
+                    continue;
+                }
+                const auto node = specialized_hir_unit_->find_expression(operand_id);
+                for (const auto range_id : node->vhdl->operands) {
+                    const auto bound = specialized_hir_unit_->find_expression(range_id);
+                    if (!bound || bound->vhdl == nullptr
+                        || bound->vhdl->operands.size() != 2U
+                        || bound->vhdl->range_direction
+                            == semantic::vhdl::WrittenRangeDirection::none) {
+                        report("FSIM-ELAB-VHACCESS-006",
+                            "an allocator's element constraint requires to/downto ranges",
+                            span);
+                        return std::nullopt;
+                    }
+                    semantic::vhdl::RangeConstraint range;
+                    range.kind = semantic::vhdl::RangeKind::array_index;
+                    range.left_expression = bound->vhdl->operands[0];
+                    range.right_expression = bound->vhdl->operands[1];
+                    range.descending = bound->vhdl->range_direction
+                        == semantic::vhdl::WrittenRangeDirection::downto;
+                    range.source = bound->vhdl->source;
+                    allocator_element_constraints.push_back(std::move(range));
+                }
+            }
+        }
         if (one_dimensional_array && allocator_subtype
             && allocator_subtype->vhdl != nullptr) {
             for (const auto bound_id : allocator_subtype->vhdl->operands) {
+                if (element_constraint_node(bound_id)) {
+                    continue;
+                }
                 const auto bound = specialized_hir_unit_->find_expression(
                     bound_id);
                 // A range attribute (`x'range`) or a discrete subtype name
@@ -2379,8 +2420,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                         = allocator_subtype->vhdl->qualified_type_mark;
                 }
             }
+            // An array of unconstrained arrays: the element's ranges follow
+            // the array's own (HirVhdlShapedProfile::outer_rank).
+            auto shaped_constraints = allocator_constraints;
+            if (heap->shaped->outer_rank != 0U) {
+                shaped_constraints.insert(shaped_constraints.end(),
+                    allocator_element_constraints.begin(),
+                    allocator_element_constraints.end());
+            }
             return lower_hir_vhdl_shaped_allocator(*heap,
-                allocator_constraints, allocator_initializer, allocated,
+                shaped_constraints, allocator_initializer, allocated,
                 span);
         }
         if (heap->designated_subtype.domain

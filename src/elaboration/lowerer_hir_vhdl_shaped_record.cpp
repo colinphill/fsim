@@ -833,7 +833,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     if (source->vhdl->kind == semantic::vhdl::ExpressionKind::slice
         && source->vhdl->operands.size() == 3U
         && (source->vhdl->range_direction != semantic::vhdl::WrittenRangeDirection::none)
-        && profile.constraints.size() == 1U && profile.outer_rank == 0U
+        // One index range, or the outer range of an array of unconstrained
+        // arrays (UVVM axistream_vvc's `v_cmd.data_array(0 to n-1)`): the
+        // slice keeps the element's ranges.
+        && ((profile.constraints.size() == 1U && profile.outer_rank == 0U)
+            || (profile.constraints.size() == 2U && profile.outer_rank == 1U))
         && [&] {
                const auto shape = hir_vhdl_shape(value);
                return !shape || !shape->complete();

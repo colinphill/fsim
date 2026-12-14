@@ -223,6 +223,11 @@ enum class ExpressionMarker : std::uint8_t {
     // sv_static_method call of the method the receiver's class chain
     // declares, nearest first.
     sv_dependent_method,
+    // The element constraint of an allocator's array subtype indication
+    // (`new t_slv_array(0 to n-1)(w-1 downto 0)`, IEEE 1076-2019 5.3.2.2,
+    // 9.3.7): an operand of the vhdl_subtype node after its index ranges;
+    // its operands are the element's index ranges, each typed on its own.
+    vhdl_element_constraint,
 
     // One past the last marker.
     end_,

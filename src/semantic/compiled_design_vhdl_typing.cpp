@@ -2068,6 +2068,16 @@ private:
             result.list.push_back(std::move(meaning));
             return result;
         }
+        case Marker::vhdl_element_constraint: {
+            // An allocator's element constraint (5.3.2.2, 9.3.7): it denotes
+            // no value; its ranges are typed each on its own, as the index
+            // ranges of the subtype indication it follows are.
+            Meaning meaning;
+            meaning.kind = Interpretation::type_mark;
+            meaning.type_mark = true;
+            result.list.push_back(std::move(meaning));
+            return result;
+        }
         case Marker::vhdl_dereference:
             return dereference(e);
         case Marker::vhdl_new:

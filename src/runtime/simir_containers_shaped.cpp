@@ -177,9 +177,9 @@ struct ShapedPlace {
     const std::int64_t last,
     const bool descending)
 {
-    if (value.shape.size() != 1U) {
+    if (value.shape.empty()) {
         container_error(process, instruction,
-            "a VHDL slice requires a one-dimensional array");
+            "a VHDL slice requires an array");
     }
     const VhdlShapeRange slice { first, last, descending };
     const auto length = shape_length(slice);
@@ -191,15 +191,44 @@ struct ShapedPlace {
         check_error(process, instruction, RunTimeCheck::index_range,
             "a VHDL slice direction differs from its prefix's index range");
     }
-    const std::vector<std::int64_t> left_index { first };
-    const std::vector<std::int64_t> right_index { last };
-    const auto start = shaped_ordinal(process, instruction, value, left_index);
-    static_cast<void>(
-        shaped_ordinal(process, instruction, value, right_index));
-    const auto width = value.type.element_width;
+    // A slice of an array of arrays (IEEE 1076-2008 8.5, 5.3.2.2) selects
+    // whole elements of its first dimension: each one row of the remaining
+    // dimensions' elements, laid out in order.
+    std::size_t row { value.type.element_width };
+    for (std::size_t dimension = 1U; dimension < value.shape.size();
+         ++dimension) {
+        row *= static_cast<std::size_t>(shape_length(value.shape[dimension]));
+    }
+    const auto ordinal = [&](const std::int64_t index) -> std::uint64_t {
+        const bool inside = range.descending
+            ? index <= range.left && index >= range.right
+            : index >= range.left && index <= range.right;
+        if (!inside) {
+            check_error(process, instruction, RunTimeCheck::index_range,
+                "VHDL slice bound " + std::to_string(index)
+                    + " is outside its prefix's index range "
+                    + std::to_string(range.left)
+                    + (range.descending ? " downto " : " to ")
+                    + std::to_string(range.right));
+        }
+        return static_cast<std::uint64_t>(range.descending
+                ? range.left - index
+                : index - range.left);
+    };
+    std::uint64_t start { };
+    if (value.shape.size() == 1U) {
+        const std::vector<std::int64_t> left_index { first };
+        const std::vector<std::int64_t> right_index { last };
+        start = shaped_ordinal(process, instruction, value, left_index);
+        static_cast<void>(
+            shaped_ordinal(process, instruction, value, right_index));
+    } else {
+        start = ordinal(first);
+        static_cast<void>(ordinal(last));
+    }
     const auto total = value.elements.front().width();
-    return { total - static_cast<std::size_t>(start + length) * width,
-        static_cast<std::size_t>(length) * width };
+    return { total - static_cast<std::size_t>(start + length) * row,
+        static_cast<std::size_t>(length) * row };
 }
 
 void require_shaped(
@@ -1420,6 +1449,9 @@ void execute_container_operation(const VhdlShaped& operation,
             ContainerValue sliced;
             sliced.type = source.type;
             sliced.shape.push_back(VhdlShapeRange { first, last, descending });
+            // The element's own ranges stay (8.5).
+            sliced.shape.insert(sliced.shape.end(),
+                source.shape.begin() + 1, source.shape.end());
             sliced.elements.push_back(place.width == 0U
                     ? PackedLogic4(0U, Logic4::zero)
                     : source.elements.front().extract_bits(

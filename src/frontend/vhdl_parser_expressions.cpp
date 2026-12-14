@@ -973,6 +973,27 @@ Expression VhdlParser::parse_primary()
         for (const auto& constraint : allocated_type.vhdl_array_constraints) {
             append_constraint(constraint);
         }
+        // The element constraint of an array of unconstrained arrays (UVVM
+        // avalon_st_vvc: `new t_slv_array(0 to n-1)(w-1 downto 0)`,
+        // 5.3.2.2): one node after the index ranges, its ranges as operands.
+        for (const auto& element : allocated_type.vhdl_element_constraints) {
+            // The array's own element: one unnamed step (a record
+            // element's constraint names its element).
+            if (element.path.size() != 1U || !element.path.front().empty()
+                || element.ranges.empty()) {
+                continue;
+            }
+            std::vector<Expression> ranges;
+            for (const auto& range : element.ranges) {
+                ranges.push_back(Expression { ExpressionKind::Binary,
+                    range.descending ? "downto" : "to",
+                    { range.left, range.right }, range.span });
+            }
+            const auto span = cover(ranges.front().span, ranges.back().span);
+            subtype.operands.push_back(marked_expression(
+                support::ExpressionMarker::vhdl_element_constraint, { },
+                std::move(ranges), span));
+        }
         std::vector<Expression> operands { std::move(subtype) };
         auto operation = support::ExpressionMarker::vhdl_new;
         if (type_mark_only && match(TokenKind::Apostrophe)) {

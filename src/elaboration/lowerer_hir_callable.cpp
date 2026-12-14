@@ -18715,8 +18715,26 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     }
     // A STRING formal too has its actual's bounds (4.2.2.2).
     auto profile = hir_vhdl_shaped_open_profile(*subtype, true);
-    if (!profile || profile->constraints.size() != 1U
-        || profile->outer_rank != 0U || !profile->members.empty()) {
+    // One index range, or (an input formal of an array of unconstrained
+    // arrays: UVVM's `constant data_array : in t_slv_array`, 5.3.2.2) the
+    // array's then its element's, each from the actual.
+    // Only a slice whose bounds are known only at run time takes this path:
+    // an actual of static shape keeps the formal's static per-call shape
+    // (a loop over `x(i)'range` in the body needs it).
+    // An actual that is itself a run-time shaped object (an access value's
+    // `p.all`, a shaped formal or local, UVVM avalon_st_vvc's
+    // `data_array => v_data_array_ptr.all`) passes it in any mode.
+    const bool nested = profile && profile->outer_rank == 1U
+        && profile->constraints.size() == 2U
+        && ((direction == frontend::PortDirection::Input && slice
+                && [&] {
+                       const auto shape = hir_vhdl_shape(actual);
+                       return !shape || !shape->complete();
+                   }())
+            || hir_vhdl_shaped_name(actual) != nullptr);
+    if (!profile || (!nested && profile->constraints.size() != 1U)
+        || (!nested && profile->outer_rank != 0U)
+        || !profile->members.empty()) {
         return std::nullopt;
     }
     return profile;
