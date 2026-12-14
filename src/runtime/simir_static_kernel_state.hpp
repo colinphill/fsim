@@ -2754,9 +2754,9 @@ private:
         ContainerRegisterId id);
     [[nodiscard]] bool writes_object_in_place(std::uint32_t member_index,
         ContainerRegisterId id, const Impl::SharedContainerValue& storage);
-    std::optional<bool> object_read_in_place(std::uint32_t member_index,
+    std::optional<bool> object_read_in_place(std::uint32_t member_index, std::uint32_t pc,
         const ReadContainerObject& op);
-    std::optional<bool> object_write_in_place(std::uint32_t member_index,
+    std::optional<bool> object_write_in_place(std::uint32_t member_index, std::uint32_t pc,
         const WriteContainerObject& op);
     /// The in-place element read and write of execute_generic_kind<
     /// ContainerRead / ContainerWrite> on a fixed array in a reference-format
@@ -5952,6 +5952,13 @@ private:
     std::uint64_t loaned_containers_ { };
     std::array<std::uint64_t, static_kernel_detail::operation_kind_count>
         delegated_by_kind_ { };
+    /// Operations the generic bridge ran on the kernel's per-operation step
+    /// (step_operation: a register-at-a-time evaluation, not generated
+    /// code), counted apart from delegations.
+    std::uint64_t stepped_operations_ { };
+    std::uint64_t stepped_container_operations_ { };
+    std::array<std::uint64_t, static_kernel_detail::operation_kind_count>
+        stepped_by_kind_ { };
 public:
     template <typename Op>
     void note_delegated_operation() noexcept
@@ -5960,6 +5967,15 @@ public:
         ++delegated_by_kind_[static_kernel_detail::operation_kind_of<Op>];
         if constexpr (static_kernel_delegated_container_operation<Op>) {
             ++delegated_container_operations_;
+        }
+    }
+    template <typename Op>
+    void note_stepped_operation() noexcept
+    {
+        ++stepped_operations_;
+        ++stepped_by_kind_[static_kernel_detail::operation_kind_of<Op>];
+        if constexpr (static_kernel_delegated_container_operation<Op>) {
+            ++stepped_container_operations_;
         }
     }
 private:
@@ -6019,9 +6035,11 @@ private:
     /// FSIM_PROFILE_PHASES census: every site whose run would interpret
     /// (`static-kernel-interpreted reason= count= example=` rows).
     void report_interpreted_sites() const;
-    /// delegated_by_kind_ by operation type name, nonzero kinds only.
-    [[nodiscard]] std::vector<std::pair<std::string, std::uint64_t>>
-    delegated_operation_names() const;
+    /// A per-kind census array (delegated_by_kind_, stepped_by_kind_) by
+    /// operation type name, nonzero kinds only.
+    [[nodiscard]] static std::vector<std::pair<std::string, std::uint64_t>>
+    operation_kind_names(const std::array<std::uint64_t,
+        static_kernel_detail::operation_kind_count>& by_kind);
 
 public:
     [[nodiscard]] InterpretationCounts interpretation_counts() const
@@ -6037,7 +6055,10 @@ public:
         counts.delegated_container_operations = delegated_container_operations_;
         counts.container_loans = container_loans_;
         counts.loaned_containers = loaned_containers_;
-        counts.delegated_operations_by = delegated_operation_names();
+        counts.delegated_operations_by = operation_kind_names(delegated_by_kind_);
+        counts.stepped_operations = stepped_operations_;
+        counts.stepped_container_operations = stepped_container_operations_;
+        counts.stepped_operations_by = operation_kind_names(stepped_by_kind_);
         for (std::size_t cause = 0U; cause < interpreted_by_cause_.size();
              ++cause) {
             if (interpreted_by_cause_[cause] != 0U) {

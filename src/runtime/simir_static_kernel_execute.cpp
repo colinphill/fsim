@@ -1746,17 +1746,41 @@ bool Interpreter::Impl::StaticKernel::writes_object_in_place(
 }
 
 std::optional<bool> Interpreter::Impl::StaticKernel::object_read_in_place(
-    const std::uint32_t member_index, const ReadContainerObject& op)
+    const std::uint32_t member_index, const std::uint32_t pc,
+    const ReadContainerObject& op)
 {
     // A read of an object the kernel holds as a shared value into a
     // register of its type: the register shares it (behavioral_operation's
     // ReadContainerObject without the generic bridge).
     auto& member = members_[member_index];
     if (profile_ || shadow_ != nullptr || verify_objects_ != nullptr
-        || reference_stores_reported() || !member.dynamic_container(op.destination)
+        || reference_stores_reported()
         || (op.object.is_slot()
             && op.object.slot_index().index >= member.bound_containers.size())) {
         return std::nullopt;
+    }
+    if (!member.dynamic_container(op.destination)) {
+        // A kernel container register: bound to the object's kernel
+        // container, or that copied into the register's own copy (the
+        // kernel step's ReadContainerObject, which the generic bridge runs
+        // for it: the handler declines a kernel register), without the
+        // bridge.
+        const auto object_index = container_object_of(member, op.object);
+        if (op.destination >= member.container_registers.size()
+            || object_index >= container_of_object_.size()
+            || container_of_object_[object_index] == no_container) {
+            return std::nullopt;
+        }
+        const auto object = container_of_object_[object_index];
+        if (op.destination < member.copy_storage.size()
+            && member.copy_storage[op.destination] != no_container) {
+            const auto copy = member.copy_storage[op.destination];
+            copy_container(copy, object, member_index, pc);
+            member.container_registers[op.destination] = copy;
+        } else {
+            member.container_registers[op.destination] = object;
+        }
+        return false;
     }
     const auto shared = reference_of(container_object_of(member, op.object));
     if (shared == no_container) {
@@ -1775,7 +1799,8 @@ std::optional<bool> Interpreter::Impl::StaticKernel::object_read_in_place(
 }
 
 std::optional<bool> Interpreter::Impl::StaticKernel::object_write_in_place(
-    const std::uint32_t member_index, const WriteContainerObject& op)
+    const std::uint32_t member_index, const std::uint32_t pc,
+    const WriteContainerObject& op)
 {
     // A blocking write of a register into an object the kernel holds as a
     // shared value: the object shares the register's value
@@ -1783,10 +1808,37 @@ std::optional<bool> Interpreter::Impl::StaticKernel::object_write_in_place(
     auto& member = members_[member_index];
     if (profile_ || shadow_ != nullptr || verify_objects_ != nullptr
         || reference_stores_reported() || op.nonblocking || op.transaction_signal
-        || !member.dynamic_container(op.source)
         || (op.object.is_slot()
             && op.object.slot_index().index >= member.bound_containers.size())) {
         return std::nullopt;
+    }
+    if (!member.dynamic_container(op.source)) {
+        // A behavioral member's kernel container register written back to
+        // its object's kernel container: nothing when it is bound to it,
+        // else a private array of its type copied in (behavioral_operation's
+        // write-back of a kernel array) without the bridge; anything else
+        // takes the handler, which reports it.
+        if (member.kind != StaticKernelMemberKind::behavioral) {
+            return std::nullopt;
+        }
+        const auto object_index = container_object_of(member, op.object);
+        if (op.source >= member.container_registers.size()
+            || object_index >= container_of_object_.size()
+            || container_of_object_[object_index] == no_container) {
+            return std::nullopt;
+        }
+        const auto target = container_of_object_[object_index];
+        const auto source = member.container_registers[op.source];
+        if (source == target) {
+            return false;
+        }
+        if (source == no_container || containers_[source].object != no_container_object
+            || !(containers_[source].type == containers_[target].type)
+            || containers_[source].count != containers_[target].count) {
+            return std::nullopt;
+        }
+        copy_container(target, source, member_index, pc);
+        return false;
     }
     const auto shared = reference_of(container_object_of(member, op.object));
     if (shared == no_container) {
@@ -1953,12 +2005,12 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
         }
     }
     if constexpr (std::is_same_v<T, ReadContainerObject>) {
-        if (const auto stop = object_read_in_place(member_index, op)) {
+        if (const auto stop = object_read_in_place(member_index, inst.x, op)) {
             return *stop;
         }
     }
     if constexpr (std::is_same_v<T, WriteContainerObject>) {
-        if (const auto stop = object_write_in_place(member_index, op)) {
+        if (const auto stop = object_write_in_place(member_index, inst.x, op)) {
             return *stop;
         }
     }
@@ -2117,6 +2169,7 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     if (!done
         && (member.kind != StaticKernelMemberKind::behavioral
             || !(this->*behavioral_operation_steps()[K])(member_index, inst.x))) {
+        note_stepped_operation<T>();
         (void)(this->*operation_steps()[K])(member_index, inst.x);
     }
     if constexpr (std::is_same_v<T, InvokeSubprogram>) {

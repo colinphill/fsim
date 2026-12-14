@@ -407,6 +407,11 @@ struct InterpretationCounts {
     std::uint64_t loaned_containers { };
     /// Delegated operations by kind (the operation type's name).
     std::vector<std::pair<std::string, std::uint64_t>> delegated_operations_by;
+    /// Operations the generic bridge ran on the kernel's per-operation step
+    /// (not generated code), those on containers, and by kind.
+    std::uint64_t stepped_operations { };
+    std::uint64_t stepped_container_operations { };
+    std::vector<std::pair<std::string, std::uint64_t>> stepped_operations_by;
 };
 
 /// Internal bridge for app/runtime code that needs a stable view without

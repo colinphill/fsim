@@ -988,6 +988,9 @@ kernel.impl	delegated_container_operations_	Prof	delegation census counter (cont
 kernel.impl	container_loans_	Prof	delegation census counter (HeldContainerLoan)
 kernel.impl	loaned_containers_	Prof	delegation census counter (HeldContainerLoan)
 kernel.impl	delegated_by_kind_	Prof	delegation census counter by operation kind
+kernel.impl	stepped_operations_	Prof	step census counter (generic bridge ran the kernel per-operation step; InterpretationCounts)
+kernel.impl	stepped_container_operations_	Prof	step census counter (container kinds)
+kernel.impl	stepped_by_kind_	Prof	step census counter by operation kind
 kernel.impl	profile_container_stores_	Prof	FSIM_PROFILE_KERNEL counter (store_container_result paths)
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_container_copies_	Prof	FSIM_KERNEL_VERIFY counter (verify_container_copy)

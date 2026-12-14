@@ -415,6 +415,17 @@ runtime::RunResult Simulation::run(
                 std::cerr << kind << ':' << count << ',';
             }
             std::cerr << '\n';
+            // Operations the generic bridge ran on the kernel's
+            // per-operation step (not generated code); a compiled run
+            // steps no container operation.
+            std::cerr << "fsim-profile: static-kernel-stepped operations="
+                      << counts.stepped_operations
+                      << " container_operations="
+                      << counts.stepped_container_operations << " by=";
+            for (const auto& [kind, count] : counts.stepped_operations_by) {
+                std::cerr << kind << ':' << count << ',';
+            }
+            std::cerr << '\n';
             // The host class executor runs class code that no generated
             // code runs; a compiled run enters it never.
             std::cerr << "fsim-profile: class-executor invocations="

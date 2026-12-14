@@ -921,11 +921,12 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
 }
 
 std::vector<std::pair<std::string, std::uint64_t>>
-Interpreter::Impl::StaticKernel::delegated_operation_names() const
+Interpreter::Impl::StaticKernel::operation_kind_names(const std::array<std::uint64_t,
+    static_kernel_detail::operation_kind_count>& by_kind)
 {
     std::vector<std::pair<std::string, std::uint64_t>> names;
     [&]<std::size_t... K>(std::index_sequence<K...>) {
-        ((delegated_by_kind_[K] != 0U
+        ((by_kind[K] != 0U
                  ? (void)names.emplace_back(
                        [] {
                            int status = 0;
@@ -936,7 +937,7 @@ Interpreter::Impl::StaticKernel::delegated_operation_names() const
                            std::free(name);
                            return key.substr(key.rfind(':') + 1U);
                        }(),
-                       delegated_by_kind_[K])
+                       by_kind[K])
                  : (void)0),
             ...);
     }(std::make_index_sequence<static_kernel_detail::operation_kind_count>());
