@@ -632,7 +632,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                     = actual_record.form
                             == semantic::sv::DeclarationForm::type_parameter
                         && actual_record.default_type
-                    ? actual_record.default_type
+                    ? static_cast<std::optional<fsim::semantic::sv::TypeReference>>(actual_record.default_type)
                     : actual_record.type;
                 if (type) {
                     identity_value

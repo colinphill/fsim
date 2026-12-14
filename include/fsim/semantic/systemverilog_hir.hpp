@@ -625,7 +625,7 @@ struct Expression {
     /// interned, with the receiver as operand 0 (SystemVerilog HIR schema 55;
     /// gate BE H6). Elaboration tells a member call by this field and finds
     /// the method by its symbol, never by the call's text.
-    std::optional<Name> member_call;
+    support::RareOptional<Name> member_call;
     std::vector<ExpressionId> operands;
     std::vector<std::string> argument_names;
     std::vector<CallAssociation> call_arguments;
@@ -1935,13 +1935,13 @@ struct Declaration {
     std::optional<TypeId> declared_type;
     std::optional<ValueId> declared_value;
     std::optional<TypeReference> type;
-    std::optional<TypeReference> default_type;
+    support::RareOptional<TypeReference> default_type;
     std::optional<ExpressionId> initializer;
-    std::optional<Delay> delay;
+    support::RareOptional<Delay> delay;
     std::optional<std::uint8_t> drive_zero;
     std::optional<std::uint8_t> drive_one;
     std::optional<std::uint8_t> charge_strength;
-    std::optional<Delay> charge_decay;
+    support::RareOptional<Delay> charge_decay;
     Direction direction { Direction::unknown };
     bool const_reference { };
     bool static_reference { };
@@ -1949,7 +1949,7 @@ struct Declaration {
     std::string modport;
     Lifetime lifetime { Lifetime::implicit };
     std::optional<ScopeId> nested_scope;
-    std::optional<CallableProfile> callable;
+    support::RareOptional<CallableProfile> callable;
     std::vector<DeclarationId> children;
     std::vector<StatementId> statements;
     // An unpacked array value parameter, kept as a constant container

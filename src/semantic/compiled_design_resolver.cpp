@@ -3721,8 +3721,8 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
         const auto& record = *declaration->systemverilog;
         auto result = record.form == sv::DeclarationForm::type_parameter
                 && record.default_type
-            ? record.default_type
-            : record.type ? record.type : record.default_type;
+            ? static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type)
+            : record.type ? record.type : static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type);
         if (!result) {
             return std::nullopt;
         }
@@ -3909,7 +3909,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                     const auto bound = bound_type(record.id);
                     auto replacement = bound
                         ? bound
-                        : record.default_type;
+                        : static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type);
                     if (replacement) {
                         auto resolved = self(self, *replacement,
                             bound ? scope : record.scope);
@@ -3924,7 +3924,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                     const auto nominal_qualifier = candidate.qualifier;
                     const auto declared = record.type
                         ? record.type
-                        : record.default_type;
+                        : static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type);
                     if (declared) {
                         auto resolved = self(
                             self, *declared, record.scope);

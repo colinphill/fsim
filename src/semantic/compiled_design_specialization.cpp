@@ -20468,7 +20468,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                                 = record.form
                                         == sv::DeclarationForm::type_parameter
                                     && record.default_type
-                                ? record.default_type
+                                ? static_cast<std::optional<fsim::semantic::sv::TypeReference>>(record.default_type)
                                 : record.type;
                         }
                     }
