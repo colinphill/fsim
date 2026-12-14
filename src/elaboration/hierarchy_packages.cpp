@@ -4711,6 +4711,11 @@ provided_type_of_stored_identity(
         return type_default(reference, width);
     }
 
+    bool compiled_vhdl_native_std_logic_resolution(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        std::optional<semantic::ScopeId> owner_scope);
+
     std::optional<PackedTypeMetadata> compiled_vhdl_signal_type_uncached(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& root,
@@ -5442,8 +5447,15 @@ provided_type_of_stored_identity(
                     };
                     member.domain = nested->domain;
                     member.spelling = nested->spelling;
+                    // An element of a subtype resolved by
+                    // IEEE.STD_LOGIC_1164.RESOLVED, element by element too:
+                    // NUMERIC_STD's UNSIGNED and SIGNED are `(resolved)`
+                    // subtypes of their unresolved forms (IEEE 1076-2019
+                    // 16.8.5.2), as UVVM's t_sbi_if.addr is.
                     member.vhdl_std_logic_resolved
-                        = nested->vhdl_std_logic_resolved;
+                        = nested->vhdl_std_logic_resolved
+                        || compiled_vhdl_native_std_logic_resolution(
+                            specialization, element_subtype, owner_scope);
                     member.packed_range = nested->packed_range;
                     member.is_signed = nested->is_signed;
                     member.lsb_offset = remaining;
@@ -5979,6 +5991,23 @@ provided_type_of_stored_identity(
             return { };
         }
         return segments;
+    }
+
+    // A subtype whose resolution function is IEEE.STD_LOGIC_1164.RESOLVED,
+    // applied as the native STD_LOGIC table (IEEE 1076-2019 16.7, 6.3).
+    bool compiled_vhdl_native_std_logic_resolution(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const std::optional<semantic::ScopeId> owner_scope)
+    {
+        const auto resolution = compiled_vhdl_resolution_function(
+            specialization, subtype, owner_scope);
+        return resolution
+            && compiled_vhdl_resolution_binding(
+                   specialization, subtype, resolution->name,
+                   resolution->scope)
+                   .native
+                == project::BindingResolver::std_logic;
     }
 
     // A subtype resolved by a user resolution function rather than the
