@@ -34725,6 +34725,16 @@ bool HierarchyBuilder::validate_compiled_vhdl_port_actual_compatibility(
                   // Association converts by length; bounds and direction may differ (IEEE
                   // 1076-2008 6.5.7.1 and 14.3.5).
                   .vhdl_array_lengths_match(formal_subtype, formal_declaration.scope, *actual_hir_subtype, actual_hir_scope.value_or(expression->vhdl->scope));
+        // The actual's subtype is evaluated with the child's specialization:
+        // a bound written with the parent's generics (UVVM apb_vvc_tb's
+        // `t_apb_if(paddr(GC_ADDR_WIDTH-1 downto 0))` record element) reads
+        // their defaults there. The elaborated actual's width, the formal's
+        // element width times the actual's length, decides then (6.5.7.1).
+        if (array_shapes_match && !*array_shapes_match && formal_layout
+            && formal_layout->width != 0U
+            && formal_layout->width == actual_info.width) {
+            array_shapes_match = true;
+        }
         if (array_shapes_match && !*array_shapes_match) {
             report(
                 code("FSIM-ELAB-BIND-031"),

@@ -2392,6 +2392,7 @@ tests/fixtures/compliance/bf_uvvm_range_choice_aggregate_relation.vhd
 tests/fixtures/compliance/bf_uvvm_range_choice_aggregate_runtime_bounds.vhd
 tests/fixtures/compliance/bf_uvvm_real_times_physical.vhd
 tests/fixtures/compliance/bf_uvvm_record_element_member_slice.vhd
+tests/fixtures/compliance/bf_uvvm_record_element_port_generic.vhd
 tests/fixtures/compliance/bf_uvvm_record_element_slice_actual_copy_back.vhd
 tests/fixtures/compliance/bf_uvvm_record_member_slice_copy.vhd
 tests/fixtures/compliance/bf_uvvm_record_numeric_std_resolved.vhd
