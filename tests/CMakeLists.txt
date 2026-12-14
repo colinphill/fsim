@@ -1388,6 +1388,27 @@ fsim_register_simple_test(
   "fast;support;vhdl;systemverilog;identity;positive;negative"
 )
 
+# Interned source names (analysis plan C3): identity, text ordering and
+# hashing, parallel interning.
+add_executable(fsim_interned_text_tests support/interned_text_test.cpp)
+fsim_configure_test(fsim_interned_text_tests)
+target_link_libraries(fsim_interned_text_tests PRIVATE fsim_base)
+fsim_register_simple_test(
+  fsim.support.interned_text
+  fsim_interned_text_tests
+  "fast;support;positive"
+)
+
+# The linker's hosted table append (analysis plan C2): record order and
+# contents in every capacity case.
+add_executable(fsim_linker_append_tests semantic/linker_append_test.cpp)
+fsim_configure_test(fsim_linker_append_tests)
+fsim_register_simple_test(
+  fsim.semantic.linker_hosted_append
+  fsim_linker_append_tests
+  "fast;semantic;positive"
+)
+
 # The compiler-phase trace channels (docs/trace-channels.md).
 add_executable(fsim_trace_tests support/trace_test.cpp)
 fsim_configure_test(fsim_trace_tests)

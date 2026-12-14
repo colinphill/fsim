@@ -467,9 +467,12 @@ namespace {
         && left.descending == right.descending;
 }
 
+// Over any optional-like holder (Type keeps its range expression in a
+// support::RareOptional, PackedMember too): read in place, never converted to
+// a std::optional copy (audit R12-1).
+template <typename LeftOptional, typename RightOptional>
 [[nodiscard]] bool same_systemverilog_optional_range_expression(
-    const std::optional<PackedRangeExpression>& left,
-    const std::optional<PackedRangeExpression>& right) noexcept
+    const LeftOptional& left, const RightOptional& right) noexcept
 {
     return (!left && !right)
         || (left && right
@@ -927,9 +930,10 @@ namespace {
         return left.has_value() == right.has_value() && (!left || (left->left == right->left && left->right == right->right && left->descending == right->descending));
     }
 
+    // Read in place over std::optional or support::RareOptional (audit R12-1).
+    template <typename LeftOptional, typename RightOptional>
     bool same_packed_range_expression(
-        const std::optional<PackedRangeExpression>& left,
-        const std::optional<PackedRangeExpression>& right)
+        const LeftOptional& left, const RightOptional& right)
     {
         return left.has_value() == right.has_value() && (!left || (left->descending == right->descending && same_expression_shape(left->left, right->left) && same_expression_shape(left->right, right->right)));
     }

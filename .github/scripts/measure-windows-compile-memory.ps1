@@ -23,11 +23,24 @@ function Measure-Peak {
         -WorkingDirectory $WorkDir -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $WorkDir 'stdout.txt') `
         -RedirectStandardError (Join-Path $WorkDir 'stderr.txt')
+    # Holding the handle keeps ExitCode/ExitTime readable after exit
+    # (Start-Process -PassThru otherwise loses them on some PowerShell
+    # versions).
+    $null = $process.Handle
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $workingSet = 0L
     $commit = 0L
     # The peaks only grow: the last sample before exit is the run's peak
     # within the sampling interval.
+    # A run that hangs is stopped (the step has no timeout of its own: the
+    # job timeouts are the workflow's only ones).
+    $deadline = [TimeSpan]::FromMinutes(10)
     while (-not $process.HasExited) {
+        if ($clock.Elapsed -gt $deadline) {
+            $process.Kill()
+            Write-Output "${Label}: stopped after $($deadline.TotalMinutes) minutes"
+            break
+        }
         try {
             $process.Refresh()
             $workingSet = [Math]::Max($workingSet, $process.PeakWorkingSet64)
@@ -37,7 +50,7 @@ function Measure-Peak {
         Start-Sleep -Milliseconds 20
     }
     $process.WaitForExit()
-    $seconds = ($process.ExitTime - $process.StartTime).TotalSeconds
+    $seconds = $clock.Elapsed.TotalSeconds
     $line = '{0}: exit {1}, peak working set {2:N1} MB, peak commit {3:N1} MB, {4:N2} s (MB = 10^6 bytes)' -f `
         $Label, $process.ExitCode, ($workingSet / 1e6), ($commit / 1e6), $seconds
     Write-Output $line
@@ -52,7 +65,9 @@ function Measure-Peak {
 
 $uvvm = Join-Path $root 'uvvm'
 & git init --quiet $uvvm
-& git -C $uvvm fetch --quiet --depth 1 https://github.com/UVVM/UVVM $uvvmCommit
+# A stalled transfer aborts (under 1 KB/s for 60 s) instead of hanging.
+& git -C $uvvm -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 `
+    fetch --quiet --depth 1 https://github.com/UVVM/UVVM $uvvmCommit
 if ($LASTEXITCODE -ne 0) { throw 'cannot fetch UVVM' }
 & git -C $uvvm checkout --quiet FETCH_HEAD
 if ($LASTEXITCODE -ne 0) { throw 'cannot check out UVVM' }

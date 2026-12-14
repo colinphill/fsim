@@ -2,6 +2,7 @@
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
+#include "compiled_design_linker_append.hpp"
 
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
@@ -756,34 +757,7 @@ std::string checked_structural_hir_error(const CompiledDesign& design)
 template <typename T>
 void append(std::vector<T>& destination, std::vector<T>& source)
 {
-    // A source whose buffer has room for the destination's records (a
-    // compile's own HIR, sized for its link: analysis plan C2) takes them in
-    // front of its own, in place: the linked table is then not a second
-    // buffer the size of the compile's beside it. The records end in the
-    // same order either way.
-    if constexpr (std::is_default_constructible_v<T>) {
-        if (destination.capacity() - destination.size() < source.size()
-            && source.capacity() - source.size() >= destination.size()) {
-            const auto before = destination.size();
-            const auto count = source.size();
-            // With nothing in front the source's records stay where they are
-            // (shifting them by zero would move each onto itself).
-            if (before != 0U) {
-                source.resize(before + count);
-                std::move_backward(source.begin(),
-                    source.begin() + static_cast<std::ptrdiff_t>(count),
-                    source.end());
-                std::move(destination.begin(), destination.end(), source.begin());
-            }
-            destination = std::move(source);
-            source.clear();
-            return;
-        }
-    }
-    destination.insert(
-        destination.end(),
-        std::make_move_iterator(source.begin()),
-        std::make_move_iterator(source.end()));
+    linker_detail::append_records_hosted(destination, source);
 }
 
 template <typename Record, typename Predicate>
@@ -1461,17 +1435,30 @@ void reserve_total(std::vector<T>& destination, const std::size_t total)
 
 // The size of every linked vector once all inputs are appended.
 void reserve_linked(ModelRecords& records, CompiledDesign& output,
-    const std::span<const CompiledDesign> inputs)
+    const std::span<const CompiledDesign> inputs,
+    const CompiledDesign* const also = nullptr)
 {
     std::array<std::size_t, 13> model { };
     std::array<std::size_t, 11> systemverilog { };
     std::array<std::size_t, 8> vhdl { };
-    // The largest capacity of each HIR table among the inputs: one that
-    // holds the whole linked table hosts it (append), and the output's is
-    // not reserved.
+    // The largest capacity of each HIR table among the inputs: when one
+    // could hold the whole linked table, the output's is not reserved and
+    // that input takes the records appended before it (append: it hosts
+    // when the output lacks room and it has room for the output's records).
+    // An input projected later loses that room; the loop reserves again
+    // then (audit R12-4).
     std::array<std::size_t, 11> systemverilog_room { };
     std::array<std::size_t, 8> vhdl_room { };
+    std::vector<const CompiledDesign*> counted;
+    counted.reserve(inputs.size() + 1U);
     for (const auto& input : inputs) {
+        counted.push_back(&input);
+    }
+    if (also != nullptr) {
+        counted.push_back(also);
+    }
+    for (const auto* const counted_input : counted) {
+        const auto& input = *counted_input;
         const auto& m = input.semantics;
         std::size_t at = 0;
         for (const auto size : { m.source_files().size(),
@@ -5589,7 +5576,8 @@ CompiledLinkResult link_compiled_designs(
     // The output's records move out of its model (rebuilt from them below)
     // instead of being copied, and the linked vectors are sized once for
     // all inputs (an upper bound: identical unit copies are left out), not
-    // regrown per input (C4).
+    // regrown per input (C4); a HIR table an input has room for is left to
+    // that input to host (reserve_linked, append).
     auto records = std::move(output.semantics).take_records();
     reserve_linked(records, output,
         std::span<const CompiledDesign> { inputs }.subspan(1));
@@ -5614,6 +5602,11 @@ CompiledLinkResult link_compiled_designs(
                 return projected;
             }
             input = std::move(*projected.design);
+            // The projection has no spare capacity: a table this input was
+            // to host is reserved now for it and the inputs after it.
+            reserve_linked(records, output,
+                std::span<const CompiledDesign> { inputs }.subspan(index + 1U),
+                &input);
         }
         if (!register_definitions(
                 input, units, digests, classes, udps, collision)) {

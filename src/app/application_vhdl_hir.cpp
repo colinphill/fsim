@@ -91,9 +91,9 @@ semantic::vhdl::Hir build_vhdl_hir_releasing_syntax(
     // the room left (compiled_design_linker.cpp append); capacity never
     // written to is never paged in.
     const auto tokens = parsed.vhdl_token_count;
-    result.mutable_expressions().reserve(tokens / 2U);
-    result.mutable_statements().reserve(tokens / 8U);
-    result.mutable_declarations().reserve(tokens / 6U);
+    reserve_hint(result.mutable_expressions(), tokens / 2U);
+    reserve_hint(result.mutable_statements(), tokens / 8U);
+    reserve_hint(result.mutable_declarations(), tokens / 6U);
     VhdlHirBuilder builder { semantics, result };
     builder.add_design(parsed);
     complete_vhdl_executable_hir(parsed, semantics, result, &parsed);

@@ -1441,6 +1441,7 @@ src/runtime/vpi_value_control.cpp
 src/runtime/zeroed_register_allocator.hpp
 src/semantic/compiled_design.cpp
 src/semantic/compiled_design_linker.cpp
+src/semantic/compiled_design_linker_append.hpp
 src/semantic/compiled_design_linker_classes.cpp
 src/semantic/compiled_design_linker_classes.hpp
 src/semantic/compiled_design_lookup_extended.cpp
@@ -6228,6 +6229,7 @@ tests/scv/scv_upstream_provenance_test.cmake
 tests/semantic/compiled_design_test.cpp
 tests/semantic/hierarchy_path_test.cpp
 tests/semantic/intrinsic_signatures_test.cpp
+tests/semantic/linker_append_test.cpp
 tests/semantic/semantic_model_test.cpp
 tests/semantic/systemverilog_class_specialization_test.cpp
 tests/semantic/vhdl_analysis_anchor_test.cpp
@@ -6236,6 +6238,7 @@ tests/support/bounded_bytes_test.cpp
 tests/support/container_test_support.hpp
 tests/support/ctype_whitespace_test.cpp
 tests/support/identity128_test.cpp
+tests/support/interned_text_test.cpp
 tests/support/native_filesystem_test.cpp
 tests/support/parallel_for_test.cpp
 tests/support/payload_checksum_test.cpp

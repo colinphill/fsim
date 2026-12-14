@@ -17,6 +17,8 @@
 #include "fsim/systemc/hierarchy.hpp"
 #include "fsim/systemc/plugin_compiler.hpp"
 
+#include <new>
+#include <stdexcept>
 #include <functional>
 #include <array>
 #include <atomic>
@@ -374,6 +376,21 @@ class_property_descriptor(
 [[nodiscard]] semantic::SourceSpanId intern_semantic_span(
     semantic::Model& model,
     const frontend::SourceSpan& source);
+
+// A table reserve that is a sizing hint (analysis plan C2): capacity never
+// written to stays out of the working set on every platform, but a platform
+// without overcommit (Windows, or Linux with strict overcommit or a ulimit)
+// commits it, and may refuse it. A refused reserve leaves the table to grow
+// as it did before (audit R12-2).
+template <typename Table>
+void reserve_hint(Table& table, const std::size_t count) noexcept
+{
+    try {
+        table.reserve(count);
+    } catch (const std::bad_alloc&) {
+    } catch (const std::length_error&) {
+    }
+}
 
 [[nodiscard]] semantic::vhdl::Hir build_vhdl_hir(
     const frontend::ParsedDesign& parsed,

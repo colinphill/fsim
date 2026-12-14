@@ -2189,9 +2189,9 @@ semantic::sv::Hir build_systemverilog_hir(
     // need), not tokens/6; tokens/12 cost the codex compile 20 MB of RSS
     // although its table never outgrew it (allocator size class).
     const auto tokens = parsed.systemverilog_token_count;
-    result.mutable_expressions().reserve(tokens);
-    result.mutable_statements().reserve(tokens / 8U);
-    result.mutable_declarations().reserve(tokens / 8U);
+    reserve_hint(result.mutable_expressions(), tokens);
+    reserve_hint(result.mutable_statements(), tokens / 8U);
+    reserve_hint(result.mutable_declarations(), tokens / 8U);
     systemverilog_hir_detail::SystemVerilogHirBuilder builder {
         semantics, result
     };
