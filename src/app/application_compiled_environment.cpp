@@ -474,6 +474,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
 bool install_compiled_environment(CompilationWorkspace& checked,
     semantic::CompiledDesign& imported, diagnostic::Engine& diagnostics)
 {
+    checked.environment_unit_keys.clear();
     std::vector<semantic::UnitId> selected;
     selected.reserve(imported.semantics.units().size());
     for (const auto& unit : imported.semantics.units())
@@ -600,8 +601,21 @@ bool install_compiled_environment(CompilationWorkspace& checked,
                     || (!file.content_digest.empty() && own.contains(file.content_digest));
             });
     };
-    auto environment = selected.size() == imported.semantics.units().size()
-            && !shares_a_source()
+    const bool whole = selected.size() == imported.semantics.units().size()
+        && !shares_a_source();
+    // The keys of a whole environment's units this design does not hold
+    // too (a unit both hold, such as an SV package from a shared header,
+    // is linked once and counts as the design's).
+    std::unordered_set<std::string> environment_keys;
+    if (whole) {
+        for (const auto& unit : imported.semantics.units()) {
+            environment_keys.insert(semantic::logical_unit_key(unit));
+        }
+        for (const auto& unit : checked.semantics.units()) {
+            environment_keys.erase(semantic::logical_unit_key(unit));
+        }
+    }
+    auto environment = whole
         ? semantic::CompiledLinkResult { std::move(imported), { } }
         : semantic::extract_compiled_objects(imported, selected, classes, udps);
     if (!environment.ok()) {
@@ -628,6 +642,7 @@ bool install_compiled_environment(CompilationWorkspace& checked,
             "cannot link compiled library environment: " + linked.error);
         return false;
     }
+    checked.environment_unit_keys = std::move(environment_keys);
     return true;
 }
 

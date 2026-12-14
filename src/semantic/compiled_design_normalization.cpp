@@ -163,6 +163,17 @@ struct NormalizationIndexes {
     std::unordered_set<std::string> specparam_locals;
 };
 thread_local const NormalizationIndexes* normalization_indexes = nullptr;
+
+// By scope: whether the scope's unit has final annotations
+// (normalize_compiled_design with final units); empty = none.
+thread_local const std::vector<bool>* final_scopes = nullptr;
+
+bool final_scope(const ScopeId scope)
+{
+    return final_scopes != nullptr && scope.valid()
+        && scope.value() < final_scopes->size()
+        && (*final_scopes)[scope.value()];
+}
 // The depth of live VhdlFoldingDeferral instances of this thread.
 thread_local unsigned vhdl_folding_deferrals = 0U;
 
@@ -2045,7 +2056,17 @@ bool annotate_expressions(const CompiledDesign& design,
 {
     using Kind = std::remove_cvref_t<
         decltype(std::declval<Expression>().kind)>;
-    for (auto& expression : expressions) {
+    // The expressions recomputed: every one but those of final units, whose
+    // stored annotations the others read as they are.
+    std::vector<std::size_t> open;
+    open.reserve(expressions.size());
+    for (std::size_t index { }; index < expressions.size(); ++index) {
+        if (!final_scope(expressions[index].scope)) {
+            open.push_back(index);
+        }
+    }
+    for (const auto index : open) {
+        auto& expression = expressions[index];
         expression.dependencies = { };
         add_name_dependencies(
             design, expression.referenced_name, expression.dependencies);
@@ -2115,7 +2136,8 @@ bool annotate_expressions(const CompiledDesign& design,
     }
     for (std::size_t pass = 0; pass <= expressions.size(); ++pass) {
         bool changed = false;
-        for (auto& expression : expressions) {
+        for (const auto index : open) {
+            auto& expression = expressions[index];
             ResidualDependencies dependencies;
             add_name_dependencies(
                 design, expression.referenced_name, dependencies);
@@ -2644,6 +2666,9 @@ bool annotate_generates(const std::vector<Expression>& expressions,
     std::vector<Unit>& units)
 {
     for (auto& unit : units) {
+        if (final_scope(unit.scope)) {
+            continue;
+        }
         for (auto& generate : unit.generates) {
             if (!annotate_generate(expressions, generate)) {
                 return false;
@@ -2718,6 +2743,9 @@ bool annotate_classes(CompiledDesign& design)
     std::unordered_map<std::uint32_t, ResidualDependencies>
         method_scope_dependencies;
     for (const auto& declaration : design.systemverilog_hir.classes()) {
+        if (final_scope(declaration.scope)) {
+            continue;
+        }
         for (const auto& method : declaration.methods) {
             const auto* member = find_declaration(
                 design.systemverilog_hir, method.declaration);
@@ -2747,6 +2775,9 @@ bool annotate_classes(CompiledDesign& design)
         }
     }
     for (auto& declaration : design.systemverilog_hir.mutable_classes()) {
+        if (final_scope(declaration.scope)) {
+            continue;
+        }
         declaration.dependencies = { };
         for (auto& parameter : declaration.parameters) {
             parameter.dependencies = { };
@@ -2900,6 +2931,33 @@ void verify_normalization_indexes(
         "compiled_design_normalization.cpp:find_record: types");
 }
 
+bool normalize_compiled_design(CompiledDesign& design,
+    const std::vector<bool>& final_units) noexcept
+{
+    std::vector<bool> scopes;
+    try {
+        const auto& records = design.semantics.scopes();
+        scopes.resize(records.size());
+        for (std::size_t index { }; index < records.size(); ++index) {
+            const auto unit = records[index].unit;
+            scopes[index] = unit.valid() && unit.value() < final_units.size()
+                && final_units[unit.value()];
+        }
+    } catch (...) {
+        return false;
+    }
+    struct ActiveFinalScopes {
+        explicit ActiveFinalScopes(const std::vector<bool>* active) noexcept
+        {
+            final_scopes = active;
+        }
+        ~ActiveFinalScopes() { final_scopes = nullptr; }
+        ActiveFinalScopes(const ActiveFinalScopes&) = delete;
+        ActiveFinalScopes& operator=(const ActiveFinalScopes&) = delete;
+    } active { &scopes };
+    return normalize_compiled_design(design);
+}
+
 bool normalize_compiled_design(CompiledDesign& design) noexcept
 {
     std::optional<NormalizationIndexes> indexes;
@@ -2966,6 +3024,9 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
         return false;
     }
     for (auto& unit : design.systemverilog_hir.mutable_units()) {
+        if (final_scope(unit.scope)) {
+            continue;
+        }
         for (auto& defparam : unit.defparams) {
             defparam.dependencies.hierarchy = true;
             const auto* value = expression_for(

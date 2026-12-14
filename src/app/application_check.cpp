@@ -4,6 +4,8 @@
 #include "application_systemc_bridge.hpp"
 #include "application_standard_library_artifact.hpp"
 #include "fsim/library/artifact.hpp"
+#include "fsim/app/design_artifact.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "application_compiled_environment.hpp"
 #include "application_compiled_environment_sv.hpp"
@@ -1438,11 +1440,56 @@ static std::optional<CompilationWorkspace> check_project_pass(
   vhdl_typing_authority.emplace();
   stage.reset();
   stage.emplace("check_normalize");
-  if (!semantic::normalize_compiled_design(checked)) {
+  // The units of an environment linked whole keep the annotations its
+  // links computed: no unit of it depends on one this compile analyzed
+  // (analysis plan A2b). Verify mode normalizes a copy whole and compares.
+  std::vector<bool> final_units;
+  if (!checked.environment_unit_keys.empty()) {
+    const auto& units = checked.semantics.units();
+    final_units.resize(units.size());
+    for (std::size_t index = 0; index < units.size(); ++index) {
+      final_units[index] = checked.environment_unit_keys.contains(
+          semantic::logical_unit_key(units[index]));
+    }
+  }
+  std::optional<semantic::CompiledDesign> whole_normalized;
+  if (!final_units.empty() && semantic::lookup_verify_enabled()) {
+    whole_normalized.emplace(static_cast<const semantic::CompiledDesign&>(checked));
+    if (!semantic::normalize_compiled_design(*whole_normalized)) {
+      whole_normalized.reset();
+    }
+  }
+  if (!(final_units.empty()
+              ? semantic::normalize_compiled_design(checked)
+              : semantic::normalize_compiled_design(checked, final_units))) {
     diagnostics.error(
         "FSIM-SEM-0002",
         "source analysis produced invalid compiled-HIR dependencies");
     return std::nullopt;
+  }
+  if (!final_units.empty() && semantic::lookup_verify_enabled()) {
+    // Both designs as an object holds them (source names relocated), so
+    // the serializer accepts them; a design it refuses is a mismatch too.
+    diagnostic::Engine oracle_diagnostics;
+    const auto mappings = application_detail::compiled_cache_source_mappings(
+        checked, config.base_directory, oracle_diagnostics);
+    const auto bytes = [&](semantic::CompiledDesign design)
+        -> std::optional<std::string> {
+      if (!mappings
+          || !application_detail::relocate_compiled_design_sources(
+              design, *mappings, oracle_diagnostics)) {
+        return std::nullopt;
+      }
+      return serialize_compiled_hir_bundle(design, oracle_diagnostics);
+    };
+    const auto whole = whole_normalized
+        ? bytes(std::move(*whole_normalized)) : std::nullopt;
+    const auto partial
+        = bytes(static_cast<const semantic::CompiledDesign&>(checked));
+    if (!whole || !partial || *whole != *partial) {
+      semantic::lookup_mismatch(
+          "check_normalize: environment units' annotations (A2b)");
+    }
   }
   if (!validate_vhdl_type_mark_visibility(
           checked, library_named_type_marks, diagnostics)) {

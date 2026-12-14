@@ -766,6 +766,12 @@ struct CompilationWorkspace final : CheckedProject {
     std::vector<std::filesystem::path> source_class_paths;
     std::vector<semantic::CompiledUdpIdentity> source_udp_identities;
     std::vector<std::filesystem::path> source_udp_paths;
+    // The logical keys of the units of an environment
+    // install_compiled_environment linked whole (every unit kept, so none
+    // depends on a unit this compile defines) that this design does not
+    // hold too: their annotations are final for the post-analysis
+    // normalization (analysis plan A2b). Empty otherwise.
+    std::unordered_set<std::string> environment_unit_keys;
 };
 
 [[nodiscard]] CheckedProject release_compiled_project(

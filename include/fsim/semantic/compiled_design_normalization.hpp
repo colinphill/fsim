@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design.hpp"
 
 #include <string_view>
+#include <vector>
 
 namespace fsim::semantic {
 
@@ -12,6 +13,15 @@ namespace fsim::semantic {
 /// specialization. Returns false when an HIR edge names an invalid identity.
 [[nodiscard]] bool normalize_compiled_design(
     CompiledDesign& design) noexcept;
+
+/// The same, leaving the records of the units `final_units` marks (by unit
+/// id) as they are: units whose annotations a link already computed and
+/// that nothing added since can change (an environment linked whole, which
+/// depends on no unit of the compile; analysis plan A2b). Their expressions'
+/// stored annotations are read by the others'. Ranges are recomputed for
+/// every unit (they read the annotations only).
+[[nodiscard]] bool normalize_compiled_design(CompiledDesign& design,
+    const std::vector<bool>& final_units) noexcept;
 
 /// While an instance is alive on the calling thread, normalization leaves
 /// the expressions of VHDL units that compile-time name analysis has not
