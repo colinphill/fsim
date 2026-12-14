@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -27,9 +28,41 @@ struct SymbolTableAccess {
     static constexpr std::size_t chunk_limit = 1U << 16U;
     static constexpr std::size_t arena_block = 1U << 16U;
 
+    // A shard's lock: held only for one lookup (and, for a new symbol, its
+    // append), so a waiter yields rather than sleeping; uncontended it is
+    // one atomic exchange and one store (an interned identifier per name
+    // use made the mutex calls ~3% of a VHDL compile, R9).
+    class ShardLock {
+    public:
+        void lock() noexcept
+        {
+            while (held_.exchange(true, std::memory_order_acquire)) {
+                while (held_.load(std::memory_order_relaxed)) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+        void unlock() noexcept { held_.store(false, std::memory_order_release); }
+
+    private:
+        std::atomic<bool> held_ { false };
+    };
+    // A key carries its text's hash, computed once per intern for both the
+    // shard and the bucket.
+    struct Key {
+        std::string_view text;
+        std::size_t hash { };
+        friend bool operator==(const Key& left, const Key& right) noexcept
+        {
+            return left.text == right.text;
+        }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& key) const noexcept { return key.hash; }
+    };
     struct Shard {
-        std::mutex mutex;
-        std::unordered_map<std::string_view, std::uint32_t> ids;
+        ShardLock lock;
+        std::unordered_map<Key, std::uint32_t, KeyHash> ids;
     };
     struct Chunk {
         std::array<std::string_view, chunk_size> entries { };
@@ -99,15 +132,17 @@ SymbolTable& SymbolTable::global()
 SymbolId SymbolTable::intern(const std::string_view canonical)
 {
     auto& access = SymbolTableAccess::instance();
-    auto& shard = access.shards[std::hash<std::string_view> { }(canonical)
-        % SymbolTableAccess::shard_count];
-    const std::lock_guard lock { shard.mutex };
-    if (const auto found = shard.ids.find(canonical); found != shard.ids.end()) {
+    const auto hash = std::hash<std::string_view> { }(canonical);
+    // The shard from the high bits; the bucket uses the low ones.
+    auto& shard = access.shards[(hash >> 26U) % SymbolTableAccess::shard_count];
+    const std::lock_guard lock { shard.lock };
+    if (const auto found = shard.ids.find({ canonical, hash });
+        found != shard.ids.end()) {
         return SymbolId { found->second };
     }
     std::string_view stored;
     const auto index = access.append(canonical, stored);
-    shard.ids.emplace(stored, index);
+    shard.ids.emplace(SymbolTableAccess::Key { stored, hash }, index);
     return SymbolId { index };
 }
 
@@ -127,6 +162,24 @@ std::string_view SymbolTable::text(const SymbolId symbol) const noexcept
 
 SymbolId vhdl_symbol(const std::string_view spelling)
 {
+    // A spelling with no upper-case letter is its own canonical form
+    // (canonical_vhdl_spelling only lower-cases); a short one is folded on
+    // the stack. Either way no string is built (R9).
+    const auto upper = [](const char character) {
+        return character >= 'A' && character <= 'Z';
+    };
+    if (std::ranges::none_of(spelling, upper)) {
+        return SymbolTable::global().intern(spelling);
+    }
+    constexpr std::size_t kStackSpelling = 128U;
+    if (spelling.size() <= kStackSpelling && spelling.front() != '\''
+        && spelling.find('\\') == std::string_view::npos) {
+        std::array<char, kStackSpelling> folded { };
+        std::ranges::transform(spelling, folded.begin(),
+            [](const char character) { return ascii_lower(character); });
+        return SymbolTable::global().intern(
+            std::string_view { folded.data(), spelling.size() });
+    }
     return SymbolTable::global().intern(canonical_vhdl_spelling(spelling));
 }
 
