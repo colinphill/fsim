@@ -543,17 +543,19 @@ private:
             return;
         }
         std::optional<Interval> domain;
-        if (const auto* loop = parameter_loop(*object);
-            loop != nullptr && loop->loop_initial && loop->loop_limit) {
+        const auto* loop = parameter_loop(*object);
+        const auto left = loop != nullptr && loop->loop_initial && loop->loop_limit
+            ? bound_position(std::nullopt, loop->loop_initial)
+            : std::nullopt;
+        const auto right = left
+            ? bound_position(std::nullopt, loop->loop_limit)
+            : std::nullopt;
+        if (left && right) {
             // A for-loop parameter's subtype is its discrete range's
             // (10.10), not the type its declaration records: locally static
-            // bounds give the values to cover; others leave the subtype not
-            // locally static, and 10.9 asks no cover of it.
-            const auto left = bound_position(std::nullopt, loop->loop_initial);
-            const auto right = bound_position(std::nullopt, loop->loop_limit);
-            if (!left || !right) {
-                return;
-            }
+            // bounds give the values to cover. Bounds that are not locally
+            // static leave the subtype not locally static, and the choices
+            // then cover the type (10.9), which the declaration's type gives.
             domain = loop->loop_descending ? Interval { *right, *left }
                                            : Interval { *left, *right };
         } else {

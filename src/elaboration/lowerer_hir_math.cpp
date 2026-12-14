@@ -837,7 +837,12 @@ std::optional<bool> Lowerer::lower_hir_vhdl_math_real_uniform(
             if (!value) {
                 return std::nullopt;
             }
-            targets[index] = *value;
+            // The generator updates its registers in place: a copy, never a
+            // register lower_hir_expression may share.
+            targets[index] = allocate_register(*width,
+                register_domains_[*value]);
+            process_.operations.emplace_back(CopyRegister {
+                targets[index], *value });
         }
         widths[index] = *width;
         copied_out[index] = true;
@@ -914,9 +919,13 @@ std::optional<bool> Lowerer::lower_hir_vhdl_math_real_uniform(
         // actual is.
         const auto designated = write_hir_vhdl_designated_part(
             arguments[index].actual, targets[index]);
+        // Otherwise as an out actual is copied back (an element or field
+        // of a local variable: `uniform(seeds(0), seeds(1), x)`).
         if (designated ? !*designated
                        : !lower_hir_output_actual_write(
-                             arguments[index].actual, targets[index])) {
+                             arguments[index].actual, targets[index])
+                && !lower_hir_packed_copy_out(
+                    arguments[index].actual, targets[index])) {
             return false;
         }
     }

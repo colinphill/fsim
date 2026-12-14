@@ -1993,6 +1993,7 @@ tests/fixtures/compliance/analysis_errors/be_r5_sv_untyped_pattern_equality.sv
 tests/fixtures/compliance/analysis_errors/be_sv_out_of_block_return_type_unscoped.sv
 tests/fixtures/compliance/analysis_errors/be_sv_undeclared_type_in_class_and_package.sv
 tests/fixtures/compliance/analysis_errors/bf_case_loop_parameter_missing_value.vhd
+tests/fixtures/compliance/analysis_errors/bf_case_loop_parameter_nonstatic_range.vhd
 tests/fixtures/compliance/analysis_errors/bf_others_assignment_unconstrained_formal.vhd
 tests/fixtures/compliance/analysis_errors/call_arity.vhd
 tests/fixtures/compliance/analysis_errors/case_variable_choice.vhd
@@ -2358,6 +2359,7 @@ tests/fixtures/compliance/bf_uvvm_allocator_constrained_integer_vector.vhd
 tests/fixtures/compliance/bf_uvvm_allocator_real_time_vector.vhd
 tests/fixtures/compliance/bf_uvvm_array_of_arrays_rows.vhd
 tests/fixtures/compliance/bf_uvvm_array_of_arrays_runtime.vhd
+tests/fixtures/compliance/bf_uvvm_array_resolved_homograph.vhd
 tests/fixtures/compliance/bf_uvvm_case_loop_parameter_range.vhd
 tests/fixtures/compliance/bf_uvvm_concat_runtime_call_argument.vhd
 tests/fixtures/compliance/bf_uvvm_cond_var_no_else.vhd
@@ -2671,6 +2673,7 @@ tests/fixtures/compliance/elaboration_errors/be_sv_assertion_sampled_class_prope
 tests/fixtures/compliance/elaboration_errors/be_sv_mailbox_get_not_equivalent.sv
 tests/fixtures/compliance/elaboration_errors/be_sv_mailbox_put_incompatible.sv
 tests/fixtures/compliance/elaboration_errors/bf_r5_equal_instances_second_port_width.vhd
+tests/fixtures/compliance/elaboration_errors/bf_record_element_port_length_mismatch.vhd
 tests/fixtures/compliance/elaboration_errors/child_cast_size.sv
 tests/fixtures/compliance/elaboration_errors/child_enum_literal_overflow.sv
 tests/fixtures/compliance/elaboration_errors/child_part_select_direction.sv

@@ -1440,6 +1440,19 @@ void execute_container_operation(const VhdlShaped& operation,
         const auto last = known_index(id, pc,
             access.read(operation.operands[1]));
         const bool descending = operation.directions.front() != 0U;
+        // A slice read or written in place is of a one-dimensional value;
+        // only a slice into a new value takes the first dimension of an
+        // array of arrays, keeping its rows' ranges (8.5).
+        if (operation.operation != VhdlShapedOperation::slice) {
+            const auto& sliced_value
+                = operation.operation == VhdlShapedOperation::slice_write
+                ? access.read_container(operation.target)
+                : access.read_container(operation.source);
+            if (sliced_value.shape.size() != 1U) {
+                container_error(id, pc,
+                    "a VHDL slice requires a one-dimensional array");
+            }
+        }
         if (operation.operation == VhdlShapedOperation::slice) {
             const auto& source
                 = access.read_container(operation.source);

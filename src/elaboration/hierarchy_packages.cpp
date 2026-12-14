@@ -2707,6 +2707,11 @@ provided_type_of_stored_identity(
     struct CompiledVhdlResolutionName {
         semantic::vhdl::Name name;
         std::optional<semantic::ScopeId> scope;
+        // The array level of the values the function resolves, counted from
+        // the subtype it was looked up for: the array element levels walked
+        // to reach the indication that names it, plus that indication's
+        // element resolution depth (`(f) T` is one level down, 6.3).
+        std::uint32_t level { };
     };
 
     std::optional<CompiledVhdlResolutionName> compiled_vhdl_resolution_function(
@@ -2717,7 +2722,8 @@ provided_type_of_stored_identity(
         std::unordered_set<std::uint32_t> visiting;
         const auto resolve = [&](const auto& self,
                                  const semantic::vhdl::SubtypeIndication& input,
-                                 const std::optional<semantic::ScopeId> scope)
+                                 const std::optional<semantic::ScopeId> scope,
+                                 const std::uint32_t levels)
             -> std::optional<CompiledVhdlResolutionName> {
             const auto named = [](const semantic::vhdl::Name& name) {
                 return !name.canonical.empty() || !name.spelling.empty();
@@ -2727,7 +2733,8 @@ provided_type_of_stored_identity(
             // which are looked up in that declaration's scope below.
             if (named(input.resolution_function)) {
                 return CompiledVhdlResolutionName {
-                    input.resolution_function, scope
+                    input.resolution_function, scope,
+                    levels + input.resolution_depth
                 };
             }
             const auto subtype = compiled_vhdl_link_subtype(
@@ -2738,7 +2745,8 @@ provided_type_of_stored_identity(
                     .second) {
                 return named(subtype.resolution_function)
                     ? std::optional { CompiledVhdlResolutionName {
-                          subtype.resolution_function, scope } }
+                          subtype.resolution_function, scope,
+                          levels + subtype.resolution_depth } }
                     : std::nullopt;
             }
             const auto type = specialization.find_type(
@@ -2756,22 +2764,23 @@ provided_type_of_stored_identity(
             if (definition.form == semantic::vhdl::TypeForm::array
                 && definition.element_subtype) {
                 return self(self, *definition.element_subtype,
-                    definition_scope);
+                    definition_scope, levels + 1U);
             }
             if (definition.form == semantic::vhdl::TypeForm::subtype
                 || definition.form == semantic::vhdl::TypeForm::alias
                 || definition.form == semantic::vhdl::TypeForm::scalar) {
                 if (auto found = self(self, definition.base,
-                        definition_scope)) {
+                        definition_scope, levels)) {
                     return found;
                 }
             }
             return named(subtype.resolution_function)
                 ? std::optional { CompiledVhdlResolutionName {
-                      subtype.resolution_function, scope } }
+                      subtype.resolution_function, scope,
+                      levels + subtype.resolution_depth } }
                 : std::nullopt;
         };
-        return resolve(resolve, root, owner_scope);
+        return resolve(resolve, root, owner_scope, 0U);
     }
 
     // A subtype whose type mark chain reaches STD_LOGIC or STD_LOGIC_VECTOR
@@ -5703,22 +5712,59 @@ provided_type_of_stored_identity(
     bool compiled_vhdl_native_resolved_applies(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
-        const std::optional<semantic::ScopeId> owner_scope)
+        const std::optional<semantic::ScopeId> owner_scope,
+        const std::uint32_t level)
     {
         const auto type = compiled_vhdl_signal_type(
             specialization, subtype, owner_scope);
-        return type && type->domain == frontend::ValueDomain::Logic9
-            && type->packed_members.empty();
+        if (!type || type->domain != frontend::ValueDomain::Logic9
+            || !type->packed_members.empty()) {
+            return false;
+        }
+        // The resolved values are the STD_ULOGIC scalars: the function's
+        // level is the subtype's array levels above them. A function of a
+        // whole array of STD_ULOGIC (`resolved word`) is another function.
+        std::uint32_t array_levels { };
+        auto current = compiled_vhdl_link_subtype(
+            specialization, subtype, owner_scope);
+        std::unordered_set<std::uint32_t> visited;
+        while (current.type_mark.target.valid()
+            && visited.insert(current.type_mark.target.value()).second) {
+            const auto found = specialization.find_type(current.type_mark.target);
+            if (!found || found->vhdl == nullptr) {
+                break;
+            }
+            const auto& definition = *found->vhdl;
+            const auto declaration = specialization.find_declaration(
+                definition.declaration);
+            const auto scope = declaration && declaration->vhdl != nullptr
+                ? std::optional<semantic::ScopeId> { declaration->vhdl->scope }
+                : owner_scope;
+            if (definition.form == semantic::vhdl::TypeForm::array
+                && definition.element_subtype) {
+                ++array_levels;
+                current = compiled_vhdl_link_subtype(
+                    specialization, *definition.element_subtype, scope);
+            } else if (definition.form == semantic::vhdl::TypeForm::subtype
+                || definition.form == semantic::vhdl::TypeForm::alias) {
+                current = compiled_vhdl_link_subtype(
+                    specialization, definition.base, scope);
+            } else {
+                break;
+            }
+        }
+        return level == array_levels;
     }
 
     CompiledVhdlResolutionBinding compiled_vhdl_resolution_binding(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
         const semantic::vhdl::Name& resolver,
-        const std::optional<semantic::ScopeId> owner_scope)
+        const std::optional<semantic::ScopeId> owner_scope,
+        const std::uint32_t level)
     {
         const bool native_applies = compiled_vhdl_native_resolved_applies(
-            specialization, subtype, owner_scope);
+            specialization, subtype, owner_scope, level);
         CompiledVhdlResolutionBinding result;
         result.designator = resolver.canonical.empty()
             ? resolver.spelling
@@ -5974,7 +6020,7 @@ provided_type_of_stored_identity(
                         specialization, element.subtype, record_scope)) {
                     const auto binding = compiled_vhdl_resolution_binding(
                         specialization, element.subtype, resolution->name,
-                        resolution->scope);
+                        resolution->scope, resolution->level);
                     if (!binding.kind || !binding.body.valid()) {
                         return false;
                     }
@@ -6005,7 +6051,7 @@ provided_type_of_stored_identity(
         return resolution
             && compiled_vhdl_resolution_binding(
                    specialization, subtype, resolution->name,
-                   resolution->scope)
+                   resolution->scope, resolution->level)
                    .native
                 == project::BindingResolver::std_logic;
     }
@@ -6022,7 +6068,7 @@ provided_type_of_stored_identity(
         return resolution
             && compiled_vhdl_resolution_binding(
                    specialization, subtype, resolution->name,
-                   resolution->scope)
+                   resolution->scope, resolution->level)
                     .kind
                 == ResolutionKind::user_function;
     }
@@ -26095,7 +26141,7 @@ void HierarchyBuilder::register_compiled_vhdl_formal_resolution(
             specialization, *formal.subtype, formal.scope)) {
         const auto binding = compiled_vhdl_resolution_binding(
             specialization, *formal.subtype, resolution->name,
-            resolution->scope);
+            resolution->scope, resolution->level);
         if (formal.guarded_kind != 0U
             && binding.kind == ResolutionKind::user_function) {
             // A guarded port (bus): its drivers may be disconnected
@@ -31699,7 +31745,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             declaration.scope)) {
         const auto binding = compiled_vhdl_resolution_binding(
             working_specialization, *declaration.subtype,
-            resolution->name, resolution->scope);
+            resolution->name, resolution->scope, resolution->level);
         if (const auto diagnostic
             = register_compiled_vhdl_resolution(
                 id, *declaration.subtype, declaration.source,
@@ -39423,6 +39469,12 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
             auto folded_actual_subtype = actual_hir_subtype;
             if (folded_actual_subtype) {
                 const auto fold = [&](semantic::vhdl::RangeConstraint& range) {
+                    // A range that inherits its direction (`x'range`, a
+                    // subtype name) keeps it: endpoint order cannot give the
+                    // direction of a null range (vhdl_hir.hpp).
+                    if (range.direction_from_bounds) {
+                        return;
+                    }
                     std::optional<std::int64_t> left = range.left;
                     std::optional<std::int64_t> right = range.right;
                     if (range.left_expression) {
@@ -39440,10 +39492,6 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
                     range.right = right;
                     range.left_expression.reset();
                     range.right_expression.reset();
-                    if (range.direction_from_bounds) {
-                        range.descending = *left > *right;
-                        range.direction_from_bounds = false;
-                    }
                 };
                 for (auto& range : folded_actual_subtype->constraints) {
                     fold(range);

@@ -170,6 +170,12 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
         const ReadOnlyContainerBindings read_only_containers;
         if (!bind_compiled_vhdl_package_objects(
                 *pending.specialization, signals, container_objects)) {
+            report("FSIM-ELAB-VHRESOLVE-004",
+                "the VHDL resolution function of '"
+                    + design_.signal_info_.at(signal).name
+                    + "' could not be lowered as a resolver program: the "
+                      "package objects it reads could not be bound",
+                compiled_source_span(*compiled_, pending.source));
             continue;
         }
         Lowerer lowerer {

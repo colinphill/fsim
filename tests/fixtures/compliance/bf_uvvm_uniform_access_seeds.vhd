@@ -69,6 +69,19 @@ begin
     wait;
   end process;
 
+  -- Seeds held in elements of a local array (written back after the call).
+  local_array : process
+    variable seeds : t_pos2 := (1, 2);
+    variable r     : real;
+  begin
+    uniform(seeds(0), seeds(1), r);
+    assert seeds(0) = 40014 and seeds(1) = 81384
+      report "FAIL array seeds " & integer'image(seeds(0)) & " "
+        & integer'image(seeds(1))
+      severity failure;
+    wait;
+  end process;
+
   -- Seeds in a protected object's list, from two processes in turn.
   first : process
     variable s : t_pos2 := (1, 1);

@@ -5485,8 +5485,21 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
         // formal's subtype leaves it open (UVVM sbi_write passes its
         // `signal addr : inout unsigned` on to normalize_and_check's
         // constant `target`).
+        // Only the formal itself, named whole (`a`, not `r.f` or `a(i)`:
+        // hir_target_declaration walks to the root), and only when its own
+        // subtype is unconstrained: a constrained formal keeps its bounds.
+        const auto formal_record = declaration
+            ? specialized_hir_unit_->find_declaration(*declaration)
+            : std::nullopt;
+        const bool whole_open_formal = expression->vhdl != nullptr
+            && expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && expression->vhdl->referenced_name
+            && expression->vhdl->referenced_name->selected_parts == 0U
+            && formal_record && formal_record->vhdl != nullptr
+            && formal_record->vhdl->subtype
+            && formal_record->vhdl->subtype->unconstrained;
         if (occurrence_array == nullptr && declaration && binding
-            && binding->signal
+            && binding->signal && whole_open_formal
             && hir_signal_info_id(*binding->signal)
                 < design_.signal_info_.size()
             && active_hir_callable_
