@@ -872,17 +872,102 @@ private:
         return resolution;
     }
 
+    /// The profiles overloads() gives: a set the typing keeps (by
+    /// reference) or one built for the call (owned).
+    class OverloadSet {
+    public:
+        explicit OverloadSet(const std::vector<Profile>* kept) noexcept
+            : kept_ { kept }
+        {
+        }
+        explicit OverloadSet(std::vector<Profile>&& built) noexcept
+            : built_ { std::move(built) }
+        {
+        }
+        [[nodiscard]] const std::vector<Profile>& profiles() const noexcept
+        {
+            return kept_ != nullptr ? *kept_ : built_;
+        }
+        [[nodiscard]] auto begin() const noexcept { return profiles().begin(); }
+        [[nodiscard]] auto end() const noexcept { return profiles().end(); }
+        [[nodiscard]] bool empty() const noexcept { return profiles().empty(); }
+        [[nodiscard]] std::size_t size() const noexcept { return profiles().size(); }
+        /// A vector of the profiles the caller may change.
+        [[nodiscard]] std::vector<Profile> take() &&
+        {
+            return kept_ != nullptr ? *kept_ : std::move(built_);
+        }
+
+    private:
+        const std::vector<Profile>* kept_ { };
+        std::vector<Profile> built_;
+    };
+
     /// The profiles of every subprogram, enumeration literal, STANDARD
     /// function and implicit operation `designator` denotes at the node.
-    [[nodiscard]] std::vector<Profile> overloads(const support::SymbolId designator,
+    /// A simple name's set depends only on the designator, the scope and
+    /// what is visible there (12.3, 12.4): it is built once per such key
+    /// and kept for the typing's run (a package body names the same
+    /// operators and subprograms from many places; analysis plan D1).
+    [[nodiscard]] OverloadSet overloads(const support::SymbolId designator,
         const ScopeId scope, const SourceSpanId source, const vhdl::Name* name)
     {
         // A method of a protected-type object (5.6.2): the subprograms of
         // that designator the object's protected type declares, selected by
         // the object's type (8.3), not by visibility.
         if (name != nullptr && method_name(*name)) {
-            return method_overloads(*name, designator);
+            return OverloadSet { method_overloads(*name, designator) };
         }
+        if (name != nullptr && selected_parts(*name).size() > 1U) {
+            return OverloadSet { build_overloads(designator, scope, source, name, nullptr) };
+        }
+        const auto resolution = lookup_.visible(designator, scope, regions_.begin(source));
+        auto& key = overload_key_;
+        key.clear();
+        const auto add_ids = [&](const auto& ids) {
+            key.push_back(static_cast<std::uint32_t>(ids.size()));
+            for (const auto id : ids) {
+                key.push_back(id.value());
+            }
+        };
+        key.push_back(designator.index());
+        key.push_back(scope.value());
+        add_ids(resolution.candidates);
+        add_ids(resolution.implicit);
+        key.push_back(static_cast<std::uint32_t>(resolution.standard.size()));
+        for (const auto& entry : resolution.standard) {
+            key.push_back((static_cast<std::uint32_t>(entry.declaration) << 8U)
+                | static_cast<std::uint32_t>(entry.kind));
+        }
+        key.push_back(static_cast<std::uint32_t>(resolution.served.size()));
+        for (const auto member : resolution.served) {
+            key.push_back(static_cast<std::uint32_t>(member));
+        }
+        key.push_back(static_cast<std::uint32_t>(resolution.served_implicit.size()));
+        for (const auto member : resolution.served_implicit) {
+            key.push_back(static_cast<std::uint32_t>(member));
+        }
+        if (const auto found = overload_sets_.find(std::span<const std::uint32_t> { key });
+            found != overload_sets_.end()) {
+            if (lookup_verify_enabled()
+                && build_overloads(designator, scope, source, nullptr, &resolution)
+                    != found->second) {
+                lookup_mismatch("vhdl typing overload set memo");
+            }
+            return OverloadSet { &found->second };
+        }
+        auto built = build_overloads(designator, scope, source, nullptr, &resolution);
+        return OverloadSet {
+            &overload_sets_.emplace(key, std::move(built)).first->second
+        };
+    }
+
+    /// overloads() without its memo: `visible` is the resolution of a
+    /// simple name (nullptr for an expanded name, `name`).
+    [[nodiscard]] std::vector<Profile> build_overloads(const support::SymbolId designator,
+        const ScopeId scope, const SourceSpanId source, const vhdl::Name* name,
+        const Resolution* visible)
+    {
         std::vector<Profile> result;
         // A hash of each kept profile's parameter and result types, parallel
         // to `result`: a profile is compared only with those of its hash
@@ -1122,7 +1207,7 @@ private:
             }
             return result;
         }
-        const auto resolution = lookup_.visible(designator, scope, regions_.begin(source));
+        const auto& resolution = *visible;
         for (const auto id : resolution.candidates) {
             add_declaration(declaration(id), add_declaration, 0U);
         }
@@ -3782,7 +3867,7 @@ private:
             return result;
         }
         auto candidates = overloads(designator, scope_of(e), e.source,
-            selected ? expanded_name : nullptr);
+            selected ? expanded_name : nullptr).take();
         if (!selected) {
             add_anonymous_operations(candidates, e.operands, first, designator, scope_of(e));
         }
@@ -4024,7 +4109,7 @@ private:
             result.unmodeled = true;
             return result;
         }
-        auto candidates = overloads(parts.back(), scope_of(e), e.source, &name);
+        auto candidates = overloads(parts.back(), scope_of(e), e.source, &name).take();
         if (parts.size() == 1U) {
             add_anonymous_operations(candidates, e.operands, 0U, parts.back(), scope_of(e));
         }
@@ -8924,6 +9009,37 @@ private:
     std::optional<ScopeId> within_;
     std::unordered_map<std::uint32_t, std::size_t> expression_index_;
     std::unordered_map<std::uint32_t, DeclarationId> callables_;
+    // overloads()'s memo: a simple name's profile set by its key words
+    // (designator, scope, and what the resolution holds), found by a view
+    // of the key built in overload_key_. Entries never move (node-based),
+    // so an OverloadSet refers to its entry while others are added.
+    struct OverloadKeyHash {
+        using is_transparent = void;
+        std::size_t operator()(const std::span<const std::uint32_t> words) const noexcept
+        {
+            std::uint64_t hash = 0xcbf29ce484222325ULL;
+            for (const auto word : words) {
+                hash = (hash ^ word) * 0x100000001b3ULL;
+            }
+            return static_cast<std::size_t>(hash ^ (hash >> 29U));
+        }
+        std::size_t operator()(const std::vector<std::uint32_t>& words) const noexcept
+        {
+            return (*this)(std::span<const std::uint32_t> { words });
+        }
+    };
+    struct OverloadKeyEqual {
+        using is_transparent = void;
+        bool operator()(const std::span<const std::uint32_t> left,
+            const std::span<const std::uint32_t> right) const noexcept
+        {
+            return std::ranges::equal(left, right);
+        }
+    };
+    std::unordered_map<std::vector<std::uint32_t>, std::vector<Profile>,
+        OverloadKeyHash, OverloadKeyEqual>
+        overload_sets_;
+    std::vector<std::uint32_t> overload_key_;
     /// The scope each node of a user attribute's copied value is typed in
     /// (7.2; note_copied_value), by expression id.
     const WrittenScope* written_scope_ { };
