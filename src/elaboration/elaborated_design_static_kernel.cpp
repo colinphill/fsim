@@ -6396,18 +6396,26 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
     }
     // The design objects the kernel holds as one shared value each (REPLAN
-    // C3a, StaticKernelRuntimeSpec::reference_objects): no operation of a
-    // process or program names one directly; programs reach it only through
-    // their container slots, which invocations bind (InvokeSubprogram::
-    // containers, a protected object's variables: IEEE 1076-2008 5.6.2),
-    // and every invocation that binds it runs in a kernel member, as do the
-    // invocations of every program that passes it on. A host process, or a
-    // program one invokes, reaching it keeps it the host's.
+    // C3a, StaticKernelRuntimeSpec::reference_objects): every operation that
+    // names one, and every invocation that binds it to a program's container
+    // slot (InvokeSubprogram::containers, a protected object's variables:
+    // IEEE 1076-2008 5.6.2), runs in a kernel member, as do the invocations
+    // of every program that names it or passes it on. A host process, or a
+    // program one invokes, reaching it keeps it the host's. (A protected
+    // type's access heap is named directly by its method programs, owner
+    // 12-14 heap work H1.)
     if (!host_all && !observe_all && !publish_all && !access.debug) {
+        // Named by a host process or by a program a host process reaches.
         std::vector<std::uint8_t> named(object_count, 0U);
+        // Named directly only by kernel members' processes and by programs no
+        // host process reaches.
+        std::vector<std::uint8_t> member_named(object_count, 0U);
         std::vector<std::uint8_t> host_bound(object_count, 0U);
         std::vector<std::uint8_t> member_bound(object_count, 0U);
         std::vector<std::uint8_t> host_reached(subprograms_.size(), 0U);
+        // Whether a host process, or a program one reaches, binds any
+        // container (an object or a slot it holds) to a program it invokes.
+        bool host_binds_containers = false;
         std::vector<SubprogramId> host_work;
         const auto note_named = [&](const ContainerObjectId object) {
             if (object < object_count) {
@@ -6419,10 +6427,14 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             if (!view.valid()) {
                 continue;
             }
-            for (const auto object : container_uses[index]) {
-                note_named(object);
-            }
             const bool host = member[index] == 0U;
+            for (const auto object : container_uses[index]) {
+                if (host || object >= object_count) {
+                    note_named(object);
+                } else {
+                    member_named[object] = 1U;
+                }
+            }
             const auto& operations = view.operations();
             for (std::size_t op = 0U; op < operations.size(); ++op) {
                 if (!operation_holds<InvokeSubprogram>(operations[op])) {
@@ -6436,6 +6448,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         (host ? host_bound : member_bound)[ref.id()] = 1U;
                     }
                 }
+                if (host && !invoke.containers.empty()) {
+                    host_binds_containers = true;
+                }
                 if (host && invoke.callee < host_reached.size()
                     && std::exchange(host_reached[invoke.callee], 1U) == 0U) {
                     host_work.push_back(invoke.callee);
@@ -6445,13 +6460,19 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         // Programs: their direct names, their invocations' bindings, and the
         // programs a host process reaches.
         std::vector<std::vector<ContainerObjectId>> program_bound(subprograms_.size());
+        std::vector<std::vector<ContainerObjectId>> program_named(subprograms_.size());
+
         std::vector<std::vector<SubprogramId>> program_callees(subprograms_.size());
+        std::vector<std::uint8_t> program_binds(subprograms_.size(), 0U);
         for (std::size_t id = 0U; id < subprograms_.size(); ++id) {
             const auto& operations = subprograms_[id].operations;
             for (std::size_t op = 0U; op < operations.size(); ++op) {
                 Operation scratch;
                 const auto& operation = operations.expanded_ref(op, scratch);
                 if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+                    if (!invoke->containers.empty()) {
+                        program_binds[id] = 1U;
+                    }
                     for (const auto ref : invoke->containers) {
                         if (!ref.is_slot() && ref.id() < object_count) {
                             program_bound[id].push_back(ref.id());
@@ -6460,18 +6481,24 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     program_callees[id].push_back(invoke->callee);
                     continue;
                 }
+                // A program's direct names count as a host's when a host
+                // process reaches the program (below).
+                const auto note_program_named = [&](const ContainerObjectId object) {
+                    program_named[id].push_back(object);
+                };
                 visit_operation([&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<T, ReadContainerObject>
                         || std::is_same_v<T, WriteContainerObject>) {
                         if (!value.object.is_slot()) {
-                            note_named(value.object.id());
+                            note_program_named(value.object.id());
                         }
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>
                         || std::is_same_v<T, WriteContainerObjectString>) {
-                        note_named(value.object);
+                        note_program_named(value.object);
                     } else if constexpr (std::is_same_v<T, PlaEvaluate>
                         || std::is_same_v<T, WaitPla>) {
+                        // Memories stay the host's however they are named.
                         note_named(value.memory);
                     } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
                         if (value.target_kind == FileBinaryTargetKind::container_object) {
@@ -6492,12 +6519,48 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
         }
         for (std::size_t id = 0U; id < subprograms_.size(); ++id) {
+            if (host_reached[id] != 0U && program_binds[id] != 0U) {
+                host_binds_containers = true;
+            }
             for (const auto object : program_bound[id]) {
                 (host_reached[id] != 0U ? host_bound : member_bound)[object] = 1U;
+            }
+            for (const auto object : program_named[id]) {
+                if (host_reached[id] != 0U || object >= object_count) {
+                    note_named(object);
+                } else {
+                    member_named[object] = 1U;
+                }
             }
         }
         for (std::size_t object = 0U; object < object_count; ++object) {
             const auto& value = container_objects_[object];
+            // An object no operation names and no invocation binds directly
+            // is reached only through container slots passed from binding to
+            // binding (a protected object's variables reached through an
+            // enclosing protected object's method, an access heap declared
+            // in a protected body); when no host code binds containers at
+            // all, only kernel members reach it (owner 12-14 heap work H1).
+            // An object named directly only by programs no host process
+            // reaches (a protected type's access heap, named by its methods)
+            // is a kernel member's as well. Both widenings take only a
+            // dynamic object the host held (an access heap, a string): a
+            // fixed array is read through kernel element storage, which a
+            // shared value is not, and an object the kernel owns as element
+            // storage keeps that; such a named object stays as before.
+            const bool widened_candidate = named[object] == 0U
+                && host_bound[object] == 0U && owned_container[object] == 0U
+                && !value.initial_value.type.fixed;
+            if (member_named[object] != 0U) {
+                if (widened_candidate) {
+                    member_bound[object] = 1U;
+                } else {
+                    named[object] = 1U;
+                }
+            } else if (member_bound[object] == 0U && widened_candidate
+                && !host_binds_containers) {
+                member_bound[object] = 1U;
+            }
             if (member_bound[object] == 0U || host_bound[object] != 0U
                 || named[object] != 0U || host_access_objects[object] != 0U
                 || packed_alias[object] || has_element_alias[object] != 0U
