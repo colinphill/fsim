@@ -11034,6 +11034,11 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
             if (member.native.two_state) {
                 member.registers_known = false;
             }
+            // A behavioral member's run on kernel bytecode is a bytecode run
+            // for the census (static-kernel-run kernel_bytecode_runs), as
+            // execute() counts its own (owner 12-14: it was counted only
+            // under FSIM_PROFILE_KERNEL).
+            ++interpreted_bytecode_runs_;
             if (profile_) {
                 note_bytecode_run(member_index,
                     member.native.entry == nullptr ? "behavioral" : "behavioral_full");
