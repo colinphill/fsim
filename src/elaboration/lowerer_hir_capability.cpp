@@ -5480,6 +5480,29 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
             occurrence_array = design_.signal_info_[hir_signal_info_id(*binding->signal)]
                                    .vhdl_array.get();
         }
+        // A signal formal bound to its actual signal for the call (IEEE
+        // 1076-2008 4.2.2.3) has that signal's index range when the
+        // formal's subtype leaves it open (UVVM sbi_write passes its
+        // `signal addr : inout unsigned` on to normalize_and_check's
+        // constant `target`).
+        if (occurrence_array == nullptr && declaration && binding
+            && binding->signal
+            && hir_signal_info_id(*binding->signal)
+                < design_.signal_info_.size()
+            && active_hir_callable_
+            && *active_hir_callable_ < hir_callable_frames_.size()
+            && hir_callable_frames_[*active_hir_callable_]
+                   .signal_formals.contains(declaration->value())) {
+            const auto& packed = design_.signal_info_[
+                hir_signal_info_id(*binding->signal)].packed_range;
+            if (packed && packed->width() == *width
+                && (packed->left == packed->right
+                    || packed->descending
+                        == (packed->left > packed->right))) {
+                return HirPackedRange { packed->left, packed->right,
+                    packed->descending };
+            }
+        }
         if (occurrence_array != nullptr
             && !occurrence_array->dimensions.empty()) {
             const auto& dimension
