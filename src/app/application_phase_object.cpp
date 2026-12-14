@@ -115,7 +115,8 @@ application_detail::load_object_workspace(
     const std::span<const std::filesystem::path> objects,
     diagnostic::Engine& diagnostics,
     const bool validate_uvm_surface,
-    const std::filesystem::path& base_directory) {
+    const std::filesystem::path& base_directory,
+    const bool finalize_alone) {
   if (objects.empty()) {
     diagnostics.error(
         "FSIM-ART-0005", "elaboration requires at least one .fsimobj input");
@@ -592,15 +593,25 @@ application_detail::load_object_workspace(
         "each .fsimobj input must contain exactly one compiled-HIR bundle");
     return std::nullopt;
   }
-  const auto linked = install_linked_compiled_design(
-      checked, std::move(compiled_bundles));
-  if (!linked.ok()) {
-    diagnostics.error(
-        linked.diagnostic_code.empty()
-            ? "FSIM-ART-0005"
-            : linked.diagnostic_code,
-        "cannot link .fsimobj compiled-HIR bundles: " + linked.error);
-    return std::nullopt;
+  if (!finalize_alone && compiled_bundles.size() == 1U) {
+    // The caller links this object with the others and finalizes the whole
+    // design once (anchors, metadata, annotations): finalizing it alone
+    // here was recomputed there (A2 groundwork: 661 of 736 finalizes of the
+    // UVVM sequence).
+    auto& decoded = compiled_bundles.front();
+    decoded.set_vhdl_analysis_order(checked.vhdl_analysis_order());
+    static_cast<semantic::CompiledDesign&>(checked) = std::move(decoded);
+  } else {
+    const auto linked = install_linked_compiled_design(
+        checked, std::move(compiled_bundles));
+    if (!linked.ok()) {
+      diagnostics.error(
+          linked.diagnostic_code.empty()
+              ? "FSIM-ART-0005"
+              : linked.diagnostic_code,
+          "cannot link .fsimobj compiled-HIR bundles: " + linked.error);
+      return std::nullopt;
+    }
   }
   if (!checked.semantics.valid()) {
     diagnostics.error(

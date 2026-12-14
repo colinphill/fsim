@@ -855,11 +855,15 @@ compiled_cache_source_mappings(
     diagnostic::Engine& diagnostics,
     bool complete_vhdl_environment = false);
 
+// `finalize_alone` false: one object loaded for a caller that links it with
+// others (load_workspace_objects), which finalizes the whole design once; the
+// object is installed as decoded, without a link of its own.
 [[nodiscard]] std::optional<CompilationWorkspace> load_object_workspace(
     std::span<const std::filesystem::path> objects,
     diagnostic::Engine& diagnostics,
     bool validate_uvm_surface = true,
-    const std::filesystem::path& base_directory = { });
+    const std::filesystem::path& base_directory = { },
+    bool finalize_alone = true);
 
 bool same_source_path(
     const std::filesystem::path& left,

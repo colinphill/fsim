@@ -569,7 +569,8 @@ std::optional<CompilationWorkspace> load_workspace_objects(
             continue;
         }
         const std::array paths { selection.path };
-        auto input = load_object_workspace(paths, diagnostics, false, base_directory);
+        auto input = load_object_workspace(
+            paths, diagnostics, false, base_directory, false);
         if (!input) {
             return std::nullopt;
         }
