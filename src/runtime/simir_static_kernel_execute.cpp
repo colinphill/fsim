@@ -1426,7 +1426,15 @@ bool Interpreter::Impl::StaticKernel::execute_generic(CompiledBody& body,
         ((table[K] = &StaticKernel::execute_generic_kind<K>), ...);
         return table;
     }(std::make_index_sequence<static_kernel_detail::operation_kind_count> { });
-    const auto kind = operation_kind_ordinal(members_[member_index].operations()[inst.x]);
+    // compile_once records each generic instruction's operation kind in
+    // sub (as generated code calls its helper by it): no variant visit per
+    // run.
+    const std::size_t kind = inst.sub;
+#ifndef NDEBUG
+    if (kind != operation_kind_ordinal(members_[member_index].operations()[inst.x])) {
+        throw std::logic_error { "static kernel generic instruction kind is stale" };
+    }
+#endif
     return (this->*kinds[kind])(body, registers, inst, member_index, two_state_code);
 }
 
@@ -5698,6 +5706,47 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
         const auto& container = containers_[resolved];
         const auto& type = container.type;
         const auto element_width = inst.offset;
+        if (container.storage == StaticKernelContainerStorage::elements
+            && element_width == type.element_width) {
+            // Arena elements: their plane words straight into the register
+            // (as set_wide_value_at stores a four-state value), no value
+            // built.
+            std::optional<std::size_t> ordinal;
+            if (kw::known(y)) {
+                const auto index = kw::sign_extend(y.a, inst.width);
+                if ((inst.flags & flag_linear) != 0U) {
+                    if (index >= 0 && static_cast<std::uint64_t>(index) < container.count) {
+                        ordinal = static_cast<std::size_t>(index);
+                    }
+                } else {
+                    const auto low = std::min(type.index_left, type.index_right);
+                    const auto high = std::max(type.index_left, type.index_right);
+                    if (index >= low && index <= high) {
+                        ordinal = fixed_offset(type, static_cast<std::int32_t>(index));
+                    }
+                }
+            }
+            const auto element_chunks = wide_chunks(element_width);
+            const auto words = container.element_words;
+            const auto* const planes = ordinal
+                ? arena_.data() + container.element_offset
+                    + 2U * words * static_cast<std::uint32_t>(*ordinal)
+                : nullptr;
+            for (std::uint32_t chunk = 0U; chunk < element_chunks; ++chunk) {
+                const auto m = kw::mask(std::min(64U, element_width - 64U * chunk));
+                if (planes == nullptr) {
+                    registers[inst.d + chunk] = type.two_state ? Word { } : Word { m, m };
+                } else {
+                    registers[inst.d + chunk] = {
+                        (chunk < words ? planes[chunk] : 0U) & m,
+                        (chunk < words ? planes[words + chunk] : 0U) & m };
+                }
+                if (inst.aux != 0U) {
+                    registers[inst.d + element_chunks + chunk] = { };
+                }
+            }
+            return;
+        }
         auto value = type.two_state ? PackedLogic4(element_width, Logic4::zero)
                                     : PackedLogic4(element_width, Logic4::x);
         if (kw::known(y)) {
@@ -5725,6 +5774,57 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
         // dynamic part-select write with base register z, imm_b bit 0 masks
         // in the source): the reference's element write, now or queued in
         // the update phase (flag_nba).
+        if (inst.aux == 0U && (inst.flags & flag_nba) == 0U) {
+            // A whole element written now into arena storage: the register's
+            // words straight into the element (write_container_element's
+            // words), after resolve_element_write's index rules; a value
+            // with 'U' or weak elements, or unknowns in a two-state array,
+            // takes the reference write, which reports it.
+            auto& container = containers_[resolved];
+            const auto& type = container.type;
+            bool direct = container.storage == StaticKernelContainerStorage::elements
+                && type.element_width == inst.width && container.element_words == chunks
+                && (type.element_kind == ContainerElementKind::Packed
+                    || type.element_kind == ContainerElementKind::Scalar);
+            for (std::uint32_t chunk = 0U; direct && chunk < chunks; ++chunk) {
+                if ((inst.imm_b & 1U) != 0U
+                    && (registers[inst.x + chunks + chunk].a != 0U
+                        || registers[inst.x + chunks + chunk].b != 0U)) {
+                    direct = false;
+                }
+                if (type.two_state
+                    && (registers[inst.x + chunk].b & kw::mask(chunk_width(chunk))) != 0U) {
+                    direct = false;
+                }
+            }
+            if (direct) {
+                const auto instruction = body_begin + at;
+                const auto process = members_[member_index].process;
+                const auto index = PackedLogic4::from_aval_bval(inst.offset, y.a, y.b);
+                const bool linear = (inst.flags & flag_linear) != 0U;
+                if (!linear && !fixed_index_in_range(type, index)) {
+                    // An unknown or out-of-range index writes nothing
+                    // (IEEE 1800-2023 7.4.6).
+                    return;
+                }
+                const auto selected = linear
+                    ? known_index(process, instruction, index, true,
+                          "multidimensional linear index")
+                    : fixed_offset(process, instruction, type, index);
+                if (selected >= container.count) {
+                    fail(member_index, instruction, "container index is out of range");
+                }
+                const auto words = container.element_words;
+                auto* const planes = arena_.data() + container.element_offset
+                    + 2U * words * static_cast<std::uint32_t>(selected);
+                for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                    const auto m = kw::mask(chunk_width(chunk));
+                    planes[chunk] = registers[inst.x + chunk].a & m;
+                    planes[words + chunk] = registers[inst.x + chunk].b & m;
+                }
+                return;
+            }
+        }
         Pending pending;
         pending.kind = inst.aux != 0U ? PendingKind::element_part : PendingKind::element;
         pending.member = member_index;
