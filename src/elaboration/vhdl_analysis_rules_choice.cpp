@@ -11,6 +11,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <source_location>
 #include <algorithm>
@@ -107,6 +108,9 @@ private:
     const semantic::vhdl::Unit& entity_;
     semantic::UnitId architecture_id_;
     std::vector<VhdlHirTypeValidationIssue> issues_;
+    // The unit's for loops by the value of their parameter's scope.
+    std::optional<std::vector<std::pair<std::uint32_t, const hir::Statement*>>>
+        loops_by_scope_;
 
     void report(std::string code, std::string message,
         const semantic::SourceSpanId source,
@@ -317,6 +321,40 @@ private:
 
     // The declaration an expression names as a whole object: a signal,
     // variable, constant or port (4.2, 6.4).
+    // The for-loop statement of the unit whose parameter (10.10) `object`
+    // is, or null: the loop's nested scope is the parameter's.
+    [[nodiscard]] const hir::Statement* parameter_loop(
+        const hir::Declaration& object)
+    {
+        if (object.form != hir::DeclarationForm::constant
+            || !object.scope.valid()) {
+            return nullptr;
+        }
+        if (!loops_by_scope_) {
+            auto& loops = loops_by_scope_.emplace();
+            const auto& table = specialization_.design().vhdl_hir;
+            for (const auto position : unit_positions(
+                     &semantic::CompiledVhdlUnitItems::statements)) {
+                const auto effective = specialization_.find_statement(
+                    table.statements()[position].id);
+                if (effective && effective->vhdl != nullptr
+                    && effective->vhdl->nested_scope
+                    && effective->vhdl->loop_initial
+                    && !effective->vhdl->loop_variable.empty()) {
+                    loops.emplace_back(effective->vhdl->nested_scope->value(),
+                        effective->vhdl);
+                }
+            }
+        }
+        const auto found = std::ranges::find_if(*loops_by_scope_,
+            [&](const auto& entry) {
+                return entry.first == object.scope.value()
+                    && support::same_vhdl_identifier(
+                        entry.second->loop_variable, object.name);
+            });
+        return found == loops_by_scope_->end() ? nullptr : found->second;
+    }
+
     [[nodiscard]] const hir::Declaration* object_declaration(
         const hir::Expression& expression) const
     {
@@ -504,7 +542,23 @@ private:
         if (object == nullptr) {
             return;
         }
-        const auto domain = subtype_interval(*object->subtype, selector_type);
+        std::optional<Interval> domain;
+        if (const auto* loop = parameter_loop(*object);
+            loop != nullptr && loop->loop_initial && loop->loop_limit) {
+            // A for-loop parameter's subtype is its discrete range's
+            // (10.10), not the type its declaration records: locally static
+            // bounds give the values to cover; others leave the subtype not
+            // locally static, and 10.9 asks no cover of it.
+            const auto left = bound_position(std::nullopt, loop->loop_initial);
+            const auto right = bound_position(std::nullopt, loop->loop_limit);
+            if (!left || !right) {
+                return;
+            }
+            domain = loop->loop_descending ? Interval { *right, *left }
+                                           : Interval { *left, *right };
+        } else {
+            domain = subtype_interval(*object->subtype, selector_type);
+        }
         if (!domain) {
             return;
         }
