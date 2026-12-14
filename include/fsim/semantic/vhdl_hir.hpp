@@ -1062,7 +1062,7 @@ struct Statement {
     bool loop_descending { };
     std::optional<Delay> delay;
     std::optional<DelayMechanism> delay_mechanism;
-    std::optional<Delay> rejection_limit;
+    support::RareOptional<Delay> rejection_limit;
     bool force_driving_value { };
     bool postponed { };
     bool conditional_assignment { };
@@ -1073,7 +1073,7 @@ struct Statement {
     bool matching_case { };
     bool guarded_assignment { };
     std::optional<ExpressionId> guard;
-    std::optional<Delay> disconnection_delay;
+    support::RareOptional<Delay> disconnection_delay;
     std::vector<WaveformElement> waveform;
     bool unaffected { };
     std::optional<ExpressionId> report;

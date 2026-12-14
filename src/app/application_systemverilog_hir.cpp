@@ -2184,11 +2184,14 @@ semantic::sv::Hir build_systemverilog_hir(
     // denser: rs_codex, reed_solomon, ldpc_codex and UVM 1.2 write 2.28 to
     // 2.4 tokens per expression, 13 to 19 per statement, 18 to 25 per
     // declaration, so the expression table is sized one per token. Capacity
-    // never written to is never paged in.
+    // never written to is never paged in, but a platform without overcommit
+    // (Windows) commits it: the declaration reserve is tokens/8 (2.3-3x the
+    // need), not tokens/6; tokens/12 cost the codex compile 20 MB of RSS
+    // although its table never outgrew it (allocator size class).
     const auto tokens = parsed.systemverilog_token_count;
     result.mutable_expressions().reserve(tokens);
     result.mutable_statements().reserve(tokens / 8U);
-    result.mutable_declarations().reserve(tokens / 6U);
+    result.mutable_declarations().reserve(tokens / 8U);
     systemverilog_hir_detail::SystemVerilogHirBuilder builder {
         semantics, result
     };
