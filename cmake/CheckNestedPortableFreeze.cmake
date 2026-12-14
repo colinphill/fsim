@@ -132,7 +132,7 @@ fsim_require_nested_portable_tokens("${FSIM_SCHEMA_HEADER}"
   "kSystemVerilogUvmStateSchema = 4"
   "kVhdlHirStateSchema = 42")
 fsim_require_nested_portable_tokens("${FSIM_DESIGN_CODEC_INTERNAL}"
-  "support::with_stack([&] { write(value); })"
+  "support::with_stack([&] { const StackLimitScope scope { stack_limit_ }; write(value); })"
   "design state string exceeds the payload"
   "design state vector exceeds the payload"
   "design state contains an invalid variant alternative"

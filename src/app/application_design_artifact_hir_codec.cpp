@@ -63,10 +63,13 @@ namespace codec_detail {
         return true;
     }
 
+    // `limit`: the running stack's room limit (stack_growth room_limit),
+    // read once per walk and per new segment; 0 reads it.
     template <typename T>
     bool valid_vhdl_hir_links(
         const T& value,
-        const semantic::Model& semantics)
+        const semantic::Model& semantics,
+        std::uintptr_t limit = 0U)
     {
         using Value = std::remove_cv_t<T>;
         // Nested values continue on a new stack segment when the stack is
@@ -74,9 +77,14 @@ namespace codec_detail {
         // scalar or string does not nest (deep dive F3).
         if constexpr (!(std::is_arithmetic_v<Value> || std::is_enum_v<Value>
                           || std::same_as<Value, std::string>)) {
-            if (!support::stack_growth_detail::has_room()) {
-                return support::with_stack(
-                    [&] { return valid_vhdl_hir_links(value, semantics); });
+            if (limit == 0U) {
+                limit = support::stack_growth_detail::room_limit();
+            }
+            if (!support::stack_growth_detail::has_room(limit)) {
+                return support::with_stack([&] {
+                    return valid_vhdl_hir_links(value, semantics,
+                        support::stack_growth_detail::room_limit());
+                });
             }
         }
         if constexpr (requires { value.generated_text; }) {
@@ -190,32 +198,31 @@ namespace codec_detail {
         } else if constexpr (IsVector<Value>::value
             || IsSpan<Value>::value || IsArray<Value>::value) {
             return std::ranges::all_of(value, [&](const auto& item) {
-                return valid_vhdl_hir_links(item, semantics);
+                return valid_vhdl_hir_links(item, semantics, limit);
             });
         } else if constexpr (IsOptional<Value>::value) {
             return !value
-                || valid_vhdl_hir_links(*value, semantics);
+                || valid_vhdl_hir_links(*value, semantics, limit);
         } else if constexpr (IsVariant<Value>::value) {
             return std::visit(
                 [&](const auto& item) {
-                    return valid_vhdl_hir_links(item, semantics);
+                    return valid_vhdl_hir_links(item, semantics, limit);
                 },
                 value);
         } else if constexpr (IsPair<Value>::value) {
-            return valid_vhdl_hir_links(value.first, semantics)
-                && valid_vhdl_hir_links(value.second, semantics);
+            return valid_vhdl_hir_links(value.first, semantics, limit)
+                && valid_vhdl_hir_links(value.second, semantics, limit);
         } else if constexpr (IsSharedPtr<Value>::value) {
             return !value
-                || valid_vhdl_hir_links(*value, semantics);
+                || valid_vhdl_hir_links(*value, semantics, limit);
         } else if constexpr (StorageWrapper<Value>) {
-            return valid_vhdl_hir_links(value.storage, semantics);
+            return valid_vhdl_hir_links(value.storage, semantics, limit);
         } else if constexpr (requires { archive_fields(value); }) {
             bool valid = true;
             std::apply(
                 [&](const auto&... fields) {
                     ((valid = valid
-                             && valid_vhdl_hir_links(
-                                 fields, semantics)),
+                             && valid_vhdl_hir_links(fields, semantics, limit)),
                         ...);
                 },
                 archive_fields(value));
@@ -224,7 +231,7 @@ namespace codec_detail {
             bool valid = true;
             boost::pfr::for_each_field(value, [&](const auto& field) {
                 valid = valid
-                    && valid_vhdl_hir_links(field, semantics);
+                    && valid_vhdl_hir_links(field, semantics, limit);
             });
             return valid;
         } else {

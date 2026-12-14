@@ -43,6 +43,21 @@ void run_on_segment(void (*entry)(void*), void* argument);
 /// `StackBounds` of the thread.
 [[nodiscard]] bool has_room() noexcept;
 
+/// The lowest address the running stack (or segment) may reach before a
+/// recursion level moves to a new segment: its low bound plus
+/// `kStackRedZone`. Never 0. A recursion that checks at every level reads it
+/// once and compares with `has_room(limit)` (one compare, no call or
+/// thread-local read per level), and reads it again on each new segment.
+[[nodiscard]] std::uintptr_t room_limit() noexcept;
+
+/// Whether the running stack is above `limit` (from `room_limit()` on this
+/// stack or segment).
+[[nodiscard]] inline bool has_room(const std::uintptr_t limit) noexcept
+{
+    char marker;
+    return reinterpret_cast<std::uintptr_t>(&marker) >= limit;
+}
+
 } // namespace stack_growth_detail
 
 /// Runs `body` on the current stack when at least `kStackRedZone` bytes

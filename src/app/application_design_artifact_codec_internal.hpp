@@ -2063,6 +2063,25 @@ namespace codec_detail {
     class Writer;
     class Reader;
 
+    // On a new stack segment: the segment's room limit, and the caller's
+    // again when the segment's work returns.
+    class StackLimitScope {
+    public:
+        explicit StackLimitScope(std::uintptr_t& limit) noexcept
+            : limit_ { limit }
+            , saved_ { limit }
+        {
+            limit_ = support::stack_growth_detail::room_limit();
+        }
+        StackLimitScope(const StackLimitScope&) = delete;
+        StackLimitScope& operator=(const StackLimitScope&) = delete;
+        ~StackLimitScope() { limit_ = saved_; }
+
+    private:
+        std::uintptr_t& limit_;
+        std::uintptr_t saved_;
+    };
+
     void write_operation(Writer& writer, const runtime::simir::Operation& operation);
     bool read_operation(Reader& reader, runtime::simir::Operation& operation);
 
@@ -2337,8 +2356,14 @@ namespace codec_detail {
             if constexpr (!(std::same_as<Value, bool> || std::is_enum_v<Value>
                               || std::is_integral_v<Value>
                               || std::same_as<Value, std::string>)) {
-                if (!support::stack_growth_detail::has_room()) {
-                    support::with_stack([&] { write(value); });
+                // The room limit is read once per stack or segment (the
+                // per-value thread-local read was 18% of an object's
+                // serialization, probe 12-13).
+                if (stack_limit_ == 0U) {
+                    stack_limit_ = support::stack_growth_detail::room_limit();
+                }
+                if (!support::stack_growth_detail::has_room(stack_limit_)) {
+                    support::with_stack([&] { const StackLimitScope scope { stack_limit_ }; write(value); });
                     return;
                 }
             }
@@ -2890,6 +2915,8 @@ namespace codec_detail {
         std::array<char, 64 * 1024> buffer_ { };
         std::size_t buffered_ { };
         std::string failure_;
+        // The running stack's room limit (0: not read yet).
+        std::uintptr_t stack_limit_ { };
         bool runtime_path_projection_ { };
         bool runtime_operation_body_sharing_ { };
         bool runtime_process_layout_sharing_ { };
@@ -3034,8 +3061,14 @@ namespace codec_detail {
             // is nearly used up, so the nesting depth is bounded by memory.
             // An enumeration or string does not nest (deep dive F3).
             if constexpr (!(std::is_enum_v<Value> || std::same_as<Value, std::string>)) {
-                if (!support::stack_growth_detail::has_room()) {
-                    return support::with_stack([&] { return read_structured(value); });
+                if (stack_limit_ == 0U) {
+                    stack_limit_ = support::stack_growth_detail::room_limit();
+                }
+                if (!support::stack_growth_detail::has_room(stack_limit_)) {
+                    return support::with_stack([&] {
+                        const StackLimitScope scope { stack_limit_ };
+                        return read_structured(value);
+                    });
                 }
             }
             const bool result = [&]() {
@@ -3978,6 +4011,8 @@ namespace codec_detail {
         std::size_t buffer_position_ { };
         std::size_t buffer_size_ { };
         std::string failure_;
+        // The running stack's room limit (0: not read yet).
+        std::uintptr_t stack_limit_ { };
         DecodeBudget* budget_ { };
         bool runtime_operation_body_sharing_ { };
         bool runtime_process_layout_sharing_ { };

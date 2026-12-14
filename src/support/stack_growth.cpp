@@ -32,6 +32,14 @@ bool has_room() noexcept
     return here - current_bounds.low >= kStackRedZone;
 }
 
+std::uintptr_t room_limit() noexcept
+{
+    if (!current_bounds.known) {
+        discover_bounds();
+    }
+    return current_bounds.low + kStackRedZone;
+}
+
 #if defined(_WIN32)
 
 void discover_bounds() noexcept
