@@ -2567,6 +2567,12 @@ private:
         InstructionIndex instruction);
     [[nodiscard]] PackedLogic4 container_element(
         const Container& container, std::size_t ordinal) const;
+    /// Whether writing `element` to element `ordinal` of `container`
+    /// (write_container_element) would change nothing: for element storage,
+    /// its plane words against the arena's as the write stores them, with
+    /// no value built; else the elements compared.
+    [[nodiscard]] bool container_element_unchanged(const Container& container,
+        std::size_t ordinal, const PackedLogic4& element) const;
     [[nodiscard]] Word container_element_word(
         const Container& container, std::size_t ordinal) const;
     void write_container_element(Container& container, std::size_t ordinal,

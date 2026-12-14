@@ -7629,6 +7629,29 @@ PackedLogic4 Interpreter::Impl::StaticKernel::container_element(
             container.element_words });
 }
 
+bool Interpreter::Impl::StaticKernel::container_element_unchanged(
+    const Container& container, const std::size_t ordinal,
+    const PackedLogic4& element) const
+{
+    if (container.storage != StaticKernelContainerStorage::elements) {
+        return element == container_element(container, ordinal);
+    }
+    // write_container_element stores the value's plane words as they are
+    // (a Logic9 value's too), a missing word as zero.
+    const auto base = container.element_offset
+        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
+    const auto aval = element.aval_words();
+    const auto bval = element.bval_words();
+    for (std::uint32_t word = 0U; word < container.element_words; ++word) {
+        if (arena_[base + word] != (word < aval.size() ? aval[word] : 0U)
+            || arena_[base + container.element_words + word]
+                != (word < bval.size() ? bval[word] : 0U)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void Interpreter::Impl::observe_static_kernel_container(
     const ContainerObjectId object)
 {

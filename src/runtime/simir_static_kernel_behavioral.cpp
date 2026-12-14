@@ -8062,7 +8062,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     }
                     for (std::uint32_t ordinal = 0U; ordinal < to.count; ++ordinal) {
                         const auto& element = value.elements[ordinal];
-                        if (!(element == container_element(to, ordinal))) {
+                        if (!container_element_unchanged(to, ordinal, element)) {
                             write_container_element(to, ordinal, element,
                                 member_index, pc);
                         }
@@ -9089,14 +9089,12 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     fail(member_index, pc,
                         "static kernel container write needs a private array of its type");
                 }
-                const auto& from = containers_[source];
-                for (std::uint32_t ordinal = 0U; ordinal < target.count; ++ordinal) {
-                    auto value = container_element(from, ordinal);
-                    if (!(value == container_element(target, ordinal))) {
-                        write_container_element(target, ordinal, std::move(value),
-                            member_index, pc);
-                    }
-                }
+                // Arena storage copies its words (it has no readers to
+                // notify); a memory held as signals writes the changed
+                // elements (copy_container). No element is built for an
+                // arena array (each was, twice, per write-back).
+                copy_container(container_of_object_[container_object_of(member, op.object)],
+                    source, member_index, pc);
             }
         } else if constexpr (std::is_same_v<T, ReadSignal>) {
             // A sampled value (IEEE 1800-2023 16.5.1, 16.9.3) from the
