@@ -2421,6 +2421,7 @@ tests/fixtures/compliance/bf_uvvm_type_alias_literals.vhd
 tests/fixtures/compliance/bf_uvvm_type_alias_literals_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_type_alias_literals_same.vhd
 tests/fixtures/compliance/bf_uvvm_unconstrained_constant_attributes.vhd
+tests/fixtures/compliance/bf_uvvm_uniform_access_seeds.vhd
 tests/fixtures/compliance/bf_uvvm_unit_name_other_compile.vhd
 tests/fixtures/compliance/bf_uvvm_unit_name_other_compile_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd

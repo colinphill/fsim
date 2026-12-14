@@ -802,22 +802,45 @@ std::optional<bool> Lowerer::lower_hir_vhdl_math_real_uniform(
         })) {
         return std::nullopt;
     }
-    // SEED1, SEED2 : inout POSITIVE; X : out REAL.
+    // SEED1, SEED2 : inout POSITIVE; X : out REAL. A whole local variable
+    // named directly is used in its register; any other actual (an element
+    // or field of a variable, of an object an access value designates:
+    // UVVM's `node.seeds(0)`) is read here and written back after (IEEE
+    // 1076-2008 4.2.2.1 copy-in/copy-out), never through its root's
+    // register (the access value).
     std::array<RegisterId, 3U> targets { };
     std::array<std::size_t, 3U> widths { };
+    std::array<bool, 3U> copied_out { };
     for (std::size_t index { }; index < arguments.size(); ++index) {
-        const auto declaration = hir_target_declaration(
-            arguments[index].actual);
+        const auto actual = arguments[index].actual;
+        const auto declaration = hir_referenced_declaration(actual);
         const auto binding = declaration
             ? hir_runtime_binding(*declaration, hir_process_scope_, true)
             : std::nullopt;
-        if (!binding || !binding->local || binding->width == 0U
-            || binding->width > 64U
-            || (index == 2U && binding->width != 64U)) {
+        if (binding && binding->local && binding->width != 0U
+            && binding->width <= 64U
+            && (index != 2U || binding->width == 64U)) {
+            targets[index] = *binding->local;
+            widths[index] = binding->width;
+            continue;
+        }
+        const auto width = hir_expression_width(actual, hir_process_scope_);
+        if (!width || *width == 0U || *width > 64U
+            || (index == 2U && *width != 64U)) {
             return std::nullopt;
         }
-        targets[index] = *binding->local;
-        widths[index] = binding->width;
+        if (index == 2U) {
+            // X is mode out: its value is not read.
+            targets[index] = allocate_register(64U, frontend::ValueDomain::Bit2);
+        } else {
+            const auto value = lower_hir_expression(actual, *width);
+            if (!value) {
+                return std::nullopt;
+            }
+            targets[index] = *value;
+        }
+        widths[index] = *width;
+        copied_out[index] = true;
     }
     const auto constant = [&](const std::uint64_t value) {
         return load_constant(unsigned_value(value, 64U),
@@ -882,6 +905,21 @@ std::optional<bool> Lowerer::lower_hir_vhdl_math_real_uniform(
     process_.operations.emplace_back(SystemVerilogScalarBinary {
         runtime::SystemVerilogScalarBinaryOperator::Multiply, targets[2],
         real, scale, ScalarKind::Real, ScalarKind::Real, ScalarKind::Real });
+    for (std::size_t index { }; index < arguments.size(); ++index) {
+        if (!copied_out[index]) {
+            continue;
+        }
+        // A part of an object an access value designates is written
+        // through the access value (8.3); any other actual as an out
+        // actual is.
+        const auto designated = write_hir_vhdl_designated_part(
+            arguments[index].actual, targets[index]);
+        if (designated ? !*designated
+                       : !lower_hir_output_actual_write(
+                             arguments[index].actual, targets[index])) {
+            return false;
+        }
+    }
     return true;
 }
 
