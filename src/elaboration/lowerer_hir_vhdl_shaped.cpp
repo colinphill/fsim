@@ -2289,6 +2289,54 @@ Lowerer::lower_hir_vhdl_shaped_expression(
         emplace_hir_vhdl_shaped_slice(std::move(*operation));
         return std::optional { destination };
     }
+    // A slice of a row of an array of unconstrained arrays (`v(i)(7 downto
+    // 0)`, UVVM's `data_array(i)(7 downto 0)`, 8.4, 8.5) in a context of
+    // known length: the row read into a value of its own ranges, then
+    // sliced.
+    if (const auto sliced = expected_width != 0U
+                ? specialized_hir_unit_->find_expression(expression_id)
+                : std::nullopt;
+        sliced && sliced->vhdl != nullptr
+        && sliced->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+        && sliced->vhdl->operands.size() == 3U
+        && sliced->vhdl->range_direction
+            != semantic::vhdl::WrittenRangeDirection::none) {
+        if (auto row = hir_vhdl_shaped_row(sliced->vhdl->operands[0])) {
+            const auto bound = bind_hir_vhdl_shaped(*row->local, span());
+            if (!bound) {
+                return std::optional<RegisterId> { };
+            }
+            row->local = &bound->local;
+            auto read = lower_hir_vhdl_shaped_access(
+                *row, VhdlShapedOperation::element_read);
+            if (!read) {
+                return std::optional<RegisterId> { };
+            }
+            HirVhdlShapedLocal element;
+            element.profile = hir_vhdl_shaped_row_profile(
+                bound->local.profile);
+            element.container = allocate_container_register(
+                element.profile.type);
+            read->target = element.container;
+            process_.operations.emplace_back(std::move(*read));
+            HirVhdlShapedSlice slice { &element, sliced->vhdl->operands[1],
+                sliced->vhdl->operands[2],
+                sliced->vhdl->range_direction
+                    == semantic::vhdl::WrittenRangeDirection::downto,
+                std::nullopt };
+            auto operation = lower_hir_vhdl_shaped_slice(
+                slice, VhdlShapedOperation::slice_read);
+            if (!operation) {
+                return std::optional<RegisterId> { };
+            }
+            const auto destination = allocate_register(
+                expected_width, element.profile.element_domain);
+            operation->value = destination;
+            operation->width = static_cast<std::uint32_t>(expected_width);
+            emplace_hir_vhdl_shaped_slice(std::move(*operation));
+            return std::optional { destination };
+        }
+    }
     // A concatenation with a shaped operand in a context of known length.
     if (expected_width != 0U && hir_vhdl_shaped_name(expression_id) == nullptr
         && hir_vhdl_shaped_value_profile(expression_id)) {

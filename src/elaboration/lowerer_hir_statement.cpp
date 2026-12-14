@@ -23658,6 +23658,40 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         && !attribute->vhdl->operands.empty()
                     ? hir_vhdl_shaped_prefix(attribute->vhdl->operands.front())
                     : nullptr;
+                // `for j in x(i)'range` of a row of an array of unconstrained
+                // arrays (5.3.2.2, 8.4): the row is read once into a value
+                // of its own ranges, whose range the loop takes.
+                HirVhdlShapedLocal row_local;
+                if (local == nullptr && !environment_vector && attribute
+                    && attribute->vhdl != nullptr
+                    && attribute->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::call
+                    && hir_vhdl_range_attribute(*attribute->vhdl, true)
+                    && !attribute->vhdl->operands.empty()) {
+                    if (auto row = hir_vhdl_shaped_row(
+                            attribute->vhdl->operands.front())) {
+                        const auto row_bound
+                            = bind_hir_vhdl_shaped(*row->local, span);
+                        if (!row_bound) {
+                            restore_scope();
+                            return false;
+                        }
+                        row->local = &row_bound->local;
+                        auto read = lower_hir_vhdl_shaped_access(
+                            *row, VhdlShapedOperation::element_read);
+                        if (!read) {
+                            restore_scope();
+                            return false;
+                        }
+                        row_local.profile = hir_vhdl_shaped_row_profile(
+                            row_bound->local.profile);
+                        row_local.container = allocate_container_register(
+                            row_local.profile.type);
+                        read->target = row_local.container;
+                        process_.operations.emplace_back(std::move(*read));
+                        local = &row_local;
+                    }
+                }
                 const auto parameter = hir_local_registers_.find(
                     vhdl_loop_declaration->value());
                 std::optional<std::uint32_t> dimension;

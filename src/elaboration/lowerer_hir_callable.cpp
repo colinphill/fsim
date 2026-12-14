@@ -18718,19 +18718,22 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     // One index range, or (an input formal of an array of unconstrained
     // arrays: UVVM's `constant data_array : in t_slv_array`, 5.3.2.2) the
     // array's then its element's, each from the actual.
-    // Only a slice whose bounds are known only at run time takes this path:
-    // an actual of static shape keeps the formal's static per-call shape
-    // (a loop over `x(i)'range` in the body needs it).
+    // A slice whose bounds are known only at run time, or any input actual
+    // of a call whose shapes are passed at run time (a shared program,
+    // UVVM's BFM procedures), takes this path; an actual of static shape
+    // otherwise keeps the formal's static per-call shape.
     // An actual that is itself a run-time shaped object (an access value's
     // `p.all`, a shaped formal or local, UVVM avalon_st_vvc's
     // `data_array => v_data_array_ptr.all`) passes it in any mode.
     const bool nested = profile && profile->outer_rank == 1U
         && profile->constraints.size() == 2U
-        && ((direction == frontend::PortDirection::Input && slice
-                && [&] {
-                       const auto shape = hir_vhdl_shape(actual);
-                       return !shape || !shape->complete();
-                   }())
+        && ((direction == frontend::PortDirection::Input
+                && (runtime_shape
+                    // a shared program passes bounds at run time
+                    || (slice && [&] {
+                           const auto shape = hir_vhdl_shape(actual);
+                           return !shape || !shape->complete();
+                       }())))
             || hir_vhdl_shaped_name(actual) != nullptr);
     if (!profile || (!nested && profile->constraints.size() != 1U)
         || (!nested && profile->outer_rank != 0U)
