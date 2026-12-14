@@ -1098,7 +1098,7 @@ Interpreter::Impl::get_container_object(
     const RegisterId id)
 {
     return process_layout_detail::ProcessLayoutAccess::copy_at_or(
-        process.program().register_value_kinds(), id, ValueKind::logic4);
+        process.cold().program_register_value_kinds(), id, ValueKind::logic4);
 }
 
 [[nodiscard]] PackedLogic4 Interpreter::Impl::coerce_value_kind(

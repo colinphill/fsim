@@ -768,6 +768,17 @@ struct Interpreter::Impl : SchedulerBatchTask {
             return invoked_program != nullptr ? invoked_program->operations
                                               : program().operations();
         }
+        // The register value kinds program() names, the same way: the
+        // interpreter reads them once per operation, and building the view
+        // of an invoked subprogram each time was ~10% of a mixed
+        // elaboration's time (constants interpreted at elaboration, R9).
+        [[nodiscard]] const CopyOnWriteVector<ValueKind>&
+        program_register_value_kinds() const
+        {
+            return invoked_program != nullptr
+                ? invoked_program->register_value_kinds
+                : program().register_value_kinds();
+        }
         [[nodiscard]] const Process& public_program() const;
     };
 

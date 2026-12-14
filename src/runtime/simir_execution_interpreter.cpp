@@ -568,7 +568,10 @@ void Interpreter::Impl::execute(ProcessId id)
     }
     note_interpreted_execute(id);
     while (!process.halted) {
-        if (process.pc >= process.program().operations().size()) {
+        // The operations, read without building a program view (an
+        // invoked subprogram's view is built per call of program()).
+        const auto& operations = process.cold().program_operations();
+        if (process.pc >= operations.size()) {
             fail(process, "program counter is outside the operation stream");
         }
 
@@ -579,8 +582,7 @@ void Interpreter::Impl::execute(ProcessId id)
         if (process_profile_enabled) {
             ++process.cold().profile_interpreter_operations;
         }
-        const auto& operation
-            = std::as_const(process.program().operations())[instruction];
+        const auto& operation = operations[instruction];
         const bool boundary = interpret_operation(process, instruction, operation);
         if (boundary && !continue_after_boundary(process, operation, instruction)) {
             return;
