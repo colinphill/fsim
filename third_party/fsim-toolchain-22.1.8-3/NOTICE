@@ -1,12 +1,12 @@
-fsim toolchain 22.1.8-1 (LLVM 22.1.8, x86-64 Windows, UCRT)
+fsim toolchain 22.1.8-3 (LLVM 22.1.8, x86-64 Windows, UCRT)
 
 fsim is built for Windows with this toolchain, and fsim's Windows binary
 archives install its redistributable archive,
-fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip, unmodified beside fsim, so
+fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip, unmodified beside fsim, so
 plug-ins can be compiled with the same compiler and C++ runtime and debugged.
 
 The toolchain is built from https://github.com/colinphill/fsim-toolchain
-(tag fsim-22.1.8-1), a fork of LLVM-MinGW 20260616 by Martin Storsjo that
+(tag fsim-22.1.8-3), a fork of LLVM-MinGW 20260616 by Martin Storsjo that
 targets only x86_64-w64-mingw32 and omits Python, clang-tools-extra and
 lldb-mi. It contains:
 
@@ -34,4 +34,4 @@ LLVM Project source: https://github.com/llvm/llvm-project
 mingw-w64: https://www.mingw-w64.org/
 LLVM-MinGW: https://github.com/mstorsjo/llvm-mingw
 fsim toolchain release:
-https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-1
+https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-3

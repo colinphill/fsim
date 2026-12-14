@@ -2,7 +2,7 @@
 
 include_guard(GLOBAL)
 
-set(FSIM_WINDOWS_TOOLCHAIN "fsim-toolchain-22.1.8-1")
+set(FSIM_WINDOWS_TOOLCHAIN "fsim-toolchain-22.1.8-3")
 
 # Return the value of KEY=value from the toolchain provenance record.
 function(fsim_windows_toolchain_record source_dir key output)

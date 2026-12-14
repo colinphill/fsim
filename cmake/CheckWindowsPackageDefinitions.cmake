@@ -57,9 +57,9 @@ foreach(FSIM_TARGET_FILE IN LISTS FSIM_TARGET_FILES)
      OR NOT FSIM_VALUE_configurations STREQUAL "Debug,Release"
      OR NOT FSIM_VALUE_archive_format STREQUAL "zip"
      OR NOT FSIM_VALUE_toolchain_archive_url STREQUAL
-        "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64.zip"
+        "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64.zip"
      OR NOT FSIM_VALUE_toolchain_archive_sha256 STREQUAL
-        "f774dabc63f47a3cf0ed2e042a32666402249d932315f2e8a8de851a39555133"
+        "df10045223ea8b43eeaca86213ab76abaffb17a0fa2ee67ad5bbf0d9dacaf8f8"
      OR NOT FSIM_VALUE_job_timeout_minutes STREQUAL "120"
      OR NOT FSIM_VALUE_hosted_workers STREQUAL "2"
      OR NOT FSIM_VALUE_warning_log_owner STREQUAL
@@ -75,7 +75,7 @@ foreach(FSIM_TARGET_FILE IN LISTS FSIM_TARGET_FILES)
   if(FSIM_VALUE_llvm_mode STREQUAL "ON")
     if(NOT FSIM_VALUE_llvm_version STREQUAL "22.1.8"
        OR NOT FSIM_VALUE_llvm_package STREQUAL
-          "fsim-toolchain-22.1.8-1-ucrt-x86_64-llvm-dev")
+          "fsim-toolchain-22.1.8-3-ucrt-x86_64-llvm-dev")
       message(FATAL_ERROR "Windows LLVM-enabled package identity drifted")
     endif()
   elseif(NOT FSIM_VALUE_llvm_mode STREQUAL "OFF"
@@ -92,7 +92,7 @@ endforeach()
 
 list(SORT FSIM_TARGET_IDS)
 if(NOT FSIM_TARGET_IDS STREQUAL
-   "windows-x86_64-fsim-toolchain-22.1.8-1-llvm22;windows-x86_64-fsim-toolchain-22.1.8-1-no-llvm")
+   "windows-x86_64-fsim-toolchain-22.1.8-3-llvm22;windows-x86_64-fsim-toolchain-22.1.8-3-no-llvm")
   message(FATAL_ERROR "Windows package target set drifted: ${FSIM_TARGET_IDS}")
 endif()
 
@@ -111,14 +111,14 @@ file(READ "${FSIM_ROOT}" FSIM_ROOT_CONTENTS)
 
 foreach(FSIM_WORKFLOW_POLICY IN ITEMS
     "windows-llvm-mingw:"
-    "fsim-toolchain-22.1.8-1-ucrt-x86_64.zip"
-    "f774dabc63f47a3cf0ed2e042a32666402249d932315f2e8a8de851a39555133"
-    "fsim-toolchain-22.1.8-1-ucrt-x86_64-llvm-dev.zip"
-    "7c18e6f6969784d9006d9e486cd667a6790fe2031967d481de790849c163d6dc"
-    "fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip"
-    "f90acc819f8174ff734e4a4f746756eeec07d607436baa9813d3f81c8efc6744"
+    "fsim-toolchain-22.1.8-3-ucrt-x86_64.zip"
+    "df10045223ea8b43eeaca86213ab76abaffb17a0fa2ee67ad5bbf0d9dacaf8f8"
+    "fsim-toolchain-22.1.8-3-ucrt-x86_64-llvm-dev.zip"
+    "6fe588f61971713c5a80140f7cc6ffb3f8d0a7111c21359182e326d69c885532"
+    "fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip"
+    "75e244460810630b8cd4475692271c08b9e0dd96704eba9acd8be7643213c962"
     "-DFSIM_WINDOWS_TOOLCHAIN_REDIST=\$env:FSIM_WINDOWS_TOOLCHAIN_REDIST"
-    "-DLLVM_DIR=\$env:LLVM_MINGW_ROOT/lib/cmake/llvm"
+    "-DLLVM_DIR=\$env:LLVM_MINGW_ROOT/llvm-static/lib/cmake/llvm"
     "configuration: Debug"
     "configuration: Release"
     "llvm_mode: 'ON'"
@@ -195,7 +195,7 @@ endif()
 
 message(STATUS
   "Windows package definitions: 2 LLVM-MinGW 20260616 UCRT targets built "
-  "with fsim toolchain 22.1.8-1; all 2 "
+  "with fsim toolchain 22.1.8-3; all 2 "
   "hosted timeouts are 120 minutes; two retained Windows lane artifacts and "
   "one Release binary archive, /bigobj and warning-clean test assertion "
   "policy are statically owned; every real Windows result is deferred to "

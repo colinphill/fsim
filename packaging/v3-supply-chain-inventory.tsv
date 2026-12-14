@@ -19,10 +19,10 @@ V3SUP-MIMALLOC-NOTICE	notice	third_party/mimalloc-3.5.3/NOTICE	ENGINE-V4-D6
 V3SUP-MIMALLOC-SBOM	sbom	third_party/mimalloc-3.5.3/mimalloc-3.5.3.spdx.json	ENGINE-V4-D6
 V3SUP-MIMALLOC-PROVENANCE	provenance	third_party/mimalloc-3.5.3/SOURCE_MANIFEST.txt	ENGINE-V4-D6
 V3SUP-MIMALLOC-SOURCE	provenance	third_party/mimalloc-3.5.3/mimalloc-3.5.3.tar.gz	ENGINE-V4-D6
-V3SUP-WINDOWS-TOOLCHAIN-LICENSE	license	third_party/fsim-toolchain-22.1.8-1/LICENSE	WINDOWS-TOOLCHAIN
-V3SUP-WINDOWS-TOOLCHAIN-NOTICE	notice	third_party/fsim-toolchain-22.1.8-1/NOTICE	WINDOWS-TOOLCHAIN
-V3SUP-WINDOWS-TOOLCHAIN-SBOM	sbom	third_party/fsim-toolchain-22.1.8-1/fsim-toolchain-22.1.8-1.spdx.json	WINDOWS-TOOLCHAIN
-V3SUP-WINDOWS-TOOLCHAIN-PROVENANCE	provenance	third_party/fsim-toolchain-22.1.8-1/SOURCE_MANIFEST.txt	WINDOWS-TOOLCHAIN
+V3SUP-WINDOWS-TOOLCHAIN-LICENSE	license	third_party/fsim-toolchain-22.1.8-3/LICENSE	WINDOWS-TOOLCHAIN
+V3SUP-WINDOWS-TOOLCHAIN-NOTICE	notice	third_party/fsim-toolchain-22.1.8-3/NOTICE	WINDOWS-TOOLCHAIN
+V3SUP-WINDOWS-TOOLCHAIN-SBOM	sbom	third_party/fsim-toolchain-22.1.8-3/fsim-toolchain-22.1.8-3.spdx.json	WINDOWS-TOOLCHAIN
+V3SUP-WINDOWS-TOOLCHAIN-PROVENANCE	provenance	third_party/fsim-toolchain-22.1.8-3/SOURCE_MANIFEST.txt	WINDOWS-TOOLCHAIN
 V3SUP-TCL-PATCHES	provenance	third_party/tcl-9.0.4/PATCHES.txt	WINDOWS-LONG-PATHS
 V3SUP-UVM12-LICENSE	license	third_party/uvm-1.2/kit/LICENSE.txt	B188-C17
 V3SUP-UVM12-NOTICE	notice	third_party/uvm-1.2/kit/NOTICE.txt	B188-C17

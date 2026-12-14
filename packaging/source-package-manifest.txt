@@ -6281,11 +6281,11 @@ tests/systemc/test_cxx_compiler.in
 tests/systemc/throwing_plugin.cpp
 tests/systemc/tlm1_backend_test.cpp
 tests/systemc/tlm2_backend_test.cpp
-third_party/fsim-toolchain-22.1.8-1/LICENSE
-third_party/fsim-toolchain-22.1.8-1/NOTICE
-third_party/fsim-toolchain-22.1.8-1/README.md
-third_party/fsim-toolchain-22.1.8-1/SOURCE_MANIFEST.txt
-third_party/fsim-toolchain-22.1.8-1/fsim-toolchain-22.1.8-1.spdx.json
+third_party/fsim-toolchain-22.1.8-3/LICENSE
+third_party/fsim-toolchain-22.1.8-3/NOTICE
+third_party/fsim-toolchain-22.1.8-3/README.md
+third_party/fsim-toolchain-22.1.8-3/SOURCE_MANIFEST.txt
+third_party/fsim-toolchain-22.1.8-3/fsim-toolchain-22.1.8-3.spdx.json
 third_party/ieee-1076-2019/AUTHORS.md
 third_party/ieee-1076-2019/LICENSE
 third_party/ieee-1076-2019/README.md

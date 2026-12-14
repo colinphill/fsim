@@ -18,6 +18,12 @@ build from its own objects, so it matches that platform and configuration.
 
 usage: fsim_export_list.py --nm NM --objects export-lists/objects.tsv
            --library fsim_runtime --format elf|def --output FILE
+       fsim_export_list.py --nm NM --own-objects OBJECT... --format elf|def
+           --output FILE
+
+--own-objects lists every global symbol the given objects define (functions
+and data): the build tree's library exports all of its own code, and none of
+the static archives linked into it (CMake OWN_EXPORTS; TC1).
 """
 
 import argparse
@@ -79,12 +85,21 @@ def write_if_changed(path, text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--nm", required=True)
-    parser.add_argument("--objects", required=True)
-    parser.add_argument("--library", required=True)
+    parser.add_argument("--objects")
+    parser.add_argument("--library")
+    parser.add_argument("--own-objects", nargs="+")
     parser.add_argument("--format", choices=["elf", "def"], required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
+    if args.own_objects:
+        defined = global_symbols(args.nm, args.own_objects, undefined=False)
+        write_exports(args.output, args.format, [
+            (name, is_data(kind)) for name, kind in sorted(defined.items())
+            if is_data(kind) or is_function(kind)])
+        return
+    if not args.objects or not args.library:
+        parser.error("--objects and --library are required without --own-objects")
     targets = read_objects(args.objects)
     if args.library not in targets or not targets[args.library][1]:
         sys.exit(f"{args.library}: no objects in {args.objects}")
@@ -108,13 +123,19 @@ def main():
             exported.append((name, is_data(kind)))
         elif is_function(kind) and name in called:
             exported.append((name, False))
-    if args.format == "elf":
+    write_exports(args.output, args.format, exported)
+
+
+def write_exports(path, export_format, exported):
+    """A version script (elf) or module-definition file (def) exporting
+    `exported`, a list of (name, is_data)."""
+    if export_format == "elf":
         text = ("{\n  global:\n" + "".join(f"    {name};\n" for name, _ in exported)
                 + "  local: *;\n};\n")
     else:
         text = "EXPORTS\n" + "".join(
             f"  {name}{' DATA' if data else ''}\n" for name, data in exported)
-    write_if_changed(args.output, text)
+    write_if_changed(path, text)
 
 
 if __name__ == "__main__":

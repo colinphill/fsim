@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Install the pinned fsim toolchain (an x86-64 UCRT build of LLVM-MinGW):
-# the build toolchain with its LLVM development overlay extracted over it, and
-# the redistributable archive that fsim's binary archives bundle. Every
-# archive is checked against its SHA-256 before use.
+# the build toolchain with its LLVM development overlay extracted over it, the
+# static LLVM component package (NAME/llvm-static, fsim's code generator links
+# it: TC1/Q-C2-8) when given, and the redistributable archive that fsim's
+# binary archives bundle. Every archive is checked against its SHA-256 before
+# use.
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
@@ -33,6 +35,12 @@ param(
   [Parameter(Mandatory)]
   [ValidatePattern("^[0-9a-fA-F]{64}$")]
   [string]$DevSha256,
+
+  [ValidatePattern("^(https://.*)?$")]
+  [string]$StaticArchiveUrl = "",
+
+  [ValidatePattern("^([0-9a-fA-F]{64})?$")]
+  [string]$StaticSha256 = "",
 
   [Parameter(Mandatory)]
   [ValidatePattern("^https://")]
@@ -104,6 +112,7 @@ function Read-Manifest([string]$Path) {
 
 $buildArchive = Join-Path $env:RUNNER_TEMP "$rootName-$([Guid]::NewGuid().ToString('N')).zip"
 $devArchive = Join-Path $env:RUNNER_TEMP "$rootName-llvm-dev-$([Guid]::NewGuid().ToString('N')).zip"
+$staticArchive = Join-Path $env:RUNNER_TEMP "$rootName-llvm-static-$([Guid]::NewGuid().ToString('N')).zip"
 $redistArchive = Join-Path $DestinationDirectory "$rootName-redist.zip"
 try {
   Get-VerifiedArchive $ArchiveUrl $Sha256 $buildArchive
@@ -111,9 +120,18 @@ try {
   Write-Host "Extracting verified toolchain and LLVM development overlay"
   & 7z.exe x $buildArchive "-o$DestinationDirectory" -y
   & 7z.exe x $devArchive "-o$DestinationDirectory" -y
+  if ($StaticArchiveUrl -ne "") {
+    if ($StaticSha256 -eq "") {
+      throw "the static LLVM archive needs its SHA-256"
+    }
+    Get-VerifiedArchive $StaticArchiveUrl $StaticSha256 $staticArchive
+    Write-Host "Extracting verified static LLVM component package"
+    & 7z.exe x $staticArchive "-o$DestinationDirectory" -y
+  }
 } finally {
   Remove-Item -LiteralPath $buildArchive -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $devArchive -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $staticArchive -Force -ErrorAction SilentlyContinue
 }
 Get-VerifiedArchive $RedistArchiveUrl $RedistSha256 $redistArchive
 
@@ -147,6 +165,18 @@ if ($build["name"] -ne $rootName -or $build["variant"] -ne "build" `
 }
 if ($dev["variant"] -ne "llvm-dev" -or $dev["fork_commit"] -ne $build["fork_commit"]) {
   throw "the LLVM development overlay comes from a different toolchain build"
+}
+if ($StaticArchiveUrl -ne "") {
+  foreach ($relativePath in @("llvm-static/lib/cmake/llvm/LLVMConfig.cmake",
+      "share/fsim-toolchain/llvm-static.txt")) {
+    if (-not (Test-Path -PathType Leaf (Join-Path $toolchainRoot $relativePath))) {
+      throw "the static LLVM package is missing $relativePath"
+    }
+  }
+  $static = Read-Manifest (Join-Path $toolchainRoot "share/fsim-toolchain/llvm-static.txt")
+  if ($static["variant"] -ne "llvm-static" -or $static["fork_commit"] -ne $build["fork_commit"]) {
+    throw "the static LLVM package comes from a different toolchain build"
+  }
 }
 
 $clang = Join-Path $toolchainRoot "bin/clang.exe"

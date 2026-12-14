@@ -23,7 +23,7 @@ third_party/scv-2.0.1/** -text whitespace=-trailing-space
 
 # The fsim toolchain license is the release archive's LICENSE.TXT, byte for
 # byte, including its trailing blank line.
-third_party/fsim-toolchain-22.1.8-1/LICENSE -text whitespace=-blank-at-eof
+third_party/fsim-toolchain-22.1.8-3/LICENSE -text whitespace=-blank-at-eof
 
 # The governed Tcl patch set carries pinned byte digests, and its patches
 # reproduce upstream context lines exactly.

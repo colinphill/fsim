@@ -141,19 +141,21 @@ jobs:
             "llvm_mode=${{ matrix.llvm_mode }}"
           ) | Set-Content -LiteralPath $logPath -Encoding utf8
 
-      - name: Install and validate the fsim toolchain 22.1.8-1
+      - name: Install and validate the fsim toolchain 22.1.8-3
         shell: pwsh
         run: |
           & ./.github/scripts/install-windows-llvm-mingw.ps1 `
             -Release "20260616" `
-            -Toolchain "fsim-toolchain-22.1.8-1" `
+            -Toolchain "fsim-toolchain-22.1.8-3" `
             -Version "22.1.8" `
-            -ArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64.zip" `
-            -Sha256 "f774dabc63f47a3cf0ed2e042a32666402249d932315f2e8a8de851a39555133" `
-            -DevArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-llvm-dev.zip" `
-            -DevSha256 "7c18e6f6969784d9006d9e486cd667a6790fe2031967d481de790849c163d6dc" `
-            -RedistArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip" `
-            -RedistSha256 "f90acc819f8174ff734e4a4f746756eeec07d607436baa9813d3f81c8efc6744" `
+            -ArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64.zip" `
+            -Sha256 "df10045223ea8b43eeaca86213ab76abaffb17a0fa2ee67ad5bbf0d9dacaf8f8" `
+            -DevArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-llvm-dev.zip" `
+            -DevSha256 "6fe588f61971713c5a80140f7cc6ffb3f8d0a7111c21359182e326d69c885532" `
+            -StaticArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-llvm-static.zip" `
+            -StaticSha256 "7dbc9be794cc001824bf398b86709f13790a005ec05cf71c5aacd2682f2fa1d0" `
+            -RedistArchiveUrl "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip" `
+            -RedistSha256 "75e244460810630b8cd4475692271c08b9e0dd96704eba9acd8be7643213c962" `
             2>&1 | Tee-Object -FilePath "${{ matrix.retained_log }}" -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -177,9 +179,9 @@ jobs:
             "-DFSIM_WINDOWS_TOOLCHAIN_REDIST=$env:FSIM_WINDOWS_TOOLCHAIN_REDIST"
           )
           if ("${{ matrix.llvm_mode }}" -eq "ON") {
-            # The toolchain's LLVM development overlay describes the exact
-            # libLLVM-22.dll the toolchain ships.
-            $arguments += "-DLLVM_DIR=$env:LLVM_MINGW_ROOT/lib/cmake/llvm"
+            # The toolchain's static LLVM component package (TC1, Q-C2-8):
+            # fsim's code generator links the components it uses, as on Linux.
+            $arguments += "-DLLVM_DIR=$env:LLVM_MINGW_ROOT/llvm-static/lib/cmake/llvm"
           }
           & cmake @arguments 2>&1 `
             | Tee-Object -FilePath "${{ matrix.retained_log }}" -Append
@@ -229,7 +231,7 @@ jobs:
             "-DFSIM_WORK_DIR=${{ matrix.build_dir }}/release-package",
             "-DFSIM_CONFIG=Release",
             "-DFSIM_PLATFORM=Windows-x86_64",
-            "-DFSIM_COMPILER=fsim-toolchain-22.1.8-1",
+            "-DFSIM_COMPILER=fsim-toolchain-22.1.8-3",
             "-DFSIM_BINARY_ONLY=ON",
             "-DFSIM_BINARY_PACKAGE_NAME=${{ matrix.binary_package }}",
             "-DFSIM_BINARY_ARCHIVE_OUTPUT=$env:GITHUB_WORKSPACE/${{ matrix.binary_archive }}",
@@ -258,7 +260,7 @@ jobs:
             "-DFSIM_ARCHIVE_AUDIT_WORK_DIR=${{ matrix.build_dir }}/v3-install-audit",
             "-DFSIM_ARCHIVE_AUDIT_REQUIRED_CTESTS=$env:GITHUB_WORKSPACE/tests/feature_matrix/v3_current_required_ctests.txt",
             "-DFSIM_ARCHIVE_AUDIT_REQUIRED_ENTRIES=$env:GITHUB_WORKSPACE/tests/feature_matrix/v3_installed_archive_required.txt",
-            "-DFSIM_ARCHIVE_AUDIT_TOOLCHAIN=fsim-toolchain-22.1.8-1-LLVM-${{ matrix.llvm_mode }}",
+            "-DFSIM_ARCHIVE_AUDIT_TOOLCHAIN=fsim-toolchain-22.1.8-3-LLVM-${{ matrix.llvm_mode }}",
             "-DFSIM_ARCHIVE_AUDIT_EXECUTABLE_SUFFIX=.exe",
             "-P", "cmake/CheckV3InstalledArchive.cmake"
           )

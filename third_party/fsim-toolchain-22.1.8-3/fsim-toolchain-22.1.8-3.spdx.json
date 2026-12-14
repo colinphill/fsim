@@ -2,8 +2,8 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "fsim-toolchain-22.1.8-1",
-  "documentNamespace": "https://fsim.dev/spdx/fsim-toolchain-22.1.8-1/f90acc819f8174ff734e4a4f746756eeec07d607436baa9813d3f81c8efc6744",
+  "name": "fsim-toolchain-22.1.8-3",
+  "documentNamespace": "https://fsim.dev/spdx/fsim-toolchain-22.1.8-3/75e244460810630b8cd4475692271c08b9e0dd96704eba9acd8be7643213c962",
   "creationInfo": {
     "created": "2026-10-02T00:00:00Z",
     "creators": [
@@ -13,15 +13,15 @@
   "packages": [
     {
       "name": "fsim-toolchain",
-      "SPDXID": "SPDXRef-Package-fsim-toolchain-22.1.8-1",
-      "versionInfo": "22.1.8-1",
+      "SPDXID": "SPDXRef-Package-fsim-toolchain-22.1.8-3",
+      "versionInfo": "22.1.8-3",
       "supplier": "Person: Colin Hill",
-      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip",
+      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip",
       "filesAnalyzed": false,
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "f90acc819f8174ff734e4a4f746756eeec07d607436baa9813d3f81c8efc6744"
+          "checksumValue": "75e244460810630b8cd4475692271c08b9e0dd96704eba9acd8be7643213c962"
         }
       ],
       "sourceInfo": "Redistributable x86-64 UCRT toolchain built from LLVM-MinGW 20260616 with LLVM 22.1.8 and mingw-w64 c28e9555bb8800c53449f42a465ad9a5676fce88",
@@ -32,7 +32,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-1"
+          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-3"
         }
       ]
     },
@@ -41,15 +41,15 @@
       "SPDXID": "SPDXRef-Package-libLLVM-22-dll",
       "versionInfo": "22.1.8",
       "supplier": "Organization: LLVM Project",
-      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip",
+      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip",
       "filesAnalyzed": false,
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "bdacdf40f451209dbaeff8b01a1722eae16c8f11310bdd3af497ad8a0ce2220f"
+          "checksumValue": "be5418a66184c225f7667d4ec4868c0020ade29f190b63efe9b0051e90141caa"
         }
       ],
-      "sourceInfo": "bin/libLLVM-22.dll from the fsim toolchain 22.1.8-1 archives",
+      "sourceInfo": "bin/libLLVM-22.dll from the fsim toolchain 22.1.8-3 archives",
       "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
       "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
       "copyrightText": "NOASSERTION",
@@ -57,7 +57,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-1#bin/libLLVM-22.dll"
+          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-3#bin/libLLVM-22.dll"
         }
       ]
     },
@@ -66,15 +66,15 @@
       "SPDXID": "SPDXRef-Package-libcxx-dll",
       "versionInfo": "22.1.8",
       "supplier": "Organization: LLVM Project",
-      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip",
+      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip",
       "filesAnalyzed": false,
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "149ec36c1e1a987898b3f92223488cf15b2962af8130a870ece08d771df6996c"
+          "checksumValue": "2648c5a4c66ed53efa667d4847d2f67e1a6d5d1af32e2fcfede17eab6a2af8b5"
         }
       ],
-      "sourceInfo": "bin/libc++.dll from the fsim toolchain 22.1.8-1 archives",
+      "sourceInfo": "bin/libc++.dll from the fsim toolchain 22.1.8-3 archives",
       "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
       "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
       "copyrightText": "NOASSERTION",
@@ -82,7 +82,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-1#bin/libc++.dll"
+          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-3#bin/libc++.dll"
         }
       ]
     },
@@ -91,15 +91,15 @@
       "SPDXID": "SPDXRef-Package-libunwind-dll",
       "versionInfo": "22.1.8",
       "supplier": "Organization: LLVM Project",
-      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-1/fsim-toolchain-22.1.8-1-ucrt-x86_64-redist.zip",
+      "downloadLocation": "https://github.com/colinphill/fsim-toolchain/releases/download/fsim-22.1.8-3/fsim-toolchain-22.1.8-3-ucrt-x86_64-redist.zip",
       "filesAnalyzed": false,
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "4efdead311ec342aa9e43b033ec667cd38c3f2e02ad4875b2c1df1eb77b71613"
+          "checksumValue": "298dea5947710063527cb816d3dcc2032a65c9766e3cc715b1369c1c58e6450a"
         }
       ],
-      "sourceInfo": "bin/libunwind.dll from the fsim toolchain 22.1.8-1 archives",
+      "sourceInfo": "bin/libunwind.dll from the fsim toolchain 22.1.8-3 archives",
       "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
       "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
       "copyrightText": "NOASSERTION",
@@ -107,7 +107,7 @@
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-1#bin/libunwind.dll"
+          "referenceLocator": "pkg:github/colinphill/fsim-toolchain@fsim-22.1.8-3#bin/libunwind.dll"
         }
       ]
     }
@@ -116,20 +116,20 @@
     {
       "spdxElementId": "SPDXRef-DOCUMENT",
       "relationshipType": "DESCRIBES",
-      "relatedSpdxElement": "SPDXRef-Package-fsim-toolchain-22.1.8-1"
+      "relatedSpdxElement": "SPDXRef-Package-fsim-toolchain-22.1.8-3"
     },
     {
-      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-1",
+      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-3",
       "relationshipType": "CONTAINS",
       "relatedSpdxElement": "SPDXRef-Package-libLLVM-22-dll"
     },
     {
-      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-1",
+      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-3",
       "relationshipType": "CONTAINS",
       "relatedSpdxElement": "SPDXRef-Package-libcxx-dll"
     },
     {
-      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-1",
+      "spdxElementId": "SPDXRef-Package-fsim-toolchain-22.1.8-3",
       "relationshipType": "CONTAINS",
       "relatedSpdxElement": "SPDXRef-Package-libunwind-dll"
     }

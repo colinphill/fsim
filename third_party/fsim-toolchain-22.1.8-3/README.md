@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# fsim toolchain 22.1.8-1
+# fsim toolchain 22.1.8-3
 
 This directory records the Windows toolchain fsim is built with and bundles.
 It holds no binaries. The toolchain is the
-[fsim-22.1.8-1 release](https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-1)
+[fsim-22.1.8-3 release](https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-3)
 of [fsim-toolchain](https://github.com/colinphill/fsim-toolchain), a fork of
 LLVM-MinGW 20260616 that targets only x86-64 Windows with the UCRT: clang,
 lld and LLDB for LLVM 22.1.8, built with RTTI and with only the X86 backend.
@@ -21,7 +21,7 @@ with their URL, size and SHA-256:
 
 `SOURCE_MANIFEST.txt` also records the fork commit, the SHA-256 and size of the
 runtime DLLs fsim imports, and the digests of `LICENSE` and `NOTICE`.
-`fsim-toolchain-22.1.8-1.spdx.json` records the redistributable archive and
+`fsim-toolchain-22.1.8-3.spdx.json` records the redistributable archive and
 those DLLs for the SBOM. `LICENSE` is the archive's `LICENSE.TXT`, byte for
 byte.
 
@@ -38,4 +38,4 @@ byte.
   fails if one differs from its recorded SHA-256.
 
 Either way, these provenance files are installed into
-`share/doc/fsim/third-party/fsim-toolchain-22.1.8-1`.
+`share/doc/fsim/third-party/fsim-toolchain-22.1.8-3`.

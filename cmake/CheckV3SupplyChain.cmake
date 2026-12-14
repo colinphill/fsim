@@ -53,7 +53,7 @@ foreach(sbom IN ITEMS
     third_party/scv-2.0.1/scv-2.0.1.spdx.json
     third_party/sqlite-3.53.4/sqlite-3.53.4.spdx.json
     third_party/mimalloc-3.5.3/mimalloc-3.5.3.spdx.json
-    third_party/fsim-toolchain-22.1.8-1/fsim-toolchain-22.1.8-1.spdx.json)
+    third_party/fsim-toolchain-22.1.8-3/fsim-toolchain-22.1.8-3.spdx.json)
   set(expected_license "Apache-2.0")
   # The first package is the whole component; the rest are its parts.
   set(expected_first_license "")
@@ -208,7 +208,7 @@ string(REPLACE "toolchain_archive_sha256=" "" toolchain_archive
 file(STRINGS "${toolchain_root}/SOURCE_MANIFEST.txt" toolchain_manifest)
 foreach(record IN ITEMS
     "schema=fsim-toolchain-v1" "name=fsim-toolchain"
-    "tag=fsim-22.1.8-1" "upstream=llvm-mingw 20260616"
+    "tag=fsim-22.1.8-3" "upstream=llvm-mingw 20260616"
     "build_archive_sha256=${toolchain_archive}"
     "license=Apache-2.0 WITH LLVM-exception AND ZPL-2.1 AND MIT AND ISC")
   if(NOT record IN_LIST toolchain_manifest)

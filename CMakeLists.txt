@@ -460,8 +460,13 @@ set(FSIM_SUBSYSTEM_LIBRARY_TYPE SHARED)
 # process that loads a library reads its export names, and most of a
 # library's functions are called only inside it. The build tree's library
 # exports every symbol, for tests.
+# OWN_EXPORTS: the build tree's library exports every global symbol its own
+# objects define, from a list made at link time (scripts/fsim_export_list.py
+# --own-objects), instead of every symbol it links: static archives linked
+# into it (LLVM components, TC1) stay its own on every platform (Windows:
+# --export-all-symbols would export them all, past the 65,535 PE limit).
 function(fsim_configure_subsystem_library target)
-  cmake_parse_arguments(PARSE_ARGV 1 FSIM_LIBRARY "EXPORT_LIST" "" "")
+  cmake_parse_arguments(PARSE_ARGV 1 FSIM_LIBRARY "EXPORT_LIST;OWN_EXPORTS" "" "")
   fsim_configure_library(${target})
   if(NOT FSIM_SUBSYSTEM_LIBRARY_TYPE STREQUAL "SHARED")
     return()
@@ -473,9 +478,36 @@ function(fsim_configure_subsystem_library target)
   # Clang keeps hidden symbols out of MinGW's automatic export, so the
   # visibility is default on every platform.
   set_target_properties(${target} PROPERTIES CXX_VISIBILITY_PRESET default)
+  if(FSIM_LIBRARY_OWN_EXPORTS)
+    if(WIN32)
+      set(own "${PROJECT_BINARY_DIR}/export-lists/${target}-own.def")
+      set(format def)
+    else()
+      set(own "${PROJECT_BINARY_DIR}/export-lists/${target}-own.map")
+      set(format elf)
+    endif()
+    add_custom_command(
+      TARGET ${target}
+      PRE_LINK
+      COMMAND "${FSIM_PYTHON_EXECUTABLE}" -I
+        "${PROJECT_SOURCE_DIR}/scripts/fsim_export_list.py"
+        --nm "${CMAKE_NM}" --format ${format} --output "${own}"
+        --own-objects $<TARGET_OBJECTS:${target}>
+      COMMENT "Listing the exports of ${target}'s own objects"
+      VERBATIM
+      COMMAND_EXPAND_LISTS
+    )
+    if(WIN32)
+      target_link_options(${target} PRIVATE "${own}")
+    else()
+      target_link_options(${target} PRIVATE "LINKER:--version-script=${own}")
+    endif()
+  endif()
   if(WIN32)
-    # Inline functions stay hidden: each DLL keeps its own copy regardless.
-    target_link_options(${target} PRIVATE "LINKER:--export-all-symbols")
+    if(NOT FSIM_LIBRARY_OWN_EXPORTS)
+      # Inline functions stay hidden: each DLL keeps its own copy regardless.
+      target_link_options(${target} PRIVATE "LINKER:--export-all-symbols")
+    endif()
   else()
     # Inline functions are shared too, so their static locals are unique.
     # Calls inside a library stay direct, and an unresolved symbol fails the
@@ -1450,7 +1482,7 @@ if(FSIM_WITH_LLVM)
       src/compiler/static_kernel_codegen.cpp
   )
   add_library(fsim::compiler ALIAS fsim_compiler)
-  fsim_configure_subsystem_library(fsim_compiler EXPORT_LIST)
+  fsim_configure_subsystem_library(fsim_compiler EXPORT_LIST OWN_EXPORTS)
   # The LLVM layer was once fsim_llvm (the per-process JIT, since removed);
   # consumers may keep that name. It now carries the v4 kernel code generator.
   add_library(fsim_llvm INTERFACE)
@@ -1469,11 +1501,19 @@ if(FSIM_WITH_LLVM)
     target_compile_options(fsim_compiler PRIVATE /wd4702)
   endif()
 
-  # Prefer a distribution's monolithic imported target. Static LLVM builds
-  # expose components instead; map only the narrow ORC adapter's requirements.
-  # Consumers of the old fsim_llvm name call LLVM themselves and linked it
-  # through that static library, so the name keeps carrying LLVM.
-  if(TARGET LLVM)
+  # Prefer the component libraries when the LLVM package provides them
+  # (TC1, Q-C2-8: the code generator module links only the components it
+  # uses: module load 52.0 -> 19.7 MB RSS on Linux; Windows uses the
+  # toolchain's llvm-static package). A distribution's monolithic imported
+  # target serves otherwise. Consumers of the old fsim_llvm name call LLVM
+  # themselves and linked it through that static library, so the name keeps
+  # carrying LLVM.
+  if(TARGET LLVMCore AND TARGET LLVMOrcJIT AND TARGET LLVMPasses)
+    set(FSIM_LLVM_COMPONENTS ON)
+  else()
+    set(FSIM_LLVM_COMPONENTS OFF)
+  endif()
+  if(TARGET LLVM AND NOT FSIM_LLVM_COMPONENTS)
     target_link_libraries(fsim_compiler PRIVATE LLVM)
     target_link_libraries(fsim_llvm INTERFACE LLVM)
     get_target_property(FSIM_LLVM_TYPE LLVM TYPE)
@@ -1506,6 +1546,13 @@ if(FSIM_WITH_LLVM)
     )
     target_link_libraries(fsim_compiler PRIVATE ${FSIM_LLVM_LIBRARIES})
     target_link_libraries(fsim_llvm INTERFACE ${FSIM_LLVM_LIBRARIES})
+    # The static components stay the module's own on every platform: its
+    # exports are its own objects' symbols (OWN_EXPORTS above), so no other
+    # LLVM in the process binds to them. Unused sections go.
+    if(NOT APPLE)
+      target_link_options(fsim_compiler PRIVATE "LINKER:--gc-sections")
+    endif()
+    message(STATUS "fsim LLVM backend: static LLVM components")
   endif()
 endif()
 
@@ -2238,6 +2285,9 @@ if(FSIM_EXPORT_LIST_LIBRARIES)
       PRIVATE $<TARGET_PROPERTY:${library},LINK_LIBRARIES>)
     get_target_property(options ${library} LINK_OPTIONS)
     if(options)
+      # The build tree's own-objects list (OWN_EXPORTS) gives way to the
+      # shipped copy's own export file.
+      list(FILTER options EXCLUDE REGEX "-own\\.(def|map)$")
       target_link_options(${shipped} PRIVATE ${options})
     endif()
     if(WIN32)

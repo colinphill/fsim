@@ -11,7 +11,7 @@ measured Windows results.
 | Host | Build compiler | Execution backend | Current support boundary |
 |---|---|---|---|
 | Linux x86-64 | C++20 GCC or Clang | Interpreter, or LLVM 22.1.8 O0/O2 | Source builds in Debug and Release |
-| Windows x86-64 | Pinned fsim toolchain 22.1.8-1 (LLVM-MinGW 20260616, UCRT) | Interpreter, or the toolchain's LLVM 22.1.8 O0/O2 | Source builds in Debug and Release |
+| Windows x86-64 | Pinned fsim toolchain 22.1.8-3 (LLVM-MinGW 20260616, UCRT) | Interpreter, or the toolchain's LLVM 22.1.8 O0/O2 | Source builds in Debug and Release |
 
 `FSIM_LLVM_MODE=OFF` builds the interpreter without LLVM. `ON` requires exactly
 LLVM 22.1.8, and `AUTO` uses that exact package when it is found. On Windows
@@ -43,12 +43,12 @@ ctest --preset dev --parallel 12
 ```
 
 On Windows, extract the pinned
-[fsim toolchain 22.1.8-1](https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-1)
+[fsim toolchain 22.1.8-3](https://github.com/colinphill/fsim-toolchain/releases/tag/fsim-22.1.8-3)
 build archive and its LLVM development overlay into the same directory, then
 use forward-slash paths:
 
 ```powershell
-$env:LLVM_MINGW_ROOT = 'C:/fsim-toolchain-22.1.8-1-ucrt-x86_64'
+$env:LLVM_MINGW_ROOT = 'C:/fsim-toolchain-22.1.8-3-ucrt-x86_64'
 $env:PATH = "$env:LLVM_MINGW_ROOT/bin;$env:LLVM_MINGW_ROOT/busybox/bin;$env:PATH"
 cmake --preset windows-llvm-mingw
 cmake --build --preset windows-llvm-mingw --parallel 12
@@ -67,7 +67,7 @@ stripped of symbols; the toolchain's runtime DLLs keep the debug information
 they are published with. The toolchain's C and C++ headers
 are in `x86_64-w64-mingw32/include`, which leaves `include` to fsim, SystemC
 and SCV, so another compiler can use those headers without the toolchain's.
-`share/doc/fsim/third-party/fsim-toolchain-22.1.8-1` holds the toolchain's
+`share/doc/fsim/third-party/fsim-toolchain-22.1.8-3` holds the toolchain's
 license, notices and provenance; mingw-w64's license texts are in
 `x86_64-w64-mingw32/share/mingw32`.
 
