@@ -4324,9 +4324,27 @@ private:
                     && std::ranges::find(types, candidate.type) == types.end()) {
                     types.push_back(candidate.type);
                 }
-                if (candidate.pseudo != Pseudo::none && candidate.pseudo != Pseudo::allocator
-                    && (!pseudos || std::ranges::find(*pseudos, candidate.pseudo) != pseudos->end())) {
-                    kinds.push_back(candidate.pseudo);
+                if (candidate.pseudo == Pseudo::none || candidate.pseudo == Pseudo::allocator) {
+                    continue;
+                }
+                const auto has = [&](const Pseudo kind) {
+                    return pseudos && std::ranges::find(*pseudos, kind) != pseudos->end();
+                };
+                // Every type a string literal fits (a one-dimensional
+                // character array, 9.3.2) an aggregate fits too: a string
+                // literal and an aggregate share the string literal's kind
+                // (`v := (others => '1') when c else "1111ZZZZ";`, 10.5.3).
+                auto kind = candidate.pseudo;
+                if (pseudos && !has(kind)) {
+                    if ((kind == Pseudo::aggregate && has(Pseudo::string))
+                        || (kind == Pseudo::string && has(Pseudo::aggregate))) {
+                        kind = Pseudo::string;
+                    } else {
+                        continue;
+                    }
+                }
+                if (std::ranges::find(kinds, kind) == kinds.end()) {
+                    kinds.push_back(kind);
                 }
             }
             pseudos = std::move(kinds);

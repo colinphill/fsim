@@ -2359,6 +2359,7 @@ tests/fixtures/compliance/bf_uvvm_allocator_real_time_vector.vhd
 tests/fixtures/compliance/bf_uvvm_case_loop_parameter_range.vhd
 tests/fixtures/compliance/bf_uvvm_concat_runtime_call_argument.vhd
 tests/fixtures/compliance/bf_uvvm_cond_var_no_else.vhd
+tests/fixtures/compliance/bf_uvvm_conditional_aggregate_string.vhd
 tests/fixtures/compliance/bf_uvvm_conditional_value_string_slice.vhd
 tests/fixtures/compliance/bf_uvvm_constant_string_elaborated_once.vhd
 tests/fixtures/compliance/bf_uvvm_element_targets.vhd
