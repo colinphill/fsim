@@ -1188,13 +1188,14 @@ std::optional<Statement> VhdlParser::parse_assignment(bool concurrent) {
   }
   // An external name denotes the object it names, so it can be a target
   // (IEEE 1076-2008 8.7, 10.5.2.1).
-  // An alias of an external name denotes that object too (6.6.2).
+  // An alias of an external name denotes that object too (6.6.2), and an
+  // element or record element of it is selected by suffix (8.3, 8.4:
+  // UVVM's `axi_if_1.write_address_channel.awready <= force '0'`).
   const bool external_target = aggregate_targets.empty()
       && (at(TokenKind::ShiftLeft)
           || (at(TokenKind::Identifier)
               && vhdl_external_aliases_.contains(vhdl_name(current().text))
-              && !at(TokenKind::Dot, 1U) && !at(TokenKind::Apostrophe, 1U)
-              && !at(TokenKind::LeftParen, 1U)));
+              && !at(TokenKind::Apostrophe, 1U)));
   if (aggregate_targets.empty() && !at(TokenKind::Identifier)
       && !external_target) {
     return std::nullopt;
@@ -1905,6 +1906,32 @@ Delay VhdlParser::parse_vhdl_delay(const Token& start) {
   delay.expression = std::move(expression);
   return delay;
 }
+
+// A name followed by `<=` is a signal assignment target (`d(1) <= x;`),
+// never a procedure call (IEEE 1076-2008 11.6); any other name starting a
+// concurrent statement is a procedure call (11.4).
+bool VhdlParser::vhdl_assignment_target_ahead() {
+    std::size_t lookahead = 0;
+    if (!at(TokenKind::Identifier, lookahead)) {
+      return false;
+    }
+    ++lookahead;
+    for (;;) {
+      if (at(TokenKind::Dot, lookahead)
+          && at(TokenKind::Identifier, lookahead + 1)) {
+        lookahead += 2;
+      } else if (at(TokenKind::LeftParen, lookahead)) {
+        const auto closed = skip_vhdl_parentheses(lookahead);
+        if (!closed) {
+          return false;
+        }
+        lookahead = *closed;
+      } else {
+        break;
+      }
+    }
+    return at(TokenKind::LessEqual, lookahead);
+  }
 
 Expression VhdlParser::parse_lvalue() {
   const auto name = expect_identifier("assignment target");

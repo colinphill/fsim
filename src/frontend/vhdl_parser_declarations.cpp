@@ -2445,29 +2445,8 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
     unit.instances.push_back(parse_vhdl_instance(*label_token));
     return;
   }
-  // A name followed by `<=` is a signal assignment target (`d(1) <= x;`),
-  // never a procedure call (IEEE 1076-2008 11.6).
   const auto assignment_target_ahead = [&] {
-    std::size_t lookahead = 0;
-    if (!at(TokenKind::Identifier, lookahead)) {
-      return false;
-    }
-    ++lookahead;
-    for (;;) {
-      if (at(TokenKind::Dot, lookahead)
-          && at(TokenKind::Identifier, lookahead + 1)) {
-        lookahead += 2;
-      } else if (at(TokenKind::LeftParen, lookahead)) {
-        const auto closed = skip_vhdl_parentheses(lookahead);
-        if (!closed) {
-          return false;
-        }
-        lookahead = *closed;
-      } else {
-        break;
-      }
-    }
-    return at(TokenKind::LessEqual, lookahead);
+    return vhdl_assignment_target_ahead();
   };
   if (label_token) {
     const auto label = vhdl_name(label_token->text);

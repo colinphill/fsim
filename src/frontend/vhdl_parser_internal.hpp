@@ -624,6 +624,7 @@ private:
   Delay parse_vhdl_delay(const Token &start);
 
   Expression parse_lvalue();
+  [[nodiscard]] bool vhdl_assignment_target_ahead();
 
   // After '(': a slice `left to|downto right)` or an index group
   // `i[, j...])` of `prefix` (IEEE 1076-2008 8.4, 8.5). A chained suffix

@@ -944,6 +944,24 @@ void VhdlParser::parse_vhdl_generate_branch(
       body.instances.push_back(parse_vhdl_instance(*label));
       continue;
     }
+    // As in an architecture body: a name that is no assignment target is a
+    // concurrent procedure call (11.4), named associations included (UVVM
+    // uvvm_assertions_tb: `assert_value(clk => clk, ...)` in an if-generate).
+    if (at(TokenKind::Identifier) && !vhdl_assignment_target_ahead()) {
+      const auto call_start = position();
+      const auto diagnostics_before = diagnostics_.size();
+      if (auto procedure = parse_vhdl_procedure_call();
+          procedure && diagnostics_.size() == diagnostics_before) {
+        if (label) {
+          procedure->label = vhdl_name(label->text);
+          procedure->span = cover(label->span, procedure->span);
+        }
+        body.concurrent_statements.push_back(std::move(*procedure));
+        continue;
+      }
+      rewind(call_start);
+      diagnostics_.resize(diagnostics_before);
+    }
     const auto before = position();
     auto assignment = parse_assignment(true);
     if (assignment) {
