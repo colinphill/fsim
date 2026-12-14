@@ -1226,9 +1226,9 @@ CompiledLinkResult project_compiled_design(
     ClassPredicate select_class,
     UdpPredicate select_udp,
     const std::string_view invalid_projection,
-    const bool input_checked = false)
+    const bool publish = false)
 {
-    if (const auto error = input_checked
+    if (const auto error = publish
             ? std::string { } : checked_structural_hir_error(design);
         !error.empty()) {
         return { std::nullopt,
@@ -1267,7 +1267,14 @@ CompiledLinkResult project_compiled_design(
         !error.empty()) {
         return { std::nullopt, std::string { invalid_projection } + ": " + error };
     }
-    if (!normalize_compiled_design(output)) {
+    // A published object's expression, range, generate and class
+    // annotations are not read before a link recomputes all of them
+    // (finalize_linked_design resets each before its pass), so publish
+    // stores them as the checked design computed them, less the ids the
+    // projection removed (analysis plan A3a; probe A1: normalizing here
+    // only rewrote expression dependencies). Every other projection is used
+    // without a link and is normalized here.
+    if (!publish && !normalize_compiled_design(output)) {
         return { std::nullopt, std::string { invalid_projection } };
     }
     if (const auto error = checked_structural_hir_error(output);
@@ -5139,14 +5146,15 @@ CompiledLinkResult extract_compiled_units(
 
 namespace {
 
-// `input_checked`: the caller already found `design` structurally valid.
+// `publish`: `design` is the checked design, already found structurally
+// valid, and the result is a published object (see project_compiled_design).
 CompiledLinkResult extract_compiled_objects_impl(
     const CompiledDesign& design,
     const std::span<const UnitId> units,
     const std::span<const std::string> class_identities,
     const std::span<const CompiledUdpIdentity> udp_identities,
     const std::span<const std::string> supporting_libraries,
-    const bool input_checked)
+    const bool publish)
 {
     const auto supporting_library = [&](const std::string_view candidate) {
         return std::ranges::any_of(supporting_libraries,
@@ -5268,7 +5276,7 @@ CompiledLinkResult extract_compiled_objects_impl(
                     && !precompiled_standard_unit());
         }, supporting_library, select_scope, select_class,
         select_udp, "compiled-HIR catalog projection is structurally invalid",
-        input_checked);
+        publish);
     if (!result.ok()) {
         return result;
     }
