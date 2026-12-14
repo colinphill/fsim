@@ -2390,6 +2390,7 @@ tests/fixtures/compliance/bf_uvvm_real_times_physical.vhd
 tests/fixtures/compliance/bf_uvvm_record_element_member_slice.vhd
 tests/fixtures/compliance/bf_uvvm_record_element_slice_actual_copy_back.vhd
 tests/fixtures/compliance/bf_uvvm_record_member_slice_copy.vhd
+tests/fixtures/compliance/bf_uvvm_record_resolved_homograph.vhd
 tests/fixtures/compliance/bf_uvvm_record_signal_formal_elements.vhd
 tests/fixtures/compliance/bf_uvvm_reduction_of_runtime_length_vector.vhd
 tests/fixtures/compliance/bf_uvvm_runtime_bounds_variable_initializer.vhd

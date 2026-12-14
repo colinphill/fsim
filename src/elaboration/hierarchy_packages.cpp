@@ -5682,12 +5682,31 @@ provided_type_of_stored_identity(
             });
     }
 
+    // IEEE.STD_LOGIC_1164.RESOLVED takes STD_ULOGIC_VECTOR and returns
+    // STD_ULOGIC (IEEE 1076-2019 16.7): it resolves STD_ULOGIC values only,
+    // of a subtype of STD_ULOGIC or the elements of an array of it (6.3). A
+    // function of the same designator for another type (UVVM's resolved
+    // t_vvc_target_record) is a homograph the name may denote too; it is
+    // never the native table (F-BF-UVVM-DEMO-INTEGER-X).
+    bool compiled_vhdl_native_resolved_applies(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const std::optional<semantic::ScopeId> owner_scope)
+    {
+        const auto type = compiled_vhdl_signal_type(
+            specialization, subtype, owner_scope);
+        return type && type->domain == frontend::ValueDomain::Logic9
+            && type->packed_members.empty();
+    }
+
     CompiledVhdlResolutionBinding compiled_vhdl_resolution_binding(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
         const semantic::vhdl::Name& resolver,
         const std::optional<semantic::ScopeId> owner_scope)
     {
+        const bool native_applies = compiled_vhdl_native_resolved_applies(
+            specialization, subtype, owner_scope);
         CompiledVhdlResolutionBinding result;
         result.designator = resolver.canonical.empty()
             ? resolver.spelling
@@ -5702,7 +5721,7 @@ provided_type_of_stored_identity(
             const auto* native = selected && selected->vhdl != nullptr
                 ? semantic::vhdl_native_of(*selected->vhdl)
                 : nullptr;
-            if (native != nullptr
+            if (native != nullptr && native_applies
                 && native->package_id
                     == semantic::VhdlNativePackage::ieee_std_logic_1164
                 && native->kind == semantic::VhdlNativeKind::function
@@ -5739,6 +5758,10 @@ provided_type_of_stored_identity(
                     == semantic::VhdlNativePackage::ieee_std_logic_1164
                 && native->kind == semantic::VhdlNativeKind::function
                 && native->name == semantic::VhdlNativeName::resolved) {
+                if (!native_applies) {
+                    // Not a function of this subtype's type (16.7).
+                    continue;
+                }
                 result.native = project::BindingResolver::std_logic;
                 result.kind = ResolutionKind::std_logic;
                 return result;

@@ -135,6 +135,9 @@ void HierarchyBuilder::register_compiled_vhdl_record_resolution(
 void HierarchyBuilder::lower_compiled_vhdl_resolvers(
     const std::unordered_map<SignalId, std::vector<ProcessId>>& drivers)
 {
+    // A std::map: binding a function's package objects (below) may
+    // materialize a package signal that registers its own resolver here,
+    // which leaves this iteration valid.
     for (const auto& [signal, pending] : vhdl_function_resolvers_) {
         if (signal >= design_.signals_.size()
             || design_.signals_[signal].resolution
@@ -155,12 +158,20 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
             }
             continue;
         }
-        const SignalBindings signals;
+        // The function and the subprograms it calls may read package
+        // objects (UVVM's resolved: check_value's default message ID panel,
+        // a package shared variable): bound as a unit's processes bind them
+        // (IEEE 1076-2008 14.2).
+        SignalMap signals;
         const ReadOnlySignalBindings read_only_signals;
         const StringObjectBindings string_objects;
         const ReadOnlyStringBindings read_only_strings;
-        const ContainerObjectBindings container_objects;
+        ContainerMap container_objects;
         const ReadOnlyContainerBindings read_only_containers;
+        if (!bind_compiled_vhdl_package_objects(
+                *pending.specialization, signals, container_objects)) {
+            continue;
+        }
         Lowerer lowerer {
             design_,
             signals,
@@ -174,6 +185,16 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
         lowerer.set_specialized_hir_unit(pending.specialization.get());
         lowerer.set_vhdl_lowering_index(
             &vhdl_lowering_index_);
+        lowerer.set_package_constant_signal(
+            [&](const semantic::DeclarationId constant) {
+                return compiled_vhdl_package_constant_signal(
+                    *pending.specialization, constant);
+            });
+        lowerer.set_package_protected_object(
+            [&](const semantic::DeclarationId object) {
+                return compiled_vhdl_package_protected_object(
+                    *pending.specialization, object);
+            });
         const auto& name = design_.signal_info_.at(signal).name;
         const auto separator = name.find_last_of('.');
         const auto hierarchy = separator == std::string::npos
