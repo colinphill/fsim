@@ -10371,9 +10371,16 @@ private:
                 return;
             }
         }
+        // Without an executable width a scalar of a bit or logic domain is
+        // one bit; an array of them without bounds (an unconstrained element
+        // subtype, IEEE 1076-2008 5.3.2.1: UVVM rand_tb_pkg's array of
+        // t_unsigned_vector) takes its length from each element (9.3.3.3).
+        const bool unbounded_array_element = !expected.executable_width
+            && profile(expected).kind == ProfileKind::array;
         const auto expected_width = expected.executable_width
             ? std::optional<std::size_t> {
                   static_cast<std::size_t>(*expected.executable_width) }
+            : unbounded_array_element ? std::nullopt
             : expected.domain == semantic::vhdl::ValueDomain::bit2
                     || expected.domain
                         == semantic::vhdl::ValueDomain::logic4
