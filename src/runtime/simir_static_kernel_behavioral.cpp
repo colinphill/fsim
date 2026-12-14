@@ -6461,6 +6461,9 @@ template <typename Op>
 bool Interpreter::Impl::StaticKernel::behavioral_operation_at(
     const std::uint32_t member_index, const std::uint32_t pc)
 {
+    // Compiled code hands this operation to the reference library
+    // (delegation census, InterpretationCounts::delegated_*).
+    note_delegated_operation<Op>();
     const bool handled = behavioral_operation(member_index, pc,
         operation_get<Op>(members_[member_index].operations()[pc]));
     if (handled && reference_stores_reported()) [[unlikely]] {

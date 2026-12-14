@@ -397,6 +397,16 @@ struct InterpretationCounts {
     /// Compact constant drivers run (Impl::execute_compact_constant): one
     /// fixed routine per driver shape, which does not interpret operations.
     std::uint64_t constant_drivers { };
+    /// Delegation census (owner 12-14): operations compiled kernel code
+    /// handed to the reference library (StaticKernel::behavioral_operation_at),
+    /// those on containers, and the container loans they made (each member's
+    /// kernel containers converted to the reference format and back, whole).
+    std::uint64_t delegated_operations { };
+    std::uint64_t delegated_container_operations { };
+    std::uint64_t container_loans { };
+    std::uint64_t loaned_containers { };
+    /// Delegated operations by kind (the operation type's name).
+    std::vector<std::pair<std::string, std::uint64_t>> delegated_operations_by;
 };
 
 /// Internal bridge for app/runtime code that needs a stable view without

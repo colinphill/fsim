@@ -401,6 +401,20 @@ runtime::RunResult Simulation::run(
                 std::cerr << cause << ':' << count << ',';
             }
             std::cerr << '\n';
+            // Delegation census (owner 12-14): operations compiled code hands
+            // to the reference library; a compiled run delegates no
+            // container operation.
+            std::cerr << "fsim-profile: static-kernel-delegated operations="
+                      << counts.delegated_operations
+                      << " container_operations="
+                      << counts.delegated_container_operations
+                      << " container_loans=" << counts.container_loans
+                      << " loaned_containers=" << counts.loaned_containers
+                      << " by=";
+            for (const auto& [kind, count] : counts.delegated_operations_by) {
+                std::cerr << kind << ':' << count << ',';
+            }
+            std::cerr << '\n';
             // The host class executor runs class code that no generated
             // code runs; a compiled run enters it never.
             std::cerr << "fsim-profile: class-executor invocations="

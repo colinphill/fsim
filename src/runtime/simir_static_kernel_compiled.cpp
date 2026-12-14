@@ -920,6 +920,29 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
     member.kernel_dynamic_lent = false;
 }
 
+std::vector<std::pair<std::string, std::uint64_t>>
+Interpreter::Impl::StaticKernel::delegated_operation_names() const
+{
+    std::vector<std::pair<std::string, std::uint64_t>> names;
+    [&]<std::size_t... K>(std::index_sequence<K...>) {
+        ((delegated_by_kind_[K] != 0U
+                 ? (void)names.emplace_back(
+                       [] {
+                           int status = 0;
+                           char* name = abi::__cxa_demangle(
+                               typeid(static_kernel_detail::OperationKindAt<K>).name(),
+                               nullptr, nullptr, &status);
+                           std::string key = name != nullptr ? name : "?";
+                           std::free(name);
+                           return key.substr(key.rfind(':') + 1U);
+                       }(),
+                       delegated_by_kind_[K])
+                 : (void)0),
+            ...);
+    }(std::make_index_sequence<static_kernel_detail::operation_kind_count>());
+    return names;
+}
+
 Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
     StaticKernel& owner, const std::uint32_t index)
     : kernel { owner }
@@ -936,6 +959,8 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
         state.dynamic_containers.resize(state.container_registers.size());
     }
     auto values = kernel.native_container_values(state);
+    ++kernel.container_loans_;
+    kernel.loaned_containers_ += values.size();
     if (kernel.profile_) {
         ++kernel.profile_container_loans_;
         kernel.profile_loaned_containers_ += values.size();

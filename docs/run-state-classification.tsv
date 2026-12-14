@@ -983,6 +983,11 @@ kernel.impl	profile_generic_runs_	Prof	profile counters
 kernel.impl	verified_thread_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	profile_container_loans_	Prof	FSIM_PROFILE_KERNEL counter (HeldContainerLoan)
 kernel.impl	profile_loaned_containers_	Prof	FSIM_PROFILE_KERNEL counter (HeldContainerLoan)
+kernel.impl	delegated_operations_	Prof	delegation census counter (behavioral_operation_at; InterpretationCounts)
+kernel.impl	delegated_container_operations_	Prof	delegation census counter (container kinds)
+kernel.impl	container_loans_	Prof	delegation census counter (HeldContainerLoan)
+kernel.impl	loaned_containers_	Prof	delegation census counter (HeldContainerLoan)
+kernel.impl	delegated_by_kind_	Prof	delegation census counter by operation kind
 kernel.impl	profile_container_stores_	Prof	FSIM_PROFILE_KERNEL counter (store_container_result paths)
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_container_copies_	Prof	FSIM_KERNEL_VERIFY counter (verify_container_copy)

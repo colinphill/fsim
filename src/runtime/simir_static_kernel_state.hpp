@@ -5933,6 +5933,24 @@ private:
     /// converted to the reference format and back).
     std::uint64_t profile_container_loans_ { };
     std::uint64_t profile_loaned_containers_ { };
+    /// Delegation census (always counted; InterpretationCounts).
+    std::uint64_t delegated_operations_ { };
+    std::uint64_t delegated_container_operations_ { };
+    std::uint64_t container_loans_ { };
+    std::uint64_t loaned_containers_ { };
+    std::array<std::uint64_t, static_kernel_detail::operation_kind_count>
+        delegated_by_kind_ { };
+public:
+    template <typename Op>
+    void note_delegated_operation() noexcept
+    {
+        ++delegated_operations_;
+        ++delegated_by_kind_[static_kernel_detail::operation_kind_of<Op>];
+        if constexpr (static_kernel_delegated_container_operation<Op>) {
+            ++delegated_container_operations_;
+        }
+    }
+private:
     /// store_container_result by path: kernel header into a kernel header
     /// (copy_shaped), kernel header into a reference value (dynamic_value),
     /// reference value into a kernel header (assign_dynamic_value), value
@@ -5989,6 +6007,9 @@ private:
     /// FSIM_PROFILE_PHASES census: every site whose run would interpret
     /// (`static-kernel-interpreted reason= count= example=` rows).
     void report_interpreted_sites() const;
+    /// delegated_by_kind_ by operation type name, nonzero kinds only.
+    [[nodiscard]] std::vector<std::pair<std::string, std::uint64_t>>
+    delegated_operation_names() const;
 
 public:
     [[nodiscard]] InterpretationCounts interpretation_counts() const
@@ -5996,8 +6017,15 @@ public:
         using static_kernel_detail::InterpretedCause;
         const auto folded = interpreted_by_cause_[static_cast<std::size_t>(
             InterpretedCause::specialize)];
-        InterpretationCounts counts { 0U, interpreted_bytecode_runs_,
-            interpreted_operations_ - folded, interpreted_deopts_, {}, {}, 0U };
+        InterpretationCounts counts;
+        counts.kernel_bytecode_runs = interpreted_bytecode_runs_;
+        counts.kernel_operations = interpreted_operations_ - folded;
+        counts.kernel_deopts = interpreted_deopts_;
+        counts.delegated_operations = delegated_operations_;
+        counts.delegated_container_operations = delegated_container_operations_;
+        counts.container_loans = container_loans_;
+        counts.loaned_containers = loaned_containers_;
+        counts.delegated_operations_by = delegated_operation_names();
         for (std::size_t cause = 0U; cause < interpreted_by_cause_.size();
              ++cause) {
             if (interpreted_by_cause_[cause] != 0U) {

@@ -690,6 +690,47 @@ struct StaticKernelInlinedProgram {
             || type.element_kind == ContainerElementKind::Scalar);
 }
 
+/// Operations on containers (SystemVerilog dynamic arrays, queues and
+/// associative arrays, VHDL container objects: shared and protected
+/// variables' heaps, run-time shaped arrays): the delegation census counts
+/// those compiled code hands to the reference library (owner 12-14).
+template <typename T>
+inline constexpr bool static_kernel_delegated_container_operation
+    = std::is_same_v<T, AppendContainer>
+    || std::is_same_v<T, ClassPropertyContainerRead>
+    || std::is_same_v<T, ClassPropertyContainerWrite>
+    || std::is_same_v<T, CompareContainers>
+    || std::is_same_v<T, ConditionalContainerSelect>
+    || std::is_same_v<T, ContainerAggregateRead>
+    || std::is_same_v<T, ContainerAggregateWrite>
+    || std::is_same_v<T, ContainerBitstream>
+    || std::is_same_v<T, ContainerElementRead>
+    || std::is_same_v<T, ContainerElementWrite>
+    || std::is_same_v<T, ContainerExists>
+    || std::is_same_v<T, ContainerRead>
+    || std::is_same_v<T, ContainerReduction>
+    || std::is_same_v<T, ContainerSize>
+    || std::is_same_v<T, ContainerStringRead>
+    || std::is_same_v<T, ContainerStringWrite>
+    || std::is_same_v<T, ContainerWrite>
+    || std::is_same_v<T, CopyContainerAggregateElement>
+    || std::is_same_v<T, CopyContainerRegister>
+    || std::is_same_v<T, DeleteContainer>
+    || std::is_same_v<T, FormatContainerPattern>
+    || std::is_same_v<T, LocateContainer>
+    || std::is_same_v<T, OrderContainer>
+    || std::is_same_v<T, PopContainer>
+    || std::is_same_v<T, PushContainer>
+    || std::is_same_v<T, ReadContainerObject>
+    || std::is_same_v<T, ResizeContainer>
+    || std::is_same_v<T, ScopeRandomizeContainer>
+    || std::is_same_v<T, StochasticQueueOperation>
+    || std::is_same_v<T, TraverseContainer>
+    || std::is_same_v<T, VhdlShaped>
+    || std::is_same_v<T, WriteContainerObject>
+    || std::is_same_v<T, WriteContainerObjectElement>
+    || std::is_same_v<T, WriteContainerObjectString>;
+
 /// SystemVerilog container operations the kernel runs with the reference's
 /// own code (simir_container_ops) on reference-format registers: dynamic
 /// arrays, queues and associative arrays and their methods (IEEE 1800-2023
