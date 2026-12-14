@@ -2356,6 +2356,7 @@ tests/fixtures/compliance/bf_uvvm_alias_same_entity_visible.vhd
 tests/fixtures/compliance/bf_uvvm_alias_signal_attributes.vhd
 tests/fixtures/compliance/bf_uvvm_allocator_constrained_integer_vector.vhd
 tests/fixtures/compliance/bf_uvvm_allocator_real_time_vector.vhd
+tests/fixtures/compliance/bf_uvvm_array_of_arrays_rows.vhd
 tests/fixtures/compliance/bf_uvvm_array_of_arrays_runtime.vhd
 tests/fixtures/compliance/bf_uvvm_case_loop_parameter_range.vhd
 tests/fixtures/compliance/bf_uvvm_concat_runtime_call_argument.vhd
