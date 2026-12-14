@@ -730,6 +730,7 @@ ParseResult VerilogParser::run() {
     }
     finish_unit_digests(design);
     normalize_udp_instances(design);
+    design.systemverilog_token_count = tokens_.size();
     return ParseResult { std::move(design), std::move(diagnostics_) };
 }
 

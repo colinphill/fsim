@@ -20,7 +20,8 @@ class VhdlExecutableBuilder final {
   VhdlExecutableBuilder(semantic::Model& model, vh::Hir& hir)
       : model_(model), hir_(hir) {}
 
-  void add_design(const frontend::ParsedDesign& parsed) {
+  void add_design(const frontend::ParsedDesign& parsed,
+      frontend::ParsedDesign* const release) {
     // BD2 E1 R2: the HIR units are complete here and fill_unit appends none:
     // unit id -> first position, once.
     catch_up_units();
@@ -36,6 +37,9 @@ class VhdlExecutableBuilder final {
         throw std::logic_error{"missing VHDL HIR unit"};
       }
       fill_unit(input, hir_.mutable_units()[*position]);
+      if (release != nullptr) {
+        release_syntax(release->units[index]);
+      }
     }
     rebuild_overload_sets();
     // The written forms that depend on what names denote (indexed names,
@@ -44,6 +48,21 @@ class VhdlExecutableBuilder final {
   }
 
  private:
+  // A VHDL unit whose HIR is complete: its syntax tree is freed; it keeps
+  // what identifies it (the SystemVerilog builders skip it by language).
+  static void release_syntax(frontend::DesignUnit& unit) {
+    frontend::DesignUnit released;
+    released.kind = unit.kind;
+    released.language = unit.language;
+    released.vhdl_standard = unit.vhdl_standard;
+    released.standard_revision = unit.standard_revision;
+    released.name = std::move(unit.name);
+    released.library = std::move(unit.library);
+    released.primary_name = std::move(unit.primary_name);
+    released.span = unit.span;
+    unit = std::move(released);
+  }
+
   [[nodiscard]] semantic::SourceSpanId source(
       const frontend::SourceSpan& span) {
     return intern_semantic_span(model_, span);
@@ -1211,9 +1230,10 @@ class VhdlExecutableBuilder final {
 void complete_vhdl_executable_hir(
     const frontend::ParsedDesign& parsed,
     semantic::Model& semantics,
-    semantic::vhdl::Hir& hir) {
+    semantic::vhdl::Hir& hir,
+    frontend::ParsedDesign* const release) {
   VhdlExecutableBuilder builder{semantics, hir};
-  builder.add_design(parsed);
+  builder.add_design(parsed, release);
 }
 
 } // namespace fsim::app::application_detail

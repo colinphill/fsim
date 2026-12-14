@@ -76,4 +76,29 @@ semantic::vhdl::Hir build_vhdl_hir(
     return result;
 }
 
+semantic::vhdl::Hir build_vhdl_hir_releasing_syntax(
+    frontend::ParsedDesign& parsed,
+    semantic::Model& semantics)
+{
+    semantic::vhdl::Hir result;
+    // The tables are sized once from the tokens written (analysis plan C2):
+    // regrown, each doubling held the old table beside the new one, and the
+    // link then copied the whole design into a third (uvvm_util: a 38 MB
+    // expression table, 79 MB at its last doubling). The reserve is an
+    // upper bound in practice (the UVVM libraries write 3.2 to 4.7 tokens
+    // per expression, 15 to 34 per statement, 13 to 27 per declaration),
+    // so the link appends its environment and analysis adds its records in
+    // the room left (compiled_design_linker.cpp append); capacity never
+    // written to is never paged in.
+    const auto tokens = parsed.vhdl_token_count;
+    result.mutable_expressions().reserve(tokens / 2U);
+    result.mutable_statements().reserve(tokens / 8U);
+    result.mutable_declarations().reserve(tokens / 6U);
+    VhdlHirBuilder builder { semantics, result };
+    builder.add_design(parsed);
+    complete_vhdl_executable_hir(parsed, semantics, result, &parsed);
+    vh::intern_names(result);
+    return result;
+}
+
 } // namespace fsim::app::application_detail

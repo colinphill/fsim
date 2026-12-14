@@ -254,6 +254,7 @@ ParseResult VhdlParser::run()
         }
     }
     design.vhdl_profile_compatible = vhdl_profile_compatible_;
+    design.vhdl_token_count = tokens_.size();
     return ParseResult { std::move(design), std::move(diagnostics_) };
 }
 

@@ -2179,6 +2179,16 @@ semantic::sv::Hir build_systemverilog_hir(
     semantic::Model& semantics)
 {
     semantic::sv::Hir result;
+    // Sized once from the tokens written, as the VHDL tables are
+    // (build_vhdl_hir_releasing_syntax; analysis plan C2). SystemVerilog is
+    // denser: rs_codex, reed_solomon, ldpc_codex and UVM 1.2 write 2.28 to
+    // 2.4 tokens per expression, 13 to 19 per statement, 18 to 25 per
+    // declaration, so the expression table is sized one per token. Capacity
+    // never written to is never paged in.
+    const auto tokens = parsed.systemverilog_token_count;
+    result.mutable_expressions().reserve(tokens);
+    result.mutable_statements().reserve(tokens / 8U);
+    result.mutable_declarations().reserve(tokens / 6U);
     systemverilog_hir_detail::SystemVerilogHirBuilder builder {
         semantics, result
     };

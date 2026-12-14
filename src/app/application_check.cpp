@@ -842,6 +842,9 @@ static std::optional<CompilationWorkspace> check_project_pass(
     checked.parsed.vhdl_profile_compatible =
         checked.parsed.vhdl_profile_compatible
         && result.design.vhdl_profile_compatible;
+    checked.parsed.vhdl_token_count += result.design.vhdl_token_count;
+    checked.parsed.systemverilog_token_count
+        += result.design.systemverilog_token_count;
     for (const auto& frontend_diagnostic : result.diagnostics) {
       import_diagnostic(diagnostics, frontend_diagnostic);
     }
@@ -1300,7 +1303,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   // beside the syntax trees, the compile's peak (C4: 29-34 MB of the
   // uvvm_util compile's RSS here was freed memory).
   support::release_freed_heap();
-  checked.vhdl_hir = build_vhdl_hir(checked.parsed, checked.semantics);
+  checked.vhdl_hir = build_vhdl_hir_releasing_syntax(
+      checked.parsed, checked.semantics);
   // The new VHDL units stay unfolded through the links below until their
   // names are resolved by visibility (analyze_vhdl_names).
   std::optional<semantic::VhdlFoldingDeferral> vhdl_folding_deferral;
@@ -1319,7 +1323,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
   // The HIR builders above read the syntax trees last (no semantic record
   // points into them): released here, so the link and analysis below reuse
   // their memory (C4: the uvvm_util compile parses 1.5 MB of source into
-  // ~230 MB of trees, held to the end before).
+  // ~230 MB of trees, held to the end before). Each VHDL unit's tree went
+  // already, as its HIR was completed (analysis plan C1).
   std::vector<frontend::DesignUnit> { }.swap(checked.parsed.units);
   std::vector<frontend::VerilogUdpDeclaration> { }.swap(
       checked.parsed.udp_declarations);

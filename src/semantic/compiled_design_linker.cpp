@@ -756,6 +756,30 @@ std::string checked_structural_hir_error(const CompiledDesign& design)
 template <typename T>
 void append(std::vector<T>& destination, std::vector<T>& source)
 {
+    // A source whose buffer has room for the destination's records (a
+    // compile's own HIR, sized for its link: analysis plan C2) takes them in
+    // front of its own, in place: the linked table is then not a second
+    // buffer the size of the compile's beside it. The records end in the
+    // same order either way.
+    if constexpr (std::is_default_constructible_v<T>) {
+        if (destination.capacity() - destination.size() < source.size()
+            && source.capacity() - source.size() >= destination.size()) {
+            const auto before = destination.size();
+            const auto count = source.size();
+            // With nothing in front the source's records stay where they are
+            // (shifting them by zero would move each onto itself).
+            if (before != 0U) {
+                source.resize(before + count);
+                std::move_backward(source.begin(),
+                    source.begin() + static_cast<std::ptrdiff_t>(count),
+                    source.end());
+                std::move(destination.begin(), destination.end(), source.begin());
+            }
+            destination = std::move(source);
+            source.clear();
+            return;
+        }
+    }
     destination.insert(
         destination.end(),
         std::make_move_iterator(source.begin()),
@@ -1442,6 +1466,11 @@ void reserve_linked(ModelRecords& records, CompiledDesign& output,
     std::array<std::size_t, 13> model { };
     std::array<std::size_t, 11> systemverilog { };
     std::array<std::size_t, 8> vhdl { };
+    // The largest capacity of each HIR table among the inputs: one that
+    // holds the whole linked table hosts it (append), and the output's is
+    // not reserved.
+    std::array<std::size_t, 11> systemverilog_room { };
+    std::array<std::size_t, 8> vhdl_room { };
     for (const auto& input : inputs) {
         const auto& m = input.semantics;
         std::size_t at = 0;
@@ -1456,22 +1485,38 @@ void reserve_linked(ModelRecords& records, CompiledDesign& output,
         }
         const auto& s = input.systemverilog_hir;
         at = 0;
-        for (const auto size : { s.units().size(), s.declarations().size(),
-                 s.types().size(), s.expressions().size(),
-                 s.statements().size(), s.processes().size(),
-                 s.classes().size(), s.instances().size(), s.udps().size(),
-                 s.dpi_declarations().size(),
-                 s.covergroup_instances().size() }) {
-            systemverilog[at++] += size;
-        }
+        const auto count_systemverilog = [&](const auto& table) {
+            systemverilog[at] += table.size();
+            systemverilog_room[at]
+                = std::max(systemverilog_room[at], table.capacity());
+            ++at;
+        };
+        count_systemverilog(s.units());
+        count_systemverilog(s.declarations());
+        count_systemverilog(s.types());
+        count_systemverilog(s.expressions());
+        count_systemverilog(s.statements());
+        count_systemverilog(s.processes());
+        count_systemverilog(s.classes());
+        count_systemverilog(s.instances());
+        count_systemverilog(s.udps());
+        count_systemverilog(s.dpi_declarations());
+        count_systemverilog(s.covergroup_instances());
         const auto& v = input.vhdl_hir;
         at = 0;
-        for (const auto size : { v.units().size(), v.declarations().size(),
-                 v.types().size(), v.overload_sets().size(),
-                 v.expressions().size(), v.statements().size(),
-                 v.processes().size(), v.instances().size() }) {
-            vhdl[at++] += size;
-        }
+        const auto count_vhdl = [&](const auto& table) {
+            vhdl[at] += table.size();
+            vhdl_room[at] = std::max(vhdl_room[at], table.capacity());
+            ++at;
+        };
+        count_vhdl(v.units());
+        count_vhdl(v.declarations());
+        count_vhdl(v.types());
+        count_vhdl(v.overload_sets());
+        count_vhdl(v.expressions());
+        count_vhdl(v.statements());
+        count_vhdl(v.processes());
+        count_vhdl(v.instances());
     }
     // records and output hold the first input already; inputs are the rest.
     reserve_total(records.source_files, records.source_files.size() + model[0]);
@@ -1490,27 +1535,34 @@ void reserve_linked(ModelRecords& records, CompiledDesign& output,
         records.statement_identities.size() + model[11]);
     reserve_total(records.process_identities,
         records.process_identities.size() + model[12]);
+    const auto reserve_unless_hosted = [](auto& table, const std::size_t added,
+                                           const std::size_t room) {
+        const auto total = table.size() + added;
+        if (room < total) {
+            reserve_total(table, total);
+        }
+    };
     auto& s = output.systemverilog_hir;
-    reserve_total(s.mutable_units(), s.units().size() + systemverilog[0]);
-    reserve_total(s.mutable_declarations(), s.declarations().size() + systemverilog[1]);
-    reserve_total(s.mutable_types(), s.types().size() + systemverilog[2]);
-    reserve_total(s.mutable_expressions(), s.expressions().size() + systemverilog[3]);
-    reserve_total(s.mutable_statements(), s.statements().size() + systemverilog[4]);
-    reserve_total(s.mutable_processes(), s.processes().size() + systemverilog[5]);
-    reserve_total(s.mutable_classes(), s.classes().size() + systemverilog[6]);
-    reserve_total(s.mutable_instances(), s.instances().size() + systemverilog[7]);
-    reserve_total(s.mutable_udps(), s.udps().size() + systemverilog[8]);
-    reserve_total(s.mutable_dpi_declarations(), s.dpi_declarations().size() + systemverilog[9]);
-    reserve_total(s.mutable_covergroup_instances(), s.covergroup_instances().size() + systemverilog[10]);
+    reserve_unless_hosted(s.mutable_units(), systemverilog[0], systemverilog_room[0]);
+    reserve_unless_hosted(s.mutable_declarations(), systemverilog[1], systemverilog_room[1]);
+    reserve_unless_hosted(s.mutable_types(), systemverilog[2], systemverilog_room[2]);
+    reserve_unless_hosted(s.mutable_expressions(), systemverilog[3], systemverilog_room[3]);
+    reserve_unless_hosted(s.mutable_statements(), systemverilog[4], systemverilog_room[4]);
+    reserve_unless_hosted(s.mutable_processes(), systemverilog[5], systemverilog_room[5]);
+    reserve_unless_hosted(s.mutable_classes(), systemverilog[6], systemverilog_room[6]);
+    reserve_unless_hosted(s.mutable_instances(), systemverilog[7], systemverilog_room[7]);
+    reserve_unless_hosted(s.mutable_udps(), systemverilog[8], systemverilog_room[8]);
+    reserve_unless_hosted(s.mutable_dpi_declarations(), systemverilog[9], systemverilog_room[9]);
+    reserve_unless_hosted(s.mutable_covergroup_instances(), systemverilog[10], systemverilog_room[10]);
     auto& v = output.vhdl_hir;
-    reserve_total(v.mutable_units(), v.units().size() + vhdl[0]);
-    reserve_total(v.mutable_declarations(), v.declarations().size() + vhdl[1]);
-    reserve_total(v.mutable_types(), v.types().size() + vhdl[2]);
-    reserve_total(v.mutable_overload_sets(), v.overload_sets().size() + vhdl[3]);
-    reserve_total(v.mutable_expressions(), v.expressions().size() + vhdl[4]);
-    reserve_total(v.mutable_statements(), v.statements().size() + vhdl[5]);
-    reserve_total(v.mutable_processes(), v.processes().size() + vhdl[6]);
-    reserve_total(v.mutable_instances(), v.instances().size() + vhdl[7]);
+    reserve_unless_hosted(v.mutable_units(), vhdl[0], vhdl_room[0]);
+    reserve_unless_hosted(v.mutable_declarations(), vhdl[1], vhdl_room[1]);
+    reserve_unless_hosted(v.mutable_types(), vhdl[2], vhdl_room[2]);
+    reserve_unless_hosted(v.mutable_overload_sets(), vhdl[3], vhdl_room[3]);
+    reserve_unless_hosted(v.mutable_expressions(), vhdl[4], vhdl_room[4]);
+    reserve_unless_hosted(v.mutable_statements(), vhdl[5], vhdl_room[5]);
+    reserve_unless_hosted(v.mutable_processes(), vhdl[6], vhdl_room[6]);
+    reserve_unless_hosted(v.mutable_instances(), vhdl[7], vhdl_room[7]);
 }
 
 void append_hir(sv::Hir& destination, sv::Hir source)

@@ -685,6 +685,8 @@ void append_snapshot(ParsedSnapshot& into, ParsedSnapshot&& part)
       added.systemverilog_scope_prefixes);
   design.vhdl_profile_compatible
       = design.vhdl_profile_compatible && added.vhdl_profile_compatible;
+  design.vhdl_token_count += added.vhdl_token_count;
+  design.systemverilog_token_count += added.systemverilog_token_count;
   append(into.result.diagnostics, part.result.diagnostics);
   append(into.sources, part.sources);
   append(into.unit_source_orders, part.unit_source_orders);

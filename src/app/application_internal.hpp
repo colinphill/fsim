@@ -379,6 +379,15 @@ class_property_descriptor(
     const frontend::ParsedDesign& parsed,
     semantic::Model& semantics);
 
+// The check pipeline's form (analysis plan step C1): each VHDL unit's syntax
+// tree is released as soon as its executable HIR is complete, so the trees
+// shrink while the HIR grows instead of both peaking together. Nothing reads
+// a VHDL unit's syntax after that (the SystemVerilog builders skip it by its
+// language, which the released unit keeps with its kind and names).
+[[nodiscard]] semantic::vhdl::Hir build_vhdl_hir_releasing_syntax(
+    frontend::ParsedDesign& parsed,
+    semantic::Model& semantics);
+
 // The mode views and view-based interfaces of `units` (IEEE 1076-2019
 // 6.5.2), composed on the names analysis stored: run after
 // semantic::analyze_vhdl_names (gate BD2 K3).
@@ -389,10 +398,13 @@ bool validate_vhdl_mode_view_hir(
     const semantic::vhdl::Hir& hir,
     diagnostic::Engine& diagnostics);
 
+// With `release`, the VHDL units of `parsed` (the same design) are released
+// one by one as their executable HIR is complete.
 void complete_vhdl_executable_hir(
     const frontend::ParsedDesign& parsed,
     semantic::Model& semantics,
-    semantic::vhdl::Hir& hir);
+    semantic::vhdl::Hir& hir,
+    frontend::ParsedDesign* release = nullptr);
 
 [[nodiscard]] semantic::sv::Hir build_systemverilog_hir(
     const frontend::ParsedDesign& parsed,

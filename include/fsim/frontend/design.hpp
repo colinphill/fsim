@@ -2144,6 +2144,12 @@ struct ParsedDesign {
     // Compilation copies the status into each owning VHDL HIR unit before
     // this transient parser state is destroyed.
     bool vhdl_profile_compatible { true };
+    // The tokens of the VHDL sources parsed into this design: the HIR build
+    // sizes its tables from it once, for the compile, its link and its
+    // analysis (analysis plan C2), instead of regrowing them.
+    std::size_t vhdl_token_count { };
+    // Likewise the tokens of the SystemVerilog and Verilog sources.
+    std::size_t systemverilog_token_count { };
 
     [[nodiscard]] const DesignUnit* find(UnitKind kind,
         std::string_view name) const noexcept;
