@@ -834,7 +834,7 @@ struct Type {
     bool is_signed { };
     // Retained until elaboration even when packed_range is already known, so a
     // parameterized unit can be specialized independently at every instance.
-    std::optional<PackedRangeExpression> packed_range_expression;
+    support::RareOptional<PackedRangeExpression> packed_range_expression;
     // Source-ordered SystemVerilog packed dimensions. A single dimension keeps
     // using packed_range_expression for compatibility; two or more dimensions
     // are retained here while packed_range mirrors their flattened width once
@@ -1865,11 +1865,11 @@ struct ParameterDeclaration {
     ParameterKind kind { ParameterKind::Value };
     // SystemVerilog type parameters retain a data-type default separately from
     // value expressions. Empty denotes a required type actual.
-    std::optional<Type> default_type;
+    support::RareOptional<Type> default_type;
     // VHDL-2008 interface function generics retain their complete supported
     // profile and optional named/box default independently from value/type
     // defaults.
-    std::optional<InterfaceFunctionProfile> function_profile;
+    support::RareOptional<InterfaceFunctionProfile> function_profile;
     // VHDL-2008 interface procedure generics retain formal object classes,
     // modes, types, and optional named/box defaults separately from functions.
     std::optional<InterfaceProcedureProfile> procedure_profile;
