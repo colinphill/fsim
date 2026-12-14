@@ -2469,7 +2469,7 @@ endmodule
         }
     }
     for (auto& span : portable_records.source_spans) {
-        const auto path = std::filesystem::path { span.logical_name };
+        const auto path = std::filesystem::path { span.logical_name.str() };
         if (path.is_absolute()) {
             span.logical_name = path.filename().generic_string();
         }

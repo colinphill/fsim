@@ -630,6 +630,7 @@ add_library(
   src/support/sha256.cpp
   src/support/sqlite_database.cpp
   src/support/stack_growth.cpp
+  src/support/interned_text.cpp
   src/support/symbol.cpp
   src/support/teardown.cpp
   src/support/trace.cpp

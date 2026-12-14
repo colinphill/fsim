@@ -2,6 +2,7 @@
 #pragma once
 
 #include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/interned_text.hpp"
 
 #include <shared_mutex>
 #include <mutex>
@@ -325,7 +326,7 @@ struct Expansion {
 struct SourceSpan {
     SourceSpanId id;
     SourceFileId file;
-    std::string logical_name;
+    support::InternedText logical_name;
     SourcePosition begin;
     SourcePosition end;
     std::optional<ExpansionId> expansion;
@@ -707,7 +708,7 @@ private:
     };
     struct SpanKey {
         SourceFileId file;
-        std::string logical_name;
+        support::InternedText logical_name;
         SourcePosition begin;
         SourcePosition end;
         std::optional<ExpansionId> expansion;

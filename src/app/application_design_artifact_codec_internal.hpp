@@ -1894,6 +1894,7 @@ namespace codec_detail {
         } else if constexpr (DenseId<Field>) {
             return field.value() == Field {}.value();
         } else if constexpr (std::same_as<Field, std::string>
+            || std::same_as<Field, support::InternedText>
             || IsVector<Field>::value || IsSpan<Field>::value) {
             if constexpr (requires { field.size(); }) {
                 return field.size() == 0U;
@@ -1911,7 +1912,8 @@ namespace codec_detail {
     template <typename Field>
     inline constexpr bool sparse_omissible = std::is_floating_point_v<Field>
         || std::is_integral_v<Field> || std::is_enum_v<Field> || DenseId<Field>
-        || std::same_as<Field, std::string> || IsVector<Field>::value
+        || std::same_as<Field, std::string>
+        || std::same_as<Field, support::InternedText> || IsVector<Field>::value
         || IsSpan<Field>::value || IsOptional<Field>::value || IsSharedPtr<Field>::value;
 
     template <typename T>
@@ -2146,7 +2148,8 @@ namespace codec_detail {
             return sizeof(Value);
         } else if constexpr (
             std::same_as<Value, runtime::simir::InternedString>
-            || std::same_as<Value, frontend::SourceName>) {
+            || std::same_as<Value, frontend::SourceName>
+            || std::same_as<Value, support::InternedText>) {
             return add_serialization_capacity(sizeof(std::uint64_t),
                 std::min(value.str().size(), kMaximumSerializationReserve));
         } else if constexpr (std::same_as<Value, support::SymbolId>) {
@@ -2408,7 +2411,9 @@ namespace codec_detail {
                     }
                 }
             } else if constexpr (
-                std::same_as<Value, frontend::SourceName>) {
+                std::same_as<Value, frontend::SourceName>
+                || std::same_as<Value, support::InternedText>) {
+                // Written as its text, as a plain string is.
                 write(value.str());
             } else if constexpr (std::same_as<Value, support::SymbolId>) {
                 // A symbol is written as its text: ids are process-local and
@@ -3105,7 +3110,8 @@ namespace codec_detail {
                     }
                     return true;
                 } else if constexpr (
-                    std::same_as<Value, frontend::SourceName>) {
+                    std::same_as<Value, frontend::SourceName>
+                    || std::same_as<Value, support::InternedText>) {
                     std::string decoded;
                     if (!read(decoded)) {
                         return false;

@@ -153,7 +153,7 @@ std::string canonical_identity(
         [](auto& output, const auto& span) {
             output.push_back(
                 "span|" + id_text(span.id) + '|' + id_text(span.file) + '|'
-                + span.logical_name + '|' + std::to_string(span.begin.offset)
+                + span.logical_name.str() + '|' + std::to_string(span.begin.offset)
                 + '|' + std::to_string(span.end.offset) + '|'
                 + optional_id_text(span.expansion));
         });

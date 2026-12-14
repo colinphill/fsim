@@ -498,7 +498,7 @@ void assert_included_header_auxiliary_records(
     const auto source_is_header = [&](const fsim::semantic::SourceSpanId id) {
         assert(id.valid() && id.value() < design.semantics.source_spans().size());
         const auto& span = design.semantics.source_spans()[id.value()];
-        return std::filesystem::path { span.logical_name }.filename()
+        return std::filesystem::path { span.logical_name.str() }.filename()
             == "included_auxiliary.svh";
     };
     const auto owner_unit = [&](const fsim::semantic::ScopeId scope) {
@@ -539,7 +539,7 @@ void assert_included_header_auxiliary_records(
     assert(source_is_header(macro_type_token->source));
     const auto& macro_source
         = design.semantics.source_spans()[macro_type_token->source.value()];
-    assert(macro_source.logical_name.find(
+    assert(macro_source.logical_name.str().find(
                "/producer-only/logical/included_auxiliary.svh")
         == std::string::npos);
     const auto expansions = semantic_expansion_stack(
@@ -1623,7 +1623,7 @@ void run_systemverilog_child_hierarchy_handoff_test(
         assert(derived_source.valid());
         const auto producer_source_name
             = derived_fixture.semantics.source_spans()[derived_source.value()]
-                  .logical_name;
+                  .logical_name.str();
         derived_expression->generated_text
             = fsim::semantic::sv::GeneratedTextKind::
                 systemverilog_file_macro_derived;

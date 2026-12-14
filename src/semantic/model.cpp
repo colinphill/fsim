@@ -275,7 +275,7 @@ SourceSpanId Model::intern_source_span(
     if (!source_span_index_built_) {
         build_source_span_index();
     }
-    SpanKey key{file, std::move(logical_name), begin, end, expansion};
+    SpanKey key{file, support::InternedText { logical_name }, begin, end, expansion};
     if (const auto found = source_span_by_key_.find(key);
         found != source_span_by_key_.end()) {
         return found->second;

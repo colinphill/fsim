@@ -3016,7 +3016,7 @@ Simulation::Impl::Impl(
             if (const auto source = vhdl_psl->directive_source(attempt.source_span);
                 source && source->value() < spans.size()) {
                 const auto& span = spans[source->value()];
-                auto path = span.logical_name;
+                std::string path = span.logical_name.str();
                 const auto& files = built.semantics.source_files();
                 if (path.empty() && span.file.value() < files.size()) {
                     path = files[span.file.value()].physical_name;
@@ -3179,7 +3179,7 @@ Simulation::Impl::Impl(
             const auto& spans = built.semantics.source_spans();
             if (source_span.value() < spans.size()) {
                 const auto& span = spans[source_span.value()];
-                auto path = span.logical_name;
+                std::string path = span.logical_name.str();
                 const auto& files = built.semantics.source_files();
                 if (path.empty() && span.file.value() < files.size()) {
                     path = files[span.file.value()].physical_name;
@@ -3216,7 +3216,7 @@ Simulation::Impl::Impl(
             const auto& spans = built.semantics.source_spans();
             if (source_span.value() < spans.size()) {
                 const auto& span = spans[source_span.value()];
-                auto path = span.logical_name;
+                std::string path = span.logical_name.str();
                 const auto& files = built.semantics.source_files();
                 if (path.empty() && span.file.value() < files.size()) {
                     path = files[span.file.value()].physical_name;
@@ -3250,7 +3250,7 @@ Simulation::Impl::Impl(
             const auto& spans = built.semantics.source_spans();
             if (source_span.value() < spans.size()) {
                 const auto& span = spans[source_span.value()];
-                auto path = span.logical_name;
+                std::string path = span.logical_name.str();
                 const auto& files = built.semantics.source_files();
                 if (path.empty() && span.file.value() < files.size()) {
                     path = files[span.file.value()].physical_name;

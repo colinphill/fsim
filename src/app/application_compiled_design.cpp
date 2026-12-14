@@ -687,6 +687,29 @@ bool relocate_name(
     return false;
 }
 
+// A span's logical name (interned, analysis plan C3): relocated like any
+// name, then interned again.
+bool relocate_name(
+    support::InternedText& name,
+    const SourceMappingIndex& mappings,
+    diagnostic::Engine& diagnostics)
+{
+    if (name.empty()) {
+        return true;
+    }
+    const auto& projection = memoized_source_name(name.str(), mappings);
+    if (name != projection.first) {
+        name = projection.first;
+    }
+    if (projection.second) {
+        return true;
+    }
+    diagnostics.error(
+        "FSIM-ART-HIR-001",
+        "compiled HIR retains an unmapped producer source path: " + name.str());
+    return false;
+}
+
 // An expansion description is text that embeds source locations
 // ("... defined at <path>:<line>:<column>, expanded at ..."): only its
 // embedded paths are relocated, never the description as a whole name.

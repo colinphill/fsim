@@ -168,7 +168,7 @@ frontend::SourceSpan compiled_source_span(
         return result;
     }
     const auto& span = spans[source.value()];
-    result.source_name = span.logical_name;
+    result.source_name = span.logical_name.str();
     result.begin = { static_cast<std::size_t>(span.begin.offset),
         span.begin.line, span.begin.column };
     result.end = { static_cast<std::size_t>(span.end.offset),

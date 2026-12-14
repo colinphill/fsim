@@ -13943,7 +13943,7 @@ private:
             const auto& spans = simulation_.semantics().source_spans();
             if (declaration->source.value() < spans.size()) {
                 const auto& span = spans[declaration->source.value()];
-                return runtime::simir::SourceLocation { span.logical_name,
+                return runtime::simir::SourceLocation { span.logical_name.str(),
                     span.begin.line, span.begin.column };
             }
         }
