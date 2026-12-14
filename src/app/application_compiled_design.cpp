@@ -47,7 +47,16 @@ struct SourceMappingIndex {
     std::set<std::string, std::less<>> logical_names;
     // Projections by input name: source spans repeat a few names, and an
     // unmapped name otherwise compares against every mapping each time.
-    mutable std::unordered_map<std::string, std::pair<std::string, bool>>
+    // Found by the name's view (no key string is built per span).
+    struct NameHash {
+        using is_transparent = void;
+        std::size_t operator()(const std::string_view name) const noexcept
+        {
+            return std::hash<std::string_view> { }(name);
+        }
+    };
+    mutable std::unordered_map<std::string, std::pair<std::string, bool>,
+        NameHash, std::equal_to<>>
         projections;
     // The mapping each embedded source path is equivalent to, if any.
     mutable std::unordered_map<std::string, std::optional<std::size_t>>
@@ -626,6 +635,23 @@ SourceNameProjection project_uncached_source_name(
     return { std::move(projected), false };
 }
 
+// The memoized projection of a non-empty name (a reference into the
+// memo, which never moves its entries).
+const std::pair<std::string, bool>& memoized_source_name(
+    const std::string_view name,
+    const SourceMappingIndex& mappings)
+{
+    if (const auto cached = mappings.projections.find(name);
+        cached != mappings.projections.end()) {
+        return cached->second;
+    }
+    auto projection = project_uncached_source_name(name, mappings);
+    return mappings.projections
+        .emplace(std::string { name },
+            std::pair { std::move(projection.value), projection.valid })
+        .first->second;
+}
+
 SourceNameProjection project_source_name(
     const std::string_view name,
     const SourceMappingIndex& mappings)
@@ -633,15 +659,8 @@ SourceNameProjection project_source_name(
     if (name.empty()) {
         return { std::string { name }, true };
     }
-    std::string key { name };
-    if (const auto cached = mappings.projections.find(key);
-        cached != mappings.projections.end()) {
-        return { cached->second.first, cached->second.second };
-    }
-    auto projection = project_uncached_source_name(name, mappings);
-    mappings.projections.emplace(std::move(key),
-        std::pair { projection.value, projection.valid });
-    return projection;
+    const auto& projection = memoized_source_name(name, mappings);
+    return { projection.first, projection.second };
 }
 
 bool relocate_name(
@@ -649,9 +668,17 @@ bool relocate_name(
     const SourceMappingIndex& mappings,
     diagnostic::Engine& diagnostics)
 {
-    auto projection = project_source_name(name, mappings);
-    name = std::move(projection.value);
-    if (projection.valid) {
+    if (name.empty()) {
+        return true;
+    }
+    // Assigned in place: the name's buffer is reused (a span per source
+    // position names one file; R9).
+    const auto& projection = memoized_source_name(name, mappings);
+    const bool valid = projection.second;
+    if (name != projection.first) {
+        name.assign(projection.first);
+    }
+    if (valid) {
         return true;
     }
     diagnostics.error(
