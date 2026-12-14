@@ -34725,16 +34725,6 @@ bool HierarchyBuilder::validate_compiled_vhdl_port_actual_compatibility(
                   // Association converts by length; bounds and direction may differ (IEEE
                   // 1076-2008 6.5.7.1 and 14.3.5).
                   .vhdl_array_lengths_match(formal_subtype, formal_declaration.scope, *actual_hir_subtype, actual_hir_scope.value_or(expression->vhdl->scope));
-        // The actual's subtype is evaluated with the child's specialization:
-        // a bound written with the parent's generics (UVVM apb_vvc_tb's
-        // `t_apb_if(paddr(GC_ADDR_WIDTH-1 downto 0))` record element) reads
-        // their defaults there. The elaborated actual's width, the formal's
-        // element width times the actual's length, decides then (6.5.7.1).
-        if (array_shapes_match && !*array_shapes_match && formal_layout
-            && formal_layout->width != 0U
-            && formal_layout->width == actual_info.width) {
-            array_shapes_match = true;
-        }
         if (array_shapes_match && !*array_shapes_match) {
             report(
                 code("FSIM-ELAB-BIND-031"),
@@ -39426,12 +39416,50 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
         if (formal_declaration.subtype
             && !formal_infers_subtype
             && *actual_signal < design_.signal_info_.size()) {
+            // The actual's bounds are evaluated where it is written, with the
+            // parent's generics (UVVM apb_vvc_tb's `t_apb_if(paddr(
+            // GC_ADDR_WIDTH-1 downto 0))` with GC_ADDR_WIDTH overridden); the
+            // check compares them with the formal's in the child (6.5.7.1).
+            auto folded_actual_subtype = actual_hir_subtype;
+            if (folded_actual_subtype) {
+                const auto fold = [&](semantic::vhdl::RangeConstraint& range) {
+                    std::optional<std::int64_t> left = range.left;
+                    std::optional<std::int64_t> right = range.right;
+                    if (range.left_expression) {
+                        left = port_actual_specialization
+                            .evaluate_integral_expression(*range.left_expression);
+                    }
+                    if (range.right_expression) {
+                        right = port_actual_specialization
+                            .evaluate_integral_expression(*range.right_expression);
+                    }
+                    if (!left || !right) {
+                        return; // kept as written
+                    }
+                    range.left = left;
+                    range.right = right;
+                    range.left_expression.reset();
+                    range.right_expression.reset();
+                    if (range.direction_from_bounds) {
+                        range.descending = *left > *right;
+                        range.direction_from_bounds = false;
+                    }
+                };
+                for (auto& range : folded_actual_subtype->constraints) {
+                    fold(range);
+                }
+                for (auto& element : folded_actual_subtype->element_constraints) {
+                    for (auto& range : element.constraints) {
+                        fold(range);
+                    }
+                }
+            }
             if (!validate_compiled_vhdl_port_actual_compatibility(
                     CompiledVhdlPortCompatibilityContext {
                         formal_declaration,
                         *actual_signal,
                         actual_hir_type,
-                        actual_hir_subtype,
+                        folded_actual_subtype,
                         actual_hir_declaration,
                         actual_hir_scope,
                         expression ? &*expression : nullptr,
