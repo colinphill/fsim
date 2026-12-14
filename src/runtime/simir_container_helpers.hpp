@@ -440,8 +440,21 @@ inline void require_same_type(
     const PackedLogic4& right)
 {
     if (type.signed_indices) {
-        const auto lhs_negative = left.get(type.index_width - 1U) == Logic4::one;
-        const auto rhs_negative = right.get(type.index_width - 1U) == Logic4::one;
+        // The sign bit (a 1: aval set, bval clear) from the plane words; a
+        // nine-valued key reads it through get().
+        const auto sign_one = [&](const PackedLogic4& key) {
+            const auto bit = static_cast<std::size_t>(type.index_width) - 1U;
+            if (key.is_logic9() || bit >= key.width()) {
+                return key.get(bit) == Logic4::one;
+            }
+            const auto aval = key.aval_words();
+            const auto bval = key.bval_words();
+            const auto word = bit / 64U;
+            const auto mask = std::uint64_t { 1U } << (bit % 64U);
+            return (aval[word] & mask) != 0U && (bval[word] & mask) == 0U;
+        };
+        const auto lhs_negative = sign_one(left);
+        const auto rhs_negative = sign_one(right);
         if (lhs_negative != rhs_negative) {
             return lhs_negative;
         }

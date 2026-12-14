@@ -1937,6 +1937,80 @@ std::optional<bool> Interpreter::Impl::StaticKernel::container_read_in_place(
         std::optional<RegisterId> { op.destination }, two_state_code);
 }
 
+std::optional<std::size_t> Interpreter::Impl::StaticKernel::associative_entry_in_place(
+    const CompiledBody& body, const Word* registers, const std::uint32_t base,
+    const std::uint32_t member_index, const ContainerValue& source,
+    const RegisterId index, bool& present)
+{
+    // The entry of an integral-keyed associative array in a reference-format
+    // register (IEEE 1800-2023 7.8) for a known key of the index's width,
+    // found as execute_container_operation finds it (lower_key); none for any
+    // other key (the bridge reports it).
+    const auto& type = source.type;
+    if (!type.associative || type.string_indices) {
+        return std::nullopt;
+    }
+    const auto key = register_operand(body, registers, member_index, base, index);
+    if (key.width() != type.index_width || key.is_logic9()
+        || std::ranges::any_of(key.bval_words(),
+            [](const std::uint64_t word) { return word != 0U; })) {
+        return std::nullopt;
+    }
+    const auto at = lower_key(source, key);
+    present = at < source.keys.size() && key_equal(source.keys[at], key);
+    return at;
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::associative_read_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const ContainerRead& op, const bool two_state_code)
+{
+    // a[k] of an associative array in a reference-format register whose
+    // entry exists: the element straight to the destination through the
+    // generic bridge's store (a missing entry, with its default or warning,
+    // takes the bridge).
+    auto& member = members_[member_index];
+    if (op.string_index || profile_ || shadow_ != nullptr || reference_stores_reported()
+        || !member.dynamic_container(op.source)
+        || op.destination >= member.registers.size()) {
+        return std::nullopt;
+    }
+    const auto& source = *member.dynamic_containers[op.source];
+    bool present = false;
+    const auto at = associative_entry_in_place(body, registers, inst.y, member_index,
+        source, op.index, present);
+    if (!at || !present) {
+        return std::nullopt;
+    }
+    member.registers[op.destination] = source.elements[*at];
+    return generic_store_result(body, registers, inst, member_index,
+        std::optional<RegisterId> { op.destination }, two_state_code);
+}
+
+std::optional<bool> Interpreter::Impl::StaticKernel::associative_exists_in_place(
+    CompiledBody& body, Word* registers, const KInst& inst,
+    const std::uint32_t member_index, const ContainerExists& op, const bool two_state_code)
+{
+    // a.exists(k) of an associative array in a reference-format register
+    // (IEEE 1800-2023 7.9.3): 1 or 0 as execute_container_operation writes
+    // it.
+    auto& member = members_[member_index];
+    if (op.string_index || profile_ || shadow_ != nullptr || reference_stores_reported()
+        || !member.dynamic_container(op.source)
+        || op.destination >= member.registers.size()) {
+        return std::nullopt;
+    }
+    const auto& source = *member.dynamic_containers[op.source];
+    bool present = false;
+    if (!associative_entry_in_place(body, registers, inst.y, member_index, source,
+            op.index, present)) {
+        return std::nullopt;
+    }
+    member.registers[op.destination] = PackedLogic4::from_aval_bval(32, present ? 1U : 0U, 0);
+    return generic_store_result(body, registers, inst, member_index,
+        std::optional<RegisterId> { op.destination }, two_state_code);
+}
+
 std::optional<bool> Interpreter::Impl::StaticKernel::container_write_in_place(
     CompiledBody& body, Word* registers, const KInst& inst,
     const std::uint32_t member_index, const ContainerWrite& op)
@@ -2016,6 +2090,16 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
     }
     if constexpr (std::is_same_v<T, ContainerRead>) {
         if (const auto stop = container_read_in_place(
+                body, registers, inst, member_index, op, two_state_code)) {
+            return *stop;
+        }
+        if (const auto stop = associative_read_in_place(
+                body, registers, inst, member_index, op, two_state_code)) {
+            return *stop;
+        }
+    }
+    if constexpr (std::is_same_v<T, ContainerExists>) {
+        if (const auto stop = associative_exists_in_place(
                 body, registers, inst, member_index, op, two_state_code)) {
             return *stop;
         }

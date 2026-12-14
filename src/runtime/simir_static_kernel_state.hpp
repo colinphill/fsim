@@ -2764,7 +2764,16 @@ private:
     std::optional<bool> container_read_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const ContainerRead& op, bool two_state_code);
-    std::optional<bool> container_write_in_place(CompiledBody& body,
+    std::optional<std::size_t> associative_entry_in_place(const static_kernel_detail::CompiledBody& body,
+        const Word* registers, std::uint32_t base, std::uint32_t member_index,
+        const ContainerValue& source, RegisterId index, bool& present);
+    std::optional<bool> associative_read_in_place(static_kernel_detail::CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member_index, const ContainerRead& op,
+        bool two_state_code);
+    std::optional<bool> associative_exists_in_place(static_kernel_detail::CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member_index, const ContainerExists& op,
+        bool two_state_code);
+    std::optional<bool> container_write_in_place(static_kernel_detail::CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const ContainerWrite& op);
     [[nodiscard]] bool out_copy_moves(const Member& callee,
