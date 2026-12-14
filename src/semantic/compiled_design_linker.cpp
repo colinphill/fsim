@@ -1613,13 +1613,43 @@ void relocate_hir(vhdl::Hir& hir, const Relocation& relocation)
 // Objects compiled from one source each carry its file, expansion and span
 // records. Linking keeps one record per file (name and digest), expansion and
 // span, so a position in a shared source has one ID in the linked design.
+// A source span as the link deduplicates it: file, interned logical name
+// (one pointer per distinct name: analysis plan C3), positions, expansion.
+struct LinkedSpanKey {
+    std::uint32_t file { };
+    support::InternedText logical_name;
+    SourcePosition begin;
+    SourcePosition end;
+    std::uint32_t expansion { };
+
+    bool operator==(const LinkedSpanKey&) const = default;
+};
+
+struct LinkedSpanKeyHash {
+    [[nodiscard]] std::size_t operator()(const LinkedSpanKey& key) const noexcept
+    {
+        // The name hashes by its pooled address: equal names are one string.
+        auto seed = std::hash<const void*> { }(&key.logical_name.str());
+        const auto mix = [&](const std::uint64_t value) {
+            seed ^= std::hash<std::uint64_t> { }(value) + 0x9e3779b97f4a7c15ULL
+                + (seed << 6U) + (seed >> 2U);
+        };
+        mix(key.file);
+        mix(key.begin.offset);
+        mix((static_cast<std::uint64_t>(key.begin.line) << 32U) | key.begin.column);
+        mix(key.end.offset);
+        mix((static_cast<std::uint64_t>(key.end.line) << 32U) | key.end.column);
+        mix(key.expansion);
+        return seed;
+    }
+};
+
 struct LinkedSourceIndex {
     std::map<std::pair<std::string, std::string>, std::uint32_t> files;
     std::map<std::pair<std::uint32_t, std::string>, std::uint32_t> expansions;
-    std::map<std::tuple<std::uint32_t, std::string, SourcePosition,
-                 SourcePosition, std::uint32_t>,
-        std::uint32_t>
-        spans;
+    // Looked up and inserted only, never iterated: a hash map (the ordered
+    // map of string keys was the link's largest cost after step C).
+    std::unordered_map<LinkedSpanKey, std::uint32_t, LinkedSpanKeyHash> spans;
 };
 
 struct SourceMerge {
@@ -1695,9 +1725,10 @@ void index_linked_sources(
             { optional_index(expansion.parent), expansion.description },
             expansion.id.value());
     }
+    index.spans.reserve(records.source_spans.size());
     for (const auto& span : records.source_spans) {
-        index.spans.try_emplace({ span.file.value(), span.logical_name,
-                                    span.begin, span.end,
+        index.spans.try_emplace(LinkedSpanKey { span.file.value(),
+                                    span.logical_name, span.begin, span.end,
                                     optional_index(span.expansion) },
             span.id.value());
     }
@@ -1774,12 +1805,29 @@ void merge_linked_sources(const Relocation& relocation,
     next = relocation.source_span;
     for (const auto& span : records.source_spans) {
         assign(index.spans,
-            std::tuple { mapped(span.file.value(), relocation.source_file,
-                             merge.file),
+            LinkedSpanKey { mapped(span.file.value(), relocation.source_file,
+                                merge.file),
                 span.logical_name, span.begin, span.end,
                 mapped(optional_index(span.expansion), relocation.expansion,
                     merge.expansion) },
             next, merge.span, keep_span);
+    }
+    // Nothing merged (the input's files are new to the link, the usual case
+    // for an object's own sources): every record keeps its relocated ID, so
+    // no record needs rewriting.
+    const auto identity = [](const std::vector<std::uint32_t>& mapping,
+                              const std::uint32_t base) {
+        for (std::size_t index = 0; index < mapping.size(); ++index) {
+            if (mapping[index] != base + index) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (identity(merge.file, relocation.source_file)
+        && identity(merge.expansion, relocation.expansion)
+        && identity(merge.span, relocation.source_span)) {
+        return;
     }
     merge_sources(records, merge);
     merge_sources(systemverilog.mutable_units(), merge);
