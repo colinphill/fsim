@@ -107,6 +107,17 @@ struct CompiledUdpIdentity {
     std::span<const CompiledUdpIdentity> udp_identities,
     std::span<const std::string> supporting_libraries = {});
 
+/// The same selection of a design the caller gives up: when it selects every
+/// unit, class and primitive, the design itself is returned, not normalized
+/// (a caller that links the result, whose link finalizes it); otherwise as
+/// above.
+[[nodiscard]] CompiledLinkResult extract_compiled_objects(
+    CompiledDesign&& design,
+    std::span<const UnitId> units,
+    std::span<const std::string> class_identities,
+    std::span<const CompiledUdpIdentity> udp_identities,
+    std::span<const std::string> supporting_libraries = {});
+
 /// One object's selection for extract_compiled_object_set().
 struct CompiledObjectSelection {
     std::span<const UnitId> units;

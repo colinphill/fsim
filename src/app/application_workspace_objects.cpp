@@ -588,7 +588,11 @@ std::optional<CompilationWorkspace> load_workspace_objects(
         if (!libraries) {
             return std::nullopt;
         }
-        auto projected = semantic::extract_compiled_objects(*input,
+        // The object's own design is given up: whole when the selection
+        // takes all of it (each object holds the units it selects), linked
+        // below with the others.
+        auto projected = semantic::extract_compiled_objects(
+            std::move(static_cast<semantic::CompiledDesign&>(*input)),
             selected->units, selected->classes, selected->udps, *libraries);
         if (!projected.ok()) {
             diagnostics.error(std::string { workspace_object_diagnostic },

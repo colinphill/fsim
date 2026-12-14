@@ -5241,7 +5241,8 @@ CompiledLinkResult extract_compiled_objects_impl(
     const std::span<const std::string> class_identities,
     const std::span<const CompiledUdpIdentity> udp_identities,
     const std::span<const std::string> supporting_libraries,
-    const bool publish)
+    const bool publish,
+    CompiledDesign* const consumable = nullptr)
 {
     const auto supporting_library = [&](const std::string_view candidate) {
         return std::ranges::any_of(supporting_libraries,
@@ -5335,8 +5336,7 @@ CompiledLinkResult extract_compiled_objects_impl(
         }
         return ids;
     }();
-    auto result = project_compiled_design(design,
-        [&](const Unit& unit) {
+    const auto select_unit = [&](const Unit& unit) {
             if (unit.kind == UnitKind::systemverilog_compilation_unit
                 && unit.udp_holder) {
                 const bool selected = selected_udp_holders.contains(
@@ -5361,9 +5361,30 @@ CompiledLinkResult extract_compiled_objects_impl(
                 || class_owner_ids.contains(unit.id.value())
                 || (supporting_library(unit.library)
                     && !precompiled_standard_unit());
-        }, supporting_library, select_scope, select_class,
-        select_udp, "compiled-HIR catalog projection is structurally invalid",
-        publish);
+        };
+    // A design the caller gives up whose every unit, class and primitive is
+    // selected (a workspace load: each object holds the units it selects)
+    // is taken whole instead of copied: its caller links it, and that link
+    // finalizes it (A2 groundwork).
+    const bool consumed = consumable != nullptr && !publish
+        && std::ranges::all_of(design.units(), select_unit)
+        && std::ranges::all_of(design.systemverilog_hir.classes(), select_class)
+        && std::ranges::all_of(design.systemverilog_hir.udps(), select_udp);
+    CompiledLinkResult result;
+    if (consumed) {
+        if (const auto error = checked_structural_hir_error(design);
+            !error.empty()) {
+            return { std::nullopt,
+                "compiled-HIR catalog projection is structurally invalid: "
+                    + error };
+        }
+        result = { std::move(*consumable), { } };
+    } else {
+        result = project_compiled_design(design, select_unit,
+            supporting_library, select_scope, select_class, select_udp,
+            "compiled-HIR catalog projection is structurally invalid",
+            publish);
+    }
     if (!result.ok()) {
         return result;
     }
@@ -5436,6 +5457,17 @@ CompiledLinkResult extract_compiled_objects(
 {
     return extract_compiled_objects_impl(design, units, class_identities,
         udp_identities, supporting_libraries, false);
+}
+
+CompiledLinkResult extract_compiled_objects(
+    CompiledDesign&& design,
+    const std::span<const UnitId> units,
+    const std::span<const std::string> class_identities,
+    const std::span<const CompiledUdpIdentity> udp_identities,
+    const std::span<const std::string> supporting_libraries)
+{
+    return extract_compiled_objects_impl(design, units, class_identities,
+        udp_identities, supporting_libraries, false, &design);
 }
 
 bool extract_compiled_object_set(const CompiledDesign& design,
