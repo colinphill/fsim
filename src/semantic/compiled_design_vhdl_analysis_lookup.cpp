@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -355,6 +356,54 @@ struct Potential {
             return standard->overloadable();
         }
         return declaration != nullptr && overloadable(*declaration);
+    }
+
+    /// What same() compares, as one value: the entry's kind (the first of
+    /// served, implicit, undeclared, STD.STANDARD itself, another served
+    /// package, a STANDARD entry, a declaration or unit) and its identity
+    /// within that kind. Two entries are the same exactly when their keys
+    /// are equal.
+    struct Key {
+        std::uint8_t kind { };
+        std::uintptr_t first { };
+        std::uint32_t second { };
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& key) const noexcept
+        {
+            auto hash = static_cast<std::uint64_t>(key.first) * 0x9e3779b97f4a7c15ULL;
+            hash ^= (static_cast<std::uint64_t>(key.second) << 8U) | key.kind;
+            return static_cast<std::size_t>(hash ^ (hash >> 31U));
+        }
+    };
+    [[nodiscard]] Key key() const noexcept
+    {
+        if (served) {
+            return { 1U, static_cast<std::uintptr_t>(served->member),
+                served->implicit ? 1U : 0U };
+        }
+        if (implicit) {
+            return { 2U, reinterpret_cast<std::uintptr_t>(declaration), 0U };
+        }
+        if (undeclared) {
+            return { 3U, region ? std::uintptr_t { 1U } : std::uintptr_t { 0U },
+                region ? region->value() : 0U };
+        }
+        if (standard_package) {
+            return { 4U, 0U, 0U };
+        }
+        if (served_package.valid()) {
+            return { 5U, 0U, served_package.index() };
+        }
+        if (standard) {
+            return { 6U, static_cast<std::uintptr_t>(standard->declaration),
+                static_cast<std::uint32_t>(standard->kind) };
+        }
+        if (declaration != nullptr) {
+            return { 7U, reinterpret_cast<std::uintptr_t>(declaration), 0U };
+        }
+        return { 8U, 0U, unit.value() };
     }
 
     [[nodiscard]] bool same(const Potential& other) const noexcept
@@ -932,6 +981,8 @@ void collect(const Regions& regions, const support::SymbolId designator,
                 support::vhdl_symbol(from->library), designator, from);
             return std::ranges::find(primaries, hit.unit) != primaries.end();
         };
+        constexpr std::size_t kPotentialScan = 16U;
+        std::unordered_set<Potential::Key, Potential::KeyHash> potential_keys;
         for (const auto& hit : hits) {
             if (own_unit_name && !denotes_own_unit(hit)) {
                 continue;
@@ -949,12 +1000,31 @@ void collect(const Regions& regions, const support::SymbolId designator,
                     || ((direct_implicit.size() > 0U || direct_undeclared)
                         && !overloadable(*hit.declaration))
                 : direct_any && !hit.overloadable_entity();
-            const bool duplicate = std::ranges::any_of(
-                potential, [&](const Potential& earlier) {
-                    return earlier.same(hit);
-                });
+            // A short list is searched; a long one (an operator use-visible
+            // from many packages) through the keys of its entries.
+            const auto duplicate = [&] {
+                if (potential.size() < kPotentialScan) {
+                    return std::ranges::any_of(potential,
+                        [&](const Potential& earlier) { return earlier.same(hit); });
+                }
+                if (potential_keys.empty()) {
+                    for (const auto& earlier : potential) {
+                        potential_keys.insert(earlier.key());
+                    }
+                }
+                const bool found = potential_keys.contains(hit.key());
+                if (lookup_verify_enabled()
+                    && found != std::ranges::any_of(potential,
+                           [&](const Potential& earlier) { return earlier.same(hit); })) {
+                    lookup_mismatch("vhdl collect: potentially visible duplicate by key");
+                }
+                return found;
+            }();
             if (!hidden && !duplicate) {
                 potential.push_back(hit);
+                if (!potential_keys.empty()) {
+                    potential_keys.insert(potential.back().key());
+                }
             }
         }
         // 12.3: an occurrence whose visible declarations all denote the

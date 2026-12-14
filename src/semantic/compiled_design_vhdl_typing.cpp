@@ -892,11 +892,6 @@ private:
         [[nodiscard]] auto end() const noexcept { return profiles().end(); }
         [[nodiscard]] bool empty() const noexcept { return profiles().empty(); }
         [[nodiscard]] std::size_t size() const noexcept { return profiles().size(); }
-        /// A vector of the profiles the caller may change.
-        [[nodiscard]] std::vector<Profile> take() &&
-        {
-            return kept_ != nullptr ? *kept_ : std::move(built_);
-        }
 
     private:
         const std::vector<Profile>* kept_ { };
@@ -910,7 +905,8 @@ private:
     /// and kept for the typing's run (a package body names the same
     /// operators and subprograms from many places; analysis plan D1).
     [[nodiscard]] OverloadSet overloads(const support::SymbolId designator,
-        const ScopeId scope, const SourceSpanId source, const vhdl::Name* name)
+        const ScopeId scope, const SourceSpanId source, const vhdl::Name* name,
+        const Resolution* known = nullptr)
     {
         // A method of a protected-type object (5.6.2): the subprograms of
         // that designator the object's protected type declares, selected by
@@ -921,7 +917,12 @@ private:
         if (name != nullptr && selected_parts(*name).size() > 1U) {
             return OverloadSet { build_overloads(designator, scope, source, name, nullptr) };
         }
-        const auto resolution = lookup_.visible(designator, scope, regions_.begin(source));
+        // `known`: the caller's lookup_.visible() of this designator at
+        // this node (the same resolution).
+        std::optional<Resolution> computed;
+        const auto& resolution = known != nullptr
+            ? *known
+            : computed.emplace(lookup_.visible(designator, scope, regions_.begin(source)));
         auto& key = overload_key_;
         key.clear();
         const auto add_ids = [&](const auto& ids) {
@@ -3815,10 +3816,11 @@ private:
     /// list of the subprogram or design entity the object belongs to, so
     /// its operations are visible wherever the object is (12.3); they have
     /// no declaration a lookup could find.
-    void add_anonymous_operations(std::vector<Profile>& profiles,
+    [[nodiscard]] std::vector<Profile> anonymous_operations(
         const std::vector<ExpressionId>& operands, const std::size_t first,
         const support::SymbolId designator, const ScopeId scope)
     {
+        std::vector<Profile> profiles;
         std::unordered_set<std::uint32_t> added;
         for (std::size_t index = first; index < operands.size(); ++index) {
             std::vector<DeclarationId> objects;
@@ -3836,6 +3838,7 @@ private:
                 }
             }
         }
+        return profiles;
     }
 
     Interpretations operation(const Expression& e, const support::SymbolId designator,
@@ -3856,8 +3859,13 @@ private:
                            *expanded_name)) {
                 unmodeled = "the operator is selected from a generic-named prefix";
             }
-        } else if (lookup_.visible(designator, scope_of(e), regions_.begin(e.source)).undeclared) {
-            unmodeled = "a package without declarations supplies the operator";
+        }
+        std::optional<Resolution> visible;
+        if (unmodeled == nullptr && !selected) {
+            visible.emplace(lookup_.visible(designator, scope_of(e), regions_.begin(e.source)));
+            if (visible->undeclared) {
+                unmodeled = "a package without declarations supplies the operator";
+            }
         }
         if (unmodeled != nullptr) {
             // An operator a package without declarations supplies (the
@@ -3866,18 +3874,22 @@ private:
             result.unmodeled = true;
             return result;
         }
-        auto candidates = overloads(designator, scope_of(e), e.source,
-            selected ? expanded_name : nullptr).take();
-        if (!selected) {
-            add_anonymous_operations(candidates, e.operands, first, designator, scope_of(e));
-        }
-        for (const auto& profile : candidates) {
-            if (profile.parameters.size() != e.operands.size() - first
-                || !function_profile(profile)) {
-                continue;
-            }
-            if (auto meaning = apply(profile, e.operands, { }, first)) {
-                result.list.push_back(std::move(*meaning));
+        // The operator's overloads, then those of anonymous types of the
+        // operands (in this order, as one list before).
+        const auto candidates = overloads(designator, scope_of(e), e.source,
+            selected ? expanded_name : nullptr, visible ? &*visible : nullptr);
+        const auto anonymous = selected
+            ? std::vector<Profile> { }
+            : anonymous_operations(e.operands, first, designator, scope_of(e));
+        for (const auto* list : { &candidates.profiles(), &anonymous }) {
+            for (const auto& profile : *list) {
+                if (profile.parameters.size() != e.operands.size() - first
+                    || !function_profile(profile)) {
+                    continue;
+                }
+                if (auto meaning = apply(profile, e.operands, { }, first)) {
+                    result.list.push_back(std::move(*meaning));
+                }
             }
         }
         result = without_open(std::move(result));
@@ -4109,17 +4121,19 @@ private:
             result.unmodeled = true;
             return result;
         }
-        auto candidates = overloads(parts.back(), scope_of(e), e.source, &name).take();
-        if (parts.size() == 1U) {
-            add_anonymous_operations(candidates, e.operands, 0U, parts.back(), scope_of(e));
-        }
-        for (const auto& profile : candidates) {
-            if (!function_profile(profile)) {
-                continue;
-            }
-            if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
-                meaning->dereferences = method_dereferences(name);
-                result.list.push_back(std::move(*meaning));
+        const auto candidates = overloads(parts.back(), scope_of(e), e.source, &name);
+        const auto anonymous = parts.size() == 1U
+            ? anonymous_operations(e.operands, 0U, parts.back(), scope_of(e))
+            : std::vector<Profile> { };
+        for (const auto* list : { &candidates.profiles(), &anonymous }) {
+            for (const auto& profile : *list) {
+                if (!function_profile(profile)) {
+                    continue;
+                }
+                if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
+                    meaning->dereferences = method_dereferences(name);
+                    result.list.push_back(std::move(*meaning));
+                }
             }
         }
         // A call without actuals whose result is indexed: `f(i)` with an f
