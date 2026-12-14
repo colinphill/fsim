@@ -2520,11 +2520,10 @@ void VerilogParser::structure_coverage_options(
                     + (type_scope ? "type option" : "instance option"));
             continue;
         }
-        // These options of a coverpoint or cross are not applied by fsim
-        // yet (automatic bin count, cross retention); they stay errors
-        // until they are.
-        if (option_kind == Instance::auto_bin_max
-            || option_kind == Instance::cross_retain_auto_bins) {
+        // A cross's cross_retain_auto_bins is not applied by fsim yet; it
+        // stays an error until it is. (A coverpoint's auto_bin_max is: its
+        // automatic bins read it, 19.5.3, 19.7.)
+        if (option_kind == Instance::cross_retain_auto_bins) {
             error(
                 statement[2],
                 "FSIM-SV-SEM-217",

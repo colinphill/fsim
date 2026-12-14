@@ -1440,16 +1440,23 @@ static std::optional<CompilationWorkspace> check_project_pass(
   vhdl_typing_authority.emplace();
   stage.reset();
   stage.emplace("check_normalize");
-  // The units of an environment linked whole keep the annotations its
-  // links computed: no unit of it depends on one this compile analyzed
-  // (analysis plan A2b). Verify mode normalizes a copy whole and compares.
+  // The VHDL units of an environment linked whole keep the annotations its
+  // links computed (analysis plan A2b): no unit of it was defined again by
+  // this compile, and a unit the link left unstamped (obsolete, 13.5: it
+  // names a unit this compile analyzes again; vhdl::Unit::analyzed false)
+  // is normalized again. SystemVerilog units are always normalized again:
+  // the environment's SV names are bound again after the link
+  // (resolve_compiled_systemverilog_environment). Verify mode normalizes a
+  // copy whole and compares.
   std::vector<bool> final_units;
   if (!checked.environment_unit_keys.empty()) {
     const auto& units = checked.semantics.units();
     final_units.resize(units.size());
-    for (std::size_t index = 0; index < units.size(); ++index) {
-      final_units[index] = checked.environment_unit_keys.contains(
-          semantic::logical_unit_key(units[index]));
+    for (const auto& unit : checked.vhdl_hir.units()) {
+      if (unit.analyzed && unit.id.valid() && unit.id.value() < units.size()) {
+        final_units[unit.id.value()] = checked.environment_unit_keys.contains(
+            semantic::logical_unit_key(units[unit.id.value()]));
+      }
     }
   }
   std::optional<semantic::CompiledDesign> whole_normalized;

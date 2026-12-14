@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace fsim::frontend {
@@ -41,45 +42,90 @@ std::optional<std::int64_t> scalar_number(std::string spelling)
         : std::nullopt;
 }
 
+using IntersectInterval = std::pair<std::int64_t, std::int64_t>;
+
+// The value list of an `intersect` (`{v, [a:b], ...}`, 19.6.1.1) as closed
+// intervals; none when an item is not an integer or a range of integers.
+std::optional<std::vector<IntersectInterval>> intersect_intervals(
+    const std::span<const Token> tokens)
+{
+    if (tokens.size() < 3U || tokens.front().kind != TokenKind::LeftBrace
+        || tokens.back().kind != TokenKind::RightBrace)
+        return std::nullopt;
+    const auto items = tokens.subspan(1U, tokens.size() - 2U);
+    std::vector<IntersectInterval> result;
+    std::size_t begin { };
+    int brackets { };
+    for (std::size_t index = 0U; index <= items.size(); ++index) {
+        const bool separator = index == items.size()
+            || (items[index].kind == TokenKind::Comma && brackets == 0);
+        if (!separator) {
+            if (items[index].kind == TokenKind::LeftBracket) ++brackets;
+            if (items[index].kind == TokenKind::RightBracket) --brackets;
+            continue;
+        }
+        const auto item = items.subspan(begin, index - begin);
+        begin = index + 1U;
+        if (item.size() == 1U && item.front().kind == TokenKind::Number) {
+            const auto value = scalar_number(item.front().text);
+            if (!value) return std::nullopt;
+            result.emplace_back(*value, *value);
+            continue;
+        }
+        if (item.size() == 5U && item[0].kind == TokenKind::LeftBracket
+            && item[1].kind == TokenKind::Number && item[2].kind == TokenKind::Colon
+            && item[3].kind == TokenKind::Number
+            && item[4].kind == TokenKind::RightBracket) {
+            const auto left = scalar_number(item[1].text);
+            const auto right = scalar_number(item[3].text);
+            if (!left || !right) return std::nullopt;
+            result.emplace_back(std::min(*left, *right), std::max(*left, *right));
+            continue;
+        }
+        return std::nullopt;
+    }
+    if (result.empty()) return std::nullopt;
+    return result;
+}
+
+bool bin_intersects(
+    const FactorBin& factor,
+    const std::span<const IntersectInterval> intervals)
+{
+    const auto& bin = *factor.bin;
+    return std::ranges::any_of(intervals, [&](const IntersectInterval& selected) {
+        const auto [selected_lower, selected_upper] = selected;
+        if (factor.automatic_low) {
+            return *factor.automatic_low <= selected_upper
+                && (!factor.automatic_next || *factor.automatic_next > selected_lower);
+        }
+        return std::ranges::any_of(
+            bin.values,
+            [&](const SystemVerilogCoverageBinValue& value) {
+                if (value.exact_value) {
+                    return *value.exact_value >= selected_lower
+                        && *value.exact_value <= selected_upper;
+                }
+                if (value.range_left && value.range_right) {
+                    const auto lower = value.range_left_open
+                        ? std::numeric_limits<std::int64_t>::min()
+                        : std::min(*value.range_left, *value.range_right);
+                    const auto upper = value.range_right_open
+                        ? std::numeric_limits<std::int64_t>::max()
+                        : std::max(*value.range_left, *value.range_right);
+                    return lower <= selected_upper && upper >= selected_lower;
+                }
+                return false;
+            });
+    });
+}
+
 bool bin_intersects(
     const FactorBin& factor,
     const std::span<const Token> tokens)
 {
-    const auto& bin = *factor.bin;
-    std::vector<std::int64_t> endpoints;
-    for (const auto& token : tokens) {
-        if (token.kind != TokenKind::Number) continue;
-        const auto value = scalar_number(token.text);
-        if (!value) return false;
-        endpoints.push_back(*value);
-    }
-    if (endpoints.empty() || endpoints.size() > 2U) return false;
-    const auto selected_left = endpoints.front();
-    const auto selected_right = endpoints.back();
-    const auto selected_lower = std::min(selected_left, selected_right);
-    const auto selected_upper = std::max(selected_left, selected_right);
-    if (factor.automatic_low) {
-        return *factor.automatic_low <= selected_upper
-            && (!factor.automatic_next || *factor.automatic_next > selected_lower);
-    }
-    return std::ranges::any_of(
-        bin.values,
-        [&](const SystemVerilogCoverageBinValue& value) {
-            if (value.exact_value) {
-                return *value.exact_value >= selected_lower
-                    && *value.exact_value <= selected_upper;
-            }
-            if (value.range_left && value.range_right) {
-                const auto lower = value.range_left_open
-                    ? std::numeric_limits<std::int64_t>::min()
-                    : std::min(*value.range_left, *value.range_right);
-                const auto upper = value.range_right_open
-                    ? std::numeric_limits<std::int64_t>::max()
-                    : std::max(*value.range_left, *value.range_right);
-                return lower <= selected_upper && upper >= selected_lower;
-            }
-            return false;
-        });
+    const auto intervals = intersect_intervals(tokens);
+    return intervals && bin_intersects(factor, std::span<const IntersectInterval> { *intervals });
 }
 
 std::span<const Token> strip_parentheses(std::span<const Token> tokens)
@@ -203,7 +249,126 @@ std::string cross_identity(
         });
 }
 
+// The automatic bins of `bin` in `instance`, in value order, each with the
+// next one's first value (as the inventory's factors carry them).
+std::vector<FactorBin> automatic_factors(
+    const SystemVerilogCovergroupInstance& instance,
+    const SystemVerilogCoverageDeclaration& coverpoint,
+    const SystemVerilogCoverageBin& bin,
+    const std::string& operand)
+{
+    std::vector<FactorBin> bins;
+    for (const auto& hit : instance.bin_hits) {
+        if (hit.coverage_declaration_index != coverpoint.declaration_index
+            || hit.bin_declaration_index != bin.declaration_index)
+            continue;
+        FactorBin factor { operand, &bin, hit.identity, false,
+            std::nullopt, std::nullopt };
+        factor.automatic_low = hit.automatic_value_bits.empty()
+            ? hit.automatic_value
+            : std::nullopt;
+        bins.push_back(std::move(factor));
+    }
+    for (std::size_t at = 0U; at + 1U < bins.size(); ++at)
+        bins[at].automatic_next = bins[at + 1U].automatic_low;
+    return bins;
+}
+
+// The bins of each operand of `cross` as the inventory crosses them: the
+// explicit value bins and the automatic bins of each coverpoint; none when
+// an operand has another kind of bin (transition, default, array) or none.
+std::optional<std::vector<std::vector<FactorBin>>> cross_factors(
+    const SystemVerilogCovergroupInstance& instance,
+    const SystemVerilogCovergroupDeclaration& declaration,
+    const SystemVerilogCoverageDeclaration& cross)
+{
+    if (cross.cross_operands.empty()) return std::nullopt;
+    std::vector<std::vector<FactorBin>> factors;
+    for (const auto& operand : cross.cross_operands) {
+        if (!operand.resolved_declaration_index
+            || *operand.resolved_declaration_index
+                >= declaration.coverage_declarations.size())
+            return std::nullopt;
+        const auto& coverpoint = declaration.coverage_declarations[
+            *operand.resolved_declaration_index];
+        std::vector<FactorBin> bins;
+        for (const auto& bin : coverpoint.bins) {
+            if (bin.selection == SystemVerilogCoverageBinSelection::Automatic) {
+                // The automatic bins the coverpoint's first sample made,
+                // in value order.
+                const auto first = bins.size();
+                for (auto& factor :
+                    automatic_factors(instance, coverpoint, bin, operand.name))
+                    bins.push_back(std::move(factor));
+                if (bins.size() == first) return std::nullopt;
+                continue;
+            }
+            if (bin.selection != SystemVerilogCoverageBinSelection::Explicit
+                || !bin.transitions.empty())
+                return std::nullopt;
+            bins.push_back({ operand.name, &bin,
+                factor_identity(declaration, coverpoint, bin),
+                bin.kind != SystemVerilogCoverageBinKind::Regular,
+                std::nullopt, std::nullopt });
+        }
+        if (bins.empty()) return std::nullopt;
+        factors.push_back(std::move(bins));
+    }
+    return factors;
+}
+
 } // namespace
+
+std::optional<std::uint64_t> systemverilog_cross_tuple_count(
+    const SystemVerilogCovergroupInstance& instance,
+    const SystemVerilogCovergroupDeclaration& declaration,
+    const SystemVerilogCoverageDeclaration& cross)
+{
+    const auto factors = cross_factors(instance, declaration, cross);
+    if (!factors) return std::nullopt;
+    std::uint64_t count { 1U };
+    for (const auto& bins : *factors) {
+        const auto regular = static_cast<std::uint64_t>(std::ranges::count_if(
+            bins, [](const FactorBin& factor) { return !factor.excluded; }));
+        if (regular != 0U
+            && count > std::numeric_limits<std::uint64_t>::max() / regular)
+            return std::numeric_limits<std::uint64_t>::max();
+        count *= regular;
+    }
+    return count;
+}
+
+std::optional<bool> systemverilog_coverage_bin_intersects(
+    const SystemVerilogCovergroupInstance& instance,
+    const SystemVerilogCovergroupDeclaration& declaration,
+    const SystemVerilogCoverageDeclaration& coverpoint,
+    const std::string_view bin_identity,
+    const std::span<const Token> tokens)
+{
+    const auto intervals = intersect_intervals(tokens);
+    if (!intervals) return std::nullopt;
+    const std::span<const IntersectInterval> selected { *intervals };
+    for (const auto& bin : coverpoint.bins) {
+        if (bin.selection == SystemVerilogCoverageBinSelection::Automatic) {
+            for (const auto& factor :
+                automatic_factors(instance, coverpoint, bin, coverpoint.name)) {
+                if (factor.identity == bin_identity)
+                    return bin_intersects(factor, selected);
+            }
+            continue;
+        }
+        if (bin.selection != SystemVerilogCoverageBinSelection::Explicit)
+            continue;
+        const auto identity = factor_identity(declaration, coverpoint, bin);
+        if (identity == bin_identity) {
+            return bin_intersects(
+                FactorBin { coverpoint.name, &bin, identity, false,
+                    std::nullopt, std::nullopt },
+                selected);
+        }
+    }
+    return std::nullopt;
+}
 
 bool initialize_systemverilog_cross_inventory(
     SystemVerilogCovergroupInstance& instance,
@@ -229,66 +394,20 @@ bool initialize_systemverilog_cross_inventory(
             state.excluded = bin.kind != SystemVerilogCoverageBinKind::Regular;
             states.push_back(std::move(state));
         }
-        std::vector<std::vector<FactorBin>> factors;
-        std::size_t work { };
-        bool finite = !cross.cross_operands.empty();
-        for (const auto& operand : cross.cross_operands) {
-            if (!operand.resolved_declaration_index
-                || *operand.resolved_declaration_index
-                    >= declaration.coverage_declarations.size()) {
-                finite = false;
-                break;
-            }
-            const auto& coverpoint = declaration.coverage_declarations[
-                *operand.resolved_declaration_index];
-            std::vector<FactorBin> bins;
-            for (const auto& bin : coverpoint.bins) {
-                if (bin.selection == SystemVerilogCoverageBinSelection::Automatic) {
-                    // The automatic bins the coverpoint's first sample made,
-                    // in value order.
-                    const auto first = bins.size();
-                    for (const auto& hit : instance.bin_hits) {
-                        if (hit.coverage_declaration_index
-                                != coverpoint.declaration_index
-                            || hit.bin_declaration_index != bin.declaration_index)
-                            continue;
-                        FactorBin factor { operand.name, &bin, hit.identity, false,
-                            std::nullopt, std::nullopt };
-                        factor.automatic_low = hit.automatic_value_bits.empty()
-                            ? hit.automatic_value
-                            : std::nullopt;
-                        bins.push_back(std::move(factor));
-                    }
-                    for (auto at = first; at + 1U < bins.size(); ++at)
-                        bins[at].automatic_next = bins[at + 1U].automatic_low;
-                    if (bins.size() == first) {
-                        finite = false;
-                        break;
-                    }
-                    continue;
-                }
-                if (bin.selection != SystemVerilogCoverageBinSelection::Explicit
-                    || !bin.transitions.empty()) {
-                    finite = false;
-                    break;
-                }
-                bins.push_back({ operand.name, &bin,
-                    factor_identity(declaration, coverpoint, bin),
-                    bin.kind != SystemVerilogCoverageBinKind::Regular,
-                    std::nullopt, std::nullopt });
-            }
-            if (!finite || bins.empty()) {
-                finite = false;
-                break;
-            }
-            if (work == 0U) work = 1U;
+        auto built = cross_factors(instance, declaration, cross);
+        if (!built) continue;
+        auto factors = std::move(*built);
+        // A product past the work budget is not enumerated (its sampled
+        // tuples are kept as sampled; its denominator is the product,
+        // systemverilog_cross_tuple_count).
+        std::size_t work { 1U };
+        bool finite { true };
+        for (const auto& bins : factors) {
             if (bins.size() > kSystemVerilogCoverageMaximumWork / work) {
                 finite = false;
-                work = kSystemVerilogCoverageMaximumWork + 1U;
                 break;
             }
             work *= bins.size();
-            factors.push_back(std::move(bins));
         }
         if (!finite) continue;
         std::vector<FactorBin> tuple(factors.size());
@@ -325,13 +444,13 @@ bool initialize_systemverilog_cross_inventory(
             states.push_back(std::move(state));
             return states.size() <= kSystemVerilogCoverageMaximumStateRecords;
         };
+        const auto before = states.size();
         if (!visit(visit, 0U)) {
-            diagnostics.push_back({ DiagnosticSeverity::Error,
-                "FSIM-SV-COV-005",
-                "coverage cross inventory exceeds the governed state budget",
-                cross.span,
-                { } });
-            return false;
+            // More tuples than the state budget holds (an automatic cross
+            // such as 64 x 64 x 64): its sampled tuples are kept as sampled
+            // and its denominator is the product
+            // (systemverilog_cross_tuple_count).
+            states.resize(before);
         }
     }
     std::ranges::sort(states, { }, &SystemVerilogCoverageCrossBinState::identity);

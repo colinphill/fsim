@@ -90,6 +90,27 @@ namespace fsim::app {
 
 namespace {
 
+// `value` assigned to a formal of `type` (IEEE 1800-2023 19.3, 10.7):
+// extended by the actual's sign or truncated; a 2-state type reads X and Z
+// as 0.
+runtime::PackedLogic4 coverage_formal_value(const runtime::PackedLogic4& value,
+    const bool actual_signed, const frontend::SystemVerilogCoverageFormalType& type)
+{
+    runtime::PackedLogic4 result { type.width, runtime::Logic4::zero };
+    const auto width = value.width();
+    for (std::size_t bit = 0U; bit < type.width; ++bit) {
+        auto state = bit < width ? runtime::to_logic4(value.get_logic9(bit))
+            : actual_signed && width != 0U
+                ? runtime::to_logic4(value.get_logic9(width - 1U))
+                : runtime::Logic4::zero;
+        if (type.two_state && state != runtime::Logic4::one) {
+            state = runtime::Logic4::zero;
+        }
+        result.set(bit, state);
+    }
+    return result;
+}
+
 // A package object's runtime storage index as its storage id type, when it
 // fits.
 template <typename Id, typename Index>
@@ -2162,12 +2183,36 @@ Simulation::Impl::Impl(
                     actual_index = static_cast<std::size_t>(std::distance(
                         hir_declaration->sampling->formals.begin(), formal));
                 }
-                const auto& value = actuals[actual_index];
+                // A sample formal's coverpoint has the formal's type: the
+                // actual is assigned to it (19.3; xsim: an int formal given
+                // a 2-bit actual has 64 automatic bins).
+                const auto formal_type = procedural
+                        && scalar_kinds[actual_index]
+                            == frontend::SystemVerilogScalarKind::None
+                    ? [&] {
+                          const auto& tokens = hir_declaration->sampling
+                              ->formals[actual_index].type_tokens;
+                          std::vector<frontend::SystemVerilogTypeToken> words;
+                          words.reserve(tokens.size());
+                          for (const auto& token : tokens) {
+                              words.push_back({ token.text, token.builtin });
+                          }
+                          return frontend::systemverilog_coverage_formal_integral_type(words);
+                      }()
+                    : std::nullopt;
+                const auto converted = formal_type
+                    ? std::optional<runtime::PackedLogic4> { coverage_formal_value(
+                          actuals[actual_index], signed_actuals[actual_index] != 0U,
+                          *formal_type) }
+                    : std::nullopt;
+                const auto& value = converted ? *converted : actuals[actual_index];
                 frontend::SystemVerilogCoverageSampleValue sample;
                 sample.width = static_cast<std::uint32_t>(value.width());
-                sample.signed_value = signed_actuals[actual_index] != 0U;
+                sample.signed_value = formal_type
+                    ? formal_type->signed_value
+                    : signed_actuals[actual_index] != 0U;
                 sample.scalar_kind = scalar_kinds[actual_index];
-                if (actual_index < enum_values.size()) {
+                if (!formal_type && actual_index < enum_values.size()) {
                     sample.enum_values = enum_values[actual_index];
                 }
                 if (sample.is_real()) {
@@ -2223,6 +2268,7 @@ Simulation::Impl::Impl(
             const auto declaration_adapter
                 = project_systemverilog_covergroup_declaration(
                     *hir_declaration, built.semantics);
+            const auto diagnostics_before = coverage_diagnostics.size();
             const auto result
                 = frontend::execute_systemverilog_covergroup_sample(
                     instance_adapter, declaration_adapter,
@@ -2257,6 +2303,18 @@ Simulation::Impl::Impl(
                         ? "SystemVerilog covergroup sample was rejected"
                         : coverage_diagnostics.back().message
                 };
+            }
+            // A resource limit an accepted sample reached (the coverage
+            // state budget, a hit count at its maximum) stops the run: the
+            // coverage it would report is incomplete. (Illegal bins report
+            // through illegal_bin_reports.)
+            for (auto index = diagnostics_before; index < coverage_diagnostics.size();
+                 ++index) {
+                const auto& diagnostic = coverage_diagnostics[index];
+                if (diagnostic.code == "FSIM-SV-COV-005"
+                    || diagnostic.code == "FSIM-SV-COV-002") {
+                    throw std::runtime_error { diagnostic.code + ": " + diagnostic.message };
+                }
             }
         });
     // A read or procedural assignment of a covergroup instance option

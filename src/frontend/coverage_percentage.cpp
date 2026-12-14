@@ -2,6 +2,7 @@
 #include "fsim/frontend/coverage_percentage.hpp"
 #include "fsim/frontend/coverage_identity.hpp"
 #include "fsim/frontend/coverage_options.hpp"
+#include "fsim/frontend/coverage_cross_inventory.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -125,6 +126,13 @@ namespace {
                 if (state.covered) {
                     result.covered_weight = saturating_add(result.covered_weight, 1U);
                 }
+            }
+            // A cross of value and automatic bins has one bin per tuple of
+            // its operands' regular bins (19.6), whether or not the
+            // inventory could hold them all.
+            if (const auto tuples
+                = systemverilog_cross_tuple_count(instance, declaration, item)) {
+                result.eligible_weight = *tuples;
             }
         } else {
             for (const auto& bin : item.bins) {

@@ -958,6 +958,15 @@ private:
             return OverloadSet { &found->second };
         }
         auto built = build_overloads(designator, scope, source, nullptr, &resolution);
+        // The memo keeps at most kOverloadMemoProfiles profiles (~13 MB): a
+        // design of many process or subprogram scopes would otherwise keep
+        // one set per scope and operator to the end of typing (5,000
+        // processes: +118 MB peak RSS uncapped, +51 MB at 262,144); past
+        // that a set is built for its call.
+        if (overload_memo_profiles_ + built.size() > kOverloadMemoProfiles) {
+            return OverloadSet { std::move(built) };
+        }
+        overload_memo_profiles_ += built.size();
         return OverloadSet {
             &overload_sets_.emplace(key, std::move(built)).first->second
         };
@@ -9054,6 +9063,8 @@ private:
         OverloadKeyHash, OverloadKeyEqual>
         overload_sets_;
     std::vector<std::uint32_t> overload_key_;
+    static constexpr std::size_t kOverloadMemoProfiles = 65'536U;
+    std::size_t overload_memo_profiles_ { };
     /// The scope each node of a user attribute's copied value is typed in
     /// (7.2; note_copied_value), by expression id.
     const WrittenScope* written_scope_ { };

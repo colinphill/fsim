@@ -3083,6 +3083,7 @@ tests/fixtures/compliance/sv_constraint_shadowed_members.sv
 tests/fixtures/compliance/sv_container_declaration_initializers.sv
 tests/fixtures/compliance/sv_copies_and_constructors.sv
 tests/fixtures/compliance/sv_covergroup_automatic_bins.sv
+tests/fixtures/compliance/sv_covergroup_automatic_bins_edges.sv
 tests/fixtures/compliance/sv_covergroup_instance_per_occurrence.sv
 tests/fixtures/compliance/sv_covergroup_instance_weight.sv
 tests/fixtures/compliance/sv_covergroup_item_coverage.sv

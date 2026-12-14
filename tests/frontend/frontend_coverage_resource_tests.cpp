@@ -616,8 +616,9 @@ void test_systemverilog_coverage_resources_and_persistence(
         Language::SystemVerilog2017);
     const auto unsupported_option = parse_text(
         "covergroup-option-unsupported.sv",
-        "module bad; covergroup cg; coverpoint value { "
-        "option.auto_bin_max = 8; } endgroup endmodule",
+        "module bad; bit [1:0] value, other; covergroup cg; a : coverpoint value; "
+        "b : coverpoint other; c : cross a, b { "
+        "option.cross_retain_auto_bins = 1; } endgroup endmodule",
         Language::SystemVerilog2017);
     const auto unsupported_type = parse_text(
         "covergroup-type-unsupported.sv",
