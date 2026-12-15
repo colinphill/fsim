@@ -1349,6 +1349,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_grow(
     StaticKernelNativeFrame* frame, const std::uint32_t at,
     StaticKernelDynamicContainer* container, const std::uint64_t needed)
 {
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
     try {
         static_kernel_detail::grow_dynamic(*container, needed);
         return 0U;
@@ -1365,6 +1366,7 @@ void Interpreter::Impl::StaticKernel::native_dyn_warn(
     const std::uint32_t reason)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::dyn);
     try {
         kernel.warn(frame->member,
             static_kernel_detail::dyn_fail_message(
@@ -1380,6 +1382,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_reshape(
     StaticKernelNativeFrame* frame, const std::uint32_t at,
     StaticKernelDynamicContainer* target, const StaticKernelDynamicContainer* source)
 {
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
     try {
         static_kernel_detail::reshape_dynamic(*target, *source);
         return 0U;
@@ -1395,6 +1398,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_str_reserve(
     StaticKernelNativeFrame* frame, const std::uint32_t at, StaticKernelString* target,
     const std::uint64_t needed)
 {
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
     try {
         KernelString::of(target).reserve(needed);
         return 0U;
@@ -1410,6 +1414,7 @@ void Interpreter::Impl::StaticKernel::native_str_nba(StaticKernelNativeFrame* fr
     const std::uint32_t at, const std::uint64_t object, const StaticKernelString* source)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_text);
     try {
         kernel.queue_string_update(frame->member, static_cast<StringObjectId>(object),
             KernelString::of(source).str());
@@ -1425,6 +1430,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_string_object_load(
     StaticKernelString* target)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_object);
     try {
         // The reference's ReadStringObject (the member's serial place).
         KernelString::of(target)
@@ -1447,6 +1453,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_string_object_store(
     const StaticKernelString* source)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_object);
     try {
         // The reference's blocking WriteStringObject: a string variable is
         // storage with no events (IEEE 1800-2023 6.16), so the value is
@@ -1470,6 +1477,7 @@ std::uint64_t Interpreter::Impl::StaticKernel::native_plusarg(StaticKernelNative
     const std::uint32_t at, const StaticKernelString* query, StaticKernelString* selected)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::plusarg);
     try {
         // The reference's PlusArgSelect without a format query (IEEE
         // 1800-2023 21.6).
@@ -1495,6 +1503,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_text_reserve(
     StaticKernelNativeFrame* frame, const std::uint32_t at, std::uint64_t* slot,
     const std::uint64_t needed)
 {
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
     try {
         const auto grown = static_kernel_detail::reserve_text({ slot[0], slot[1] }, needed);
         slot[0] = grown.a;
@@ -1511,6 +1520,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_text_reserve(
 std::uint64_t* Interpreter::Impl::StaticKernel::native_dyn_scratch(
     StaticKernelNativeFrame* frame, const std::uint32_t at, const std::uint64_t words)
 {
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
     // Parallel lanes run members at once: each thread has its own block.
     thread_local std::vector<std::uint64_t> scratch;
     try {
@@ -1533,6 +1543,7 @@ void Interpreter::Impl::StaticKernel::native_dyn_stream_wide(StaticKernelNativeF
     const std::uint32_t at, const std::uint64_t bits, const std::uint64_t width)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::dyn);
     try {
         // The reference's ContainerBitstream to_value text.
         kernel.fail(frame->member, kernel.members_[frame->member].body_begin + at,
@@ -1548,6 +1559,7 @@ void Interpreter::Impl::StaticKernel::native_scalar_fail(StaticKernelNativeFrame
     const std::uint32_t at, const std::uint64_t error, const std::uint64_t fields)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::scalar_fail);
     try {
         KInst inst;
         inst.sub = static_cast<std::uint8_t>(error >> 32U);
@@ -1581,6 +1593,7 @@ void Interpreter::Impl::StaticKernel::native_coverage_record(StaticKernelNativeF
     const std::uint32_t position, const std::uint64_t counter)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::coverage);
     try {
         kernel.record_coverage(frame->member, position,
             CodeCoverageCounterId { static_cast<std::uint32_t>(counter) });
@@ -1597,6 +1610,7 @@ std::uint64_t Interpreter::Impl::StaticKernel::native_str_method(StaticKernelNat
     StaticKernelString* destination)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_text);
     try {
         try {
             return static_kernel_detail::execute_str_method(operation,
@@ -1623,6 +1637,7 @@ void Interpreter::Impl::StaticKernel::native_str_radix(StaticKernelNativeFrame* 
     StaticKernelString* destination, const StaticKernelString* source, const std::uint32_t flags)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_text);
     try {
         KernelString::of(destination) = vhdl_logic9_radix_string(
             KernelString::of(source).view(), (flags & 1U) != 0U, (flags & 2U) != 0U);
@@ -1639,6 +1654,7 @@ void Interpreter::Impl::StaticKernel::native_str_format(StaticKernelNativeFrame*
     const std::uint32_t field_bits)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_text);
     try {
         try {
             const auto kind = static_kernel_detail::string_format_value_kind(record);
@@ -1670,6 +1686,7 @@ void Interpreter::Impl::StaticKernel::native_fail(
     const std::uint32_t reason)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::fail);
     if (reason == 2U) {
         // An operand holds 'U' where compiled code needs a known kind.
         kernel.scratch().pending_deopt = KernelDeopt { at, false };

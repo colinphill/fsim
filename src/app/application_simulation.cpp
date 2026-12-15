@@ -426,6 +426,17 @@ runtime::RunResult Simulation::run(
                 std::cerr << kind << ':' << count << ',';
             }
             std::cerr << '\n';
+            // Calls generated code made into runtime helpers (owner 12-15:
+            // a helper is a slow path); compute_calls leaves out file
+            // operations and reports.
+            std::cerr << "fsim-profile: static-kernel-native-helpers calls="
+                      << counts.native_helper_calls
+                      << " compute_calls=" << counts.native_helper_compute_calls
+                      << " by=";
+            for (const auto& [helper, count] : counts.native_helpers_by) {
+                std::cerr << helper << ':' << count << ',';
+            }
+            std::cerr << '\n';
             // The host class executor runs class code that no generated
             // code runs; a compiled run enters it never.
             std::cerr << "fsim-profile: class-executor invocations="

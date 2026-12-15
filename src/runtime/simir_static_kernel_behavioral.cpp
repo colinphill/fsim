@@ -7032,6 +7032,7 @@ void Interpreter::Impl::StaticKernel::native_sva_tick(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[3];
     }
@@ -7250,6 +7251,7 @@ std::int64_t* Interpreter::Impl::StaticKernel::native_sva_bind(
     StaticKernelNativeFrame* frame, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         return kernel.sva_block(program.code[at], frame->member);
@@ -7267,6 +7269,7 @@ std::int64_t* Interpreter::Impl::StaticKernel::native_sva_ensure(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -7287,6 +7290,7 @@ void Interpreter::Impl::StaticKernel::native_sva_grow(
     const std::uint32_t region, const std::uint64_t needed)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -7308,6 +7312,7 @@ void Interpreter::Impl::StaticKernel::native_sva_post(
     StaticKernelNativeFrame* frame, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -7329,6 +7334,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_sva_filter(
     StaticKernelNativeFrame* frame, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -7345,6 +7351,7 @@ void Interpreter::Impl::StaticKernel::native_sva_verify(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         if (kernel.shadow_ == nullptr || kernel.shadow_->reference) {
             return;
@@ -7391,6 +7398,7 @@ void Interpreter::Impl::StaticKernel::native_sva_check(
     const std::uint32_t phase)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         kernel.sva_check_run(*static_cast<CompiledBody*>(frame->instance), program,
@@ -7405,6 +7413,7 @@ void Interpreter::Impl::StaticKernel::native_sva_verify_outcome(
     StaticKernelNativeFrame* frame, const std::uint32_t at, const std::uint64_t value)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     if (kernel.shadow_ == nullptr || kernel.shadow_->reference) {
         return;
     }
@@ -13812,6 +13821,7 @@ void Interpreter::Impl::StaticKernel::native_file(StaticKernelNativeFrame* frame
     Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::file);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         kernel.scratch().running_position = frame->position;
@@ -13869,6 +13879,7 @@ void Interpreter::Impl::StaticKernel::native_string_report(StaticKernelNativeFra
     Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::string_report);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         kernel.scratch().running_position = frame->position;
@@ -13968,6 +13979,7 @@ void Interpreter::Impl::StaticKernel::native_report(StaticKernelNativeFrame* fra
     Word*, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::report);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         kernel.scratch().running_position = frame->position;

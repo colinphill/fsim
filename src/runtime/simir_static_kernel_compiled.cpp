@@ -921,6 +921,38 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
 }
 
 std::vector<std::pair<std::string, std::uint64_t>>
+Interpreter::Impl::StaticKernel::native_helper_report() const
+{
+    std::vector<std::pair<std::string, std::uint64_t>> report;
+    for (std::size_t helper = 0U; helper < native_helper_calls_.size(); ++helper) {
+        if (native_helper_calls_[helper] == 0U) {
+            continue;
+        }
+        const std::string name { native_helper_names[helper] };
+        const auto family = helper - static_cast<std::size_t>(NativeHelper::evaluate);
+        if (family < native_helper_ops_.size()) {
+            for (std::size_t op = 0U; op < native_helper_ops_[family].size(); ++op) {
+                if (native_helper_ops_[family][op] != 0U) {
+                    report.emplace_back(name + ":"
+                            + std::string { static_kernel_detail::kop_names[op] },
+                        native_helper_ops_[family][op]);
+                }
+            }
+        } else if (helper == static_cast<std::size_t>(NativeHelper::generic)) {
+            for (auto& [kind, count] : operation_kind_names(native_generic_by_kind_)) {
+                report.emplace_back(name + ":" + kind, count);
+            }
+        } else {
+            report.emplace_back(name, native_helper_calls_[helper]);
+        }
+    }
+    std::ranges::sort(report, [](const auto& left, const auto& right) {
+        return left.second > right.second;
+    });
+    return report;
+}
+
+std::vector<std::pair<std::string, std::uint64_t>>
 Interpreter::Impl::StaticKernel::operation_kind_names(const std::array<std::uint64_t,
     static_kernel_detail::operation_kind_count>& by_kind)
 {

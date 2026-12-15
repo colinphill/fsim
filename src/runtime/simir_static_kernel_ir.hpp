@@ -10,16 +10,17 @@
 #include "simir_kernel_word_ops.hpp"
 #include "zeroed_register_allocator.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <limits>
+#include <new>
 #include <optional>
-#include <bitset>
-#include <algorithm>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -427,6 +428,27 @@ enum class KOp : std::uint8_t {
     /// the register cannot hold deoptimizes to the reference's operation.
     shaped,
 };
+
+/// KOp names in enumerator order (the native-helper census report).
+inline constexpr std::array<std::string_view, 74> kop_names {
+    "nop", "constant", "copy", "load_slot", "load_host", "binary", "reduce",
+    "unary_not", "logical_not", "logical_binary", "shift", "extract", "insert",
+    "concat", "conditional", "two_state", "dynamic_extract", "dynamic_part_select",
+    "dynamic_insert", "dynamic_part_insert", "jump", "branch", "store_slot",
+    "store_slot_nba", "store_slot_dynamic", "store_slot_part", "store_host",
+    "mem_bind", "mem_read", "mem_write", "mem_copy", "mark", "generic",
+    "load_field", "load_slot9", "store_vhdl", "integer_binary", "integer_unary",
+    "integer_check", "call", "ret", "assert_check", "load_field9", "wide_move",
+    "suspend", "step", "wide_load", "wide_copy", "wide_const", "wide_concat",
+    "wide_store", "wide_part_insert", "net_delay", "wide_alu", "sva_tick",
+    "sva_outcome", "sva_sampled_load", "frame_push", "frame_pop", "sva_report",
+    "dyn", "str", "random", "scalar", "coverage", "sampled_snapshot", "vital_delay",
+    "vital_check", "vital_memory", "host_attribute", "file", "string_report",
+    "vhdl_assert", "shaped",
+};
+static_assert(kop_names.size() == static_cast<std::size_t>(KOp::shaped) + 1U,
+    "kop_names lists every KOp");
+
 
 /// KOp::shaped sub of a CopyContainerRegister.
 inline constexpr std::uint8_t shaped_copy = 0xFFU;

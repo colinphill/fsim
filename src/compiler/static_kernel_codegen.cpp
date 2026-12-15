@@ -13113,12 +13113,15 @@ private:
             cache_.clear();
             return;
         }
-        // Two planes of one word per element from packed_offset on.
+        // Two planes of packed_words words per element from packed_offset
+        // on (memory_copy_form: both arrays' elements have one size).
         const auto words = [&](llvm::Value* info) {
             return builder_.CreateInBoundsGEP(i64_, arena_,
                 builder_.CreateZExt(info_field(info, i32_, 72U), i64_));
         };
-        auto* bytes = builder_.CreateMul(info_field(to, i64_, 8U), constant(16U));
+        auto* bytes = builder_.CreateMul(builder_.CreateMul(info_field(to, i64_, 8U),
+                                             constant(16U)),
+            builder_.CreateZExt(info_field(to, i32_, 76U), i64_));
         builder_.CreateMemMove(words(to), llvm::MaybeAlign(8U), words(from),
             llvm::MaybeAlign(8U), bytes);
         cache_.clear();

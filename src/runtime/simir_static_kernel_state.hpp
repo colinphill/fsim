@@ -5990,6 +5990,50 @@ public:
             ++delegated_container_operations_;
         }
     }
+    /// Native-helper census (owner 12-15: generated code calls the runtime
+    /// only on a slow path): every call generated code makes into a runtime
+    /// helper, by helper, and by instruction or operation kind for the
+    /// per-instruction ones. Always counted (InterpretationCounts).
+    enum class NativeHelper : std::uint8_t {
+        evaluate, effect, wide, dedicated, generic, program_call, program_finish,
+        shaped, net_delay, notify, notify_field, container_publish, flush_writes,
+        dyn, string_text, coverage, scalar_fail, fail, sva, member_due,
+        variable_store, program_prepare, plusarg, string_object, allocation,
+        file, report, string_report, count_
+    };
+    static constexpr std::array<std::string_view,
+        static_cast<std::size_t>(NativeHelper::count_)> native_helper_names {
+        "evaluate", "effect", "wide", "dedicated", "generic", "program_call",
+        "program_finish", "shaped", "net_delay", "notify", "notify_field",
+        "container_publish", "flush_writes", "dyn", "string_text", "coverage",
+        "scalar_fail", "fail", "sva", "member_due", "variable_store",
+        "program_prepare", "plusarg", "string_object", "allocation", "file",
+        "report", "string_report"
+    };
+    std::array<std::uint64_t, static_cast<std::size_t>(NativeHelper::count_)>
+        native_helper_calls_ { };
+    /// evaluate, effect, wide and dedicated helper calls by instruction.
+    std::array<std::array<std::uint64_t, static_kernel_detail::kop_names.size()>, 4U>
+        native_helper_ops_ { };
+    std::array<std::uint64_t, static_kernel_detail::operation_kind_count>
+        native_generic_by_kind_ { };
+    void note_native_helper(const NativeHelper helper) noexcept
+    {
+        ++native_helper_calls_[static_cast<std::size_t>(helper)];
+    }
+    void note_native_helper_op(const NativeHelper helper,
+        const static_kernel_detail::KOp op) noexcept
+    {
+        ++native_helper_calls_[static_cast<std::size_t>(helper)];
+        const auto family = static_cast<std::size_t>(helper)
+            - static_cast<std::size_t>(NativeHelper::evaluate);
+        const auto index = static_cast<std::size_t>(op);
+        if (family < native_helper_ops_.size() && index < native_helper_ops_[family].size()) {
+            ++native_helper_ops_[family][index];
+        }
+    }
+    [[nodiscard]] std::vector<std::pair<std::string, std::uint64_t>>
+    native_helper_report() const;
     template <typename Op>
     void note_stepped_operation() noexcept
     {
@@ -6080,6 +6124,15 @@ public:
         counts.stepped_operations = stepped_operations_;
         counts.stepped_container_operations = stepped_container_operations_;
         counts.stepped_operations_by = operation_kind_names(stepped_by_kind_);
+        for (std::size_t helper = 0U; helper < native_helper_calls_.size(); ++helper) {
+            counts.native_helper_calls += native_helper_calls_[helper];
+            // Helpers that reach the outside world (file operations,
+            // reports) are not slow paths of a computation.
+            if (helper < static_cast<std::size_t>(NativeHelper::file)) {
+                counts.native_helper_compute_calls += native_helper_calls_[helper];
+            }
+        }
+        counts.native_helpers_by = native_helper_report();
         for (std::size_t cause = 0U; cause < interpreted_by_cause_.size();
              ++cause) {
             if (interpreted_by_cause_[cause] != 0U) {

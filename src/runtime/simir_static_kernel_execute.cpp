@@ -2296,6 +2296,8 @@ void Interpreter::Impl::StaticKernel::native_generic_kind(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::generic);
+    ++kernel.native_generic_by_kind_[K];
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[3];
     }
@@ -2323,6 +2325,7 @@ void Interpreter::Impl::StaticKernel::native_program_call(
 {
     constexpr auto invoke_kind = operation_kind_of<InvokeSubprogram>;
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::program_call);
     if (kernel.shadow_ != nullptr) {
         native_generic_kind<invoke_kind>(frame, registers, at);
         return;
@@ -2370,6 +2373,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
     StaticKernelNativeFrame* frame, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::program_prepare);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -2421,6 +2425,7 @@ void Interpreter::Impl::StaticKernel::native_program_finish(
     StaticKernelNativeFrame* callee, const std::uint32_t status)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::program_finish);
     try {
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         const auto& inst = program.code[at];
@@ -2623,6 +2628,7 @@ void Interpreter::Impl::StaticKernel::native_sva_report_grow(
     StaticKernelNativeFrame* frame)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::sva);
     try {
         kernel.grow_sva_reports();
     } catch (...) {
@@ -2973,6 +2979,7 @@ void Interpreter::Impl::StaticKernel::native_net_delay(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::net_delay);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[3];
     }
@@ -3091,6 +3098,7 @@ void Interpreter::Impl::StaticKernel::native_dedicated(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper_op(NativeHelper::dedicated, K);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[1];
     }
@@ -3407,6 +3415,7 @@ void Interpreter::Impl::StaticKernel::native_shaped(StaticKernelNativeFrame* fra
     Word* registers, const std::uint32_t at)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::shaped);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[1];
     }
@@ -3437,6 +3446,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_shaped_create(
     // execute_shaped's create (its checks done by generated code): the
     // count a budget or the memory does not allow is the reference's.
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::shaped);
     const auto& program = *static_cast<const CompiledBody*>(frame->program);
     const auto deoptimize = [&] {
         kernel.scratch().pending_deopt = KernelDeopt { shaped_resume(program.code[at]), false };
@@ -3476,6 +3486,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_shaped_copy(
         return 0U;
     } catch (const std::bad_alloc&) {
         auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+        kernel.note_native_helper(NativeHelper::shaped);
         const auto& program = *static_cast<const CompiledBody*>(frame->program);
         kernel.scratch().pending_deopt = KernelDeopt { program.code[at].x, false };
         frame->status = 2U;
@@ -4686,6 +4697,7 @@ void Interpreter::Impl::StaticKernel::native_evaluate(
     std::uint64_t* out)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper_op(NativeHelper::evaluate, static_cast<const CompiledBody*>(frame->program)->code[at].op);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[0];
     }
@@ -4747,6 +4759,7 @@ void Interpreter::Impl::StaticKernel::native_effect(
     std::uint64_t* out)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper_op(NativeHelper::effect, static_cast<const CompiledBody*>(frame->program)->code[at].op);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[1];
     }
@@ -6068,6 +6081,7 @@ void Interpreter::Impl::StaticKernel::native_wide(StaticKernelNativeFrame* frame
     const std::uint64_t za, const std::uint64_t zb, std::uint64_t* out)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper_op(NativeHelper::wide, Op);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[1];
     }

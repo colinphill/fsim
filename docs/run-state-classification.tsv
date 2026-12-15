@@ -991,6 +991,9 @@ kernel.impl	delegated_by_kind_	Prof	delegation census counter by operation kind
 kernel.impl	stepped_operations_	Prof	step census counter (generic bridge ran the kernel per-operation step; InterpretationCounts)
 kernel.impl	stepped_container_operations_	Prof	step census counter (container kinds)
 kernel.impl	stepped_by_kind_	Prof	step census counter by operation kind
+kernel.impl	native_helper_calls_	Prof	native-helper census counter (calls generated code makes into runtime helpers; InterpretationCounts)
+kernel.impl	native_helper_ops_	Prof	native-helper census counter by instruction
+kernel.impl	native_generic_by_kind_	Prof	native-helper census counter of generic calls by operation kind
 kernel.impl	profile_container_stores_	Prof	FSIM_PROFILE_KERNEL counter (store_container_result paths)
 kernel.impl	verified_member_runs_	Prof	FSIM_KERNEL_VERIFY counter
 kernel.impl	verified_container_copies_	Prof	FSIM_KERNEL_VERIFY counter (verify_container_copy)

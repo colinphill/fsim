@@ -2514,10 +2514,15 @@ void Interpreter::Impl::StaticKernel::build_container_info()
             container_info_.push_back(info);
             continue;
         }
-        const bool shape = (!vhdl_ || mixed_) && type.fixed && !type.associative
-            && container.element_words == 1U
+        // Arrays of packed or scalar elements, VHDL members' too (as in a
+        // mixed design; owner 12-15: generated code reaches elements in
+        // place, a runtime helper is a slow path). Elements of one word may
+        // be signals or a packed slot; kernel-held elements may be wider
+        // (two planes of element_words words each).
+        const bool element_shape = type.fixed && !type.associative
             && (type.element_kind == ContainerElementKind::Packed
                 || type.element_kind == ContainerElementKind::Scalar);
+        const bool shape = element_shape && container.element_words == 1U;
         element_begin.push_back(container_elements_.size());
         if (shape
             && container.storage == StaticKernelContainerStorage::element_signals
@@ -2550,13 +2555,13 @@ void Interpreter::Impl::StaticKernel::build_container_info()
             info.packed_offset = slot.offset;
             info.packed_words = slot.words;
             info.packed_width = slot.width;
-        } else if (shape
+        } else if (element_shape && container.element_words >= 1U
             && container.storage == StaticKernelContainerStorage::elements) {
             // Kernel-held elements: nothing observes them, so native code
-            // also writes them in place.
+            // also writes them in place (packed_words words per plane).
             info.storage = 3U;
             info.packed_offset = container.element_offset;
-            info.packed_words = 1U;
+            info.packed_words = container.element_words;
         }
         info.count = container.count;
         info.left = type.index_left;
@@ -4415,6 +4420,7 @@ void Interpreter::Impl::StaticKernel::native_notify(
     const std::uint64_t changed)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::notify);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[2];
     }
@@ -4449,6 +4455,7 @@ void Interpreter::Impl::StaticKernel::native_notify_field(
     const std::uint64_t changed, const std::uint32_t field_offset)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::notify_field);
     if (kernel.profile_) {
         ++kernel.profile_native_calls_[2];
     }
@@ -7502,14 +7509,13 @@ std::uint8_t Interpreter::Impl::StaticKernel::memory_copy_form(const std::uint32
     const auto held = [&](const std::uint32_t container) {
         const auto& held_container = containers_[container];
         const auto& type = held_container.type;
-        return (!vhdl_ || mixed_)
-            && held_container.storage == StaticKernelContainerStorage::elements
-            && type.fixed && !type.associative
-            && held_container.element_words == 1U
+        return held_container.storage == StaticKernelContainerStorage::elements
+            && type.fixed && !type.associative && held_container.element_words >= 1U
             && (type.element_kind == ContainerElementKind::Packed
                 || type.element_kind == ContainerElementKind::Scalar);
     };
-    if (held(destination) && held(source)) {
+    if (held(destination) && held(source)
+        && containers_[destination].element_words == containers_[source].element_words) {
         return 1U;
     }
     // Two packed memories in variables' two-plane slots of one width
@@ -13028,6 +13034,7 @@ void Interpreter::Impl::StaticKernel::native_flush_writes(
     StaticKernelNativeFrame* frame)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::flush_writes);
     try {
         kernel.flush_debug_writes();
     } catch (...) {
@@ -13040,6 +13047,7 @@ void Interpreter::Impl::StaticKernel::native_container_publish(
     StaticKernelNativeFrame* frame, const std::uint32_t container)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::container_publish);
     try {
         kernel.publish_dynamic_object(container);
     } catch (...) {
@@ -13110,6 +13118,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_variable_store(
     StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t reg)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::variable_store);
     try {
         return kernel.note_variable_store(frame->member, reg, registers) ? 1U : 0U;
     } catch (...) {
@@ -14024,6 +14033,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_member_due(
     StaticKernelNativeFrame* frame, const std::uint32_t position)
 {
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    kernel.note_native_helper(NativeHelper::member_due);
     try {
         return kernel.dissolved_member_due(kernel.scratch().running_partition, position)
             ? 1U : 0U;

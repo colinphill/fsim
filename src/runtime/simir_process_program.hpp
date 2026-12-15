@@ -412,6 +412,12 @@ struct InterpretationCounts {
     std::uint64_t stepped_operations { };
     std::uint64_t stepped_container_operations { };
     std::vector<std::pair<std::string, std::uint64_t>> stepped_operations_by;
+    /// Native-helper census (owner 12-15): calls generated code made into
+    /// runtime helpers, those of computations (all but file operations and
+    /// reports), and by helper (helper:instruction or helper:operation).
+    std::uint64_t native_helper_calls { };
+    std::uint64_t native_helper_compute_calls { };
+    std::vector<std::pair<std::string, std::uint64_t>> native_helpers_by;
 };
 
 /// Internal bridge for app/runtime code that needs a stable view without
