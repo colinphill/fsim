@@ -1830,6 +1830,11 @@ std::optional<bool> Interpreter::Impl::StaticKernel::object_write_in_place(
         const auto target = container_of_object_[object_index];
         const auto source = member.container_registers[op.source];
         if (source == target) {
+            // The register is the object (Member::object_aliases): a
+            // dynamic object is published as a whole write publishes it.
+            if (containers_[target].storage == StaticKernelContainerStorage::dynamic) {
+                publish_dynamic_object(target);
+            }
             return false;
         }
         if (source == no_container || containers_[source].object != no_container_object

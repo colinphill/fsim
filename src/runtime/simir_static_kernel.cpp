@@ -1256,6 +1256,9 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         private_containers(spec.members.size());
     std::vector<std::vector<ContainerRegisterId>> copied_containers(
         spec.members.size());
+    // Registers that alias the one object they load and store (no copy).
+    std::vector<std::vector<ContainerRegisterId>> aliased_containers(
+        spec.members.size());
     // Behavioral members hold other registers in reference format
     // (static_kernel_dynamic_container_registers): their initial values.
     std::vector<std::vector<std::pair<ContainerRegisterId, SharedContainerValue>>>
@@ -1283,12 +1286,41 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
         std::vector<std::uint8_t> bound(program.container_register_count(), 0U);
         std::vector<std::uint8_t> used(program.container_register_count(), 0U);
         std::vector<std::uint8_t> written(program.container_register_count(), 0U);
+        // The one object a register is read from and written back to (a
+        // VHDL variable the member loads and stores whole: a protected
+        // object's, a shared variable's, a heap's tables); kept_object
+        // clears for a register read from or written to more than one, or
+        // written back otherwise than blocking.
+        std::vector<std::optional<ContainerRef>> bound_object(
+            program.container_register_count());
+        std::vector<std::uint8_t> written_back(program.container_register_count(), 0U);
+        std::vector<std::uint8_t> kept_object(program.container_register_count(), 1U);
         // Register operands are body fields: no instance expansion needed.
         for (std::size_t op = 0U; op < operations.size(); ++op) {
             const auto& operation = operations[op];
             if (const auto* read = operation_get_if<ReadContainerObject>(&operation)) {
                 if (read->destination < bound.size()) {
                     bound[read->destination] = 1U;
+                    auto& object = bound_object[read->destination];
+                    if (object && *object != read->object) {
+                        kept_object[read->destination] = 0U;
+                    }
+                    object = read->object;
+                }
+            } else if (const auto* store_back
+                = operation_get_if<WriteContainerObject>(&operation)) {
+                if (store_back->source < bound.size()) {
+                    written_back[store_back->source] = 1U;
+                    const auto& object = bound_object[store_back->source];
+                    if (store_back->nonblocking || store_back->transaction_signal
+                        || (object && *object != store_back->object)) {
+                        kept_object[store_back->source] = 0U;
+                    }
+                    if (!object) {
+                        // Written back before (in operation order) any read:
+                        // decided against the read below.
+                        bound_object[store_back->source] = store_back->object;
+                    }
                 }
             } else if (const auto* load = operation_get_if<ContainerRead>(&operation)) {
                 if (load->source < used.size()) {
@@ -1345,8 +1377,39 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                     impl_.default_container_register(types[id]));
             }
         }
+        // A VHDL member's register read from one object and written back
+        // only to it, blocking, is that object (IEEE 1076-2008 4.2.2.1,
+        // 6.4.2.4: a variable is one object; a protected method's and a
+        // heap's updates are the object's): it aliases the object's kernel
+        // container, as a register only read from it does, rather than a
+        // private copy written back whole (a copy per method call of a
+        // growing heap table is quadratic). A SystemVerilog member keeps the
+        // copy (an output argument copies out at return, IEEE 1800-2023
+        // 13.5).
+        // Only a design object's own arena or dynamic storage (no signal
+        // readers to notify per element) named directly.
+        const auto aliases_object = [&](const std::size_t id) {
+            if (systemverilog || bound[id] == 0U || written_back[id] == 0U
+                || kept_object[id] == 0U || !bound_object[id]
+                || bound_object[id]->is_slot()) {
+                return false;
+            }
+            const auto object = bound_object[id]->id();
+            if (object >= container_of_object_.size()
+                || container_of_object_[object] == no_container) {
+                return false;
+            }
+            const auto storage = containers_[container_of_object_[object]].storage;
+            return storage == StaticKernelContainerStorage::elements
+                || storage == StaticKernelContainerStorage::dynamic;
+        };
         for (std::size_t id = 0U; id < used.size(); ++id) {
+            if (used[id] != 0U && written[id] != 0U && aliases_object(id)
+                && id < types.size() && !(id < dynamic.size() && dynamic[id] != 0U)) {
+                aliased_containers[index].push_back(static_cast<ContainerRegisterId>(id));
+            }
             if (used[id] == 0U || (bound[id] != 0U && written[id] == 0U)
+                || aliases_object(id)
                 || id >= types.size()
                 || (id < dynamic.size() && dynamic[id] != 0U)) {
                 continue;
@@ -1650,6 +1713,12 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                     program.container_register_count(), no_container);
                 for (const auto id : copied_containers[position]) {
                     member.copy_storage[id] = member.container_registers[id];
+                }
+            }
+            if (!aliased_containers[position].empty()) {
+                member.object_aliases.assign(program.container_register_count(), 0U);
+                for (const auto id : aliased_containers[position]) {
+                    member.object_aliases[id] = 1U;
                 }
             }
             for (const auto& operation : member.operations()) {
@@ -11042,11 +11111,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                                   static_cast<std::int32_t>(*index)));
                 }
             } else if constexpr (std::is_same_v<T, ContainerWrite>) {
-                // A blocking element write of a private array.
+                // A blocking element write of a private array, or of the
+                // object a register aliases (Member::object_aliases).
                 if (op.target >= member.container_registers.size()
                     || member.container_registers[op.target] == no_container
-                    || containers_[member.container_registers[op.target]].object
-                        != no_container_object
+                    || (containers_[member.container_registers[op.target]].object
+                            != no_container_object
+                        && !member.object_alias(op.target))
                     || op.string_index) {
                     fail(member_index, pc,
                         "static kernel container register is not private");

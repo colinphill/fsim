@@ -1183,6 +1183,15 @@ private:
         /// binding copies its memory into (a register the member writes
         /// elements of), or no_container; empty when there is none.
         support::RareVector<std::uint32_t> copy_storage;
+        /// Per container register: 1 when a VHDL member's register is the
+        /// one object it loads and stores whole (no copy storage: its
+        /// element writes are the object's, its write-back publishes it).
+        /// Empty when there is none.
+        support::RareVector<std::uint8_t> object_aliases;
+        [[nodiscard]] bool object_alias(const ContainerRegisterId id) const
+        {
+            return id < object_aliases.size() && object_aliases[id] != 0U;
+        }
         /// Per container register: its reference-format value (a dynamic
         /// array, queue, associative array or other shape the arena does
         /// not hold), copy-on-write as the reference's register file keeps

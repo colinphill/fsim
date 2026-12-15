@@ -1315,6 +1315,7 @@ kernel.member	registers	P	member dynamic state (S5)
 kernel.member	register_kinds	D	static member structure from the artifact
 kernel.member	container_registers	D	static member structure from the artifact
 kernel.member	copy_storage	D	static member structure from the artifact
+kernel.member	object_aliases	D	static member structure from the artifact
 kernel.member	dynamic_containers	P	member dynamic state (S5)
 kernel.member	holds_kernel_dynamic	D	set when the kernel compiles the member (commit_dynamic_containers at build; a restart repeats it): its queues and dynamic arrays are dynamic_headers_
 kernel.member	body_identity	D	static member structure from the artifact

@@ -9085,6 +9085,14 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                         ordinal, container_element(containers_[source], ordinal),
                         member_index, pc);
                 }
+            } else if (source == container_of_object_[container_object_of(member, op.object)]) {
+                // The write-back of a register that is the object
+                // (Member::object_aliases): its element writes were the
+                // object's; a dynamic object is published now, as a whole
+                // write publishes it.
+                if (target.storage == StaticKernelContainerStorage::dynamic) {
+                    publish_dynamic_object(source);
+                }
             } else if (source != container_of_object_[container_object_of(member, op.object)]) {
                 if (source == no_container
                     || containers_[source].object != no_container_object

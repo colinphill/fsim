@@ -7602,7 +7602,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         }
                         container = container_of_register[op.target];
                         if (container != no_container
-                            && containers_[container].object != no_container_object) {
+                            && containers_[container].object != no_container_object
+                            && !member.object_alias(op.target)) {
                             return;
                         }
                     } else {
@@ -9308,11 +9309,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 if (emit_dyn(inst, op)) {
                     return;
                 }
-                // A blocking element write of a private array.
+                // A blocking element write of a private array, or of the
+                // arena object a register aliases (Member::object_aliases).
                 if (op.target >= container_of_register.size()
                     || container_of_register[op.target] == no_container
-                    || containers_[container_of_register[op.target]].object
-                        != no_container_object
+                    || (containers_[container_of_register[op.target]].object
+                            != no_container_object
+                        && !member.object_alias(op.target))
                     || op.string_index) {
                     throw reject("container_write");
                 }
