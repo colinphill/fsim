@@ -40425,7 +40425,6 @@ void HierarchyBuilder::finalize()
     record_coverage_concurrent_statements();
     append_toggle_coverage_monitors();
     append_fsm_coverage_monitors();
-    specialize_container_slot_programs();
     finish();
     // Lowering is over: the virtual interface handles move to the design
     // for VPI (IEEE 1800-2023 37.29); no copy is made.

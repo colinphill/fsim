@@ -636,9 +636,14 @@ void Interpreter::Impl::StaticKernel::execute_body(
                     inst.aux != 0U ? registers[inst.z] : Word { }, inst.d);
                 break;
             }
+            // z: the part's base, or a four-plane element's masks.
             effect_slow(body, inst, at, member_index, origin,
                 registers[inst.x], registers[inst.y],
-                inst.aux != 0U ? registers[inst.z] : Word { }, inst.d);
+                inst.aux != 0U ? registers[inst.z]
+                    : (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
+                    ? Word { unknown(inst.x), weak(inst.x) }
+                    : Word { },
+                inst.d);
             break;
         case KOp::mem_copy:
             effect_slow(body, inst, at, member_index, origin, { inst.x, 0U },
@@ -1031,6 +1036,8 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::dynamic_extract:
             case KOp::dynamic_part_select:
             case KOp::shift:
+            // A four-plane element's masks (mem_nine_valued).
+            case KOp::mem_read:
                 set_unknown(inst.d, scratch().last_unknown, scratch().last_weak);
                 break;
             case KOp::extract:
@@ -1070,6 +1077,8 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::coverage:
             case KOp::store_slot_part:
             case KOp::store_slot_dynamic:
+            // Stores its source's masks in the element (d the container).
+            case KOp::mem_write:
                 break;
             default:
                 set_unknown(inst.d, result_unknown, result_weak);
@@ -2196,6 +2205,11 @@ bool Interpreter::Impl::StaticKernel::execute_generic_kind(CompiledBody& body,
             } else if (static_kernel_detail::reference_format_container(type)) {
                 why = "fmt";
             }
+            if (member_index < profile_reference_reasons_.size()
+                && id < profile_reference_reasons_[member_index].size()
+                && profile_reference_reasons_[member_index][id] != 0U) {
+                detail += "#" + std::to_string(profile_reference_reasons_[member_index][id]);
+            }
             detail += std::string { "/" } + why + "/k"
                 + std::to_string(static_cast<int>(type.element_kind))
                 + (type.queue ? "q" : "") + (type.associative ? "a" : "")
@@ -2384,13 +2398,16 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_program_prepare(
         auto& callee = kernel.members_[site.callee];
         const auto& caller = kernel.members_[member_index];
         // Its container slots: this invocation's objects (invoke_lean's).
-        callee.bound_containers.resize(op.containers.size());
-        for (std::size_t slot = 0U; slot < op.containers.size(); ++slot) {
-            callee.bound_containers[slot]
-                = container_object_of(caller, op.containers[slot]);
-        }
-        if (kernel.profile_ && !op.containers.empty()) {
-            ++kernel.profile_container_slot_activations_;
+        // (A tuple member's slots are fixed: Member::fixed_containers.)
+        if (!callee.fixed_containers) {
+            callee.bound_containers.resize(op.containers.size());
+            for (std::size_t slot = 0U; slot < op.containers.size(); ++slot) {
+                callee.bound_containers[slot]
+                    = container_object_of(caller, op.containers[slot]);
+            }
+            if (kernel.profile_ && !op.containers.empty()) {
+                ++kernel.profile_container_slot_activations_;
+            }
         }
         if (site.defaults) {
             kernel.reset_program_containers(callee, op.callee);
@@ -4177,6 +4194,16 @@ Interpreter::Impl::StaticKernel::evaluate_slow_op(const CompiledBody& body,
         const auto& type = container.type;
         const auto element_width = static_cast<std::uint32_t>(type.element_width);
         const Word unknown = type.two_state ? Word { } : kw::all_x(element_width);
+        // A four-plane element's 'U' and weak masks (mem_nine_valued; none
+        // for an index outside the array).
+        scratch().last_unknown = 0U;
+        scratch().last_weak = 0U;
+        const auto element = [&](const std::size_t ordinal) {
+            const auto masks = container_element_masks(container, ordinal);
+            scratch().last_unknown = masks.first;
+            scratch().last_weak = masks.second;
+            return container_element_word(container, ordinal);
+        };
         if (!kw::known(y)) {
             return unknown;
         }
@@ -4184,14 +4211,13 @@ Interpreter::Impl::StaticKernel::evaluate_slow_op(const CompiledBody& body,
         if ((inst.flags & flag_linear) != 0U) {
             return value < 0 || static_cast<std::uint64_t>(value) >= container.count
                 ? unknown
-                : container_element_word(container, static_cast<std::size_t>(value));
+                : element(static_cast<std::size_t>(value));
         }
         const auto low = std::min(type.index_left, type.index_right);
         const auto high = std::max(type.index_left, type.index_right);
         return value < low || value > high
             ? unknown
-            : container_element_word(container,
-                  fixed_offset(type, static_cast<std::int32_t>(value)));
+            : element(fixed_offset(type, static_cast<std::int32_t>(value)));
     }
     default:
         break;
@@ -4609,6 +4635,9 @@ void Interpreter::Impl::StaticKernel::effect_slow_op(const CompiledBody& body,
         if (inst.aux != 0U) {
             entry.base = z;
             entry.part = &body.parts[inst.aux - 1U];
+        } else if ((inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U) {
+            entry.unknown = z.a;
+            entry.weak = z.b;
         }
         if ((inst.flags & flag_nba) != 0U) {
             push_element_write(entry);
@@ -5901,9 +5930,10 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
             }
             const auto element_chunks = wide_chunks(element_width);
             const auto words = container.element_words;
+            const bool four = container.element_planes == 4U;
             const auto* const planes = ordinal
                 ? arena_.data() + container.element_offset
-                    + 2U * words * static_cast<std::uint32_t>(*ordinal)
+                    + std::size_t { container.element_stride() } * *ordinal
                 : nullptr;
             for (std::uint32_t chunk = 0U; chunk < element_chunks; ++chunk) {
                 const auto m = kw::mask(std::min(64U, element_width - 64U * chunk));
@@ -5915,7 +5945,12 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
                         (chunk < words ? planes[words + chunk] : 0U) & m };
                 }
                 if (inst.aux != 0U) {
-                    registers[inst.d + element_chunks + chunk] = { };
+                    // A nine-valued element's 'U' and weak masks (four
+                    // planes); none otherwise.
+                    registers[inst.d + element_chunks + chunk]
+                        = four && planes != nullptr && chunk < words
+                        ? Word { planes[2U * words + chunk] & m, planes[3U * words + chunk] & m }
+                        : Word { };
                 }
             }
             return;
@@ -5959,8 +5994,9 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
                 && type.element_width == inst.width && container.element_words == chunks
                 && (type.element_kind == ContainerElementKind::Packed
                     || type.element_kind == ContainerElementKind::Scalar);
+            const bool four = container.element_planes == 4U;
             for (std::uint32_t chunk = 0U; direct && chunk < chunks; ++chunk) {
-                if ((inst.imm_b & 1U) != 0U
+                if ((inst.imm_b & 1U) != 0U && !four
                     && (registers[inst.x + chunks + chunk].a != 0U
                         || registers[inst.x + chunks + chunk].b != 0U)) {
                     direct = false;
@@ -5989,11 +6025,18 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
                 }
                 const auto words = container.element_words;
                 auto* const planes = arena_.data() + container.element_offset
-                    + 2U * words * static_cast<std::uint32_t>(selected);
+                    + std::size_t { container.element_stride() } * selected;
                 for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
                     const auto m = kw::mask(chunk_width(chunk));
                     planes[chunk] = registers[inst.x + chunk].a & m;
                     planes[words + chunk] = registers[inst.x + chunk].b & m;
+                    if (four) {
+                        // The value's 'U' and weak masks (none without).
+                        const auto masks = (inst.imm_b & 1U) != 0U
+                            ? registers[inst.x + chunks + chunk] : Word { };
+                        planes[2U * words + chunk] = masks.a & m;
+                        planes[3U * words + chunk] = masks.b & m;
+                    }
                 }
                 return;
             }
@@ -6003,9 +6046,11 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
         pending.member = member_index;
         pending.instruction = body_begin + at;
         pending.target = resolved;
+        // A four-plane array keeps the value's nine values.
         pending.value = wide_value_at(registers,
             inst.x | ((inst.imm_b & 1U) != 0U ? wide_unknown_flag : 0U), inst.width,
-            ValueKind::logic4);
+            containers_[resolved].element_planes == 4U ? ValueKind::logic9
+                                                       : ValueKind::logic4);
         pending.index = PackedLogic4::from_aval_bval(inst.offset, y.a, y.b);
         pending.signed_index = (inst.flags & flag_signed) != 0U;
         pending.linear_index = (inst.flags & flag_linear) != 0U;

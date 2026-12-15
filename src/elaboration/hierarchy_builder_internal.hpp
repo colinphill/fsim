@@ -2190,11 +2190,6 @@ private:
     // Under code coverage, a toggle monitor process per covered object.
     void append_toggle_coverage_monitors();
     void append_fsm_coverage_monitors();
-    // H4(b), owner 12-15: a copy of each subprogram program per tuple of
-    // design objects its invocations bind to its container slots, in which
-    // the slots are those objects (direct), each invocation retargeted to
-    // its tuple's copy.
-    void specialize_container_slot_programs();
     // Under code coverage, whether a concurrent statement is an assignment
     // whose statements count, and the record of the statements that do.
     [[nodiscard]] bool covered_concurrent_assignment(

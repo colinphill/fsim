@@ -3229,12 +3229,20 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     std::vector<std::uint8_t> vhdl_variable_storage(object_count, 0U);
     for (std::size_t object = 0U; object < object_count; ++object) {
         const auto& value = container_objects_[object].initial_value;
+        // Two-plane elements, or nine-valued ones, which the kernel holds
+        // with their 'U' and weak masks at any width (four planes,
+        // StaticKernel::Container::element_planes; H4 owner 12-15).
+        const bool four_planes = value.type.logic9_elements && value.type.fixed
+            && !value.type.associative && value.type.element_width >= 1U
+            && (value.type.element_kind == runtime::simir::ContainerElementKind::Packed
+                || value.type.element_kind == runtime::simir::ContainerElementKind::Scalar);
         vhdl_variable_storage[object] = !packed_alias[object]
                 && has_element_alias[object] == 0U && !value.type.vhdl_shaped
-                && std::ranges::none_of(value.elements,
-                    [](const runtime::PackedLogic4& element) {
-                        return element.is_logic9();
-                    })
+                && (four_planes
+                    || std::ranges::none_of(value.elements,
+                        [](const runtime::PackedLogic4& element) {
+                            return element.is_logic9();
+                        }))
             ? 1U : 0U;
     }
     std::vector<std::vector<ProcessId>> accessors(object_count);
@@ -4759,6 +4767,18 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
             owned_container[object] = 1U;
             owned_family[object] = family != nullptr ? 1U : 0U;
+        }
+        if (plan_profile) {
+            // Each design object the kernel does not own, and why.
+            for (std::size_t object = 0U; object < object_count; ++object) {
+                if (owned_container[object] == 0U) {
+                    std::cerr << "fsim-kernel-plan: container object="
+                              << container_objects_[object].name << " unowned="
+                              << (unowned_reason[object][0] != '\0' ? unowned_reason[object]
+                                                                     : "unset")
+                              << " accessors=" << accessors[object].size() << '\n';
+                }
+            }
         }
         for (std::size_t index = 0U; index < process_count; ++index) {
             if (candidates[index]
@@ -6469,6 +6489,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // program one invokes, reaching it keeps it the host's. (A protected
     // type's access heap is named directly by its method programs, owner
     // 12-14 heap work H1.)
+    // Objects named directly only by programs kernel members invoke (and no
+    // host process or program a host process reaches): a protected object's
+    // private variables named by its method copies (H4(b)), which the kernel
+    // holds as element storage though no process names them (H4, owner
+    // 12-15).
+    std::vector<std::uint8_t> program_reached(object_count, 0U);
     if (!host_all && !observe_all && !publish_all && !access.debug) {
         // Named by a host process or by a program a host process reaches.
         std::vector<std::uint8_t> named(object_count, 0U);
@@ -6616,6 +6642,10 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             const bool widened_candidate = named[object] == 0U
                 && host_bound[object] == 0U && owned_container[object] == 0U
                 && !value.initial_value.type.fixed;
+            if (member_named[object] != 0U && named[object] == 0U
+                && host_bound[object] == 0U) {
+                program_reached[object] = 1U;
+            }
             if (member_named[object] != 0U) {
                 if (widened_candidate) {
                     member_bound[object] = 1U;
@@ -6659,7 +6689,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         } else if (kernel_dynamic(static_cast<ContainerObjectId>(object))) {
             container.storage = StaticKernelContainerStorage::dynamic;
         }
-        if (!accessors[object].empty()
+        if (accessors[object].empty() && program_reached[object] == 0U
+            && container.storage == StaticKernelContainerStorage::elements && plan_profile) {
+            std::cerr << "fsim-kernel-plan: container object="
+                      << container_objects_[object].name << " unowned=no_accessor\n";
+        }
+        if (!accessors[object].empty() || program_reached[object] != 0U
             || container.storage != StaticKernelContainerStorage::elements) {
             if (plan_profile) {
                 std::cerr << "fsim-kernel-plan: container object="

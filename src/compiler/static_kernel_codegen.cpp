@@ -5408,6 +5408,92 @@ private:
     }
 };
 
+/// A body larger than the chunk size (FSIM_STATIC_KERNEL_CHUNK, default
+/// 4096 instructions; 0 never) compiles as chunk functions of about that
+/// many instructions and a dispatcher (owner 12-15: a giant process, UVVM's
+/// p_main of 104k instructions, cost 29-48 s and 4.5-5.3 GB as one LLVM
+/// function). A chunk leaving its range stores the target with
+/// chunk_entry_bit in `reserved` and returns chunk_continue; the dispatcher
+/// calls the chunk holding it.
+constexpr std::uint32_t chunk_continue = 0x434F4E54U;
+constexpr std::uint32_t chunk_entry_bit = 0x80000000U;
+
+[[nodiscard]] std::size_t chunk_size_limit()
+{
+    static const std::size_t limit = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_CHUNK");
+        return text == nullptr ? std::size_t { 4096 }
+                               : static_cast<std::size_t>(std::strtoull(text, nullptr, 10));
+    }();
+    return limit;
+}
+
+/// The instructions that start a KIR block (FunctionEmitter::emit): branch
+/// and call targets, the instruction after a jump, branch, call, return or
+/// suspension, return targets and resume entries.
+[[nodiscard]] std::vector<std::uint8_t> kir_leaders(const detail::CompiledBody& body)
+{
+    using detail::KOp;
+    const auto size = static_cast<std::uint32_t>(body.code.size());
+    std::vector<std::uint8_t> leader(size + 1U, 0U);
+    leader[0] = 1U;
+    leader[std::min(body.entry, size)] = 1U;
+    for (const auto target : body.return_targets) {
+        leader[std::min(target, size)] = 1U;
+    }
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        const auto& inst = body.code[at];
+        if (inst.op == KOp::jump || inst.op == KOp::call) {
+            leader[std::min(inst.d, size)] = 1U;
+            leader[at + 1U] = 1U;
+        } else if (inst.op == KOp::branch) {
+            leader[std::min(inst.y, size)] = 1U;
+            leader[std::min(inst.z, size)] = 1U;
+            leader[at + 1U] = 1U;
+        } else if (inst.op == KOp::ret || inst.op == KOp::suspend) {
+            leader[at + 1U] = 1U;
+        } else if (inst.op == KOp::mark && inst.sub != 0U) {
+            leader[std::min(inst.aux, size)] = 1U;
+            leader[at + 1U] = 1U;
+        } else if (inst.op == KOp::step) {
+            leader[at + 1U] = 1U;
+            if (inst.z >= 1U) {
+                leader[std::min(inst.d, size)] = 1U;
+            }
+            if (inst.z >= 2U) {
+                leader[std::min(inst.y, size)] = 1U;
+            }
+        }
+    }
+    for (const auto resume : body.resume_entries) {
+        leader[std::min(resume, size)] = 1U;
+    }
+    return leader;
+}
+
+/// The chunks of a body over the chunk size: their first instructions
+/// (block leaders about chunk_size_limit apart), the first 0; empty when
+/// the body is one function.
+[[nodiscard]] std::vector<std::uint32_t> body_chunks(const detail::CompiledBody& body)
+{
+    const auto limit = chunk_size_limit();
+    const auto size = static_cast<std::uint32_t>(body.code.size());
+    if (limit == 0U || size <= limit) {
+        return { };
+    }
+    const auto leader = kir_leaders(body);
+    std::vector<std::uint32_t> starts { 0U };
+    for (std::uint32_t at = 1U; at < size; ++at) {
+        if (leader[at] != 0U && at - starts.back() >= limit) {
+            starts.push_back(at);
+        }
+    }
+    if (starts.size() < 2U) {
+        return { };
+    }
+    return starts;
+}
+
 class FunctionEmitter {
 public:
     FunctionEmitter(llvm::Module& module, llvm::Function& function,
@@ -5443,6 +5529,18 @@ public:
         outline_stores_ = outline;
     }
 
+    /// Emit only chunk `index` of `starts` (body_chunks): its instructions,
+    /// and for a target outside it a block that leaves to the dispatcher.
+    void chunk(std::vector<std::uint32_t> starts, const std::size_t index)
+    {
+        chunk_starts_ = std::move(starts);
+        chunk_index_ = index;
+        chunked_ = true;
+        // (Registers live across chunks: every one stays in the register
+        // file.)
+        local_registers_ = false;
+    }
+
     void emit()
     {
         const auto size = static_cast<std::uint32_t>(body_.code.size());
@@ -5453,39 +5551,13 @@ public:
         return_block_ = llvm::BasicBlock::Create(context_, "done", &function_);
         failure_block_ = llvm::BasicBlock::Create(context_, "failed", &function_);
         // Leaders: branch targets and the instructions after jumps/branches.
-        std::vector<std::uint8_t> leader(size + 1U, 0U);
-        leader[0] = 1U;
-        leader[std::min(body_.entry, size)] = 1U;
-        for (const auto target : body_.return_targets) {
-            leader[std::min(target, size)] = 1U;
-        }
-        for (std::uint32_t at = 0U; at < size; ++at) {
-            const auto& inst = body_.code[at];
-            if (inst.op == KOp::jump || inst.op == KOp::call) {
-                leader[std::min(inst.d, size)] = 1U;
-                leader[at + 1U] = 1U;
-            } else if (inst.op == KOp::branch) {
-                leader[std::min(inst.y, size)] = 1U;
-                leader[std::min(inst.z, size)] = 1U;
-                leader[at + 1U] = 1U;
-            } else if (inst.op == KOp::ret || inst.op == KOp::suspend) {
-                leader[at + 1U] = 1U;
-            } else if (inst.op == KOp::mark && inst.sub != 0U) {
-                // A dissolved partition's gated member: skipped to aux.
-                leader[std::min(inst.aux, size)] = 1U;
-                leader[at + 1U] = 1U;
-            } else if (inst.op == KOp::step) {
-                leader[at + 1U] = 1U;
-                if (inst.z >= 1U) {
-                    leader[std::min(inst.d, size)] = 1U;
-                }
-                if (inst.z >= 2U) {
-                    leader[std::min(inst.y, size)] = 1U;
-                }
-            }
-        }
-        for (const auto resume : body_.resume_entries) {
-            leader[std::min(resume, size)] = 1U;
+        auto leader = kir_leaders(body_);
+        const std::uint32_t begin = chunked_ ? chunk_starts_[chunk_index_] : 0U;
+        const std::uint32_t end = chunked_ && chunk_index_ + 1U < chunk_starts_.size()
+            ? chunk_starts_[chunk_index_ + 1U] : size;
+        const bool first_chunk = !chunked_ || chunk_index_ == 0U;
+        for (const auto start : chunk_starts_) {
+            leader[std::min(start, size)] = 1U;
         }
         // Full code continuing two-state code (see guard_known).
         const auto continuations = !two_state_ && resume_points_ != nullptr
@@ -5495,13 +5567,69 @@ public:
             leader[std::min(resume, size)] = 1U;
         }
         blocks_.assign(size + 1U, nullptr);
-        for (std::uint32_t at = 0U; at < size; ++at) {
+        for (std::uint32_t at = begin; at < end; ++at) {
             if (leader[at] != 0U) {
                 blocks_[at] = llvm::BasicBlock::Create(
                     context_, "i" + std::to_string(at), &function_);
             }
         }
         blocks_[size] = return_block_;
+        if (chunked_) {
+            // A target outside the chunk: its position (chunk_entry_bit) in
+            // `reserved`, then back to the dispatcher. Only the targets this
+            // chunk reaches: its branches, calls and marks, its fallthrough,
+            // the return targets of its returns, and (the first chunk) the
+            // entries.
+            std::vector<std::uint32_t> needed { end };
+            bool returns = false;
+            for (std::uint32_t at = begin; at < end; ++at) {
+                const auto& inst = body_.code[at];
+                if (inst.op == KOp::jump || inst.op == KOp::call) {
+                    needed.push_back(inst.d);
+                } else if (inst.op == KOp::branch) {
+                    needed.push_back(inst.y);
+                    needed.push_back(inst.z);
+                } else if (inst.op == KOp::mark && inst.sub != 0U) {
+                    needed.push_back(inst.aux);
+                    needed.push_back(at + 1U);
+                } else if (inst.op == KOp::step) {
+                    if (inst.z >= 1U) {
+                        needed.push_back(inst.d);
+                    }
+                    if (inst.z >= 2U) {
+                        needed.push_back(inst.y);
+                    }
+                } else if (inst.op == KOp::ret) {
+                    returns = true;
+                }
+            }
+            if (returns) {
+                needed.insert(needed.end(), body_.return_targets.begin(),
+                    body_.return_targets.end());
+            }
+            if (first_chunk) {
+                needed.push_back(body_.entry);
+                needed.push_back(0U);
+                needed.insert(needed.end(), body_.resume_entries.begin(),
+                    body_.resume_entries.end());
+                if (resume_points_ != nullptr) {
+                    needed.insert(needed.end(), resume_points_->begin(), resume_points_->end());
+                }
+            }
+            for (const auto target : needed) {
+                if (target >= size || (target >= begin && target < end)
+                    || blocks_[target] != nullptr) {
+                    continue;
+                }
+                auto* stub = llvm::BasicBlock::Create(
+                    context_, "x" + std::to_string(target), &function_);
+                blocks_[target] = stub;
+                builder_.SetInsertPoint(stub);
+                builder_.CreateStore(
+                    llvm::ConstantInt::get(i32_, target | chunk_entry_bit), frame_field(44U));
+                builder_.CreateRet(llvm::ConstantInt::get(i32_, chunk_continue));
+            }
+        }
         builder_.SetInsertPoint(entry);
         out_ = builder_.CreateAlloca(i64_, constant(4U), "out");
         plan_local_registers();
@@ -5526,7 +5654,25 @@ public:
         // (static_kernel_prologue_entry in `reserved`).
         const bool prologue
             = detail::has_prologue_entry(body_, vhdl_);
-        if (body_.resume_entries.empty() && (!continuations.empty() || prologue)) {
+        // A chunk's own entries: its leaders, as the dispatcher passes them
+        // (chunk_entry_bit), added to the entry switch.
+        const auto chunk_cases = [&](llvm::SwitchInst* targets) {
+            if (!chunked_) {
+                return;
+            }
+            for (std::uint32_t at = begin; at < end; ++at) {
+                if (blocks_[at] != nullptr) {
+                    targets->addCase(llvm::ConstantInt::get(
+                                         llvm::cast<llvm::IntegerType>(i32_), at | chunk_entry_bit),
+                        blocks_[at]);
+                }
+            }
+        };
+        if (!first_chunk) {
+            auto* start = builder_.CreateLoad(i32_, frame_field(44U), "resume");
+            chunk_cases(builder_.CreateSwitch(start, failure_block_,
+                static_cast<unsigned>(end - begin)));
+        } else if (body_.resume_entries.empty() && (!continuations.empty() || prologue)) {
             // Entered at `reserved` when two-state code stopped there; an
             // ordinary run passes 0, which is never a continuation.
             auto* start = builder_.CreateLoad(i32_, frame_field(44U), "resume");
@@ -5544,8 +5690,15 @@ public:
                                      static_kernel_prologue_entry),
                     blocks_[0]);
             }
+            chunk_cases(targets);
         } else if (body_.resume_entries.empty()) {
-            builder_.CreateBr(blocks_[std::min(body_.entry, size)]);
+            if (chunked_) {
+                auto* start = builder_.CreateLoad(i32_, frame_field(44U), "resume");
+                chunk_cases(builder_.CreateSwitch(start,
+                    blocks_[std::min(body_.entry, size)], static_cast<unsigned>(end - begin)));
+            } else {
+                builder_.CreateBr(blocks_[std::min(body_.entry, size)]);
+            }
         } else {
             // A behavioral thread resumes at the instruction in `reserved`,
             // and its full code also where its two-state code stopped (a
@@ -5567,8 +5720,9 @@ public:
             for (const auto resume : continuations) {
                 add_case(resume);
             }
+            chunk_cases(targets);
         }
-        for (std::uint32_t at = 0U; at < size; ++at) {
+        for (std::uint32_t at = begin; at < end; ++at) {
             if (blocks_[at] != nullptr) {
                 if (builder_.GetInsertBlock() != nullptr
                     && builder_.GetInsertBlock()->getTerminator() == nullptr) {
@@ -5601,7 +5755,8 @@ public:
             sweep_cache();
         }
         if (builder_.GetInsertBlock()->getTerminator() == nullptr) {
-            builder_.CreateBr(return_block_);
+            // (A chunk falls through to the next one's first instruction.)
+            builder_.CreateBr(end < size ? blocks_[end] : return_block_);
         }
         builder_.SetInsertPoint(return_block_);
         builder_.CreateRet(llvm::ConstantInt::get(i32_, 0U));
@@ -7977,6 +8132,20 @@ private:
         llvm::Value* slot { };
     };
 
+    /// Storage 3: the words of an element (StaticKernelContainerInfo
+    /// `reserved`: planes x packed_words).
+    [[nodiscard]] llvm::Value* held_stride(llvm::Value* info)
+    {
+        return builder_.CreateZExt(info_field(info, i32_, 84U), i64_);
+    }
+
+    /// Storage 3 of nine-valued elements with their masks (info flag bit 4).
+    [[nodiscard]] llvm::Value* four_planes(llvm::Value* info)
+    {
+        return nonzero(builder_.CreateAnd(
+            builder_.CreateZExt(info_field(info, i32_, 60U), i64_), constant(16U)));
+    }
+
     [[nodiscard]] MemoryLocation memory_location(const MemoryElement& element)
     {
         auto* packed = builder_.CreateICmpEQ(element.storage,
@@ -8006,9 +8175,11 @@ private:
             info_field(element.info, i32_, 72U), i64_);
         auto* held = builder_.CreateICmpEQ(element.storage,
             llvm::ConstantInt::get(i32_, 3U));
+        // A kernel-held element's words: its planes (2, or 4 with the 'U'
+        // and weak masks of nine-valued elements; info `reserved`).
         element_offset = builder_.CreateSelect(held,
             builder_.CreateAdd(packed_offset,
-                builder_.CreateMul(element.ordinal, constant(2U))),
+                builder_.CreateMul(element.ordinal, held_stride(element.info))),
             element_offset);
         return {
             builder_.CreateSelect(packed, packed_offset, element_offset),
@@ -13345,15 +13516,16 @@ private:
             cache_.clear();
             return;
         }
-        // Two planes of packed_words words per element from packed_offset
-        // on (memory_copy_form: both arrays' elements have one size).
+        // An element's words (held_stride) from packed_offset on
+        // (memory_copy_form: both arrays' elements have one size and one
+        // plane count).
         const auto words = [&](llvm::Value* info) {
             return builder_.CreateInBoundsGEP(i64_, arena_,
                 builder_.CreateZExt(info_field(info, i32_, 72U), i64_));
         };
         auto* bytes = builder_.CreateMul(builder_.CreateMul(info_field(to, i64_, 8U),
-                                             constant(16U)),
-            builder_.CreateZExt(info_field(to, i32_, 76U), i64_));
+                                             constant(8U)),
+            held_stride(to));
         builder_.CreateMemMove(words(to), llvm::MaybeAlign(8U), words(from),
             llvm::MaybeAlign(8U), bytes);
         cache_.clear();
@@ -13395,12 +13567,36 @@ private:
         const auto fast = select(element.in_range, loaded,
             Pair { info_field(element.info, i64_, 40U),
                 info_field(element.info, i64_, 48U) });
+        auto* fast_ok = builder_.CreateICmpNE(element.storage,
+            llvm::ConstantInt::get(i32_, 0U));
+        llvm::Value* fast_unknown = nullptr;
+        llvm::Value* fast_weak = nullptr;
+        if ((inst.imm_b & detail::mem_nine_valued) != 0U) {
+            // A kernel-held nine-valued element's 'U' and weak masks, the
+            // two words after its value's (memory_location; any other
+            // storage takes the slow path, which gives them too).
+            auto* held = builder_.CreateAnd(builder_.CreateICmpEQ(element.storage,
+                                                llvm::ConstantInt::get(i32_, 3U)),
+                four_planes(element.info));
+            auto* first = builder_.CreateSelect(held, location.arena_offset, constant(0U));
+            const auto mask_word = [&](const std::uint64_t plane_index) {
+                return builder_.CreateSelect(builder_.CreateAnd(held, element.in_range),
+                    builder_.CreateAnd(builder_.CreateLoad(i64_,
+                                           builder_.CreateInBoundsGEP(i64_, arena_,
+                                               builder_.CreateAdd(first,
+                                                   constant(plane_index)))),
+                        m),
+                    constant(0U));
+            };
+            fast_unknown = mask_word(2U);
+            fast_weak = mask_word(3U);
+            fast_ok = held;
+        }
         // Elements outside the arena always take the slow path: two-state
         // code keeps it rather than leaving every read to the full code.
         hand_over_slow_paths_ = false;
-        const auto value = with_fallback(builder_.CreateICmpNE(element.storage,
-                                             llvm::ConstantInt::get(i32_, 0U)),
-            fast, at, zero_pair(), index);
+        const auto value = with_fallback(fast_ok, fast, at, zero_pair(), index,
+            fast_unknown, nullptr, fast_weak);
         hand_over_slow_paths_ = true;
         return value;
     }
@@ -13438,9 +13634,10 @@ private:
                 width));
         auto* packed_offset = builder_.CreateZExt(
             info_field(element.info, i32_, 72U), i64_);
+        // (Storage 3: an element's planes, 2 or 4 with nine-valued masks.)
         element_offset = builder_.CreateSelect(held,
             builder_.CreateAdd(packed_offset,
-                builder_.CreateMul(element.ordinal, constant(2U * chunks))),
+                builder_.CreateMul(element.ordinal, held_stride(element.info))),
             element_offset);
         return {
             builder_.CreateSelect(packed, packed_offset, element_offset),
@@ -13505,11 +13702,27 @@ private:
             builder_.CreateStore(builder_.CreateSelect(element.in_range, plane(1U), unknown),
                 dynamic_chunk_address(inst.d, chunk, 1U));
             if (inst.aux != 0U) {
-                // A container holds four-state elements: no 'U' or weak masks.
-                builder_.CreateStore(constant(0U),
+                // A kernel-held nine-valued element's 'U' and weak masks
+                // (planes 2 and 3, four_planes); none otherwise.
+                auto* masked = builder_.CreateAnd(builder_.CreateAnd(element.in_range,
+                                                      four_planes(element.info)),
+                    builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 3U)));
+                const auto mask_plane = [&](const std::uint64_t index_of_plane) {
+                    // (Only a held element has the plane: the address is
+                    // the element's own words otherwise.)
+                    auto* first = builder_.CreateAdd(location.arena_offset,
+                        builder_.CreateSelect(masked,
+                            builder_.CreateMul(location.words, constant(index_of_plane)),
+                            constant(0U)));
+                    auto* loaded = builder_.CreateLoad(i64_, builder_.CreateInBoundsGEP(i64_,
+                        arena_, builder_.CreateAdd(first, builder_.CreateAdd(word, chunk))));
+                    return builder_.CreateSelect(masked, builder_.CreateAnd(loaded, m),
+                        constant(0U));
+                };
+                builder_.CreateStore(mask_plane(2U),
                     dynamic_chunk_address(inst.d + static_cast<std::uint32_t>(chunks), chunk,
                         0U));
-                builder_.CreateStore(constant(0U),
+                builder_.CreateStore(mask_plane(3U),
                     dynamic_chunk_address(inst.d + static_cast<std::uint32_t>(chunks), chunk,
                         1U));
             }
@@ -13594,9 +13807,15 @@ private:
         auto* writable = builder_.CreateAnd(element.in_range,
             builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
                 llvm::ConstantInt::get(i32_, inst.width)));
-        writable = builder_.CreateAnd(writable, builder_.CreateNot(nonzero(masks)));
         writable = builder_.CreateAnd(writable,
             builder_.CreateNot(builder_.CreateAnd(two_state, nonzero(four_state))));
+        // A kernel-held nine-valued element takes the value's masks too
+        // (four planes); any other store needs a value without them.
+        auto* four = builder_.CreateAnd(four_planes(element.info),
+            builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 3U)));
+        auto* held_writable = builder_.CreateAnd(writable,
+            builder_.CreateOr(four, builder_.CreateNot(nonzero(masks))));
+        writable = builder_.CreateAnd(writable, builder_.CreateNot(nonzero(masks)));
         auto* done = llvm::BasicBlock::Create(context_, "mem_wide_written", &function_);
         auto* slow = llvm::BasicBlock::Create(context_, "mem_wide_write_slow", &function_);
         const auto chunk_value = [&](llvm::Value* chunk, const std::uint32_t bits) {
@@ -13607,13 +13826,16 @@ private:
             auto* signal = llvm::BasicBlock::Create(context_, "mem_wide_signal", &function_);
             auto* in_place = llvm::BasicBlock::Create(context_, "mem_wide_in_place",
                 &function_);
-            builder_.CreateCondBr(builder_.CreateAnd(writable,
+            builder_.CreateCondBr(builder_.CreateAnd(held_writable,
                                       builder_.CreateICmpEQ(element.storage,
                                           llvm::ConstantInt::get(i32_, 3U))),
                 held, signal);
             builder_.SetInsertPoint(signal);
-            builder_.CreateCondBr(builder_.CreateAnd(writable,
-                                      nonzero(builder_.CreateAnd(flags, constant(4U)))),
+            builder_.CreateCondBr(builder_.CreateAnd(builder_.CreateAnd(writable,
+                                                         nonzero(builder_.CreateAnd(flags,
+                                                             constant(4U)))),
+                                      builder_.CreateICmpNE(element.storage,
+                                          llvm::ConstantInt::get(i32_, 3U))),
                 in_place, slow);
             builder_.SetInsertPoint(in_place);
             {
@@ -13640,6 +13862,29 @@ private:
                     builder_.CreateStore(value.b, builder_.CreateInBoundsGEP(i64_, arena_,
                         builder_.CreateAdd(location.arena_offset,
                             builder_.CreateAdd(constant(chunks), chunk))));
+                });
+                // A four-plane element: the value's masks (zero without).
+                auto* masked = llvm::BasicBlock::Create(context_, "mem_wide_masks", &function_);
+                builder_.CreateCondBr(four, masked, done);
+                builder_.SetInsertPoint(masked);
+                chunk_loop([&](llvm::Value* chunk, const std::uint32_t bits) {
+                    auto* m = constant(mask_of(bits));
+                    llvm::Value* unknown = constant(0U);
+                    llvm::Value* weak = constant(0U);
+                    if ((inst.imm_b & 1U) != 0U) {
+                        unknown = builder_.CreateAnd(builder_.CreateLoad(i64_,
+                                                         dynamic_chunk_address(mask_base, chunk, 0U)),
+                            m);
+                        weak = builder_.CreateAnd(builder_.CreateLoad(i64_,
+                                                      dynamic_chunk_address(mask_base, chunk, 1U)),
+                            m);
+                    }
+                    builder_.CreateStore(unknown, builder_.CreateInBoundsGEP(i64_, arena_,
+                        builder_.CreateAdd(location.arena_offset,
+                            builder_.CreateAdd(constant(2U * chunks), chunk))));
+                    builder_.CreateStore(weak, builder_.CreateInBoundsGEP(i64_, arena_,
+                        builder_.CreateAdd(location.arena_offset,
+                            builder_.CreateAdd(constant(3U * chunks), chunk))));
                 });
                 builder_.CreateBr(done);
             }
@@ -13732,31 +13977,52 @@ private:
                 &function_);
             auto* slow = llvm::BasicBlock::Create(context_, "mem_store_slow", &function_);
             auto* done = llvm::BasicBlock::Create(context_, "mem_stored", &function_);
-            builder_.CreateCondBr(builder_.CreateAnd(writable,
-                                      builder_.CreateICmpEQ(element.storage,
-                                          llvm::ConstantInt::get(i32_, 3U))),
+            // A nine-valued write (mem_nine_valued) stores in place only in
+            // four planes, any other only in two (the slow path writes the
+            // masks or clears them).
+            const bool nine = (inst.imm_b & detail::mem_nine_valued) != 0U;
+            auto* planes_match = nine ? four_planes(element.info)
+                                      : builder_.CreateNot(four_planes(element.info));
+            builder_.CreateCondBr(builder_.CreateAnd(builder_.CreateAnd(writable,
+                                                         builder_.CreateICmpEQ(element.storage,
+                                                             llvm::ConstantInt::get(i32_, 3U))),
+                                      planes_match),
                 held, signal);
             builder_.SetInsertPoint(signal);
-            builder_.CreateCondBr(builder_.CreateAnd(writable,
-                                      nonzero(builder_.CreateAnd(
-                                          builder_.CreateZExt(info_field(element.info,
-                                                                  i32_, 60U),
-                                              i64_),
-                                          constant(4U)))),
+            builder_.CreateCondBr(builder_.CreateAnd(builder_.CreateAnd(writable,
+                                                         nonzero(builder_.CreateAnd(
+                                                             builder_.CreateZExt(
+                                                                 info_field(element.info,
+                                                                     i32_, 60U),
+                                                                 i64_),
+                                                             constant(4U)))),
+                                      builder_.CreateICmpNE(element.storage,
+                                          llvm::ConstantInt::get(i32_, 3U))),
                 in_place, slow);
             builder_.SetInsertPoint(in_place);
             emit_store_element_slot(inst, element, value, done);
             builder_.SetInsertPoint(held);
             auto* offset = builder_.CreateAdd(
                 builder_.CreateZExt(info_field(element.info, i32_, 72U), i64_),
-                builder_.CreateMul(element.ordinal, constant(2U)));
+                builder_.CreateMul(element.ordinal, held_stride(element.info)));
             builder_.CreateStore(value.a,
                 builder_.CreateInBoundsGEP(i64_, arena_, offset));
             builder_.CreateStore(value.b, builder_.CreateInBoundsGEP(i64_,
                 arena_, builder_.CreateAdd(offset, constant(1U))));
+            if (nine) {
+                const auto masks = masks_of(inst.x);
+                auto* m = constant(mask_of(inst.width));
+                builder_.CreateStore(builder_.CreateAnd(masks.a, m),
+                    builder_.CreateInBoundsGEP(i64_, arena_,
+                        builder_.CreateAdd(offset, constant(2U))));
+                builder_.CreateStore(builder_.CreateAnd(masks.b, m),
+                    builder_.CreateInBoundsGEP(i64_, arena_,
+                        builder_.CreateAdd(offset, constant(3U))));
+            }
             builder_.CreateBr(done);
             builder_.SetInsertPoint(slow);
-            call_effect(at, value, index, zero_pair());
+            // z: a nine-valued source's masks (effect mem_write).
+            call_effect(at, value, index, nine ? masks_of(inst.x) : zero_pair());
             builder_.CreateBr(done);
             builder_.SetInsertPoint(done);
             return;
@@ -13846,6 +14112,8 @@ private:
                 llvm::ConstantInt::get(i32_, element_width)));
         writable = builder_.CreateAnd(writable,
             builder_.CreateNot(builder_.CreateAnd(two_state, nonzero(value.b))));
+        // A nine-valued element's masks are the reference path's.
+        writable = builder_.CreateAnd(writable, builder_.CreateNot(four_planes(element.info)));
         auto* fits = builder_.CreateAnd(fields.follows, fields.inside);
         auto* stores = builder_.CreateAnd(builder_.CreateAnd(writable, fields.write), fits);
         auto* nothing = builder_.CreateAnd(writable, builder_.CreateNot(fields.write));
@@ -15321,6 +15589,8 @@ private:
         // A narrow result of a wide operation: the matching equality's 'U'
         // (emit_wide_binary), none for any other.
         case KOp::wide_alu:
+        // A four-plane element's masks (emit_mem_read, mem_nine_valued).
+        case KOp::mem_read:
             set_unknown(inst.d, last_unknown_ != nullptr ? last_unknown_
                                                          : constant(0U),
                 last_weak_);
@@ -15355,6 +15625,8 @@ private:
         case KOp::shaped:
         // A format writes a string (u_aware only as StrOp::format).
         case KOp::str:
+        // Stores its source's masks in the element (d the container).
+        case KOp::mem_write:
             break;
         default:
             if (result_unknown != nullptr) {
@@ -23606,6 +23878,9 @@ private:
     llvm::Value* frame_ { };
     llvm::Value* registers_ { };
     bool local_registers_ { };
+    bool chunked_ { };
+    std::vector<std::uint32_t> chunk_starts_;
+    std::size_t chunk_index_ { };
     /// Compiled by the optimizing backend (hot tier).
     bool optimizing_ { };
     /// Large cold templates: deferred stores and notify skips call one
@@ -24502,13 +24777,19 @@ private:
             // (Two-state code's tracked registers stay in the register file:
             // as locals, on rs mixed P1+b0 (-O3) its compilation kept 55-65
             // MB more at peak with no measured run-time gain, R7 S7c.)
-            FunctionEmitter emitter(*module, *function, *templates[index].body,
+            const auto emit_function = [&](llvm::Function& target,
+                                               const std::vector<std::uint32_t>* starts,
+                                               const std::size_t part) {
+            FunctionEmitter emitter(*module, target, *templates[index].body,
                 vhdl_locals || !templates[index].vhdl,
                 tier == 2U,
                 templates[index].vhdl,
                 templates[index].two_state,
                 templates[index].resume_points, templates[index].vhdl,
                 templates[index].observer_hooks);
+            if (starts != nullptr) {
+                emitter.chunk(*starts, part);
+            }
             // Cold tiering is static, so small cold templates include the
             // most frequently run members: outlining them costs 3-5% run
             // instructions, and it is runtime-neutral only from about 1024
@@ -24525,6 +24806,66 @@ private:
             emitter.outline_stores(outline_size != 0U && tier == 0U
                 && templates[index].body->code.size() >= outline_size);
             emitter.emit();
+            };
+            const auto starts = body_chunks(*templates[index].body);
+            if (starts.empty()) {
+                emit_function(*function, nullptr, 0U);
+                continue;
+            }
+            // Chunk functions, then the dispatcher (the template's symbol):
+            // chunk 0 takes every entry; a chunk returning chunk_continue
+            // left its position in `reserved`, and the dispatcher runs the
+            // chunk holding it.
+            std::vector<llvm::Function*> chunks;
+            for (std::size_t part = 0U; part < starts.size(); ++part) {
+                auto* piece = llvm::Function::Create(type, llvm::Function::InternalLinkage,
+                    names.back() + ".c" + std::to_string(part), *module);
+                piece->addParamAttr(1, llvm::Attribute::NoAlias);
+                piece->addParamAttr(0, llvm::Attribute::NoAlias);
+                piece->addFnAttr(llvm::Attribute::NoUnwind);
+                piece->addFnAttr(llvm::Attribute::NoInline);
+#if defined(_WIN32)
+                piece->setUWTableKind(llvm::UWTableKind::Async);
+#endif
+                emit_function(*piece, &starts, part);
+                chunks.push_back(piece);
+            }
+            llvm::IRBuilder<> build(*context);
+            auto* i8 = llvm::Type::getInt8Ty(*context);
+            auto* entry = llvm::BasicBlock::Create(*context, "entry", function);
+            auto* loop = llvm::BasicBlock::Create(*context, "loop", function);
+            auto* dispatch = llvm::BasicBlock::Create(*context, "dispatch", function);
+            auto* leave = llvm::BasicBlock::Create(*context, "leave", function);
+            auto* frame = function->getArg(0);
+            auto* registers = function->getArg(1);
+            build.SetInsertPoint(entry);
+            auto* first = build.CreateCall(type, chunks.front(), { frame, registers });
+            build.CreateBr(loop);
+            build.SetInsertPoint(loop);
+            auto* status = build.CreatePHI(i32, static_cast<unsigned>(chunks.size() + 1U));
+            status->addIncoming(first, entry);
+            build.CreateCondBr(build.CreateICmpEQ(status, build.getInt32(chunk_continue)),
+                dispatch, leave);
+            build.SetInsertPoint(leave);
+            build.CreateRet(status);
+            build.SetInsertPoint(dispatch);
+            auto* position = build.CreateAnd(
+                build.CreateLoad(i32, build.CreateConstInBoundsGEP1_64(i8, frame, 44U)),
+                build.getInt32(~chunk_entry_bit));
+            llvm::Value* part = build.getInt32(0U);
+            for (std::size_t at = 1U; at < starts.size(); ++at) {
+                part = build.CreateAdd(part, build.CreateZExt(
+                    build.CreateICmpUGE(position, build.getInt32(starts[at])), i32));
+            }
+            auto* choose = build.CreateSwitch(part, leave, static_cast<unsigned>(chunks.size()));
+            for (std::size_t at = 0U; at < chunks.size(); ++at) {
+                auto* run = llvm::BasicBlock::Create(*context, "c" + std::to_string(at), function);
+                choose->addCase(build.getInt32(static_cast<std::uint32_t>(at)), run);
+                build.SetInsertPoint(run);
+                auto* result = build.CreateCall(type, chunks[at], { frame, registers });
+                status->addIncoming(result, run);
+                build.CreateBr(loop);
+            }
         }
         if (std::getenv("FSIM_STATIC_KERNEL_VERIFY") != nullptr
             && llvm::verifyModule(*module, &llvm::errs())) {

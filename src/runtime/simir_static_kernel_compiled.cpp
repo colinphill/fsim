@@ -26,6 +26,8 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <bit>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -324,13 +326,13 @@ const char* Interpreter::Impl::StaticKernel::dynamic_containers_reason(
                 || bridged_object(container);
         };
         if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
-            if (!kernel_object(planned_object(bind->object))) {
+            if (!kernel_object(member_object(member, bind->object))) {
                 return "dynamic_containers:host_object";
             }
             continue;
         }
         if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
-            if (!kernel_object(planned_object(write->object))) {
+            if (!kernel_object(member_object(member, write->object))) {
                 return "dynamic_containers:host_object";
             }
             if (write->nonblocking) {
@@ -462,18 +464,18 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         } else if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
             const auto id = bind->destination;
             if (member.dynamic_container(id)) {
-                if (!kernel_object(planned_object(bind->object))) {
+                if (!kernel_object(member_object(member, bind->object))) {
                     mark(id);
                 }
             } else if (id < reference.size()
-                && planned_object(bind->object) < container_of_object_.size()
-                && container_of_object_[planned_object(bind->object)] != no_container
-                && containers_[container_of_object_[planned_object(bind->object)]].storage
+                && member_object(member, bind->object) < container_of_object_.size()
+                && container_of_object_[member_object(member, bind->object)] != no_container
+                && containers_[container_of_object_[member_object(member, bind->object)]].storage
                     != StaticKernelContainerStorage::dynamic
-                && !bridged_object(container_of_object_[planned_object(bind->object)])) {
+                && !bridged_object(container_of_object_[member_object(member, bind->object)])) {
                 // (A kernel dynamic object or a bridged slot binds natively,
                 // KOp::dyn.)
-                const auto container = container_of_object_[planned_object(bind->object)];
+                const auto container = container_of_object_[member_object(member, bind->object)];
                 if (id < member.copy_storage.size()
                     && member.copy_storage[id] != no_container) {
                     // Each binding copies the object into the register's
@@ -486,7 +488,7 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                 }
             }
         } else if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
-            if (member.dynamic_container(write->source) && !kernel_object(planned_object(write->object))) {
+            if (member.dynamic_container(write->source) && !kernel_object(member_object(member, write->object))) {
                 mark(write->source);
             }
         }
@@ -627,28 +629,31 @@ std::uint32_t Interpreter::Impl::StaticKernel::dynamic_object_binding(
     for (const auto& operation : member.operations()) {
         const auto* bind = operation_get_if<ReadContainerObject>(&operation);
         if (bind != nullptr && bind->destination == id
-            && planned_object(bind->object) < container_of_object_.size()
-            && container_of_object_[planned_object(bind->object)] != no_container
-            && containers_[container_of_object_[planned_object(bind->object)]].storage
+            && member_object(member, bind->object) < container_of_object_.size()
+            && container_of_object_[member_object(member, bind->object)] != no_container
+            && containers_[container_of_object_[member_object(member, bind->object)]].storage
                 == StaticKernelContainerStorage::dynamic) {
-            return container_of_object_[planned_object(bind->object)];
+            return container_of_object_[member_object(member, bind->object)];
         }
     }
     return no_container;
 }
 
 std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliases(
-    const Member& member) const
+    const Member& member, const bool arena) const
 {
     const auto& operations = member.operations();
     const auto count = operations.size();
     const auto registers = member.container_registers.size();
     std::vector<std::uint8_t> alias(registers, 0U);
     const auto kernel_object = [&](const ContainerObjectId object) {
-        return object < container_of_object_.size()
-                && container_of_object_[object] != no_container
-                && containers_[container_of_object_[object]].storage
-                    == StaticKernelContainerStorage::dynamic
+        if (object >= container_of_object_.size()
+            || container_of_object_[object] == no_container) {
+            return no_container;
+        }
+        const auto storage = containers_[container_of_object_[object]].storage;
+        return storage == StaticKernelContainerStorage::dynamic
+                || (arena && storage == StaticKernelContainerStorage::elements)
             ? container_of_object_[object]
             : no_container;
     };
@@ -729,7 +734,7 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
         }, operation);
         if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
             const auto id = bind->destination;
-            const auto target = kernel_object(planned_object(bind->object));
+            const auto target = kernel_object(member_object(member, bind->object));
             if (id < registers && target != no_container) {
                 if (object[id] != no_container && object[id] != target) {
                     conflict[id] = 1U;
@@ -746,7 +751,7 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
         if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
             const auto id = write->source;
             if (id < registers && object[id] != no_container
-                && kernel_object(planned_object(write->object)) == object[id]) {
+                && kernel_object(member_object(member, write->object)) == object[id]) {
                 ++write_backs[id];
                 write_pc[id] = pc;
             } else if (id < registers) {
@@ -847,7 +852,7 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
                 if (const auto* write
                     = operation_get_if<WriteContainerObject>(&operations[pc])) {
                     touched = write->source != id
-                        && kernel_object(planned_object(write->object)) == object[id];
+                        && kernel_object(member_object(member, write->object)) == object[id];
                 }
                 static_kernel_container_operands(operations[pc],
                     [&](const ContainerRegisterId other) {
@@ -957,10 +962,12 @@ void Interpreter::Impl::StaticKernel::hold_dynamic_containers(const std::uint32_
         }
         for (const auto& operation : std::as_const(member).operations()) {
             const auto* bind = operation_get_if<ReadContainerObject>(&operation);
-            if (bind == nullptr || bind->destination != id || bind->object.is_slot()) {
+            // (A slot binds per activation unless the member's are fixed.)
+            if (bind == nullptr || bind->destination != id
+                || (bind->object.is_slot() && !member.fixed_containers)) {
                 continue;
             }
-            const auto object = planned_object(bind->object);
+            const auto object = member_object(member, bind->object);
             return object < container_of_object_.size() ? container_of_object_[object]
                                                         : no_container;
         }
@@ -1009,8 +1016,15 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
             continue;
         }
         const auto& container = containers_[member.container_registers[id]];
-        static_kernel_detail::assign_dynamic_value(
-            dynamic_headers_[container.dynamic_header], *value);
+        // A register aliasing a design object (hold_dynamic_containers) is
+        // that object: it keeps its own value. A program member compiles
+        // lazily, after its object may already hold data (a protected
+        // object's heap filled by an earlier method call): its register's
+        // activation default must not replace it.
+        if (container.object == no_container_object) {
+            static_kernel_detail::assign_dynamic_value(
+                dynamic_headers_[container.dynamic_header], *value);
+        }
         member.holds_kernel_dynamic = true;
         value.reset();
     }
@@ -3730,12 +3744,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         return;
                     }
                     if (op.destination >= container_of_register.size()
-                        || planned_object(op.object) >= container_of_object_.size()
-                        || container_of_object_[planned_object(op.object)] == no_container) {
+                        || member_object(member, op.object) >= container_of_object_.size()
+                        || container_of_object_[member_object(member, op.object)] == no_container) {
                         throw reject("container_binding");
                     }
                     auto& bound = container_of_register[op.destination];
-                    const auto container = container_of_object_[planned_object(op.object)];
+                    const auto container = container_of_object_[member_object(member, op.object)];
                     // A slot object (bridged_object) bound into a kernel
                     // container: the slot's fields unpacked into it.
                     const bool unpacked = bridged_object(container)
@@ -4681,14 +4695,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             // A binding of a kernel dynamic object, or a blocking write of
             // one: nothing when the register is the object's storage, else
             // a whole copy (IEEE 1800-2023 7.6).
-            if (planned_object(op.object) >= container_of_object_.size()
-                || container_of_object_[planned_object(op.object)] == no_container
-                || (containers_[container_of_object_[planned_object(op.object)]].storage
+            if (member_object(member, op.object) >= container_of_object_.size()
+                || container_of_object_[member_object(member, op.object)] == no_container
+                || (containers_[container_of_object_[member_object(member, op.object)]].storage
                         != StaticKernelContainerStorage::dynamic
-                    && !bridged_object(container_of_object_[planned_object(op.object)]))) {
+                    && !bridged_object(container_of_object_[member_object(member, op.object)]))) {
                 return false;
             }
-            const auto object = container_of_object_[planned_object(op.object)];
+            const auto object = container_of_object_[member_object(member, op.object)];
             const bool slot_object = bridged_object(object);
             ContainerRegisterId bound_id { };
             if constexpr (std::is_same_v<T, ReadContainerObject>) {
@@ -9481,13 +9495,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 // elements copied as CopyContainerRegister's are, a
                 // nonblocking one queued (flag_nba).
                 if (op.transaction_signal
-                    || planned_object(op.object) >= container_of_object_.size()
-                    || container_of_object_[planned_object(op.object)] == no_container
+                    || member_object(member, op.object) >= container_of_object_.size()
+                    || container_of_object_[member_object(member, op.object)] == no_container
                     || op.source >= container_of_register.size()
                     || container_of_register[op.source] == no_container) {
                     throw reject(unsupported_operation_reason<T>());
                 }
-                const auto destination = container_of_object_[planned_object(op.object)];
+                const auto destination = container_of_object_[member_object(member, op.object)];
                 const auto source = container_of_register[op.source];
                 if (source == destination) {
                     // The write-back of the object's own binding.
@@ -9564,6 +9578,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.y = narrow(op.index);
                 inst.width = w(op.index);
                 inst.flags = op.linear_index ? flag_linear : 0U;
+                inst.imm_b = containers_[container].element_planes == 4U
+                    ? static_kernel_detail::mem_nine_valued : 0U;
             } else if constexpr (std::is_same_v<T, ContainerWrite>) {
                 if (emit_dyn(inst, op)) {
                     return;
@@ -9587,6 +9603,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.flags = static_cast<std::uint8_t>(
                     (op.linear_index ? flag_linear : 0U)
                     | (op.signed_index ? flag_signed : 0U));
+                inst.imm_b = containers_[inst.d].element_planes == 4U
+                    ? static_kernel_detail::mem_nine_valued : 0U;
             } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
                 if (shaped_kernel_register(op.destination)
                     || shaped_kernel_register(op.source)) {
@@ -9650,6 +9668,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     (op.nonblocking ? flag_nba : 0U)
                     | (op.linear_index ? flag_linear : 0U)
                     | (op.signed_index ? flag_signed : 0U));
+                if (containers_[inst.d].element_planes == 4U) {
+                    // A nine-valued element with its masks: a whole-element
+                    // write (a part write's masks are not carried).
+                    if (op.dynamic_part) {
+                        throw reject("container_write_nine_part");
+                    }
+                    inst.imm_b = static_kernel_detail::mem_nine_valued;
+                }
                 if (op.dynamic_part) {
                     inst.z = narrow(op.dynamic_part->base);
                     inst.aux = static_cast<std::uint32_t>(body.parts.size())
@@ -10011,7 +10037,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             std::optional<ContainerObjectId> object;
             if (const auto* write
                 = operation_get_if<WriteContainerObject>(&operations[begin + at])) {
-                object = planned_object(write->object);
+                object = member_object(member, write->object);
             } else if (const auto* element = operation_get_if<WriteContainerObjectElement>(
                            &operations[begin + at])) {
                 object = element->object;

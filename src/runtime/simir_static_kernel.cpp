@@ -375,8 +375,8 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         if (stage_profile) {
             const auto now = std::chrono::steady_clock::now();
             std::cerr << "fsim-profile: static-kernel-stage " << name << "_ms="
-                      << std::chrono::duration<double, std::milli>(now - stage_started).count()
-                      << '\n';
+                      << std::chrono::duration<double, std::milli>(now - stage_started).count();
+            std::cerr << '\n';
             stage_started = now;
         }
     };
@@ -656,8 +656,8 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         // A host object read into a reference-format register.
                         host_written = host_written
                             || (member.dynamic_container(op.destination)
-                                && (planned_object(op.object) >= container_of_object_.size()
-                                    || container_of_object_[planned_object(op.object)] == no_container));
+                                && (member_object(member, op.object) >= container_of_object_.size()
+                                    || container_of_object_[member_object(member, op.object)] == no_container));
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                         // An element write of a host object.
                         host_written = host_written
@@ -671,8 +671,8 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         // A host object written from a reference-format register.
                         host_written = host_written
                             || (member.dynamic_container(op.source)
-                                && (planned_object(op.object) >= container_of_object_.size()
-                                    || container_of_object_[planned_object(op.object)] == no_container));
+                                && (member_object(member, op.object) >= container_of_object_.size()
+                                    || container_of_object_[member_object(member, op.object)] == no_container));
                     } else if constexpr (std::is_same_v<T, FileReadLine>
                         || std::is_same_v<T, FileErrorStatus>) {
                         // A text read into a signal (commit_driver).
@@ -1263,6 +1263,9 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
     // (static_kernel_dynamic_container_registers): their initial values.
     std::vector<std::vector<std::pair<ContainerRegisterId, SharedContainerValue>>>
         dynamic_containers(spec.members.size());
+    const bool profile_reasons = std::getenv("FSIM_PROFILE_KERNEL") != nullptr;
+    std::vector<std::vector<std::uint8_t>> reference_reasons(
+        profile_reasons ? spec.members.size() : 0U);
     std::vector<std::uint8_t> host_objects(container_of_object_.size(), 0U);
     for (std::size_t object = 0U; object < host_objects.size(); ++object) {
         host_objects[object] = container_of_object_[object] == no_container;
@@ -1370,6 +1373,10 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                            program.register_value_kinds(), reg, ValueKind::logic4)
                         != ValueKind::logic4;
             });
+        if (profile_reasons) {
+            // FSIM_PROFILE_KERNEL: the marking rule of each register.
+            reference_reasons[index] = dynamic;
+        }
         for (std::size_t id = 0U; id < dynamic.size(); ++id) {
             if (dynamic[id] != 0U) {
                 dynamic_containers[index].emplace_back(
@@ -1429,6 +1436,39 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                 static_cast<ContainerRegisterId>(id),
                 static_cast<std::uint32_t>(containers_.size()));
             containers_.push_back(std::move(container));
+        }
+    }
+    if (profile_) {
+        // Kernel storage sizes (the arena's words, element storage by
+        // container, the largest containers).
+        std::size_t element_words = 0U;
+        std::size_t object_words = 0U;
+        std::vector<std::pair<std::size_t, std::uint32_t>> largest;
+        for (std::uint32_t index = 0U; index < containers_.size(); ++index) {
+            const auto& held = containers_[index];
+            if (held.storage != StaticKernelContainerStorage::elements) {
+                continue;
+            }
+            const auto words = std::size_t { held.element_stride() } * held.count;
+            element_words += words;
+            if (held.object != no_container_object) {
+                object_words += words;
+            }
+            largest.emplace_back(words, index);
+        }
+        std::ranges::sort(largest, std::greater { });
+        std::cerr << "fsim-kernel: storage arena_words=" << arena_.size()
+                  << " element_words=" << element_words << " object_element_words="
+                  << object_words << " containers=" << containers_.size() << '\n';
+        for (std::size_t at = 0U; at < largest.size() && at < 5U; ++at) {
+            const auto& held = containers_[largest[at].second];
+            std::cerr << "fsim-kernel: storage container words=" << largest[at].first
+                      << " count=" << held.count << " planes=" << held.element_planes
+                      << " element_words=" << held.element_words << " object="
+                      << (held.object != no_container_object
+                                 ? impl_.get_container_object(held.object).name
+                                 : std::string { "(register)" })
+                      << '\n';
         }
     }
     build_container_info();
@@ -1700,6 +1740,10 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                 program.container_register_count(), no_container);
             for (const auto& [id, container] : private_containers[position]) {
                 member.container_registers[id] = container;
+            }
+            if (profile_reasons && position < reference_reasons.size()) {
+                profile_reference_reasons_.resize(members_.size() + 1U);
+                profile_reference_reasons_[members_.size()] = reference_reasons[position];
             }
             if (!dynamic_containers[position].empty()) {
                 member.dynamic_containers.assign(
@@ -2562,6 +2606,9 @@ void Interpreter::Impl::StaticKernel::build_container_info()
             info.storage = 3U;
             info.packed_offset = container.element_offset;
             info.packed_words = container.element_words;
+            // An element's words (planes x packed_words), and flag bit 4:
+            // nine-valued elements with their 'U' and weak planes.
+            info.reserved = container.element_stride();
         }
         info.count = container.count;
         info.left = type.index_left;
@@ -2577,7 +2624,10 @@ void Interpreter::Impl::StaticKernel::build_container_info()
         info.unknown_a = unknown.a;
         info.unknown_b = unknown.b;
         info.flags = (type.two_state ? 1U : 0U)
-            | (type.index_left >= type.index_right ? 2U : 0U);
+            | (type.index_left >= type.index_right ? 2U : 0U)
+            | (container.storage == StaticKernelContainerStorage::elements
+                    && container.element_planes == 4U
+                ? 16U : 0U);
         container_info_.push_back(info);
     }
     for (std::size_t index = 0U; index < container_info_.size(); ++index) {
@@ -3015,7 +3065,7 @@ void Interpreter::Impl::StaticKernel::sample_unknown_census()
             continue;
         }
         for (std::uint32_t element = 0U; element < container.count; ++element, ++entry) {
-            const auto base = container.element_offset + 2U * container.element_words * element;
+            const auto base = container.element_offset + container.element_stride() * element;
             for (std::uint32_t word = 0U; word < container.element_words; ++word) {
                 if (arena_[base + container.element_words + word] != 0U) {
                     mark(entry, true);
@@ -3337,7 +3387,10 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   << " program_calls_bytecode=" << profile_program_calls_bytecode_
                   << " program_calls_finished=" << (finished != profile_counts_.end()
                          ? finished->second : 0U)
-                  << '\n';
+                  // Every kernel program call, whichever tier ran it.
+                  << " program_calls_kernel="
+                  << direct + profile_program_calls_ + profile_program_calls_bytecode_
+                  << " tuple_members=" << tuple_members_ << '\n';
         for (const auto& [site, counts] : program_site_indirect_) {
             std::cerr << "fsim-kernel: program call not direct member=" << site.first << " ("
                       << (site.first < profile_names_.size() ? profile_names_[site.first]
@@ -7515,8 +7568,14 @@ std::uint8_t Interpreter::Impl::StaticKernel::memory_copy_form(const std::uint32
                 || type.element_kind == ContainerElementKind::Scalar);
     };
     if (held(destination) && held(source)
-        && containers_[destination].element_words == containers_[source].element_words) {
+        && containers_[destination].element_words == containers_[source].element_words
+        && containers_[destination].element_planes == containers_[source].element_planes) {
         return 1U;
+    }
+    // A four-plane array copies through the reference (copy_container).
+    if (containers_[destination].element_planes == 4U
+        || containers_[source].element_planes == 4U) {
+        return 0U;
     }
     // Two packed memories in variables' two-plane slots of one width
     // (bridged_object): the target's words stored as slot fields (sub 2).
@@ -7666,7 +7725,7 @@ Interpreter::Impl::StaticKernel::container_element_word(
         break;
     }
     const auto base = container.element_offset
-        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
+        + container.element_stride() * static_cast<std::uint32_t>(ordinal);
     return { arena_[base], arena_[base + container.element_words] };
 }
 
@@ -7694,27 +7753,104 @@ PackedLogic4 Interpreter::Impl::StaticKernel::container_element(
     case StaticKernelContainerStorage::elements:
         break;
     }
+    return load_arena_element(container, container.element_offset
+        + container.element_stride() * static_cast<std::uint32_t>(ordinal));
+}
+
+PackedLogic4 Interpreter::Impl::StaticKernel::load_arena_element(
+    const Container& container, const std::size_t base) const
+{
+    const auto width = container.type.element_width;
+    const auto words = container.element_words;
+    if (container.element_planes != 4U) {
+        return PackedLogic4::from_word_planes(width,
+            std::span<const std::uint64_t> { arena_.data() + base, words },
+            std::span<const std::uint64_t> { arena_.data() + base + words, words });
+    }
+    // The Logic9 code planes of each word and its masks (as wide_value_at
+    // reads a register with masks).
+    std::vector<std::uint64_t> codes(4U * std::size_t { words });
+    for (std::uint32_t word = 0U; word < words; ++word) {
+        const auto planes = kernel_word::logic9_planes(
+            Word { arena_[base + word], arena_[base + words + word] },
+            static_cast<std::uint32_t>(std::min<std::size_t>(64U, width - 64U * word)),
+            arena_[base + 2U * words + word], arena_[base + 3U * words + word]);
+        codes[word] = planes.p0;
+        codes[words + word] = planes.p1;
+        codes[2U * words + word] = planes.p2;
+        codes[3U * words + word] = planes.p3;
+    }
+    const std::span<const std::uint64_t> all { codes };
+    return PackedLogic4::from_logic9_word_planes(width, all.subspan(0U, words),
+        all.subspan(words, words), all.subspan(2U * std::size_t { words }, words),
+        all.subspan(3U * std::size_t { words }, words));
+}
+
+void Interpreter::Impl::StaticKernel::store_arena_element(
+    const Container& container, const std::size_t base, const PackedLogic4& value)
+{
+    const auto width = container.type.element_width;
+    const auto words = container.element_words;
+    const bool masks = container.element_planes == 4U;
+    if (masks && value.is_logic9()) {
+        // Each word's value with its 'U' and weak masks (set_wide_value_at).
+        const std::array planes { value.logic9_plane_words(0U), value.logic9_plane_words(1U),
+            value.logic9_plane_words(2U), value.logic9_plane_words(3U) };
+        const auto plane = [&](const std::uint32_t index, const std::uint32_t word) {
+            const auto& plane_words = planes[index];
+            return word < plane_words.size() ? plane_words[word] : 0U;
+        };
+        for (std::uint32_t word = 0U; word < words; ++word) {
+            const auto field = kernel_word::logic9_uword(plane(0U, word), plane(1U, word),
+                plane(2U, word), plane(3U, word),
+                static_cast<std::uint32_t>(std::min<std::size_t>(64U, width - 64U * word)));
+            arena_[base + word] = field.value.a;
+            arena_[base + words + word] = field.value.b;
+            arena_[base + 2U * words + word] = field.unknown;
+            arena_[base + 3U * words + word] = field.weak;
+        }
+        return;
+    }
+    // A Logic4 value's plane words (a Logic9 value without masks reads as
+    // its Logic4 words, as before).
+    const auto aval = value.aval_words();
+    const auto bval = value.bval_words();
+    for (std::uint32_t word = 0U; word < words; ++word) {
+        arena_[base + word] = word < aval.size() ? aval[word] : 0U;
+        arena_[base + words + word] = word < bval.size() ? bval[word] : 0U;
+        if (masks) {
+            arena_[base + 2U * words + word] = 0U;
+            arena_[base + 3U * words + word] = 0U;
+        }
+    }
+}
+
+std::pair<std::uint64_t, std::uint64_t>
+Interpreter::Impl::StaticKernel::container_element_masks(
+    const Container& container, const std::size_t ordinal) const noexcept
+{
+    if (container.storage != StaticKernelContainerStorage::elements
+        || container.element_planes != 4U) {
+        return { };
+    }
     const auto base = container.element_offset
-        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
-    return PackedLogic4::from_word_planes(width,
-        std::span<const std::uint64_t> { arena_.data() + base,
-            container.element_words },
-        std::span<const std::uint64_t> {
-            arena_.data() + base + container.element_words,
-            container.element_words });
+        + std::size_t { container.element_stride() } * ordinal;
+    return { arena_[base + 2U * container.element_words],
+        arena_[base + 3U * container.element_words] };
 }
 
 bool Interpreter::Impl::StaticKernel::container_element_unchanged(
     const Container& container, const std::size_t ordinal,
     const PackedLogic4& element) const
 {
-    if (container.storage != StaticKernelContainerStorage::elements) {
+    if (container.storage != StaticKernelContainerStorage::elements
+        || container.element_planes == 4U) {
         return element == container_element(container, ordinal);
     }
     // write_container_element stores the value's plane words as they are
     // (a Logic9 value's too), a missing word as zero.
     const auto base = container.element_offset
-        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
+        + container.element_stride() * static_cast<std::uint32_t>(ordinal);
     const auto aval = element.aval_words();
     const auto bval = element.bval_words();
     for (std::uint32_t word = 0U; word < container.element_words; ++word) {
@@ -7936,21 +8072,20 @@ bool Interpreter::Impl::StaticKernel::write_owned_container_element(
 void Interpreter::Impl::StaticKernel::place_elements(
     Container& container, const ContainerValue& initial)
 {
+    // Nine-valued elements keep their 'U' and weak masks at every width
+    // (two more planes; KOp::mem_read and mem_write mem_nine_valued, and
+    // sub 1 with a wide register's masks; owner 12-15).
+    container.element_planes = container.type.logic9_elements
+            && container.type.element_width >= 1U
+        ? 4U : 2U;
     container.element_offset = static_cast<std::uint32_t>(arena_.size());
     arena_.resize(arena_.size()
-            + 2U * container.element_words * container.count,
+            + std::size_t { container.element_stride() } * container.count,
         0U);
     for (std::uint32_t index = 0U; index < container.count; ++index) {
-        const auto& element = initial.elements[index];
-        const auto aval = element.aval_words();
-        const auto bval = element.bval_words();
-        const auto base = container.element_offset
-            + 2U * container.element_words * index;
-        for (std::uint32_t word = 0U; word < container.element_words; ++word) {
-            arena_[base + word] = word < aval.size() ? aval[word] : 0U;
-            arena_[base + container.element_words + word]
-                = word < bval.size() ? bval[word] : 0U;
-        }
+        store_arena_element(container,
+            container.element_offset + std::size_t { container.element_stride() } * index,
+            initial.elements[index]);
     }
 }
 
@@ -7983,15 +8118,8 @@ void Interpreter::Impl::StaticKernel::write_container_element(
     case StaticKernelContainerStorage::elements:
         break;
     }
-    const auto base = container.element_offset
-        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
-    const auto aval = value.aval_words();
-    const auto bval = value.bval_words();
-    for (std::uint32_t word = 0U; word < container.element_words; ++word) {
-        arena_[base + word] = word < aval.size() ? aval[word] : 0U;
-        arena_[base + container.element_words + word]
-            = word < bval.size() ? bval[word] : 0U;
-    }
+    store_arena_element(container, container.element_offset
+        + std::size_t { container.element_stride() } * ordinal, value);
 }
 
 void Interpreter::Impl::StaticKernel::push_container_copy(
@@ -8024,7 +8152,8 @@ void Interpreter::Impl::StaticKernel::copy_container(
     }
     if (to.storage != StaticKernelContainerStorage::elements
         || from.storage != StaticKernelContainerStorage::elements
-        || to.element_words != from.element_words) {
+        || to.element_words != from.element_words
+        || to.element_planes != from.element_planes) {
         // A memory held as signals (an array argument copied in or out):
         // changed elements are written as element writes, which notify the
         // memory's readers. (Arena storage has none: an element write is
@@ -8037,7 +8166,7 @@ void Interpreter::Impl::StaticKernel::copy_container(
         }
         return;
     }
-    const auto words = static_cast<std::size_t>(2U) * to.element_words * to.count;
+    const auto words = static_cast<std::size_t>(to.element_stride()) * to.count;
     std::copy_n(arena_.begin() + from.element_offset, words,
         arena_.begin() + to.element_offset);
 }
@@ -8068,9 +8197,14 @@ void Interpreter::Impl::StaticKernel::write_container_element_word(
         break;
     }
     const auto base = container.element_offset
-        + 2U * container.element_words * static_cast<std::uint32_t>(ordinal);
+        + container.element_stride() * static_cast<std::uint32_t>(ordinal);
     arena_[base] = value.a;
     arena_[base + container.element_words] = value.b;
+    if (container.element_planes == 4U) {
+        // A Logic4 word: no 'U' or weak element.
+        arena_[base + 2U * container.element_words] = 0U;
+        arena_[base + 3U * container.element_words] = 0U;
+    }
 }
 
 bool Interpreter::Impl::StaticKernel::write_element_narrow(const NbaEntry& entry)
@@ -8122,6 +8256,23 @@ bool Interpreter::Impl::StaticKernel::write_element_narrow(const NbaEntry& entry
             || write.write->width > element_width - write.write->offset) {
             return false;
         }
+        if (container.storage == StaticKernelContainerStorage::elements
+            && container.element_planes == 4U) {
+            // The masks of the element's other bits stay (the lowering
+            // gives no part write of a four-plane array; a host one).
+            const auto masks = container_element_masks(container, ordinal);
+            const auto moved = kernel_word::dynamic_part_write(
+                Word { entry.unknown, entry.weak }, entry.base, selection);
+            const Word kept = moved.write
+                ? kernel_word::insert(Word { masks.first, masks.second }, moved.write->value,
+                      write.write->offset, write.write->width)
+                : Word { masks.first, masks.second };
+            write_container_element_masked(container, ordinal,
+                kernel_word::insert(container_element_word(container, ordinal),
+                    write.write->value, write.write->offset, write.write->width),
+                kept.a, kept.b);
+            return true;
+        }
         value = kernel_word::insert(container_element_word(container, ordinal),
             write.write->value, write.write->offset, write.write->width);
     } else if (entry.width != element_width) {
@@ -8130,8 +8281,27 @@ bool Interpreter::Impl::StaticKernel::write_element_narrow(const NbaEntry& entry
     if (type.two_state && !kernel_word::known(value)) {
         return false;
     }
+    if (container.storage == StaticKernelContainerStorage::elements
+        && container.element_planes == 4U) {
+        write_container_element_masked(container, ordinal, value, entry.unknown, entry.weak);
+        return true;
+    }
     write_container_element_word(container, ordinal, value, entry.member);
     return true;
+}
+
+void Interpreter::Impl::StaticKernel::write_container_element_masked(Container& container,
+    const std::size_t ordinal, const Word value, const std::uint64_t unknown,
+    const std::uint64_t weak) noexcept
+{
+    // Kernel-held element storage notifies no reader (write_container_element).
+    const auto base = container.element_offset
+        + std::size_t { container.element_stride() } * ordinal;
+    const auto m = kernel_word::mask(static_cast<std::uint32_t>(container.type.element_width));
+    arena_[base] = value.a & m;
+    arena_[base + 1U] = value.b & m;
+    arena_[base + 2U] = unknown & m;
+    arena_[base + 3U] = weak & m;
 }
 
 void Interpreter::Impl::StaticKernel::write_element_entry(const NbaEntry& entry)

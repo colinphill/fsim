@@ -685,6 +685,11 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             case KOp::load_field9:
                 source = inst.sub == 0U;
                 break;
+            // An element of a nine-valued array with its masks.
+            case KOp::mem_read:
+                source = inst.sub == 0U
+                    && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U;
+                break;
             case KOp::load_host:
                 source = inst.sub == 1U;
                 break;
@@ -834,6 +839,15 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             break;
         case KOp::load_field9:
             mode = u_aware;
+            break;
+        // A four-plane element read gives its masks; a write stores its
+        // source's (mem_nine_valued).
+        case KOp::mem_read:
+        case KOp::mem_write:
+            mode = inst.sub == 0U
+                    && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
+                ? u_aware
+                : static_cast<std::uint8_t>(u_check | u_clear);
             break;
         case KOp::dynamic_insert:
         case KOp::dynamic_part_insert:

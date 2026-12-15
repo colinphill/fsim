@@ -111,6 +111,12 @@ constexpr std::uint8_t flag_signed = 1U << 4U;
 constexpr std::uint8_t flag_increasing = 1U << 5U;
 constexpr std::uint8_t flag_descending = 1U << 6U;
 constexpr std::uint8_t flag_two_state = 1U << 7U;
+/// KOp::mem_read / mem_write of an element of at most 64 bits (imm_b): the
+/// array holds nine-valued elements with their 'U' and weak masks (four
+/// planes, StaticKernel::Container::element_planes); the read gives the
+/// destination's masks, the write stores the source's. (Sub 1, a wide
+/// element, carries a wide register's mask chunks: aux / imm_b bit 0.)
+constexpr std::uint64_t mem_nine_valued = 1U << 4U;
 /// store_slot_part and store_slot_dynamic with flag_nba only: the store is a
 /// later 64-bit piece of one wide nonblocking write (expand_family_accesses),
 /// the same update event as the pieces before it.

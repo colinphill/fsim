@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1213,6 +1214,13 @@ namespace static_kernel_detail {
 [[nodiscard]] bool wide_dynamic_type(const ContainerType& type) noexcept;
 } // namespace static_kernel_detail
 
+/// Why static_kernel_dynamic_container_registers marks a register (its
+/// nonzero value): 1 a reference container operation names it, 2 its type
+/// has no arena container, 3/4 a nine-valued element read/write the arena
+/// does not keep, 5 an invocation's container copy, 6 a slot binding, 7 a
+/// host object binding, 8 a captured nonblocking element source, 9 a
+/// binding of a type without an arena container, 10 a copy with a marked
+/// register.
 /// The container registers a behavioral member holds in reference format:
 /// those a reference container operation names, those of a type the arena
 /// does not hold, those whose elements are nine-valued
@@ -1234,9 +1242,10 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             && (*host_objects)[object] != 0U;
     };
     std::vector<std::uint8_t> dynamic(types.size(), 0U);
-    const auto mark = [&](const ContainerRegisterId id) {
+    // The rule that marks a register (FSIM_PROFILE_KERNEL names it).
+    const auto mark = [&](const ContainerRegisterId id, const std::uint8_t reason) {
         if (id < dynamic.size() && dynamic[id] == 0U) {
-            dynamic[id] = 1U;
+            dynamic[id] = reason;
             return true;
         }
         return false;
@@ -1252,28 +1261,31 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
         }, operation);
         static_kernel_container_operands(operation,
             [&](const ContainerRegisterId id) {
-                if (reference
-                    || (id < types.size()
-                        && !static_kernel_arena_container_type(types[id]))) {
-                    mark(id);
+                if (reference) {
+                    mark(id, 1U);
+                } else if (id < types.size()
+                    && !static_kernel_arena_container_type(types[id])) {
+                    mark(id, 2U);
                 }
             });
         if constexpr (!std::is_same_v<std::decay_t<NineValued>, std::nullptr_t>) {
             // A wide-layout array of nine-valued elements keeps their 'U'
-            // and weak masks (dynamic_wide_masks_flag).
+            // and weak masks (dynamic_wide_masks_flag), and so does an arena
+            // array of nine-valued elements (four planes, any width).
             const auto keeps_nine_values = [&](const ContainerRegisterId id) {
-                return id < types.size()
-                    && static_kernel_detail::wide_dynamic_type(types[id])
-                    && types[id].logic9_elements;
+                return id < types.size() && types[id].logic9_elements
+                    && (static_kernel_detail::wide_dynamic_type(types[id])
+                        || (static_kernel_arena_container_type(types[id])
+                            && types[id].element_width >= 1U));
             };
             if (const auto* read = operation_get_if<ContainerRead>(&operation);
                 read != nullptr && nine_valued(read->destination)
                 && !keeps_nine_values(read->source)) {
-                mark(read->source);
+                mark(read->source, 3U);
             } else if (const auto* write = operation_get_if<ContainerWrite>(&operation);
                        write != nullptr && nine_valued(write->source)
                        && !keeps_nine_values(write->target)) {
-                mark(write->target);
+                mark(write->target, 4U);
             }
         }
         // A shared subprogram program's container copies share the values
@@ -1281,20 +1293,20 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
         if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
             for (const auto& copy : invoke->copies) {
                 if (copy.kind == SubprogramRegisterKind::container) {
-                    mark(copy.caller);
+                    mark(copy.caller, 5U);
                 }
             }
         }
         if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
             bind != nullptr
             && (bind->object.is_slot() || host_object(design_object(bind->object)))) {
-            mark(bind->destination);
+            mark(bind->destination, bind->object.is_slot() ? 6U : 7U);
         } else if (const auto* write
                    = operation_get_if<WriteContainerObject>(&operation);
                    write != nullptr
                    && (write->object.is_slot()
                        || host_object(design_object(write->object)))) {
-            mark(write->source);
+            mark(write->source, write->object.is_slot() ? 6U : 7U);
         } else if (const auto* element
                    = operation_get_if<WriteContainerObjectString>(&operation);
                    element != nullptr
@@ -1302,18 +1314,18 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
                        == ContainerElementSourceKind::container) {
             // A container value the host captures for a nonblocking element
             // write.
-            mark(element->container_source);
+            mark(element->container_source, 8U);
         }
         if (const auto* bind
             = operation_get_if<ReadContainerObject>(&operation);
             bind != nullptr && bind->destination < types.size()
             && !static_kernel_arena_container_type(types[bind->destination])) {
-            mark(bind->destination);
+            mark(bind->destination, 9U);
         } else if (const auto* write
                    = operation_get_if<WriteContainerObject>(&operation);
                    write != nullptr && write->source < types.size()
                    && !static_kernel_arena_container_type(types[write->source])) {
-            mark(write->source);
+            mark(write->source, 9U);
         } else if (const auto* copy
                    = operation_get_if<CopyContainerRegister>(&operation)) {
             copies.emplace_back(copy->destination, copy->source);
@@ -1323,9 +1335,9 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
         changed = false;
         for (const auto& [destination, source] : copies) {
             if (destination < dynamic.size() && source < dynamic.size()
-                && dynamic[destination] != dynamic[source]) {
-                changed = mark(destination) || changed;
-                changed = mark(source) || changed;
+                && (dynamic[destination] != 0U) != (dynamic[source] != 0U)) {
+                changed = mark(destination, 10U) || changed;
+                changed = mark(source, 10U) || changed;
             }
         }
     }

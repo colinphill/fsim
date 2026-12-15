@@ -1081,6 +1081,13 @@ private:
         /// containers), which its container operations name
         /// (container_object_of).
         support::RareVector<ContainerObjectId> bound_containers;
+        /// H4(b) (owner 12-15, member-level copies): a member of a protected
+        /// method's program for one tuple of objects, its container slots
+        /// fixed to them (bound_containers) when the kernel is built; the
+        /// kernel plans and compiles its slot operands as those objects
+        /// (member_object). Its program's other members keep binding per
+        /// activation.
+        bool fixed_containers { };
         /// The mirrored inputs a resolver member reads (run_resolver), once
         /// known.
         support::RareOptional<std::vector<std::uint32_t>> resolver_inputs;
@@ -1691,6 +1698,15 @@ private:
         };
         std::uint32_t element_words { };
         std::uint32_t element_offset { };
+        /// Storage elements: the planes of each element word (2: aval and
+        /// bval; 4 with the 'U' and weak masks of nine-valued elements,
+        /// ContainerType::logic9_elements), each element_words words, an
+        /// element element_stride() words.
+        std::uint32_t element_planes { 2U };
+        [[nodiscard]] std::uint32_t element_stride() const noexcept
+        {
+            return element_planes * element_words;
+        }
         std::vector<std::uint32_t> element_slots;
         std::uint32_t packed_slot { static_kernel_detail::no_slot };
         /// Storage dynamic: the container's entry in dynamic_headers_.
@@ -1783,8 +1799,10 @@ private:
         Word index { };
         Word base { };
         const DynamicPartIndex* part { };
-        /// VHDL slot writes: 'U' elements of value.
+        /// VHDL slot writes: 'U' elements of value; element writes of a
+        /// four-plane array also its weak elements.
         std::uint64_t unknown { };
+        std::uint64_t weak { };
     };
 
     // Storage access.
@@ -2582,6 +2600,16 @@ private:
     /// no value built; else the elements compared.
     [[nodiscard]] bool container_element_unchanged(const Container& container,
         std::size_t ordinal, const PackedLogic4& element) const;
+    /// Element storage: the element whose words start at `base`, and its
+    /// store (a nine-valued element keeps its 'U' and weak masks when the
+    /// container has four planes).
+    [[nodiscard]] PackedLogic4 load_arena_element(const Container& container,
+        std::size_t base) const;
+    void store_arena_element(const Container& container, std::size_t base,
+        const PackedLogic4& value);
+    /// A four-plane element's 'U' and weak masks (none otherwise).
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> container_element_masks(
+        const Container& container, std::size_t ordinal) const noexcept;
     [[nodiscard]] Word container_element_word(
         const Container& container, std::size_t ordinal) const;
     void write_container_element(Container& container, std::size_t ordinal,
@@ -2624,6 +2652,9 @@ private:
     /// element's value now, queued for the target's NBA update.
     void push_container_copy(std::uint32_t destination, std::uint32_t source,
         std::uint32_t member, InstructionIndex instruction);
+    /// A four-plane element of one word: its value and 'U' and weak masks.
+    void write_container_element_masked(Container& container, std::size_t ordinal,
+        Word value, std::uint64_t unknown, std::uint64_t weak) noexcept;
     void write_container_element_word(Container& container,
         std::size_t ordinal, Word value, std::uint32_t member);
     void write_host(std::uint32_t member, SignalId signal, PackedLogic4 value,
@@ -3536,14 +3567,34 @@ private:
     /// of `member` is bound to, or no_container.
     [[nodiscard]] std::uint32_t dynamic_object_binding(
         const Member& member, ContainerRegisterId id) const;
+    /// The design object a container operand of `member` names for the
+    /// kernel's plans and compiles: a direct one's, a slot's of a member
+    /// with fixed containers, else past every object (planned_object: a
+    /// slot is bound per activation).
+    [[nodiscard]] static ContainerObjectId member_object(
+        const Member& member, const ContainerRef ref) noexcept
+    {
+        if (ref.is_slot() && member.fixed_containers
+            && ref.slot_index().index < member.bound_containers.size()) {
+            return member.bound_containers[ref.slot_index().index];
+        }
+        return planned_object(ref);
+    }
     /// Per container register of `member`, 1 when the register can be the
     /// storage of the kernel dynamic object its ReadContainerObject binds:
     /// it is only read, or its one binding, its changes and its write-back
     /// to the object run in one straight run of register operations. A
     /// register with 0 holds its own copy, read in at the binding and
     /// written back whole (IEEE 1800-2023 7.6, 7.10).
+    /// `arena`: objects held as kernel arena elements (storage elements)
+    /// count too (apply_program_arena_aliases).
     [[nodiscard]] std::vector<std::uint8_t> dynamic_object_aliases(
-        const Member& member) const;
+        const Member& member, bool arena = false) const;
+    /// A VHDL program member's register bound to one kernel arena object
+    /// and written back only to it (dynamic_object_aliases) is that object
+    /// (Member::object_aliases, as a process's): no reference-format copy
+    /// per activation (owner 12-15, H4).
+    void apply_program_arena_aliases();
     /// Gives member `index` kernel containers of storage dynamic for its
     /// reference-format registers (container_registers); the values move
     /// into them at commit_dynamic_containers, or the member lets them go
@@ -7007,6 +7058,11 @@ private:
     /// End of an activation: wakes the host for hosted work left behind.
     void finish_hosted();
     bool profile_ { };
+    /// FSIM_PROFILE_KERNEL: per member, the rule that made each container
+    /// register reference-format (static_kernel_dynamic_container_registers).
+    std::vector<std::vector<std::uint8_t>> profile_reference_reasons_;
+    /// H4(b): program members with fixed containers (add_subprogram_members).
+    std::size_t tuple_members_ { };
     bool trace_ { };
     void sample_unknown_census();
     void report_unknown_census() const;

@@ -1032,7 +1032,7 @@ void Interpreter::Impl::StaticKernel::store_context(
             continue;
         }
         const auto* begin = arena_.data() + storage.element_offset;
-        words.assign(begin, begin + 2U * storage.element_words * storage.count);
+        words.assign(begin, begin + std::size_t { storage.element_stride() } * storage.count);
     }
     context.stored = true;
 }
@@ -1060,7 +1060,7 @@ void Interpreter::Impl::StaticKernel::load_context(
         }
         const auto& storage = containers_[member.container_registers[id]];
         if (storage.object != no_container_object
-            || words.size() != 2U * storage.element_words * storage.count) {
+            || words.size() != std::size_t { storage.element_stride() } * storage.count) {
             continue;
         }
         std::ranges::copy(words, arena_.begin() + storage.element_offset);
@@ -1931,7 +1931,7 @@ void Interpreter::Impl::StaticKernel::save_private_arrays(Member& member,
         const auto* begin = arena_.data() + storage.element_offset;
         member.saved_arrays.push_back({ id, container,
             std::vector<std::uint64_t>(begin,
-                begin + 2U * storage.element_words * storage.count) });
+                begin + std::size_t { storage.element_stride() } * storage.count) });
     }
 }
 
@@ -2202,6 +2202,26 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     // (program, the first member invoking it), in the order found; a
     // driving program's once per invoking process.
     std::vector<std::pair<SubprogramId, std::uint32_t>> work;
+    // H4(b) (owner 12-15, member-level copies): a protected method's
+    // program has a member per tuple of objects its invocations bind to its
+    // container slots (InvokeSubprogram::containers, resolved through the
+    // invoking member's own fixed tuple), whose slots are those objects for
+    // the kernel's plans and compiles (Member::fixed_containers, member_object).
+    // All share the program's operations. At most `per_program_tuples`
+    // per program: other invocations bind the base member per activation.
+    // work_tuple: per work entry, its tuple (no_slot: the base member).
+    constexpr std::size_t per_program_tuples = 64U;
+    struct TupleMember {
+        SubprogramId program { };
+        std::vector<ContainerObjectId> objects;
+        std::uint32_t member { no_slot };
+        // Invocation sites (caller << 32 | origin) seen before the member.
+        std::vector<std::uint64_t> sites;
+    };
+    std::vector<TupleMember> tuples;
+    std::map<std::pair<SubprogramId, std::vector<ContainerObjectId>>, std::uint32_t> tuple_of;
+    std::vector<std::uint32_t> tuples_per_program(count, 0U);
+    std::vector<std::uint32_t> work_tuple;
     // A contextual program's invocations found so far: (member, position).
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> sites(count);
     // A program's window registers (REPLAN R4 static link) pass as copies
@@ -2293,10 +2313,51 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                     | members_[index].process;
                 if (driving_members_.emplace(key, no_slot).second) {
                     work.emplace_back(invoke->callee, index);
+                    work_tuple.push_back(no_slot);
                 }
-            } else if (queued[invoke->callee] == 0U) {
+                continue;
+            }
+            if (queued[invoke->callee] == 0U) {
                 queued[invoke->callee] = 1U;
                 work.emplace_back(invoke->callee, index);
+                work_tuple.push_back(no_slot);
+            }
+            // The tuple member of this invocation's objects (a program with
+            // signal slots binds per activation: contextual_member).
+            if (invoke->containers.empty() || !invoke->signals.empty()) {
+                continue;
+            }
+            std::vector<ContainerObjectId> objects;
+            objects.reserve(invoke->containers.size());
+            bool resolved = true;
+            for (const auto ref : invoke->containers) {
+                const auto object = member_object(members_[index], ref);
+                resolved = resolved && object != std::numeric_limits<ContainerObjectId>::max();
+                objects.push_back(object);
+            }
+            if (!resolved) {
+                continue;
+            }
+            const auto& caller = members_[index];
+            const auto site = (std::uint64_t { index } << 32U)
+                | (at < caller.origin.size() ? caller.origin[at] : at);
+            auto key = std::pair { invoke->callee, std::move(objects) };
+            auto known = tuple_of.find(key);
+            if (known == tuple_of.end()) {
+                if (tuples_per_program[invoke->callee] >= per_program_tuples) {
+                    continue;
+                }
+                ++tuples_per_program[invoke->callee];
+                known = tuple_of.emplace(key, static_cast<std::uint32_t>(tuples.size())).first;
+                tuples.push_back({ invoke->callee, key.second, no_slot, { } });
+                work.emplace_back(invoke->callee, index);
+                work_tuple.push_back(known->second);
+            }
+            auto& tuple = tuples[known->second];
+            if (tuple.member != no_slot) {
+                specialized_callees_[site] = tuple.member;
+            } else {
+                tuple.sites.push_back(site);
             }
         }
     };
@@ -2414,7 +2475,19 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                 + std::to_string(id));
         }
         const auto index = static_cast<std::uint32_t>(members_.size());
-        if (subprogram_members_[id] == no_slot) {
+        if (const auto tuple = work_tuple[position]; tuple != no_slot) {
+            // A tuple member: its slots are the tuple's objects; its sites
+            // run it (invocation_callee).
+            member.bound_containers.assign(
+                tuples[tuple].objects.begin(), tuples[tuple].objects.end());
+            member.fixed_containers = true;
+            tuples[tuple].member = index;
+            for (const auto site : tuples[tuple].sites) {
+                specialized_callees_[site] = index;
+            }
+            tuples[tuple].sites.clear();
+            ++tuple_members_;
+        } else if (subprogram_members_[id] == no_slot) {
             subprogram_members_[id] = index;
         }
         if (subprogram_drives_[id] != 0U) {
@@ -2654,7 +2727,79 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         }
         widths.resize(kept);
     }
+    apply_program_arena_aliases();
     add_program_specializations(keep_names);
+}
+
+void Interpreter::Impl::StaticKernel::apply_program_arena_aliases()
+{
+    // A protected method's program copy names its object's private
+    // variables directly (H4(b)); a register it binds from one of them and
+    // writes back only to it is that variable (IEEE 1076-2008 4.2.2.1,
+    // 5.6.2), so it takes the object's kernel arena storage instead of a
+    // reference-format copy read in and written back whole at each call.
+    // Only programs whose registers the kernel holds (no suspension or
+    // recursion: subprogram_native_containers_), as for a process.
+    // FSIM_PROFILE_KERNEL: each register bound to an arena object that
+    // stays a copy, and why.
+    const bool profile = std::getenv("FSIM_PROFILE_KERNEL") != nullptr;
+    for (auto& member : members_) {
+        if (!member.vhdl || member.subprogram == no_slot
+            || member.subprogram >= subprogram_native_containers_.size()
+            || subprogram_native_containers_[member.subprogram] == 0U
+            || member.dynamic_containers.empty()) {
+            continue;
+        }
+        const auto alias = dynamic_object_aliases(member, true);
+        for (std::size_t id = 0U; id < alias.size() && id < member.dynamic_containers.size();
+             ++id) {
+            if (!member.dynamic_containers[id]) {
+                continue;
+            }
+            // The arena object its binding names (dynamic_object_aliases
+            // found one, the same at every binding).
+            std::uint32_t object = no_container;
+            for (const auto& operation : std::as_const(member).operations()) {
+                const auto* bind = operation_get_if<ReadContainerObject>(&operation);
+                if (bind != nullptr && bind->destination == id
+                    && member_object(member, bind->object) < container_of_object_.size()) {
+                    object = container_of_object_[member_object(member, bind->object)];
+                    break;
+                }
+            }
+            const char* declined = object == no_container ? nullptr
+                : containers_[object].storage != StaticKernelContainerStorage::elements
+                ? "storage"
+                : alias[id] == 0U ? "uses"
+                : !(containers_[object].type == member.dynamic_containers[id]->type)
+                ? "type"
+                : nullptr;
+            if (declined != nullptr && profile) {
+                const auto& register_type = member.dynamic_containers[id]->type;
+                std::cerr << "fsim-kernel: program-arena-alias declined=" << declined
+                          << " program=" << member.subprogram << " c" << id
+                          << " register_width=" << register_type.element_width
+                          << " object_width=" << containers_[object].type.element_width
+                          << " object=" << containers_[object].object << '\n';
+            }
+            if (object == no_container || declined != nullptr) {
+                continue;
+            }
+            member.container_registers[id] = object;
+            member.dynamic_containers[id].reset();
+            if (member.object_aliases.size() < member.container_registers.size()) {
+                member.object_aliases.resize(member.container_registers.size(), 0U);
+            }
+            member.object_aliases[id] = 1U;
+            // (Each activation keeps it, reset_program_containers: the
+            // object's value is its own. The program's defaults stay: its
+            // other members share them.)
+        }
+        if (std::ranges::none_of(member.dynamic_containers,
+                [](const auto& value) { return static_cast<bool>(value); })) {
+            member.dynamic_containers.clear();
+        }
+    }
 }
 
 void Interpreter::Impl::StaticKernel::add_program_specializations(const bool keep_names)
@@ -3008,6 +3153,13 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
             ++eligible_sites;
             if (!invoke->signals.empty()) {
                 ++contextual;
+                continue;
+            }
+            // A site that runs a tuple member (H4(b), add_subprogram_members)
+            // keeps it.
+            if (const auto origin = at < members_[index].origin.size()
+                        ? members_[index].origin[at] : at;
+                specialized_callees_.contains((std::uint64_t { index } << 32U) | origin)) {
                 continue;
             }
             const auto& callee = members_[subprogram_members_[invoke->callee]];
@@ -5038,7 +5190,7 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // (As invoke_lean: bound containers cleared, defaults and strings reset;
     // as run_program_direct: the activation's calls on an empty stack.)
     site.prepare = lean.defaults || lean.strings || !callee.container_registers.empty()
-            || !operation.containers.empty()
+            || (!operation.containers.empty() && !callee.fixed_containers)
             || callee.compiled->call_stack_base != 0U
         ? 1U : 0U;
     site.state = 1U;
@@ -5154,13 +5306,16 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             callee.generic_mode = false;
             // A protected method program's container slots: this
             // invocation's objects, as run_activation_body binds them.
-            callee.bound_containers.resize(operation.containers.size());
-            for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
-                callee.bound_containers[slot]
-                    = container_object_of(caller, operation.containers[slot]);
-            }
-            if (profile_ && !operation.containers.empty()) {
-                ++profile_container_slot_activations_;
+            // (A tuple member's slots are fixed: Member::fixed_containers.)
+            if (!callee.fixed_containers) {
+                callee.bound_containers.resize(operation.containers.size());
+                for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
+                    callee.bound_containers[slot]
+                        = container_object_of(caller, operation.containers[slot]);
+                }
+                if (profile_ && !operation.containers.empty()) {
+                    ++profile_container_slot_activations_;
+                }
             }
             if (site.defaults) {
                 reset_program_containers(callee, operation.callee);
@@ -5481,13 +5636,16 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     // its own binding. Its container operations name them through the
     // generic value path (its registers are reference-format), whichever
     // object each is.
-    callee.bound_containers.resize(operation.containers.size());
-    for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
-        callee.bound_containers[slot]
-            = container_object_of(caller, operation.containers[slot]);
-    }
-    if (profile_ && !operation.containers.empty()) {
-        ++profile_container_slot_activations_;
+    // (A tuple member's slots are fixed: Member::fixed_containers.)
+    if (!callee.fixed_containers) {
+        callee.bound_containers.resize(operation.containers.size());
+        for (std::size_t slot = 0U; slot < operation.containers.size(); ++slot) {
+            callee.bound_containers[slot]
+                = container_object_of(caller, operation.containers[slot]);
+        }
+        if (profile_ && !operation.containers.empty()) {
+            ++profile_container_slot_activations_;
+        }
     }
     if (profile_ && impl_.subprograms[operation.callee]
         && !impl_.subprograms[operation.callee]->windows.empty()) {
@@ -5728,6 +5886,14 @@ void Interpreter::Impl::StaticKernel::reset_program_containers(Member& callee,
         const auto& defaults = subprogram_container_defaults_[program];
         if (!callee.holds_kernel_dynamic) {
             callee.dynamic_containers = defaults;
+            // A register aliasing its object (apply_program_arena_aliases)
+            // holds no value of its own.
+            for (std::size_t id = 0U; id < callee.object_aliases.size()
+                 && id < callee.dynamic_containers.size(); ++id) {
+                if (callee.object_aliases[id] != 0U) {
+                    callee.dynamic_containers[id].reset();
+                }
+            }
         } else {
             // A register the kernel holds takes its default in place
             // (plan_reference_containers); the others are reference values.
@@ -12135,7 +12301,7 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
             if (container.storage != StaticKernelContainerStorage::elements) {
                 continue;
             }
-            const std::size_t count = std::size_t { 2U } * container.element_words
+            const std::size_t count = std::size_t { container.element_stride() }
                 * container.count;
             if (container.element_offset + count > arena_.size()) {
                 continue;
