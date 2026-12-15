@@ -540,6 +540,63 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
             }
         }
     }
+    // An associative array of the wide layout (wide_dynamic_type) stays the
+    // kernel's only when every operation naming it is one the layout runs
+    // (execute_dyn_wide and the key operations): an element read or write
+    // of a whole element through a wide register, exists, delete, size,
+    // traversal, a binding or a copy of its own type. Any other keeps the
+    // register reference-format, so only that register takes the
+    // reference's operations (the member still compiles).
+    const auto wide_register = [&](const ContainerRegisterId id) {
+        return id < reference.size() && member.dynamic_container(id)
+            && static_kernel_detail::wide_dynamic_type(member.dynamic_containers[id]->type);
+    };
+    for (const auto& operation : operations) {
+        bool supported = true;
+        bool other = false;
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            // (A register of another width than the element's is the
+            // compiler's reject, which a typed operation never meets.)
+            if constexpr (std::is_same_v<T, ContainerRead>) {
+                supported = !wide_register(op.source)
+                    || (!op.string_index && !op.linear_index);
+            } else if constexpr (std::is_same_v<T, ContainerWrite>) {
+                supported = !wide_register(op.target)
+                    || (!op.string_index && !op.linear_index);
+            } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
+                supported = !(wide_register(op.destination) || wide_register(op.source))
+                    || (wide_register(op.destination) && wide_register(op.source)
+                        && member.dynamic_containers[op.destination]->type
+                            == member.dynamic_containers[op.source]->type);
+            } else if constexpr (std::is_same_v<T, ContainerExists>
+                || std::is_same_v<T, DeleteContainer>
+                || std::is_same_v<T, ContainerSize>
+                || std::is_same_v<T, TraverseContainer>
+                || std::is_same_v<T, ReadContainerObject>
+                || std::is_same_v<T, WriteContainerObject>) {
+                supported = true;
+            } else {
+                // Any other operation: decided on its registers below (one
+                // walk, not a visit per operation type).
+                other = true;
+            }
+        }, operation);
+        if (other) {
+            static_kernel_for_each_container_register(operation,
+                [&](const ContainerRegisterId id) {
+                    supported = supported && !wide_register(id);
+                });
+        }
+        if (!supported) {
+            static_kernel_for_each_container_register(operation,
+                [&](const ContainerRegisterId id) {
+                    if (wide_register(id)) {
+                        mark(id);
+                    }
+                });
+        }
+    }
     std::vector<ContainerRegisterId> named;
     for (bool grew = true; grew;) {
         grew = false;
@@ -603,6 +660,8 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
     std::vector<std::size_t> last(registers, 0U);
     std::vector<std::uint32_t> binds(registers, 0U);
     std::vector<std::uint32_t> write_backs(registers, 0U);
+    // A register written whole to another object than the one it binds.
+    std::vector<std::uint8_t> foreign_write(registers, 0U);
     std::vector<std::size_t> bind_pc(registers, none);
     std::vector<std::size_t> write_pc(registers, none);
     // Instructions control reaches other than from the one before.
@@ -690,6 +749,8 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
                 && kernel_object(planned_object(write->object)) == object[id]) {
                 ++write_backs[id];
                 write_pc[id] = pc;
+            } else if (id < registers) {
+                foreign_write[id] = 1U;
             }
             note(id, pc, false);
             continue;
@@ -764,6 +825,17 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
         }, operation);
     };
     for (std::size_t id = 0U; id < registers; ++id) {
+        // A VHDL member's register bound to one kernel dynamic object and
+        // written whole only back to it is that object (IEEE 1076-2008
+        // 4.2.2.1, 5.6.2: a variable, a protected object's and a heap's
+        // updates are the object's; owner 12-15, as Member::object_aliases
+        // for arena objects): no copy at the binding or the write-back,
+        // whatever runs between them.
+        if (member.vhdl && object[id] != no_container && conflict[id] == 0U
+            && foreign_write[id] == 0U && binds[id] != 0U) {
+            alias[id] = 1U;
+            continue;
+        }
         if (object[id] == no_container || conflict[id] != 0U) {
             continue;
         }
@@ -3989,6 +4061,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 | (type.signed_elements ? static_kernel_detail::dyn_layout_signed_elements
                                         : 0U);
             inst.imm_a |= fixed_layout(type);
+            if (static_kernel_detail::wide_dynamic_type(type)) {
+                inst.imm_a |= static_kernel_detail::dyn_layout_wide
+                    | (type.logic9_elements ? static_kernel_detail::dyn_layout_wide_masks : 0U);
+            }
             if (type.element_kind == ContainerElementKind::Scalar) {
                 inst.imm_a |= type.scalar_kind == SystemVerilogScalarKind::ShortReal
                     ? static_kernel_detail::dyn_layout_scalar_float
@@ -4037,6 +4113,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         };
         const auto associative = [&](const std::uint32_t container) {
             return containers_[container].type.associative;
+        };
+        // The wide layout (dynamic_wide_flag), and a value register whose
+        // words are its element image: a wide register of the element's
+        // width with masks exactly when the elements are nine-valued (a
+        // VHDL member's and a Logic9 register's wide registers have them).
+        const auto wide = [&](const std::uint32_t container) {
+            return static_kernel_detail::wide_dynamic_type(containers_[container].type);
+        };
+        const auto wide_value = [&](const std::uint32_t container, const RegisterId reg) {
+            const auto& type = containers_[container].type;
+            return reg < register_count && width[reg] == type.element_width
+                && width[reg] > 64U && width[reg] != polymorphic;
+        };
+        const auto wide_register_masks = [&](const RegisterId reg) {
+            return vhdl || kind_of(reg) == ValueKind::logic9
+                ? static_kernel_detail::dyn_wide_register_masks : 0U;
         };
         // An associative array's key operand: an integral value of the
         // index type's width (associative_key's check).
@@ -4315,6 +4407,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             if (container == no_container) {
                 return false;
             }
+            if (wide(container)) {
+                // An element image into a wide register. A kernel-held
+                // associative array has no other read (the bridge would
+                // read it by ordinal): any other rejects the member.
+                if (!associative(container) || op.string_index
+                    || !wide_value(container, op.destination)) {
+                    throw reject("dyn_wide_read");
+                }
+                set(DynOp::assoc_read, container);
+                inst.d = op.destination;
+                key(container, op.index, op.string_index, op.linear_index, "dyn_read");
+                inst.imm_b = (op.allocating ? static_kernel_detail::dyn_read_allocating : 0U)
+                    | static_kernel_detail::dyn_wide_operand
+                    | wide_register_masks(op.destination);
+                return true;
+            }
             if (w(op.destination) != element_width(container)) {
                 throw reject("dyn_read");
             }
@@ -4350,6 +4458,11 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 return false;
             }
             const auto container = container_of_object_[op.object];
+            if (wide(container)) {
+                // A wide-layout object's element write: the bridge's (its
+                // handler writes the object's value, wide_image_of).
+                return false;
+            }
             if (op.nonblocking || op.transaction_signal || op.dynamic_part
                 || !op.members.empty() || !op.levels.empty()
                 || w(op.source) != element_width(container)) {
@@ -4371,6 +4484,22 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             const auto container = dyn_container(op.target);
             if (container == no_container) {
                 return false;
+            }
+            if (wide(container)) {
+                // A wide register's image into an element or the default
+                // (any other write rejects the member, as a read).
+                if (op.string_index || !wide_value(container, op.source)) {
+                    throw reject("dyn_wide_write");
+                }
+                set(op.associative_default ? DynOp::assoc_default : DynOp::assoc_write,
+                    container);
+                inst.x = op.source;
+                if (!op.associative_default) {
+                    key(container, op.index, op.string_index, op.linear_index, "dyn_write");
+                }
+                inst.imm_b = static_kernel_detail::dyn_wide_operand
+                    | wide_register_masks(op.source);
+                return true;
             }
             if (w(op.source) != element_width(container)) {
                 throw reject("dyn_write");
@@ -4559,9 +4688,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     / static_kernel_detail::dyn_graph_node_words;
                 const auto widths
                     = static_kernel_detail::bridged_leaf_widths(containers_[object].type);
-                for (const auto width : widths) {
+                for (const auto leaf_width : widths) {
                     body.predicate_words.insert(body.predicate_words.end(),
-                        { std::uint64_t { width }, 0U, 0U, 0U, 0U });
+                        { std::uint64_t { leaf_width }, 0U, 0U, 0U, 0U });
                 }
                 inst.imm_b = static_kernel_detail::dyn_graph(begin, widths.size());
                 return true;
@@ -4830,6 +4959,33 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         if (!emit_dyn_operation(inst, op)) {
             inst = before;
             return false;
+        }
+        {
+            // The wide layout's operations (execute_dyn_wide and the key
+            // operations); any other on such a container keeps the bridge.
+            const auto wide_container = [&](const std::uint32_t container) {
+                return container < containers_.size()
+                    && static_kernel_detail::wide_dynamic_type(containers_[container].type);
+            };
+            const auto wide_sub = static_cast<DynOp>(inst.sub);
+            // (A binding of the object's own storage is KOp::nop.)
+            const bool wide_named = inst.op == KOp::dyn
+                && (wide_container(inst.aux) || wide_container(inst.z)
+                    || (static_kernel_detail::dyn_third_container(wide_sub)
+                        && wide_container(inst.y)));
+            if (wide_named
+                && !(wide_sub == DynOp::assoc_read || wide_sub == DynOp::assoc_write
+                    || wide_sub == DynOp::assoc_default || wide_sub == DynOp::exists
+                    || wide_sub == DynOp::assoc_delete || wide_sub == DynOp::size
+                    || wide_sub == DynOp::delete_all || wide_sub == DynOp::first
+                    || wide_sub == DynOp::last || wide_sub == DynOp::next
+                    || wide_sub == DynOp::prev
+                    || (wide_sub == DynOp::copy && wide_container(inst.aux)
+                        && wide_container(inst.z)
+                        && containers_[inst.aux].type == containers_[inst.z].type))) {
+                // The bridge would run it on the kernel array by ordinal.
+                throw reject("dyn_wide_operation");
+            }
         }
         const auto aggregate = [&](const std::uint32_t container) {
             return container < containers_.size()
@@ -7607,6 +7763,28 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, ContainerRead>
                     || std::is_same_v<T, ContainerWrite>
                     || std::is_same_v<T, WriteContainerObjectElement>) {
+                    // An element of an associative array of the wide layout
+                    // (dynamic_wide_flag): KOp::dyn on the element image
+                    // (emit_dyn; any other form of it rejects the member,
+                    // since the bridge would read the kernel array by
+                    // ordinal).
+                    if constexpr (std::is_same_v<T, ContainerRead>
+                        || std::is_same_v<T, ContainerWrite>) {
+                        std::uint32_t held = no_container;
+                        if constexpr (std::is_same_v<T, ContainerRead>) {
+                            held = dyn_container(op.source);
+                        } else {
+                            held = dyn_container(op.target);
+                        }
+                        if (held != no_container
+                            && static_kernel_detail::wide_dynamic_type(containers_[held].type)) {
+                            if (!emit_dyn(inst, op)) {
+                                throw reject("dyn_wide");
+                            }
+                            lowered = true;
+                            return;
+                        }
+                    }
                     // An element of more than 64 bits of a kernel-held array
                     // (IEEE 1800-2023 7.4, 7.9): KOp::mem_read and mem_write
                     // sub 1, whose chunks generated code loops over
@@ -9949,6 +10127,18 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     if (static_cast<StrOp>(inst.sub) == StrOp::format
                         && (inst.flags & str_format_wide) != 0U) {
                         place(inst.x);
+                    }
+                    break;
+                case KOp::dyn:
+                    // The wide layout's value operand (dyn_wide_operand; imm_b
+                    // carries other data for the other layouts).
+                    if ((inst.imm_a & static_kernel_detail::dyn_layout_wide) != 0U
+                        && (inst.imm_b & static_kernel_detail::dyn_wide_operand) != 0U) {
+                        if (static_cast<DynOp>(inst.sub) == DynOp::assoc_read) {
+                            place(inst.d);
+                        } else {
+                            place(inst.x);
+                        }
                     }
                     break;
                 default:

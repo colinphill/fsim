@@ -554,6 +554,71 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     }
                 }, operation);
             }
+            // An associative array of the kernel's wide layout
+            // (static_kernel_detail::wide_dynamic_type) stays the kernel's
+            // only when every operation on a register bound to it is one the
+            // layout runs (an element read or write by key, exists, delete,
+            // size, traversal, a binding, a copy); any other (an array
+            // method, a string or linear index) keeps it on the host, whose
+            // reference operations run it.
+            constexpr auto unbound = std::numeric_limits<ContainerObjectId>::max();
+            std::vector<ContainerObjectId> bound;
+            for (std::size_t op = 0U; op < operations.size(); ++op) {
+                Operation expanded_scratch;
+                const auto& operation = operations.expanded_ref(op, expanded_scratch);
+                if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
+                    bind != nullptr && !bind->object.is_slot()) {
+                    const auto object = design_object(bind->object);
+                    if (object < kernel_dynamic_objects.size() && kernel_dynamic_objects[object] != 0U
+                        && runtime::simir::static_kernel_detail::wide_dynamic_type(
+                            container_objects_[object].initial_value.type)) {
+                        if (bound.size() <= bind->destination) {
+                            bound.resize(bind->destination + 1U, unbound);
+                        }
+                        bound[bind->destination] = object;
+                    }
+                }
+            }
+            for (std::size_t op = 0U; !bound.empty() && op < operations.size(); ++op) {
+                Operation expanded_scratch;
+                const auto& operation = operations.expanded_ref(op, expanded_scratch);
+                bool supported = true;
+                bool other = false;
+                visit_operation([&](const auto& value) {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, ContainerRead>
+                        || std::is_same_v<T, ContainerWrite>) {
+                        supported = !value.string_index && !value.linear_index;
+                    } else if constexpr (std::is_same_v<T, ContainerExists>
+                        || std::is_same_v<T, DeleteContainer>
+                        || std::is_same_v<T, ContainerSize>
+                        || std::is_same_v<T, TraverseContainer>
+                        || std::is_same_v<T, ReadContainerObject>
+                        || std::is_same_v<T, WriteContainerObject>
+                        || std::is_same_v<T, CopyContainerRegister>) {
+                        supported = true;
+                    } else {
+                        other = true;
+                    }
+                }, operation);
+                if (supported && !other) {
+                    continue;
+                }
+                runtime::simir::static_kernel_container_operands(operation,
+                    [&](const ContainerRegisterId id) {
+                        if (id >= bound.size() || bound[id] == unbound
+                            || kernel_dynamic_objects[bound[id]] == 0U) {
+                            return;
+                        }
+                        if (plan_profile) {
+                            std::cerr << "fsim-kernel-plan: host dynamic object="
+                                      << container_objects_[bound[id]].name
+                                      << " reason=wide_layout_operation process="
+                                      << view.name() << " pc=" << op << '\n';
+                        }
+                        kernel_dynamic_objects[bound[id]] = 0U;
+                    });
+            }
         }
     }
     const auto graph_processes = graph.processes();

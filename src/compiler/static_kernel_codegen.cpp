@@ -8034,6 +8034,9 @@ private:
     static constexpr std::uint64_t dyn_empty = 64U;
     static constexpr std::uint64_t dyn_flags = 84U;
     static constexpr std::uint64_t dyn_keys = 88U;
+    static constexpr std::uint64_t dyn_element_words = 100U;
+    static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, element_words)
+        == dyn_element_words);
     static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, data) == dyn_data);
     static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, size) == dyn_size);
     static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, capacity)
@@ -10158,12 +10161,206 @@ private:
     }
 
     /// KOp::dyn on an associative array with integral keys (imm_a bit 0).
+    /// The wide layout's element operations (dynamic_wide_flag, as
+    /// execute_dyn_wide): an element image of `stride` words copied to or
+    /// from the wide register's words (dyn_wide_operand), keys and images
+    /// moved together by an insertion or a deletion.
+    void emit_dyn_associative_wide(const KInst& inst, const std::uint32_t at,
+        llvm::Value* header)
+    {
+        using detail::DynFailure;
+        using detail::DynOp;
+        const auto op = static_cast<DynOp>(inst.sub);
+        const bool masks = (inst.imm_a & detail::dyn_layout_wide_masks) != 0U;
+        const auto chunks = detail::wide_chunks(inst.offset);
+        const std::uint64_t stride = (masks ? 4U : 2U) * std::uint64_t { chunks };
+        auto* bytes = constant(stride * sizeof(std::uint64_t));
+        const bool signed_keys = (inst.imm_a & detail::dyn_layout_signed_keys) != 0U;
+        const auto width = inst.width;
+        const auto key_mask = width >= 64U ? ~std::uint64_t { 0 }
+                                           : (std::uint64_t { 1 } << width) - 1U;
+        const llvm::MaybeAlign align { 8U };
+        const auto data = [&] {
+            return builder_.CreateLoad(ptr_, dyn_address(header, dyn_data));
+        };
+        const auto image = [&](llvm::Value* ordinal) {
+            return builder_.CreateInBoundsGEP(i64_, data(),
+                builder_.CreateMul(ordinal, constant(stride)));
+        };
+        const auto fill_image = [&] {
+            return builder_.CreateIntToPtr(dyn_load(header, dyn_fill), ptr_);
+        };
+        const auto register_image = [&](const std::uint32_t reg) {
+            return builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                static_cast<std::uint64_t>(reg) * 2U);
+        };
+        // The value Words, then the mask Words either side may lack
+        // (execute_dyn_wide's load and store).
+        const bool register_masks = (inst.imm_b & detail::dyn_wide_register_masks) != 0U;
+        auto* value_bytes = constant(2U * std::uint64_t { chunks } * sizeof(std::uint64_t));
+        const auto load = [&](const std::uint32_t reg, llvm::Value* from) {
+            builder_.CreateMemCpy(register_image(reg), align, from, align, value_bytes);
+            if (register_masks) {
+                auto* to = register_image(reg + chunks);
+                if (masks) {
+                    builder_.CreateMemCpy(to, align,
+                        builder_.CreateConstInBoundsGEP1_64(i64_, from, 2U * chunks), align,
+                        value_bytes);
+                } else {
+                    builder_.CreateMemSet(to, llvm::ConstantInt::get(i8_, 0U), value_bytes,
+                        align);
+                }
+            }
+            cache_.clear();
+        };
+        // A value with 'U' or weak elements into an array without masks is
+        // the reference's element type mismatch (checked before any change).
+        const auto check_masks = [&](const std::uint32_t reg) {
+            if (!register_masks || masks) {
+                return;
+            }
+            llvm::Value* any = constant(0U);
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                any = builder_.CreateOr(any, builder_.CreateLoad(i64_,
+                    dynamic_chunk_address(reg + chunks, constant(chunk), 0U)));
+                any = builder_.CreateOr(any, builder_.CreateLoad(i64_,
+                    dynamic_chunk_address(reg + chunks, constant(chunk), 1U)));
+            }
+            dyn_check(builder_.CreateICmpEQ(any, constant(0U)), at,
+                DynFailure::write_mismatch);
+        };
+        const auto store = [&](llvm::Value* to, const std::uint32_t reg) {
+            builder_.CreateMemCpy(to, align, register_image(reg), align, value_bytes);
+            if (masks) {
+                auto* mask_to = builder_.CreateConstInBoundsGEP1_64(i64_, to, 2U * chunks);
+                if (register_masks) {
+                    builder_.CreateMemCpy(mask_to, align, register_image(reg + chunks), align,
+                        value_bytes);
+                } else {
+                    builder_.CreateMemSet(mask_to, llvm::ConstantInt::get(i8_, 0U),
+                        value_bytes, align);
+                }
+            }
+        };
+        // A two-state array takes no X or Z bits (dyn_check_value, chunk by
+        // chunk).
+        const auto check_two_state = [&](const std::uint32_t reg) {
+            llvm::Value* any = constant(0U);
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                auto* b = builder_.CreateLoad(i64_,
+                    dynamic_chunk_address(reg, constant(chunk), 1U));
+                any = builder_.CreateOr(any, builder_.CreateAnd(b,
+                    constant(mask_of(std::min(64U, inst.offset - 64U * chunk)))));
+            }
+            dyn_check_value(header, Pair { constant(0U), any }, at, DynFailure::write_mismatch);
+        };
+        const auto checked_key = [&]() {
+            const auto index = load_register(inst.y);
+            auto* known = builder_.CreateICmpEQ(
+                builder_.CreateAnd(index.b, constant(key_mask)), constant(0U));
+            return std::pair { known,
+                dyn_order_key(builder_.CreateAnd(index.a, constant(key_mask)), width,
+                    signed_keys) };
+        };
+        switch (op) {
+        case DynOp::assoc_read: {
+            const auto [known, key] = checked_key();
+            auto* position = dyn_lower_key(header, key);
+            auto* present = builder_.CreateAnd(known, dyn_key_present(header, position, key));
+            auto* from = builder_.CreateSelect(present, image(position), fill_image());
+            load(inst.d, from);
+            // The narrow layout's warnings (7.8.6, 7.8.7).
+            auto* plain = builder_.CreateNot(dyn_user_default(header));
+            dyn_warn_when(builder_.CreateAnd(plain, builder_.CreateNot(known)), at,
+                DynFailure::invalid_read_index);
+            if ((inst.imm_b & detail::dyn_read_allocating) == 0U) {
+                dyn_warn_when(builder_.CreateAnd(plain,
+                                  builder_.CreateAnd(known, builder_.CreateNot(present))),
+                    at, DynFailure::missing_entry);
+            }
+            break;
+        }
+        case DynOp::assoc_write: {
+            const auto [known, key] = checked_key();
+            dyn_warn_when(builder_.CreateNot(known), at, DynFailure::invalid_write_index);
+            auto* writing = dyn_when(known);
+            check_two_state(inst.x);
+            check_masks(inst.x);
+            auto* position = dyn_lower_key(header, key);
+            auto* present = dyn_key_present(header, position, key);
+            auto* overwrite = dyn_when(present);
+            store(image(position), inst.x);
+            dyn_end(overwrite);
+            auto* insert = dyn_when(builder_.CreateNot(present));
+            auto* size = dyn_load(header, dyn_size);
+            dyn_check(builder_.CreateICmpULT(size, dyn_load(header, dyn_limit)), at,
+                DynFailure::assoc_budget);
+            dyn_reserve(header, builder_.CreateAdd(size, constant(1U)), at);
+            auto* after = builder_.CreateSub(size, position);
+            auto* next = builder_.CreateAdd(position, constant(1U));
+            builder_.CreateMemMove(dyn_key_address(header, next), align,
+                dyn_key_address(header, position), align,
+                builder_.CreateMul(after, constant(sizeof(std::uint64_t))));
+            builder_.CreateMemMove(image(next), align, image(position), align,
+                builder_.CreateMul(after, bytes));
+            builder_.CreateStore(key, dyn_key_address(header, position));
+            store(image(position), inst.x);
+            dyn_store(header, dyn_size, builder_.CreateAdd(size, constant(1U)));
+            dyn_end(insert);
+            dyn_end(writing);
+            break;
+        }
+        case DynOp::assoc_default: {
+            check_two_state(inst.x);
+            check_masks(inst.x);
+            store(fill_image(), inst.x);
+            auto* flags = dyn_address(header, dyn_flags);
+            builder_.CreateStore(builder_.CreateOr(builder_.CreateLoad(i32_, flags),
+                                     llvm::ConstantInt::get(i32_, dyn_default_flag)),
+                flags);
+            break;
+        }
+        case DynOp::assoc_delete: {
+            const auto index = load_register(inst.y);
+            dyn_check(builder_.CreateICmpEQ(builder_.CreateAnd(index.b, constant(key_mask)),
+                          constant(0U)),
+                at, DynFailure::key_unknown);
+            auto* key = dyn_order_key(builder_.CreateAnd(index.a, constant(key_mask)), width,
+                signed_keys);
+            auto* position = dyn_lower_key(header, key);
+            auto* present = dyn_key_present(header, position, key);
+            auto* removing = dyn_when(present);
+            auto* last = builder_.CreateSub(dyn_load(header, dyn_size), constant(1U));
+            auto* after = builder_.CreateSub(last, position);
+            auto* next = builder_.CreateAdd(position, constant(1U));
+            builder_.CreateMemMove(dyn_key_address(header, position), align,
+                dyn_key_address(header, next), align,
+                builder_.CreateMul(after, constant(sizeof(std::uint64_t))));
+            builder_.CreateMemMove(image(position), align, image(next), align,
+                builder_.CreateMul(after, bytes));
+            dyn_store(header, dyn_size, last);
+            dyn_end(removing);
+            break;
+        }
+        default:
+            throw std::logic_error("static kernel wide associative operation has no inline form");
+        }
+    }
+
     void emit_dyn_associative(const KInst& inst, const std::uint32_t at,
         llvm::Value* header)
     {
         using detail::DynFailure;
         using detail::DynOp;
         const auto op = static_cast<DynOp>(inst.sub);
+        if ((inst.imm_a & detail::dyn_layout_wide) != 0U
+            && (op == DynOp::assoc_read || op == DynOp::assoc_write
+                || op == DynOp::assoc_default || op == DynOp::assoc_delete)) {
+            // Element images (the key operations below are the narrow
+            // layout's).
+            emit_dyn_associative_wide(inst, at, header);
+            return;
+        }
         if (detail::dyn_text_keys(inst) && op != DynOp::text_default
             && op != DynOp::assoc_default) {
             emit_dyn_text_keyed(inst, at, header);
@@ -11784,6 +11981,41 @@ private:
     void dyn_copy_whole(const std::uint64_t layout, llvm::Value* header, llvm::Value* other,
         const std::uint32_t at)
     {
+        if ((layout & detail::dyn_layout_wide) != 0U) {
+            // The wide layout (execute_dyn_wide's copy; both of one type):
+            // the images, the keys, the default image and its flag.
+            auto* distinct = dyn_when(builder_.CreateICmpNE(other, header));
+            auto* count = dyn_load(other, dyn_size);
+            dyn_store(header, dyn_size, constant(0U));
+            dyn_store(header, dyn_head, constant(0U));
+            dyn_reserve(header, count, at);
+            const llvm::MaybeAlign align { 8U };
+            // Words per image: the header's element_words, two planes and,
+            // nine-valued, two mask planes.
+            auto* words = builder_.CreateMul(
+                builder_.CreateZExt(builder_.CreateLoad(i32_, dyn_address(header, dyn_element_words)), i64_),
+                constant((layout & detail::dyn_layout_wide_masks) != 0U ? 4U : 2U));
+            auto* bytes = builder_.CreateMul(words, constant(sizeof(std::uint64_t)));
+            builder_.CreateMemCpy(builder_.CreateLoad(ptr_, dyn_address(header, dyn_data)), align,
+                builder_.CreateLoad(ptr_, dyn_address(other, dyn_data)), align,
+                builder_.CreateMul(count, bytes));
+            builder_.CreateMemCpy(builder_.CreateLoad(ptr_, dyn_address(header, dyn_keys)), align,
+                builder_.CreateLoad(ptr_, dyn_address(other, dyn_keys)), align,
+                builder_.CreateMul(count, constant(sizeof(std::uint64_t))));
+            builder_.CreateMemCpy(builder_.CreateIntToPtr(dyn_load(header, dyn_fill), ptr_), align,
+                builder_.CreateIntToPtr(dyn_load(other, dyn_fill), ptr_), align, bytes);
+            auto* flags = dyn_address(header, dyn_flags);
+            auto* other_default = builder_.CreateAnd(
+                builder_.CreateLoad(i32_, dyn_address(other, dyn_flags)),
+                llvm::ConstantInt::get(i32_, dyn_default_flag));
+            builder_.CreateStore(builder_.CreateOr(builder_.CreateAnd(builder_.CreateLoad(i32_, flags),
+                                                       llvm::ConstantInt::get(i32_, ~dyn_default_flag)),
+                                     other_default),
+                flags);
+            dyn_store(header, dyn_size, count);
+            dyn_end(distinct);
+            return;
+        }
         const bool text = (layout & detail::dyn_layout_text) != 0U;
         const bool text_keys = (layout & detail::dyn_layout_text_keys) != 0U;
         const bool associative = (layout & detail::dyn_layout_associative) != 0U;

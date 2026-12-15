@@ -1207,6 +1207,12 @@ template <typename Operations, typename ShapedType>
     return !frames || !static_kernel_callables_recurse(operations, count);
 }
 
+namespace static_kernel_detail {
+/// Whether a container of `type` takes the wide layout
+/// (simir_static_kernel_dynamic.hpp).
+[[nodiscard]] bool wide_dynamic_type(const ContainerType& type) noexcept;
+} // namespace static_kernel_detail
+
 /// The container registers a behavioral member holds in reference format:
 /// those a reference container operation names, those of a type the arena
 /// does not hold, those whose elements are nine-valued
@@ -1253,11 +1259,20 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
                 }
             });
         if constexpr (!std::is_same_v<std::decay_t<NineValued>, std::nullptr_t>) {
+            // A wide-layout array of nine-valued elements keeps their 'U'
+            // and weak masks (dynamic_wide_masks_flag).
+            const auto keeps_nine_values = [&](const ContainerRegisterId id) {
+                return id < types.size()
+                    && static_kernel_detail::wide_dynamic_type(types[id])
+                    && types[id].logic9_elements;
+            };
             if (const auto* read = operation_get_if<ContainerRead>(&operation);
-                read != nullptr && nine_valued(read->destination)) {
+                read != nullptr && nine_valued(read->destination)
+                && !keeps_nine_values(read->source)) {
                 mark(read->source);
             } else if (const auto* write = operation_get_if<ContainerWrite>(&operation);
-                       write != nullptr && nine_valued(write->source)) {
+                       write != nullptr && nine_valued(write->source)
+                       && !keeps_nine_values(write->target)) {
                 mark(write->target);
             }
         }

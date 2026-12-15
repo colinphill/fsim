@@ -3,6 +3,7 @@
 #include "simir_static_kernel_dynamic.hpp"
 
 #include "simir_container_ops.hpp"
+#include "simir_internal.hpp"
 
 #include "fsim/runtime/string_methods.hpp"
 #include "fsim/runtime/systemverilog_scalar.hpp"
@@ -539,6 +540,16 @@ void insert_text_key_slot(StaticKernelDynamicContainer& container, const std::ui
 // moves to the end.
 void erase_key_slot(StaticKernelDynamicContainer& container, const std::uint64_t at) noexcept
 {
+    if (wide_layout(container)) {
+        const auto stride = wide_stride(container);
+        const auto after = container.size - at - 1U;
+        std::memmove(container.keys + at, container.keys + at + 1U,
+            static_cast<std::size_t>(after) * sizeof(std::uint64_t));
+        std::memmove(container.data + at * stride, container.data + (at + 1U) * stride,
+            static_cast<std::size_t>(after * stride) * sizeof(std::uint64_t));
+        --container.size;
+        return;
+    }
     const auto removed = dynamic_element(container, at);
     if ((container.flags & dynamic_text_keys_flag) != 0U) {
         const auto removed_key = text_key_slot(container, at);
@@ -751,6 +762,95 @@ DynFailure execute_dyn_aggregate_element(const KInst& inst,
     return reading || first.ordinal ? DynFailure::none : first.failure;
 }
 
+bool wide_dynamic_type(const ContainerType& type) noexcept
+{
+    return type.associative && !type.string_indices && type.index_width != 0U
+        && type.index_width <= 64U && type.element_kind == ContainerElementKind::Packed
+        && !type.aggregate_value && !type.union_aggregate && !type.tagged_union
+        && type.element_types.empty() && !type.sparse && !type.queue && !type.fixed
+        && !type.vhdl_shaped && type.element_width > 64U;
+}
+
+void wide_image_of(const StaticKernelDynamicContainer& container, const PackedLogic4& value,
+    std::uint64_t* image)
+{
+    // As set_wide_value_at stores a register: a nine-valued value's 'U' and
+    // weak elements in the masks (or, without masks, as the Logic4 word
+    // reads them), a Logic4 value's words with no masks.
+    const auto chunks = container.element_words;
+    const auto width = container.element_width;
+    const bool masks = (container.flags & dynamic_wide_masks_flag) != 0U;
+    if (value.width() != width) {
+        throw std::invalid_argument { "wide associative element width mismatch" };
+    }
+    const auto chunk_width = [&](const std::uint32_t chunk) {
+        return std::min(64U, width - 64U * chunk);
+    };
+    if (value.is_logic9()) {
+        const std::array planes { value.logic9_plane_words(0U), value.logic9_plane_words(1U),
+            value.logic9_plane_words(2U), value.logic9_plane_words(3U) };
+        const auto plane = [&](const std::uint32_t index, const std::uint32_t chunk) {
+            const auto& words = planes[index];
+            return chunk < words.size() ? words[chunk] : 0U;
+        };
+        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+            const auto field = kernel_word::logic9_uword(plane(0U, chunk), plane(1U, chunk),
+                plane(2U, chunk), plane(3U, chunk), chunk_width(chunk));
+            image[2U * chunk] = field.value.a;
+            image[2U * chunk + 1U] = field.value.b;
+            if (masks) {
+                image[2U * chunks + 2U * chunk] = field.unknown;
+                image[2U * chunks + 2U * chunk + 1U] = field.weak;
+            }
+        }
+        return;
+    }
+    const auto a = value.aval_words();
+    const auto b = value.bval_words();
+    for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+        const auto m = kernel_word::mask(chunk_width(chunk));
+        image[2U * chunk] = (chunk < a.size() ? a[chunk] : 0U) & m;
+        image[2U * chunk + 1U] = (chunk < b.size() ? b[chunk] : 0U) & m;
+        if (masks) {
+            image[2U * chunks + 2U * chunk] = 0U;
+            image[2U * chunks + 2U * chunk + 1U] = 0U;
+        }
+    }
+}
+
+PackedLogic4 wide_value_of(const StaticKernelDynamicContainer& container,
+    const std::uint64_t* image)
+{
+    // As wide_value_at reads a register: a nine-valued element's Logic9
+    // code planes, a Logic4 one's words.
+    const auto chunks = container.element_words;
+    const auto width = container.element_width;
+    if ((container.flags & dynamic_wide_masks_flag) == 0U) {
+        std::vector<std::uint64_t> a(chunks);
+        std::vector<std::uint64_t> b(chunks);
+        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+            a[chunk] = image[2U * chunk];
+            b[chunk] = image[2U * chunk + 1U];
+        }
+        return PackedLogic4::from_word_planes(width, a, b);
+    }
+    std::vector<std::uint64_t> codes(4U * std::size_t { chunks });
+    for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+        const auto planes = kernel_word::logic9_planes(
+            Word { image[2U * chunk], image[2U * chunk + 1U] },
+            std::min(64U, width - 64U * chunk), image[2U * chunks + 2U * chunk],
+            image[2U * chunks + 2U * chunk + 1U]);
+        codes[chunk] = planes.p0;
+        codes[chunks + chunk] = planes.p1;
+        codes[2U * chunks + chunk] = planes.p2;
+        codes[3U * chunks + chunk] = planes.p3;
+    }
+    const std::span<const std::uint64_t> all { codes };
+    return PackedLogic4::from_logic9_word_planes(width, all.subspan(0U, chunks),
+        all.subspan(chunks, chunks), all.subspan(2U * std::size_t { chunks }, chunks),
+        all.subspan(3U * std::size_t { chunks }, chunks));
+}
+
 const char* native_dynamic_type_reason(const ContainerType& type) noexcept
 {
     if (type.associative && !type.string_indices
@@ -775,6 +875,10 @@ const char* native_dynamic_type_reason(const ContainerType& type) noexcept
     if (type.element_kind != ContainerElementKind::Packed
         && type.element_kind != ContainerElementKind::Scalar) {
         return "dynamic_containers:type:element_kind";
+    }
+    if (wide_dynamic_type(type)) {
+        // The wide layout (dynamic_wide_flag).
+        return nullptr;
     }
     if (type.element_width == 0U || type.element_width > 64U) {
         return "dynamic_containers:type:element_width";
@@ -895,6 +999,25 @@ StaticKernelDynamicContainer make_dynamic_header(const ContainerType& type)
             header.flags = (header.flags & ~dynamic_signed_keys_flag) | dynamic_text_keys_flag;
             header.key_width = 0U;
         }
+        if (wide_dynamic_type(type)) {
+            // The wide layout: register images, the nonexistent-entry
+            // element's image in its own block (default_container_element).
+            header.flags |= dynamic_wide_flag
+                | (type.logic9_elements ? dynamic_wide_masks_flag : 0U);
+            header.element_words = (type.element_width + 63U) / 64U;
+            const auto image_words = wide_stride(header);
+            auto* fill_image = static_cast<std::uint64_t*>(
+                std::calloc(static_cast<std::size_t>(image_words), sizeof(std::uint64_t)));
+            if (fill_image == nullptr) {
+                throw std::bad_alloc { };
+            }
+            header.fill_a
+                = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(fill_image));
+            header.fill_b = 0U;
+            header.empty_a = 0U;
+            header.empty_b = 0U;
+            wide_image_of(header, default_container_element(type), fill_image);
+        }
     }
     if (type.fixed && !type.sparse) {
         // A dense fixed-size array holds every element from the start
@@ -949,6 +1072,36 @@ void grow_dynamic(StaticKernelDynamicContainer& container, const std::uint64_t n
     const auto capacity = std::bit_ceil(std::max<std::uint64_t>(needed, 4U));
     if (capacity > std::numeric_limits<std::size_t>::max() / (2U * sizeof(std::uint64_t))) {
         throw std::bad_alloc { };
+    }
+    if (wide_layout(container)) {
+        // Element images of wide_stride words, keys of one; head 0.
+        const auto stride = wide_stride(container);
+        if (capacity > std::numeric_limits<std::size_t>::max()
+                / (stride * sizeof(std::uint64_t))) {
+            throw std::bad_alloc { };
+        }
+        auto* data = static_cast<std::uint64_t*>(
+            std::malloc(static_cast<std::size_t>(capacity * stride) * sizeof(std::uint64_t)));
+        auto* keys = static_cast<std::uint64_t*>(
+            std::malloc(static_cast<std::size_t>(capacity) * sizeof(std::uint64_t)));
+        if (data == nullptr || keys == nullptr) {
+            std::free(data);
+            std::free(keys);
+            throw std::bad_alloc { };
+        }
+        if (container.size != 0U) {
+            std::memcpy(data, container.data,
+                static_cast<std::size_t>(container.size * stride) * sizeof(std::uint64_t));
+            std::memcpy(keys, container.keys,
+                static_cast<std::size_t>(container.size) * sizeof(std::uint64_t));
+        }
+        std::free(container.data);
+        std::free(container.keys);
+        container.data = data;
+        container.keys = keys;
+        container.capacity = capacity;
+        container.head = 0U;
+        return;
     }
     auto* data = static_cast<std::uint64_t*>(
         std::malloc(static_cast<std::size_t>(capacity) * 2U * sizeof(std::uint64_t)));
@@ -1105,6 +1258,18 @@ ContainerValue dynamic_value(const StaticKernelDynamicContainer& container,
     }
     ContainerValue value;
     value.type = type;
+    if (wide_layout(container)) {
+        const auto stride = wide_stride(container);
+        value.elements.reserve(static_cast<std::size_t>(container.size));
+        for (std::uint64_t ordinal = 0U; ordinal < container.size; ++ordinal) {
+            value.elements.push_back(wide_value_of(container, container.data + ordinal * stride));
+        }
+        read_keys(container, value);
+        if ((container.flags & dynamic_default_flag) != 0U) {
+            value.associative_default = wide_value_of(container, wide_fill(container));
+        }
+        return value;
+    }
     if ((container.flags & dynamic_text_flag) != 0U) {
         value.string_elements.reserve(static_cast<std::size_t>(container.size));
         for (std::uint64_t ordinal = 0U; ordinal < container.size; ++ordinal) {
@@ -1195,6 +1360,29 @@ void assign_dynamic_value(StaticKernelDynamicContainer& container,
         if (ordinal != container.size) {
             throw std::invalid_argument { "aggregate value does not match its type" };
         }
+        return;
+    }
+    if (wide_layout(container)) {
+        const auto size = static_cast<std::uint64_t>(value.elements.size());
+        if (value.keys.size() != value.elements.size()) {
+            throw std::invalid_argument { "associative array keys do not match its elements" };
+        }
+        container.size = 0U;
+        container.head = 0U;
+        ensure_capacity(container, size);
+        const auto stride = wide_stride(container);
+        for (std::uint64_t ordinal = 0U; ordinal < size; ++ordinal) {
+            wide_image_of(container, value.elements[static_cast<std::size_t>(ordinal)],
+                container.data + ordinal * stride);
+        }
+        write_keys(container, value, size);
+        container.size = size;
+        wide_image_of(container,
+            value.associative_default ? *value.associative_default
+                                      : default_container_element(value.type),
+            wide_fill(container));
+        container.flags = value.associative_default ? container.flags | dynamic_default_flag
+                                                    : container.flags & ~dynamic_default_flag;
         return;
     }
     if (sparse_layout(container)) {
@@ -1527,6 +1715,9 @@ std::uint32_t DynamicHeaders::add(const StaticKernelDynamicContainer header)
 void DynamicHeaders::truncate(const std::size_t count) noexcept
 {
     while (headers_.size() > count) {
+        if (wide_layout(headers_.back())) {
+            std::free(wide_fill(headers_.back()));
+        }
         free_text_blocks(headers_.back());
         std::free(headers_.back().data);
         std::free(headers_.back().keys);
@@ -2142,6 +2333,149 @@ DynFailure execute_text_dyn(const KInst& inst, StaticKernelDynamicContainer& con
 
 } // namespace
 
+namespace {
+
+// The wide layout's element operations (dynamic_wide_flag): an element is
+// copied to or from a wide register's words (dyn_wide_operand) whole.
+DynFailure execute_dyn_wide(const KInst& inst, StaticKernelDynamicContainer& container,
+    const StaticKernelDynamicContainer* other, Word* registers)
+{
+    const auto op = static_cast<DynOp>(inst.sub);
+    const auto stride = wide_stride(container);
+    const auto bytes = static_cast<std::size_t>(stride) * sizeof(std::uint64_t);
+    const bool user_default = (container.flags & dynamic_default_flag) != 0U;
+    // The value Words, then (either side may lack them) the mask Words.
+    const auto chunks = container.element_words;
+    const auto value_bytes = static_cast<std::size_t>(chunks) * sizeof(Word);
+    const bool container_masks = (container.flags & dynamic_wide_masks_flag) != 0U;
+    const bool register_masks = (inst.imm_b & dyn_wide_register_masks) != 0U;
+    const auto load = [&](const std::uint32_t base, const std::uint64_t* image) {
+        std::memcpy(registers + base, image, value_bytes);
+        if (register_masks) {
+            if (container_masks) {
+                std::memcpy(registers + base + chunks, image + 2U * chunks, value_bytes);
+            } else {
+                std::memset(static_cast<void*>(registers + base + chunks), 0, value_bytes);
+            }
+        }
+    };
+    // False for a value with 'U' or weak elements into an array without
+    // masks (the reference's element type check).
+    const auto store = [&](std::uint64_t* image, const std::uint32_t base) {
+        if (register_masks && !container_masks) {
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                if (registers[base + chunks + chunk].a != 0U
+                    || registers[base + chunks + chunk].b != 0U) {
+                    return false;
+                }
+            }
+        }
+        std::memcpy(image, registers + base, value_bytes);
+        if (container_masks) {
+            if (register_masks) {
+                std::memcpy(image + 2U * chunks, registers + base + chunks, value_bytes);
+            } else {
+                std::memset(image + 2U * chunks, 0, value_bytes);
+            }
+        }
+        return true;
+    };
+    const bool two_state = (container.flags & two_state_flag) != 0U;
+    // A two-state array holds no X or Z bits (the reference's write check).
+    const auto two_state_mismatch = [&](const std::uint32_t base) {
+        if (!two_state) {
+            return false;
+        }
+        for (std::uint32_t chunk = 0U; chunk < container.element_words; ++chunk) {
+            const auto bits = std::min(64U, container.element_width - 64U * chunk);
+            if ((registers[base + chunk].b & kernel_word::mask(bits)) != 0U) {
+                return true;
+            }
+        }
+        return false;
+    };
+    try {
+        if (op == DynOp::copy) {
+            if (other == nullptr || other == &container) {
+                return DynFailure::none;
+            }
+            container.size = 0U;
+            container.head = 0U;
+            ensure_capacity(container, other->size);
+            if (other->size != 0U) {
+                std::memcpy(container.data, other->data,
+                    static_cast<std::size_t>(other->size) * bytes);
+                std::memcpy(container.keys, other->keys,
+                    static_cast<std::size_t>(other->size) * sizeof(std::uint64_t));
+            }
+            std::memcpy(wide_fill(container), wide_fill(*other), bytes);
+            container.flags = (container.flags & ~dynamic_default_flag)
+                | (other->flags & dynamic_default_flag);
+            container.size = other->size;
+            return DynFailure::none;
+        }
+        if (op == DynOp::assoc_default) {
+            if (two_state_mismatch(inst.x) || !store(wide_fill(container), inst.x)) {
+                return DynFailure::write_mismatch;
+            }
+            container.flags |= dynamic_default_flag;
+            return DynFailure::none;
+        }
+        const auto key_word = registers[inst.y];
+        const auto width = container.key_width;
+        if ((key_word.b & kernel_word::mask(width)) != 0U) {
+            // An index holding x or z bits (7.8.6), as the narrow layout.
+            if (op == DynOp::assoc_read) {
+                load(inst.d, wide_fill(container));
+                return user_default ? DynFailure::none : DynFailure::invalid_read_index;
+            }
+            return DynFailure::invalid_write_index;
+        }
+        if (op == DynOp::assoc_write && two_state_mismatch(inst.x)) {
+            return DynFailure::write_mismatch;
+        }
+        const auto key = order_key(key_word.a & kernel_word::mask(width), width,
+            signed_keys(container));
+        const auto at = lower_key(container, key);
+        const bool present = at < container.size && container.keys[at] == key;
+        if (op == DynOp::assoc_read) {
+            load(inst.d, present ? container.data + at * stride : wide_fill(container));
+            if (!present && !user_default && (inst.imm_b & dyn_read_allocating) == 0U) {
+                return DynFailure::missing_entry;
+            }
+            return DynFailure::none;
+        }
+        if (present) {
+            return store(container.data + at * stride, inst.x) ? DynFailure::none
+                                                                : DynFailure::write_mismatch;
+        }
+        if (container.size >= container.limit) {
+            return DynFailure::assoc_budget;
+        }
+        ensure_capacity(container, container.size + 1U);
+        const auto after = container.size - at;
+        std::memmove(container.keys + at + 1U, container.keys + at,
+            static_cast<std::size_t>(after) * sizeof(std::uint64_t));
+        std::memmove(container.data + (at + 1U) * stride, container.data + at * stride,
+            static_cast<std::size_t>(after) * bytes);
+        container.keys[at] = key;
+        if (!store(container.data + at * stride, inst.x)) {
+            // Nothing inserted: the gap closes again.
+            std::memmove(container.keys + at, container.keys + at + 1U,
+                static_cast<std::size_t>(after) * sizeof(std::uint64_t));
+            std::memmove(container.data + at * stride, container.data + (at + 1U) * stride,
+                static_cast<std::size_t>(after) * bytes);
+            return DynFailure::write_mismatch;
+        }
+        ++container.size;
+        return DynFailure::none;
+    } catch (const std::bad_alloc&) {
+        return DynFailure::out_of_memory;
+    }
+}
+
+} // namespace
+
 DynFailure execute_dyn(const KInst& inst, StaticKernelDynamicContainer& container,
     const StaticKernelDynamicContainer* other, Word* registers, KernelString* strings)
 {
@@ -2166,6 +2500,13 @@ DynFailure execute_dyn(const KInst& inst, StaticKernelDynamicContainer& containe
         }
     }
     const auto op = static_cast<DynOp>(inst.sub);
+    if (wide_layout(container)
+        && (op == DynOp::assoc_read || op == DynOp::assoc_write
+            || op == DynOp::assoc_default || op == DynOp::copy)) {
+        // Element images; the key operations (exists, delete, traversal,
+        // size) are the narrow layout's (erase_key_slot moves images).
+        return execute_dyn_wide(inst, container, other, registers);
+    }
     const bool is_signed = (inst.flags & flag_signed) != 0U;
     const bool two_state = (container.flags & two_state_flag) != 0U;
     const auto element_mask = kernel_word::mask(container.element_width);

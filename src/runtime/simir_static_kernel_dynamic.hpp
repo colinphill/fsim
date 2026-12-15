@@ -147,6 +147,40 @@ struct AggregateRange {
 void grow_dynamic(StaticKernelDynamicContainer& container, std::uint64_t needed);
 
 /// Element `ordinal` (< size).
+/// Whether `container` holds the wide layout (dynamic_wide_flag).
+[[nodiscard]] inline bool wide_layout(const StaticKernelDynamicContainer& container) noexcept
+{
+    return (container.flags & dynamic_wide_flag) != 0U;
+}
+
+/// The words of one element of the wide layout: two planes of
+/// element_words words, and two mask planes for nine-valued elements.
+[[nodiscard]] inline std::uint64_t wide_stride(
+    const StaticKernelDynamicContainer& container) noexcept
+{
+    return ((container.flags & dynamic_wide_masks_flag) != 0U ? 4U : 2U)
+        * std::uint64_t { container.element_words };
+}
+
+/// The wide layout's nonexistent-entry (or `default:`) element image.
+[[nodiscard]] inline std::uint64_t* wide_fill(const StaticKernelDynamicContainer& container) noexcept
+{
+    return reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(container.fill_a));
+}
+
+/// Whether a container of `type` takes the wide layout: an associative
+/// array with integral keys of up to 64 bits whose packed elements are
+/// wider than 64 bits (nine-valued ones with masks). Nine-valued elements
+/// of up to 64 bits stay reference-format (a narrow register keeps its
+/// masks apart from its word).
+[[nodiscard]] bool wide_dynamic_type(const ContainerType& type) noexcept;
+/// The wide-layout image of element `value` (of the container's width).
+void wide_image_of(const StaticKernelDynamicContainer& container, const PackedLogic4& value,
+    std::uint64_t* image);
+/// The element a wide-layout image holds.
+[[nodiscard]] PackedLogic4 wide_value_of(const StaticKernelDynamicContainer& container,
+    const std::uint64_t* image);
+
 [[nodiscard]] inline kernel_word::Word dynamic_element(
     const StaticKernelDynamicContainer& container, const std::uint64_t ordinal) noexcept
 {

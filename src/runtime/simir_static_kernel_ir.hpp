@@ -990,6 +990,17 @@ enum class DynFailure : std::uint32_t {
 /// which allocates a missing entry before referring to it (IEEE 1800-2023
 /// 7.8.7): no missing_entry warning.
 inline constexpr std::uint64_t dyn_read_allocating = 1U;
+/// KInst::imm_b of an assoc_read (d), assoc_write or assoc_default (x) of
+/// the wide layout (dynamic_wide_flag): the value operand is a chunked wide
+/// register (its storage after placement), whose words are the element's
+/// image.
+inline constexpr std::uint64_t dyn_wide_operand = 2U;
+/// With dyn_wide_operand: the wide register has 'U' and weak mask Words
+/// after its chunks (a VHDL member's or a Logic9 register). An array
+/// without masks (dynamic_wide_masks_flag clear) reads them as zero and
+/// takes a value only without 'U' or weak elements (the reference's
+/// element type check).
+inline constexpr std::uint64_t dyn_wide_register_masks = 4U;
 
 /// True for the DynFailure values that are warnings of a completed
 /// operation.
@@ -1051,6 +1062,11 @@ inline constexpr std::uint64_t dyn_layout_aggregate = 32768U;
 inline constexpr std::uint64_t dyn_layout_aggregate_box = 65536U;
 inline constexpr std::uint64_t dyn_layout_leaf_zero = 131072U;
 inline constexpr std::uint64_t dyn_layout_leaf_two_state = 262144U;
+/// An associative array of the wide layout (dynamic_wide_flag): elements
+/// of offset bits, element images of wide_stride words; with
+/// dyn_layout_wide_masks, nine-valued (mask Words after the value Words).
+inline constexpr std::uint64_t dyn_layout_wide = 524288U;
+inline constexpr std::uint64_t dyn_layout_wide_masks = 1048576U;
 [[nodiscard]] constexpr std::uint64_t dyn_aggregate_leaf(const std::uint64_t imm_a) noexcept
 {
     return (imm_a >> 32U) & 0xFFFFU;

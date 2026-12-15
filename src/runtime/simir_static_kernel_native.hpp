@@ -123,7 +123,8 @@ struct StaticKernelDynamicContainer {
     std::uint64_t* keys { };
     /// An associative array's index width (IEEE 1800-2023 7.8.4).
     std::uint32_t key_width { };
-    std::uint32_t reserved { };
+    /// The wide layout (dynamic_wide_flag): words per plane of an element.
+    std::uint32_t element_words { };
     /// A sparse fixed array (bit 5) keeps its stored elements' ordinals in
     /// `keys` and the elements in `data` (head 0) until a write finds at
     /// least `threshold` stored; it then holds the dense bit-plane image
@@ -157,6 +158,15 @@ inline constexpr std::uint32_t dynamic_shaped_descending_flag = 4096U;
 inline constexpr std::uint32_t dynamic_shaped_logic9_flag = 8192U;
 /// It has a shape.
 inline constexpr std::uint32_t dynamic_shaped_set_flag = 16384U;
+/// An associative array with integral keys whose elements are wider than
+/// 64 bits or nine-valued (wide_dynamic_type): each element is the image a
+/// wide register holds (value Words of element_words chunks, then, with
+/// dynamic_wide_masks_flag, their 'U' and weak mask Words), wide_stride
+/// words from `data`; fill_a points at the image of the nonexistent-entry
+/// (or `default:`) element, owned by the header.
+inline constexpr std::uint32_t dynamic_wide_flag = 32768U;
+/// The wide layout keeps 'U' and weak masks (nine-valued elements).
+inline constexpr std::uint32_t dynamic_wide_masks_flag = 65536U;
 
 /// The round's assignments in program order; generated code appends while
 /// count < capacity and calls the effect helper otherwise.
