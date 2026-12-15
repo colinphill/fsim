@@ -2449,6 +2449,16 @@ DynFailure execute_dyn_wide(const KInst& inst, StaticKernelDynamicContainer& con
             return store(container.data + at * stride, inst.x) ? DynFailure::none
                                                                 : DynFailure::write_mismatch;
         }
+        // (The element check before the budget, as generated code orders
+        // them.)
+        if (register_masks && !container_masks) {
+            for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+                if (registers[inst.x + chunks + chunk].a != 0U
+                    || registers[inst.x + chunks + chunk].b != 0U) {
+                    return DynFailure::write_mismatch;
+                }
+            }
+        }
         if (container.size >= container.limit) {
             return DynFailure::assoc_budget;
         }

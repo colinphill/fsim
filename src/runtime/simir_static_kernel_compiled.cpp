@@ -832,7 +832,7 @@ std::vector<std::uint8_t> Interpreter::Impl::StaticKernel::dynamic_object_aliase
         // for arena objects): no copy at the binding or the write-back,
         // whatever runs between them.
         if (member.vhdl && object[id] != no_container && conflict[id] == 0U
-            && foreign_write[id] == 0U && binds[id] != 0U) {
+            && foreign_write[id] == 0U && binds[id] != 0U && write_backs[id] != 0U) {
             alias[id] = 1U;
             continue;
         }
@@ -945,6 +945,27 @@ void Interpreter::Impl::StaticKernel::profile_not_compiled_example(
 void Interpreter::Impl::StaticKernel::hold_dynamic_containers(const std::uint32_t index)
 {
     auto& member = members_[index];
+    // A VHDL member's register that is the kernel dynamic object it binds
+    // (dynamic_object_aliases) is that object's container, so every path
+    // that reads the member's registers (a loan, a bridged operation, a
+    // verify replay, a restored body) sees the object, not a private copy.
+    const auto alias = member.vhdl ? dynamic_object_aliases(member)
+                                   : std::vector<std::uint8_t> { };
+    const auto aliased_object = [&](const std::size_t id) -> std::uint32_t {
+        if (id >= alias.size() || alias[id] == 0U) {
+            return no_container;
+        }
+        for (const auto& operation : std::as_const(member).operations()) {
+            const auto* bind = operation_get_if<ReadContainerObject>(&operation);
+            if (bind == nullptr || bind->destination != id || bind->object.is_slot()) {
+                continue;
+            }
+            const auto object = planned_object(bind->object);
+            return object < container_of_object_.size() ? container_of_object_[object]
+                                                        : no_container;
+        }
+        return no_container;
+    };
     for (std::size_t id = 0U; id < member.dynamic_containers.size(); ++id) {
         if (!member.dynamic_containers[id] || id >= member.container_registers.size()) {
             continue;
@@ -952,6 +973,13 @@ void Interpreter::Impl::StaticKernel::hold_dynamic_containers(const std::uint32_
         const auto& type = member.dynamic_containers[id]->type;
         if (member.reference_container(static_cast<ContainerRegisterId>(id))) {
             // Stays reference-format (plan_reference_containers).
+            continue;
+        }
+        if (const auto object = aliased_object(id);
+            object != no_container
+            && containers_[object].storage == StaticKernelContainerStorage::dynamic
+            && containers_[object].type == type) {
+            member.container_registers[id] = object;
             continue;
         }
         Container container;
@@ -4459,9 +4487,20 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             }
             const auto container = container_of_object_[op.object];
             if (wide(container)) {
-                // A wide-layout object's element write: the bridge's (its
-                // handler writes the object's value, wide_image_of).
-                return false;
+                // A blocking whole-element write of a wide-layout object by
+                // key: the element image from the wide register (the
+                // elaborator keeps an object other writes reach on the host).
+                if (op.nonblocking || op.transaction_signal || op.dynamic_part
+                    || !op.members.empty() || !op.levels.empty() || op.linear_index
+                    || !associative(container) || !wide_value(container, op.source)) {
+                    throw reject("dyn_wide_object_write");
+                }
+                set(DynOp::assoc_write, container);
+                inst.x = op.source;
+                key(container, op.index, false, op.linear_index, "dyn_wide_object_write");
+                inst.imm_b = static_kernel_detail::dyn_wide_operand
+                    | wide_register_masks(op.source);
+                return true;
             }
             if (op.nonblocking || op.transaction_signal || op.dynamic_part
                 || !op.members.empty() || !op.levels.empty()
@@ -7768,17 +7807,27 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     // (emit_dyn; any other form of it rejects the member,
                     // since the bridge would read the kernel array by
                     // ordinal).
-                    if constexpr (std::is_same_v<T, ContainerRead>
-                        || std::is_same_v<T, ContainerWrite>) {
+                    {
                         std::uint32_t held = no_container;
+                        RegisterId wide_value_register { };
                         if constexpr (std::is_same_v<T, ContainerRead>) {
                             held = dyn_container(op.source);
-                        } else {
+                            wide_value_register = op.destination;
+                        } else if constexpr (std::is_same_v<T, ContainerWrite>) {
                             held = dyn_container(op.target);
+                            wide_value_register = op.source;
+                        } else if (op.object < container_of_object_.size()
+                            && container_of_object_[op.object] != no_container
+                            && containers_[container_of_object_[op.object]].storage
+                                == StaticKernelContainerStorage::dynamic) {
+                            held = container_of_object_[op.object];
+                            wide_value_register = op.source;
                         }
                         if (held != no_container
                             && static_kernel_detail::wide_dynamic_type(containers_[held].type)) {
-                            if (!emit_dyn(inst, op)) {
+                            // The element image is a chunked register's
+                            // words (placed with the wide storage).
+                            if (!chunked(wide_value_register) || !emit_dyn(inst, op)) {
                                 throw reject("dyn_wide");
                             }
                             lowered = true;
