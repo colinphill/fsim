@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cctype>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -689,6 +690,128 @@ void HierarchyBuilder::record_coverage_concurrent_statements()
                     found->second);
             }
         }
+    }
+}
+
+void HierarchyBuilder::specialize_container_slot_programs()
+{
+    // A protected method's program reaches its object's private variables
+    // through container slots (REPLAN R4), which the kernel holds in the
+    // reference format. Owner 12-15 (H4(b)): copy the program once per
+    // tuple of objects its invocations bind (InvokeSubprogram::containers)
+    // and name those objects directly in the copy, so the kernel holds them
+    // as any direct object (its aliasing, kernel storage and generated
+    // code). An invocation passing on a slot of its own program reaches a
+    // copy once that program is copied (the walk runs over the copies
+    // too). At most `per_program` copies per program: the other
+    // invocations keep the slots.
+    using runtime::simir::ContainerRef;
+    using runtime::simir::InvokeSubprogram;
+    using runtime::simir::ReadContainerObject;
+    using runtime::simir::WriteContainerObject;
+    constexpr std::size_t per_program = 64U;
+    std::map<std::pair<runtime::simir::SubprogramId, std::vector<ContainerObjectId>>,
+        runtime::simir::SubprogramId> copies;
+    std::vector<std::size_t> made(design_.subprograms_.size(), 0U);
+    std::size_t retargeted = 0U;
+    // The copy of `program` for `objects` (made once).
+    const auto copy_for = [&](const runtime::simir::SubprogramId program,
+                              const std::vector<ContainerObjectId>& objects)
+        -> std::optional<runtime::simir::SubprogramId> {
+        const auto key = std::pair { program, objects };
+        if (const auto found = copies.find(key); found != copies.end()) {
+            return found->second;
+        }
+        if (program >= made.size() || made[program] >= per_program
+            || design_.subprograms_.size()
+                >= std::numeric_limits<runtime::simir::SubprogramId>::max()) {
+            return std::nullopt;
+        }
+        ++made[program];
+        auto copy = design_.subprograms_[program];
+        auto record = design_.subprogram_records_[program];
+        const auto slot_object = [&](const ContainerRef ref) {
+            return ref.is_slot() && ref.slot_index().index < objects.size()
+                ? ContainerRef::direct(objects[ref.slot_index().index])
+                : ref;
+        };
+        for (std::size_t at = 0U; at < copy.operations.size(); ++at) {
+            auto operation = copy.operations[at];
+            bool changed = false;
+            if (auto* read = runtime::simir::operation_get_if<ReadContainerObject>(&operation);
+                read != nullptr && read->object.is_slot()) {
+                read->object = slot_object(read->object);
+                changed = true;
+            } else if (auto* write
+                       = runtime::simir::operation_get_if<WriteContainerObject>(&operation);
+                       write != nullptr && write->object.is_slot()) {
+                write->object = slot_object(write->object);
+                changed = true;
+            } else if (auto* invoke
+                       = runtime::simir::operation_get_if<InvokeSubprogram>(&operation);
+                       invoke != nullptr
+                       && std::ranges::any_of(invoke->containers,
+                           [](const ContainerRef ref) { return ref.is_slot(); })) {
+                for (auto& ref : invoke->containers) {
+                    ref = slot_object(ref);
+                }
+                changed = true;
+            }
+            if (changed) {
+                copy.operations.replace(at, std::move(operation));
+            }
+        }
+        const auto id = static_cast<runtime::simir::SubprogramId>(design_.subprograms_.size());
+        copy.name = "$subprogram_" + std::to_string(id);
+        // The copy has no container slots: its objects are direct.
+        record.container_slots.clear();
+        design_.subprograms_.push_back(std::move(copy));
+        design_.subprogram_records_.push_back(std::move(record));
+        made.push_back(per_program);
+        copies.emplace(key, id);
+        return id;
+    };
+    // Retargets the invocations of `operations` whose slot objects are all
+    // direct.
+    const auto retarget = [&](runtime::simir::OperationList& operations) {
+        for (std::size_t at = 0U; at < operations.size(); ++at) {
+            const auto* invoke
+                = runtime::simir::operation_get_if<InvokeSubprogram>(&operations[at]);
+            if (invoke == nullptr || invoke->containers.empty()
+                || std::ranges::any_of(invoke->containers,
+                    [](const ContainerRef ref) { return ref.is_slot(); })) {
+                continue;
+            }
+            std::vector<ContainerObjectId> objects;
+            objects.reserve(invoke->containers.size());
+            for (const auto ref : invoke->containers) {
+                objects.push_back(ref.id());
+            }
+            const auto program = invoke->callee;
+            const auto target = copy_for(program, objects);
+            if (!target) {
+                continue;
+            }
+            auto retargeted_invoke = *invoke;
+            retargeted_invoke.callee = *target;
+            retargeted_invoke.containers.clear();
+            operations.replace(at, std::move(retargeted_invoke));
+            ++retargeted;
+        }
+    };
+    for (auto& process : design_.processes_) {
+        retarget(process.operations);
+    }
+    // (Copies made in the walk are walked too; the vector may grow.)
+    for (std::size_t program = 0U; program < design_.subprograms_.size(); ++program) {
+        auto operations = design_.subprograms_[program].operations;
+        retarget(operations);
+        design_.subprograms_[program].operations = std::move(operations);
+    }
+    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+        support::trace(support::TraceChannel::kernel_plan,
+            "slot-program-copies: copies=" + std::to_string(copies.size())
+                + " retargeted=" + std::to_string(retargeted));
     }
 }
 
