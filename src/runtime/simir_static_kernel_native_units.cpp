@@ -2030,6 +2030,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     // optimizing backend's compile time, heavy member templates get the
     // cheaper warm tier.
     std::vector<std::uint8_t> template_partition(templates_.size(), 0U);
+    std::vector<std::uint8_t> template_program(templates_.size(), 0U);
     std::vector<std::uint8_t> template_vhdl(templates_.size(), 0U);
     // Templates whose every unit is a program member specialized on
     // constant arguments (R7 S7): 1 such, 2 another unit seen.
@@ -2143,10 +2144,21 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             if (member != no_slot && is_program[member] != 0U && invokers[member] > 1U) {
                 template_units[template_of_unit[unit]] += invokers[member] - 1U;
             }
+            if (member != no_slot && is_program[member] != 0U) {
+                template_program[template_of_unit[unit]] = 1U;
+            }
         }
     }
     std::vector<StaticKernelTemplate> templates;
     templates.reserve(templates_.size());
+    // A small program (a subprogram's code, called per activation of its
+    // callers, however few call it) takes the optimizing backend up to this
+    // size (FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX; 0: by weight like any).
+    static const std::size_t hot_program_max = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                               : std::size_t { 0 };
+    }();
     const char* threshold_text = std::getenv("FSIM_STATIC_KERNEL_HOT_THRESHOLD");
     const std::size_t hot_threshold = threshold_text != nullptr
         ? static_cast<std::size_t>(std::strtoull(threshold_text, nullptr, 10))
@@ -2200,7 +2212,9 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             && template_units[index] * run_size >= hot_threshold;
         templates.push_back({ templates_[index].get(),
             static_cast<std::uint8_t>(size < 64U ? 0U
-                    : hot_loop || (template_partition[index] != 0U
+                    : hot_loop
+                        || (template_program[index] != 0U && size <= hot_program_max)
+                        || (template_partition[index] != 0U
                                       && template_units[index] * size >= hot_threshold)
                     ? 2U
                     : template_units[index] * size >= hot_threshold ? 1U

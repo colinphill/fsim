@@ -18906,10 +18906,15 @@ private:
     Carried word_loop(llvm::Value* count, const Carried& initial, const Body& body)
     {
         auto* before = builder_.GetInsertBlock();
-        auto* head = llvm::BasicBlock::Create(context_, "words", &function_);
-        auto* step = llvm::BasicBlock::Create(context_, "words.step", &function_);
-        auto* latch = llvm::BasicBlock::Create(context_, "words.next", &function_);
-        auto* done = llvm::BasicBlock::Create(context_, "words.done", &function_);
+        // (Names serve the IR dump: the KIR operation the loop belongs to.)
+        const std::string tag = context_.shouldDiscardValueNames() || at_ >= body_.code.size()
+            ? std::string { }
+            : "." + std::string { detail::kop_names[static_cast<std::size_t>(body_.code[at_].op)] }
+                + "." + std::to_string(body_.code[at_].sub);
+        auto* head = llvm::BasicBlock::Create(context_, "words" + tag, &function_);
+        auto* step = llvm::BasicBlock::Create(context_, "words.step" + tag, &function_);
+        auto* latch = llvm::BasicBlock::Create(context_, "words.next" + tag, &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "words.done" + tag, &function_);
         builder_.CreateBr(head);
         builder_.SetInsertPoint(head);
         llvm::BranchInst::Create(head, latch);
@@ -25251,7 +25256,7 @@ private:
                  "FSIM_STATIC_KERNEL_CODEGEN_LEVEL", "FSIM_STATIC_KERNEL_NO_FAST_ISEL",
                  "FSIM_STATIC_KERNEL_HOT_LEVEL", "FSIM_STATIC_KERNEL_HOT_FAST_ISEL",
                  "FSIM_STATIC_KERNEL_WARM_LEVEL", "FSIM_STATIC_KERNEL_WARM_FAST_ISEL",
-                 "FSIM_STATIC_KERNEL_HOT_THRESHOLD",
+                 "FSIM_STATIC_KERNEL_HOT_THRESHOLD", "FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX",
                  "FSIM_STATIC_KERNEL_PIPELINE", "FSIM_STATIC_KERNEL_HOT_PIPELINE",
                  "FSIM_STATIC_KERNEL_LLVM_ARGS", "FSIM_STATIC_KERNEL_OUTLINE_STORES" }) {
             const char* value = std::getenv(name);
