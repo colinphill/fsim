@@ -1419,6 +1419,514 @@ void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t i
     }
 }
 
+const std::optional<std::vector<std::uint32_t>>&
+Interpreter::Impl::StaticKernel::member_touched_containers(const std::uint32_t index)
+{
+    // 0 unknown, 1 being computed (a cycle: any), 2 known.
+    if (touched_state_.size() < members_.size()) {
+        touched_state_.resize(members_.size(), 0U);
+        touched_containers_.resize(members_.size());
+    }
+    if (touched_state_[index] == 2U) {
+        return touched_containers_[index];
+    }
+    if (touched_state_[index] == 1U) {
+        static const std::optional<std::vector<std::uint32_t>> any;
+        return any;
+    }
+    touched_state_[index] = 1U;
+    std::vector<std::uint32_t> touched;
+    bool unknown = false;
+    const auto note_object = [&](const ContainerObjectId object) {
+        if (object == std::numeric_limits<ContainerObjectId>::max()) {
+            unknown = true;
+        } else if (object < container_of_object_.size()
+            && container_of_object_[object] != no_container) {
+            touched.push_back(container_of_object_[object]);
+        }
+    };
+    const auto& operations = std::as_const(members_[index]).operations();
+    const auto& registers = members_[index].container_registers;
+    for (std::uint32_t pc = 0U; pc < operations.size() && !unknown; ++pc) {
+        // A container register's kernel container (a slot or fixed member's
+        // binding included).
+        static_kernel_for_each_container_register(operations[pc],
+            [&](const ContainerRegisterId id) {
+                if (id >= registers.size()) {
+                    unknown = true;
+                } else if (registers[id] != no_container) {
+                    touched.push_back(registers[id]);
+                }
+            });
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            if constexpr (std::is_same_v<T, ReadContainerObject>
+                || std::is_same_v<T, WriteContainerObject>) {
+                note_object(member_object(members_[index], op.object));
+            } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>
+                || std::is_same_v<T, WriteContainerObjectString>) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(op.object)>, ContainerRef>) {
+                    note_object(member_object(members_[index], op.object));
+                } else {
+                    note_object(op.object);
+                }
+            } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                const auto callee = invocation_callee(index, pc, op);
+                if (callee >= members_.size()) {
+                    unknown = true;
+                    return;
+                }
+                const auto& inner = member_touched_containers(callee);
+                if (!inner) {
+                    unknown = true;
+                    return;
+                }
+                touched.insert(touched.end(), inner->begin(), inner->end());
+            }
+        }, operations[pc]);
+    }
+    std::ranges::sort(touched);
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+    touched_state_[index] = 2U;
+    if (unknown) {
+        touched_containers_[index].reset();
+    } else {
+        touched_containers_[index] = std::move(touched);
+    }
+    return touched_containers_[index];
+}
+
+void Interpreter::Impl::StaticKernel::elide_container_round_trips(
+    const std::uint32_t member_index, CompiledBody& body)
+{
+    static const bool disabled = std::getenv("FSIM_STATIC_KERNEL_KEEP_ROUND_TRIPS") != nullptr;
+    if (disabled || debug_points_) {
+        return;
+    }
+    const std::scoped_lock lock { round_trip_mutex_ };
+    const auto& member = members_[member_index];
+    const auto& operations = std::as_const(member).operations();
+    const auto size = static_cast<std::uint32_t>(body.code.size());
+    // Behavioral VHDL code is one instruction per SimIR operation (origin
+    // 0): a deopt resumes the reference evaluator at the same position.
+    if (operations.size() < size) {
+        return;
+    }
+    std::vector<std::uint32_t> use;
+    std::optional<std::uint32_t> def;
+    std::optional<std::uint32_t> also;
+    std::vector<std::uint32_t> next;
+    std::vector<WrittenRegister> written;
+    // Containers a mem_bind rebinds hold no fixed storage.
+    std::vector<std::uint8_t> rebound(containers_.size(), 0U);
+    bool stepped = false;
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        const auto& inst = body.code[at];
+        if (inst.op == KOp::mem_bind && inst.d < rebound.size()) {
+            rebound[inst.d] = 1U;
+        }
+        stepped = stepped || inst.op == KOp::step;
+    }
+    const auto plain_container = [&](const std::uint32_t container) {
+        return container < containers_.size() && rebound[container] == 0U
+            && containers_[container].count == 1U
+            && containers_[container].element_planes != 4U
+            && !containers_[container].type.associative;
+    };
+    // A whole-element read of a single-element container into a register of
+    // the element's width: afterwards the register equals the element.
+    const auto element_read = [&](const std::uint32_t at) -> const ContainerRead* {
+        const auto& inst = body.code[at];
+        // (aux: the destination's masks, which a two-plane element clears.)
+        if (inst.op != KOp::mem_read
+            || (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
+            || !plain_container(inst.x)) {
+            return nullptr;
+        }
+        const auto* read = operation_get_if<ContainerRead>(&operations[at]);
+        if (read == nullptr || read->string_index
+            || read->destination >= body.register_widths.size()
+            || body.register_widths[read->destination]
+                != containers_[inst.x].type.element_width) {
+            return nullptr;
+        }
+        return read;
+    };
+    const auto element_write = [&](const std::uint32_t at) {
+        const auto& inst = body.code[at];
+        if (inst.op != KOp::mem_write || inst.aux != 0U || (inst.flags & flag_nba) != 0U
+            || (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
+            || !plain_container(inst.d)) {
+            return false;
+        }
+        const auto* stored = operation_get_if<ContainerWrite>(&operations[at]);
+        return stored != nullptr && !stored->string_index && !stored->associative_default
+            && stored->source < body.register_widths.size()
+            && body.register_widths[stored->source]
+                == containers_[inst.d].type.element_width;
+    };
+    // The kernel containers instruction `inst` may read or write (listed);
+    // false: any. (Not a call or return: their regions below.)
+    std::vector<std::uint32_t> listed;
+    const auto containers_of = [&](const KInst& inst) -> bool {
+        listed.clear();
+        switch (inst.op) {
+        case KOp::mem_read:
+            listed.push_back(inst.x);
+            return true;
+        case KOp::mem_write:
+        case KOp::mem_bind:
+            listed.push_back(inst.d);
+            return true;
+        case KOp::mem_copy:
+            listed.push_back(inst.d);
+            listed.push_back(inst.x);
+            return true;
+        case KOp::dyn:
+        case KOp::shaped:
+            listed.push_back(inst.aux);
+            listed.push_back(inst.z);
+            return true;
+        case KOp::str:
+            // The member's string file only (StrOp: no element operation).
+            listed.push_back(inst.aux);
+            return true;
+        case KOp::generic: {
+            if (inst.x >= operations.size()) {
+                return false;
+            }
+            const auto& operation = operations[inst.x];
+            if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+                const auto callee = invocation_callee(member_index, inst.x, *invoke);
+                if (callee >= members_.size()) {
+                    return false;
+                }
+                const auto& reach = member_touched_containers(callee);
+                if (!reach) {
+                    return false;
+                }
+                listed = *reach;
+                return true;
+            }
+            bool known = true;
+            static_kernel_for_each_container_register(operation,
+                [&](const ContainerRegisterId id) {
+                    if (id >= member.container_registers.size()) {
+                        known = false;
+                    } else {
+                        listed.push_back(member.container_registers[id]);
+                    }
+                });
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, ReadContainerObject>
+                    || std::is_same_v<T, WriteContainerObject>) {
+                    const auto object = member_object(member, op.object);
+                    if (object == std::numeric_limits<ContainerObjectId>::max()) {
+                        known = false;
+                    } else if (object < container_of_object_.size()) {
+                        listed.push_back(container_of_object_[object]);
+                    }
+                }
+            }, operation);
+            return known;
+        }
+        // Register and signal instructions: no container.
+        case KOp::nop: case KOp::constant: case KOp::copy: case KOp::load_slot:
+        case KOp::load_host: case KOp::binary: case KOp::reduce: case KOp::unary_not:
+        case KOp::logical_not: case KOp::logical_binary: case KOp::shift:
+        case KOp::extract: case KOp::insert: case KOp::concat: case KOp::conditional:
+        case KOp::two_state: case KOp::dynamic_extract: case KOp::dynamic_part_select:
+        case KOp::dynamic_insert: case KOp::dynamic_part_insert: case KOp::jump:
+        case KOp::branch: case KOp::store_slot: case KOp::store_slot_nba:
+        case KOp::store_slot_dynamic: case KOp::store_slot_part: case KOp::store_host:
+        case KOp::mark: case KOp::load_slot9: case KOp::store_vhdl:
+        case KOp::integer_binary: case KOp::integer_unary: case KOp::integer_check:
+        case KOp::assert_check: case KOp::wide_move: case KOp::wide_load:
+        case KOp::wide_copy: case KOp::wide_const: case KOp::wide_concat:
+        case KOp::wide_store: case KOp::wide_part_insert: case KOp::wide_alu:
+        case KOp::scalar: case KOp::vhdl_assert: case KOp::frame_push:
+            return true;
+        default:
+            return false;
+        }
+    };
+    // Instructions that run their SimIR operation's registers (kinst_flow:
+    // generic and the dedicated ones), whose generic bridge also reads and
+    // writes reference container registers (complete_operation_registers).
+    const auto operation_indexed = [](const KInst& inst) {
+        switch (inst.op) {
+        case KOp::generic: case KOp::file: case KOp::string_report:
+        case KOp::vital_delay: case KOp::vital_check: case KOp::vital_memory:
+        case KOp::host_attribute: case KOp::vhdl_assert: case KOp::shaped:
+        case KOp::sva_tick:
+            return true;
+        default:
+            return false;
+        }
+    };
+    std::vector<RegisterId> complete_reads;
+    // The registers instruction `inst` writes (storage indices).
+    std::vector<std::uint32_t> defined;
+    const auto named = [&](const std::uint32_t reg) {
+        return reg < body.wide_base.size() && body.wide_base[reg] != 0U
+            ? body.wide_base[reg] & ~wide_unknown_flag : reg;
+    };
+    const auto defines = [&](const KInst& inst, const std::uint32_t at) {
+        defined.clear();
+        kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+        if (def) {
+            defined.push_back(*def);
+        }
+        if (also) {
+            defined.push_back(*also);
+        }
+        if (operation_indexed(inst) && inst.x < operations.size()) {
+            written.clear();
+            operation_written_registers(operations[inst.x], written);
+            for (const auto& item : written) {
+                defined.push_back(named(inst.y + item.reg));
+            }
+            visit_operation([&](const auto& op) {
+                std::optional<RegisterId> one;
+                generic_registers_of(op, complete_reads, one, written);
+            }, operations[inst.x]);
+            for (const auto& item : written) {
+                defined.push_back(named(inst.y + item.reg));
+            }
+        }
+    };
+    // A body-internal callable from its entry to its returns (nested calls
+    // included): the containers it reaches and the registers it writes.
+    struct Region {
+        bool known { true };
+        std::vector<std::uint32_t> containers;
+        std::vector<std::uint32_t> written;
+    };
+    std::unordered_map<std::uint32_t, Region> regions;
+    std::unordered_set<std::uint32_t> walking;
+    const auto region = [&](const auto& self, const std::uint32_t entry) -> const Region& {
+        if (const auto found = regions.find(entry); found != regions.end()) {
+            return found->second;
+        }
+        Region result;
+        if (!walking.insert(entry).second) {
+            result.known = false;
+            return regions.emplace(entry, std::move(result)).first->second;
+        }
+        std::vector<std::uint32_t> pending { entry };
+        std::unordered_set<std::uint32_t> seen;
+        while (!pending.empty() && result.known) {
+            const auto at = pending.back();
+            pending.pop_back();
+            if (at >= size || !seen.insert(at).second) {
+                continue;
+            }
+            const auto& inst = body.code[at];
+            if (inst.op == KOp::ret) {
+                continue;
+            }
+            if (inst.op == KOp::call) {
+                const auto& inner = self(self, std::min(inst.d, size));
+                if (!inner.known) {
+                    result.known = false;
+                    break;
+                }
+                result.containers.insert(result.containers.end(),
+                    inner.containers.begin(), inner.containers.end());
+                result.written.insert(result.written.end(),
+                    inner.written.begin(), inner.written.end());
+                pending.push_back(static_cast<std::uint32_t>(inst.imm_a));
+                continue;
+            }
+            if (!containers_of(inst)) {
+                result.known = false;
+                break;
+            }
+            result.containers.insert(result.containers.end(), listed.begin(), listed.end());
+            defines(inst, at);
+            result.written.insert(result.written.end(), defined.begin(), defined.end());
+            pending.insert(pending.end(), next.begin(), next.end());
+        }
+        walking.erase(entry);
+        std::ranges::sort(result.containers);
+        result.containers.erase(std::unique(result.containers.begin(), result.containers.end()),
+            result.containers.end());
+        std::ranges::sort(result.written);
+        result.written.erase(std::unique(result.written.begin(), result.written.end()),
+            result.written.end());
+        return regions.insert_or_assign(entry, std::move(result)).first->second;
+    };
+    // Forward: the (container, register, index register) triples known
+    // equal (the register holds the container's one element), met by
+    // intersection. A triple comes only from a read: a write converts its
+    // value (two-state storage, a register's 'U' marks), a read does not.
+    struct Equal {
+        std::uint32_t container;
+        std::uint32_t value;
+        std::uint32_t index;
+        auto operator<=>(const Equal&) const = default;
+    };
+    using State = std::vector<Equal>;
+    std::vector<std::optional<State>> in(size);
+    std::vector<std::uint32_t> work;
+    const auto seed = [&](const std::uint32_t at) {
+        if (at < size && !in[at]) {
+            in[at] = State { };
+            work.push_back(at);
+        }
+    };
+    seed(body.entry);
+    for (const auto resume : body.resume_entries) {
+        seed(resume);
+    }
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        if (body.code[at].op == KOp::call) {
+            seed(std::min(body.code[at].d, size));
+        }
+    }
+    const auto merge = [&](const std::uint32_t at, const State& state) {
+        if (at >= size) {
+            return;
+        }
+        if (!in[at]) {
+            in[at] = state;
+            work.push_back(at);
+            return;
+        }
+        State meet;
+        std::ranges::set_intersection(*in[at], state, std::back_inserter(meet));
+        if (meet.size() != in[at]->size()) {
+            in[at] = std::move(meet);
+            work.push_back(at);
+        }
+    };
+    const auto kill_registers = [](State& state, const std::vector<std::uint32_t>& regs) {
+        std::erase_if(state, [&](const Equal& equal) {
+            return std::ranges::find(regs, equal.value) != regs.end()
+                || std::ranges::find(regs, equal.index) != regs.end();
+        });
+    };
+    // The state after instruction `at` and its successors; `redundant` says
+    // the instruction changes nothing under `state`.
+    const auto transfer = [&](const std::uint32_t at, State state, bool& redundant) {
+        redundant = false;
+        const auto& inst = body.code[at];
+        next.clear();
+        if (inst.op == KOp::ret) {
+            return state;
+        }
+        if (inst.op == KOp::call) {
+            const auto& inner = region(region, std::min(inst.d, size));
+            if (!inner.known) {
+                state.clear();
+            } else {
+                std::erase_if(state, [&](const Equal& equal) {
+                    return std::ranges::binary_search(inner.containers, equal.container)
+                        || std::ranges::binary_search(inner.written, equal.value)
+                        || std::ranges::binary_search(inner.written, equal.index);
+                });
+            }
+            next.assign(1U, static_cast<std::uint32_t>(inst.imm_a));
+            return state;
+        }
+        if (element_read(at) != nullptr) {
+            const Equal equal { inst.x, inst.d, inst.y };
+            redundant = std::ranges::binary_search(state, equal);
+            if (!redundant) {
+                defines(inst, at);
+                kill_registers(state, defined);
+                state.insert(std::ranges::lower_bound(state, equal), equal);
+            } else {
+                kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+            }
+            return state;
+        }
+        if (element_write(at)) {
+            redundant = std::ranges::binary_search(state, Equal { inst.d, inst.x, inst.y });
+            if (!redundant) {
+                std::erase_if(state, [&](const Equal& equal) { return equal.container == inst.d; });
+            }
+            kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+            return state;
+        }
+        if (inst.op == KOp::frame_pop || !containers_of(inst)) {
+            state.clear();
+        } else {
+            std::erase_if(state, [&](const Equal& equal) {
+                return std::ranges::find(listed, equal.container) != listed.end();
+            });
+        }
+        defines(inst, at);
+        kill_registers(state, defined);
+        return state;
+    };
+    while (!work.empty()) {
+        const auto at = work.back();
+        work.pop_back();
+        bool redundant = false;
+        auto out = transfer(at, *in[at], redundant);
+        const auto successors = next;
+        for (const auto target : successors) {
+            merge(target, out);
+        }
+    }
+    std::size_t elided = 0U;
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        if (!in[at]) {
+            continue;
+        }
+        bool redundant = false;
+        (void)transfer(at, *in[at], redundant);
+        if (redundant) {
+            body.code[at].op = KOp::nop;
+            ++elided;
+        }
+    }
+    // A load no instruction reads any more: a deopt has the reference
+    // evaluator, which still runs it and the write-backs, take the element
+    // (handle_deopt, CompiledBody::elided_loads). (A body with operation-tier
+    // steps reads registers apart from kinst_flow: kept.)
+    // (A program's registers are also its caller's: results and out
+    // formals the activation hands back, collect_activation_results.)
+    if (!stepped && member.subprogram == no_slot) {
+        std::vector<std::uint8_t> read(std::max<std::size_t>(body.register_widths.size(), body.registers.size()) + 1U, 0U);
+        for (std::uint32_t at = 0U; at < size; ++at) {
+            const auto& inst = body.code[at];
+            kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+            for (const auto reg : use) {
+                if (reg < read.size()) {
+                    read[reg] = 1U;
+                }
+            }
+            if (operation_indexed(inst) && inst.x < operations.size()) {
+                complete_reads.clear();
+                std::optional<RegisterId> one;
+                complete_operation_registers(operations[inst.x], complete_reads, one);
+                for (const auto reg : complete_reads) {
+                    const auto storage = named(inst.y + reg);
+                    if (storage < read.size()) {
+                        read[storage] = 1U;
+                    }
+                }
+            }
+        }
+        for (std::uint32_t at = 0U; at < size; ++at) {
+            const auto* load = element_read(at);
+            if (load == nullptr || !in[at]) {
+                continue;
+            }
+            const auto& inst = body.code[at];
+            if (inst.d < read.size() && read[inst.d] == 0U) {
+                body.elided_loads.emplace_back(load->destination, inst.x);
+                body.code[at].op = KOp::nop;
+                ++elided;
+            }
+        }
+    }
+    elided_round_trips_ += elided;
+}
+
 void Interpreter::Impl::StaticKernel::compile_members()
 {
     std::map<std::string, std::size_t> failures;
@@ -9952,6 +10460,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         track_unknowns(body, member_index);
     }
     if (vhdl && behavioral) {
+        // A protected method's private variables written back and reloaded
+        // around a call that cannot reach them (H2(c) part 2).
+        elide_container_round_trips(member_index, body);
         // Entry and resume points are the thread's (above); the 'U' and weak
         // tracking is the VHDL member's.
         track_unknowns(body, member_index);

@@ -2324,7 +2324,11 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             }
             // The tuple member of this invocation's objects (a program with
             // signal slots binds per activation: contextual_member).
-            if (invoke->containers.empty() || !invoke->signals.empty()) {
+            if (invoke->containers.empty()) {
+                continue;
+            }
+            if (!invoke->signals.empty()) {
+                ++tuple_refused_["signal_slots"];
                 continue;
             }
             std::vector<ContainerObjectId> objects;
@@ -2336,6 +2340,9 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                 objects.push_back(object);
             }
             if (!resolved) {
+                ++tuple_refused_[members_[index].subprogram == no_slot ? "process_slot"
+                        : members_[index].fixed_containers   ? "fixed_member_slot"
+                                                             : "base_member_slot"];
                 continue;
             }
             const auto& caller = members_[index];
@@ -2345,6 +2352,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             auto known = tuple_of.find(key);
             if (known == tuple_of.end()) {
                 if (tuples_per_program[invoke->callee] >= per_program_tuples) {
+                    ++tuple_refused_["capped"];
                     continue;
                 }
                 ++tuples_per_program[invoke->callee];
@@ -12804,6 +12812,14 @@ void Interpreter::Impl::StaticKernel::sync_behavioral_registers(
         }
         if (auto value = exact_register(body, member_index, static_cast<RegisterId>(reg))) {
             member.registers[reg] = std::move(*value);
+        }
+    }
+    // A load the compiled code skips (elide_container_round_trips): the
+    // reference evaluator's program still reads the register, which holds
+    // the element wherever that program reads it.
+    for (const auto& [reg, container] : body.elided_loads) {
+        if (reg != keep && reg < member.registers.size() && container < containers_.size()) {
+            member.registers[reg] = container_element(containers_[container], 0U);
         }
     }
 }

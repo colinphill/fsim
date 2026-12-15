@@ -3390,7 +3390,51 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   // Every kernel program call, whichever tier ran it.
                   << " program_calls_kernel="
                   << direct + profile_program_calls_ + profile_program_calls_bytecode_
-                  << " tuple_members=" << tuple_members_ << '\n';
+                  << " tuple_members=" << tuple_members_
+                  << " elided_round_trips=" << elided_round_trips_ << '\n';
+        {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> wide(
+                profile_wide_ops_.begin(), profile_wide_ops_.end());
+            std::ranges::sort(wide, [](const auto& left, const auto& right) {
+                return left.second > right.second;
+            });
+            for (std::size_t at = 0U; at < wide.size() && at < 20U; ++at) {
+                const auto op = static_cast<std::size_t>(wide[at].first >> 40U);
+                std::cerr << "fsim-kernel: wide-op "
+                          << (op < static_kernel_detail::kop_names.size()
+                                     ? std::string { static_kernel_detail::kop_names[op] }
+                                     : std::to_string(op))
+                          << " sub=" << ((wide[at].first >> 32U) & 0xFFU)
+                          << " width<=" << (wide[at].first & 0xFFFFFFFFU)
+                          << " runs=" << wide[at].second << '\n';
+            }
+        }
+        {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> used(
+                profile_wide_containers_.begin(), profile_wide_containers_.end());
+            std::ranges::sort(used, [](const auto& left, const auto& right) {
+                return left.second > right.second;
+            });
+            for (std::size_t at = 0U; at < used.size() && at < 12U; ++at) {
+                const auto container = static_cast<std::uint32_t>(used[at].first >> 32U);
+                const auto member = static_cast<std::uint32_t>(used[at].first & 0xFFFFFFFFU);
+                const auto& held = containers_[container];
+                std::cerr << "fsim-kernel: wide-container runs=" << used[at].second
+                          << " count=" << held.count << " element_width="
+                          << held.type.element_width << " object="
+                          << (held.object != no_container_object
+                                     ? impl_.get_container_object(held.object).name
+                                     : std::string { "(register)" })
+                          << " member="
+                          << (member < profile_names_.size() ? profile_names_[member]
+                                                             : std::to_string(member))
+                          << '\n';
+            }
+        }
+        for (const auto& [reason, count] : tuple_refused_) {
+            std::cerr << "fsim-kernel: tuple refused " << reason << " invocations=" << count
+                      << '\n';
+        }
         for (const auto& [site, counts] : program_site_indirect_) {
             std::cerr << "fsim-kernel: program call not direct member=" << site.first << " ("
                       << (site.first < profile_names_.size() ? profile_names_[site.first]

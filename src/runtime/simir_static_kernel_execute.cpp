@@ -1145,6 +1145,11 @@ void Interpreter::Impl::StaticKernel::handle_deopt(const std::uint32_t member_in
         member.registers[reg] = uword_value(body.registers[reg], unknown,
             width, kind, weak);
     }
+    for (const auto& [reg, container] : body.elided_loads) {
+        if (reg < member.registers.size() && container < containers_.size()) {
+            member.registers[reg] = container_element(containers_[container], 0U);
+        }
+    }
     if (body.call_stack_base != 0U) {
         // The compiled stack's live entries continue on the runtime stack.
         const auto depth = body.registers[body.call_stack_base].a;
@@ -5599,6 +5604,16 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
     const auto chunk_width = [&](const std::uint32_t chunk) {
         return std::min(64U, inst.width - 64U * chunk);
     };
+    if (profile_) {
+        // FSIM_PROFILE_KERNEL: executed wide instructions by kind, sub and
+        // width (rounded up to a power of two).
+        ++profile_wide_ops_[(std::uint64_t { static_cast<std::uint8_t>(inst.op) } << 40U)
+            | (std::uint64_t { inst.sub } << 32U) | std::bit_ceil(std::max(inst.width, 1U))];
+        if ((inst.op == KOp::mem_read || inst.op == KOp::mem_write)
+            && resolved < containers_.size()) {
+            ++profile_wide_containers_[(std::uint64_t { resolved } << 32U) | member_index];
+        }
+    }
     switch (inst.op) {
     case KOp::wide_load: {
         if (inst.sub >= 4U) {

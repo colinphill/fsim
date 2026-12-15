@@ -3595,6 +3595,25 @@ private:
     /// (Member::object_aliases, as a process's): no reference-format copy
     /// per activation (owner 12-15, H4).
     void apply_program_arena_aliases();
+    /// A write-back of a single-element kernel container followed, in one
+    /// block, by its reload into the same register, nothing between writing
+    /// the register or reaching the container (a call only when its callee
+    /// cannot: member_touched_containers), is no traffic: both become nops.
+    /// A protected method's private variable caches are written back and
+    /// reloaded around every call (flush/reload_hir_vhdl_protected_caches):
+    /// most callees (log, alert, checks) never reach the object.
+    void elide_container_round_trips(std::uint32_t member_index, CompiledBody& body);
+    /// The kernel containers member `index` (and the programs it invokes)
+    /// may read or write, sorted; nullopt: any (a slot bound per
+    /// activation, a cycle).
+    [[nodiscard]] const std::optional<std::vector<std::uint32_t>>&
+    member_touched_containers(std::uint32_t index);
+    std::vector<std::uint8_t> touched_state_;
+    std::vector<std::optional<std::vector<std::uint32_t>>> touched_containers_;
+    std::size_t elided_round_trips_ { };
+    /// Members compile in parallel (compile_members): the touched sets and
+    /// the count are shared.
+    std::mutex round_trip_mutex_;
     /// Gives member `index` kernel containers of storage dynamic for its
     /// reference-format registers (container_registers); the values move
     /// into them at commit_dynamic_containers, or the member lets them go
@@ -7063,6 +7082,14 @@ private:
     std::vector<std::vector<std::uint8_t>> profile_reference_reasons_;
     /// H4(b): program members with fixed containers (add_subprogram_members).
     std::size_t tuple_members_ { };
+    /// FSIM_PROFILE_KERNEL: invocations binding objects that run a base
+    /// member, by why their tuple has no member.
+    std::map<std::string, std::size_t> tuple_refused_;
+    /// FSIM_PROFILE_KERNEL: executed wide instructions (execute_wide) by
+    /// op << 40 | sub << 32 | width rounded up to a power of two.
+    std::unordered_map<std::uint64_t, std::uint64_t> profile_wide_ops_;
+    /// FSIM_PROFILE_KERNEL: wide element reads and writes by container << 32 | member.
+    std::unordered_map<std::uint64_t, std::uint64_t> profile_wide_containers_;
     bool trace_ { };
     void sample_unknown_census();
     void report_unknown_census() const;

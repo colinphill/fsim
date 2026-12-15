@@ -6663,6 +6663,19 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 || value.initial_value.type.vhdl_shaped) {
                 continue;
             }
+            // A fixed array of packed or scalar elements the kernel owns
+            // stays its element storage (H4(b), owner 12-15): a protected
+            // method's tuple member aliases it (apply_program_arena_aliases);
+            // a member binding it through a slot reads it as any kernel
+            // object (a loan).
+            if (const auto& type = value.initial_value.type;
+                owned_container[object] != 0U && type.fixed && !type.associative
+                && !type.sparse && vhdl_variable_storage[object] != 0U
+                && (type.element_kind == runtime::simir::ContainerElementKind::Packed
+                    || type.element_kind == runtime::simir::ContainerElementKind::Scalar)) {
+                program_reached[object] = 1U;
+                continue;
+            }
             owned_container[object] = 0U;
             spec->reference_objects.push_back(static_cast<ContainerObjectId>(object));
             if (plan_profile) {

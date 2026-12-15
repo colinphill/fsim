@@ -1782,6 +1782,11 @@ struct CompiledBody {
     /// Return targets (SimIR operation indices) a ret may reach, for the
     /// native dispatch.
     std::vector<std::uint32_t> return_targets;
+    /// Whole-element reads of single-element containers no instruction
+    /// needs (elide_container_round_trips): the SimIR register and the
+    /// container. A deopt gives each register its element, as the
+    /// reference evaluator's program still reads it.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> elided_loads;
     /// VHDL: registers live at the entry (one bit each); only these must
     /// carry exact values from one activation to the next.
     std::vector<std::uint64_t> live_at_entry;
