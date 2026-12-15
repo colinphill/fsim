@@ -2764,6 +2764,9 @@ private:
     std::optional<bool> container_read_in_place(CompiledBody& body,
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t member_index, const ContainerRead& op, bool two_state_code);
+    bool store_read_element(static_kernel_detail::CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member_index,
+        RegisterId destination, const PackedLogic4& element, bool two_state_code);
     std::optional<std::size_t> associative_entry_in_place(const static_kernel_detail::CompiledBody& body,
         const Word* registers, std::uint32_t base, std::uint32_t member_index,
         const ContainerValue& source, RegisterId index, bool& present);

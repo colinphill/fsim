@@ -2395,10 +2395,19 @@ DynFailure execute_dyn(const KInst& inst, StaticKernelDynamicContainer& containe
             container.size = 0U;
             container.head = 0U;
             ensure_capacity(container, other->size);
-            for (std::uint64_t ordinal = 0U; ordinal < other->size; ++ordinal) {
-                const auto value = dynamic_element(*other, ordinal);
-                container.data[2U * ordinal] = value.a;
-                container.data[2U * ordinal + 1U] = value.b;
+            if (other->size != 0U) {
+                // The source's ring (dynamic_element: slot (head + ordinal)
+                // mod capacity) in at most two runs of element pairs.
+                const auto start = other->head & (other->capacity - 1U);
+                const auto first = std::min<std::uint64_t>(other->size,
+                    other->capacity - start);
+                std::memcpy(container.data, other->data + 2U * start,
+                    static_cast<std::size_t>(first) * 2U * sizeof(std::uint64_t));
+                if (first < other->size) {
+                    std::memcpy(container.data + 2U * first, other->data,
+                        static_cast<std::size_t>(other->size - first) * 2U
+                            * sizeof(std::uint64_t));
+                }
             }
             if ((container.flags & dynamic_associative_flag) != 0U) {
                 // The keys and the `default:` value go with the elements.

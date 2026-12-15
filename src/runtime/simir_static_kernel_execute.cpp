@@ -1932,9 +1932,28 @@ std::optional<bool> Interpreter::Impl::StaticKernel::container_read_in_place(
     if (!ordinal) {
         return std::nullopt;
     }
-    member.registers[op.destination] = source.elements[*ordinal];
+    return store_read_element(body, registers, inst, member_index, op.destination,
+        source.elements[*ordinal], two_state_code);
+}
+
+bool Interpreter::Impl::StaticKernel::store_read_element(CompiledBody& body,
+    Word* registers, const KInst& inst, const std::uint32_t member_index,
+    const RegisterId destination, const PackedLogic4& element, const bool two_state_code)
+{
+    // An element read in place: a wide register with words takes the
+    // element's planes straight from the container (no staged copy in the
+    // reference-format register, which the generic bridge reloads before
+    // every operation); else as the bridge stores a result.
+    const auto index = inst.y + destination;
+    if (index < body.register_widths.size() && body.register_widths[index] > 64U
+        && index < body.wide_base.size() && body.wide_base[index] != 0U
+        && element.width() == body.register_widths[index]) {
+        set_wide_value(body, registers, index, element);
+        return false;
+    }
+    members_[member_index].registers[destination] = element;
     return generic_store_result(body, registers, inst, member_index,
-        std::optional<RegisterId> { op.destination }, two_state_code);
+        std::optional<RegisterId> { destination }, two_state_code);
 }
 
 std::optional<std::size_t> Interpreter::Impl::StaticKernel::associative_entry_in_place(
@@ -1982,9 +2001,8 @@ std::optional<bool> Interpreter::Impl::StaticKernel::associative_read_in_place(
     if (!at || !present) {
         return std::nullopt;
     }
-    member.registers[op.destination] = source.elements[*at];
-    return generic_store_result(body, registers, inst, member_index,
-        std::optional<RegisterId> { op.destination }, two_state_code);
+    return store_read_element(body, registers, inst, member_index, op.destination,
+        source.elements[*at], two_state_code);
 }
 
 std::optional<bool> Interpreter::Impl::StaticKernel::associative_exists_in_place(
