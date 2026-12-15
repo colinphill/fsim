@@ -2518,6 +2518,11 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
             if (!file && subtype->domain == semantic::vhdl::ValueDomain::string) {
                 type.element_kind = ContainerElementKind::String;
             }
+            // A variable with std_ulogic subelements keeps their nine values
+            // (IEEE 1076-2019 16.7), as an access value's object does.
+            type.logic9_elements = !file
+                && type.element_kind != ContainerElementKind::String
+                && subtype->domain == semantic::vhdl::ValueDomain::logic9;
             if (pooled) {
                 type.associative = true;
                 type.index_width = 32U;
@@ -3122,7 +3127,7 @@ void Lowerer::load_hir_vhdl_protected_caches(
             && !is_two_state_domain(register_domain(*value))) {
             value = convert_to_two_state(*value);
         }
-        value = hir_vhdl_protected_storage_value(*value);
+        value = hir_vhdl_protected_storage_value(*value, info.type);
         const auto container = allocate_container_register(info.type);
         process_.operations.emplace_back(
             ReadContainerObject { container, ContainerRef::direct(member.storage) });
@@ -3221,17 +3226,22 @@ void Lowerer::flush_hir_vhdl_protected_caches()
             : cache.value;
         process_.operations.emplace_back(ContainerWrite {
             cache.container, cache.index,
-            hir_vhdl_protected_storage_value(value), true, false });
+            hir_vhdl_protected_storage_value(value,
+                design_.container_object_info_[cache.storage].type),
+            true, false });
         process_.operations.emplace_back(WriteContainerObject {
             ContainerRef::direct(cache.storage), cache.container, std::nullopt });
     }
 }
 
-RegisterId Lowerer::hir_vhdl_protected_storage_value(const RegisterId value)
+RegisterId Lowerer::hir_vhdl_protected_storage_value(const RegisterId value,
+    const ContainerType& storage)
 {
-    // Container elements hold four-state values: a nine-valued member value
-    // is stored as its Logic4 projection.
-    if (register_domain(value) != frontend::ValueDomain::Logic9) {
+    // A member with std_ulogic subelements keeps their nine values (its
+    // storage's elements are nine-valued, IEEE 1076-2019 16.7); another
+    // stores a nine-valued value as its Logic4 projection.
+    if (register_domain(value) != frontend::ValueDomain::Logic9
+        || storage.logic9_elements) {
         return value;
     }
     const auto stored = allocate_register(

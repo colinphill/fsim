@@ -3825,7 +3825,7 @@ private:
         const frontend::SourceSpan& source);
     void flush_hir_vhdl_protected_caches();
     [[nodiscard]] RegisterId hir_vhdl_protected_storage_value(
-        RegisterId value);
+        RegisterId value, const ContainerType& storage);
     void reload_hir_vhdl_protected_caches();
     // Clears the register, local and control state of one lowered process.
     void reset_hir_process_state();
