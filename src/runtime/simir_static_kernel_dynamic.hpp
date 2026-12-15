@@ -196,6 +196,11 @@ inline void set_dynamic_element(StaticKernelDynamicContainer& container,
     container.data[2U * slot + 1U] = value.b;
 }
 
+/// The start of a container's element and key allocations (an associative
+/// array may start its keys and elements past them: erase_key_slot).
+[[nodiscard]] std::uint64_t* dynamic_data_base(const StaticKernelDynamicContainer& container) noexcept;
+[[nodiscard]] std::uint64_t* dynamic_keys_base(const StaticKernelDynamicContainer& container) noexcept;
+
 /// The sparse array `target` takes the storage layout (dense image or
 /// stored elements) and capacity of `source`, of its type, for a whole
 /// copy; its elements are not copied. Throws std::bad_alloc.

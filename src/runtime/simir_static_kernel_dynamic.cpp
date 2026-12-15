@@ -536,10 +536,111 @@ void insert_text_key_slot(StaticKernelDynamicContainer& container, const std::ui
     ++container.size;
 }
 
+// An associative array with integral keys and plain elements (no text
+// slot owns a block) may start its keys and elements past the start of its
+// allocation: `left` (unused by this layout) counts the slots before
+// keys[0] and data's first element, `threshold` (likewise) the slots
+// allocated, at least left + capacity. Its addressing is unchanged (head
+// 0; slot i of capacity), so compiled code reads and writes it as before.
+[[nodiscard]] bool front_gapped(const StaticKernelDynamicContainer& container) noexcept
+{
+    constexpr auto other = dynamic_sparse_flag | dynamic_dense_flag | dynamic_text_flag
+        | dynamic_text_keys_flag | dynamic_aggregate_flag | dynamic_shaped_flag;
+    return (container.flags & dynamic_associative_flag) != 0U
+        && (container.flags & other) == 0U;
+}
+
+[[nodiscard]] std::uint64_t slot_words(const StaticKernelDynamicContainer& container) noexcept
+{
+    return wide_layout(container) ? wide_stride(container) : 2U;
+}
+
+[[nodiscard]] std::uint64_t front_gap(const StaticKernelDynamicContainer& container) noexcept
+{
+    return front_gapped(container) ? static_cast<std::uint64_t>(container.left) : 0U;
+}
+
+}
+
+std::uint64_t* dynamic_data_base(const StaticKernelDynamicContainer& container) noexcept
+{
+    return container.data == nullptr ? nullptr
+        : container.data - front_gap(container) * slot_words(container);
+}
+
+std::uint64_t* dynamic_keys_base(const StaticKernelDynamicContainer& container) noexcept
+{
+    return container.keys == nullptr ? nullptr : container.keys - front_gap(container);
+}
+
+namespace {
+
+// The first key leaves by advancing past it (front_gapped). Without room
+// beyond capacity (a first such erase of a large array) the allocation
+// doubles once; when the room is used up the keys and elements move back
+// to its start: one move of `size` slots per `capacity` erases.
+bool advance_front(StaticKernelDynamicContainer& container) noexcept
+{
+    if (!front_gapped(container) || container.size < 16U || container.capacity == 0U) {
+        return false;
+    }
+    const auto words = slot_words(container);
+    const auto gap = static_cast<std::uint64_t>(container.left);
+    const auto allocated = std::max<std::uint64_t>(container.threshold, gap + container.capacity);
+    if (gap + container.capacity + 1U > allocated) {
+        auto* data_base = dynamic_data_base(container);
+        auto* keys_base = dynamic_keys_base(container);
+        if (allocated >= 2U * container.capacity) {
+            std::memmove(keys_base, container.keys,
+                static_cast<std::size_t>(container.size) * sizeof(std::uint64_t));
+            std::memmove(data_base, container.data,
+                static_cast<std::size_t>(container.size * words) * sizeof(std::uint64_t));
+            container.keys = keys_base;
+            container.data = data_base;
+            container.left = 0;
+        } else {
+            const auto slots = 2U * container.capacity;
+            if (slots > std::numeric_limits<std::size_t>::max()
+                    / (words * sizeof(std::uint64_t))) {
+                return false;
+            }
+            auto* data = static_cast<std::uint64_t*>(
+                std::malloc(static_cast<std::size_t>(slots * words) * sizeof(std::uint64_t)));
+            auto* keys = static_cast<std::uint64_t*>(
+                std::malloc(static_cast<std::size_t>(slots) * sizeof(std::uint64_t)));
+            if (data == nullptr || keys == nullptr) {
+                std::free(data);
+                std::free(keys);
+                return false;
+            }
+            std::memcpy(keys, container.keys,
+                static_cast<std::size_t>(container.size) * sizeof(std::uint64_t));
+            std::memcpy(data, container.data,
+                static_cast<std::size_t>(container.size * words) * sizeof(std::uint64_t));
+            std::free(data_base);
+            std::free(keys_base);
+            container.keys = keys;
+            container.data = data;
+            container.left = 0;
+            container.threshold = slots;
+        }
+    }
+    container.keys += 1;
+    container.data += words;
+    container.left += 1;
+    --container.size;
+    return true;
+}
+
 // An associative array loses key `at` (< size); the removed element slot
-// moves to the end.
+// moves to the end. The first key of a gapped array (front_gapped) leaves
+// by advancing `keys` and `data` instead: a FIFO of heap objects (VHDL
+// DEALLOCATE of the oldest, IEEE 1076-2008 5.4.3) costs no shift of the rest.
 void erase_key_slot(StaticKernelDynamicContainer& container, const std::uint64_t at) noexcept
 {
+    if (at == 0U && advance_front(container)) {
+        return;
+    }
     if (wide_layout(container)) {
         const auto stride = wide_stride(container);
         const auto after = container.size - at - 1U;
@@ -1095,12 +1196,16 @@ void grow_dynamic(StaticKernelDynamicContainer& container, const std::uint64_t n
             std::memcpy(keys, container.keys,
                 static_cast<std::size_t>(container.size) * sizeof(std::uint64_t));
         }
-        std::free(container.data);
-        std::free(container.keys);
+        std::free(dynamic_data_base(container));
+        std::free(dynamic_keys_base(container));
         container.data = data;
         container.keys = keys;
         container.capacity = capacity;
         container.head = 0U;
+        if (front_gapped(container)) {
+            container.left = 0;
+            container.threshold = capacity;
+        }
         return;
     }
     auto* data = static_cast<std::uint64_t*>(
@@ -1143,12 +1248,16 @@ void grow_dynamic(StaticKernelDynamicContainer& container, const std::uint64_t n
         std::memset(data + 2U * moved, 0,
             static_cast<std::size_t>(capacity - moved) * 2U * sizeof(std::uint64_t));
     }
-    std::free(container.data);
-    std::free(container.keys);
+    std::free(dynamic_data_base(container));
+    std::free(dynamic_keys_base(container));
     container.data = data;
     container.keys = keys;
     container.capacity = capacity;
     container.head = 0U;
+    if (front_gapped(container)) {
+        container.left = 0;
+        container.threshold = capacity;
+    }
 }
 
 void reshape_dynamic(StaticKernelDynamicContainer& target,
@@ -1719,8 +1828,8 @@ void DynamicHeaders::truncate(const std::size_t count) noexcept
             std::free(wide_fill(headers_.back()));
         }
         free_text_blocks(headers_.back());
-        std::free(headers_.back().data);
-        std::free(headers_.back().keys);
+        std::free(dynamic_data_base(headers_.back()));
+        std::free(dynamic_keys_base(headers_.back()));
         headers_.pop_back();
     }
 }

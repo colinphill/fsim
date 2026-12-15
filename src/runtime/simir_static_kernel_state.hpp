@@ -3621,6 +3621,9 @@ private:
     /// depend on which members compile).
     void hold_dynamic_containers(std::uint32_t index);
     void commit_dynamic_containers(std::uint32_t index);
+    /// The same for the registers a partial loan lent.
+    void commit_dynamic_containers(std::uint32_t index,
+        std::span<const ContainerRegisterId> registers);
     void release_dynamic_containers(std::uint32_t index);
     /// A behavioral member's string file (Member::string_file) for the
     /// compile, given back with the dynamic containers; false when the
@@ -5048,6 +5051,10 @@ private:
         std::uint32_t member;
         bool active { };
         int exceptions { };
+        /// A partial loan's registers (commit_dynamic_containers goes back
+        /// over these alone, not every container register of the member).
+        bool partial { };
+        support::RareVector<ContainerRegisterId> lent;
         HeldContainerLoan(StaticKernel& owner, std::uint32_t index);
         /// Lends only `registers` (the container actuals of an invocation,
         /// in and out): the reference code an activation runs reads and

@@ -5022,6 +5022,13 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     const auto& lean = lean_invocation(caller_index, inst.x, operation);
     if (!lean.lean || lean.callee >= members_.size()) {
         site.state = 2U;
+        if (profile_ && lean.refused != nullptr && std::string_view { lean.refused } == "windows") {
+            const auto callee = invocation_callee(caller_index, inst.x, operation);
+            const auto text = std::string { "windows callee=" }
+                + (callee < profile_names_.size() ? profile_names_[callee] : std::string { "?" });
+            refuse(text.c_str());
+            return;
+        }
         refuse(lean.refused != nullptr ? lean.refused : "not_lean");
         return;
     }
@@ -5035,6 +5042,33 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !lean.containers_in.empty() || !lean.containers_out.empty()
         || callee.subprogram == no_slot) {
+        if (profile_ && caller.compiled && instance == &*caller.compiled && callee.compiled
+            && callee.subprogram != no_slot) {
+            // FSIM_PROFILE_KERNEL: the callee and its container copies'
+            // shapes (in/out: element kind, storage, count, element width).
+            std::string text = "container_actuals callee="
+                + (lean.callee < profile_names_.size() ? profile_names_[lean.callee]
+                                                       : std::to_string(lean.callee));
+            const auto shape = [&](const ContainerRegisterId id) {
+                if (id >= callee.container_registers.size()
+                    || callee.container_registers[id] >= containers_.size()) {
+                    return std::string { "?" };
+                }
+                const auto& held = containers_[callee.container_registers[id]];
+                return std::to_string(static_cast<int>(held.type.element_kind)) + "/"
+                    + std::to_string(static_cast<int>(held.storage)) + "/"
+                    + std::to_string(held.count) + "x" + std::to_string(held.type.element_width)
+                    + (held.type.associative ? "a" : "") + (held.type.fixed ? "f" : "");
+            };
+            for (const auto& [from, to] : lean.containers_in) {
+                text += " in=" + shape(to);
+            }
+            for (const auto& [from, to] : lean.containers_out) {
+                text += " out=" + shape(from);
+            }
+            refuse(text.c_str());
+            return;
+        }
         refuse(!caller.compiled || instance != &*caller.compiled ? "caller_body"
                 : !callee.compiled ? "callee_body"
                 : callee.subprogram == no_slot ? "callee_kind"

@@ -1034,6 +1034,27 @@ void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint3
     member.kernel_dynamic_lent = false;
 }
 
+void Interpreter::Impl::StaticKernel::commit_dynamic_containers(const std::uint32_t index,
+    const std::span<const ContainerRegisterId> registers)
+{
+    auto& member = members_[index];
+    for (const auto id : registers) {
+        if (id >= member.dynamic_containers.size() || !member.dynamic_containers[id]
+            || member.reference_container(id)) {
+            continue;
+        }
+        auto& value = member.dynamic_containers[id];
+        const auto& container = containers_[member.container_registers[id]];
+        if (container.object == no_container_object) {
+            static_kernel_detail::assign_dynamic_value(
+                dynamic_headers_[container.dynamic_header], *value);
+        }
+        member.holds_kernel_dynamic = true;
+        value.reset();
+    }
+    member.kernel_dynamic_lent = false;
+}
+
 std::vector<std::pair<std::string, std::uint64_t>>
 Interpreter::Impl::StaticKernel::native_helper_report() const
 {
@@ -1129,11 +1150,17 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
         return;
     }
     active = true;
+    partial = true;
+    // (Every actual: one already in the reference's format goes back too,
+    // as a whole loan's commit gives back every register it finds.)
+    for (const auto id : registers) {
+        this->lent.push_back(id);
+    }
     state.kernel_dynamic_lent = true;
     if (state.dynamic_containers.size() < state.container_registers.size()) {
         state.dynamic_containers.resize(state.container_registers.size());
     }
-    std::size_t lent { };
+    std::size_t count { };
     for (const auto id : registers) {
         if (id >= state.container_registers.size()
             || state.dynamic_containers[id]) {
@@ -1149,13 +1176,13 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::HeldContainerLoan(
             static_kernel_detail::dynamic_value(
                 kernel.dynamic_headers_[kernel.containers_[container].dynamic_header],
                 kernel.containers_[container].type));
-        ++lent;
+        ++count;
     }
     ++kernel.container_loans_;
-    kernel.loaned_containers_ += lent;
+    kernel.loaned_containers_ += count;
     if (kernel.profile_) {
         ++kernel.profile_container_loans_;
-        kernel.profile_loaned_containers_ += lent;
+        kernel.profile_loaned_containers_ += count;
     }
 }
 
@@ -1173,6 +1200,11 @@ Interpreter::Impl::StaticKernel::HeldContainerLoan::~HeldContainerLoan()
             }
         }
         state.kernel_dynamic_lent = false;
+        return;
+    }
+    if (partial) {
+        kernel.commit_dynamic_containers(member,
+            std::span<const ContainerRegisterId> { lent.data(), lent.size() });
         return;
     }
     kernel.commit_dynamic_containers(member);

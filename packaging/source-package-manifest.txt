@@ -2351,6 +2351,7 @@ tests/fixtures/compliance/bf_r5_sv_display_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_sv_initial_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_sv_interface_port_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_vhdl_kernel_body_copies_20261208.vhd
+tests/fixtures/compliance/bf_sv_associative_front_erase.sv
 tests/fixtures/compliance/bf_sv_wide_associative.sv
 tests/fixtures/compliance/bf_textio_read_object_part.vhd
 tests/fixtures/compliance/bf_uvvm_access_double_dereference_shaped.vhd
@@ -2444,6 +2445,7 @@ tests/fixtures/compliance/bf_uvvm_unit_name_other_compile_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
+tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
 tests/fixtures/compliance/bf_vhdl_logic_conversion_runtime_length.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
