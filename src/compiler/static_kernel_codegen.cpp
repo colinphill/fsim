@@ -351,7 +351,17 @@ static_assert(offsetof(runtime::simir::StaticKernelProgramSite, in_check) == 200
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, out_zero) == 212U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, call_stack_base) == 216U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, resident_thread) == 224U);
-static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 232U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, swaps) == 232U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, swap_count) == 240U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, strings) == 248U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, strings_in) == 256U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, strings_out) == 260U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, clear) == 264U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, clear_count) == 272U);
+static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 280U);
+static_assert(offsetof(runtime::simir::StaticKernelString, data) == 0U);
+static_assert(offsetof(runtime::simir::StaticKernelString, size) == 8U);
+static_assert(offsetof(runtime::simir::StaticKernelString, capacity) == 16U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, generation) == 16U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, rows) == 0U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, members) == 8U);
@@ -6663,6 +6673,7 @@ private:
         };
         llvm::Value* callee_slot = nullptr;
         llvm::Value* counter_slot = nullptr;
+        llvm::Value* swap_slot = nullptr;
         auto* helper_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
             { ptr_, ptr_, i32_ }, false);
         auto* finish_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
@@ -6688,7 +6699,7 @@ private:
         auto* member = ir.CreateZExt(member32, i64_);
         auto* row = ir.CreateLoad(ptr_, ir.CreateInBoundsGEP(ptr_, rows, member));
         require(ir.CreateIsNotNull(row), "pcall_row");
-        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(232U)));
+        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(280U)));
         require(ir.CreateAnd(
                     ir.CreateICmpEQ(ir.CreateLoad(i32_, field(site, 0U)),
                         llvm::ConstantInt::get(i32_, 1U)),
@@ -6773,6 +6784,85 @@ private:
             ir.CreateStore(constant(0U), ir.CreateConstInBoundsGEP1_64(i64_, depth, 1U));
             ir.CreateBr(stacked);
             ir.SetInsertPoint(stacked);
+        }
+        if (counter_slot == nullptr) {
+            counter_slot = allocas.CreateAlloca(i32_, nullptr, "pcall_index");
+        }
+        // A loop over [first, end) of the counter slot: `body(index)` ends
+        // with the insert point in a block that falls back to the head.
+        const auto counted = [&](llvm::Value* first, llvm::Value* end, const char* name,
+                                 const auto& body) {
+            auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head", fn);
+            auto* step = llvm::BasicBlock::Create(context_, std::string { name } + "_body", fn);
+            auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end", fn);
+            ir.CreateStore(first, counter_slot);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter_slot);
+            ir.CreateCondBr(ir.CreateICmpULT(index, end), step, after);
+            ir.SetInsertPoint(step);
+            body(index);
+            ir.CreateStore(ir.CreateAdd(ir.CreateLoad(i32_, counter_slot),
+                               llvm::ConstantInt::get(i32_, 1U)),
+                counter_slot);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
+        };
+        // String pairs [first, end) of site.strings: target = source, the
+        // target grown only by fsim_sk_str_reserve (a failure ends the
+        // call: the frame's status says how).
+        auto* string_pairs = ir.CreateLoad(ptr_, field(site, 248U));
+        auto* strings_in = ir.CreateLoad(i32_, field(site, 256U));
+        auto* strings_out = ir.CreateLoad(i32_, field(site, 260U));
+        auto* reserve_type = llvm::FunctionType::get(i32_, { ptr_, i32_, ptr_, i64_ }, false);
+        const auto copy_strings = [&](llvm::Value* first, llvm::Value* end, const char* name) {
+            counted(first, end, name, [&](llvm::Value* index) {
+                const auto header = [&](const std::uint64_t which) {
+                    return ir.CreateIntToPtr(ir.CreateLoad(i64_,
+                            ir.CreateInBoundsGEP(i64_, string_pairs,
+                                ir.CreateAdd(ir.CreateZExt(ir.CreateShl(index, 1U), i64_),
+                                    constant(which)))),
+                        ptr_);
+                };
+                auto* source = header(0U);
+                auto* target = header(1U);
+                auto* size = ir.CreateLoad(i64_, ir.CreateConstInBoundsGEP1_64(i8_, source, 8U));
+                auto* grow = llvm::BasicBlock::Create(context_, std::string { name } + "_grow",
+                    fn);
+                auto* room = llvm::BasicBlock::Create(context_, std::string { name } + "_room",
+                    fn);
+                ir.CreateCondBr(ir.CreateICmpUGT(size,
+                                    ir.CreateLoad(i64_,
+                                        ir.CreateConstInBoundsGEP1_64(i8_, target, 16U))),
+                    grow, room);
+                ir.SetInsertPoint(grow);
+                auto* failed = ir.CreateCall(reserve_type,
+                    helper_symbol("fsim_sk_str_reserve", reserve_type),
+                    { caller, at, target, size });
+                ir.CreateCondBr(ir.CreateICmpNE(failed, llvm::ConstantInt::get(i32_, 0U)),
+                    done, room);
+                ir.SetInsertPoint(room);
+                auto* bytes = ir.CreateLoad(ptr_, target);
+                ir.CreateMemMove(bytes, llvm::MaybeAlign { 1U }, ir.CreateLoad(ptr_, source),
+                    llvm::MaybeAlign { 1U }, size);
+                ir.CreateStore(size, ir.CreateConstInBoundsGEP1_64(i8_, target, 8U));
+                ir.CreateStore(llvm::ConstantInt::get(i8_, 0U),
+                    ir.CreateInBoundsGEP(i8_, bytes, size));
+            });
+        };
+        {
+            // The callee's strings start empty (each keeps its buffer, as
+            // run_activation_body's), then take the string actuals.
+            auto* clear = ir.CreateLoad(ptr_, field(site, 264U));
+            counted(llvm::ConstantInt::get(i32_, 0U), ir.CreateLoad(i32_, field(site, 272U)),
+                "pcall_clear", [&](llvm::Value* index) {
+                    auto* string = ir.CreateInBoundsGEP(i8_, clear,
+                        ir.CreateMul(ir.CreateZExt(index, i64_),
+                            constant(sizeof(runtime::simir::StaticKernelString))));
+                    ir.CreateStore(constant(0U), ir.CreateConstInBoundsGEP1_64(i8_, string, 8U));
+                    ir.CreateStore(llvm::ConstantInt::get(i8_, 0U), ir.CreateLoad(ptr_, string));
+                });
+            copy_strings(llvm::ConstantInt::get(i32_, 0U), strings_in, "pcall_strings_in");
         }
         auto* callee_registers = ir.CreateLoad(ptr_, field(site, 24U));
         auto* copies = ir.CreateLoad(ptr_, field(site, 96U));
@@ -6962,6 +7052,53 @@ private:
             ir.CreateBr(checked);
             ir.SetInsertPoint(checked);
         }
+        // Container actuals passed in and taken back: the two headers
+        // (StaticKernelContainerInfo::elements of each kernel container)
+        // trade places for the call (invoke_lean's containers_back).
+        if (swap_slot == nullptr) {
+            auto* slot = allocas.CreateAlloca(llvm::ArrayType::get(i8_,
+                    sizeof(runtime::simir::StaticKernelDynamicContainer)),
+                nullptr, "pcall_swap");
+            slot->setAlignment(llvm::Align(8U));
+            swap_slot = slot;
+        }
+        auto* swap_temp = swap_slot;
+        auto* swap_pairs = ir.CreateLoad(ptr_, field(site, 232U));
+        auto* swap_count = ir.CreateLoad(i32_, field(site, 240U));
+        const auto swap_headers = [&](const char* name) {
+            auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head", fn);
+            auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body", fn);
+            auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end", fn);
+            ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter);
+            ir.CreateCondBr(ir.CreateICmpULT(index, swap_count), body, after);
+            ir.SetInsertPoint(body);
+            auto* table = ir.CreateLoad(ptr_, field(caller, 64U));
+            const auto header = [&](const std::uint64_t which) {
+                auto* id = ir.CreateZExt(ir.CreateLoad(i32_,
+                        ir.CreateInBoundsGEP(i32_, swap_pairs,
+                            ir.CreateAdd(ir.CreateZExt(ir.CreateShl(index, 1U), i64_),
+                                constant(which)))),
+                    i64_);
+                auto* info = ir.CreateInBoundsGEP(i8_, table,
+                    ir.CreateMul(id,
+                        constant(sizeof(runtime::simir::StaticKernelContainerInfo))));
+                return ir.CreateLoad(ptr_, ir.CreateConstInBoundsGEP1_64(i8_, info, 64U));
+            };
+            auto* mine = header(0U);
+            auto* theirs = header(1U);
+            constexpr auto bytes = sizeof(runtime::simir::StaticKernelDynamicContainer);
+            const llvm::Align align { 8U };
+            ir.CreateMemCpy(swap_temp, align, mine, align, bytes);
+            ir.CreateMemCpy(mine, align, theirs, align, bytes);
+            ir.CreateMemCpy(theirs, align, swap_temp, align, bytes);
+            ir.CreateStore(ir.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
+        };
+        swap_headers("pcall_swap_in");
         ir.CreateStore(llvm::ConstantInt::get(i8_, 1U), active);
         auto* process = ir.CreateLoad(ptr_, field(site, 88U));
         auto* invoking = ir.CreateLoad(i32_, process);
@@ -7021,6 +7158,10 @@ private:
         ir.SetInsertPoint(results);
         each_pair(in_zero_end, out_check_end, "pcall_out_check",
             no_marks(callee_registers, finish));
+        // (After the checks: an end through the helper copies the formals
+        // out, which still hold the actuals' headers.)
+        swap_headers("pcall_swap_back");
+        copy_strings(strings_in, ir.CreateAdd(strings_in, strings_out), "pcall_strings_out");
         copy_words(in, out, callee_registers, registers, "pcall_out");
         each_pair(out_check_end, out_zero_end, "pcall_out_zero", clear(registers));
         ir.CreateBr(done);

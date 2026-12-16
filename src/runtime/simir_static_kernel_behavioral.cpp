@@ -5058,6 +5058,7 @@ void Interpreter::Impl::StaticKernel::reset_program_sites()
     program_site_storage_.assign(members_.size(), { });
     program_site_rows_.assign(members_.size(), nullptr);
     program_site_copies_.clear();
+    program_site_string_pairs_.clear();
     program_site_table_.rows = program_site_rows_.data();
     program_site_table_.members = static_cast<std::uint32_t>(program_site_rows_.size());
 }
@@ -5145,12 +5146,60 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     auto& callee = members_[lean.callee];
     site.state = 2U;
     const auto& caller = members_[caller_index];
+    // Container actuals generated code passes itself: each one copied in
+    // and taken back (containers_back), both kernel-held dynamic containers
+    // of one type that alias no design object, whose headers trade places
+    // for the call (as invoke_lean's). A direct call runs only while the
+    // callee's code reads its own headers (not generic_mode, checked at the
+    // call), as the caller's does while it runs.
+    // FSIM_STATIC_KERNEL_KEEP_CALL_HELPERS: container and string actuals
+    // take the helpers as before (A/B measurements).
+    static const bool keep_call_helpers
+        = std::getenv("FSIM_STATIC_KERNEL_KEEP_CALL_HELPERS") != nullptr;
+    std::vector<std::uint32_t> swaps;
+    const auto swappable = [&](const Member& side, const ContainerRegisterId id) {
+        if (id >= side.container_registers.size() || side.generic_container(id)) {
+            return no_container;
+        }
+        const auto held = side.container_registers[id];
+        return held < containers_.size()
+                && containers_[held].storage == StaticKernelContainerStorage::dynamic
+                && containers_[held].object == no_container_object
+            ? held : no_container;
+    };
+    const bool containers_swap = [&] {
+        if (lean.containers_in.empty() && lean.containers_out.empty()) {
+            return true;
+        }
+        if (keep_call_helpers || !callee.compiled || lean.containers_back.size() != lean.containers_in.size()
+            || lean.containers_out.size() != lean.containers_in.size()) {
+            return false;
+        }
+        std::vector<std::uint8_t> taken(lean.containers_out.size(), 0U);
+        for (std::size_t index = 0U; index < lean.containers_in.size(); ++index) {
+            const auto back = lean.containers_back[index];
+            if (back == no_slot || back >= taken.size() || taken[back] != 0U) {
+                return false;
+            }
+            taken[back] = 1U;
+            const auto [from, to] = lean.containers_in[index];
+            const auto mine = swappable(caller, from);
+            const auto theirs = swappable(callee, to);
+            if (mine == no_container || theirs == no_container || mine == theirs
+                || containers_[mine].type != containers_[theirs].type) {
+                return false;
+            }
+            swaps.insert(swaps.end(), { mine, theirs });
+        }
+        return true;
+    }();
     // The caller's own body (not a partition's or fused group's), and an
-    // invocation that copies narrow registers only.
+    // invocation that copies narrow registers only, and swappable
+    // containers.
     // (String actuals are copied in by fsim_sk_program_prepare; string
     // results by fsim_sk_program_finish, below.)
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
-        || !lean.containers_in.empty() || !lean.containers_out.empty()
+        || !containers_swap
         || !lean.wide_in.empty() || !lean.wide_out.empty()
         || callee.subprogram == no_slot) {
         if (profile_ && caller.compiled && instance == &*caller.compiled && callee.compiled
@@ -5309,8 +5358,44 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     site.out_check = static_cast<std::uint32_t>(marks[2].size() / 2U);
     site.out_zero = static_cast<std::uint32_t>(marks[3].size() / 2U);
     program_site_copies_.push_back(std::move(copies));
+    site.copies = program_site_copies_.back().data();
     program_site_copies_.push_back(std::move(checks));
     site.checks = program_site_copies_.back().data();
+    site.swap_count = static_cast<std::uint32_t>(swaps.size() / 2U);
+    program_site_copies_.push_back(std::move(swaps));
+    site.swaps = program_site_copies_.back().data();
+    // String actuals and results, copied by generated code (as
+    // invoke_lean's strings_in and strings_out), and the callee's strings it
+    // empties first (site.strings).
+    if (!keep_call_helpers) {
+        std::vector<std::uint64_t> pairs;
+        const auto header = [](KernelString& value) {
+            return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(value.header()));
+        };
+        auto& caller_strings = members_[caller_index].strings;
+        for (const auto [from, to] : lean.strings_in) {
+            pairs.insert(pairs.end(), { header(caller_strings[from]),
+                                          header(callee.strings[to]) });
+        }
+        for (const auto [from, to] : lean.strings_out) {
+            pairs.insert(pairs.end(), { header(callee.strings[from]),
+                                          header(caller_strings[to]) });
+        }
+        site.strings_in = static_cast<std::uint32_t>(lean.strings_in.size());
+        site.strings_out = static_cast<std::uint32_t>(lean.strings_out.size());
+        program_site_string_pairs_.push_back(std::move(pairs));
+        site.strings = program_site_string_pairs_.back().data();
+        site.clear = lean.strings && !callee.strings.empty()
+            ? callee.strings.front().header() : nullptr;
+        site.clear_count = site.clear != nullptr
+            ? static_cast<std::uint32_t>(callee.strings.size()) : 0U;
+    }
+    if (profile_ && site.swap_count != 0U) {
+        ++profile_counts_["native program call sites swapping containers"];
+        if (!lean.strings_out.empty()) {
+            ++profile_counts_["native program call sites swapping containers with string results"];
+        }
+    }
     site.live = live;
     site.unread = unread;
     site.registers_known = callee.native.two_state
@@ -5319,10 +5404,9 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     site.two_state_runs = &fast_runs_[lean.callee].two_state_runs;
     site.two_state_running = reinterpret_cast<std::uint8_t*>(&scratch_.two_state_running);
     site.member = lean.callee;
-    // A string result is copied back by the helper: generated code takes
-    // fsim_sk_program_finish after the callee's code (its return never
-    // matches), whose invoke_lean copies every result (REPLAN C3d).
-    site.return_at = lean.strings_out.empty() ? *return_at : no_slot;
+    // (String results are copied back by generated code, site.strings;
+    // REPLAN C3d took fsim_sk_program_finish after every such call.)
+    site.return_at = keep_call_helpers && !lean.strings_out.empty() ? no_slot : *return_at;
     site.caller_process = caller.process;
     site.entry = reinterpret_cast<const void* const*>(&callee.native.entry);
     site.planned = reinterpret_cast<const void*>(callee.native.entry);
@@ -5335,14 +5419,15 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     site.active = reinterpret_cast<std::uint8_t*>(&callee.subprogram_active);
     site.generic_mode = reinterpret_cast<const std::uint8_t*>(&callee.generic_mode);
     site.process = &callee.process;
-    site.copies = program_site_copies_[program_site_copies_.size() - 2U].data();
     site.in = in;
     site.out = out;
     site.generation = program_site_table_.generation;
     site.caller_instance = instance;
     // (As invoke_lean: bound containers cleared, defaults and strings reset;
     // as run_program_direct: the activation's calls on an empty stack.)
-    site.prepare = lean.defaults || lean.strings || !callee.container_registers.empty()
+    // (A callee's container registers need the helper only for those
+    // resets or a protected method's object slots.)
+    site.prepare = lean.defaults || (keep_call_helpers && lean.strings)
             || (!operation.containers.empty() && !callee.fixed_containers)
         ? 1U : 0U;
     // (Generated code empties the callee's call stack itself unless a

@@ -2491,6 +2491,11 @@ void Interpreter::Impl::StaticKernel::native_program_finish(
         const auto& site = kernel.lean_invocation(member_index, inst.x, op);
         if (kernel.profile_) {
             ++kernel.profile_counts_["native program call finished by the helper"];
+            ++kernel.profile_counts_[std::string { "native program call finished by the helper: " }
+                + (status != 3U ? "status " + std::to_string(status)
+                    : callee->status != 0U ? "frame status"
+                    : !site.strings_out.empty() ? "string results"
+                    : "other return or result marks")];
         }
         bool stop = false;
         const NativeResume resume { callee, status };

@@ -556,6 +556,28 @@ struct StaticKernelProgramSite {
     std::uint32_t call_stack_base { };
     std::uint32_t reserved_call_stack { };
     const std::uint32_t* resident_thread { };
+    /// Container actuals passed in and taken back (invoke_lean's
+    /// containers_back): `swap_count` (caller container, callee container)
+    /// pairs of kernel container ids, both kernel-held dynamic containers of
+    /// one type. Generated code swaps their headers before the call and back
+    /// after a return; any other end leaves them swapped, and
+    /// `fsim_sk_program_finish` copies the formal out as invoke_lean does.
+    const std::uint32_t* swaps { };
+    std::uint32_t swap_count { };
+    std::uint32_t reserved_swaps { };
+    /// String actuals and results (invoke_lean's strings_in and
+    /// strings_out): `strings_in` (caller string, callee string) header
+    /// pairs, then `strings_out` (callee string, caller string) pairs, each a
+    /// StaticKernelString address. Generated code empties the callee's
+    /// `clear_count` strings from `clear` and copies the actuals in where
+    /// the helper's preparation ran, and copies the results back after a
+    /// return (growing a target only through `fsim_sk_str_reserve`).
+    const std::uint64_t* strings { };
+    std::uint32_t strings_in { };
+    std::uint32_t strings_out { };
+    StaticKernelString* clear { };
+    std::uint32_t clear_count { };
+    std::uint32_t reserved_strings { };
 };
 
 /// Per member (fewer than `members`), its program-call sites by the call's

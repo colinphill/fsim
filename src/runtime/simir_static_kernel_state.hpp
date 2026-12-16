@@ -2301,6 +2301,8 @@ private:
     std::vector<StaticKernelProgramSite*> program_site_rows_;
     std::vector<std::vector<StaticKernelProgramSite>> program_site_storage_;
     std::deque<std::vector<std::uint32_t>> program_site_copies_;
+    /// StaticKernelProgramSite::strings tables (string header addresses).
+    std::deque<std::vector<std::uint64_t>> program_site_string_pairs_;
     /// Every site is planned again (bodies or members changed).
     void reset_program_sites();
     /// Plans every site whose callee has code (after build_native): a call
