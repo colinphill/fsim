@@ -7167,6 +7167,27 @@ if(TARGET fsim)
     TIMEOUT 300)
 endif()
 
+# std.env.STOP inside directly run subprogram programs, resumed from Tcl
+# (owner Q-H4-OWNER-3): the interpreter and the kernel alike.
+if(TARGET fsim)
+  set(stop_resume_engines interpreter)
+  if(FSIM_WITH_LLVM)
+    list(APPEND stop_resume_engines v4)
+  endif()
+  foreach(stop_resume_engine IN LISTS stop_resume_engines)
+    add_test(
+      NAME fsim.stop-resume.${stop_resume_engine}
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/stop_resume/bf_stop_in_subprogram.vhd"
+        "-DFSIM_ENGINE=${stop_resume_engine}"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunStopResumeCase.cmake")
+    set_tests_properties(fsim.stop-resume.${stop_resume_engine} PROPERTIES
+      LABELS "application;vhdl;positive"
+      TIMEOUT 300)
+  endforeach()
+endif()
+
 # One guard per verify_index owner whose index has writers after its build
 # (gate BD2 K6, batch D2): FSIM_VERIFY_LOOKUP_CORRUPT=<owner> makes the owner
 # check a wrong copy of its index; the run must abort in verify mode and pass

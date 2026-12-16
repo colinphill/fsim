@@ -1967,6 +1967,9 @@ private:
     /// Whether a program (or one it invokes) may suspend the invoking
     /// thread (a VHDL procedure's wait, STOP, FINISH: IEEE 1076-2008 10.2,
     /// 16.5); its invocations are thread boundaries.
+    /// The programs that may reach a STOP or FINISH, themselves or through
+    /// those they invoke (Q-H4-OWNER-3).
+    std::vector<std::uint8_t> subprogram_stops_;
     std::vector<std::uint8_t> subprogram_suspends_;
     [[nodiscard]] bool subprogram_suspends(const SubprogramId id) const noexcept
     {
@@ -3623,6 +3626,14 @@ private:
     /// depend on which members compile).
     void hold_dynamic_containers(std::uint32_t index);
     void commit_dynamic_containers(std::uint32_t index);
+    /// A directly invoked program that parked at a STOP on `thread`: its
+    /// activation becomes a parked one the invoking thread (or, for an
+    /// invoking direct activation, the thread its deoptimization starts)
+    /// waits for at the invocation `pc` (Q-H4-OWNER-3).
+    /// Whether `thread` parked a program that only a STOP suspends.
+    [[nodiscard]] bool stop_parked(std::uint32_t thread) const;
+    void park_stopped_activation(std::uint32_t callee, std::uint32_t caller,
+        std::uint32_t pc, std::uint32_t thread, std::uint32_t caller_thread);
     /// The same for the registers a partial loan lent.
     void commit_dynamic_containers(std::uint32_t index,
         std::span<const ContainerRegisterId> registers);
@@ -5693,6 +5704,9 @@ private:
         const Word* wide_file { };
         std::exception_ptr native_exception;
         std::optional<static_kernel_detail::KernelDeopt> pending_deopt;
+        /// A parked activation the next thread a direct activation's
+        /// deoptimization starts waits for (park_stopped_activation).
+        std::uint32_t pending_await { static_kernel_detail::no_slot };
         /// KOp::wide_move value planes.
         std::vector<std::uint64_t> wide_move;
         /// wide_field_alu result planes (value a, value b, 'U' mask, weak

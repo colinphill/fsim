@@ -100,6 +100,14 @@ template <typename T>
     return halt != nullptr && !halt->program_exit;
 }
 
+/// A STOP or FINISH (IEEE 1076-2008 16.5; $stop, $finish) a direct
+/// activation reaches: it continues on a thread from there
+/// (run_program_direct), which pauses or ends with the run (Q-H4-OWNER-3).
+[[nodiscard]] bool stop_deoptimizes(const Operation& operation)
+{
+    return operation_holds<Pause>(operation) || operation_holds<Stop>(operation);
+}
+
 /// An operation's type name without its namespaces, for verify messages.
 std::string operation_type_name(const Operation& operation)
 {
@@ -2626,9 +2634,12 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
                     }
                     return false;
                 } else {
+                    // (A STOP or FINISH, which only a run that reaches it
+                    // suspends, does not: a direct activation reaching one
+                    // deoptimizes there to a thread, run_program_direct;
+                    // owner Q-H4-OWNER-3.)
                     return std::is_same_v<T, WaitFor> || std::is_same_v<T, WaitForever>
-                        || std::is_same_v<T, WaitOn> || std::is_same_v<T, Pause>
-                        || std::is_same_v<T, Stop>;
+                        || std::is_same_v<T, WaitOn>;
                 }
             }, operation);
             if (suspends && subprogram_suspends_[id] == 0U) {
@@ -2643,6 +2654,32 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
         for (const auto invoker : invokers[id]) {
             if (subprogram_suspends_[invoker] == 0U) {
                 subprogram_suspends_[invoker] = 1U;
+                pending.push_back(invoker);
+            }
+        }
+    }
+    // The programs that may reach a STOP or FINISH (themselves or through
+    // those they invoke): run directly, they park at one there
+    // (park_stopped_activation); a thread running reference operations
+    // invokes them at a boundary (invoke_boundary), whose activation parks.
+    subprogram_stops_.assign(count, 0U);
+    for (SubprogramId id = 0U; id < count; ++id) {
+        if (subprogram_members_[id] == no_slot) {
+            continue;
+        }
+        for (const auto& operation : std::as_const(members_[subprogram_members_[id]]).operations()) {
+            if (stop_deoptimizes(operation) && subprogram_stops_[id] == 0U) {
+                subprogram_stops_[id] = 1U;
+                pending.push_back(id);
+            }
+        }
+    }
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        for (const auto invoker : invokers[id]) {
+            if (subprogram_stops_[invoker] == 0U) {
+                subprogram_stops_[invoker] = 1U;
                 pending.push_back(invoker);
             }
         }
@@ -5241,6 +5278,62 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     }
 }
 
+bool Interpreter::Impl::StaticKernel::stop_parked(const std::uint32_t thread) const
+{
+    // (A thread parks only at a wait or a STOP; a program that waits is a
+    // thread boundary for its invokers, subprogram_suspends_.)
+    const auto member = threads_[thread].member;
+    return member < members_.size() && members_[member].subprogram != no_slot
+        && members_[member].subprogram < subprogram_suspends_.size()
+        && subprogram_suspends_[members_[member].subprogram] == 0U;
+}
+
+void Interpreter::Impl::StaticKernel::park_stopped_activation(const std::uint32_t callee_index,
+    const std::uint32_t caller_index, const std::uint32_t pc, const std::uint32_t thread,
+    const std::uint32_t caller_thread)
+{
+    auto& callee = members_[callee_index];
+    // Its containers the kernel holds become the parked state's values (an
+    // activation running meanwhile reuses the member's); a register that is
+    // a design object (an alias) stays that object.
+    if (callee.compiled && !callee.container_registers.empty()) {
+        if (callee.dynamic_containers.size() < callee.container_registers.size()) {
+            callee.dynamic_containers.resize(callee.container_registers.size());
+        }
+        for (auto& [id, value] : native_container_values(callee)) {
+            if (id < callee.dynamic_containers.size() && !callee.dynamic_containers[id]
+                && !callee.object_alias(id)) {
+                callee.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
+            }
+        }
+    }
+    std::uint32_t id = 0U;
+    if (!free_parked_activations_.empty()) {
+        id = free_parked_activations_.back();
+        free_parked_activations_.pop_back();
+        parked_activations_[id] = std::make_unique<ParkedActivation>();
+    } else {
+        id = static_cast<std::uint32_t>(parked_activations_.size());
+        parked_activations_.push_back(std::make_unique<ParkedActivation>());
+    }
+    auto& record = *parked_activations_[id];
+    if (profile_) {
+        ++profile_counts_["activations parked at a STOP in a direct activation"];
+    }
+    capture_activation(callee, record.state);
+    record.process = callee.process;
+    record.callee_member = callee_index;
+    record.caller_member = caller_index;
+    record.caller_pc = pc;
+    record.caller_thread = caller_thread;
+    threads_[thread].parked_activation = id;
+    if (caller_thread != no_slot) {
+        threads_[caller_thread].awaited_activation = id;
+    } else {
+        scratch().pending_await = id;
+    }
+}
+
 bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
     Word* const registers, const static_kernel_detail::KInst& inst,
     const std::uint32_t member_index, const InvokeSubprogram& operation,
@@ -5404,7 +5497,15 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
                     ? threads_[thread].last_point_member : site.callee;
             }
             if (threads_[thread].alive && threads_[thread].member == site.callee) {
-                fail(member_index, inst.x, "an invoked subprogram program suspended");
+                // It parked at a STOP (Q-H4-OWNER-3): the activation waits on
+                // its thread as run_activation_body parks one, and the
+                // invoking code deoptimizes at the invocation (not run),
+                // whose reference run waits for it (invoke_boundary). An
+                // invoking direct activation hands the wait to the thread
+                // its own deoptimization starts (run_program_direct).
+                park_stopped_activation(site.callee, member_index, inst.x, thread,
+                    invoking_thread);
+                throw KernelDeopt { inst.x, false };
             }
         }
         if (!subprogram_returned_) {
@@ -5835,7 +5936,16 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
         // until the thread resumes (resume_parked_activation), and the
         // invoking thread waits at the invocation (invoke_boundary).
         if (caller_thread == no_slot) {
-            fail(caller_index, pc, "an invoked subprogram program suspended");
+            if (!stop_parked(thread)) {
+                fail(caller_index, pc, "an invoked subprogram program suspended");
+            }
+            // A direct activation invoked it (a program that only a STOP
+            // suspends runs directly, Q-H4-OWNER-3): parked as invoke_lean
+            // parks one, the invoking code deoptimizes at the invocation.
+            park_stopped_activation(callee_index, caller_index, pc, thread,
+                invoking_thread);
+            activation.restore();
+            throw KernelDeopt { pc, false };
         }
         std::uint32_t id = 0U;
         if (!free_parked_activations_.empty()) {
@@ -9769,8 +9879,12 @@ Interpreter::Impl::StaticKernel::behavioral_boundary_op(const std::uint32_t inde
             }
         } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
             // An invocation of a program that may suspend the thread (gate
-            // BF P1); another runs as the thread's step.
-            if (subprogram_suspends(op.callee)) {
+            // BF P1), or one whose activation parked at a STOP while it ran
+            // directly (park_stopped_activation: the thread waits for it);
+            // another runs as the thread's step.
+            if (subprogram_suspends(op.callee)
+                || threads_[index].awaited_activation != no_slot
+                || (op.callee < subprogram_stops_.size() && subprogram_stops_[op.callee] != 0U)) {
                 outcome = invoke_boundary(index, pc, op);
                 suspend_point = outcome == Boundary::wait_invocation;
             }
@@ -11337,7 +11451,8 @@ bool Interpreter::Impl::StaticKernel::direct_activation(const std::uint32_t memb
                     || (inst.op == KOp::suspend
                         && (inst.x >= operations.size()
                             || !(operation_holds<ReturnSubprogram>(operations[inst.x])
-                                || halt_ends_activation(operations[inst.x]))))) {
+                                || halt_ends_activation(operations[inst.x])
+                                || stop_deoptimizes(operations[inst.x]))))) {
                     direct = false;
                     why = inst.op == KOp::step ? "step"
                         : inst.op == KOp::suspend ? "suspend" : "frame";
@@ -11402,6 +11517,14 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
         }
         run_behavioral_code(member_index, 0U);
     }
+    if (!scratch().pending_deopt && behavioral_suspended_
+        && *behavioral_suspended_ < member.operations().size()
+        && stop_deoptimizes(member.operations()[*behavioral_suspended_])) {
+        // A STOP or FINISH: the rest runs on a thread from it (not run yet),
+        // which pauses or ends there as any thread does.
+        scratch().pending_deopt = KernelDeopt { *behavioral_suspended_, false };
+        behavioral_suspended_.reset();
+    }
     if (scratch().pending_deopt) {
         // The activation continues on the reference evaluator, on a thread
         // from the deoptimizing operation (as run_behavioral_compiled hands
@@ -11428,6 +11551,13 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_program_direct(
             deopt.executed ? deopt.resume + 1U : deopt.resume, no_slot, no_slot);
         threads_[thread].call_stack = std::move(call_stack);
         threads_[thread].entered = true;
+        if (const auto awaited = std::exchange(scratch().pending_await, no_slot);
+            awaited != no_slot) {
+            // The program it invoked directly parked at a STOP (invoke_lean):
+            // this thread resumes at that invocation and waits for it.
+            threads_[thread].awaited_activation = awaited;
+            parked_activations_[awaited]->caller_thread = thread;
+        }
         run_thread(thread);
         return thread;
     }

@@ -1815,6 +1815,7 @@ tests/cmake/RunMixedStandardCase.cmake
 tests/cmake/RunSaveRestartCase.cmake
 tests/cmake/RunScopeTaskCase.cmake
 tests/cmake/RunSdfVitalCase.cmake
+tests/cmake/RunStopResumeCase.cmake
 tests/cmake/RunTraceChannelsCase.cmake
 tests/cmake/RunUvmSaveRestartCase.cmake
 tests/cmake/release_assertion_witness.cpp
@@ -4481,6 +4482,7 @@ tests/fixtures/sdf/vital_annotation/vbit_default.expected.license
 tests/fixtures/sdf/vital_annotation/vector.expected
 tests/fixtures/sdf/vital_annotation/vector.expected.license
 tests/fixtures/sdf/vital_annotation/vector_30.sdf
+tests/fixtures/stop_resume/bf_stop_in_subprogram.vhd
 tests/fixtures/systemverilog/class_scopes/block_import.expected
 tests/fixtures/systemverilog/class_scopes/block_import.expected.license
 tests/fixtures/systemverilog/class_scopes/block_import.sv
