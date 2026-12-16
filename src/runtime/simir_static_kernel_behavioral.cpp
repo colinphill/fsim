@@ -4881,6 +4881,32 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
             return LeanWord { from, to, shadow(a, from), shadow(b, to), a.weak != 0U,
                 b.weak != 0U };
         };
+        // A wide register both bodies keep chunked (wide_base), of one width
+        // and kind, whose receiving register holds every mask the source
+        // may have: its chunk words (and mask chunks) copy as words.
+        const auto wide_of = [&](const Member& from_member, const RegisterId from,
+                                 const Member& to_member, const RegisterId to)
+            -> std::optional<LeanWide> {
+            const auto& a = *from_member.compiled;
+            const auto& b = *to_member.compiled;
+            if (from >= a.register_widths.size() || to >= b.register_widths.size()
+                || a.register_widths[from] <= 64U
+                || a.register_widths[from] != b.register_widths[to]
+                || register_kind(from_member, from) != register_kind(to_member, to)
+                || from >= a.wide_base.size() || to >= b.wide_base.size()
+                || a.wide_base[from] == 0U || b.wide_base[to] == 0U) {
+                return std::nullopt;
+            }
+            const bool from_masks = (a.wide_base[from] & wide_unknown_flag) != 0U;
+            const bool to_masks = (b.wide_base[to] & wide_unknown_flag) != 0U;
+            if (from_masks && !to_masks) {
+                return std::nullopt;
+            }
+            return LeanWide { a.wide_base[from] & ~wide_unknown_flag,
+                b.wide_base[to] & ~wide_unknown_flag,
+                static_cast<std::uint32_t>(wide_chunks(a.register_widths[from])), from_masks,
+                to_masks };
+        };
         for (const auto& copy : operation.copies) {
             if (!lean) {
                 break;
@@ -4888,10 +4914,16 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
             if (copy.kind == SubprogramRegisterKind::packed) {
                 const auto word = copy.out ? word_of(callee, copy.callee, caller, copy.caller)
                                            : word_of(caller, copy.caller, callee, copy.callee);
-                lean = word.has_value();
-                refused = lean ? nullptr : "packed_copy";
                 if (word) {
                     (copy.out ? site.packed_out : site.packed_in).push_back(*word);
+                    continue;
+                }
+                const auto wide = copy.out ? wide_of(callee, copy.callee, caller, copy.caller)
+                                           : wide_of(caller, copy.caller, callee, copy.callee);
+                lean = wide.has_value();
+                refused = lean ? nullptr : "packed_copy";
+                if (wide) {
+                    (copy.out ? site.wide_out : site.wide_in).push_back(*wide);
                 }
             } else if (copy.kind == SubprogramRegisterKind::container) {
                 // Either format on either side (a reference value shared or
@@ -4935,6 +4967,29 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
         site.defaults = operation.callee < subprogram_container_defaults_.size()
             && !subprogram_container_defaults_[operation.callee].empty();
         site.strings = !callee.strings.empty();
+        // A container passed in and taken back out by the same registers (a
+        // process's LINE heap, IEEE 1076-2008 5.4.1; an inout container
+        // formal): the invoking code does not run meanwhile, so the headers
+        // swap instead of copying both ways. Each register pairs once.
+        site.containers_back.assign(site.containers_in.size(), no_slot);
+        for (std::size_t in = 0U; in < site.containers_in.size(); ++in) {
+            const auto [from, to] = site.containers_in[in];
+            const auto named = [&](const auto& pair) {
+                return pair.first == from || pair.second == to;
+            };
+            if (std::ranges::count_if(site.containers_in, named) != 1) {
+                continue;
+            }
+            for (std::size_t out = 0U; out < site.containers_out.size(); ++out) {
+                const auto [to_reg, out_from] = site.containers_out[out];
+                if (to_reg == from && out_from == to
+                    && std::ranges::count_if(site.containers_out, [&](const auto& pair) {
+                           return pair.first == to_reg || pair.second == out_from;
+                       }) == 1) {
+                    site.containers_back[in] = static_cast<std::uint32_t>(out);
+                }
+            }
+        }
     }
     site.callee = callee_index;
     site.lean = lean;
@@ -5078,6 +5133,7 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // results by fsim_sk_program_finish, below.)
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !lean.containers_in.empty() || !lean.containers_out.empty()
+        || !lean.wide_in.empty() || !lean.wide_out.empty()
         || callee.subprogram == no_slot) {
         if (profile_ && caller.compiled && instance == &*caller.compiled && callee.compiled
             && callee.subprogram != no_slot) {
@@ -5351,6 +5407,21 @@ void Interpreter::Impl::StaticKernel::park_stopped_activation(const std::uint32_
     }
 }
 
+void Interpreter::Impl::StaticKernel::copy_lean_wide(const LeanWide& wide,
+    const Word* const from_registers, Word* const to_registers) noexcept
+{
+    std::copy_n(from_registers + wide.from, wide.chunks, to_registers + wide.to);
+    if (wide.to_masks) {
+        // (A source without masks holds no 'U' or weak element.)
+        if (wide.from_masks) {
+            std::copy_n(from_registers + wide.from + wide.chunks, wide.chunks,
+                to_registers + wide.to + wide.chunks);
+        } else {
+            std::fill_n(to_registers + wide.to + wide.chunks, wide.chunks, Word { });
+        }
+    }
+}
+
 bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
     Word* const registers, const static_kernel_detail::KInst& inst,
     const std::uint32_t member_index, const InvokeSubprogram& operation,
@@ -5423,6 +5494,9 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
         }
         return false;
     }
+    // The out-copies whose headers swapped in (containers_back).
+    std::array<std::uint8_t, 16> swapped_back { };
+    const bool may_swap = site.containers_out.size() <= swapped_back.size();
     // (Only a deoptimized activation's results come through these.)
     auto& results = depth_vectors(activation_results_);
     try {
@@ -5483,6 +5557,20 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             }
             for (std::size_t index = 0U; index < site.containers_in.size(); ++index) {
                 const auto [from, to_reg] = site.containers_in[index];
+                if (const auto back = site.containers_back[index]; back != no_slot && may_swap) {
+                    const auto mine = native_held_container(caller, from);
+                    const auto theirs = native_held_container(callee, to_reg);
+                    if (mine != no_container && theirs != no_container
+                        && containers_[mine].type == containers_[theirs].type) {
+                        // The actual's header becomes the formal's and comes
+                        // back at the return (an activation ending otherwise
+                        // copies the formal out as any other).
+                        std::swap(dynamic_headers_[containers_[mine].dynamic_header],
+                            dynamic_headers_[containers_[theirs].dynamic_header]);
+                        swapped_back[back] = 1U;
+                        continue;
+                    }
+                }
                 if (caller.dynamic_container(from)) {
                     auto& value = caller.dynamic_containers[from];
                     store_container_result(callee, to_reg,
@@ -5498,6 +5586,9 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             for (std::size_t index = 0U; index < site.packed_in.size(); ++index) {
                 write_word(site.packed_in[index], callee_registers, values[index],
                     shadows[index]);
+            }
+            for (const auto& wide : site.wide_in) {
+                copy_lean_wide(wide, registers, callee_registers);
             }
         }
         subprogram_returned_ = false;
@@ -5547,8 +5638,26 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
                         || stop;
                 }
             }
+            for (const auto& wide : site.wide_out) {
+                copy_lean_wide(wide, callee_registers, registers);
+                if (two_state_code && !stop) {
+                    // Two-state code cannot go on with X or 'U' bits (as a
+                    // narrow result's, above).
+                    for (std::uint32_t chunk = 0U; chunk < wide.chunks && !stop; ++chunk) {
+                        stop = registers[wide.to + chunk].b != 0U
+                            || (wide.to_masks && registers[wide.to + wide.chunks + chunk].a != 0U);
+                    }
+                }
+            }
             for (std::size_t index = 0U; index < site.containers_out.size(); ++index) {
                 const auto [to_reg, from] = site.containers_out[index];
+                if (index < swapped_back.size() && swapped_back[index] != 0U) {
+                    std::swap(dynamic_headers_[containers_[native_held_container(caller, to_reg)]
+                                                   .dynamic_header],
+                        dynamic_headers_[containers_[native_held_container(callee, from)]
+                                             .dynamic_header]);
+                    continue;
+                }
                 if (callee.dynamic_container(from)) {
                     auto& value = callee.dynamic_containers[from];
                     store_container_result(caller, to_reg,

@@ -2232,6 +2232,16 @@ private:
         bool from_weak { };
         bool to_weak { };
     };
+    /// A wide (chunked) register copy of a lean invocation: storage indices
+    /// in the two register files, chunks per plane, and whether each keeps
+    /// 'U' and weak mask chunks after its value (wide_base's flag).
+    struct LeanWide {
+        std::uint32_t from { };
+        std::uint32_t to { };
+        std::uint32_t chunks { };
+        bool from_masks { };
+        bool to_masks { };
+    };
     struct LeanInvocation {
         std::uint32_t callee { static_kernel_detail::no_slot };
         bool lean { };
@@ -2254,6 +2264,13 @@ private:
         /// String registers copied by value (REPLAN C3d), as the packed ones.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_in;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> strings_out;
+        /// Wide packed copies (chunked registers of one width and kind).
+        std::vector<LeanWide> wide_in;
+        std::vector<LeanWide> wide_out;
+        /// Per container in-copy, the out-copy that takes the same
+        /// registers back (no_slot: none): a pair both members hold natively
+        /// swaps the headers in and back out (invoke_lean).
+        std::vector<std::uint32_t> containers_back;
     };
     /// The planned sites (a deque: a site stays in place while the
     /// activation it runs plans nested ones; Member::lean_site_at).
@@ -3637,6 +3654,9 @@ private:
     /// capture_activation with the member's kernel-held containers (but
     /// object aliases) as values of `state`; the member keeps its headers.
     void capture_lent_activation(Member& member, SubprogramActivationState& state);
+    /// A lean invocation's wide register copy (LeanWide).
+    static void copy_lean_wide(const LeanWide& wide, const Word* from_registers,
+        Word* to_registers) noexcept;
     /// Whether `thread` parked a program that only a STOP suspends.
     [[nodiscard]] bool stop_parked(std::uint32_t thread) const;
     void park_stopped_activation(std::uint32_t callee, std::uint32_t caller,

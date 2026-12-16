@@ -2341,6 +2341,7 @@ tests/fixtures/compliance/bf_context_reference_standard_arrays_ctx.vhd.in
 tests/fixtures/compliance/bf_elaborate_optimization_o1.vhd
 tests/fixtures/compliance/bf_elaborate_optimization_o3.vhd
 tests/fixtures/compliance/bf_file_open_kind_runtime.vhd
+tests/fixtures/compliance/bf_lean_wide_copies.vhd
 tests/fixtures/compliance/bf_nine_valued_arena_elements.vhd
 tests/fixtures/compliance/bf_others_assignment_constrained_target.vhd
 tests/fixtures/compliance/bf_partial_record_constant_aggregate_element.vhd
