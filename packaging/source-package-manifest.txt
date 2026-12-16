@@ -2464,6 +2464,7 @@ tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
 tests/fixtures/compliance/bf_vhdl_read_into_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_read_string_element_length.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
+tests/fixtures/compliance/bf_vhdl_recursive_signal_param_wait.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd
 tests/fixtures/compliance/bf_vhdl_shared_string_variable_report.vhd
 tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd

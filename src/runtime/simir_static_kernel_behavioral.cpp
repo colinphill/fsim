@@ -4586,12 +4586,20 @@ bool Interpreter::Impl::StaticKernel::bind_activation(const Member& caller,
     if (!compiled && profile_) {
         ++profile_counts_["contextual generic program not compilable"];
     }
+    // The actuals first: a recursive invocation's caller is the callee's
+    // member, whose bindings are reassigned below.
+    auto& actuals = bind_actuals_;
+    actuals.clear();
+    for (std::size_t slot = 0U; slot < slots; ++slot) {
+        actuals.push_back(through != nullptr && (*through)[slot] != no_slot
+                && (*through)[slot] < caller.bound_signals.size()
+            ? caller.bound_signals[(*through)[slot]]
+            : operation.signals[slot].id());
+    }
     callee.bound_signals.assign(slots, no_signal_binding);
     callee.bound_slots.assign(2U * slots, no_slot);
     for (std::size_t slot = 0U; slot < slots; ++slot) {
-        const auto actual = through != nullptr && (*through)[slot] != no_slot
-            ? caller.bound_signals[(*through)[slot]]
-            : operation.signals[slot].id();
+        const auto actual = actuals[slot];
         callee.bound_signals[slot] = actual;
         // Compiled code reads the actual's kernel slot as it reads the
         // representative's: the same storage shape.

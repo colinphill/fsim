@@ -805,6 +805,7 @@ kernel.impl	inactive_threads_	P	kernel dynamic state (S5)
 kernel.impl	slot_waiters_	P	kernel dynamic state (S5)
 kernel.impl	input_waiters_	P	kernel dynamic state (S5)
 kernel.impl	wait_entries_	P	kernel dynamic state (S5)
+kernel.impl	bind_actuals_	W	bind_activation scratch: cleared and filled before it is read in each call (simir_static_kernel_behavioral.cpp bind_activation)
 kernel.impl	transaction_inputs_	D	rebuilt when the foreign libraries register their value-change watches and transaction callbacks again at a restart
 kernel.impl	switch_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	switch_wakes_	P	kernel dynamic state (S5)

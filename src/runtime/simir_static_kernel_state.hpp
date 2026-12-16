@@ -4501,6 +4501,9 @@ private:
     /// WaitOn's sensitivity list, rebuilt per suspension in place (wait_on
     /// copies out of it).
     std::vector<Sensitivity> wait_entries_;
+    /// bind_activation's signal actuals, read before the callee's bindings
+    /// change (a recursive invocation's caller is the callee's member).
+    std::vector<SignalId> bind_actuals_;
     /// Inputs a thread waits on for transactions (an implicit signal's
     /// driver, IEEE 1076-2019 16.2.4): a scan wakes those waiters when the
     /// host's transaction stamp moved, whether or not the value changed.
