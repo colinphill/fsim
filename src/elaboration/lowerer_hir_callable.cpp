@@ -14420,7 +14420,7 @@ Lowerer::lower_hir_class_callable_invocation(
             { },
         });
     }
-    reload_hir_vhdl_protected_caches();
+    reload_hir_vhdl_protected_caches(shared ? &frame : nullptr);
     transfer_hir_static_formals(frame, false);
     if (!frame.target && !shared) {
         frame.call_sites.push_back(call_site);
@@ -26435,7 +26435,7 @@ Lowerer::lower_hir_function_call_value(
             { },
         });
     }
-    reload_hir_vhdl_protected_caches();
+    reload_hir_vhdl_protected_caches(shared ? &frame : nullptr);
     if (call_expression->vhdl != nullptr) {
         emit_debug_point(
             DebugPointKind::call_return, hir_source_span(call_source));
@@ -29419,7 +29419,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             { },
         });
     }
-    reload_hir_vhdl_protected_caches();
+    reload_hir_vhdl_protected_caches(shared ? &frame : nullptr);
     if (call_expression->vhdl != nullptr) {
         emit_debug_point(
             DebugPointKind::call_return, hir_source_span(call_source));
@@ -31461,7 +31461,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             { },
         });
     }
-    reload_hir_vhdl_protected_caches();
+    reload_hir_vhdl_protected_caches(shared ? &frame : nullptr);
     emit_debug_point(
         DebugPointKind::call_return,
         hir_source_span(statement->vhdl->source));

@@ -3055,6 +3055,12 @@ private:
         std::vector<SlotDriverRegion> slot_drivers;
         // Its container slots (InvokeSubprogram::containers), in slot order.
         std::vector<ProtectedSlotSource> container_slots;
+        // The access types (HIR type indexes) whose heap is the invoker's:
+        // each invocation passes its heap's objects and issued handles, in
+        // and out, after the LINE heap's containers, in this order
+        // (IEEE 1076-2008 5.4.1: an allocator in a subprogram designates
+        // an object of the type's one collection).
+        std::vector<std::uint32_t> caller_heaps;
     };
 
 public:

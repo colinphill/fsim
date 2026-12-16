@@ -913,9 +913,16 @@ void Lowerer::flush_hir_vhdl_protected_heaps()
     }
 }
 
-void Lowerer::reload_hir_vhdl_protected_heaps()
+void Lowerer::reload_hir_vhdl_protected_heaps(
+    const std::span<const std::uint32_t> returned)
 {
     for (const auto& synced : hir_vhdl_protected_heaps_) {
+        // A heap the invoked program took and gave back holds what it
+        // allocated (SubprogramRecord::caller_heaps); the storage has the
+        // copy written before the call.
+        if (std::ranges::find(returned, synced.type) != returned.end()) {
+            continue;
+        }
         const auto found = hir_vhdl_access_heaps_.find(synced.type);
         if (found == hir_vhdl_access_heaps_.end()) {
             continue;

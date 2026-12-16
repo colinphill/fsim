@@ -3834,7 +3834,11 @@ private:
     void flush_hir_vhdl_protected_caches();
     [[nodiscard]] RegisterId hir_vhdl_protected_storage_value(
         RegisterId value, const ContainerType& storage);
-    void reload_hir_vhdl_protected_caches();
+    // `invoked`: the frame just invoked; a heap its program took from this
+    // frame (SubprogramRecord::caller_heaps) came back with the call and is
+    // not reloaded from the object's storage.
+    void reload_hir_vhdl_protected_caches(
+        const HirCallableFrame* invoked = nullptr);
     // Clears the register, local and control state of one lowered process.
     void reset_hir_process_state();
     // A resolver over the specialized unit being lowered in, whose actual
@@ -5410,7 +5414,8 @@ private:
     find_hir_vhdl_protected_heap_storage(ContainerObjectId anchor,
         std::uint32_t type, bool handles) const;
     void flush_hir_vhdl_protected_heaps();
-    void reload_hir_vhdl_protected_heaps();
+    void reload_hir_vhdl_protected_heaps(
+        std::span<const std::uint32_t> returned = { });
     [[nodiscard]] bool hir_vhdl_shared_access_heaps_active() const;
     [[nodiscard]] HirVhdlAccessHeap* hir_vhdl_access_heap(
         const semantic::vhdl::TypeDefinition& type,
@@ -9772,6 +9777,7 @@ private:
             slot_reads;
         std::vector<SlotDriverRegion> slot_drivers;
         std::vector<ElaboratedDesign::ProtectedSlotSource> container_slots;
+        std::vector<std::uint32_t> caller_heaps;
     };
     // Lower frame `frame`'s body as a subprogram program of its own, in a
     // lowerer with this one's context; nullopt when its program does more
@@ -9966,6 +9972,11 @@ private:
     // Why a program lowered in `child` for `frame` cannot allocate in
     // `heaps` (access types, the invoking process's heaps) as heaps of its
     // own activation; nullopt when it can.
+    // Whether access type `type`'s heap in frame `frame`'s program is the
+    // activation's own (the type is declared in the subprogram or in its
+    // protected type body) rather than the invoker's.
+    [[nodiscard]] bool hir_activation_heap_local(
+        const HirCallableFrame& frame, std::uint32_t type) const;
     [[nodiscard]] std::optional<std::string_view> hir_activation_heap_refusal(
         const HirCallableFrame& frame, const Lowerer& child,
         const std::unordered_set<std::uint32_t>& heaps) const;

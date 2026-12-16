@@ -262,6 +262,7 @@ namespace {
                 writer.write(slot.representative);
                 writer.write(slot.alias);
             }
+            writer.write(record.caller_heaps);
         }
         writer.u64(group.keys.size());
         for (const auto& key : group.keys) {
@@ -372,6 +373,9 @@ namespace {
                     || !reader.read(slot.alias)) {
                     return nullptr;
                 }
+            }
+            if (!reader.read(record.caller_heaps)) {
+                return nullptr;
             }
         }
         if (!reader.u64(count) || count > reader.remaining()) {

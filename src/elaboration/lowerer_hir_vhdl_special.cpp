@@ -3255,9 +3255,13 @@ RegisterId Lowerer::hir_vhdl_protected_storage_value(const RegisterId value,
     return stored;
 }
 
-void Lowerer::reload_hir_vhdl_protected_caches()
+void Lowerer::reload_hir_vhdl_protected_caches(const HirCallableFrame* const invoked)
 {
-    reload_hir_vhdl_protected_heaps();
+    std::span<const std::uint32_t> returned;
+    if (invoked != nullptr && invoked->shared_subprogram) {
+        returned = design_.subprogram_records_.at(*invoked->shared_subprogram).caller_heaps;
+    }
+    reload_hir_vhdl_protected_heaps(returned);
     if (hir_vhdl_protected_caches_.empty()) {
         return;
     }

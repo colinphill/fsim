@@ -367,7 +367,7 @@ template <typename Visit>
     ElaboratedDesign::CachedSubprogramRecord& record, Visit&& visit)
 {
     [[maybe_unused]] auto& [interface, reads, instance_independent, signal_slots, slot_reads,
-        slot_drivers, container_slots] = record;
+        slot_drivers, container_slots, caller_heaps] = record;
     detail::Walker<std::remove_reference_t<Visit>> walk { visit };
     walk(reads);
     for (auto& read : slot_reads) {

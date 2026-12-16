@@ -1819,7 +1819,8 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
                     CallableKey::Part::module_specialization_body),
             lowered.signal_slots, std::move(lowered.slot_reads),
             std::move(lowered.slot_drivers),
-            std::move(lowered.container_slots) };
+            std::move(lowered.container_slots),
+            std::move(lowered.caller_heaps) };
     };
     const auto publish = [&](HirSharedSubprogram lowered, const bool announce)
         -> std::optional<SubprogramId> {
@@ -1947,6 +1948,7 @@ std::optional<SubprogramId> Lowerer::lower_hir_shared_keyed(
         if (one.interface.size() != two.interface.size()
             || one.signal_slots != two.signal_slots
             || one.container_slots.size() != two.container_slots.size()
+            || one.caller_heaps != two.caller_heaps
             || one.program.windows != two.program.windows) {
             return false;
         }
@@ -2698,6 +2700,77 @@ Lowerer::lower_hir_shared_subprogram(
         program_heap_storage.insert(objects->second);
         program_heap_storage.insert(handles->second);
     }
+    // A heap of an access type declared outside the subprogram (in a
+    // package, an architecture, a process) is that type's one collection
+    // (IEEE 1076-2008 5.4.1): the invoker's, whose objects the formals and
+    // the invoker's variables designate. The program takes it from the
+    // invocation, in and out (emit_hir_shared_invocation), as a LINE heap.
+    // Not when the program also runs a protected method that loads a heap
+    // of the type from an object's storage (directly or through the programs
+    // it invokes): the invoker may be a method on that object, whose heap
+    // the program would then hold twice (a copy taken from the invoker and
+    // one the method loads), each missing the other's allocations. Such a
+    // program stays in line, as before.
+    std::unordered_map<ContainerObjectId, std::uint32_t> storage_types;
+    for (const auto& [heap_key, object] : design_.vhdl_shared_heap_storage_) {
+        storage_types.emplace(object, std::get<1>(heap_key));
+    }
+    std::unordered_map<SubprogramId, std::unordered_set<std::uint32_t>> program_heap_types;
+    const auto loaded_types = [&](const auto& self,
+                                  const auto& operations,
+                                  const std::vector<ElaboratedDesign::ProtectedSlotSource>* slots,
+                                  std::unordered_set<std::uint32_t>& types) -> void {
+        if (slots != nullptr) {
+            for (const auto& slot : *slots) {
+                if (slot.heap_type) {
+                    types.insert(*slot.heap_type);
+                }
+            }
+        }
+        for (const auto& operation : operations) {
+            if (const auto* read
+                = runtime::simir::operation_get_if<runtime::simir::ReadContainerObject>(
+                    &operation);
+                read != nullptr && !read->object.is_slot()) {
+                if (const auto found = storage_types.find(read->object.id());
+                    found != storage_types.end()) {
+                    types.insert(found->second);
+                }
+                continue;
+            }
+            const auto* invoke
+                = runtime::simir::operation_get_if<runtime::simir::InvokeSubprogram>(&operation);
+            if (invoke == nullptr || invoke->callee >= design_.subprograms_.size()
+                || invoke->callee >= design_.subprogram_records_.size()) {
+                continue;
+            }
+            auto [entry, inserted] = program_heap_types.try_emplace(invoke->callee);
+            if (inserted) {
+                std::unordered_set<std::uint32_t> callee_types;
+                self(self, design_.subprograms_[invoke->callee].operations,
+                    &design_.subprogram_records_[invoke->callee].container_slots,
+                    callee_types);
+                program_heap_types[invoke->callee] = std::move(callee_types);
+            }
+            const auto& callee_types = program_heap_types.at(invoke->callee);
+            types.insert(callee_types.begin(), callee_types.end());
+        }
+    };
+    std::unordered_set<std::uint32_t> method_heap_types;
+    loaded_types(loaded_types, child.process_.operations, nullptr, method_heap_types);
+    std::vector<std::uint32_t> caller_heaps;
+    for (const auto type : activation_heaps) {
+        if (!hir_activation_heap_local(frame, type)) {
+            if (method_heap_types.contains(type)) {
+                return refuse_content("side state access heap method reentry");
+            }
+            caller_heaps.push_back(type);
+        }
+    }
+    std::ranges::sort(caller_heaps);
+    for (const auto type : caller_heaps) {
+        activation_heaps.erase(type);
+    }
     if (!activation_heaps.empty()) {
         if (const auto reason = hir_activation_heap_refusal(
                 frame, child, activation_heaps)) {
@@ -2715,6 +2788,13 @@ Lowerer::lower_hir_shared_subprogram(
     if (child.hir_vhdl_line_heap_) {
         const auto& heap = *child.hir_vhdl_line_heap_;
         for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
+            interface.push_back(
+                { SubprogramRegisterKind::container, true, 0U, container });
+        }
+    }
+    for (const auto type : caller_heaps) {
+        const auto& heap = child.hir_vhdl_access_heaps_.at(type);
+        for (const auto container : { heap.objects, heap.issued_handles }) {
             interface.push_back(
                 { SubprogramRegisterKind::container, true, 0U, container });
         }
@@ -2986,6 +3066,7 @@ Lowerer::lower_hir_shared_subprogram(
         std::move(child.hir_slot_reads_),
         std::move(slot_drivers),
         std::move(container_slots),
+        std::move(caller_heaps),
     };
 }
 
@@ -2997,6 +3078,30 @@ bool Lowerer::hir_recursive_call(const semantic::DeclarationId body) const
                    == body)
         || (hir_shared_nesting_ != nullptr
             && hir_shared_nesting_->declarations.contains(body.value()));
+}
+
+bool Lowerer::hir_activation_heap_local(
+    const HirCallableFrame& frame, const std::uint32_t type) const
+{
+    const auto& unit = *specialized_hir_unit_;
+    const auto callee = unit.find_declaration(frame.declaration);
+    const auto definition = unit.find_type(semantic::TypeId::from_index(type));
+    if (!callee || callee->vhdl == nullptr || !definition
+        || definition->vhdl == nullptr) {
+        // Left to hir_activation_heap_refusal, which refuses it.
+        return true;
+    }
+    const auto declared = unit.find_declaration(definition->vhdl->declaration);
+    if (!declared || declared->vhdl == nullptr) {
+        return true;
+    }
+    // Declared in the subprogram, or in the protected type body a method
+    // belongs to (12.1): no other subprogram names the type.
+    const bool method = frame.vhdl_protected_receiver.has_value()
+        || !frame.vhdl_protected_members.empty();
+    const auto scope = declared->vhdl->scope;
+    return callee->vhdl->nested_scope == scope
+        || (method && callee->vhdl->scope == scope);
 }
 
 std::optional<std::string_view> Lowerer::hir_activation_heap_refusal(
@@ -3159,12 +3264,37 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
     auto caller = hir_shared_frame_interface(frame);
     const auto& callee = design_.subprogram_records_.at(program).interface;
     // A program naming a LINE heap takes this process's (its interface's
-    // last three copies, lower_hir_shared_subprogram).
-    if (caller && callee.size() == caller->size() + 3U) {
+    // three copies after the formals', lower_hir_shared_subprogram), then
+    // this frame's heap of each access type it takes from its invoker.
+    const auto& heap_types = design_.subprogram_records_.at(program).caller_heaps;
+    if (caller
+        && callee.size() == caller->size() + 3U + 2U * heap_types.size()) {
         const auto& heap = hir_vhdl_line_heap();
         for (const auto container : { heap.texts, heap.lefts, heap.descendings }) {
             caller->push_back(
                 { SubprogramRegisterKind::container, true, 0U, container });
+        }
+    }
+    if (caller && !heap_types.empty()) {
+        const auto declaration = specialized_hir_unit_->find_declaration(frame.declaration);
+        const auto span = declaration && declaration->vhdl != nullptr
+            ? hir_source_span(declaration->vhdl->source)
+            : frontend::SourceSpan { };
+        for (const auto type : heap_types) {
+            const auto definition = specialized_hir_unit_->find_type(
+                semantic::TypeId::from_index(type));
+            auto* heap = definition && definition->vhdl != nullptr
+                ? hir_vhdl_access_heap(*definition->vhdl, span)
+                : nullptr;
+            if (heap == nullptr) {
+                throw std::logic_error {
+                    "a shared subprogram's invoker heap has no access type"
+                };
+            }
+            for (const auto container : { heap->objects, heap->issued_handles }) {
+                caller->push_back(
+                    { SubprogramRegisterKind::container, true, 0U, container });
+            }
         }
     }
     if (!caller || caller->size() != callee.size()) {
