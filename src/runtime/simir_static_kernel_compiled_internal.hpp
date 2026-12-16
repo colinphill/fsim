@@ -1031,6 +1031,10 @@ inline void kinst_flow(const KInst& inst, const std::uint32_t at,
         break;
     case KOp::mem_read:
         use.push_back(inst.y);
+        if (inst.sub == 2U) {
+            // An in-place part read: the part's base.
+            use.push_back(inst.z);
+        }
         def = inst.d;
         fall();
         break;

@@ -4128,6 +4128,11 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
             case KOp::mem_read:
                 reg(inst.d);
                 reg(inst.y);
+                if (inst.sub == 2U) {
+                    // An in-place part read: its base and part.
+                    reg(inst.z);
+                    inst.aux += part_base;
+                }
                 break;
             case KOp::mem_write:
                 reg(inst.x);

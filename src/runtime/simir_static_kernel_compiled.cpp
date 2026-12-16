@@ -1451,6 +1451,44 @@ void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t i
     }
 }
 
+const std::vector<RegisterId>& Interpreter::Impl::StaticKernel::program_out_registers(
+    const SubprogramId id)
+{
+    // (Called with round_trip_mutex_ held.) Every program's, in one pass
+    // over the members' operations.
+    if (program_out_registers_.empty()) {
+        std::size_t count = impl_.subprograms.size();
+        for (const auto& member : members_) {
+            for (const auto& operation : member.operations()) {
+                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+                    count = std::max<std::size_t>(count, std::size_t { invoke->callee } + 1U);
+                }
+            }
+        }
+        program_out_registers_.assign(std::max<std::size_t>(count, 1U),
+            std::vector<RegisterId> { });
+        for (const auto& member : members_) {
+            for (const auto& operation : member.operations()) {
+                const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+                if (invoke == nullptr) {
+                    continue;
+                }
+                for (const auto& copy : invoke->copies) {
+                    if (copy.out) {
+                        program_out_registers_[invoke->callee].push_back(copy.callee);
+                    }
+                }
+            }
+        }
+        for (auto& registers : program_out_registers_) {
+            std::ranges::sort(registers);
+            registers.erase(std::unique(registers.begin(), registers.end()), registers.end());
+        }
+    }
+    static const std::vector<RegisterId> none;
+    return id < program_out_registers_.size() ? program_out_registers_[id] : none;
+}
+
 const std::optional<std::vector<std::uint32_t>>&
 Interpreter::Impl::StaticKernel::member_touched_containers(const std::uint32_t index)
 {
@@ -1678,6 +1716,8 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         case KOp::wide_copy: case KOp::wide_const: case KOp::wide_concat:
         case KOp::wide_store: case KOp::wide_part_insert: case KOp::wide_alu:
         case KOp::scalar: case KOp::vhdl_assert: case KOp::frame_push:
+        // A report's message and severity registers (its text goes out).
+        case KOp::string_report:
             return true;
         default:
             return false;
@@ -1728,6 +1768,11 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             }
         }
     };
+    // H5-E: the part inserts into a register that is its container's element
+    // in place (below): by instruction, the register and the container. Such
+    // an insert writes the element as well, so the register still equals it,
+    // and no other register loaded from it does.
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> insert_keeps;
     // A body-internal callable from its entry to its returns (nested calls
     // included): the containers it reaches and the registers it writes.
     struct Region {
@@ -1776,6 +1821,10 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                 break;
             }
             result.containers.insert(result.containers.end(), listed.begin(), listed.end());
+            // (An in-place part insert writes its register's container.)
+            if (const auto keep = insert_keeps.find(at); keep != insert_keeps.end()) {
+                result.containers.push_back(keep->second.second);
+            }
             defines(inst, at);
             result.written.insert(result.written.end(), defined.begin(), defined.end());
             pending.insert(pending.end(), next.begin(), next.end());
@@ -1808,15 +1857,6 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             work.push_back(at);
         }
     };
-    seed(body.entry);
-    for (const auto resume : body.resume_entries) {
-        seed(resume);
-    }
-    for (std::uint32_t at = 0U; at < size; ++at) {
-        if (body.code[at].op == KOp::call) {
-            seed(std::min(body.code[at].d, size));
-        }
-    }
     const auto merge = [&](const std::uint32_t at, const State& state) {
         if (at >= size) {
             return;
@@ -1847,6 +1887,19 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         next.clear();
         if (inst.op == KOp::ret) {
             return state;
+        }
+        if (const auto keep = insert_keeps.find(at); keep != insert_keeps.end()) {
+            const auto [reg, container] = keep->second;
+            const auto held = std::ranges::find_if(state, [&](const Equal& equal) {
+                return equal.value == reg && equal.container == container;
+            });
+            if (held != state.end()) {
+                std::erase_if(state, [&](const Equal& equal) {
+                    return equal.container == container && equal.value != reg;
+                });
+                kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+                return state;
+            }
         }
         if (inst.op == KOp::call) {
             const auto& inner = region(region, std::min(inst.d, size));
@@ -1882,6 +1935,51 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
             return state;
         }
+        // A STOP or FINISH in a program (IEEE 1076-2008 16.5): reached, it
+        // deoptimizes there (Q-H4-OWNER-3), and the reference evaluator
+        // continues on registers the hand-over gave their elements; not
+        // reached, nothing else ran. A run-time check's halt ends the
+        // activation and its thread: nothing after it runs.
+        const auto* halt = inst.op == KOp::suspend && inst.x < operations.size()
+            ? operation_get_if<Halt>(&operations[inst.x]) : nullptr;
+        if ((halt != nullptr && !halt->program_exit)
+            || (inst.op == KOp::suspend && member.subprogram != no_slot
+                && inst.x < operations.size()
+                && (operation_holds<Pause>(operations[inst.x])
+                    || operation_holds<Stop>(operations[inst.x])))) {
+            defines(inst, at);
+            kill_registers(state, defined);
+            return state;
+        }
+        // In a program, an invocation that is a boundary only because the
+        // program it runs may reach a STOP (it never waits): as any
+        // invocation, the containers it touches; reached, the STOP
+        // deoptimizes (above).
+        if (const auto* invoke = inst.op == KOp::suspend && member.subprogram != no_slot
+                    && inst.x < operations.size()
+                ? operation_get_if<InvokeSubprogram>(&operations[inst.x]) : nullptr;
+            invoke != nullptr && invoke->callee < subprogram_suspends_.size()
+            && subprogram_suspends_[invoke->callee] == 0U) {
+            const auto callee = invocation_callee(member_index, inst.x, *invoke);
+            const auto* reach = callee < members_.size()
+                ? &member_touched_containers(callee) : nullptr;
+            if (reach == nullptr || !*reach) {
+                state.clear();
+            } else {
+                std::erase_if(state, [&](const Equal& equal) {
+                    return std::ranges::binary_search(**reach, equal.container);
+                });
+            }
+            defines(inst, at);
+            // (Its out copies write the invoker's registers.)
+            for (const auto& copy : invoke->copies) {
+                if (copy.out) {
+                    defined.push_back(named(copy.caller));
+                }
+            }
+            kill_registers(state, defined);
+            return state;
+        }
         if (inst.op == KOp::frame_pop || !containers_of(inst)) {
             state.clear();
         } else {
@@ -1893,17 +1991,386 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         kill_registers(state, defined);
         return state;
     };
-    while (!work.empty()) {
-        const auto at = work.back();
-        work.pop_back();
-        bool redundant = false;
-        auto out = transfer(at, *in[at], redundant);
-        const auto successors = next;
-        for (const auto target : successors) {
-            merge(target, out);
+    // A program's STOP (or an invocation that may only stop) resumes right
+    // after itself with what it left: reached, the activation continues on
+    // a thread from the hand-over, and nothing else runs on its registers
+    // and containers until it resumes. Such a resume point takes the
+    // states that flow into it.
+    std::unordered_set<std::uint32_t> stop_resumes;
+    if (member.subprogram != no_slot) {
+        for (std::uint32_t at = 0U; at + 1U < size; ++at) {
+            const auto& inst = body.code[at];
+            if (inst.op != KOp::suspend || inst.x >= operations.size()) {
+                continue;
+            }
+            const auto& operation = operations[inst.x];
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+            if (operation_holds<Pause>(operation) || operation_holds<Stop>(operation)
+                || (invoke != nullptr && invoke->callee < subprogram_suspends_.size()
+                    && subprogram_suspends_[invoke->callee] == 0U)) {
+                stop_resumes.insert(at + 1U);
+            }
         }
     }
+    const auto solve = [&] {
+        // (Region summaries depend on insert_keeps.)
+        regions.clear();
+        in.assign(size, std::nullopt);
+        work.clear();
+        seed(body.entry);
+        for (const auto resume : body.resume_entries) {
+            if (!stop_resumes.contains(resume)) {
+                seed(resume);
+            }
+        }
+        for (std::uint32_t at = 0U; at < size; ++at) {
+            if (body.code[at].op == KOp::call) {
+                seed(std::min(body.code[at].d, size));
+            }
+        }
+        while (!work.empty()) {
+            const auto at = work.back();
+            work.pop_back();
+            bool redundant = false;
+            auto out = transfer(at, *in[at], redundant);
+            const auto successors = next;
+            for (const auto target : successors) {
+                merge(target, out);
+            }
+        }
+    };
+    solve();
     std::size_t elided = 0U;
+    // H5-E: a wide register a protected method loads from its object's one
+    // element and writes back to it (a private array of records), and that
+    // otherwise only part selects read and part inserts into itself write
+    // (or nothing else uses: a dead load, in a program too), is that element (IEEE 1076-2008 4.2.2.1, 5.6.2): where it equals the
+    // element at each of them, the selects read the element in place
+    // (mem_read sub 2), the inserts write it in place (mem_write sub 2), and
+    // the loads and write-backs (whole copies of the element) go. A deopt
+    // gives the register the element (elided_loads): wherever the reference
+    // evaluator reads it, it equals the element.
+    std::size_t placed_parts = 0U;
+    // FSIM_STATIC_KERNEL_KEEP_ELEMENT_COPIES (diagnostic): no element in
+    // place.
+    static const bool keep_copies
+        = std::getenv("FSIM_STATIC_KERNEL_KEEP_ELEMENT_COPIES") != nullptr;
+    if (!keep_copies) {
+        struct InPlace {
+            std::uint32_t container { no_container };
+            std::uint32_t index { no_slot };
+            std::uint32_t index_width { };
+            std::uint8_t index_flags { };
+            std::vector<std::uint32_t> loads;
+            std::vector<std::uint32_t> write_backs;
+            std::vector<std::uint32_t> selects;
+            std::vector<std::uint32_t> inserts;
+        };
+        std::unordered_map<std::uint32_t, InPlace> candidates;
+        // By instruction: the register it references in its in-place role.
+        std::unordered_map<std::uint32_t, std::uint32_t> role;
+        bool frames = false;
+        const auto wide_register = [&](const std::uint32_t reg) {
+            return reg < body.register_widths.size() && body.register_widths[reg] > 64U;
+        };
+        // A part select's part: the field orientation (the source bits run
+        // with the result's), whose generated read is one interval.
+        const auto field_part = [&](const std::uint32_t part, const std::uint8_t flags,
+                                    const std::uint32_t width) {
+            if (part >= body.parts.size() || width == 0U
+                || width > static_kernel_detail::mem_part_max_width) {
+                return false;
+            }
+            const auto& selection = body.parts[part];
+            const bool descending = (flags & flag_descending) != 0U;
+            const auto lower = std::min(selection.left, selection.right);
+            const auto upper = std::max(selection.left, selection.right);
+            return (descending && selection.right == lower)
+                || (!descending && selection.right == upper);
+        };
+        for (std::uint32_t at = 0U; at < size; ++at) {
+            const auto& inst = body.code[at];
+            frames = frames || inst.op == KOp::frame_push || inst.op == KOp::frame_pop;
+            // (A register with 'U' and weak masks holds none while it equals
+            // a two-plane element: a load clears them, and an in-place
+            // insert of a value with masks deoptimizes.)
+            if (element_read(at) != nullptr && inst.sub == 1U) {
+                auto& entry = candidates[inst.d];
+                entry.loads.push_back(at);
+                role.emplace(at, inst.d);
+            } else if (element_write(at) && inst.sub == 1U) {
+                candidates[inst.x].write_backs.push_back(at);
+                role.emplace(at, inst.x);
+            } else if (inst.op == KOp::wide_alu
+                && inst.offset == static_cast<std::uint32_t>(WideFamily::dynamic_part_select)
+                && (inst.aux & (wide_alu_wide << 1U)) != 0U
+                && field_part(static_cast<std::uint32_t>(inst.imm_b), inst.flags, inst.width)) {
+                candidates[inst.x].selects.push_back(at);
+                role.emplace(at, inst.x);
+            } else if (inst.op == KOp::dynamic_part_select && inst.sub == 3U
+                && field_part(inst.aux, inst.flags, inst.width)) {
+                candidates[inst.x].selects.push_back(at);
+                role.emplace(at, inst.x);
+            } else if (inst.op == KOp::wide_part_insert && inst.d == inst.x
+                && inst.y < body.register_widths.size()
+                && body.register_widths[inst.y] != 0U && body.register_widths[inst.y] <= 64U
+                && inst.aux < body.parts.size()) {
+                candidates[inst.d].inserts.push_back(at);
+                role.emplace(at, inst.d);
+            }
+        }
+        // Any other reference (an operation's step included) keeps the
+        // register's copies.
+        // (By register: the first other instruction that references it.)
+        std::unordered_map<std::uint32_t, std::uint32_t> refused;
+        for (std::uint32_t at = 0U; at < size && !candidates.empty(); ++at) {
+            const auto& inst = body.code[at];
+            kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+            const auto own = role.find(at);
+            const auto check = [&](const std::uint32_t reg) {
+                if (wide_register(reg) && candidates.contains(reg)
+                    && (own == role.end() || own->second != reg)) {
+                    refused.emplace(reg, at);
+                }
+            };
+            for (const auto reg : use) {
+                check(reg);
+            }
+            if (def) {
+                check(*def);
+            }
+            if (also) {
+                check(*also);
+            }
+            if ((operation_indexed(inst) || inst.op == KOp::suspend)
+                && inst.x < operations.size()) {
+                complete_reads.clear();
+                std::optional<RegisterId> one;
+                complete_operation_registers(operations[inst.x], complete_reads, one);
+                for (const auto reg : complete_reads) {
+                    check(named(inst.y + reg));
+                }
+                if (one) {
+                    check(named(inst.y + *one));
+                }
+            }
+        }
+        // A program's out copies read its registers after it returns.
+        const auto* outs = member.subprogram != no_slot
+            ? &program_out_registers(member.subprogram) : nullptr;
+        // The definitions of the loads' index registers (one pass).
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> index_definitions;
+        for (const auto& [reg, candidate] : candidates) {
+            for (const auto at : candidate.loads) {
+                index_definitions.try_emplace(body.code[at].y);
+            }
+        }
+        for (std::uint32_t at = 0U; at < size && !index_definitions.empty(); ++at) {
+            defines(body.code[at], at);
+            for (const auto reg : defined) {
+                if (const auto found = index_definitions.find(reg);
+                    found != index_definitions.end()) {
+                    found->second.push_back(at);
+                }
+            }
+        }
+        // Every definition of index register `reg` is the constant `valid`.
+        const auto constant_index = [&](const std::uint32_t reg, const std::int64_t valid,
+                                        const std::uint32_t width) {
+            const auto found = index_definitions.find(reg);
+            if (found == index_definitions.end() || found->second.empty()) {
+                return false;
+            }
+            return std::ranges::all_of(found->second, [&](const std::uint32_t at) {
+                const auto& inst = body.code[at];
+                return inst.op == KOp::constant && inst.d == reg && inst.imm_b == 0U
+                    && width != 0U && width <= 64U
+                    && kw::sign_extend(inst.imm_a, width) == valid;
+            });
+        };
+        // FSIM_PROFILE_KERNEL: each register with a part select or insert
+        // that keeps its copies, and why.
+        static const bool profile = std::getenv("FSIM_PROFILE_KERNEL") != nullptr;
+        const auto refuse = [&](const std::uint32_t reg, const InPlace& candidate,
+                                const char* why) {
+            if (profile && candidate.selects.size() + candidate.inserts.size() != 0U) {
+                const auto other = refused.find(reg);
+                std::cerr << "fsim-kernel: in-place refused=" << why << " member="
+                          << member_index << " register=" << reg
+                          << " width=" << body.register_widths[reg]
+                          << " other_op="
+                          << (other != refused.end()
+                                     ? static_cast<int>(body.code[other->second].op) : -1)
+                          << " other_sub="
+                          << (other != refused.end()
+                                     ? static_cast<int>(body.code[other->second].sub) : -1)
+                          << " loads=" << candidate.loads.size()
+                          << " write_backs=" << candidate.write_backs.size()
+                          << " selects=" << candidate.selects.size()
+                          << " inserts=" << candidate.inserts.size() << '\n';
+            }
+        };
+        for (auto entry = candidates.begin(); entry != candidates.end();) {
+            const auto reg = entry->first;
+            auto& candidate = entry->second;
+            const char* why = stepped ? "stepped"
+                : frames ? "frames"
+                : refused.contains(reg) ? "other_use"
+                : candidate.loads.empty() ? "no_load"
+                : outs != nullptr && std::ranges::find(*outs, reg) != outs->end() ? "out_copy"
+                : nullptr;
+            bool keep = why == nullptr;
+            for (const auto at : candidate.loads) {
+                const auto& inst = body.code[at];
+                if (candidate.container == no_container) {
+                    candidate.container = inst.x;
+                    candidate.index = inst.y;
+                    candidate.index_width = inst.width;
+                    candidate.index_flags = inst.flags;
+                }
+                keep = keep && inst.x == candidate.container && inst.y == candidate.index;
+            }
+            for (const auto at : candidate.write_backs) {
+                const auto& inst = body.code[at];
+                keep = keep && inst.d == candidate.container && inst.y == candidate.index;
+            }
+            if (keep) {
+                const auto& container = containers_[candidate.container];
+                if (container.storage != StaticKernelContainerStorage::elements
+                    || container.element_planes != 2U) {
+                    why = "storage";
+                } else if (!constant_index(candidate.index,
+                               (candidate.index_flags & flag_linear) != 0U
+                                   ? 0 : container.type.index_left,
+                               candidate.index_width)) {
+                    why = "index";
+                }
+                keep = why == nullptr;
+            } else if (why == nullptr) {
+                why = "containers";
+            }
+            if (!keep) {
+                refuse(reg, candidate, why);
+            }
+            entry = keep ? std::next(entry) : candidates.erase(entry);
+        }
+        // Each select, insert and write-back must see the register equal to
+        // the element; the inserts that keep it so are assumed, so a
+        // register refused here is taken out and the rest checked again.
+        while (!candidates.empty()) {
+            std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> keeps;
+            for (const auto& [reg, candidate] : candidates) {
+                for (const auto at : candidate.inserts) {
+                    keeps.emplace(at, std::pair { reg, candidate.container });
+                }
+            }
+            // (The states solved without assumptions serve while none is
+            // made.)
+            if (keeps != insert_keeps) {
+                insert_keeps = std::move(keeps);
+                solve();
+            }
+            const auto equal_at = [&](const std::uint32_t at, const std::uint32_t reg,
+                                      const InPlace& candidate) {
+                return !in[at]
+                    || std::ranges::binary_search(*in[at],
+                        Equal { candidate.container, reg, candidate.index });
+            };
+            bool dropped = false;
+            for (auto entry = candidates.begin(); entry != candidates.end();) {
+                const auto reg = entry->first;
+                const auto& candidate = entry->second;
+                bool keep = true;
+                for (const auto* list : { &candidate.selects, &candidate.inserts,
+                         &candidate.write_backs }) {
+                    for (const auto at : *list) {
+                        keep = keep && equal_at(at, reg, candidate);
+                    }
+                }
+                if (!keep) {
+                    refuse(reg, candidate, "equality");
+                    dropped = true;
+                    entry = candidates.erase(entry);
+                } else {
+                    ++entry;
+                }
+            }
+            if (!dropped) {
+                break;
+            }
+        }
+        if (candidates.empty() && !insert_keeps.empty()) {
+            insert_keeps.clear();
+            solve();
+        }
+        for (const auto& [reg, candidate] : candidates) {
+            const auto element_width = static_cast<std::uint32_t>(
+                containers_[candidate.container].type.element_width);
+            for (const auto at : candidate.loads) {
+                const auto* load = element_read(at);
+                body.elided_loads.emplace_back(load->destination, candidate.container);
+                body.code[at].op = KOp::nop;
+                ++placed_parts;
+            }
+            for (const auto at : candidate.selects) {
+                auto& inst = body.code[at];
+                KInst read;
+                read.op = KOp::mem_read;
+                read.sub = 2U;
+                read.d = inst.d;
+                read.x = candidate.container;
+                read.y = candidate.index;
+                read.width = candidate.index_width;
+                read.flags = candidate.index_flags;
+                read.imm_a = element_width;
+                read.offset = inst.width;
+                const auto flags = inst.flags;
+                std::uint64_t bits = ((flags & flag_increasing) != 0U
+                                             ? static_kernel_detail::mem_part_increasing : 0U)
+                    | ((flags & flag_descending) != 0U ? static_kernel_detail::mem_part_descending
+                                                       : 0U)
+                    | ((flags & flag_two_state) != 0U ? static_kernel_detail::mem_part_two_state
+                                                      : 0U);
+                if (inst.op == KOp::wide_alu) {
+                    // A wide result (d its chunks, with masks the read
+                    // clears).
+                    read.z = inst.y;
+                    read.aux = static_cast<std::uint32_t>(inst.imm_b) + 1U;
+                    bits |= static_kernel_detail::mem_part_wide_destination;
+                    if ((inst.aux & wide_alu_masks) != 0U) {
+                        bits |= static_kernel_detail::mem_part_destination_masks;
+                    }
+                } else {
+                    read.z = inst.y;
+                    read.aux = inst.aux + 1U;
+                }
+                read.imm_b = bits;
+                inst = read;
+                ++placed_parts;
+            }
+            for (const auto at : candidate.inserts) {
+                auto& inst = body.code[at];
+                KInst write;
+                write.op = KOp::mem_write;
+                write.sub = 2U;
+                write.d = candidate.container;
+                write.x = inst.y;
+                write.y = candidate.index;
+                write.z = inst.z;
+                write.aux = inst.aux + 1U;
+                write.width = body.register_widths[inst.y];
+                write.offset = candidate.index_width;
+                write.flags = candidate.index_flags;
+                write.imm_a = element_width;
+                // A register with masks: a source with 'U' or weak elements
+                // deoptimizes.
+                write.imm_b = inst.imm_a != 0U ? 1U : 0U;
+                inst = write;
+                ++placed_parts;
+            }
+        }
+    }
+    in_place_parts_ += placed_parts;
     std::vector<std::uint32_t> elided_writes;
     for (std::uint32_t at = 0U; at < size; ++at) {
         if (!in[at]) {
@@ -10743,8 +11210,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     break;
                 case KOp::mem_read:
-                    // An element of more than 64 bits is the chunks of d.
-                    if (inst.sub == 1U) {
+                    // An element of more than 64 bits is the chunks of d, as
+                    // is a wide part read in place.
+                    if (inst.sub == 1U
+                        || (inst.sub == 2U
+                            && (inst.imm_b & static_kernel_detail::mem_part_wide_destination)
+                                != 0U)) {
                         place(inst.d);
                     }
                     break;

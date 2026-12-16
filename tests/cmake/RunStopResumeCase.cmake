@@ -40,12 +40,22 @@ function(run_step step)
   set(step_output "${output}" PARENT_SCOPE)
 endfunction()
 
-run_step(compile compile -q --standard 2008 "${fixture_file}")
-run_step(elaborate elaborate -q work.bf_stop_in_subprogram)
-run_step(run tcl --engine "${FSIM_ENGINE}" -c "fsim::run" -c "fsim::run" -c "fsim::run"
-  -c "fsim::run" -c "fsim::run")
-foreach(expected IN ITEMS "second acc=1011" "first acc=909 total=18405" "note one" "note two"
+# FSIM_TOP, FSIM_RUNS and FSIM_EXPECTED (a list) name another fixture's top,
+# its number of fsim::run calls and the texts its output must hold.
+if(NOT DEFINED FSIM_TOP)
+  set(FSIM_TOP bf_stop_in_subprogram)
+  set(FSIM_RUNS 5)
+  set(FSIM_EXPECTED "second acc=1011" "first acc=909 total=18405" "note one" "note two"
     ": PASS")
+endif()
+set(runs)
+foreach(index RANGE 1 ${FSIM_RUNS})
+  list(APPEND runs -c "fsim::run")
+endforeach()
+run_step(compile compile -q --standard 2008 "${fixture_file}")
+run_step(elaborate elaborate -q "work.${FSIM_TOP}")
+run_step(run tcl --engine "${FSIM_ENGINE}" ${runs})
+foreach(expected IN LISTS FSIM_EXPECTED)
   string(FIND "${step_output}" "${expected}" found)
   if(found EQUAL -1)
     message(FATAL_ERROR "missing '${expected}':\n${step_output}\nworkspace: ${workspace}")

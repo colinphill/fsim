@@ -2789,10 +2789,18 @@ void Interpreter::Impl::StaticKernel::apply_program_arena_aliases()
     // stays a copy, and why.
     const bool profile = std::getenv("FSIM_PROFILE_KERNEL") != nullptr;
     for (auto& member : members_) {
-        if (!member.vhdl || member.subprogram == no_slot
-            || member.subprogram >= subprogram_native_containers_.size()
-            || subprogram_native_containers_[member.subprogram] == 0U
-            || member.dynamic_containers.empty()) {
+        if (!member.vhdl || member.subprogram == no_slot) {
+            continue;
+        }
+        const char* skipped = member.subprogram >= subprogram_native_containers_.size()
+                || subprogram_native_containers_[member.subprogram] == 0U
+            ? "program"
+            : member.dynamic_containers.empty() ? "no_copies" : nullptr;
+        if (skipped != nullptr) {
+            if (profile) {
+                std::cerr << "fsim-kernel: program-arena-alias skipped=" << skipped
+                          << " program=" << member.subprogram << '\n';
+            }
             continue;
         }
         const auto alias = dynamic_object_aliases(member, true);

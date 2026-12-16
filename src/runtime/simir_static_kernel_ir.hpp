@@ -117,6 +117,30 @@ constexpr std::uint8_t flag_two_state = 1U << 7U;
 /// destination's masks, the write stores the source's. (Sub 1, a wide
 /// element, carries a wide register's mask chunks: aux / imm_b bit 0.)
 constexpr std::uint64_t mem_nine_valued = 1U << 4U;
+/// KOp::mem_read sub 2 and mem_write sub 2 (H5-E, elide_container_round_trips):
+/// a part of the one element of a single-element container, in place, for a
+/// wide register that is that element wherever it is used. Both name the
+/// container (x for the read, d for the write), the index register y (width
+/// the index's width; flags its flag_linear and flag_signed), the part's
+/// base register z (32 bits) and the part parts[aux - 1]; imm_a is the
+/// element's width. The read's d (offset bits) takes the part as
+/// dynamic_part_select_value of the element would (the part's orientation is
+/// the field one, the source bits running with the result's); the write puts
+/// its narrow x (width bits) at the part as dynamic_part_insert would. What
+/// they do not handle in place (an element the kernel does not hold, X into
+/// a two-state element, a part outside the element) deoptimizes: the
+/// reference evaluator runs the original operation on the register, which
+/// the hand-over refreshed from the element (CompiledBody::elided_loads).
+/// The write's imm_b bit 0: the register carries 'U' and weak masks (none
+/// while it equals a two-plane element), so a source with any deoptimizes.
+/// The read's imm_b bits:
+constexpr std::uint64_t mem_part_wide_destination = 1U << 0U;
+constexpr std::uint64_t mem_part_destination_masks = 1U << 1U;
+constexpr std::uint64_t mem_part_increasing = 1U << 2U;
+constexpr std::uint64_t mem_part_descending = 1U << 3U;
+constexpr std::uint64_t mem_part_two_state = 1U << 4U;
+/// The largest part a mem_read sub 2 reads (bits).
+constexpr std::uint32_t mem_part_max_width = 1024U;
 /// store_slot_part and store_slot_dynamic with flag_nba only: the store is a
 /// later 64-bit piece of one wide nonblocking write (expand_family_accesses),
 /// the same update event as the pieces before it.

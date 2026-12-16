@@ -632,6 +632,15 @@ void Interpreter::Impl::StaticKernel::execute_body(
                 inst.d);
             break;
         case KOp::mem_read:
+            if (inst.sub == 2U) {
+                // A part of an element in place (H5-E); no masks.
+                scratch().last_unknown = 0U;
+                scratch().last_weak = 0U;
+                if (!read_part_in_place(body, registers, inst)) {
+                    throw KernelDeopt { at, false };
+                }
+                break;
+            }
             if (inst.sub == 1U) {
                 // An element of more than 64 bits (execute_wide).
                 execute_wide(body, registers, inst, at, member_index, origin,
@@ -643,6 +652,14 @@ void Interpreter::Impl::StaticKernel::execute_body(
                 &body.wide_registers);
             break;
         case KOp::mem_write:
+            if (inst.sub == 2U) {
+                if (!write_part_in_place(body, registers, inst,
+                        (inst.imm_b & 1U) != 0U ? Word { unknown(inst.x), weak(inst.x) }
+                                                : Word { })) {
+                    throw KernelDeopt { at, false };
+                }
+                break;
+            }
             if (inst.sub == 1U) {
                 execute_wide(body, registers, inst, at, member_index, origin,
                     registers[inst.y], Word { },
@@ -5605,6 +5622,210 @@ const char* Interpreter::Impl::StaticKernel::execute_wide_alu(const CompiledBody
         registers[body.shadow_base + inst.d] = { };
     }
     return nullptr;
+}
+
+namespace {
+
+/// The planes of the element a mem_read sub 2 / mem_write sub 2 names in
+/// kernel arena storage (index register value `index`), or null.
+struct InPlaceElement {
+    std::uint64_t* planes { };
+    std::uint32_t words { };
+};
+
+/// 64 bits of a plane of `words` words from bit `position` (signed; bits
+/// outside the plane read 0).
+[[nodiscard]] std::uint64_t plane_bits(const std::uint64_t* plane, const std::uint32_t words,
+    const std::int64_t position)
+{
+    const auto word = position >> 6;
+    const auto shift = static_cast<std::uint32_t>(position & 63);
+    const auto at = [&](const std::int64_t index) -> std::uint64_t {
+        return index >= 0 && index < static_cast<std::int64_t>(words)
+            ? plane[static_cast<std::size_t>(index)] : 0U;
+    };
+    const auto low = at(word);
+    return shift == 0U ? low : (low >> shift) | (at(word + 1) << (64U - shift));
+}
+
+} // namespace
+
+bool Interpreter::Impl::StaticKernel::read_part_in_place(const CompiledBody& body,
+    Word* registers, const KInst& inst)
+{
+    // The element (as KOp::mem_read sub 1 finds it): kernel arena words,
+    // two planes, at a known index inside the array.
+    const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
+    const auto& container = containers_[inst.x];
+    const auto& type = container.type;
+    if (container.storage != StaticKernelContainerStorage::elements
+        || container.element_planes != 2U || type.element_width != element_width
+        || inst.aux == 0U || inst.aux > body.parts.size()) {
+        return false;
+    }
+    const auto index = registers[inst.y];
+    if (!kw::known(index)) {
+        return false;
+    }
+    const auto value = kw::sign_extend(index.a, inst.width);
+    std::size_t ordinal = 0U;
+    if ((inst.flags & flag_linear) != 0U) {
+        if (value < 0 || static_cast<std::uint64_t>(value) >= container.count) {
+            return false;
+        }
+        ordinal = static_cast<std::size_t>(value);
+    } else {
+        if (value < std::min(type.index_left, type.index_right)
+            || value > std::max(type.index_left, type.index_right)) {
+            return false;
+        }
+        ordinal = fixed_offset(type, static_cast<std::int32_t>(value));
+    }
+    const auto words = container.element_words;
+    const auto* const planes = arena_.data() + container.element_offset
+        + std::size_t { container.element_stride() } * ordinal;
+    // dynamic_part_select_value of the element, in the field orientation
+    // (as emit_wide_dynamic_part_select): result bit i is element bit
+    // first + i for i in [low, high]; other bits read X (0 two-state).
+    const auto& part = body.parts[inst.aux - 1U];
+    const auto bits = inst.offset;
+    const bool increasing = (inst.imm_b & static_kernel_detail::mem_part_increasing) != 0U;
+    const bool descending = (inst.imm_b & static_kernel_detail::mem_part_descending) != 0U;
+    const bool two_state = (inst.imm_b & static_kernel_detail::mem_part_two_state) != 0U;
+    const auto base = registers[inst.z];
+    const bool known = (base.b & kw::mask(32U)) == 0U;
+    const auto edge = static_cast<std::int64_t>(bits) - 1;
+    const auto lower = std::min(part.left, part.right);
+    const auto upper = std::max(part.left, part.right);
+    const auto selected_right = kw::sign_extend(base.a, 32U)
+        + (increasing ? (descending ? 0 : edge) : (descending ? -edge : 0));
+    auto low = descending ? lower - selected_right : selected_right - upper;
+    auto high = descending ? upper - selected_right : selected_right - lower;
+    const auto first = static_cast<std::int64_t>(part.base_offset)
+        + (descending ? selected_right - part.right : part.right - selected_right);
+    low = std::max({ low, std::int64_t { 0 }, -first });
+    high = std::min({ high, edge, static_cast<std::int64_t>(element_width) - 1 - first });
+    const bool any = known && low <= high;
+    const bool wide = (inst.imm_b & static_kernel_detail::mem_part_wide_destination) != 0U;
+    const auto chunks = wide_chunks(bits);
+    for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+        const auto chunk_bits = std::min(64U, bits - 64U * chunk);
+        const auto m = kw::mask(chunk_bits);
+        const auto from = static_cast<std::int64_t>(64U * chunk);
+        std::uint64_t window = 0U;
+        if (any) {
+            const auto window_low = std::max(low - from, std::int64_t { 0 });
+            const auto window_high = std::min(high - from, static_cast<std::int64_t>(chunk_bits) - 1);
+            if (window_low <= window_high) {
+                window = kw::mask(static_cast<std::uint32_t>(window_high - window_low + 1))
+                    << window_low;
+            }
+        }
+        const auto position = first + from;
+        const auto fill = two_state ? std::uint64_t { 0 } : m;
+        const Word result {
+            ((plane_bits(planes, words, position) & window) | (fill & ~window)) & m,
+            ((plane_bits(planes + words, words, position) & window) | (fill & ~window)) & m };
+        if (!wide) {
+            registers[inst.d] = result;
+            return true;
+        }
+        registers[inst.d + chunk] = result;
+        if ((inst.imm_b & static_kernel_detail::mem_part_destination_masks) != 0U) {
+            registers[inst.d + chunks + chunk] = { };
+        }
+    }
+    return true;
+}
+
+bool Interpreter::Impl::StaticKernel::write_part_in_place(const CompiledBody& body,
+    Word* registers, const KInst& inst, const Word masks)
+{
+    const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
+    auto& container = containers_[inst.d];
+    const auto& type = container.type;
+    if (container.storage != StaticKernelContainerStorage::elements
+        || container.element_planes != 2U || type.element_width != element_width
+        || inst.aux == 0U || inst.aux > body.parts.size() || inst.width == 0U
+        || inst.width > 64U) {
+        return false;
+    }
+    const auto index = registers[inst.y];
+    if (!kw::known(index)) {
+        return false;
+    }
+    const auto value = kw::sign_extend(index.a, inst.offset);
+    std::size_t ordinal = 0U;
+    if ((inst.flags & flag_linear) != 0U) {
+        if (value < 0 || static_cast<std::uint64_t>(value) >= container.count) {
+            return false;
+        }
+        ordinal = static_cast<std::size_t>(value);
+    } else {
+        if (value < std::min(type.index_left, type.index_right)
+            || value > std::max(type.index_left, type.index_right)) {
+            return false;
+        }
+        ordinal = fixed_offset(type, static_cast<std::int32_t>(value));
+    }
+    const auto source = registers[inst.x];
+    // 'U' or weak elements are the reference's (the register keeps them, the
+    // element does not).
+    if (((masks.a | masks.b) & kw::mask(inst.width)) != 0U) {
+        return false;
+    }
+    // X or Z into a two-state element converts: the reference's write.
+    if (type.two_state && (source.b & kw::mask(inst.width)) != 0U) {
+        return false;
+    }
+    // dynamic_part_insert's field (as part_write_fields).
+    const auto& part = body.parts[inst.aux - 1U];
+    const bool descending = part.source_descending;
+    const auto edge = static_cast<std::int64_t>(part.width) - 1;
+    const auto lower = std::min(part.left, part.right);
+    const auto upper = std::max(part.left, part.right);
+    const auto base = registers[inst.z];
+    if ((base.b & kw::mask(32U)) != 0U) {
+        // An unknown base selects nothing.
+        return true;
+    }
+    const auto selected_right = kw::sign_extend(base.a, 32U)
+        + (part.increasing ? (descending ? 0 : edge) : (descending ? -edge : 0));
+    const auto from = descending ? lower - selected_right : selected_right - upper;
+    const auto to = descending ? upper - selected_right : selected_right - lower;
+    const auto first = std::max(from, std::int64_t { 0 });
+    const auto last = std::min(to, edge);
+    if (first > last) {
+        return true;
+    }
+    const auto count = static_cast<std::uint32_t>(last - first + 1);
+    const auto first_index = descending ? selected_right + first : selected_right - first;
+    const auto distance = first_index - part.right;
+    const auto offset = static_cast<std::uint64_t>(distance >= 0 ? distance : -distance)
+        + part.base_offset;
+    const bool follows = count < 2U
+        || (descending ? first_index >= part.right : first_index <= part.right);
+    const bool inside = offset <= element_width && count <= element_width - offset;
+    if (!follows || !inside || count > 64U) {
+        return false;
+    }
+    const auto m = kw::mask(count);
+    const auto words = container.element_words;
+    auto* const planes = arena_.data() + container.element_offset
+        + std::size_t { container.element_stride() } * ordinal;
+    const auto word = static_cast<std::size_t>(offset / 64U);
+    const auto shift = static_cast<std::uint32_t>(offset % 64U);
+    const auto put = [&](std::uint64_t* plane, const std::uint64_t bits) {
+        const auto field = (bits >> first) & m;
+        plane[word] = (plane[word] & ~(m << shift)) | (field << shift);
+        if (shift != 0U && shift + count > 64U && word + 1U < words) {
+            plane[word + 1U] = (plane[word + 1U] & ~(m >> (64U - shift)))
+                | (field >> (64U - shift));
+        }
+    };
+    put(planes, source.a);
+    put(planes + words, source.b);
+    return true;
 }
 
 void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,

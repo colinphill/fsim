@@ -5945,9 +5945,16 @@ private:
                 return true;
             case KOp::mem_read:
                 reads = { inst.y };
-                // An element of more than 64 bits is wide storage (sub 1):
-                // never local, its writes not listed.
-                writes = inst.sub != 1U;
+                if (inst.sub == 2U) {
+                    // An in-place part read: its base.
+                    reads.push_back(inst.z);
+                }
+                // An element of more than 64 bits is wide storage (sub 1),
+                // as is a wide part read: never local, its writes not
+                // listed.
+                writes = inst.sub == 0U
+                    || (inst.sub == 2U
+                        && (inst.imm_b & detail::mem_part_wide_destination) == 0U);
                 return true;
             case KOp::store_host:
                 reads = { inst.x };
@@ -13738,6 +13745,201 @@ private:
         builder_.SetInsertPoint(slow);
         (void)call_wide(at, zero_pair(), index, zero_pair());
         builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+    }
+
+    /// KOp::mem_read sub 2 (H5-E, elide_container_round_trips): a part of a
+    /// single-element container's element read in place, as
+    /// emit_wide_dynamic_part_select over the element in the field orientation
+    /// (result bit i is element bit first + i for i in [low, high]; other
+    /// bits read X, 0 two-state): only the words the part covers, from the
+    /// element's storage (kernel-held words, the element slot, or the packed
+    /// slot at the element's bit offset). Anything else (a memory the kernel
+    /// does not hold, a nine-valued element, an index outside the array)
+    /// deoptimizes.
+    void emit_mem_part_read(const KInst& inst, const std::uint32_t at)
+    {
+        const auto& part = body_.parts[inst.aux - 1U];
+        const auto bits = inst.offset;
+        const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
+        const bool increasing = (inst.imm_b & detail::mem_part_increasing) != 0U;
+        const bool descending = (inst.imm_b & detail::mem_part_descending) != 0U;
+        const bool two_state = (inst.imm_b & detail::mem_part_two_state) != 0U;
+        const bool wide = (inst.imm_b & detail::mem_part_wide_destination) != 0U;
+        const auto index = load_register(inst.y);
+        const auto element = memory_element(inst.x, index, inst.width,
+            (inst.flags & detail::flag_linear) != 0U);
+        const auto storage_is = [&](const std::uint32_t kind) {
+            return builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, kind));
+        };
+        auto* ok = builder_.CreateAnd(element.in_range,
+            builder_.CreateOr(storage_is(3U), builder_.CreateOr(storage_is(1U), storage_is(2U))));
+        ok = builder_.CreateAnd(ok, builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
+                                        llvm::ConstantInt::get(i32_, element_width)));
+        ok = builder_.CreateAnd(ok, builder_.CreateNot(four_planes(element.info)));
+        fail_unless(ok, at);
+        const auto location = wide_memory_location(element, detail::wide_chunks(element_width));
+        const auto signed_constant = [&](const std::int64_t value) {
+            return constant(static_cast<std::uint64_t>(value));
+        };
+        const auto smax = [&](llvm::Value* left, llvm::Value* right) {
+            return builder_.CreateSelect(builder_.CreateICmpSGT(left, right), left, right);
+        };
+        const auto smin = [&](llvm::Value* left, llvm::Value* right) {
+            return builder_.CreateSelect(builder_.CreateICmpSLT(left, right), left, right);
+        };
+        const auto base = load_register(inst.z);
+        auto* known = builder_.CreateICmpEQ(
+            builder_.CreateAnd(base.b, constant(mask_of(32U))), constant(0U));
+        const auto edge = static_cast<std::int64_t>(bits) - 1;
+        const auto lower = std::min(part.left, part.right);
+        const auto upper = std::max(part.left, part.right);
+        auto* selected_right = builder_.CreateAdd(signed_index(base),
+            signed_constant(increasing ? (descending ? 0 : edge) : (descending ? -edge : 0)));
+        llvm::Value* low = descending
+            ? builder_.CreateSub(signed_constant(lower), selected_right)
+            : builder_.CreateSub(selected_right, signed_constant(upper));
+        llvm::Value* high = descending
+            ? builder_.CreateSub(signed_constant(upper), selected_right)
+            : builder_.CreateSub(selected_right, signed_constant(lower));
+        auto* first = builder_.CreateAdd(
+            signed_constant(static_cast<std::int64_t>(part.base_offset)),
+            descending ? builder_.CreateSub(selected_right, signed_constant(part.right))
+                       : builder_.CreateSub(signed_constant(part.right), selected_right));
+        low = smax(smax(low, constant(0U)), builder_.CreateSub(constant(0U), first));
+        high = smin(smin(high, signed_constant(edge)),
+            builder_.CreateSub(signed_constant(static_cast<std::int64_t>(element_width) - 1),
+                first));
+        auto* any = builder_.CreateAnd(known, builder_.CreateICmpSLE(low, high));
+        auto* start = builder_.CreateAdd(location.bit, first);
+        // 64 bits of plane `plane` from bit `position` of the storage
+        // (signed; bits outside its words read 0).
+        const auto plane_bits = [&](const std::uint64_t plane, llvm::Value* position) {
+            auto* word = builder_.CreateAShr(position, constant(6U));
+            auto* shift = builder_.CreateAnd(position, constant(63U));
+            auto* plane_first = builder_.CreateAdd(location.arena_offset,
+                builder_.CreateMul(location.words, constant(plane)));
+            const auto load = [&](llvm::Value* index_of_word) {
+                auto* inside = builder_.CreateAnd(
+                    builder_.CreateICmpSGE(index_of_word, constant(0U)),
+                    builder_.CreateICmpSLT(index_of_word, location.words));
+                auto* loaded = builder_.CreateLoad(i64_, builder_.CreateInBoundsGEP(i64_, arena_,
+                    builder_.CreateAdd(plane_first,
+                        builder_.CreateSelect(inside, index_of_word, constant(0U)))));
+                return builder_.CreateSelect(inside, loaded, constant(0U));
+            };
+            auto* low_word = load(word);
+            auto* high_word = load(builder_.CreateAdd(word, constant(1U)));
+            auto* spill = builder_.CreateSelect(builder_.CreateICmpEQ(shift, constant(0U)),
+                constant(0U),
+                builder_.CreateShl(high_word, builder_.CreateSub(constant(64U), shift)));
+            return builder_.CreateOr(builder_.CreateLShr(low_word, shift), spill);
+        };
+        const auto chunks = detail::wide_chunks(bits);
+        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+            const auto chunk_bits = std::min(64U, bits - 64U * chunk);
+            auto* m = constant(mask_of(chunk_bits));
+            auto* from = constant(64U * chunk);
+            auto* window_low = smax(builder_.CreateSub(low, from), constant(0U));
+            auto* window_high = smin(builder_.CreateSub(high, from),
+                constant(chunk_bits - 1U));
+            auto* has = builder_.CreateAnd(any, builder_.CreateICmpSLE(window_low, window_high));
+            auto* count = builder_.CreateSelect(has,
+                builder_.CreateAdd(builder_.CreateSub(window_high, window_low), constant(1U)),
+                constant(1U));
+            auto* window = builder_.CreateSelect(has,
+                builder_.CreateShl(
+                    builder_.CreateLShr(constant(mask_of(64U)),
+                        builder_.CreateSub(constant(64U), count)),
+                    builder_.CreateSelect(has, window_low, constant(0U))),
+                constant(0U));
+            auto* position = builder_.CreateAdd(start, from);
+            auto* fill = two_state ? constant(0U) : m;
+            auto* background = builder_.CreateAnd(fill, builder_.CreateNot(window));
+            const Pair result {
+                builder_.CreateAnd(builder_.CreateOr(
+                                       builder_.CreateAnd(plane_bits(0U, position), window),
+                                       background),
+                    m),
+                builder_.CreateAnd(builder_.CreateOr(
+                                       builder_.CreateAnd(plane_bits(1U, position), window),
+                                       background),
+                    m) };
+            if (!wide) {
+                store_register(inst.d, result);
+                break;
+            }
+            builder_.CreateStore(result.a, dynamic_chunk_address(inst.d, constant(chunk), 0U));
+            builder_.CreateStore(result.b, dynamic_chunk_address(inst.d, constant(chunk), 1U));
+            if ((inst.imm_b & detail::mem_part_destination_masks) != 0U) {
+                const auto masks = inst.d + static_cast<std::uint32_t>(chunks);
+                builder_.CreateStore(constant(0U), dynamic_chunk_address(masks, constant(chunk), 0U));
+                builder_.CreateStore(constant(0U), dynamic_chunk_address(masks, constant(chunk), 1U));
+            }
+        }
+        last_unknown_ = constant(0U);
+        last_weak_ = nullptr;
+    }
+
+    /// KOp::mem_write sub 2 (H5-E): the narrow x put at a part of a
+    /// single-element container's element in place, as dynamic_part_insert
+    /// (part_write_fields; nothing selected writes nothing): kernel-held
+    /// words directly, an element or packed slot that stores in place with
+    /// the change detection of a native slot store. Anything else (a memory
+    /// the kernel does not hold or does not store in place, X or Z into a
+    /// two-state element, a nine-valued element, a field outside the
+    /// element) deoptimizes.
+    void emit_mem_part_write(const KInst& inst, const std::uint32_t at)
+    {
+        const auto& part = body_.parts[inst.aux - 1U];
+        const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
+        const auto value = load_register(inst.x);
+        const auto index = load_register(inst.y);
+        const auto base = load_register(inst.z);
+        const auto element = memory_element(inst.d, index, inst.offset,
+            (inst.flags & detail::flag_linear) != 0U);
+        auto* flags = builder_.CreateZExt(info_field(element.info, i32_, 60U), i64_);
+        auto* two_state = nonzero(builder_.CreateAnd(flags, constant(1U)));
+        auto* held = builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 3U));
+        auto* slot = builder_.CreateAnd(
+            builder_.CreateOr(
+                builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 1U)),
+                builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 2U))),
+            nonzero(builder_.CreateAnd(flags, constant(4U))));
+        const auto fields = part_write_fields(part, base, element_width);
+        auto* ok = builder_.CreateAnd(element.in_range, builder_.CreateOr(held, slot));
+        ok = builder_.CreateAnd(ok, builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
+                                        llvm::ConstantInt::get(i32_, element_width)));
+        ok = builder_.CreateAnd(ok, builder_.CreateNot(four_planes(element.info)));
+        ok = builder_.CreateAnd(ok, builder_.CreateNot(builder_.CreateAnd(two_state,
+                                        nonzero(builder_.CreateAnd(value.b,
+                                            constant(mask_of(inst.width)))))));
+        ok = builder_.CreateAnd(ok, builder_.CreateOr(builder_.CreateNot(fields.write),
+                                        builder_.CreateAnd(fields.follows, fields.inside)));
+        if ((inst.imm_b & 1U) != 0U) {
+            // The register keeps 'U' and weak elements, the element does
+            // not: a source with them is the reference's.
+            auto* masks = unknown_of(inst.x);
+            if (weak_mode()) {
+                masks = builder_.CreateOr(masks, weak_of(inst.x));
+            }
+            ok = builder_.CreateAnd(ok, builder_.CreateNot(nonzero(builder_.CreateAnd(masks,
+                                            constant(mask_of(inst.width))))));
+        }
+        fail_unless(ok, at);
+        auto* store = llvm::BasicBlock::Create(context_, "mem_part_in_place", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "mem_part_written", &function_);
+        builder_.CreateCondBr(fields.write, store, done);
+        builder_.SetInsertPoint(store);
+        const auto location = wide_memory_location(element, detail::wide_chunks(element_width));
+        const Pair placed {
+            builder_.CreateAnd(builder_.CreateLShr(value.a, fields.first_bit), fields.bits),
+            builder_.CreateAnd(builder_.CreateLShr(value.b, fields.first_bit), fields.bits) };
+        // A kernel-held element announces no change (as the whole-element
+        // store).
+        auto* silent = builder_.CreateOr(held, nonzero(builder_.CreateAnd(flags, constant(8U))));
+        emit_store_field(fields.bits, fields.count, location.arena_offset, location.words,
+            builder_.CreateAdd(location.bit, fields.offset), location.slot, silent, placed, done);
         builder_.SetInsertPoint(done);
     }
 
@@ -21942,6 +22144,10 @@ private:
             insert_weak_ = weak_insert(inst, at);
             break;
         case KOp::mem_read:
+            if (inst.sub == 2U) {
+                emit_mem_part_read(inst, at);
+                break;
+            }
             if (inst.sub == 1U) {
                 emit_wide_mem_read(inst, at);
                 break;
@@ -22025,6 +22231,10 @@ private:
             emit_store_slot_part(inst, at);
             break;
         case KOp::mem_write:
+            if (inst.sub == 2U) {
+                emit_mem_part_write(inst, at);
+                break;
+            }
             if (inst.sub == 1U) {
                 emit_wide_mem_write(inst, at);
                 break;

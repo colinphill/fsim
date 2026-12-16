@@ -3391,7 +3391,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   << " program_calls_kernel="
                   << direct + profile_program_calls_ + profile_program_calls_bytecode_
                   << " tuple_members=" << tuple_members_
-                  << " elided_round_trips=" << elided_round_trips_ << '\n';
+                  << " elided_round_trips=" << elided_round_trips_
+                  << " in_place_parts=" << in_place_parts_ << '\n';
         {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> wide(
                 profile_wide_ops_.begin(), profile_wide_ops_.end());

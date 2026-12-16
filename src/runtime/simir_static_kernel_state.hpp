@@ -3476,6 +3476,14 @@ private:
         Word* registers, const static_kernel_detail::KInst& inst,
         std::uint32_t at, std::uint32_t member_index, std::uint32_t body_begin,
         Word y, Word y_masks, Word z, std::uint32_t resolved);
+    /// KOp::mem_read sub 2 and mem_write sub 2 (inst's container resolved):
+    /// a part of a kernel arena element read or written in place; false
+    /// where the reference evaluator must run the original operation (a
+    /// deopt).
+    [[nodiscard]] bool read_part_in_place(const static_kernel_detail::CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst);
+    [[nodiscard]] bool write_part_in_place(const static_kernel_detail::CompiledBody& body,
+        Word* registers, const static_kernel_detail::KInst& inst, Word masks);
     /// fsim_sk_wide_<op>: a wide-register instruction, or a selection from a
     /// wide register (sub 3), with the caller's register file.
     template <static_kernel_detail::KOp Op>
@@ -3635,6 +3643,14 @@ private:
     std::vector<std::uint8_t> touched_state_;
     std::vector<std::optional<std::vector<std::uint32_t>>> touched_containers_;
     std::size_t elided_round_trips_ { };
+    /// Instructions the in-place element parts changed (H5-E,
+    /// elide_container_round_trips): loads gone, part selects and inserts
+    /// on the element.
+    std::size_t in_place_parts_ { };
+    /// The callee registers the out copies of the invocations of program
+    /// `id` read after it returns (results, out and inout formals), sorted.
+    [[nodiscard]] const std::vector<RegisterId>& program_out_registers(SubprogramId id);
+    std::vector<std::vector<RegisterId>> program_out_registers_;
     /// Marked write-backs run (FSIM_STATIC_KERNEL_TEST_DEOPT).
     std::uint64_t test_deopt_seen_ { };
     /// Members compile in parallel (compile_members): the touched sets and

@@ -7160,6 +7160,17 @@ if(TARGET fsim)
     set_tests_properties(fsim.compliance.bf_protected_array_kept.forced_deopt_cached PROPERTIES
       LABELS "application;compliance"
       TIMEOUT 300)
+    # A private array of records read and written a field at a time in
+    # place: generated code, then forced deopts (RunInPlacePartsCase.cmake).
+    add_test(
+      NAME fsim.compliance.bf_protected_record_array_in_place.in_place
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_protected_record_array_in_place.vhd"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunInPlacePartsCase.cmake")
+    set_tests_properties(fsim.compliance.bf_protected_record_array_in_place.in_place PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300)
   endif()
 endif()
 
@@ -7195,6 +7206,23 @@ if(TARGET fsim)
     set_tests_properties(fsim.stop-resume.${stop_resume_engine} PROPERTIES
       LABELS "application;vhdl;positive"
       TIMEOUT 300)
+    # A STOP between two field writes a protected method makes to its
+    # private array of records in place (generated code from the first
+    # activation).
+    add_test(
+      NAME fsim.stop-resume.in_place.${stop_resume_engine}
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/stop_resume/bf_stop_in_place.vhd"
+        "-DFSIM_ENGINE=${stop_resume_engine}"
+        "-DFSIM_TOP=bf_stop_in_place"
+        "-DFSIM_RUNS=2"
+        "-DFSIM_EXPECTED=: PASS"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunStopResumeCase.cmake")
+    set_tests_properties(fsim.stop-resume.in_place.${stop_resume_engine} PROPERTIES
+      LABELS "application;vhdl;positive"
+      TIMEOUT 300
+      ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
   endforeach()
 endif()
 
