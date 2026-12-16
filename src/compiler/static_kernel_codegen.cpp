@@ -8398,6 +8398,15 @@ private:
     static constexpr std::uint64_t dyn_threshold = 104U;
     static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, threshold)
         == dyn_threshold);
+    static constexpr std::uint64_t dyn_left = 112U;
+    static_assert(offsetof(runtime::simir::StaticKernelDynamicContainer, left) == dyn_left);
+    /// StaticKernelDynamicContainer::flags: an associative array
+    /// (dynamic_associative_flag), and with it the flags of layouts that
+    /// keep no front gap (front_gapped: sparse, dense, text, text keys,
+    /// aggregate, shaped).
+    static constexpr std::uint32_t dyn_associative_flag = 4U;
+    static constexpr std::uint32_t dyn_gap_flags = dyn_associative_flag | 32U | 64U | 256U
+        | 512U | 1024U | runtime::simir::dynamic_shaped_flag;
     /// StaticKernelDynamicContainer::flags: a sparse array's dense image
     /// (dynamic_dense_flag).
     static constexpr std::uint64_t dyn_dense_flag = 64U;
@@ -10578,8 +10587,58 @@ private:
             auto* position = dyn_lower_key(header, key);
             auto* present = dyn_key_present(header, position, key);
             auto* removing = dyn_when(present);
-            auto* last = builder_.CreateSub(dyn_load(header, dyn_size), constant(1U));
+            auto* size = dyn_load(header, dyn_size);
+            auto* last = builder_.CreateSub(size, constant(1U));
             auto* after = builder_.CreateSub(last, position);
+            // As erase_key_slot: fewer slots before the key than after it
+            // in a gapped array (an integral-keyed associative array of
+            // plain elements, at least 16 held) move up one slot and the
+            // first leaves by advancing keys and data (a FIFO's oldest
+            // costs no shift of the rest). Without room in the allocation
+            // past them the runtime moves or reallocates (slow path).
+            auto* flags = builder_.CreateLoad(i32_, dyn_address(header, dyn_flags));
+            auto* gapped = builder_.CreateICmpEQ(
+                builder_.CreateAnd(flags, llvm::ConstantInt::get(i32_, dyn_gap_flags)),
+                llvm::ConstantInt::get(i32_, dyn_associative_flag));
+            auto* capacity = dyn_load(header, dyn_capacity);
+            auto* front = builder_.CreateAnd(
+                builder_.CreateAnd(builder_.CreateICmpULT(position, after), gapped),
+                builder_.CreateAnd(builder_.CreateICmpUGE(size, constant(16U)),
+                    builder_.CreateICmpNE(capacity, constant(0U))));
+            auto* front_block = llvm::BasicBlock::Create(context_, "dyn_erase_front", &function_);
+            auto* back_block = llvm::BasicBlock::Create(context_, "dyn_erase_back", &function_);
+            auto* erased = llvm::BasicBlock::Create(context_, "dyn_erased", &function_);
+            builder_.CreateCondBr(front, front_block, back_block);
+            builder_.SetInsertPoint(front_block);
+            auto* gap = dyn_load(header, dyn_left);
+            auto* room = builder_.CreateICmpULE(
+                builder_.CreateAdd(builder_.CreateAdd(gap, capacity), constant(1U)),
+                dyn_load(header, dyn_threshold));
+            auto* advance_block = llvm::BasicBlock::Create(context_, "dyn_erase_advance",
+                &function_);
+            auto* full_block = llvm::BasicBlock::Create(context_, "dyn_erase_full", &function_);
+            builder_.CreateCondBr(room, advance_block, full_block);
+            builder_.SetInsertPoint(advance_block);
+            auto* keys = builder_.CreateLoad(ptr_, dyn_address(header, dyn_keys));
+            auto* elements = data();
+            auto* keys_after = builder_.CreateConstInBoundsGEP1_64(i64_, keys, 1U);
+            auto* elements_after = builder_.CreateConstInBoundsGEP1_64(i64_, elements, stride);
+            builder_.CreateMemMove(keys_after, align, keys, align,
+                builder_.CreateMul(position, constant(sizeof(std::uint64_t))));
+            builder_.CreateMemMove(elements_after, align, elements, align,
+                builder_.CreateMul(position, bytes));
+            builder_.CreateStore(keys_after, dyn_address(header, dyn_keys));
+            builder_.CreateStore(elements_after, dyn_address(header, dyn_data));
+            dyn_store(header, dyn_left, builder_.CreateAdd(gap, constant(1U)));
+            dyn_store(header, dyn_size, last);
+            builder_.CreateBr(erased);
+            builder_.SetInsertPoint(full_block);
+            auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+                { ptr_, ptr_, i64_ }, false);
+            builder_.CreateCall(type, helper_symbol("fsim_sk_dyn_erase", type),
+                { frame_, header, position });
+            builder_.CreateBr(erased);
+            builder_.SetInsertPoint(back_block);
             auto* next = builder_.CreateAdd(position, constant(1U));
             builder_.CreateMemMove(dyn_key_address(header, position), align,
                 dyn_key_address(header, next), align,
@@ -10587,6 +10646,8 @@ private:
             builder_.CreateMemMove(image(position), align, image(next), align,
                 builder_.CreateMul(after, bytes));
             dyn_store(header, dyn_size, last);
+            builder_.CreateBr(erased);
+            builder_.SetInsertPoint(erased);
             dyn_end(removing);
             break;
         }

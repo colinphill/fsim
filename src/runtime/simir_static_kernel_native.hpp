@@ -934,6 +934,12 @@ struct StaticKernelNativeHelpers {
     /// (StaticKernel::native_report), statuses as for file_ops.
     void (*report)(StaticKernelNativeFrame*, kernel_word::Word* registers,
         std::uint32_t at) { };
+    /// `fsim_sk_dyn_erase`: a wide associative array's delete of key slot
+    /// `at` whose front gap has no room left (a new allocation or one move
+    /// back to its start: once per `capacity` deletes); generated code
+    /// reloads the header after it.
+    void (*dyn_erase)(StaticKernelNativeFrame*, StaticKernelDynamicContainer* container,
+        std::uint64_t at) { };
 };
 // `evaluate` writes three words: the result pair and, for 'U'-aware
 // instructions, the result's 'U' mask.

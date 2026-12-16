@@ -695,6 +695,11 @@ void erase_key_slot(StaticKernelDynamicContainer& container, const std::uint64_t
 
 } // namespace
 
+void erase_dynamic_key(StaticKernelDynamicContainer& container, const std::uint64_t at) noexcept
+{
+    erase_key_slot(container, at);
+}
+
 namespace {
 
 // A structure member the kernel holds as one leaf: a packed or scalar value

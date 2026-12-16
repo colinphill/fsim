@@ -196,6 +196,11 @@ inline void set_dynamic_element(StaticKernelDynamicContainer& container,
     container.data[2U * slot + 1U] = value.b;
 }
 
+/// An associative array with integral keys loses key `at` (< size), as the
+/// reference's delete: the shorter side of a gapped array moves (generated
+/// code's slow path when the gap has no room left, fsim_sk_dyn_erase).
+void erase_dynamic_key(StaticKernelDynamicContainer& container, std::uint64_t at) noexcept;
+
 /// The start of a container's element and key allocations (an associative
 /// array may start its keys and elements past them: erase_key_slot).
 [[nodiscard]] std::uint64_t* dynamic_data_base(const StaticKernelDynamicContainer& container) noexcept;

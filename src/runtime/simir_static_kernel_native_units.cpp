@@ -1450,6 +1450,14 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_grow(
     }
 }
 
+void Interpreter::Impl::StaticKernel::native_dyn_erase(
+    StaticKernelNativeFrame* frame, StaticKernelDynamicContainer* container,
+    const std::uint64_t at)
+{
+    static_cast<StaticKernel*>(frame->kernel)->note_native_helper(NativeHelper::allocation);
+    static_kernel_detail::erase_dynamic_key(*container, at);
+}
+
 void Interpreter::Impl::StaticKernel::native_dyn_warn(
     StaticKernelNativeFrame* frame, const std::uint32_t /*at*/,
     const std::uint32_t reason)
@@ -4885,6 +4893,7 @@ void enumerate_static_kernel_imports(const StaticKernelNativeHelpers& helpers,
         add("fsim_sk_sva_verify_outcome", helpers.sva_verify_outcome);
         add("fsim_sk_sva_report_grow", helpers.sva_report_grow);
         add("fsim_sk_dyn_grow", helpers.dyn_grow);
+        add("fsim_sk_dyn_erase", helpers.dyn_erase);
         add("fsim_sk_dyn_reshape", helpers.dyn_reshape);
         add("fsim_sk_dyn_warn", helpers.dyn_warn);
         add("fsim_sk_str_reserve", helpers.str_reserve);

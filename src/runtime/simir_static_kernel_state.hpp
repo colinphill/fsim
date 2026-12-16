@@ -3097,6 +3097,10 @@ private:
     static std::uint32_t native_dyn_grow(StaticKernelNativeFrame* frame,
         std::uint32_t at, StaticKernelDynamicContainer* container,
         std::uint64_t needed);
+    /// fsim_sk_dyn_erase: a wide associative delete whose front gap has
+    /// no room left (erase_dynamic_key).
+    static void native_dyn_erase(StaticKernelNativeFrame* frame,
+        StaticKernelDynamicContainer* container, std::uint64_t at);
     /// fsim_sk_dyn_warn: the warning of a completed KOp::dyn
     /// (`reason` - dyn_fail_first is a DynFailure that dyn_warning holds).
     static void native_dyn_warn(StaticKernelNativeFrame* frame, std::uint32_t at,

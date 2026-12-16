@@ -7175,8 +7175,21 @@ if(TARGET fsim)
       TIMEOUT 300
       ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
     # Deletes in the middle of an associative array of wide elements by the
-    # bytecode tier (generated code deletes inline), which moves the shorter
-    # side of the elements (erase_key_slot).
+    # bytecode tier and by generated code (inline: the same shorter side
+    # moves, the runtime only when the front gap has no room), which move
+    # the shorter side of the elements (erase_key_slot).
+    add_test(
+      NAME fsim.compliance.bf_sv_associative_middle_erase.native
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_sv_associative_middle_erase.sv"
+        "-DFSIM_ENGINE=v4"
+        "-DFSIM_ENGINES=v4"
+        -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
+    set_tests_properties(fsim.compliance.bf_sv_associative_middle_erase.native PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300
+      ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
     add_test(
       NAME fsim.compliance.bf_sv_associative_middle_erase.bytecode
       COMMAND "${CMAKE_COMMAND}"

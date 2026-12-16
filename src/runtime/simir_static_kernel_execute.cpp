@@ -4951,6 +4951,7 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;
     helpers.dyn_grow = &StaticKernel::native_dyn_grow;
+    helpers.dyn_erase = &StaticKernel::native_dyn_erase;
     helpers.dyn_warn = &StaticKernel::native_dyn_warn;
     helpers.dyn_reshape = &StaticKernel::native_dyn_reshape;
     helpers.str_nba = &StaticKernel::native_str_nba;
