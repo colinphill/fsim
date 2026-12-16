@@ -983,6 +983,20 @@ std::optional<VhdlInstantiationResult> instantiate_vhdl_package(
     for (const auto& [formal, alias_id] : formal_aliases) {
         listed.push_back(DeclarationId::from_index(alias_id));
     }
+    // The design-wide tables grow by a quarter at a time, not by doubling:
+    // an instance appends to vectors holding every record of the design and
+    // its environment (6,700 declarations of 992 B for UVVM's), and doubling
+    // left old and new storage alive at once, the compile's peak (massif:
+    // 17.7 MB of a VIP compile's 58 MB), then the doubled capacity unused.
+    const auto reserve_for = [](auto& table, const std::size_t added) {
+        if (table.capacity() - table.size() < added) {
+            table.reserve(std::max(table.size() + added, table.size() + table.size() / 4U));
+        }
+    };
+    reserve_for(output.mutable_declarations(), new_declarations.size());
+    reserve_for(output.mutable_types(), new_types.size());
+    reserve_for(output.mutable_expressions(), new_expressions.size());
+    reserve_for(output.mutable_statements(), new_statements.size());
     for (auto& declaration : new_declarations) {
         result.declarations.push_back(declaration.id);
         output.mutable_declarations().push_back(std::move(declaration));
