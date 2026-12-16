@@ -362,6 +362,19 @@ void Interpreter::Impl::StaticKernel::execute_body(
         }
         switch (inst.op) {
         case KOp::nop:
+            if (inst.aux == static_kernel_detail::test_deopt_marker) [[unlikely]] {
+                // FSIM_STATIC_KERNEL_TEST_DEOPT=N (elide_container_round_trips):
+                // at the N-th marked write-back run, the reference evaluator
+                // runs it instead.
+                static const std::uint64_t target = [] {
+                    const char* text = std::getenv("FSIM_STATIC_KERNEL_TEST_DEOPT");
+                    return text != nullptr ? std::strtoull(text, nullptr, 10) : 0U;
+                }();
+                if (++test_deopt_seen_ == target) {
+                    throw KernelDeopt { at, false };
+                }
+            }
+            break;
         case KOp::mem_bind:
             break;
         case KOp::mark:

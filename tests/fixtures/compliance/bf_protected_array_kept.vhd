@@ -51,6 +51,9 @@ begin
     for k in 0 to 7 loop
       s.set(k, 10 * k + 3);
     end loop;
+    -- (A second activation: its first write-back of arr follows the writes
+    -- above.)
+    wait for 1 ns;
     for k in 0 to 7 loop
       if k mod 2 = 0 then
         u := (others => 'U');

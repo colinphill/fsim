@@ -1904,6 +1904,7 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         }
     }
     std::size_t elided = 0U;
+    std::vector<std::uint32_t> elided_writes;
     for (std::uint32_t at = 0U; at < size; ++at) {
         if (!in[at]) {
             continue;
@@ -1911,6 +1912,9 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         bool redundant = false;
         (void)transfer(at, *in[at], redundant);
         if (redundant) {
+            if (body.code[at].op == KOp::mem_write) {
+                elided_writes.push_back(at);
+            }
             body.code[at].op = KOp::nop;
             ++elided;
         }
@@ -1954,6 +1958,16 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                 body.code[at].op = KOp::nop;
                 ++elided;
             }
+        }
+    }
+    // FSIM_STATIC_KERNEL_TEST_DEOPT (a test hook): where loads were
+    // elided, each elided write-back deoptimizes the bytecode tier, so the
+    // reference evaluator runs it on the registers the hand-over refreshed
+    // (sync_behavioral_registers, handle_deopt).
+    static const bool test_deopt = std::getenv("FSIM_STATIC_KERNEL_TEST_DEOPT") != nullptr;
+    if (test_deopt && !body.elided_loads.empty()) {
+        for (const auto at : elided_writes) {
+            body.code[at].aux = static_kernel_detail::test_deopt_marker;
         }
     }
     elided_round_trips_ += elided;

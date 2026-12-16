@@ -3611,6 +3611,8 @@ private:
     std::vector<std::uint8_t> touched_state_;
     std::vector<std::optional<std::vector<std::uint32_t>>> touched_containers_;
     std::size_t elided_round_trips_ { };
+    /// Marked write-backs run (FSIM_STATIC_KERNEL_TEST_DEOPT).
+    std::uint64_t test_deopt_seen_ { };
     /// Members compile in parallel (compile_members): the touched sets and
     /// the count are shared.
     std::mutex round_trip_mutex_;

@@ -1897,6 +1897,10 @@ constexpr std::uint8_t u_check = 1U;
 constexpr std::uint8_t u_clear = 2U;
 constexpr std::uint8_t u_aware = 4U;
 
+/// KInst::aux of a KOp::nop the bytecode tier deoptimizes at (a test hook:
+/// FSIM_STATIC_KERNEL_TEST_DEOPT, elide_container_round_trips).
+inline constexpr std::uint32_t test_deopt_marker = 0x7E57DE0FU;
+
 /// Thrown by slow paths when compiled execution cannot continue (an error
 /// the reference evaluator reports, a 'U' in an
 /// operand of an operation that does not carry it); `resume` is the SimIR

@@ -7132,6 +7132,25 @@ if(TARGET fsim)
         TIMEOUT 300)
     endforeach()
   endforeach()
+  # The bytecode tier deoptimizes at the 12th write-back the kernel elided
+  # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
+  # fixture's second activation, after arr and cnt changed): the reference
+  # evaluator runs it on the registers the hand-over refreshed from their
+  # containers (elide_container_round_trips, sync_behavioral_registers).
+  if(FSIM_WITH_LLVM)
+    add_test(
+      NAME fsim.compliance.bf_protected_array_kept.forced_deopt
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_protected_array_kept.vhd"
+        "-DFSIM_ENGINE=v4"
+        "-DFSIM_ENGINES=v4"
+        -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
+    set_tests_properties(fsim.compliance.bf_protected_array_kept.forced_deopt PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300
+      ENVIRONMENT "FSIM_STATIC_KERNEL_TEST_DEOPT=12;FSIM_STATIC_KERNEL_LAZY_RUNS=1000000")
+  endif()
 endif()
 
 # The compiler-phase trace channels (docs/trace-channels.md) on one VHDL
