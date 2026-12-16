@@ -1492,6 +1492,10 @@ public:
         grouped(body.u_operands);
         put(body.call_stack_base);
         grouped(body.resume_entries);
+        list(body.elided_loads, [&](const std::pair<std::uint32_t, std::uint32_t>& load) {
+            put(load.first);
+            put(load.second);
+        });
         put(body.frame_stack_base);
         list(body.frame_saves, [&](const CompiledBody::FrameSave& save) {
             put(save.identity);
@@ -1912,7 +1916,11 @@ public:
             && grouped(body.container_publishes)
             && grouped(body.u_operand_begin)
             && grouped(body.u_operands) && get(body.call_stack_base)
-            && grouped(body.resume_entries) && get(body.frame_stack_base)
+            && grouped(body.resume_entries)
+            && list(body.elided_loads, [&](std::pair<std::uint32_t, std::uint32_t>& load) {
+                   return get(load.first) && get(load.second);
+               })
+            && get(body.frame_stack_base)
             && list(body.frame_saves, [&](CompiledBody::FrameSave& save) {
                    return get(save.identity) && get(save.item_begin)
                        && get(save.item_end) && get(save.pairs)

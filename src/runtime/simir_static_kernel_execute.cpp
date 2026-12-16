@@ -1159,7 +1159,7 @@ void Interpreter::Impl::StaticKernel::handle_deopt(const std::uint32_t member_in
             width, kind, weak);
     }
     for (const auto& [reg, container] : body.elided_loads) {
-        if (reg < member.registers.size() && container < containers_.size()) {
+        if (reg != deopt.keep && reg < member.registers.size() && container < containers_.size()) {
             member.registers[reg] = container_element(containers_[container], 0U);
         }
     }

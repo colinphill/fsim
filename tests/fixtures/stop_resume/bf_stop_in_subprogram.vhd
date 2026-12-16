@@ -2,8 +2,10 @@
 -- STOP inside nested subprograms (IEEE 1076-2008 16.5): the invoking
 -- process pauses with them and, when the run continues, goes on after the
 -- STOP with every value of the calls in progress; another process calls the
--- same subprograms meanwhile.
+-- same subprograms meanwhile. A procedure that STOPs right after building
+-- a TextIO LINE (its process's LINE heap) is called twice.
 use std.env.all;
+use std.textio.all;
 
 package bf_stop_in_subprogram_pkg is
   type store is protected
@@ -13,6 +15,7 @@ package bf_stop_in_subprogram_pkg is
   shared variable s : store;
   procedure inner(n : integer; acc : inout integer);
   procedure outer(n : integer; acc : inout integer);
+  procedure note_and_stop(msg : string);
 end package;
 
 package body bf_stop_in_subprogram_pkg is
@@ -47,6 +50,16 @@ package body bf_stop_in_subprogram_pkg is
     inner(n + 1, acc);
     acc := acc + before;
   end procedure;
+
+  procedure note_and_stop(msg : string) is
+    variable text : line;
+  begin
+    write(text, string'("note "));
+    write(text, msg);
+    report text.all;
+    deallocate(text);
+    stop;
+  end procedure;
 end package body;
 
 use work.bf_stop_in_subprogram_pkg.all;
@@ -69,6 +82,8 @@ begin
     report "first acc=" & integer'image(acc) & " total=" & integer'image(s.total);
     assert acc = 909 report "wrong acc" severity failure;
     assert s.total = 18405 report "wrong total" severity failure;
+    note_and_stop("one");
+    note_and_stop("two");
     report "PASS";
     wait;
   end process;

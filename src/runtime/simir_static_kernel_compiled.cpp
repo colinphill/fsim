@@ -81,7 +81,7 @@ namespace {
 namespace {
 
 // v19 (12-13): container ids kept by failed members (Q-C4-4).
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v19" };
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v20" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.
@@ -1935,7 +1935,11 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                     read[reg] = 1U;
                 }
             }
-            if (operation_indexed(inst) && inst.x < operations.size()) {
+            // (A suspension's boundary reads its operation's registers too:
+            // a wait's delay, a suspending program's actuals, a STOP's
+            // status; behavioral_boundary_op, invoke_boundary.)
+            if ((operation_indexed(inst) || inst.op == KOp::suspend)
+                && inst.x < operations.size()) {
                 complete_reads.clear();
                 std::optional<RegisterId> one;
                 complete_operation_registers(operations[inst.x], complete_reads, one);

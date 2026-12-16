@@ -5278,6 +5278,30 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     }
 }
 
+void Interpreter::Impl::StaticKernel::capture_lent_activation(Member& member,
+    SubprogramActivationState& state)
+{
+    // A register that is a design object (an alias) stays that object.
+    std::vector<ContainerRegisterId> lent;
+    if (member.compiled && !member.container_registers.empty()) {
+        if (member.dynamic_containers.size() < member.container_registers.size()) {
+            member.dynamic_containers.resize(member.container_registers.size());
+        }
+        for (auto& [id, value] : native_container_values(member)) {
+            if (id < member.dynamic_containers.size() && !member.dynamic_containers[id]
+                && !member.object_alias(id)) {
+                member.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
+                lent.push_back(id);
+            }
+        }
+    }
+    capture_activation(member, state);
+    // (The member keeps its headers: nothing stays lent.)
+    for (const auto id : lent) {
+        member.dynamic_containers[id].reset();
+    }
+}
+
 bool Interpreter::Impl::StaticKernel::stop_parked(const std::uint32_t thread) const
 {
     // (A thread parks only at a wait or a STOP; a program that waits is a
@@ -5293,19 +5317,8 @@ void Interpreter::Impl::StaticKernel::park_stopped_activation(const std::uint32_
     const std::uint32_t caller_thread)
 {
     auto& callee = members_[callee_index];
-    // Its containers the kernel holds become the parked state's values (an
-    // activation running meanwhile reuses the member's); a register that is
-    // a design object (an alias) stays that object.
-    if (callee.compiled && !callee.container_registers.empty()) {
-        if (callee.dynamic_containers.size() < callee.container_registers.size()) {
-            callee.dynamic_containers.resize(callee.container_registers.size());
-        }
-        for (auto& [id, value] : native_container_values(callee)) {
-            if (id < callee.dynamic_containers.size() && !callee.dynamic_containers[id]
-                && !callee.object_alias(id)) {
-                callee.dynamic_containers[id] = std::make_shared<ContainerValue>(std::move(value));
-            }
-        }
+    if (caller_thread == no_slot && scratch().pending_await != no_slot) {
+        throw std::logic_error { "static kernel: two STOP-parked activations await one thread" };
     }
     std::uint32_t id = 0U;
     if (!free_parked_activations_.empty()) {
@@ -5320,7 +5333,11 @@ void Interpreter::Impl::StaticKernel::park_stopped_activation(const std::uint32_
     if (profile_) {
         ++profile_counts_["activations parked at a STOP in a direct activation"];
     }
-    capture_activation(callee, record.state);
+    // Its containers the kernel holds become the parked state's values (an
+    // activation running meanwhile reuses the member's headers); they go
+    // back into the headers when it resumes (resume_parked_activation).
+    capture_lent_activation(callee, record.state);
+    record.lent = true;
     record.process = callee.process;
     record.callee_member = callee_index;
     record.caller_member = caller_index;
@@ -6334,7 +6351,13 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     std::optional<SubprogramActivationState> outer;
     if (callee.subprogram_active) {
         outer.emplace();
-        capture_activation(callee, *outer);
+        if (record.lent) {
+            // (Its kernel-held containers too: the resumed one's go into
+            // the headers.)
+            capture_lent_activation(callee, *outer);
+        } else {
+            capture_activation(callee, *outer);
+        }
     }
     const auto outer_process = callee.process;
     const bool outer_active = callee.subprogram_active;
@@ -6355,6 +6378,11 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
         ? &impl_.processes.random_state(members_[threads_[waiting].member].process)
         : outer_random;
     load_activation(callee, record.state);
+    if (record.lent) {
+        // The parked activation's container values back into the headers
+        // its code reads (park_stopped_activation).
+        commit_dynamic_containers(record.callee_member);
+    }
     callee.process = record.process;
     callee.subprogram_active = true;
     ++subprogram_depth_;
@@ -6382,6 +6410,9 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
         live_activations_ = std::move(interrupted);
         if (outer) {
             load_activation(callee, *outer);
+            if (record.lent) {
+                commit_dynamic_containers(record.callee_member);
+            }
         }
         callee.process = outer_process;
         callee.subprogram_active = outer_active;
@@ -6397,7 +6428,11 @@ void Interpreter::Impl::StaticKernel::resume_parked_activation(
     const bool returned = subprogram_returned_;
     if (threads_[thread].alive && threads_[thread].member == record.callee_member) {
         // Suspended again.
-        capture_activation(callee, record.state);
+        if (record.lent) {
+            capture_lent_activation(callee, record.state);
+        } else {
+            capture_activation(callee, record.state);
+        }
         threads_[thread].parked_activation = id;
         restore();
         return;
@@ -11278,6 +11313,11 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         }
         member.generic_mode = true;
         deopt_resume_ = deopt.executed ? deopt.resume + 1U : deopt.resume;
+        if (scratch().pending_await != no_slot) {
+            // (Only a direct activation's deoptimization takes it:
+            // run_program_direct.)
+            throw std::logic_error { "static kernel: a STOP-parked activation has no waiting thread" };
+        }
         return std::nullopt;
     }
     if (!behavioral_suspended_) {

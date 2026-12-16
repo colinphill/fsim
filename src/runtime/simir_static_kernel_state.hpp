@@ -2332,6 +2332,9 @@ private:
         std::uint32_t caller_thread { };
         bool returned { };
         bool ended { };
+        /// Parked from a direct activation (park_stopped_activation): its
+        /// kernel-held containers are values of `state`.
+        bool lent { };
     };
     std::vector<std::unique_ptr<ParkedActivation>> parked_activations_;
     std::vector<std::uint32_t> free_parked_activations_;
@@ -3598,13 +3601,14 @@ private:
     /// (Member::object_aliases, as a process's): no reference-format copy
     /// per activation (owner 12-15, H4).
     void apply_program_arena_aliases();
-    /// A write-back of a single-element kernel container followed, in one
-    /// block, by its reload into the same register, nothing between writing
-    /// the register or reaching the container (a call only when its callee
-    /// cannot: member_touched_containers), is no traffic: both become nops.
-    /// A protected method's private variable caches are written back and
-    /// reloaded around every call (flush/reload_hir_vhdl_protected_caches):
-    /// most callees (log, alert, checks) never reach the object.
+    /// Container traffic that changes nothing (VHDL behavioral bodies): a
+    /// forward dataflow of (container, register, index) equalities makes a
+    /// whole-element write-back of a value the single-element container
+    /// already holds, or a reload of one the register already holds, a nop;
+    /// in a process, a load no instruction reads becomes a nop too
+    /// (CompiledBody::elided_loads, refreshed when the reference evaluator
+    /// takes over). Protected methods write back and reload their private
+    /// variables around every call (flush/reload_hir_vhdl_protected_caches).
     void elide_container_round_trips(std::uint32_t member_index, CompiledBody& body);
     /// The kernel containers member `index` (and the programs it invokes)
     /// may read or write, sorted; nullopt: any (a slot bound per
@@ -3630,6 +3634,9 @@ private:
     /// activation becomes a parked one the invoking thread (or, for an
     /// invoking direct activation, the thread its deoptimization starts)
     /// waits for at the invocation `pc` (Q-H4-OWNER-3).
+    /// capture_activation with the member's kernel-held containers (but
+    /// object aliases) as values of `state`; the member keeps its headers.
+    void capture_lent_activation(Member& member, SubprogramActivationState& state);
     /// Whether `thread` parked a program that only a STOP suspends.
     [[nodiscard]] bool stop_parked(std::uint32_t thread) const;
     void park_stopped_activation(std::uint32_t callee, std::uint32_t caller,

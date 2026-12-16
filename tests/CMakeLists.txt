@@ -7150,6 +7150,16 @@ if(TARGET fsim)
       LABELS "application;compliance"
       TIMEOUT 300
       ENVIRONMENT "FSIM_STATIC_KERNEL_TEST_DEOPT=12;FSIM_STATIC_KERNEL_LAZY_RUNS=1000000")
+    # The same on a second run, from the bodies the first recorded.
+    add_test(
+      NAME fsim.compliance.bf_protected_array_kept.forced_deopt_cached
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_protected_array_kept.vhd"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunForcedDeoptCachedCase.cmake")
+    set_tests_properties(fsim.compliance.bf_protected_array_kept.forced_deopt_cached PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300)
   endif()
 endif()
 

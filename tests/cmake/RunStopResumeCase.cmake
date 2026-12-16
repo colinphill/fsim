@@ -2,9 +2,10 @@
 #
 # STOP inside nested subprogram programs (IEEE 1076-2008 16.5), resumed: the
 # design (tests/fixtures/stop_resume/bf_stop_in_subprogram.vhd) reaches
-# std.env.STOP twice inside directly run programs of a package (owner
+# std.env.STOP four times inside directly run programs of a package (owner
 # Q-H4-OWNER-3: such a program runs directly and parks at the STOP on a
-# thread). A Tcl session runs it three times (two pauses, then the end) on
+# thread), the last two right after a TextIO LINE was built. A Tcl session
+# runs it five times (four pauses, then the end) on
 # FSIM_ENGINE; the processes must go on after each STOP with every value of
 # the calls in progress, as on the interpreter.
 
@@ -41,8 +42,10 @@ endfunction()
 
 run_step(compile compile -q --standard 2008 "${fixture_file}")
 run_step(elaborate elaborate -q work.bf_stop_in_subprogram)
-run_step(run tcl --engine "${FSIM_ENGINE}" -c "fsim::run" -c "fsim::run" -c "fsim::run")
-foreach(expected IN ITEMS "second acc=1011" "first acc=909 total=18405" ": PASS")
+run_step(run tcl --engine "${FSIM_ENGINE}" -c "fsim::run" -c "fsim::run" -c "fsim::run"
+  -c "fsim::run" -c "fsim::run")
+foreach(expected IN ITEMS "second acc=1011" "first acc=909 total=18405" "note one" "note two"
+    ": PASS")
   string(FIND "${step_output}" "${expected}" found)
   if(found EQUAL -1)
     message(FATAL_ERROR "missing '${expected}':\n${step_output}\nworkspace: ${workspace}")
