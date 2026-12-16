@@ -326,6 +326,31 @@ end architecture;
             assert(candidate->result.time == reference.result.time);
             assert(candidate->final_values == reference.final_values);
             assert(candidate->changes == reference.changes);
+            if (candidate->points != reference.points) {
+                // The first differing execution point, before the assertion.
+                const auto count = std::min(candidate->points.size(), reference.points.size());
+                std::size_t at = 0;
+                while (at < count && candidate->points[at] == reference.points[at]) {
+                    ++at;
+                }
+                const auto show = [](const char* label, const auto& points, const std::size_t index) {
+                    if (index >= points.size()) {
+                        std::cerr << label << ": (none, " << points.size() << " points)\n";
+                        return;
+                    }
+                    const auto& point = points[index];
+                    std::cerr << label << ": process=" << point.process
+                              << " design_process=" << point.design_process
+                              << " instruction=" << point.instruction
+                              << " kind=" << static_cast<int>(point.kind)
+                              << " line=" << point.source.line
+                              << " scope=" << point.scope << '\n';
+                };
+                std::cerr << "execution points differ at " << at << " of "
+                          << reference.points.size() << "/" << candidate->points.size() << '\n';
+                show("reference", reference.points, at);
+                show("candidate", candidate->points, at);
+            }
             assert(candidate->points == reference.points);
             assert(candidate->vcd == reference.vcd);
             assert(candidate->specialization_keys
