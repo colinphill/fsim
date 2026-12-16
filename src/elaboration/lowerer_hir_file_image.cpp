@@ -627,7 +627,15 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
 
     // READ: the element's line, then its parts scanned from it.
     const auto declaration = hir_target_declaration(value);
-    if (string_element && declaration) {
+    // The variable itself only when VALUE names it: `a.k` or `a.all` of an
+    // access variable `a` has `a` as its target declaration, and `a`'s
+    // handle register may have the element's width (IEEE 1076-2008 8.3).
+    const bool whole_variable = [&] {
+        const auto node = specialized_hir_unit_->find_expression(value);
+        return node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name;
+    }();
+    if (string_element && declaration && whole_variable) {
         if (const auto text = hir_string_binding(*declaration, hir_process_scope_, true);
             text && text->local) {
             const auto line = *text->local;
@@ -663,7 +671,7 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
             span);
         return HirVhdlFileImageResult::failed;
     }
-    auto target = declaration
+    auto target = declaration && whole_variable
         ? hir_runtime_binding(*declaration, hir_process_scope_, true)
         : std::nullopt;
     // An element or member of a variable (`read(h, s(i))`) is read into a
