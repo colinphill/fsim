@@ -21116,9 +21116,83 @@ private:
         }
     }
 
+    /// KOp::wide_alu, WideFamily::insert of a narrow source (at most 64 bits)
+    /// at its constant bit imm_b of a wide target, into a wide destination of
+    /// the same masks: the target's words (when the destination is another
+    /// register), then the one or two words the field touches in each plane.
+    /// False when the instruction has another form.
+    [[nodiscard]] bool emit_narrow_wide_insert(const KInst& inst)
+    {
+        const auto bits = inst.width;
+        const auto field = static_cast<std::uint32_t>(inst.imm_a);
+        const auto offset = inst.imm_b;
+        const bool masks = wide_has(inst, detail::wide_alu_masks, 0U);
+        if (!wide_has(inst, detail::wide_alu_wide, 0U) || !wide_has(inst, detail::wide_alu_wide, 1U)
+            || wide_has(inst, detail::wide_alu_wide, 2U)
+            || masks != wide_has(inst, detail::wide_alu_masks, 1U) || field == 0U
+            || field > 64U || offset + field > bits) {
+            return false;
+        }
+        const auto chunks = detail::wide_chunks(bits);
+        if (inst.d != inst.x) {
+            // (The registers' storage: chunk pairs, then the mask pairs.)
+            const auto words = std::uint64_t { 2U } * chunks * (masks ? 2U : 1U);
+            builder_.CreateMemMove(chunk_address(inst.d, 0U), llvm::MaybeAlign(8U),
+                chunk_address(inst.x, 0U), llvm::MaybeAlign(8U), words * 8U);
+        }
+        const auto value = load_register(inst.y);
+        llvm::Value* unknown = constant(0U);
+        llvm::Value* weak = constant(0U);
+        if (tracked(inst.y) && !two_state_) {
+            unknown = unknown_of(inst.y);
+            if (weak_mode()) {
+                weak = weak_of(inst.y);
+            }
+        }
+        auto* a = value.a;
+        if (!masks) {
+            // (A destination without masks reads a weak element as
+            // store_wide_result does.)
+            a = builder_.CreateOr(a, builder_.CreateAnd(weak, value.b));
+        }
+        const auto word = static_cast<std::uint32_t>(offset / 64U);
+        const auto shift = static_cast<std::uint32_t>(offset % 64U);
+        const auto m = mask_of(field);
+        const auto patch = [&](const std::uint32_t storage, const std::uint64_t plane,
+                               llvm::Value* source) {
+            auto* placed = builder_.CreateAnd(source, constant(m));
+            auto* low = chunk_address(storage + word, plane);
+            builder_.CreateStore(
+                builder_.CreateOr(
+                    builder_.CreateAnd(builder_.CreateLoad(i64_, low), constant(~(m << shift))),
+                    builder_.CreateShl(placed, constant(shift))),
+                low);
+            if (shift + field > 64U) {
+                auto* high = chunk_address(storage + word + 1U, plane);
+                const auto spill = 64U - shift;
+                builder_.CreateStore(
+                    builder_.CreateOr(
+                        builder_.CreateAnd(builder_.CreateLoad(i64_, high), constant(~(m >> spill))),
+                        builder_.CreateLShr(placed, constant(spill))),
+                    high);
+            }
+        };
+        patch(inst.d, 0U, a);
+        patch(inst.d, 1U, value.b);
+        if (masks) {
+            patch(inst.d + static_cast<std::uint32_t>(chunks), 0U, unknown);
+            patch(inst.d + static_cast<std::uint32_t>(chunks), 1U, weak);
+        }
+        return true;
+    }
+
     void emit_wide_alu(const KInst& inst, const std::uint32_t at)
     {
         using detail::WideFamily;
+        if (static_cast<WideFamily>(inst.offset) == WideFamily::insert
+            && emit_narrow_wide_insert(inst)) {
+            return;
+        }
         if (takes_word_loops(inst)) {
             emit_words_alu(inst, at);
             return;
