@@ -27,6 +27,22 @@ namespace fsim::elaboration {
 
 namespace {
 
+// FSIM_VHDL_ARCHITECTURE_PROGRAMS: entity and architecture callables that
+// name their unit's objects become programs per instance (owner D1).
+[[nodiscard]] bool vhdl_architecture_programs()
+{
+    static const bool enabled = [] {
+        const char* text = std::getenv("FSIM_VHDL_ARCHITECTURE_PROGRAMS");
+        return text != nullptr && std::string_view { text } != "0";
+    }();
+    return enabled;
+}
+
+} // namespace
+
+
+namespace {
+
 using runtime::simir::InvokeSubprogram;
 using runtime::simir::ReturnSubprogram;
 using runtime::simir::SubprogramCopy;
@@ -1230,6 +1246,19 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
         // package subprogram's (REPLAN R5 S5).
         key.add(CallableKey::Part::unit_independent_body);
         key.append(memo);
+    } else if ((declaring_unit.kind == semantic::UnitKind::vhdl_architecture
+                   || declaring_unit.kind == semantic::UnitKind::vhdl_entity)
+        && vhdl_architecture_programs() && specialized_hir_unit_->unit() == unit
+        && occurrence_ && !frame.class_specialization && frame.callee_unit == nullptr) {
+        // FSIM_VHDL_ARCHITECTURE_PROGRAMS (owner D1 12-16, the programs
+        // route, until it reaches parity): declared in the entity or
+        // architecture being lowered and naming its objects (a protected
+        // type's methods in a package instance there, UVVM's scoreboard),
+        // one program per instance, as a SystemVerilog module body's,
+        // instead of its body inlined at every call.
+        key.add(CallableKey::Part::module_body);
+        key.append(memo);
+        key.add(CallableKey::Part::occurrence, occurrence_->value());
     } else {
         return refuse("unit kind "
             + std::to_string(static_cast<int>(declaring_unit.kind))
