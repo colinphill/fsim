@@ -5948,8 +5948,14 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
             }
             ++string_count;
         } else if (container_copy(copy) && caller.dynamic_container(copy.caller)) {
-            // A container copied in and back moves (subprogram_copy_moves).
+            // A container copied in and back moves (subprogram_copy_moves),
+            // except out of a register lent by HeldContainerLoan: it stays
+            // in the reference's format meanwhile (shared, copied on write),
+            // so its result goes back into it (store_container_result) and
+            // the loan's commit gives it to the kernel; reference operations
+            // after the invocation under the same loan read it there.
             containers.push_back(subprogram_copy_moves(copies, index)
+                        && !caller.kernel_dynamic_lent
                     ? std::move(caller.dynamic_containers[copy.caller])
                     : caller.dynamic_containers[copy.caller]);
             container_headers.push_back(no_container);
@@ -6521,13 +6527,9 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
 {
     // A register the kernel holds natively takes the value in its header;
     // the others a value (one of the source header's type: the reference's
-    // copy keeps the actual's). While the member's containers are lent in
-    // the reference's format (HeldContainerLoan) the register is the
-    // value, also when the activation's copy-in moved it out: reference
-    // operations after the invocation, under the same loan (an operation
-    // tier run), read it there, and the loan's commit puts it back.
-    const auto target = member.kernel_dynamic_lent ? no_container
-                                                   : native_held_container(member, id);
+    // copy keeps the actual's). (A lent register keeps its value through
+    // the invocation, run_activation_body, so it takes the value here.)
+    const auto target = native_held_container(member, id);
     if (header != no_container) {
         const auto& source = dynamic_headers_[containers_[header].dynamic_header];
         // (Registers of one type: subprogram_shared_containers_.)
@@ -6564,6 +6566,18 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
     profile_container_stores_[3] += profile_ && header == no_container ? 1U : 0U;
     if (member.dynamic_containers.size() <= id) {
         member.dynamic_containers.resize(id + 1U);
+    }
+    // A lent register that aliases a design object (HeldContainerLoan): the
+    // loan's commit leaves the object as it is, so the object takes the
+    // value now as well.
+    if (member.kernel_dynamic_lent && id < member.container_registers.size()) {
+        const auto held = member.container_registers[id];
+        if (held < containers_.size()
+            && containers_[held].storage == StaticKernelContainerStorage::dynamic
+            && containers_[held].object != no_container_object) {
+            static_kernel_detail::assign_dynamic_value(
+                dynamic_headers_[containers_[held].dynamic_header], *value);
+        }
     }
     member.dynamic_containers[id] = std::move(value);
 }
