@@ -7286,6 +7286,22 @@ if(TARGET fsim)
       LABELS "application;vhdl;positive"
       TIMEOUT 300
       ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
+    # A STOP in a procedure with an inout LINE, resumed four times: the
+    # process resumes on the reference evaluator and its operation tier
+    # with the LINE heap the kernel holds.
+    add_test(
+      NAME fsim.stop-resume.line_inout.${stop_resume_engine}
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/stop_resume/bf_stop_line_inout.vhd"
+        "-DFSIM_ENGINE=${stop_resume_engine}"
+        "-DFSIM_TOP=bf_stop_line_inout"
+        "-DFSIM_RUNS=5"
+        "-DFSIM_EXPECTED=: PASS"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunStopResumeCase.cmake")
+    set_tests_properties(fsim.stop-resume.line_inout.${stop_resume_engine} PROPERTIES
+      LABELS "application;vhdl;positive"
+      TIMEOUT 300)
   endforeach()
 endif()
 

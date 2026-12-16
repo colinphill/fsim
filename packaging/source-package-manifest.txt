@@ -4497,6 +4497,7 @@ tests/fixtures/sdf/vital_annotation/vector.expected.license
 tests/fixtures/sdf/vital_annotation/vector_30.sdf
 tests/fixtures/stop_resume/bf_stop_in_place.vhd
 tests/fixtures/stop_resume/bf_stop_in_subprogram.vhd
+tests/fixtures/stop_resume/bf_stop_line_inout.vhd
 tests/fixtures/systemverilog/class_scopes/block_import.expected
 tests/fixtures/systemverilog/class_scopes/block_import.expected.license
 tests/fixtures/systemverilog/class_scopes/block_import.sv

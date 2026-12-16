@@ -5196,8 +5196,8 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // The caller's own body (not a partition's or fused group's), and an
     // invocation that copies narrow registers only, and swappable
     // containers.
-    // (String actuals are copied in by fsim_sk_program_prepare; string
-    // results by fsim_sk_program_finish, below.)
+    // (Generated code copies string actuals in and string results out
+    // itself, from the site's string tables, below.)
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !containers_swap
         || !lean.wide_in.empty() || !lean.wide_out.empty()
@@ -6513,8 +6513,13 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
 {
     // A register the kernel holds natively takes the value in its header;
     // the others a value (one of the source header's type: the reference's
-    // copy keeps the actual's).
-    const auto target = native_held_container(member, id);
+    // copy keeps the actual's). While the member's containers are lent in
+    // the reference's format (HeldContainerLoan) the register is the
+    // value, also when the activation's copy-in moved it out: reference
+    // operations after the invocation, under the same loan (an operation
+    // tier run), read it there, and the loan's commit puts it back.
+    const auto target = member.kernel_dynamic_lent ? no_container
+                                                   : native_held_container(member, id);
     if (header != no_container) {
         const auto& source = dynamic_headers_[containers_[header].dynamic_header];
         // (Registers of one type: subprogram_shared_containers_.)
