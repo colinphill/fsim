@@ -2134,3 +2134,16 @@ foreign.vhpi_live	standard_revision_	D	VHPI model lookup maps built on first use
 foreign.vhpi_live	long_integers_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
 foreign.vhpi_live	protected_bodies_	D	VHPI object tables and caches, rebuilt on demand; not saved
 foreign.vhpi_live	region_formals_	D	VHPI object tables and caches, rebuilt on demand; not saved
+kernel.impl	subprogram_stops_	D	static: whether each shared program may reach a STOP or FINISH (owner Q-H4-OWNER-3), from the plan
+kernel.impl	touched_state_	W	elision analysis cache (member_touched_containers), built while members compile; never run state
+kernel.impl	touched_containers_	W	elision analysis cache (member_touched_containers), built while members compile; never run state
+kernel.impl	round_trip_mutex_	W	lock of the elision analysis while members compile in parallel; never run state
+kernel.impl	elided_round_trips_	Prof	profile counters
+kernel.impl	test_deopt_seen_	Prof	test hook counter (FSIM_STATIC_KERNEL_TEST_DEOPT); not run state
+kernel.impl	profile_reference_reasons_	Prof	profile counters
+kernel.impl	tuple_members_	Prof	profile counters (member-level copies made)
+kernel.impl	tuple_refused_	Prof	profile counters
+kernel.impl	profile_wide_ops_	Prof	profile counters
+kernel.impl	profile_wide_containers_	Prof	profile counters
+kernel.member	fixed_containers	D	static member structure from the plan (H4(b) tuple member: its slots' objects fixed at kernel build)
+kernel.container	element_planes	D	container map from the artifact (two planes, or four for nine-valued elements)
