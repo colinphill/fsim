@@ -37525,6 +37525,29 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 : hir_vhdl_positional_aggregate_width(
                       expression_id, *effective,
                       context_definition ? &*context_definition : nullptr);
+            // A STRING aggregate in a context whose index range is null
+            // (`string(1 to n)` with n = 0) is the null array whatever its
+            // choices (IEEE 1076-2008 9.3.3.3: its index range is the
+            // context's): the empty string.
+            const bool null_context = [&] {
+                if (effective->constraints.size() != 1U
+                    || effective->constraints.front().kind
+                        != semantic::vhdl::RangeKind::array_index) {
+                    return false;
+                }
+                const auto& range = effective->constraints.front();
+                const auto left = hir_range_left(range);
+                const auto right = hir_range_right(range);
+                return left && right
+                    && (range.descending ? *left < *right : *left > *right);
+            }();
+            if (predefined_string && explicit_context_bounds
+                && ((width && *width == 0U) || null_context)) {
+                const auto destination = allocate_string_register();
+                process_.operations.emplace_back(
+                    LoadStringConstant { destination, std::string { } });
+                return destination;
+            }
             if (predefined_string && (!width || string_elements)
                 && !explicit_context_bounds
                 && !source.associations.empty()

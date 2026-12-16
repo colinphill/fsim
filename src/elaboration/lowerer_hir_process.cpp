@@ -1932,8 +1932,17 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
 bool Lowerer::initialize_hir_declarations(
     const std::span<const semantic::DeclarationId> declarations)
 {
-    if (specialized_hir_unit_ == nullptr) {
+    // Which check refused a declaration's initialization (FSIM-ELAB-HIR-001
+    // names none): under FSIM_TRACE=hir-lower-failures, its line.
+    const auto init_failed = [](const int line) {
+        if (elaboration_detail::trace_lowering_failures()) {
+            std::cerr << "[fsim-hir-lower] declaration-initialization-rejected line=" << line
+                      << '\n';
+        }
         return false;
+    };
+    if (specialized_hir_unit_ == nullptr) {
+        return init_failed(__LINE__);
     }
     if (std::ranges::any_of(declarations,
             [&](const semantic::DeclarationId declaration_id) {
@@ -2071,7 +2080,7 @@ bool Lowerer::initialize_hir_declarations(
                     return true;
                 }
                 if (!expression) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 auto expression_scope = typed_range_scope;
                 const auto record
@@ -2200,7 +2209,7 @@ bool Lowerer::initialize_hir_declarations(
                 "subtype '" + declaration.vhdl->name
                     + "' is elaborated",
                 span);
-            return false;
+            return init_failed(__LINE__);
         }
         if (!scalar_range->source.valid()) {
             const auto span = hir_source_span(declaration.vhdl->source);
@@ -2209,7 +2218,7 @@ bool Lowerer::initialize_hir_declarations(
                     + declaration.vhdl->name
                     + "' because its source range has no identity",
                 span);
-            return false;
+            return init_failed(__LINE__);
         }
         const auto already_captured
             = hir_vhdl_captured_scalar_ranges_.innermost(
@@ -2232,7 +2241,7 @@ bool Lowerer::initialize_hir_declarations(
             const auto runtime = lower_hir_vhdl_shaped_range_ascending(
                 *scalar_range, range_span);
             if (runtime && !*runtime) {
-                return false;
+                return init_failed(__LINE__);
             }
             if (runtime) {
                 ascending = **runtime;
@@ -2243,7 +2252,7 @@ bool Lowerer::initialize_hir_declarations(
                 "cannot capture the direction of dynamic scalar range for "
                 "VHDL subtype '" + declaration.vhdl->name + "'",
                 range_span);
-            return false;
+            return init_failed(__LINE__);
         }
         const auto lower_bound = [&](
             const std::optional<std::int64_t> folded,
@@ -2297,7 +2306,7 @@ bool Lowerer::initialize_hir_declarations(
                 "subtype '" + declaration.vhdl->name
                     + "' is elaborated",
                 range_span);
-            return false;
+            return init_failed(__LINE__);
         }
         const HirVhdlCapturedScalarRange captured {
             scalar_range->source,
@@ -2384,17 +2393,17 @@ bool Lowerer::initialize_hir_declarations(
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {
-            return false;
+            return init_failed(__LINE__);
         }
         if (!capture_scalar_subtype_range(*declaration)) {
-            return false;
+            return init_failed(__LINE__);
         }
         capture_string_left_bound(*declaration);
         const auto vhdl_loop_parameter = [&] {
             if (declaration->vhdl == nullptr
                 || declaration->vhdl->form
                     != semantic::vhdl::DeclarationForm::constant) {
-                return false;
+                return init_failed(__LINE__);
             }
             const auto scope = declaration->vhdl->scope;
             const auto& scopes
@@ -2459,7 +2468,7 @@ bool Lowerer::initialize_hir_declarations(
                             + "' with run-time element bounds could not be "
                               "elaborated",
                         hir_source_span(declaration->vhdl->source));
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 continue;
             }
@@ -2472,7 +2481,7 @@ bool Lowerer::initialize_hir_declarations(
                             + "': the length of its subtype could not be "
                               "lowered for the matching-element check",
                         hir_source_span(declaration->vhdl->source));
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 if (const auto shaped
                     = lower_hir_vhdl_shaped_alias(declaration_id)) {
@@ -2483,7 +2492,7 @@ bool Lowerer::initialize_hir_declarations(
                                 + "' of an object with run-time bounds "
                                   "could not be elaborated",
                             hir_source_span(declaration->vhdl->source));
-                        return false;
+                        return init_failed(__LINE__);
                     }
                     continue;
                 }
@@ -2548,7 +2557,7 @@ bool Lowerer::initialize_hir_declarations(
             if (const auto created = initialize_hir_vhdl_protected_object(
                     declaration_id, *declaration->vhdl)) {
                 if (!*created) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 continue;
             }
@@ -2584,7 +2593,7 @@ bool Lowerer::initialize_hir_declarations(
                 ? aggregate_local
                 : hir_systemverilog_container_type(*input.type);
             if (!type) {
-                return false;
+                return init_failed(__LINE__);
             }
             const auto existing = hir_local_container_registers_.find(
                 declaration_id.value());
@@ -2664,7 +2673,7 @@ bool Lowerer::initialize_hir_declarations(
                 if (constructed_size) {
                     auto size = lower_hir_expression(*constructed_size, 32U);
                     if (!size) {
-                        return false;
+                        return init_failed(__LINE__);
                     }
                     if (register_width(*size) != 32U) {
                         size = resize_register(*size, 32U,
@@ -2718,7 +2727,7 @@ bool Lowerer::initialize_hir_declarations(
                     : lower_hir_static_container_actual(
                           *input.initializer, *type, declaration_id);
                 if (!initial) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 process_.operations.emplace_back(CopyContainerRegister {
                     destination, *initial });
@@ -2794,7 +2803,7 @@ bool Lowerer::initialize_hir_declarations(
                     = lower_hir_vhdl_environment_call_path_container_expression(
                         *declaration->vhdl->initializer);
                 if (!initial) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 process_.operations.emplace_back(CopyContainerRegister {
                     destination, *initial });
@@ -2804,7 +2813,7 @@ bool Lowerer::initialize_hir_declarations(
         if (const auto string_binding = hir_string_binding(
                 declaration_id, hir_process_scope_, false)) {
             if (string_binding->kind != HirStringBindingKind::local) {
-                return false;
+                return init_failed(__LINE__);
             }
             const auto initializer = declaration->systemverilog != nullptr
                 ? declaration->systemverilog->initializer
@@ -2841,7 +2850,7 @@ bool Lowerer::initialize_hir_declarations(
                                 = effective->constraints.front();
                             if (range.kind
                                 != semantic::vhdl::RangeKind::array_index) {
-                                return false;
+                                return init_failed(__LINE__);
                             }
                             // `X'range` takes X's direction (IEEE 1076-2008 5.3.2.2); a STRING
                             // register models an ascending index when it is unknown.
@@ -2864,7 +2873,7 @@ bool Lowerer::initialize_hir_declarations(
                                 if (distance
                                     == std::numeric_limits<
                                         std::uint64_t>::max()) {
-                                    return false;
+                                    return init_failed(__LINE__);
                                 }
                                 byte_count = distance + 1U;
                             } else {
@@ -2900,7 +2909,7 @@ bool Lowerer::initialize_hir_declarations(
                                 const auto right_register = lower_bound(
                                     right, range.right_expression);
                                 if (!left_register || !right_register) {
-                                    return false;
+                                    return init_failed(__LINE__);
                                 }
                                 const auto non_null = allocate_register(
                                     1U, frontend::ValueDomain::Bit2);
@@ -2987,12 +2996,12 @@ bool Lowerer::initialize_hir_declarations(
                             && *effective->executable_width % 8U == 0U) {
                             byte_count = *effective->executable_width / 8U;
                         } else if (!effective->constraints.empty()) {
-                            return false;
+                            return init_failed(__LINE__);
                         }
                         if (byte_count) {
                             if (*byte_count
                                 > runtime::simir::maximum_string_bytes) {
-                                return false;
+                                return init_failed(__LINE__);
                             }
                             process_.operations.emplace_back(
                                 LoadStringConstant {
@@ -3047,7 +3056,7 @@ bool Lowerer::initialize_hir_declarations(
                     const auto shaped = lower_hir_vhdl_shaped_call(
                         *initializer, *bounds_profile);
                     if (!shaped) {
-                        return false;
+                        return init_failed(__LINE__);
                     }
                     const auto text = allocate_string_register();
                     process_.operations.emplace_back(FormatContainerPattern {
@@ -3064,7 +3073,7 @@ bool Lowerer::initialize_hir_declarations(
                             : nullptr);
                 }
                 if (!initial) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 if (declaration->vhdl != nullptr
                     && declaration->vhdl->subtype) {
@@ -3207,7 +3216,7 @@ bool Lowerer::initialize_hir_declarations(
                        && declaration->vhdl->form
                            == semantic::vhdl::DeclarationForm::variable
                        && hir_vhdl_shaped_profile(*declaration->vhdl->subtype)) {
-                       return false;
+                       return init_failed(__LINE__);
                    }
                    return !binding || !declared || declared->unconstrained
                        || !declared->executable_width
@@ -3394,7 +3403,7 @@ bool Lowerer::initialize_hir_declarations(
                         + "' has no process-local runtime binding",
                     hir_source_span(declaration->systemverilog->source));
             }
-            return false;
+            return init_failed(__LINE__);
         }
         std::string type_name;
         support::SystemVerilogBuiltinType builtin_type {
@@ -3611,7 +3620,7 @@ bool Lowerer::initialize_hir_declarations(
             if (register_domain(initial) != binding->domain
                 && !(is_two_state_domain(register_domain(initial))
                     && is_two_state_domain(binding->domain))) {
-                return false;
+                return init_failed(__LINE__);
             }
             if (register_width(initial) != binding->width) {
                 initial = resize_register(initial, binding->width, true);
@@ -3667,7 +3676,7 @@ bool Lowerer::initialize_hir_declarations(
                     "VHDL file open kind must be read_mode, write_mode, "
                     "or append_mode",
                     hir_source_span(diagnostic_source));
-                return false;
+                return init_failed(__LINE__);
             }
             // A file opened for writing on STD_OUTPUT is the host standard
             // output (IEEE 1076-2008 16.4), which its file operations write
@@ -3782,7 +3791,7 @@ bool Lowerer::initialize_hir_declarations(
                             + "' could not be lowered",
                         hir_source_span(declaration->vhdl->source));
                 }
-                return false;
+                return init_failed(__LINE__);
             }
             const bool call_length_checked = declaration->vhdl != nullptr
                 && emit_hir_vhdl_call_length_check(*initializer,
@@ -3841,7 +3850,7 @@ bool Lowerer::initialize_hir_declarations(
                         expression->vhdl->operands.front());
                 }
                 if (!expression || expression->vhdl == nullptr) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 if (expression->vhdl->kind
                     == semantic::vhdl::ExpressionKind::string_literal) {
@@ -3866,7 +3875,7 @@ bool Lowerer::initialize_hir_declarations(
                 if (expression->vhdl->kind != semantic::vhdl::ExpressionKind::name
                     || !expression->vhdl->referenced_name
                     || !expression->vhdl->referenced_name->selected) {
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 const auto declaration = specialized_hir_unit_->find_declaration(
                     *expression->vhdl->referenced_name->selected);
@@ -3915,7 +3924,7 @@ bool Lowerer::initialize_hir_declarations(
                             + "' does not have the length of the object's "
                               "subtype",
                         hir_source_span(declaration->vhdl->source));
-                    return false;
+                    return init_failed(__LINE__);
                 }
                 if (!call_length_checked) {
                     process_.operations.emplace_back(Report {
