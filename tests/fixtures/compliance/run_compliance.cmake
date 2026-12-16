@@ -308,5 +308,27 @@ if(NOT step_output MATCHES "(^|\n|: )PASS(\r?\n|$)")
     "${fixture_name} did not print PASS:\n${step_output}\nworkspace: ${workspace}")
 endif()
 
+# Gate lanes run each design twice (owner D4, 12-16): the second simulation
+# starts from what the first kept in the workspace (the kernel image, bodies
+# and generated code) and must print what the first printed, timing figures
+# aside. A cached run once read a procedure's signal parameter's 'EVENT from
+# the wrong history and hung (443a18fc).
+if(DEFINED ENV{FSIM_TEST_RERUN} AND NOT "$ENV{FSIM_TEST_RERUN}" STREQUAL "0")
+  function(rerun_normalized text out)
+    string(REGEX REPLACE "[^\n]*(elapsed|wall|seconds)[^\n]*" "" text "${text}")
+    string(REGEX REPLACE "[0-9]+(\\.[0-9]+)? ?(ms|s)([^A-Za-z0-9_]|$)" "\\3" text "${text}")
+    set(${out} "${text}" PARENT_SCOPE)
+  endfunction()
+  set(first_output "${step_output}")
+  run_step(simulate-again simulate --engine "${FSIM_ENGINE}")
+  rerun_normalized("${first_output}" first_normalized)
+  rerun_normalized("${step_output}" again_normalized)
+  if(NOT first_normalized STREQUAL again_normalized)
+    message(FATAL_ERROR
+      "${fixture_name}: the second run printed something else.\nfirst:\n${first_output}\n"
+      "second:\n${step_output}\nworkspace: ${workspace}")
+  endif()
+endif()
+
 # Passed: remove this run's workspaces (a failure above keeps them).
 fsim_test_workspace_cleanup()
