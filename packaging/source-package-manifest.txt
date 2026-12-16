@@ -2469,6 +2469,7 @@ tests/fixtures/compliance/bf_vhdl_recursive_signal_param_wait.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd
 tests/fixtures/compliance/bf_vhdl_shared_string_variable_report.vhd
 tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd
+tests/fixtures/compliance/bf_vhdl_slice_signal_formal_element.vhd
 tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_heap_field.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd

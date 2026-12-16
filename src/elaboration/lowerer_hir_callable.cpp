@@ -30080,10 +30080,19 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                     || selection->width > binding->width - selection->offset) {
                     binding.reset();
                 } else {
-                    binding->signal_selection = *selection;
+                    // A part of a signal formal that itself denotes a part
+                    // of its actual (`h(0)` of `h` bound to `va(2 downto
+                    // 1)`): the part of that part (IEEE 1076-2008 4.2.2.3).
+                    if (binding->signal_selection) {
+                        binding->signal_selection = HirConstantSelection {
+                            binding->signal_selection->offset + selection->offset,
+                            selection->width };
+                    } else {
+                        binding->signal_selection = *selection;
+                        binding->signal_storage_width = binding->width;
+                        binding->signal_storage_domain = binding->domain;
+                    }
                     binding->signal_selection_expression = actual_id;
-                    binding->signal_storage_width = binding->width;
-                    binding->signal_storage_domain = binding->domain;
                     binding->width = *width;
                     binding->domain = *domain;
                 }
@@ -30098,11 +30107,17 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                     && member->offset <= binding->width
                     && member->width <= binding->width - member->offset
                     && member->width != binding->width) {
-                    binding->signal_selection = HirConstantSelection {
-                        member->offset, member->width };
+                    if (binding->signal_selection) {
+                        binding->signal_selection = HirConstantSelection {
+                            binding->signal_selection->offset + member->offset,
+                            member->width };
+                    } else {
+                        binding->signal_selection = HirConstantSelection {
+                            member->offset, member->width };
+                        binding->signal_storage_width = binding->width;
+                        binding->signal_storage_domain = binding->domain;
+                    }
                     binding->signal_selection_expression = actual_id;
-                    binding->signal_storage_width = binding->width;
-                    binding->signal_storage_domain = binding->domain;
                     binding->width = member->width;
                     binding->domain = member->domain;
                     binding->signed_value = member->signed_value;
