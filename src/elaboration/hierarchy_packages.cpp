@@ -31079,11 +31079,18 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     || right_call->vhdl->operands.size() != 1U) {
                     return std::nullopt;
                 }
-                const bool reverse = left_call->vhdl->text == "'right"
-                    && right_call->vhdl->text == "'left";
+                // The predefined attributes typing stored (16.2.2, 12.5).
+                using NamedAttribute = semantic::vhdl::PredefinedAttribute;
+                const auto attribute_is = [](const semantic::vhdl::Expression& bound,
+                                              const NamedAttribute attribute) {
+                    return bound.predefined_attribute
+                        && *bound.predefined_attribute == attribute;
+                };
+                const bool reverse = attribute_is(*left_call->vhdl, NamedAttribute::right)
+                    && attribute_is(*right_call->vhdl, NamedAttribute::left);
                 if (!reverse
-                    && (left_call->vhdl->text != "'left"
-                        || right_call->vhdl->text != "'right")) {
+                    && (!attribute_is(*left_call->vhdl, NamedAttribute::left)
+                        || !attribute_is(*right_call->vhdl, NamedAttribute::right))) {
                     return std::nullopt;
                 }
                 const auto prefix = working_specialization.find_expression(
@@ -31128,8 +31135,11 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 const auto value = named->vhdl->initializer
                     ? working_specialization.find_expression(*named->vhdl->initializer)
                     : std::nullopt;
+                // The literal "": a string literal of no characters (its
+                // spelling is the two quotes).
                 const bool null_literal = value && value->vhdl != nullptr
-                    && value->vhdl->text == "\"\"";
+                    && value->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
+                    && value->vhdl->text.size() == 2U;
                 if (effective->constraints.empty() && standard_array && null_literal) {
                     return reverse;
                 }

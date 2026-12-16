@@ -88,11 +88,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "src/elaboration/hierarchy_builder.cpp": {"split": 1, "prefix": 4},
     "src/elaboration/hierarchy_builder_internal.hpp": {"string_keyed": 31},
     "src/elaboration/hierarchy_compiled_occurrence.cpp": {"split": 2},
-    # literal_eq 42 -> 46 (owner 12-16, gate r18): the named-range direction
-    # of 84274887/c93bd228 compares 'LEFT/'RIGHT and "" by text; to be
-    # replaced by predefined_attribute and the literal's kind in the next
-    # batch, and the ceiling lowered back to 42.
-    "src/elaboration/hierarchy_packages.cpp": {"split": 22, "string_keyed": 21, "prefix": 10, "literal_eq": 46},
+    "src/elaboration/hierarchy_packages.cpp": {"split": 22, "string_keyed": 21, "prefix": 10, "literal_eq": 42},
     "src/elaboration/hierarchy_resolution.cpp": {"split": 1, "string_keyed": 3},
     "src/elaboration/hierarchy_specify.cpp": {"string_keyed": 5, "prefix": 1, "literal_eq": 30},
     "src/elaboration/hierarchy_specify_expression.cpp": {"literal_eq": 73},
