@@ -3034,9 +3034,14 @@ void Lowerer::load_hir_vhdl_protected_caches(
                 text = lower_hir_string_expression(*declaration->initializer,
                     declaration->subtype ? &*declaration->subtype : nullptr);
             } else {
+                // A TEXTIO LINE held as its text starts null: no text
+                // (16.4; its storage width is the access value's, not a
+                // character count).
+                const bool line = declaration != nullptr && declaration->subtype
+                    && hir_vhdl_textio_line_subtype(*declaration->subtype, declaration->scope);
                 text = allocate_string_register();
                 process_.operations.emplace_back(LoadStringConstant {
-                    *text, std::string(width / 8U, '\0') });
+                    *text, line ? std::string { } : std::string(width / 8U, '\0') });
             }
             if (!text) {
                 report("FSIM-ELAB-VHPROTECTED-011",
