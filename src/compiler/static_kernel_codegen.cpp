@@ -349,7 +349,9 @@ static_assert(offsetof(runtime::simir::StaticKernelProgramSite, two_state_runs) 
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, two_state_running) == 192U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, in_check) == 200U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, out_zero) == 212U);
-static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 216U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, call_stack_base) == 216U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, resident_thread) == 224U);
+static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 232U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, generation) == 16U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, rows) == 0U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSiteTable, members) == 8U);
@@ -6686,7 +6688,7 @@ private:
         auto* member = ir.CreateZExt(member32, i64_);
         auto* row = ir.CreateLoad(ptr_, ir.CreateInBoundsGEP(ptr_, rows, member));
         require(ir.CreateIsNotNull(row), "pcall_row");
-        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(216U)));
+        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(232U)));
         require(ir.CreateAnd(
                     ir.CreateICmpEQ(ir.CreateLoad(i32_, field(site, 0U)),
                         llvm::ConstantInt::get(i32_, 1U)),
@@ -6744,6 +6746,33 @@ private:
             ir.CreateCondBr(ir.CreateICmpNE(failed, llvm::ConstantInt::get(i32_, 0U)),
                 done, prepared);
             ir.SetInsertPoint(prepared);
+            // The callee's calls start on an empty stack: its depth word
+            // zeroed here, or by the helper when a thread's stack is
+            // resident in the body (spilled first: spill_resident_stack).
+            auto* base = ir.CreateLoad(i32_, field(site, 216U));
+            auto* reset = llvm::BasicBlock::Create(context_, "pcall_stack", fn);
+            auto* resident = llvm::BasicBlock::Create(context_, "pcall_stack_resident", fn);
+            auto* empty = llvm::BasicBlock::Create(context_, "pcall_stack_empty", fn);
+            auto* stacked = llvm::BasicBlock::Create(context_, "pcall_stacked", fn);
+            ir.CreateCondBr(ir.CreateICmpNE(base, llvm::ConstantInt::get(i32_, 0U)), reset,
+                stacked);
+            ir.SetInsertPoint(reset);
+            auto* thread = ir.CreateLoad(i32_, ir.CreateLoad(ptr_, field(site, 224U)));
+            ir.CreateCondBr(ir.CreateICmpNE(thread,
+                                llvm::ConstantInt::get(i32_, 0xFFFFFFFFU)), // (no resident thread: no_slot)
+                resident, empty);
+            ir.SetInsertPoint(resident);
+            auto* spilled = ir.CreateCall(prepare_type,
+                helper_symbol("fsim_sk_program_prepare", prepare_type), { caller, at });
+            ir.CreateCondBr(ir.CreateICmpNE(spilled, llvm::ConstantInt::get(i32_, 0U)),
+                done, stacked);
+            ir.SetInsertPoint(empty);
+            auto* depth = ir.CreateInBoundsGEP(i64_, ir.CreateLoad(ptr_, field(site, 24U)),
+                ir.CreateMul(ir.CreateZExt(base, i64_), constant(2U)));
+            ir.CreateStore(constant(0U), depth);
+            ir.CreateStore(constant(0U), ir.CreateConstInBoundsGEP1_64(i64_, depth, 1U));
+            ir.CreateBr(stacked);
+            ir.SetInsertPoint(stacked);
         }
         auto* callee_registers = ir.CreateLoad(ptr_, field(site, 24U));
         auto* copies = ir.CreateLoad(ptr_, field(site, 96U));

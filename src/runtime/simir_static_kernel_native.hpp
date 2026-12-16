@@ -547,6 +547,15 @@ struct StaticKernelProgramSite {
     std::uint32_t in_zero { };
     std::uint32_t out_check { };
     std::uint32_t out_zero { };
+    /// The callee body's call-stack depth register (CompiledBody::
+    /// call_stack_base, 0: none), which a call empties (as
+    /// run_program_direct), and the callee member's resident thread
+    /// (Member::resident_thread): generated code empties the stack itself
+    /// unless a thread's stack is resident in the body, which
+    /// `fsim_sk_program_prepare` spills first.
+    std::uint32_t call_stack_base { };
+    std::uint32_t reserved_call_stack { };
+    const std::uint32_t* resident_thread { };
 };
 
 /// Per member (fewer than `members`), its program-call sites by the call's

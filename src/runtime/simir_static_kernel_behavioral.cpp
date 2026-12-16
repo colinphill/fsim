@@ -5344,8 +5344,11 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // as run_program_direct: the activation's calls on an empty stack.)
     site.prepare = lean.defaults || lean.strings || !callee.container_registers.empty()
             || (!operation.containers.empty() && !callee.fixed_containers)
-            || callee.compiled->call_stack_base != 0U
         ? 1U : 0U;
+    // (Generated code empties the callee's call stack itself unless a
+    // thread's stack is resident in its body: fsim_sk_program_prepare.)
+    site.call_stack_base = callee.compiled->call_stack_base;
+    site.resident_thread = &callee.resident_thread;
     site.state = 1U;
     if (profile_) {
         ++profile_counts_["native program call sites"];
