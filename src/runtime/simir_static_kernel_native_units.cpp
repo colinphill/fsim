@@ -4947,8 +4947,13 @@ void enumerate_static_kernel_imports(const StaticKernelNativeHelpers& helpers,
         add("asinh", static_cast<Unary>(&::asinh));
         add("acosh", static_cast<Unary>(&::acosh));
         add("atanh", static_cast<Unary>(&::atanh));
-        // llvm.memcpy of a run-time length (KOp::str).
+        // llvm.memcpy, llvm.memmove and llvm.memset of a run-time length
+        // (KOp::str, wide associative inserts and deletes, program-call
+        // string copies, windowed reads' masks): a cached object naming one
+        // links without the code generator only when it resolves here.
         add("memcpy", static_cast<void* (*)(void*, const void*, std::size_t)>(&std::memcpy));
+        add("memmove", static_cast<void* (*)(void*, const void*, std::size_t)>(&std::memmove));
+        add("memset", static_cast<void* (*)(void*, int, std::size_t)>(&std::memset));
 #if defined(__MINGW32__)
         add("___chkstk_ms", &___chkstk_ms);
 #endif
