@@ -71,7 +71,7 @@ using namespace static_kernel_compiled_detail;
 namespace {
 
 // v19 (12-13): Member field order (Q-C4-7b) and container ids kept by failed members (Q-C4-4).
-constexpr std::string_view image_magic { "fsim-static-kernel-image-v19" };
+constexpr std::string_view image_magic { "fsim-static-kernel-image-v20" };
 
 template <typename T>
 struct is_vector : std::false_type { };
@@ -507,6 +507,10 @@ void Interpreter::Impl::StaticKernel::visit_image_fields(Self& self, Visit&& vis
     visit(self.subprogram_native_containers_);
     visit(self.subprogram_container_defaults_);
     visit(self.subprogram_suspends_);
+    // (A restored kernel does not run add_subprogram_members: whether each
+    // program may reach a STOP, and its out-copy registers, come along.)
+    visit(self.subprogram_stops_);
+    visit(self.program_out_registers_);
     visit(self.program_specializations_);
     visit(self.specialized_callees_);
 }

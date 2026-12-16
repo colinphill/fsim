@@ -603,6 +603,13 @@ void Kernel::run_state_io(RunStateArchive& ar)
                         state.reference[reg] = std::move(*value);
                     }
                 }
+                // (A register whose load the compiled code skips holds its
+                // element: elide_container_round_trips.)
+                for (const auto& [reg, container] : member.compiled->elided_loads) {
+                    if (reg < state.reference.size() && container < containers_.size()) {
+                        state.reference[reg] = container_element(containers_[container], 0U);
+                    }
+                }
                 load_activation(member, own);
             }
         } else {

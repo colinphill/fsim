@@ -3,8 +3,8 @@
 -- of its private array of records (IEEE 1076-2008 16.5): when the run
 -- continues, the method goes on after the STOP with the field value the
 -- first write left, and every call agrees with a plain model in the
--- process. (The kernel writes such fields in the object in place; the STOP
--- hands the method over with its private array taken from the object.)
+-- process. (The kernel writes such fields in the object in place where no
+-- STOP lies between; this method keeps its private array's copies.)
 use std.env.all;
 
 package bf_stop_in_place_pkg is

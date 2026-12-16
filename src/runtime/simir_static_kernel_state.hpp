@@ -3648,8 +3648,9 @@ private:
     /// on the element.
     std::size_t in_place_parts_ { };
     /// The callee registers the out copies of the invocations of program
-    /// `id` read after it returns (results, out and inout formals), sorted.
-    [[nodiscard]] const std::vector<RegisterId>& program_out_registers(SubprogramId id);
+    /// `id` read after it returns (results, out and inout formals), sorted
+    /// (add_subprogram_members).
+    [[nodiscard]] const std::vector<RegisterId>& program_out_registers(SubprogramId id) const;
     std::vector<std::vector<RegisterId>> program_out_registers_;
     /// Marked write-backs run (FSIM_STATIC_KERNEL_TEST_DEOPT).
     std::uint64_t test_deopt_seen_ { };

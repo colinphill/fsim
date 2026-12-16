@@ -1452,39 +1452,9 @@ void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t i
 }
 
 const std::vector<RegisterId>& Interpreter::Impl::StaticKernel::program_out_registers(
-    const SubprogramId id)
+    const SubprogramId id) const
 {
-    // (Called with round_trip_mutex_ held.) Every program's, in one pass
-    // over the members' operations.
-    if (program_out_registers_.empty()) {
-        std::size_t count = impl_.subprograms.size();
-        for (const auto& member : members_) {
-            for (const auto& operation : member.operations()) {
-                if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
-                    count = std::max<std::size_t>(count, std::size_t { invoke->callee } + 1U);
-                }
-            }
-        }
-        program_out_registers_.assign(std::max<std::size_t>(count, 1U),
-            std::vector<RegisterId> { });
-        for (const auto& member : members_) {
-            for (const auto& operation : member.operations()) {
-                const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
-                if (invoke == nullptr) {
-                    continue;
-                }
-                for (const auto& copy : invoke->copies) {
-                    if (copy.out) {
-                        program_out_registers_[invoke->callee].push_back(copy.callee);
-                    }
-                }
-            }
-        }
-        for (auto& registers : program_out_registers_) {
-            std::ranges::sort(registers);
-            registers.erase(std::unique(registers.begin(), registers.end()), registers.end());
-        }
-    }
+    // (add_subprogram_members lists them before any member compiles.)
     static const std::vector<RegisterId> none;
     return id < program_out_registers_.size() ? program_out_registers_[id] : none;
 }
@@ -1991,27 +1961,6 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         kill_registers(state, defined);
         return state;
     };
-    // A program's STOP (or an invocation that may only stop) resumes right
-    // after itself with what it left: reached, the activation continues on
-    // a thread from the hand-over, and nothing else runs on its registers
-    // and containers until it resumes. Such a resume point takes the
-    // states that flow into it.
-    std::unordered_set<std::uint32_t> stop_resumes;
-    if (member.subprogram != no_slot) {
-        for (std::uint32_t at = 0U; at + 1U < size; ++at) {
-            const auto& inst = body.code[at];
-            if (inst.op != KOp::suspend || inst.x >= operations.size()) {
-                continue;
-            }
-            const auto& operation = operations[inst.x];
-            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
-            if (operation_holds<Pause>(operation) || operation_holds<Stop>(operation)
-                || (invoke != nullptr && invoke->callee < subprogram_suspends_.size()
-                    && subprogram_suspends_[invoke->callee] == 0U)) {
-                stop_resumes.insert(at + 1U);
-            }
-        }
-    }
     const auto solve = [&] {
         // (Region summaries depend on insert_keeps.)
         regions.clear();
@@ -2019,9 +1968,7 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         work.clear();
         seed(body.entry);
         for (const auto resume : body.resume_entries) {
-            if (!stop_resumes.contains(resume)) {
-                seed(resume);
-            }
+            seed(resume);
         }
         for (std::uint32_t at = 0U; at < size; ++at) {
             if (body.code[at].op == KOp::call) {

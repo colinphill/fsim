@@ -2101,6 +2101,7 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     subprogram_members_.assign(count, no_slot);
     subprogram_interface_widths_.assign(count, { });
+    program_out_registers_.assign(count, { });
     subprogram_shared_containers_.assign(count, { });
     // The programs that drive signals (REPLAN R3 step 4d): a signal
     // assignment, or an invocation of such a program, to a fixed point.
@@ -2314,6 +2315,11 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
             for (const auto& copy : invoke->copies) {
                 if (copy.kind == SubprogramRegisterKind::packed && !copy.out) {
                     widths.emplace_back(copy.callee, copy.width);
+                }
+                if (copy.out) {
+                    // (What the invoker reads after the program returns:
+                    // elide_container_round_trips keeps them.)
+                    program_out_registers_[invoke->callee].push_back(copy.callee);
                 }
             }
             if (subprogram_drives_[invoke->callee] != 0U) {
@@ -2758,6 +2764,10 @@ void Interpreter::Impl::StaticKernel::add_subprogram_members(const bool keep_nam
     }
     // An interface register whose invocations copy different widths (or
     // one the lowering left unknown) is a reference value.
+    for (auto& registers : program_out_registers_) {
+        std::ranges::sort(registers);
+        registers.erase(std::unique(registers.begin(), registers.end()), registers.end());
+    }
     for (auto& widths : subprogram_interface_widths_) {
         std::ranges::sort(widths);
         std::size_t kept = 0U;
@@ -13103,6 +13113,13 @@ void Interpreter::Impl::StaticKernel::save_thread_registers()
         for (std::size_t reg = 0U; reg < member.registers.size(); ++reg) {
             if (auto value = exact_register(body, index, static_cast<RegisterId>(reg))) {
                 member.registers[reg] = std::move(*value);
+            }
+        }
+        // A load the compiled code skips (elide_container_round_trips): a
+        // restored reference evaluator reads the register as the element.
+        for (const auto& [reg, container] : body.elided_loads) {
+            if (reg < member.registers.size() && container < containers_.size()) {
+                member.registers[reg] = container_element(containers_[container], 0U);
             }
         }
     }

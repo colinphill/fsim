@@ -644,7 +644,9 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
         }
         const auto& code = lazy_templates_[index].code;
         const auto size = code.body->code.size();
-        if (lazy_tier_up_[index] == 0U && code.tier < 2U && size >= 64U && size <= tier_up_max) {
+        // (Not two-state code: its hand-over points are the full code's.)
+        if (lazy_tier_up_[index] == 0U && code.tier < 2U && !code.two_state && size >= 64U
+            && size <= tier_up_max) {
             lazy_tier_up_[index] = 1U;
             auto upgraded = code;
             upgraded.tier = 2U;
@@ -2446,31 +2448,36 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     const bool ahead_of_time = codegen.ahead_of_time();
     lazy_threshold_ = ahead_of_time ? 0U : lazy_threshold;
     native_helpers_ = helpers;
-    auto built = ahead_of_time
-        ? std::vector<StaticKernelNativeEntry>(templates.size(), nullptr)
-        : codegen.available(templates, helpers);
+    // A small template an earlier run tiered up (install_lazy_templates)
+    // links its optimizing-backend code when the cache has it: its tier-2
+    // form is looked up with the rest, in one call (the generator and the
+    // loader take the list as the kernel's templates: the warm manifest).
+    std::vector<StaticKernelTemplate> looked_up;
+    std::vector<std::size_t> upgraded_of;
     if (!ahead_of_time && tier_up_max_size() != 0U) {
-        // A small template an earlier run tiered up (install_lazy_templates)
-        // links its optimizing-backend code when the cache has it.
-        std::vector<StaticKernelTemplate> upgraded;
-        std::vector<std::size_t> upgraded_of;
+        looked_up = templates;
         for (std::size_t index = 0U; index < templates.size(); ++index) {
             const auto size = templates[index].body->code.size();
-            if (templates[index].tier < 2U && size >= 64U && size <= tier_up_max_size()) {
-                upgraded.push_back(templates[index]);
-                upgraded.back().tier = 2U;
+            if (templates[index].tier < 2U && !templates[index].two_state && size >= 64U
+                && size <= tier_up_max_size()) {
+                looked_up.push_back(templates[index]);
+                looked_up.back().tier = 2U;
                 upgraded_of.push_back(index);
             }
         }
-        if (!upgraded.empty()) {
-            const auto found = codegen.available(upgraded, helpers);
-            for (std::size_t at = 0U; at < found.size() && at < upgraded_of.size(); ++at) {
-                if (found[at] != nullptr) {
-                    built[upgraded_of[at]] = found[at];
-                    templates[upgraded_of[at]].tier = 2U;
-                }
+    }
+    auto built = ahead_of_time
+        ? std::vector<StaticKernelNativeEntry>(templates.size(), nullptr)
+        : codegen.available(looked_up.empty() ? templates : looked_up, helpers);
+    if (!looked_up.empty()) {
+        for (std::size_t at = 0U; at < upgraded_of.size()
+             && templates.size() + at < built.size(); ++at) {
+            if (const auto found = built[templates.size() + at]; found != nullptr) {
+                built[upgraded_of[at]] = found;
+                templates[upgraded_of[at]].tier = 2U;
             }
         }
+        built.resize(templates.size());
     }
     // Per template, the templates of the programs its members' code calls
     // (lean invocations, which generated code calls directly: REPLAN C1
