@@ -32790,9 +32790,13 @@ std::optional<bool> Lowerer::lower_hir_vhdl_string_element_write(
     // (lower_hir_vhdl_string_index_base, 16.2.3, 8.4): a static left bound,
     // one invariant for the activation, or the one the declaration's
     // elaboration captured.
-    // A LINE's designated object has its own index range (9.3.7).
+    // A LINE's designated object has its own index range (9.3.7), and an
+    // unconstrained formal its actual's (4.2.2.2): the prefix's bounds, as
+    // an element read of it takes them, when its declaration gives none.
+    const bool declared_range = declared && !declared->constraints.empty();
     const auto base = lower_hir_vhdl_string_index_base(
         hir_vhdl_line_bounds(target_expression->vhdl->operands[0]) != nullptr
+                || !declared_range
             ? hir_vhdl_runtime_string_bounds(
                   target_expression->vhdl->operands[0])
             : hir_vhdl_runtime_string_bounds(declared));
