@@ -6638,10 +6638,49 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             for (std::size_t op = 0U; op < operations.size(); ++op) {
                 Operation scratch;
                 const auto& operation = operations.expanded_ref(op, scratch);
+                // An object a program writes through the host's object
+                // services (as the process scan's first half) stays the
+                // host's.
+                const auto refuse = [&](const ContainerObjectId object, const char* why) {
+                    if (object >= object_count) {
+                        return;
+                    }
+                    if (plan_profile && program_wide_refused[object] == 0U) {
+                        std::cerr << "fsim-kernel-plan: program dynamic object="
+                                  << container_objects_[object].name << " refused=" << why
+                                  << " program=" << id << " pc=" << op << '\n';
+                    }
+                    program_wide_refused[object] = 1U;
+                };
+                const auto direct = [](const ContainerRef& ref) {
+                    return ref.is_slot() ? std::numeric_limits<ContainerObjectId>::max()
+                                         : ref.id();
+                };
+                visit_operation([&](const auto& value) {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, WriteContainerObject>) {
+                        if (value.nonblocking || value.transaction_signal) {
+                            refuse(direct(value.object), "object_service");
+                        }
+                    } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
+                        if (value.nonblocking || value.transaction_signal
+                            || value.dynamic_part || !value.members.empty()
+                            || !value.levels.empty()) {
+                            refuse(value.object, "object_service");
+                        }
+                    } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
+                        refuse(value.object, "object_service");
+                    } else if constexpr (std::is_same_v<T, FileBinaryRead>) {
+                        if (value.target_kind == FileBinaryTargetKind::container_object) {
+                            refuse(value.target, "object_service");
+                        }
+                    } else if constexpr (std::is_same_v<T, PlaEvaluate>
+                        || std::is_same_v<T, WaitPla>) {
+                        refuse(value.memory, "object_service");
+                    }
+                }, operation);
                 if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
-                    bind != nullptr && !bind->object.is_slot() && bind->object.id() < object_count
-                    && runtime::simir::static_kernel_detail::wide_dynamic_type(
-                        container_objects_[bind->object.id()].initial_value.type)) {
+                    bind != nullptr && !bind->object.is_slot() && bind->object.id() < object_count) {
                     if (bound_object.size() <= bind->destination) {
                         bound_object.resize(bind->destination + 1U,
                             std::numeric_limits<ContainerObjectId>::max());
@@ -6654,6 +6693,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 const auto& operation = operations.expanded_ref(op, scratch);
                 bool supported = true;
                 bool other = false;
+                bool passed = false;
                 visit_operation([&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<T, ContainerRead>
@@ -6664,29 +6704,42 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         || std::is_same_v<T, ContainerSize>
                         || std::is_same_v<T, TraverseContainer>
                         || std::is_same_v<T, ReadContainerObject>
-                        || std::is_same_v<T, WriteContainerObject>
-                        || std::is_same_v<T, CopyContainerRegister>
-                        || std::is_same_v<T, InvokeSubprogram>) {
+                        || std::is_same_v<T, WriteContainerObject>) {
                         supported = true;
+                    } else if constexpr (std::is_same_v<T, CopyContainerRegister>
+                        || std::is_same_v<T, InvokeSubprogram>) {
+                        // A copy or a callee's actual is not followed: what
+                        // runs on the object through it is not seen here.
+                        passed = true;
                     } else {
                         other = true;
                     }
                 }, operation);
-                if (supported && !other) {
+                if (supported && !other && !passed) {
                     continue;
                 }
                 runtime::simir::static_kernel_container_operands(operation,
                     [&](const ContainerRegisterId reg) {
-                        if (reg < bound_object.size()
-                            && bound_object[reg] != std::numeric_limits<ContainerObjectId>::max()) {
-                            if (plan_profile && program_wide_refused[bound_object[reg]] == 0U) {
-                                std::cerr << "fsim-kernel-plan: program dynamic object="
-                                          << container_objects_[bound_object[reg]].name
-                                          << " refused=wide_layout_operation program=" << id
-                                          << " pc=" << op << '\n';
-                            }
-                            program_wide_refused[bound_object[reg]] = 1U;
+                        if (reg >= bound_object.size()
+                            || bound_object[reg] == std::numeric_limits<ContainerObjectId>::max()) {
+                            return;
                         }
+                        const auto object = bound_object[reg];
+                        // The wide layout runs only the operations above; a
+                        // copied or passed register is refused whatever the
+                        // object's layout.
+                        if (!passed
+                            && !runtime::simir::static_kernel_detail::wide_dynamic_type(
+                                container_objects_[object].initial_value.type)) {
+                            return;
+                        }
+                        if (plan_profile && program_wide_refused[object] == 0U) {
+                            std::cerr << "fsim-kernel-plan: program dynamic object="
+                                      << container_objects_[object].name << " refused="
+                                      << (passed ? "copied_or_passed" : "wide_layout_operation")
+                                      << " program=" << id << " pc=" << op << '\n';
+                        }
+                        program_wide_refused[object] = 1U;
                     });
             }
         }

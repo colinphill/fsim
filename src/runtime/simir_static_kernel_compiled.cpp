@@ -479,6 +479,7 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
     }
     for (const auto& operation : operations) {
         rule_operation = &operation;
+        rule = "";
         if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
             rule = "invoke_shared_type";
             // A container copy with a program register of another type
@@ -561,6 +562,8 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         if (!recursive) {
             continue;
         }
+        rule = "recursive_frame";
+        rule_operation = &operation;
         if (const auto* push = operation_get_if<CallableFramePush>(&operation)) {
             for (const auto id : push->containers) {
                 if (shaped_register(id)) {
@@ -1477,7 +1480,32 @@ void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t i
                               << copy.width << ',';
                 }
             }
+            // Control flow and every operation's registers (the
+            // operation order is not the execution order).
+            if constexpr (std::is_same_v<T, Jump>) {
+                std::cerr << " target=" << op.target;
+            } else if constexpr (std::is_same_v<T, Branch>) {
+                std::cerr << " cond=" << op.condition << " true=" << op.when_true
+                          << " false=" << op.when_false;
+            } else if constexpr (std::is_same_v<T, Call>) {
+                std::cerr << " target=" << op.target << " return=" << op.return_target;
+            }
         }, listed[at]);
+        {
+            std::vector<RegisterId> reads;
+            std::optional<RegisterId> one;
+            complete_operation_registers(listed[at], reads, one);
+            std::vector<WrittenRegister> writes;
+            operation_written_registers(listed[at], writes);
+            std::cerr << " reads=";
+            for (const auto reg : reads) {
+                std::cerr << reg << ',';
+            }
+            std::cerr << " writes=";
+            for (const auto& write : writes) {
+                std::cerr << write.reg << ',';
+            }
+        }
         std::cerr << '\n';
     }
     for (const auto& inst : members_[index].compiled->code) {

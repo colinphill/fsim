@@ -2492,10 +2492,12 @@ void Interpreter::Impl::StaticKernel::native_program_finish(
         if (kernel.profile_) {
             ++kernel.profile_counts_["native program call finished by the helper"];
             ++kernel.profile_counts_[std::string { "native program call finished by the helper: " }
+                // (Generated code copies string actuals and results itself:
+                // status 3 with a clean frame is a boundary the callee
+                // reached, a STOP or a result mark failure.)
                 + (status != 3U ? "status " + std::to_string(status)
                     : callee->status != 0U ? "frame status"
-                    : !site.strings_out.empty() ? "string results"
-                    : "other return or result marks")];
+                    : "boundary or result marks")];
         }
         bool stop = false;
         const NativeResume resume { callee, status };
