@@ -1344,6 +1344,15 @@ std::string compiled_body_difference(
     if (a.bound_fields != b.bound_fields || a.bound_slot_count != b.bound_slot_count) {
         return "bound_fields";
     }
+    if (a.frame_saves != b.frame_saves || a.frame_items != b.frame_items) {
+        return "frame_saves";
+    }
+    if (a.elided_loads != b.elided_loads) {
+        return "elided_loads";
+    }
+    if (a.sva_plans != b.sva_plans) {
+        return "sva_plans";
+    }
     return { };
 }
 
@@ -1631,6 +1640,11 @@ void Interpreter::Impl::StaticKernel::window_wide_reads(const std::uint32_t memb
         }
         const auto first = extract.offset / 64U;
         const auto last = (extract.offset + extract.width - 1U) / 64U;
+        // The window's first chunk and count are 16-bit fields of imm_b: a
+        // field further in (past 4 Mbit) or wider reads the whole element.
+        if (first > 0xFFFFU || last - first + 1U > 0xFFFFU) {
+            continue;
+        }
         auto& read = body.code[at];
         read.imm_b |= (std::uint64_t { first } << dyn_read_window_shift)
             | (std::uint64_t { last - first + 1U } << (dyn_read_window_shift + 16U));
@@ -2923,8 +2937,10 @@ void Interpreter::Impl::StaticKernel::compile_members()
         }
         holds_dynamic = hold_string_file(index) || holds_dynamic;
         try {
-            // (A contextual program's body is compiled again: its bound
-            // fields are not in the record yet, REPLAN R3 step 5.)
+            // (A contextual program's body is compiled again: its recorded
+            // instructions are already rewritten by bind_contextual_fields,
+            // which a restored body would skip, and its derived entries
+            // (Member::contextual_derived) are rebuilt with the compile.)
             if (index < restored_bodies.size() && restored_bodies[index].present
                 && members_[index].contextual_representatives.empty()
                 && restored_bodies[index].process == members_[index].process

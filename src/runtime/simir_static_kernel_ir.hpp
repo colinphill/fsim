@@ -1905,11 +1905,13 @@ struct CompiledBody {
         /// chunks): frame_wide entries the runtime's part saves.
         std::uint32_t wide_begin { };
         std::uint32_t wide_end { };
+        friend bool operator==(const FrameSave&, const FrameSave&) = default;
     };
     struct FrameItem {
         std::uint32_t index { };
         std::uint32_t count { };
         std::uint32_t offset { };
+        friend bool operator==(const FrameItem&, const FrameItem&) = default;
     };
     std::vector<FrameSave> frame_saves;
     /// Register-file indices of FrameSave's wide range; bit 31 marks one
