@@ -421,6 +421,22 @@ void Interpreter::Impl::StaticKernel::note_lazy_work(
     const auto threshold = base > std::numeric_limits<std::uint64_t>::max() / factor
         ? std::numeric_limits<std::uint64_t>::max() : base * factor;
     if (lazy.work < threshold && lazy.work + steps >= threshold) {
+        // FSIM_STATIC_KERNEL_HOT_LAZY_MAX=N (measurement knob, default 0:
+        // off): a template of 64..N instructions that came due by the work
+        // it ran takes the optimizing backend. Measured 12-15: the
+        // scoreboard's cached run 6.45 -> 6.0-6.4 s, but cr_fc's first run
+        // 5.35 -> 6.4-6.6 s (its code arrives later); a tier-up needs a
+        // second, background compilation of code already running (H5-B).
+        static const std::uint64_t hot_lazy_max = [] {
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_HOT_LAZY_MAX");
+            return text != nullptr ? std::strtoull(text, nullptr, 10) : 0U;
+        }();
+        // (Only once the background compiler runs: the first batch compiles
+        // on this thread, request_lazy_templates, so its compile time would
+        // be the run's.)
+        if (lazy_compiler_ && size >= 64U && size <= hot_lazy_max) {
+            lazy.code.tier = 2U;
+        }
         queue_lazy_template(lazy_template);
         request_lazy_templates();
     }
