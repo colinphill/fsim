@@ -30367,6 +30367,15 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     std::vector<bool> string_formals(formals.size());
     std::vector<std::optional<StringRegisterId>> string_copy_out(
         formals.size());
+    // A slice actual of a STRING variable (`s(3 to 8)`) of an out or inout
+    // formal: the formal is copied in from the slice and back into its
+    // positions only (IEEE 1076-2008 4.2.2.1, 8.5), never the whole
+    // variable.
+    struct StringSliceActual {
+        StringRegisterId whole;
+        HirVhdlSlicePositions positions;
+    };
+    std::vector<std::optional<StringSliceActual>> string_slice_actuals(formals.size());
     for (std::size_t index { }; index < formals.size(); ++index) {
         if (signal_actuals[index] || protected_actuals[index]
             || shaped_formals[index]) {
@@ -30388,6 +30397,32 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 const auto string_target = target
                     ? hir_string_binding(*target, hir_process_scope_, true)
                     : std::nullopt;
+                const auto written = specialized_hir_unit_->find_expression((*actuals)[index]);
+                const auto written_kind = written && written->vhdl != nullptr
+                    ? std::optional { written->vhdl->kind } : std::nullopt;
+                if (string_target && string_target->local
+                    && written_kind == semantic::vhdl::ExpressionKind::slice
+                    && !written->vhdl->operands.empty()) {
+                    const auto base = specialized_hir_unit_->find_expression(
+                        written->vhdl->operands.front());
+                    const auto positions = base && base->vhdl != nullptr
+                            && base->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                        ? lower_hir_vhdl_slice_positions((*actuals)[index])
+                        : std::nullopt;
+                    const auto value = positions
+                        ? lower_hir_string_expression((*actuals)[index])
+                        : std::nullopt;
+                    if (positions && value) {
+                        const auto part = allocate_string_register();
+                        process_.operations.emplace_back(CopyStringRegister { part, *value });
+                        string_copy_out[index] = part;
+                        string_slice_actuals[index]
+                            = StringSliceActual { *string_target->local, *positions };
+                        string_formals[index] = true;
+                        continue;
+                    }
+                    return procedure_rejected(__LINE__);
+                }
                 if (string_target && string_target->local) {
                     string_copy_out[index] = *string_target->local;
                     string_formals[index] = true;
@@ -31593,6 +31628,38 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         if (string_copy_values[index]) {
             process_.operations.emplace_back(CopyStringRegister {
                 *string_copy_out[index], *string_copy_values[index] });
+        }
+        if (index < string_slice_actuals.size() && string_slice_actuals[index]
+            && string_copy_out[index]) {
+            // The formal's value replaces the slice's positions.
+            const auto& slice = *string_slice_actuals[index];
+            const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+            const auto zero_index = load_integer(0, 32U, frontend::ValueDomain::Integer);
+            const auto before = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(IntegerBinary {
+                IntegerBinaryOperator::subtract, before, slice.positions.first, one });
+            const auto after = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(IntegerBinary {
+                IntegerBinaryOperator::add, after, slice.positions.last, one });
+            const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(StringLength { length, slice.whole });
+            const auto last_index = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(IntegerBinary {
+                IntegerBinaryOperator::subtract, last_index, length, one });
+            const auto substring = [&](const RegisterId first, const RegisterId last) {
+                StringMethod method;
+                method.operation = StringMethodOperator::substr;
+                method.source = slice.whole;
+                method.string_destination = allocate_string_register();
+                method.first = first;
+                method.second = last;
+                process_.operations.emplace_back(method);
+                return method.string_destination;
+            };
+            const auto head = substring(zero_index, before);
+            const auto tail = substring(after, last_index);
+            process_.operations.emplace_back(ConcatenateStrings {
+                slice.whole, { head, *string_copy_out[index], tail } });
         }
     }
     for (std::size_t index { }; index < line_copy_values.size()
