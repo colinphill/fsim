@@ -6624,6 +6624,72 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 }
             }
         }
+        // (Programs route) the objects a program binds and then runs an
+        // operation on that the wide associative layout does not (as the
+        // process scan above checks for processes).
+        static const bool architecture_programs = [] {
+            const char* text = std::getenv("FSIM_VHDL_ARCHITECTURE_PROGRAMS");
+            return text != nullptr && std::string_view { text } != "0";
+        }();
+        std::vector<std::uint8_t> program_wide_refused(object_count, 0U);
+        for (std::size_t id = 0U; architecture_programs && id < subprograms_.size(); ++id) {
+            const auto& operations = subprograms_[id].operations;
+            std::vector<ContainerObjectId> bound_object;
+            for (std::size_t op = 0U; op < operations.size(); ++op) {
+                Operation scratch;
+                const auto& operation = operations.expanded_ref(op, scratch);
+                if (const auto* bind = operation_get_if<ReadContainerObject>(&operation);
+                    bind != nullptr && !bind->object.is_slot() && bind->object.id() < object_count
+                    && runtime::simir::static_kernel_detail::wide_dynamic_type(
+                        container_objects_[bind->object.id()].initial_value.type)) {
+                    if (bound_object.size() <= bind->destination) {
+                        bound_object.resize(bind->destination + 1U,
+                            std::numeric_limits<ContainerObjectId>::max());
+                    }
+                    bound_object[bind->destination] = bind->object.id();
+                }
+            }
+            for (std::size_t op = 0U; !bound_object.empty() && op < operations.size(); ++op) {
+                Operation scratch;
+                const auto& operation = operations.expanded_ref(op, scratch);
+                bool supported = true;
+                bool other = false;
+                visit_operation([&](const auto& value) {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, ContainerRead>
+                        || std::is_same_v<T, ContainerWrite>) {
+                        supported = !value.string_index && !value.linear_index;
+                    } else if constexpr (std::is_same_v<T, ContainerExists>
+                        || std::is_same_v<T, DeleteContainer>
+                        || std::is_same_v<T, ContainerSize>
+                        || std::is_same_v<T, TraverseContainer>
+                        || std::is_same_v<T, ReadContainerObject>
+                        || std::is_same_v<T, WriteContainerObject>
+                        || std::is_same_v<T, CopyContainerRegister>
+                        || std::is_same_v<T, InvokeSubprogram>) {
+                        supported = true;
+                    } else {
+                        other = true;
+                    }
+                }, operation);
+                if (supported && !other) {
+                    continue;
+                }
+                runtime::simir::static_kernel_container_operands(operation,
+                    [&](const ContainerRegisterId reg) {
+                        if (reg < bound_object.size()
+                            && bound_object[reg] != std::numeric_limits<ContainerObjectId>::max()) {
+                            if (plan_profile && program_wide_refused[bound_object[reg]] == 0U) {
+                                std::cerr << "fsim-kernel-plan: program dynamic object="
+                                          << container_objects_[bound_object[reg]].name
+                                          << " refused=wide_layout_operation program=" << id
+                                          << " pc=" << op << '\n';
+                            }
+                            program_wide_refused[bound_object[reg]] = 1U;
+                        }
+                    });
+            }
+        }
         for (std::size_t object = 0U; object < object_count; ++object) {
             const auto& value = container_objects_[object];
             // An object no operation names and no invocation binds directly
@@ -6674,6 +6740,23 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 && (type.element_kind == runtime::simir::ContainerElementKind::Packed
                     || type.element_kind == runtime::simir::ContainerElementKind::Scalar)) {
                 program_reached[object] = 1U;
+                continue;
+            }
+            // FSIM_VHDL_ARCHITECTURE_PROGRAMS (the programs route, owner D1
+            // 12-16): a heap or other dynamic object of a type the kernel
+            // holds natively, reached only by kernel members' programs (a
+            // protected type's access heap named by its method programs),
+            // is the kernel's dynamic storage, which those programs' bound
+            // registers alias (hold_dynamic_containers), unless a program
+            // runs an operation on it the wide layout does not.
+            if (architecture_programs && kernel_dynamic(static_cast<ContainerObjectId>(object))
+                && program_wide_refused[object] == 0U) {
+                owned_container[object] = 1U;
+                program_reached[object] = 1U;
+                if (plan_profile) {
+                    std::cerr << "fsim-kernel-plan: container object=" << value.name
+                              << " program_dynamic\n";
+                }
                 continue;
             }
             owned_container[object] = 0U;
