@@ -4348,6 +4348,14 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             std::optional<RegisterId> selection_dynamic_offset;
             // A part of the object written after the scan (`r.f`, `a(i)`).
             std::optional<semantic::ExpressionId> selection_part;
+            // A slice of a STRING variable (`s(2 to 4)`): the characters
+            // read go into that part only (IEEE 1076-2008 16.4, 8.5).
+            struct StringSlicePart {
+                StringRegisterId whole;
+                StringRegisterId scanned;
+                HirVhdlSlicePositions positions;
+            };
+            std::optional<StringSlicePart> string_slice;
             std::optional<HirVhdlRuntimeSlice> runtime_slice;
             if (radix_read || logic9_read) {
                 const auto target = runtime_binding(*value);
@@ -4478,7 +4486,33 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     }
                 }
             } else if (value_class == TextioScalarClass::string) {
-                const auto target = string_binding(*value);
+                const auto written = specialized_hir_unit_->find_expression(*value);
+                const bool slice_value = written && written->vhdl != nullptr
+                    && written->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                    && !written->vhdl->operands.empty();
+                if (slice_value) {
+                    const auto base = specialized_hir_unit_->find_expression(
+                        written->vhdl->operands.front());
+                    const auto whole = base && base->vhdl != nullptr
+                            && base->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                        ? string_binding(written->vhdl->operands.front())
+                        : std::nullopt;
+                    const auto positions = whole && whole->local
+                        ? lower_hir_vhdl_slice_positions(*value)
+                        : std::nullopt;
+                    if (!positions) {
+                        return fail("FSIM-ELAB-VHTEXTIO-004",
+                            "TextIO string read into a slice requires a slice "
+                            "of a writable STRING variable");
+                    }
+                    string_slice = StringSlicePart {
+                        *whole->local, allocate_string_register(), *positions };
+                }
+                const auto target = slice_value
+                    ? std::optional<HirStringBinding> { HirStringBinding {
+                          semantic::DeclarationId { }, HirStringBindingKind::local, { },
+                          string_slice->scanned, std::nullopt } }
+                    : string_binding(*value);
                 const auto width = hir_expression_width(
                     *value, hir_process_scope_);
                 if (!target || !target->local
@@ -4588,6 +4622,14 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     const auto written = specialized_hir_unit_->find_expression(*value);
                     const bool whole_object = written && written->vhdl != nullptr
                         && written->vhdl->kind == semantic::vhdl::ExpressionKind::name;
+                    // A part whose width only run time knows (`pb.all` of
+                    // an access to BIT_VECTOR) is not the declaration's
+                    // register either: refused, never read into the handle.
+                    if (!whole_object && !part_width) {
+                        return fail("FSIM-ELAB-VHTEXTIO-004",
+                            "TextIO read into an object of run-time length "
+                            "through an access value is not supported");
+                    }
                     if (part_width && (*part_width != target->width || !whole_object)) {
                         if (*part_width == 0U || !part_domain) {
                             return fail("FSIM-ELAB-VHTEXTIO-004",
@@ -4750,6 +4792,49 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 scan.time_unit_femtoseconds = hir_time_unit_femtoseconds();
             }
             process_.operations.emplace_back(std::move(scan));
+            }
+            if (string_slice) {
+                // Read successfully, the characters replace the slice's
+                // positions; the rest of the variable keeps its value.
+                std::optional<InstructionIndex> skip;
+                if (success) {
+                    skip = static_cast<InstructionIndex>(process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        *success, *skip + 1U, *skip + 1U, UnknownBranchPolicy::when_false });
+                }
+                const auto& part = *string_slice;
+                const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+                const auto zero_index = load_integer(0, 32U, frontend::ValueDomain::Integer);
+                const auto before = allocate_register(32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(IntegerBinary {
+                    IntegerBinaryOperator::subtract, before, part.positions.first, one });
+                const auto after = allocate_register(32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(IntegerBinary {
+                    IntegerBinaryOperator::add, after, part.positions.last, one });
+                const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(StringLength { length, part.whole });
+                const auto last_index = allocate_register(32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(IntegerBinary {
+                    IntegerBinaryOperator::subtract, last_index, length, one });
+                const auto substring = [&](const RegisterId first, const RegisterId last) {
+                    StringMethod method;
+                    method.operation = StringMethodOperator::substr;
+                    method.source = part.whole;
+                    method.string_destination = allocate_string_register();
+                    method.first = first;
+                    method.second = last;
+                    process_.operations.emplace_back(method);
+                    return method.string_destination;
+                };
+                const auto head = substring(zero_index, before);
+                const auto tail = substring(after, last_index);
+                process_.operations.emplace_back(
+                    ConcatenateStrings { part.whole, { head, part.scanned, tail } });
+                if (skip) {
+                    process_.operations[*skip] = Branch { *success, *skip + 1U,
+                        static_cast<InstructionIndex>(process_.operations.size()),
+                        UnknownBranchPolicy::when_false };
+                }
             }
             if (selection_part && selection_scan_target) {
                 // A failed read leaves VALUE undefined (16.4): the part
