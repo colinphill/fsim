@@ -31115,15 +31115,22 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     }
                     return reverse ? !named_range.descending : named_range.descending;
                 }
-                // An object of unconstrained STRING or BIT_VECTOR takes its
-                // range from its value, in the direction of the index
-                // subtype, POSITIVE or NATURAL: ascending (5.3.2.2, 9.3.2).
+                // An object of unconstrained STRING or BIT_VECTOR whose value
+                // is the null literal "" has the null range of the index
+                // subtype's direction, ascending (5.3.2.2, 9.3.2). (Only
+                // that value: the bounds folded for other values of an
+                // unconstrained object keep the direction they come with.)
                 const bool standard_array
                     = effective->builtin_type
                         == semantic::vhdl::BuiltinTypeIdentity::std_standard_string
                     || effective->builtin_type
                         == semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
-                if (effective->constraints.empty() && standard_array) {
+                const auto value = named->vhdl->initializer
+                    ? working_specialization.find_expression(*named->vhdl->initializer)
+                    : std::nullopt;
+                const bool null_literal = value && value->vhdl != nullptr
+                    && value->vhdl->text == "\"\"";
+                if (effective->constraints.empty() && standard_array && null_literal) {
                     return reverse;
                 }
                 return std::nullopt;

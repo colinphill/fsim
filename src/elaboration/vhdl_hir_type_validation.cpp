@@ -2968,9 +2968,7 @@ private:
                         : std::nullopt;
                     const auto left = static_bound(range.left, range.left_expression);
                     const auto right = static_bound(range.right, range.right_expression);
-                    // (A direction taken from the bounds cannot tell a
-                    // null range from its reverse: no report.)
-                    if (minimum && left && right && !range.direction_from_bounds
+                    if (minimum && left && right
                         && !(range.descending ? *left < *right : *left > *right)
                         && std::min(*left, *right) < *minimum) {
                         report("FSIM-ELAB-VHARRAY-011",
@@ -8018,13 +8016,20 @@ private:
             : subtype.provided_type == Provided::string     ? std::optional<std::int64_t> { 1 }
                                              : std::nullopt;
         if (minimum && subtype.constraints.size() == 1U) {
-            const auto& range = subtype.constraints.front();
+            // A range written as a name (`string(idx)`, `string(x'range)`)
+            // has the named range's direction, which only the resolved
+            // subtype knows: its bounds alone cannot tell a null range
+            // from its reverse (no report when still unknown).
+            const auto& written = subtype.constraints.front();
+            const auto& resolved = written.direction_from_bounds
+                ? specialized_subtype(subtype)
+                : subtype;
+            const auto& range = resolved.constraints.size() == 1U
+                ? resolved.constraints.front() : written;
             const auto left = bound_value(range.left, range.left_expression);
             const auto right = bound_value(range.right, range.right_expression);
             const bool null_range = left && right
                 && (range.descending ? *left < *right : *left > *right);
-            // (A direction taken from the bounds cannot tell a null range
-            // from its reverse: no report.)
             if (left && right && !null_range && !range.direction_from_bounds
                 && std::min(*left, *right) < *minimum) {
                 report("FSIM-ELAB-VHARRAY-011",
