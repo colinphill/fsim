@@ -430,14 +430,42 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         return containers_[container].storage == StaticKernelContainerStorage::dynamic
             || bridged_object(container);
     };
+    const auto& operations = std::as_const(member).operations();
+    // FSIM_PROFILE_REFERENCE_SEEDS: each register's first mark, its rule
+    // and the operation (which seed made a program's register
+    // reference-format, "prop" in the generic census).
+    static const bool report_seeds = std::getenv("FSIM_PROFILE_REFERENCE_SEEDS") != nullptr;
+    const char* rule = "";
+    const Operation* rule_operation = nullptr;
     const auto mark = [&](const ContainerRegisterId id) {
         if (id < reference.size() && member.dynamic_container(id) && reference[id] == 0U) {
             reference[id] = 1U;
+            if (report_seeds) {
+                std::string kind = "-";
+                if (rule_operation != nullptr) {
+                    kind = visit_operation([](const auto& op) {
+                        int status = 0;
+                        char* name = abi::__cxa_demangle(typeid(op).name(), nullptr, nullptr,
+                            &status);
+                        std::string text = name != nullptr ? name : "?";
+                        std::free(name);
+                        return text.substr(text.rfind(':') + 1U);
+                    }, *rule_operation);
+                }
+                const auto& type = member.dynamic_containers[id]->type;
+                std::cerr << "fsim-kernel: reference-seed member="
+                          << impl_.processes.program_view(member.process).name()
+                          << " program=" << member.subprogram << " reg=" << id
+                          << " e" << type.element_width << (type.logic9_elements ? "l9" : "")
+                          << (type.associative ? "a" : "") << " rule=" << rule
+                          << " pc=" << (rule_operation != nullptr
+                                 ? static_cast<long long>(rule_operation - operations.data()) : -1LL)
+                          << " op=" << kind << '\n';
+            }
             return true;
         }
         return false;
     };
-    const auto& operations = std::as_const(member).operations();
     // A kernel array register's static container (its own, or the copy a
     // binding fills, copy_storage) or first bound one: one bound to another
     // as well is rebound at run time (2), as the reference's binding does
@@ -450,7 +478,9 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         }
     }
     for (const auto& operation : operations) {
+        rule_operation = &operation;
         if (const auto* invoke = operation_get_if<InvokeSubprogram>(&operation)) {
+            rule = "invoke_shared_type";
             // A container copy with a program register of another type
             // shares the value (subprogram_shared_containers_); the others
             // convert (invoke_subprogram).
@@ -461,6 +491,7 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                 }
             }
         } else if (const auto* bind = operation_get_if<ReadContainerObject>(&operation)) {
+            rule = "bind_not_kernel_object";
             const auto id = bind->destination;
             if (member.dynamic_container(id)) {
                 if (!kernel_object(member_object(member, bind->object))) {
@@ -487,6 +518,7 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                 }
             }
         } else if (const auto* write = operation_get_if<WriteContainerObject>(&operation)) {
+            rule = "write_not_kernel_object";
             if (member.dynamic_container(write->source) && !kernel_object(member_object(member, write->object))) {
                 mark(write->source);
             }
@@ -515,6 +547,8 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
         if (native) {
             continue;
         }
+        rule = "shaped_not_native";
+        rule_operation = &operation;
         static_kernel_for_each_container_register(operation, [&](const ContainerRegisterId id) {
             if (shaped_register(id)) {
                 mark(id);
@@ -590,6 +624,8 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                 });
         }
         if (!supported) {
+            rule = "wide_unsupported_operation";
+            rule_operation = &operation;
             static_kernel_for_each_container_register(operation,
                 [&](const ContainerRegisterId id) {
                     if (wide_register(id)) {
@@ -615,6 +651,8 @@ void Interpreter::Impl::StaticKernel::plan_reference_containers(Member& member) 
                    })) {
                 continue;
             }
+            rule = "propagated";
+            rule_operation = &operation;
             for (const auto id : named) {
                 grew = mark(id) || grew;
             }
