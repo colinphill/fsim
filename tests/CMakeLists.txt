@@ -7179,6 +7179,10 @@ if(TARGET fsim)
     # every run of a workspace (the later ones restore the kernel image):
     # bytecode bodies, then generated code from the first activation.
     foreach(rerun_mode IN ITEMS default native)
+      set(rerun_lazy)
+      if(rerun_mode STREQUAL "native")
+        set(rerun_lazy "-DFSIM_LAZY_RUNS=0")
+      endif()
       add_test(
         NAME fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_${rerun_mode}
         COMMAND "${CMAKE_COMMAND}"
@@ -7186,12 +7190,11 @@ if(TARGET fsim)
           "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd"
           "-DFSIM_TOP=bf_vhdl_signal_param_event_rerun"
           "-DFSIM_RUNS=3"
+          ${rerun_lazy}
           -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunTwiceCase.cmake")
       set_tests_properties(fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_${rerun_mode}
         PROPERTIES LABELS "application;compliance;vhdl" TIMEOUT 400)
     endforeach()
-    set_tests_properties(fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_native
-      PROPERTIES ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
     # Deletes in the middle of an associative array of wide elements by the
     # bytecode tier and by generated code (inline: the same shorter side
     # moves, the runtime only when the front gap has no room), which move
@@ -7203,11 +7206,11 @@ if(TARGET fsim)
         "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_sv_associative_middle_erase.sv"
         "-DFSIM_ENGINE=v4"
         "-DFSIM_ENGINES=v4"
+        "-DFSIM_TEST_ENVIRONMENT=FSIM_STATIC_KERNEL_LAZY_RUNS=0"
         -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
     set_tests_properties(fsim.compliance.bf_sv_associative_middle_erase.native PROPERTIES
       LABELS "application;compliance"
-      TIMEOUT 300
-      ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
+      TIMEOUT 300)
     add_test(
       NAME fsim.compliance.bf_sv_associative_middle_erase.bytecode
       COMMAND "${CMAKE_COMMAND}"
@@ -7215,11 +7218,11 @@ if(TARGET fsim)
         "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_sv_associative_middle_erase.sv"
         "-DFSIM_ENGINE=v4"
         "-DFSIM_ENGINES=v4"
+        "-DFSIM_TEST_ENVIRONMENT=FSIM_STATIC_KERNEL_NATIVE=0"
         -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
     set_tests_properties(fsim.compliance.bf_sv_associative_middle_erase.bytecode PROPERTIES
       LABELS "application;compliance"
-      TIMEOUT 300
-      ENVIRONMENT "FSIM_STATIC_KERNEL_NATIVE=0")
+      TIMEOUT 300)
     # A private array of records read and written a field at a time in
     # place: generated code, then forced deopts (RunInPlacePartsCase.cmake).
     add_test(

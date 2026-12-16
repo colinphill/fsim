@@ -35,6 +35,17 @@
 cmake_policy(SET CMP0057 NEW)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
+# FSIM_TEST_ENVIRONMENT: NAME=VALUE settings (a list) for this test's fsim
+# runs, given on the command line so that variants of one fixture (the
+# bytecode tier, generated code from the first activation) are distinct
+# commands.
+foreach(setting IN LISTS FSIM_TEST_ENVIRONMENT)
+  if(NOT setting MATCHES "^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+    message(FATAL_ERROR "FSIM_TEST_ENVIRONMENT entry is not NAME=VALUE: ${setting}")
+  endif()
+  set(ENV{${CMAKE_MATCH_1}} "${CMAKE_MATCH_2}")
+endforeach()
+
 if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
 endif()

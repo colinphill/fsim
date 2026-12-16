@@ -25,6 +25,11 @@ endif()
 if(NOT DEFINED FSIM_EXPECTED)
   set(FSIM_EXPECTED ": PASS")
 endif()
+# FSIM_LAZY_RUNS: the static kernel's lazy threshold for every run (0:
+# generated code from the first activation).
+if(DEFINED FSIM_LAZY_RUNS)
+  set(ENV{FSIM_STATIC_KERNEL_LAZY_RUNS} "${FSIM_LAZY_RUNS}")
+endif()
 
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef workspace_id)
 set(workspace "${CMAKE_CURRENT_BINARY_DIR}/fsim-run-twice-${workspace_id}")
