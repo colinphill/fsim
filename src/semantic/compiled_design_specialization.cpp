@@ -14114,25 +14114,15 @@ private:
                 && declaration && declaration->vhdl != nullptr
                 && declaration->vhdl->form == vhdl::DeclarationForm::constant
                 && declaration->vhdl->initializer) {
-                const auto value = evaluate_vhdl_value(*declaration->vhdl->initializer);
-                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
-                if (value && value->kind == VhdlConstantValue::Kind::packed
-                    && (value->packed.bits.empty()
-                        || vhdl_range_width(value->packed.left_bound,
-                               value->packed.right_bound)
-                            == value->packed.bits.size())) {
-                    bounds = std::pair { value->packed.left_bound, value->packed.right_bound };
-                } else if (value && value->kind == VhdlConstantValue::Kind::array
-                    && (!value->array_null || attribute == Attribute::left
-                        || attribute == Attribute::right)) {
-                    bounds = std::pair { value->array_left, value->array_right };
-                }
                 // A string literal or a positional aggregate whose context
                 // is the unconstrained array type (9.3.2, 9.3.3.3): the left
                 // bound and direction of the index subtype of the type, as
-                // many elements as the value has.
+                // many elements as the value has. (First: a packed value of
+                // such a literal carries the bounds of its bit layout, the
+                // leftmost element highest, not the literal's.)
+                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
                 const auto written = unit_.find_expression(*declaration->vhdl->initializer);
-                if (!bounds && written && written->vhdl != nullptr
+                if (written && written->vhdl != nullptr
                     && (written->vhdl->kind == vhdl::ExpressionKind::string_literal
                         || (written->vhdl->kind == vhdl::ExpressionKind::aggregate
                             && vhdl::positional_aggregate(*written->vhdl)))) {
@@ -14143,6 +14133,19 @@ private:
                                                          : start->first + (*length - 1);
                         bounds = std::pair { start->first, right };
                     }
+                }
+                const auto value = bounds ? std::nullopt
+                                          : evaluate_vhdl_value(*declaration->vhdl->initializer);
+                if (value && value->kind == VhdlConstantValue::Kind::packed
+                    && (value->packed.bits.empty()
+                        || vhdl_range_width(value->packed.left_bound,
+                               value->packed.right_bound)
+                            == value->packed.bits.size())) {
+                    bounds = std::pair { value->packed.left_bound, value->packed.right_bound };
+                } else if (value && value->kind == VhdlConstantValue::Kind::array
+                    && (!value->array_null || attribute == Attribute::left
+                        || attribute == Attribute::right)) {
+                    bounds = std::pair { value->array_left, value->array_right };
                 }
                 if (bounds) {
                     return attribute == Attribute::left ? bounds->first
