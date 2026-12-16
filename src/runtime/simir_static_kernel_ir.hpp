@@ -1749,8 +1749,16 @@ public:
     }
 
 private:
-    // Decodes the held bytes (simir_static_kernel_compiled.cpp).
-    void hold() const;
+    // Decodes the held bytes on first use (inline: the bytecode tier reads
+    // an instruction through it per step).
+    void hold() const
+    {
+        if (!held_) [[unlikely]] {
+            decode();
+        }
+    }
+    // (simir_static_kernel_compiled.cpp)
+    void decode() const;
     mutable std::vector<KInst> code_;
     mutable std::string encoded_;
     mutable std::size_t count_ { };
