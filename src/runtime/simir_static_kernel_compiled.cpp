@@ -78,7 +78,9 @@ namespace {
 namespace {
 
 // v19 (12-13): container ids kept by failed members (Q-C4-4).
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v20" };
+// v21 (12-16): contextual bound fields and frame saves' wide ranges (a
+// restored contextual program read its 'EVENT from the wrong history).
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v21" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.

@@ -1819,6 +1819,7 @@ tests/cmake/RunScopeTaskCase.cmake
 tests/cmake/RunSdfVitalCase.cmake
 tests/cmake/RunStopResumeCase.cmake
 tests/cmake/RunTraceChannelsCase.cmake
+tests/cmake/RunTwiceCase.cmake
 tests/cmake/RunUvmSaveRestartCase.cmake
 tests/cmake/release_assertion_witness.cpp
 tests/compiler/cache_test.cpp
@@ -2458,6 +2459,7 @@ tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd
 tests/fixtures/compliance/bf_vhdl_shared_string_variable_report.vhd
+tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd
 tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd
 tests/fixtures/compliance/d8_aggregate_unconstrained_rows.vhd

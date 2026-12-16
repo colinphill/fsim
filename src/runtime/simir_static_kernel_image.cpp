@@ -71,7 +71,8 @@ using namespace static_kernel_compiled_detail;
 namespace {
 
 // v19 (12-13): Member field order (Q-C4-7b) and container ids kept by failed members (Q-C4-4).
-constexpr std::string_view image_magic { "fsim-static-kernel-image-v20" };
+// v21 (12-16): bodies carry contextual bound fields and frame saves' wide ranges.
+constexpr std::string_view image_magic { "fsim-static-kernel-image-v21" };
 
 template <typename T>
 struct is_vector : std::false_type { };

@@ -7174,6 +7174,24 @@ if(TARGET fsim)
       LABELS "application;compliance"
       TIMEOUT 300
       ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
+    # A procedure's signal parameter's 'EVENT, 'LAST_VALUE and RISING_EDGE,
+    # and a bus-functional procedure waiting for clock edges through it, on
+    # every run of a workspace (the later ones restore the kernel image):
+    # bytecode bodies, then generated code from the first activation.
+    foreach(rerun_mode IN ITEMS default native)
+      add_test(
+        NAME fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_${rerun_mode}
+        COMMAND "${CMAKE_COMMAND}"
+          "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+          "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd"
+          "-DFSIM_TOP=bf_vhdl_signal_param_event_rerun"
+          "-DFSIM_RUNS=3"
+          -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunTwiceCase.cmake")
+      set_tests_properties(fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_${rerun_mode}
+        PROPERTIES LABELS "application;compliance;vhdl" TIMEOUT 400)
+    endforeach()
+    set_tests_properties(fsim.compliance.bf_vhdl_signal_param_event_rerun.rerun_native
+      PROPERTIES ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=0")
     # Deletes in the middle of an associative array of wide elements by the
     # bytecode tier and by generated code (inline: the same shorter side
     # moves, the runtime only when the front gap has no room), which move

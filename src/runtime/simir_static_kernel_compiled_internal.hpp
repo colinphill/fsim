@@ -1490,6 +1490,10 @@ public:
         // The statements a watching observer flushes at; part of the
         // template's code key, so a restored body must carry them.
         raw(body.statement_starts);
+        // A contextual program's bound fields (bind_contextual_fields): its
+        // instructions are stored rewritten, so a restored body needs them.
+        raw(body.bound_fields);
+        put(body.bound_slot_count);
         grouped(body.variable_stores);
         grouped(body.container_publishes);
         grouped(body.u_operand_begin);
@@ -1508,7 +1512,11 @@ public:
             put(save.pairs);
             put(save.register_begin);
             put(save.register_end);
+            put(save.pc);
+            put(save.wide_begin);
+            put(save.wide_end);
         });
+        grouped(body.frame_wide);
         list(body.frame_items, [&](const CompiledBody::FrameItem& item) {
             put(item.index);
             put(item.count);
@@ -1916,6 +1924,7 @@ public:
             && grouped(body.return_targets) && grouped(body.live_at_entry)
             && get(body.shadow_base) && get(body.weak) && raw(body.tracked)
             && raw(body.u_mode) && raw(body.statement_starts)
+            && raw(body.bound_fields) && get(body.bound_slot_count)
             && grouped(body.variable_stores)
             && grouped(body.container_publishes)
             && grouped(body.u_operand_begin)
@@ -1928,8 +1937,10 @@ public:
             && list(body.frame_saves, [&](CompiledBody::FrameSave& save) {
                    return get(save.identity) && get(save.item_begin)
                        && get(save.item_end) && get(save.pairs)
-                       && get(save.register_begin) && get(save.register_end);
+                       && get(save.register_begin) && get(save.register_end)
+                       && get(save.pc) && get(save.wide_begin) && get(save.wide_end);
                })
+            && grouped(body.frame_wide)
             && list(body.frame_items, [&](CompiledBody::FrameItem& item) {
                    return get(item.index) && get(item.count) && get(item.offset);
                })
