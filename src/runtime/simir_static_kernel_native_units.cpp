@@ -476,12 +476,18 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
                     {
                         std::unique_lock lock { compiler->mutex };
                         compiler->wake.wait(lock, [&] {
-                            return compiler->stop || !compiler->requests.empty();
+                            return compiler->stop || !compiler->requests.empty()
+                                || !compiler->upgrades.empty();
                         });
                         if (compiler->stop) {
                             return;
                         }
-                        batch.swap(compiler->requests);
+                        if (!compiler->requests.empty()) {
+                            batch.swap(compiler->requests);
+                        } else {
+                            batch.push_back(std::move(compiler->upgrades.back()));
+                            compiler->upgrades.pop_back();
+                        }
                     }
                     std::vector<StaticKernelTemplate> code;
                     code.reserve(batch.size());
@@ -580,8 +586,35 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
                          std::chrono::steady_clock::now().time_since_epoch()).count()
                   << " templates=" << done.size() << '\n';
     }
+    // H5-B tier-up: a small template's first code is the fast tier's, so it
+    // runs as soon as it would without; once installed, the same template
+    // compiles again on the optimizing backend in the background, and that
+    // code replaces it (FSIM_STATIC_KERNEL_TIER_UP_MAX=N instructions;
+    // default 0: off). Frames hold KIR positions, so a suspended run
+    // resumes in either code; direct sites replan on the new entry.
+    // Measured 12-15 (N=512): scoreboard first run 6.9 -> 6.6 s, but cr_fc's
+    // first run 5.5 -> 7.8-8.4 s with its main thread off the CPU ~4 s while
+    // the worker compiled (not yet traced to its lock), so it stays off.
+    static const std::size_t tier_up_max = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_TIER_UP_MAX");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                               : std::size_t { 0 };
+    }();
+    if (lazy_tier_up_.size() < lazy_templates_.size()) {
+        lazy_tier_up_.resize(lazy_templates_.size(), 0U);
+    }
+    std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> upgrades;
     for (const auto& [index, entry] : done) {
         if (entry == nullptr) {
+            continue;
+        }
+        if (lazy_tier_up_[index] == 1U) {
+            // The optimizing backend's code of a template already running.
+            lazy_tier_up_[index] = 2U;
+            // (A direct site replans when its callee's entry changes.)
+            for (auto* unit : lazy_templates_[index].units) {
+                unit->entry = entry;
+            }
             continue;
         }
         for (auto* unit : lazy_templates_[index].units) {
@@ -589,6 +622,25 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
                 unit->entry = entry;
                 ++native_units_;
             }
+        }
+        const auto& code = lazy_templates_[index].code;
+        const auto size = code.body->code.size();
+        if (lazy_tier_up_[index] == 0U && code.tier < 2U && size >= 64U && size <= tier_up_max) {
+            lazy_tier_up_[index] = 1U;
+            auto upgraded = code;
+            upgraded.tier = 2U;
+            upgrades.emplace_back(index, upgraded);
+        }
+    }
+    if (!upgrades.empty()) {
+        {
+            const std::scoped_lock lock { lazy_compiler_->mutex };
+            lazy_compiler_->upgrades.insert(lazy_compiler_->upgrades.end(),
+                upgrades.begin(), upgrades.end());
+        }
+        lazy_compiler_->wake.notify_one();
+        if (profile_) {
+            std::cerr << "fsim-kernel: tier-up queued templates=" << upgrades.size() << '\n';
         }
     }
 }

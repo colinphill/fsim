@@ -5663,6 +5663,9 @@ private:
     /// queued with it (queue_lazy_template), and whether it was queued.
     std::vector<std::vector<std::uint32_t>> lazy_callees_;
     std::vector<std::uint8_t> lazy_due_;
+    /// Per lazy template: 1 its optimizing-backend code is compiling, 2
+    /// installed (install_lazy_templates, H5-B tier-up).
+    std::vector<std::uint8_t> lazy_tier_up_;
     void queue_lazy_template(std::uint32_t lazy_template);
     /// Two-state templates' full-semantics code, compiled on demand.
     std::vector<LazyTemplate> full_templates_;
@@ -5683,6 +5686,10 @@ private:
         std::condition_variable wake;
         /// Templates (by lazy_templates_ index) to compile, with their code.
         std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> requests;
+        /// Tier-up recompilations (install_lazy_templates): one at a time
+        /// and only while no request waits, so the end of a run waits on
+        /// one small compilation at most (the rest are dropped).
+        std::vector<std::pair<std::uint32_t, StaticKernelTemplate>> upgrades;
         /// Compiled: the template and its entry (null: none built).
         std::vector<std::pair<std::uint32_t, StaticKernelNativeEntry>> done;
         std::exception_ptr failure;

@@ -2147,3 +2147,4 @@ kernel.impl	profile_wide_ops_	Prof	profile counters
 kernel.impl	profile_wide_containers_	Prof	profile counters
 kernel.member	fixed_containers	D	static member structure from the plan (H4(b) tuple member: its slots' objects fixed at kernel build)
 kernel.container	element_planes	D	container map from the artifact (two planes, or four for nine-valued elements)
+kernel.impl	lazy_tier_up_	W	lazy compilation bookkeeping (H5-B tier-up): which templates recompile on the optimizing backend; never run state
