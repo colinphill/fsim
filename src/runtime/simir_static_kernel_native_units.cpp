@@ -2277,6 +2277,16 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                     if (&members_[member].native == units[unit].native) {
                         example[index]
                             = impl_.processes.program_view(members_[member].process).name();
+                        // (A program's: the first statement it has a source
+                        // for, so a hot template can be named.)
+                        const auto& operations = std::as_const(members_[member]).operations();
+                        for (std::uint32_t at = 0U; at < operations.size() && at < 4096U; ++at) {
+                            if (const auto where = statement_source(operations, at)) {
+                                example[index] += " source=" + where->path.str()
+                                    + ":" + std::to_string(where->line);
+                                break;
+                            }
+                        }
                     }
                 }
             }
