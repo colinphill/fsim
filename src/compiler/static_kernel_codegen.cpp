@@ -5733,6 +5733,22 @@ public:
                 spine_.clear();
                 spine_.insert(blocks_[at]);
             }
+            if (dump_kop_blocks()
+                && builder_.GetInsertBlock()->getTerminator() == nullptr) {
+                // FSIM_STATIC_KERNEL_DUMP_IR: each instruction's code starts
+                // in a block named for its operation (k<at>.<op>), so the
+                // dump's code attributes to operations.
+                const auto op = static_cast<std::size_t>(body_.code[at].op);
+                auto* named = llvm::BasicBlock::Create(context_,
+                    "k" + std::to_string(at) + "."
+                        + std::string { op < detail::kop_names.size()
+                                ? detail::kop_names[op] : std::string_view { "op" } }
+                        + "." + std::to_string(body_.code[at].sub),
+                    &function_);
+                builder_.CreateBr(named);
+                builder_.SetInsertPoint(named);
+                spine_.insert(named);
+            }
             last_unknown_ = nullptr;
             last_weak_ = nullptr;
             insert_unknown_ = nullptr;
@@ -6604,194 +6620,235 @@ private:
     /// file, as the helper reads and writes them.
     void emit_program_call(const KInst& inst, const std::uint32_t at)
     {
+        // The invocation's code is one function per module (H5-A: it was
+        // ~430 IR instructions at every site), table-driven by the site.
+        auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+            { ptr_, ptr_, i32_, i32_ }, false);
+        builder_.CreateCall(type, program_call_function(type),
+            { frame_, registers_, llvm::ConstantInt::get(i32_, inst.z),
+                llvm::ConstantInt::get(i32_, at) });
+        // Both paths read and write registers through the pointer.
+        cache_.clear();
+        check_status();
+    }
+
+    /// The module's program-call function (emit_program_call): arguments the
+    /// invoking frame, its register file, the site's ordinal and the
+    /// invoking instruction.
+    [[nodiscard]] llvm::Function* program_call_function(llvm::FunctionType* type)
+    {
+        constexpr const char* name = "fsim_sk_program_call_site";
+        if (auto* existing = module_.getFunction(name)) {
+            return existing;
+        }
+        auto* fn = llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage, name,
+            module_);
+        // (The templates' function attributes: target, frame pointer.)
+        fn->addFnAttrs(llvm::AttrBuilder(context_, function_.getAttributes().getFnAttrs()));
+        fn->removeFnAttr(llvm::Attribute::AlwaysInline);
+        fn->addFnAttr(llvm::Attribute::NoInline);
+        auto* caller = fn->getArg(0U);
+        auto* registers = fn->getArg(1U);
+        auto* z = fn->getArg(2U);
+        auto* at = fn->getArg(3U);
+        auto* start = llvm::BasicBlock::Create(context_, "entry", fn);
+        llvm::IRBuilder<> allocas(start);
+        llvm::IRBuilder<> ir(context_);
+        auto* first = llvm::BasicBlock::Create(context_, "pcall", fn);
+        ir.SetInsertPoint(first);
+        const auto frame_at = [&](const std::uint64_t offset) {
+            return ir.CreateConstInBoundsGEP1_64(i8_, caller, offset);
+        };
+        llvm::Value* callee_slot = nullptr;
+        llvm::Value* counter_slot = nullptr;
         auto* helper_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
             { ptr_, ptr_, i32_ }, false);
         auto* finish_type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
             { ptr_, ptr_, i32_, ptr_, i32_ }, false);
         auto* entry_type = llvm::FunctionType::get(i32_, { ptr_, ptr_ }, false);
-        auto* slow = llvm::BasicBlock::Create(context_, "pcall_slow", &function_);
-        auto* done = llvm::BasicBlock::Create(context_, "pcall_done", &function_);
+        auto* slow = llvm::BasicBlock::Create(context_, "pcall_slow", fn);
+        auto* done = llvm::BasicBlock::Create(context_, "pcall_done", fn);
         const auto field = [&](llvm::Value* base, const std::uint64_t offset) {
-            return builder_.CreateConstInBoundsGEP1_64(i8_, base, offset);
+            return ir.CreateConstInBoundsGEP1_64(i8_, base, offset);
         };
         // Continues in a new block when `condition` holds, else the helper.
         const auto require = [&](llvm::Value* condition, const char* name) {
-            auto* next = llvm::BasicBlock::Create(context_, name, &function_);
-            builder_.CreateCondBr(condition, next, slow);
-            builder_.SetInsertPoint(next);
+            auto* next = llvm::BasicBlock::Create(context_, name, fn);
+            ir.CreateCondBr(condition, next, slow);
+            ir.SetInsertPoint(next);
         };
-        auto* table = builder_.CreateLoad(ptr_, frame_field(200U));
-        require(builder_.CreateIsNotNull(table), "pcall_table");
-        auto* member32 = builder_.CreateLoad(i32_, frame_field(32U));
-        require(builder_.CreateICmpULT(member32, builder_.CreateLoad(i32_, field(table, 8U))),
+        auto* table = ir.CreateLoad(ptr_, frame_at(200U));
+        require(ir.CreateIsNotNull(table), "pcall_table");
+        auto* member32 = ir.CreateLoad(i32_, frame_at(32U));
+        require(ir.CreateICmpULT(member32, ir.CreateLoad(i32_, field(table, 8U))),
             "pcall_member");
-        auto* rows = builder_.CreateLoad(ptr_, table);
-        auto* member = builder_.CreateZExt(member32, i64_);
-        auto* row = builder_.CreateLoad(ptr_, builder_.CreateInBoundsGEP(ptr_, rows, member));
-        require(builder_.CreateIsNotNull(row), "pcall_row");
-        auto* site = field(row, static_cast<std::uint64_t>(inst.z) * 216U);
-        require(builder_.CreateAnd(
-                    builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(site, 0U)),
+        auto* rows = ir.CreateLoad(ptr_, table);
+        auto* member = ir.CreateZExt(member32, i64_);
+        auto* row = ir.CreateLoad(ptr_, ir.CreateInBoundsGEP(ptr_, rows, member));
+        require(ir.CreateIsNotNull(row), "pcall_row");
+        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(216U)));
+        require(ir.CreateAnd(
+                    ir.CreateICmpEQ(ir.CreateLoad(i32_, field(site, 0U)),
                         llvm::ConstantInt::get(i32_, 1U)),
-                    builder_.CreateAnd(
-                        builder_.CreateICmpEQ(builder_.CreateLoad(i64_, field(site, 120U)),
-                            builder_.CreateLoad(i64_, field(table, 16U))),
-                        builder_.CreateICmpEQ(builder_.CreateLoad(ptr_, field(site, 128U)),
-                            builder_.CreateLoad(ptr_, frame_field(48U))))),
+                    ir.CreateAnd(
+                        ir.CreateICmpEQ(ir.CreateLoad(i64_, field(site, 120U)),
+                            ir.CreateLoad(i64_, field(table, 16U))),
+                        ir.CreateICmpEQ(ir.CreateLoad(ptr_, field(site, 128U)),
+                            ir.CreateLoad(ptr_, frame_at(48U))))),
             "pcall_planned");
-        auto* entry = builder_.CreateLoad(ptr_, builder_.CreateLoad(ptr_, field(site, 16U)));
-        require(builder_.CreateAnd(builder_.CreateIsNotNull(entry),
-                    builder_.CreateICmpEQ(entry, builder_.CreateLoad(ptr_, field(site, 112U)))),
+        auto* entry = ir.CreateLoad(ptr_, ir.CreateLoad(ptr_, field(site, 16U)));
+        require(ir.CreateAnd(ir.CreateIsNotNull(entry),
+                    ir.CreateICmpEQ(entry, ir.CreateLoad(ptr_, field(site, 112U)))),
             "pcall_compiled");
-        auto* active = builder_.CreateLoad(ptr_, field(site, 72U));
-        auto* generic_mode = builder_.CreateLoad(ptr_, field(site, 80U));
-        require(builder_.CreateAnd(
-                    builder_.CreateICmpEQ(builder_.CreateLoad(i8_, active),
+        auto* active = ir.CreateLoad(ptr_, field(site, 72U));
+        auto* generic_mode = ir.CreateLoad(ptr_, field(site, 80U));
+        require(ir.CreateAnd(
+                    ir.CreateICmpEQ(ir.CreateLoad(i8_, active),
                         llvm::ConstantInt::get(i8_, 0U)),
-                    builder_.CreateICmpEQ(builder_.CreateLoad(i8_, generic_mode),
+                    ir.CreateICmpEQ(ir.CreateLoad(i8_, generic_mode),
                         llvm::ConstantInt::get(i8_, 0U))),
             "pcall_idle");
-        // A two-state callee (StaticKernelProgramSite::registers_known) runs
+        // A two-state callee (StaticKernelProgramSite::registersknown) runs
         // here only as run_behavioral_code would run its two-state code:
         // its registers known, two-state code not switched off.
-        auto* known = builder_.CreateLoad(ptr_, field(site, 168U));
-        auto* two_state = builder_.CreateIsNotNull(known);
+        auto* known = ir.CreateLoad(ptr_, field(site, 168U));
+        auto* two_state = ir.CreateIsNotNull(known);
         {
-            auto* check = llvm::BasicBlock::Create(context_, "pcall_two_state", &function_);
-            auto* checked = llvm::BasicBlock::Create(context_, "pcall_two_state_ok", &function_);
-            builder_.CreateCondBr(two_state, check, checked);
-            builder_.SetInsertPoint(check);
-            auto* off = builder_.CreateLoad(ptr_, field(site, 176U));
-            require(builder_.CreateAnd(
-                        builder_.CreateICmpNE(builder_.CreateLoad(i8_, known),
+            auto* check = llvm::BasicBlock::Create(context_, "pcall_two_state", fn);
+            auto* checked = llvm::BasicBlock::Create(context_, "pcall_two_state_ok", fn);
+            ir.CreateCondBr(two_state, check, checked);
+            ir.SetInsertPoint(check);
+            auto* off = ir.CreateLoad(ptr_, field(site, 176U));
+            require(ir.CreateAnd(
+                        ir.CreateICmpNE(ir.CreateLoad(i8_, known),
                             llvm::ConstantInt::get(i8_, 0U)),
-                        builder_.CreateICmpEQ(builder_.CreateLoad(i8_, off),
+                        ir.CreateICmpEQ(ir.CreateLoad(i8_, off),
                             llvm::ConstantInt::get(i8_, 0U))),
                 "pcall_known");
-            builder_.CreateBr(checked);
-            builder_.SetInsertPoint(checked);
+            ir.CreateBr(checked);
+            ir.SetInsertPoint(checked);
         }
         {
             // The activation's containers and strings (a failure ends the
             // call: the frame's status says how).
-            auto* prepare = llvm::BasicBlock::Create(context_, "pcall_prepare", &function_);
-            auto* prepared = llvm::BasicBlock::Create(context_, "pcall_prepared", &function_);
-            builder_.CreateCondBr(builder_.CreateICmpNE(builder_.CreateLoad(i32_, field(site, 136U)),
+            auto* prepare = llvm::BasicBlock::Create(context_, "pcall_prepare", fn);
+            auto* prepared = llvm::BasicBlock::Create(context_, "pcall_prepared", fn);
+            ir.CreateCondBr(ir.CreateICmpNE(ir.CreateLoad(i32_, field(site, 136U)),
                                       llvm::ConstantInt::get(i32_, 0U)),
                 prepare, prepared);
-            builder_.SetInsertPoint(prepare);
+            ir.SetInsertPoint(prepare);
             auto* prepare_type = llvm::FunctionType::get(i32_, { ptr_, i32_ }, false);
-            auto* failed = builder_.CreateCall(prepare_type,
+            auto* failed = ir.CreateCall(prepare_type,
                 helper_symbol("fsim_sk_program_prepare", prepare_type),
-                { frame_, llvm::ConstantInt::get(i32_, at) });
-            builder_.CreateCondBr(builder_.CreateICmpNE(failed, llvm::ConstantInt::get(i32_, 0U)),
+                { caller, at });
+            ir.CreateCondBr(ir.CreateICmpNE(failed, llvm::ConstantInt::get(i32_, 0U)),
                 done, prepared);
-            builder_.SetInsertPoint(prepared);
+            ir.SetInsertPoint(prepared);
         }
-        auto* callee_registers = builder_.CreateLoad(ptr_, field(site, 24U));
-        auto* copies = builder_.CreateLoad(ptr_, field(site, 96U));
-        auto* in = builder_.CreateLoad(i32_, field(site, 104U));
-        auto* out = builder_.CreateLoad(i32_, field(site, 108U));
+        auto* callee_registers = ir.CreateLoad(ptr_, field(site, 24U));
+        auto* copies = ir.CreateLoad(ptr_, field(site, 96U));
+        auto* in = ir.CreateLoad(i32_, field(site, 104U));
+        auto* out = ir.CreateLoad(i32_, field(site, 108U));
         // Register pairs [first, first + count) of `copies`: to[b] = from[a]
         // (both words). (The counter is a stack slot: the folding builder
         // would take a PHI whose back edge is not added yet for its first
         // value.)
-        if (program_call_counter_ == nullptr) {
-            program_call_counter_ = entry_builder().CreateAlloca(i32_, nullptr, "pcall_index");
+        if (counter_slot == nullptr) {
+            counter_slot = allocas.CreateAlloca(i32_, nullptr, "pcall_index");
         }
-        auto* counter = program_call_counter_;
+        auto* counter = counter_slot;
         const auto copy_words = [&](llvm::Value* first, llvm::Value* count, llvm::Value* from,
                                     llvm::Value* to, const char* name) {
             auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head",
-                &function_);
+                fn);
             auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body",
-                &function_);
+                fn);
             auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end",
-                &function_);
-            builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
-            builder_.CreateBr(head);
-            builder_.SetInsertPoint(head);
-            auto* index = builder_.CreateLoad(i32_, counter);
-            builder_.CreateCondBr(builder_.CreateICmpULT(index, count), body, after);
-            builder_.SetInsertPoint(body);
-            auto* pair = builder_.CreateZExt(
-                builder_.CreateShl(builder_.CreateAdd(first, index), 1U), i64_);
-            auto* a = builder_.CreateZExt(
-                builder_.CreateLoad(i32_, builder_.CreateInBoundsGEP(i32_, copies, pair)), i64_);
-            auto* b = builder_.CreateZExt(builder_.CreateLoad(i32_,
-                    builder_.CreateInBoundsGEP(i32_, copies,
-                        builder_.CreateAdd(pair, constant(1U)))),
+                fn);
+            ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter);
+            ir.CreateCondBr(ir.CreateICmpULT(index, count), body, after);
+            ir.SetInsertPoint(body);
+            auto* pair = ir.CreateZExt(
+                ir.CreateShl(ir.CreateAdd(first, index), 1U), i64_);
+            auto* a = ir.CreateZExt(
+                ir.CreateLoad(i32_, ir.CreateInBoundsGEP(i32_, copies, pair)), i64_);
+            auto* b = ir.CreateZExt(ir.CreateLoad(i32_,
+                    ir.CreateInBoundsGEP(i32_, copies,
+                        ir.CreateAdd(pair, constant(1U)))),
                 i64_);
             for (std::uint64_t word = 0U; word < 2U; ++word) {
-                auto* value = builder_.CreateLoad(i64_,
-                    builder_.CreateInBoundsGEP(i64_, from,
-                        builder_.CreateAdd(builder_.CreateShl(a, 1U), constant(word))));
-                builder_.CreateStore(value,
-                    builder_.CreateInBoundsGEP(i64_, to,
-                        builder_.CreateAdd(builder_.CreateShl(b, 1U), constant(word))));
+                auto* value = ir.CreateLoad(i64_,
+                    ir.CreateInBoundsGEP(i64_, from,
+                        ir.CreateAdd(ir.CreateShl(a, 1U), constant(word))));
+                ir.CreateStore(value,
+                    ir.CreateInBoundsGEP(i64_, to,
+                        ir.CreateAdd(ir.CreateShl(b, 1U), constant(word))));
             }
-            builder_.CreateStore(
-                builder_.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
-            builder_.CreateBr(head);
-            builder_.SetInsertPoint(after);
+            ir.CreateStore(
+                ir.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
         };
-        copy_words(llvm::ConstantInt::get(i32_, 0U), in, registers_, callee_registers,
+        copy_words(llvm::ConstantInt::get(i32_, 0U), in, registers, callee_registers,
             "pcall_in");
         // `checks`: live, unread, in_check, in_zero, out_check, out_zero
         // pairs (StaticKernelProgramSite).
-        auto* checks = builder_.CreateLoad(ptr_, field(site, 152U));
-        auto* live = builder_.CreateLoad(i32_, field(site, 160U));
-        auto* unread = builder_.CreateLoad(i32_, field(site, 164U));
-        auto* in_check_end = builder_.CreateAdd(builder_.CreateAdd(live, unread),
-            builder_.CreateLoad(i32_, field(site, 200U)));
-        auto* in_zero_end = builder_.CreateAdd(in_check_end,
-            builder_.CreateLoad(i32_, field(site, 204U)));
-        auto* out_check_end = builder_.CreateAdd(in_zero_end,
-            builder_.CreateLoad(i32_, field(site, 208U)));
-        auto* out_zero_end = builder_.CreateAdd(out_check_end,
-            builder_.CreateLoad(i32_, field(site, 212U)));
+        auto* checks = ir.CreateLoad(ptr_, field(site, 152U));
+        auto* live = ir.CreateLoad(i32_, field(site, 160U));
+        auto* unread = ir.CreateLoad(i32_, field(site, 164U));
+        auto* in_check_end = ir.CreateAdd(ir.CreateAdd(live, unread),
+            ir.CreateLoad(i32_, field(site, 200U)));
+        auto* in_zero_end = ir.CreateAdd(in_check_end,
+            ir.CreateLoad(i32_, field(site, 204U)));
+        auto* out_check_end = ir.CreateAdd(in_zero_end,
+            ir.CreateLoad(i32_, field(site, 208U)));
+        auto* out_zero_end = ir.CreateAdd(out_check_end,
+            ir.CreateLoad(i32_, field(site, 212U)));
         // Pair `index` of `checks`.
         const auto pair_at = [&](llvm::Value* index) {
-            auto* pair = builder_.CreateZExt(builder_.CreateShl(index, 1U), i64_);
-            auto* first = builder_.CreateZExt(
-                builder_.CreateLoad(i32_, builder_.CreateInBoundsGEP(i32_, checks, pair)), i64_);
-            auto* second = builder_.CreateZExt(builder_.CreateLoad(i32_,
-                    builder_.CreateInBoundsGEP(i32_, checks,
-                        builder_.CreateAdd(pair, constant(1U)))),
+            auto* pair = ir.CreateZExt(ir.CreateShl(index, 1U), i64_);
+            auto* first = ir.CreateZExt(
+                ir.CreateLoad(i32_, ir.CreateInBoundsGEP(i32_, checks, pair)), i64_);
+            auto* second = ir.CreateZExt(ir.CreateLoad(i32_,
+                    ir.CreateInBoundsGEP(i32_, checks,
+                        ir.CreateAdd(pair, constant(1U)))),
                 i64_);
             return std::pair { first, second };
         };
         const auto word_in = [&](llvm::Value* base, llvm::Value* reg, const std::uint64_t word) {
-            return builder_.CreateInBoundsGEP(i64_, base,
-                builder_.CreateAdd(builder_.CreateShl(reg, 1U), constant(word)));
+            return ir.CreateInBoundsGEP(i64_, base,
+                ir.CreateAdd(ir.CreateShl(reg, 1U), constant(word)));
         };
         // Pairs [first, end): `each` ends its block, branching to the given
         // next block.
         const auto each_pair = [&](llvm::Value* first, llvm::Value* end, const char* name,
                                    const auto& each) {
             auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head",
-                &function_);
+                fn);
             auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body",
-                &function_);
+                fn);
             auto* next = llvm::BasicBlock::Create(context_, std::string { name } + "_next",
-                &function_);
+                fn);
             auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end",
-                &function_);
-            builder_.CreateStore(first, counter);
-            builder_.CreateBr(head);
-            builder_.SetInsertPoint(head);
-            auto* index = builder_.CreateLoad(i32_, counter);
-            builder_.CreateCondBr(builder_.CreateICmpULT(index, end), body, after);
-            builder_.SetInsertPoint(body);
+                fn);
+            ir.CreateStore(first, counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter);
+            ir.CreateCondBr(ir.CreateICmpULT(index, end), body, after);
+            ir.SetInsertPoint(body);
             const auto [a, b] = pair_at(index);
             each(a, b, next);
-            builder_.SetInsertPoint(next);
-            builder_.CreateStore(
-                builder_.CreateAdd(builder_.CreateLoad(i32_, counter),
+            ir.SetInsertPoint(next);
+            ir.CreateStore(
+                ir.CreateAdd(ir.CreateLoad(i32_, counter),
                     llvm::ConstantInt::get(i32_, 1U)),
                 counter);
-            builder_.CreateBr(head);
-            builder_.SetInsertPoint(after);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
         };
         // A shadow pair's words selected by `words` (1 the unknown word, 2
         // the weak word) hold no marks, else `fails`.
@@ -6800,14 +6857,14 @@ private:
                        llvm::BasicBlock* next) {
                 auto* marks = constant(0U);
                 for (std::uint64_t word = 0U; word < 2U; ++word) {
-                    marks = builder_.CreateOr(marks,
-                        builder_.CreateSelect(
-                            builder_.CreateICmpNE(
-                                builder_.CreateAnd(words, constant(1U << word)), constant(0U)),
-                            builder_.CreateLoad(i64_, word_in(base, shadow, word)),
+                    marks = ir.CreateOr(marks,
+                        ir.CreateSelect(
+                            ir.CreateICmpNE(
+                                ir.CreateAnd(words, constant(1U << word)), constant(0U)),
+                            ir.CreateLoad(i64_, word_in(base, shadow, word)),
                             constant(0U)));
                 }
-                builder_.CreateCondBr(builder_.CreateICmpNE(marks, constant(0U)), fails, next);
+                ir.CreateCondBr(ir.CreateICmpNE(marks, constant(0U)), fails, next);
             };
         };
         // Clears the shadow pair's words selected by `words`.
@@ -6815,141 +6872,141 @@ private:
             return [&, base](llvm::Value* shadow, llvm::Value* words, llvm::BasicBlock* next) {
                 for (std::uint64_t word = 0U; word < 2U; ++word) {
                     auto* at = word_in(base, shadow, word);
-                    builder_.CreateStore(
-                        builder_.CreateSelect(
-                            builder_.CreateICmpNE(
-                                builder_.CreateAnd(words, constant(1U << word)), constant(0U)),
-                            constant(0U), builder_.CreateLoad(i64_, at)),
+                    ir.CreateStore(
+                        ir.CreateSelect(
+                            ir.CreateICmpNE(
+                                ir.CreateAnd(words, constant(1U << word)), constant(0U)),
+                            constant(0U), ir.CreateLoad(i64_, at)),
                         at);
                 }
-                builder_.CreateBr(next);
+                ir.CreateBr(next);
             };
         };
-        each_pair(builder_.CreateAdd(live, unread), in_check_end, "pcall_in_check",
-            no_marks(registers_, slow));
+        each_pair(ir.CreateAdd(live, unread), in_check_end, "pcall_in_check",
+            no_marks(registers, slow));
         each_pair(in_check_end, in_zero_end, "pcall_in_zero", clear(callee_registers));
         {
             // Two-state: the registers it reads first hold known values
             // (else the helper runs the full code), and those it only
             // writes lose their marks (run_behavioral_code's inputs_known
             // and unread).
-            auto* check = llvm::BasicBlock::Create(context_, "pcall_live", &function_);
-            auto* checked = llvm::BasicBlock::Create(context_, "pcall_live_ok", &function_);
-            builder_.CreateCondBr(two_state, check, checked);
-            builder_.SetInsertPoint(check);
+            auto* check = llvm::BasicBlock::Create(context_, "pcall_live", fn);
+            auto* checked = llvm::BasicBlock::Create(context_, "pcall_live_ok", fn);
+            ir.CreateCondBr(two_state, check, checked);
+            ir.SetInsertPoint(check);
             const auto word_of = [&](llvm::Value* reg, const std::uint64_t word) {
                 return word_in(callee_registers, reg, word);
             };
             each_pair(llvm::ConstantInt::get(i32_, 0U), live, "pcall_live",
                 [&](llvm::Value* reg, llvm::Value* shadow, llvm::BasicBlock* next) {
                     auto* tracked = llvm::BasicBlock::Create(context_, "pcall_live_shadow",
-                        &function_);
+                        fn);
                     auto* value_known = llvm::BasicBlock::Create(context_, "pcall_live_known",
-                        &function_);
-                    builder_.CreateCondBr(builder_.CreateICmpNE(
-                                              builder_.CreateLoad(i64_, word_of(reg, 1U)),
+                        fn);
+                    ir.CreateCondBr(ir.CreateICmpNE(
+                                              ir.CreateLoad(i64_, word_of(reg, 1U)),
                                               constant(0U)),
                         slow, value_known);
-                    builder_.SetInsertPoint(value_known);
-                    builder_.CreateCondBr(builder_.CreateICmpNE(shadow, constant(0U)), tracked,
+                    ir.SetInsertPoint(value_known);
+                    ir.CreateCondBr(ir.CreateICmpNE(shadow, constant(0U)), tracked,
                         next);
-                    builder_.SetInsertPoint(tracked);
-                    builder_.CreateCondBr(builder_.CreateICmpNE(
-                                              builder_.CreateOr(
-                                                  builder_.CreateLoad(i64_, word_of(shadow, 0U)),
-                                                  builder_.CreateLoad(i64_, word_of(shadow, 1U))),
+                    ir.SetInsertPoint(tracked);
+                    ir.CreateCondBr(ir.CreateICmpNE(
+                                              ir.CreateOr(
+                                                  ir.CreateLoad(i64_, word_of(shadow, 0U)),
+                                                  ir.CreateLoad(i64_, word_of(shadow, 1U))),
                                               constant(0U)),
                         slow, next);
                 });
-            each_pair(live, builder_.CreateAdd(live, unread), "pcall_unread",
+            each_pair(live, ir.CreateAdd(live, unread), "pcall_unread",
                 [&](llvm::Value* reg, llvm::Value* shadow, llvm::BasicBlock* next) {
                     auto* tracked = llvm::BasicBlock::Create(context_, "pcall_unread_shadow",
-                        &function_);
-                    builder_.CreateStore(constant(0U), word_of(reg, 1U));
-                    builder_.CreateCondBr(builder_.CreateICmpNE(shadow, constant(0U)), tracked,
+                        fn);
+                    ir.CreateStore(constant(0U), word_of(reg, 1U));
+                    ir.CreateCondBr(ir.CreateICmpNE(shadow, constant(0U)), tracked,
                         next);
-                    builder_.SetInsertPoint(tracked);
-                    builder_.CreateStore(constant(0U), word_of(shadow, 0U));
-                    builder_.CreateStore(constant(0U), word_of(shadow, 1U));
-                    builder_.CreateBr(next);
+                    ir.SetInsertPoint(tracked);
+                    ir.CreateStore(constant(0U), word_of(shadow, 0U));
+                    ir.CreateStore(constant(0U), word_of(shadow, 1U));
+                    ir.CreateBr(next);
                 });
-            builder_.CreateBr(checked);
-            builder_.SetInsertPoint(checked);
+            ir.CreateBr(checked);
+            ir.SetInsertPoint(checked);
         }
-        builder_.CreateStore(llvm::ConstantInt::get(i8_, 1U), active);
-        auto* process = builder_.CreateLoad(ptr_, field(site, 88U));
-        auto* invoking = builder_.CreateLoad(i32_, process);
-        builder_.CreateStore(builder_.CreateLoad(i32_, field(site, 12U)), process);
-        if (callee_frame_ == nullptr) {
-            auto* slot = entry_builder().CreateAlloca(
+        ir.CreateStore(llvm::ConstantInt::get(i8_, 1U), active);
+        auto* process = ir.CreateLoad(ptr_, field(site, 88U));
+        auto* invoking = ir.CreateLoad(i32_, process);
+        ir.CreateStore(ir.CreateLoad(i32_, field(site, 12U)), process);
+        if (callee_slot == nullptr) {
+            auto* slot = allocas.CreateAlloca(
                 llvm::ArrayType::get(i8_, sizeof(StaticKernelNativeFrame)), nullptr,
                 "callee_frame");
             slot->setAlignment(llvm::Align(alignof(StaticKernelNativeFrame)));
-            callee_frame_ = slot;
+            callee_slot = slot;
         }
-        auto* frame = callee_frame_;
-        builder_.CreateMemCpy(frame, llvm::Align(alignof(StaticKernelNativeFrame)), frame_,
+        auto* frame = callee_slot;
+        ir.CreateMemCpy(frame, llvm::Align(alignof(StaticKernelNativeFrame)), caller,
             llvm::Align(alignof(StaticKernelNativeFrame)), sizeof(StaticKernelNativeFrame));
-        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 32U)), field(frame, 8U));
-        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 40U)), field(frame, 24U));
-        builder_.CreateStore(builder_.CreateLoad(i32_, field(site, 4U)), field(frame, 32U));
-        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 36U));
-        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 40U));
-        builder_.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 44U));
-        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 48U)), field(frame, 48U));
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_), field(frame, 72U));
-        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 56U)), field(frame, 128U));
-        builder_.CreateStore(builder_.CreateLoad(ptr_, field(site, 64U)), field(frame, 136U));
+        ir.CreateStore(ir.CreateLoad(ptr_, field(site, 32U)), field(frame, 8U));
+        ir.CreateStore(ir.CreateLoad(ptr_, field(site, 40U)), field(frame, 24U));
+        ir.CreateStore(ir.CreateLoad(i32_, field(site, 4U)), field(frame, 32U));
+        ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 36U));
+        ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 40U));
+        ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), field(frame, 44U));
+        ir.CreateStore(ir.CreateLoad(ptr_, field(site, 48U)), field(frame, 48U));
+        ir.CreateStore(llvm::ConstantPointerNull::get(ptr_), field(frame, 72U));
+        ir.CreateStore(ir.CreateLoad(ptr_, field(site, 56U)), field(frame, 128U));
+        ir.CreateStore(ir.CreateLoad(ptr_, field(site, 64U)), field(frame, 136U));
         {
             auto* calls = field(site, 144U);
-            builder_.CreateStore(
-                builder_.CreateAdd(builder_.CreateLoad(i64_, calls), constant(1U)), calls);
+            ir.CreateStore(
+                ir.CreateAdd(ir.CreateLoad(i64_, calls), constant(1U)), calls);
         }
         // (A two-state callee's helpers read the kernel's flag: an X or 'U'
         // result hands over to the full code.)
-        auto* running = builder_.CreateLoad(ptr_, field(site, 192U));
-        auto* was_running = builder_.CreateLoad(i8_, running);
-        builder_.CreateStore(builder_.CreateSelect(two_state,
+        auto* running = ir.CreateLoad(ptr_, field(site, 192U));
+        auto* was_running = ir.CreateLoad(i8_, running);
+        ir.CreateStore(ir.CreateSelect(two_state,
                                  llvm::ConstantInt::get(i8_, 1U), was_running),
             running);
-        auto* status = builder_.CreateCall(entry_type, entry, { frame, callee_registers });
-        builder_.CreateStore(was_running, running);
+        auto* status = ir.CreateCall(entry_type, entry, { frame, callee_registers });
+        ir.CreateStore(was_running, running);
         {
-            auto* runs = builder_.CreateLoad(ptr_, field(site, 184U));
-            builder_.CreateStore(builder_.CreateAdd(builder_.CreateLoad(i32_, runs),
-                                     builder_.CreateZExt(two_state, i32_)),
+            auto* runs = ir.CreateLoad(ptr_, field(site, 184U));
+            ir.CreateStore(ir.CreateAdd(ir.CreateLoad(i32_, runs),
+                                     ir.CreateZExt(two_state, i32_)),
                 runs);
         }
-        builder_.CreateStore(llvm::ConstantInt::get(i8_, 0U), active);
-        builder_.CreateStore(invoking, process);
-        auto* returned = builder_.CreateAnd(
-            builder_.CreateICmpEQ(status, llvm::ConstantInt::get(i32_, 3U)),
-            builder_.CreateAnd(
-                builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(frame, 40U)),
+        ir.CreateStore(llvm::ConstantInt::get(i8_, 0U), active);
+        ir.CreateStore(invoking, process);
+        auto* returned = ir.CreateAnd(
+            ir.CreateICmpEQ(status, llvm::ConstantInt::get(i32_, 3U)),
+            ir.CreateAnd(
+                ir.CreateICmpEQ(ir.CreateLoad(i32_, field(frame, 40U)),
                     llvm::ConstantInt::get(i32_, 0U)),
-                builder_.CreateICmpEQ(builder_.CreateLoad(i32_, field(frame, 44U)),
-                    builder_.CreateLoad(i32_, field(site, 8U)))));
-        auto* results = llvm::BasicBlock::Create(context_, "pcall_results", &function_);
-        auto* finish = llvm::BasicBlock::Create(context_, "pcall_finish", &function_);
-        builder_.CreateCondBr(returned, results, finish);
-        builder_.SetInsertPoint(results);
+                ir.CreateICmpEQ(ir.CreateLoad(i32_, field(frame, 44U)),
+                    ir.CreateLoad(i32_, field(site, 8U)))));
+        auto* results = llvm::BasicBlock::Create(context_, "pcall_results", fn);
+        auto* finish = llvm::BasicBlock::Create(context_, "pcall_finish", fn);
+        ir.CreateCondBr(returned, results, finish);
+        ir.SetInsertPoint(results);
         each_pair(in_zero_end, out_check_end, "pcall_out_check",
             no_marks(callee_registers, finish));
-        copy_words(in, out, callee_registers, registers_, "pcall_out");
-        each_pair(out_check_end, out_zero_end, "pcall_out_zero", clear(registers_));
-        builder_.CreateBr(done);
-        builder_.SetInsertPoint(finish);
-        builder_.CreateCall(finish_type, helper_symbol("fsim_sk_program_finish", finish_type),
-            { frame_, registers_, llvm::ConstantInt::get(i32_, at), frame, status });
-        builder_.CreateBr(done);
-        builder_.SetInsertPoint(slow);
-        builder_.CreateCall(helper_type, helper_symbol("fsim_sk_program_call", helper_type),
-            { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
-        builder_.CreateBr(done);
-        builder_.SetInsertPoint(done);
-        // Both paths read and write registers through the pointer.
-        cache_.clear();
-        check_status();
+        copy_words(in, out, callee_registers, registers, "pcall_out");
+        each_pair(out_check_end, out_zero_end, "pcall_out_zero", clear(registers));
+        ir.CreateBr(done);
+        ir.SetInsertPoint(finish);
+        ir.CreateCall(finish_type, helper_symbol("fsim_sk_program_finish", finish_type),
+            { caller, registers, at, frame, status });
+        ir.CreateBr(done);
+        ir.SetInsertPoint(slow);
+        ir.CreateCall(helper_type, helper_symbol("fsim_sk_program_call", helper_type),
+            { caller, registers, at });
+        ir.CreateBr(done);
+        ir.SetInsertPoint(done);
+        ir.CreateRetVoid();
+        allocas.CreateBr(first);
+        return fn;
     }
 
     /// Builds in the entry block (which dominates every use) once the
@@ -21151,6 +21208,13 @@ private:
         }
     }
 
+    /// FSIM_STATIC_KERNEL_DUMP_IR (diagnostic): name a block per instruction.
+    [[nodiscard]] static bool dump_kop_blocks()
+    {
+        static const bool enabled = std::getenv("FSIM_STATIC_KERNEL_DUMP_IR") != nullptr;
+        return enabled;
+    }
+
     void emit_instruction(const std::uint32_t at)
     {
         const auto& inst = body_.code[at];
@@ -24186,10 +24250,6 @@ private:
     std::unordered_map<std::uint32_t, llvm::Value*> slot_pointers_;
     llvm::BasicBlock* return_block_ { };
     llvm::BasicBlock* failure_block_ { };
-    /// The frame a called program's code runs on (emit_program_call).
-    llvm::Value* callee_frame_ { };
-    /// emit_program_call's copy-loop counter.
-    llvm::Value* program_call_counter_ { };
     /// Step code: the one switch over the return targets every Return step
     /// branches to (its position in `return_next_`).
     llvm::BasicBlock* return_dispatch_ { };
@@ -25309,6 +25369,9 @@ private:
                 }
             }
             bind_entries(jit, templates, keys, group, entries);
+            if (perf_map_enabled() && !capture_.bytes.empty()) {
+                write_perf_object(keys, group, entries);
+            }
             capture_.enabled = false;
             if (store && !capture_.bytes.empty()) {
                 store_group(keys, group, capture_.bytes);
@@ -25372,6 +25435,9 @@ private:
                     throw std::runtime_error(error_text(std::move(error)));
                 }
                 bind_entries(jit, templates, keys, chunks[chunk], entries);
+                if (perf_map_enabled()) {
+                    write_perf_object(keys, chunks[chunk], entries);
+                }
                 if (store) {
                     store_group(keys, chunks[chunk], bytes);
                 }
@@ -25417,6 +25483,7 @@ private:
             llvm::consumeError(file.takeError());
             return;
         }
+        perf_object_symbols_.clear();
         for (const auto& [symbol, size] : llvm::object::computeSymbolSizes(**file)) {
             auto name = symbol.getName();
             if (!name) {
@@ -25429,6 +25496,60 @@ private:
                 text.erase(0U, 1U);
             }
             perf_symbol_sizes_[text] = size;
+            // Every function of the object (a body's chunks too), placed by
+            // its section once an entry in that section is bound.
+            auto type = symbol.getType();
+            auto section = symbol.getSection();
+            auto address = symbol.getAddress();
+            if (!type || !section || !address) {
+                if (!type) {
+                    llvm::consumeError(type.takeError());
+                }
+                if (!section) {
+                    llvm::consumeError(section.takeError());
+                }
+                if (!address) {
+                    llvm::consumeError(address.takeError());
+                }
+                continue;
+            }
+            if (*type == llvm::object::SymbolRef::ST_Function
+                && *section != (*file)->section_end() && size != 0U) {
+                perf_object_symbols_.push_back(
+                    { std::move(text), (*section)->getIndex(), *address, size });
+            }
+        }
+    }
+
+    /// FSIM_STATIC_KERNEL_PERF_MAP: the functions of the object just bound
+    /// (note_symbol_sizes) that are not template entries, at the addresses
+    /// their sections were loaded at (from the group's bound entries).
+    void write_perf_object(const std::vector<std::string>& keys,
+        const std::vector<std::size_t>& group,
+        std::span<const StaticKernelNativeEntry> entries)
+    {
+        std::unordered_map<std::uint64_t, std::uintptr_t> bases;
+        std::unordered_set<std::string> entry_names;
+        for (const auto index : group) {
+            const auto name = symbol_name(keys[index]);
+            entry_names.insert(name);
+            for (const auto& symbol : perf_object_symbols_) {
+                if (symbol.name == name && entries[index] != nullptr) {
+                    bases[symbol.section]
+                        = reinterpret_cast<std::uintptr_t>(entries[index]) - symbol.address;
+                }
+            }
+        }
+        auto map = support::native_fs::open_ofstream(
+            std::filesystem::path { "/tmp/perf-" + std::to_string(::getpid()) + ".map" },
+            std::ios::app);
+        for (const auto& symbol : perf_object_symbols_) {
+            const auto base = bases.find(symbol.section);
+            if (base == bases.end() || entry_names.contains(symbol.name)) {
+                continue;
+            }
+            map << std::hex << base->second + symbol.address << ' ' << symbol.size << std::dec
+                << " skf_" << symbol.name << '\n';
         }
     }
 
@@ -25640,6 +25761,7 @@ private:
         Known known;
         known.resume_points = record->second.resume_points;
         std::error_code error;
+        bool loaded_now = false;
         if (!loaded_objects_.contains(object_key)) {
             const auto object = cache_->load(object_key, error);
             if (!object) {
@@ -25650,6 +25772,10 @@ private:
                 llvm::StringRef { reinterpret_cast<const char*>(object->data()),
                     object->size() },
                 "fsim-static-kernel-" + object_key);
+            if (perf_map_enabled()) {
+                note_symbol_sizes(buffer->getMemBufferRef());
+                loaded_now = true;
+            }
             if (auto failure = jit_->addObjectFile(std::move(buffer))) {
                 llvm::consumeError(std::move(failure));
                 cache_load_failures_.fetch_add(1U, std::memory_order_relaxed);
@@ -25664,6 +25790,12 @@ private:
             return nullptr;
         }
         known.entry = symbol->toPtr<StaticKernelNativeEntry>();
+        if (loaded_now) {
+            // (The object's other functions, placed by this entry.)
+            const std::vector<std::string> one { key };
+            const std::vector<std::size_t> group { 0U };
+            write_perf_object(one, group, std::span { &known.entry, 1U });
+        }
         restore_resume_points(known, code);
         cache_hits_.fetch_add(1U, std::memory_order_relaxed);
         return known_.emplace(key, std::move(known)).first->second.entry;
@@ -25900,6 +26032,13 @@ private:
     /// FSIM_STATIC_KERNEL_PERF_MAP: compiled function sizes by symbol, and
     /// by entry once bound.
     std::unordered_map<std::string, std::uint64_t> perf_symbol_sizes_;
+    struct PerfObjectSymbol {
+        std::string name;
+        std::uint64_t section { };
+        std::uint64_t address { };
+        std::uint64_t size { };
+    };
+    std::vector<PerfObjectSymbol> perf_object_symbols_;
     std::unordered_map<const void*, std::uint64_t> perf_entry_sizes_;
     std::vector<const llvm::orc::LLJIT*> helpers_defined_;
     std::unique_ptr<llvm::orc::LLJIT> jit_;
