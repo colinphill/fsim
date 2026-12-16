@@ -22889,6 +22889,69 @@ private:
     /// the register file here (frame bodies keep no local registers). With
     /// sub 1 the runtime then saves the frame's strings, containers and
     /// private arrays (operation y).
+    /// A frame's register pairs between the register file and the frame's
+    /// words from `base` (after the header pair): each item a run of `count`
+    /// pairs, one memcpy; more than a few items walk a constant table of
+    /// (index, count, offset) in one loop (H5-A: a word pair at a time was
+    /// ~2,900 IR instructions per frame operation in p_main).
+    void copy_frame_items(const detail::CompiledBody::FrameSave& save, llvm::Value* base,
+        const bool to_frame)
+    {
+        const auto items = save.item_end - save.item_begin;
+        const auto copy = [&](llvm::Value* index, llvm::Value* count, llvm::Value* offset) {
+            auto* registers = builder_.CreateInBoundsGEP(i64_, registers_,
+                builder_.CreateShl(index, constant(1U)));
+            auto* words = builder_.CreateInBoundsGEP(i64_, base,
+                builder_.CreateShl(builder_.CreateAdd(offset, constant(1U)), constant(1U)));
+            auto* bytes = builder_.CreateShl(count, constant(4U));
+            if (to_frame) {
+                builder_.CreateMemCpy(words, llvm::MaybeAlign(8U), registers,
+                    llvm::MaybeAlign(8U), bytes);
+            } else {
+                builder_.CreateMemCpy(registers, llvm::MaybeAlign(8U), words,
+                    llvm::MaybeAlign(8U), bytes);
+            }
+        };
+        if (items <= 4U) {
+            for (auto item = save.item_begin; item < save.item_end; ++item) {
+                const auto& entry = body_.frame_items[item];
+                copy(constant(entry.index), constant(entry.count), constant(entry.offset));
+            }
+            return;
+        }
+        std::vector<std::uint32_t> table;
+        table.reserve(3U * items);
+        for (auto item = save.item_begin; item < save.item_end; ++item) {
+            const auto& entry = body_.frame_items[item];
+            table.push_back(entry.index);
+            table.push_back(entry.count);
+            table.push_back(entry.offset);
+        }
+        auto* init = llvm::ConstantDataArray::get(context_, table);
+        auto* global = new llvm::GlobalVariable(module_, init->getType(), true,
+            llvm::GlobalValue::PrivateLinkage, init, "frame_items");
+        auto* counter = entry_builder().CreateAlloca(i64_, nullptr, "frame_item");
+        auto* head = llvm::BasicBlock::Create(context_, "frame_items", &function_);
+        auto* body = llvm::BasicBlock::Create(context_, "frame_item", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "frame_items_done", &function_);
+        builder_.CreateStore(constant(0U), counter);
+        builder_.CreateBr(head);
+        builder_.SetInsertPoint(head);
+        auto* at = builder_.CreateLoad(i64_, counter);
+        builder_.CreateCondBr(builder_.CreateICmpULT(at, constant(items)), body, done);
+        builder_.SetInsertPoint(body);
+        const auto field = [&](const std::uint64_t which) {
+            return builder_.CreateZExt(builder_.CreateLoad(i32_,
+                builder_.CreateInBoundsGEP(i32_, global,
+                    builder_.CreateAdd(builder_.CreateMul(at, constant(3U)), constant(which)))),
+                i64_);
+        };
+        copy(field(0U), field(1U), field(2U));
+        builder_.CreateStore(builder_.CreateAdd(at, constant(1U)), counter);
+        builder_.CreateBr(head);
+        builder_.SetInsertPoint(done);
+    }
+
     void emit_frame_push(const KInst& inst, const std::uint32_t at)
     {
         const auto& save = body_.frame_saves[inst.aux];
@@ -22918,17 +22981,7 @@ private:
         };
         builder_.CreateStore(constant(save.identity), word(0U));
         builder_.CreateStore(constant(0U), word(1U));
-        for (auto item = save.item_begin; item < save.item_end; ++item) {
-            const auto& entry = body_.frame_items[item];
-            for (std::uint32_t pair = 0U; pair < entry.count; ++pair) {
-                for (std::uint32_t plane = 0U; plane < 2U; ++plane) {
-                    builder_.CreateStore(
-                        builder_.CreateLoad(i64_,
-                            chunk_address(entry.index + pair, plane)),
-                        word(2U * (1U + entry.offset + pair) + plane));
-                }
-            }
-        }
+        copy_frame_items(save, base, true);
         store_register(inst.x, Pair { after, constant(0U) });
         if (inst.sub != 0U) {
             // The frame's strings, containers and private arrays are the
@@ -22966,16 +23019,9 @@ private:
         call_effect(at, Pair { depth, constant(0U) }, zero_pair(), zero_pair(), 2U);
         builder_.CreateBr(failure_block_);
         builder_.SetInsertPoint(fast);
+        copy_frame_items(save, base, false);
         for (auto item = save.item_begin; item < save.item_end; ++item) {
             const auto& entry = body_.frame_items[item];
-            for (std::uint32_t pair = 0U; pair < entry.count; ++pair) {
-                for (std::uint32_t plane = 0U; plane < 2U; ++plane) {
-                    auto* source = builder_.CreateInBoundsGEP(i64_, base,
-                        constant(2U * (1U + entry.offset + pair) + plane));
-                    builder_.CreateStore(builder_.CreateLoad(i64_, source),
-                        chunk_address(entry.index + pair, plane));
-                }
-            }
             forget_registers(entry.index, entry.count);
         }
         store_register(inst.x, Pair { top, constant(0U) });
