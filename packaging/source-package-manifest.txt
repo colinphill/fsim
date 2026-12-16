@@ -5630,6 +5630,10 @@ tests/fixtures/vhdl/intrinsic_literal_context/intrinsic_literal_context.expected
 tests/fixtures/vhdl/intrinsic_literal_context/intrinsic_literal_context.expected.license
 tests/fixtures/vhdl/intrinsic_literal_context/intrinsic_literal_context.vhd
 tests/fixtures/vhdl/intrinsic_literal_context/run_intrinsic_literal_context.cmake
+tests/fixtures/vhdl/loop_entry/loop_entry.expected
+tests/fixtures/vhdl/loop_entry/loop_entry.expected.license
+tests/fixtures/vhdl/loop_entry/loop_entry.vhd
+tests/fixtures/vhdl/loop_entry/run_loop_entry.cmake
 tests/fixtures/vhdl/name_analysis/n01_undeclared_call_in_uncalled_subprogram.vhd
 tests/fixtures/vhdl/name_analysis/n02_process_use_scope.vhd
 tests/fixtures/vhdl/name_analysis/n02_process_use_scope_legal.vhd

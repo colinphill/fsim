@@ -10716,6 +10716,21 @@ set_tests_properties(fsim.application.vhdl-behavioral-process PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
   TIMEOUT 600)
 
+# A VHDL process's first activation goes on in its native code at a loop
+# header once that code is compiled (loop entry): the run's lines, the
+# hand-over count, the switch that turns it off, and the verified replay.
+add_test(
+  NAME fsim.application.vhdl-loop-entry
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/loop_entry"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/loop_entry/run_loop_entry.cmake"
+)
+set_tests_properties(fsim.application.vhdl-loop-entry PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
 # The TEXTIO subprograms of IEEE.STD_LOGIC_1164 for STD_ULOGIC and
 # STD_ULOGIC_VECTOR on every engine path.
 add_test(

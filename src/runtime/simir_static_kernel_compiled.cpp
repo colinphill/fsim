@@ -11183,6 +11183,33 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 }
             }, member.operations()[pc]);
         }
+        // A VHDL process thread's loop headers (backward jump and branch
+        // targets) are entries too: a run that started on bytecode goes on
+        // in the native code that became ready meanwhile at the next one
+        // (loop entry, execute_body). Not a program's: measured 12-16, the
+        // entries cost nothing in the micro probes' processes but made the
+        // UVVM scoreboard's method programs 0.8 s slower in every run (an
+        // entry's registers cannot stay native locals).
+        // Nor a process body over 4096 operations (the native chunk size,
+        // FSIM_STATIC_KERNEL_LOOP_ENTRY_MAX): measured 12-16, the
+        // scoreboard's main process (~104 K instructions) ran 0.5 s slower
+        // in every run with entries at its loop headers, the same as without
+        // them at this bound.
+        static const std::uint32_t loop_entry_max = [] {
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_LOOP_ENTRY_MAX");
+            return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 10))
+                                   : 4096U;
+        }();
+        if (vhdl && member.subprogram == no_slot && end <= loop_entry_max) {
+            for (std::uint32_t pc = 0U; pc < end; ++pc) {
+                if (const auto* jump = operation_get_if<Jump>(&member.operations()[pc])) {
+                    if (jump->target <= pc) { body.resume_entries.push_back(jump->target); }
+                } else if (const auto* branch = operation_get_if<Branch>(&member.operations()[pc])) {
+                    if (branch->when_true <= pc) { body.resume_entries.push_back(branch->when_true); }
+                    if (branch->when_false <= pc) { body.resume_entries.push_back(branch->when_false); }
+                }
+            }
+        }
         std::ranges::sort(body.resume_entries);
         body.resume_entries.erase(std::unique(body.resume_entries.begin(),
                                       body.resume_entries.end()),

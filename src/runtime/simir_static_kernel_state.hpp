@@ -4869,6 +4869,18 @@ private:
     /// suspension operation it stopped at.
     std::uint32_t behavioral_entry_ { };
     std::optional<std::uint32_t> behavioral_suspended_;
+    /// Loop entry (on-stack replacement): a behavioral VHDL run on bytecode
+    /// whose template's native code became ready during the run stops at a
+    /// loop header that is a native entry (CompiledBody::resume_entries),
+    /// and the run goes on in native code there (run_behavioral_code).
+    /// The header, while the hand-over is pending.
+    std::optional<std::uint32_t> loop_entry_;
+    /// The bytecode steps that run already reported (note_lazy_work).
+    std::size_t loop_entry_reported_ { };
+    /// Set by run_behavioral_code for the one execute_body it calls (taken
+    /// at its start): only that run may hand over or report work; the runs
+    /// nested in it (programs it invokes on bytecode) never do.
+    bool loop_entry_allowed_ { };
     std::uint32_t deopt_resume_ { };
     [[nodiscard]] bool behavioral_step(std::uint32_t member, std::uint32_t pc);
     /// A container operation of a delta-mode member's reference run on its

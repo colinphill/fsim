@@ -23,6 +23,7 @@
 #include "simir_static_kernel_state.hpp"
 
 #include <algorithm>
+#include <string_view>
 #include <array>
 #include <bit>
 #include <cfenv>
@@ -119,6 +120,39 @@ void Interpreter::Impl::StaticKernel::execute_body(
         std::size_t& into;
         ~StepRecord() { into = steps; }
     } step_record { steps, executed_steps_ };
+    // Loop entry: a VHDL thread whose native code is not ready when this run
+    // starts reports its work as it goes (each 4096th backward jump), so
+    // the template compiles during a long run, and stops at a loop header
+    // once the code is installed; run_behavioral_code goes on there in
+    // native code (same registers, same activation).
+    static const bool loop_entry_enabled = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_LOOP_ENTRY");
+        return text == nullptr || std::string_view { text } != "0";
+    }();
+    const bool loop_entry = std::exchange(loop_entry_allowed_, false) && loop_entry_enabled
+        && behavioral && current->vhdl && current->subprogram == no_slot
+        && current->native.entry == nullptr
+        && current->native.lazy_template != no_slot && !current->native.two_state;
+    std::uint32_t back_edges = 0U;
+    std::size_t reported = 0U;
+    if (loop_entry) {
+        loop_entry_.reset();
+        loop_entry_reported_ = 0U;
+    }
+    const auto enter_native = [&](const std::uint32_t target, const std::uint32_t from) {
+        if (target > from || (++back_edges & 4095U) != 0U) {
+            return false;
+        }
+        note_lazy_work(current->native.lazy_template, steps - reported);
+        reported = steps;
+        loop_entry_reported_ = reported;
+        if (current->native.entry == nullptr
+            || !std::ranges::binary_search(body.resume_entries, target)) {
+            return false;
+        }
+        loop_entry_ = target;
+        return true;
+    };
     // SimIR operation index of instruction 0.
     const auto origin = current->vhdl ? 0U : current->body_begin;
     const auto fail_at = [&](const std::uint32_t at, const std::string& message) {
@@ -599,6 +633,9 @@ void Interpreter::Impl::StaticKernel::execute_body(
             break;
         case KOp::jump:
             pc = inst.d;
+            if (loop_entry && enter_native(pc, at)) [[unlikely]] {
+                return;
+            }
             break;
         case KOp::branch: {
             const auto value = kw::bit(inst.sub == 2U
@@ -613,6 +650,9 @@ void Interpreter::Impl::StaticKernel::execute_body(
                 pc = inst.z;
             } else {
                 fail_at(at, "branch condition is unknown or high impedance");
+            }
+            if (loop_entry && enter_native(pc, at)) [[unlikely]] {
+                return;
             }
             break;
         }

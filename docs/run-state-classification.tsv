@@ -885,6 +885,9 @@ kernel.impl	history_import_key_	W	the scheduler delta in which an imported host 
 kernel.impl	redirect_pc_	W	step scratch assigned or cleared before use in the same step; stale content is dead
 kernel.impl	behavioral_entry_	Cfg	kernel mode from the artifact or command line
 kernel.impl	behavioral_suspended_	P	kernel dynamic state (S5)
+kernel.impl	loop_entry_	W	scratch of one bytecode run (loop entry hand-over to native code, run_behavioral_code)
+kernel.impl	loop_entry_reported_	W	scratch of one bytecode run (steps reported to note_lazy_work)
+kernel.impl	loop_entry_allowed_	W	scratch of one bytecode run (set by run_behavioral_code, taken by its execute_body)
 kernel.impl	deopt_resume_	P	kernel dynamic state (S5)
 kernel.impl	operation_tiers_	D	derived from the artifact or rebuilt after restore
 kernel.impl	operation_tier_store_	D	derived from the artifact or rebuilt after restore

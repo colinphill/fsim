@@ -11675,16 +11675,31 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
             if (sva_table_used_ && worker_lane_ == nullptr) {
                 refresh_sva_table();
             }
+            loop_entry_reported_ = 0U;
+            loop_entry_.reset();
+            loop_entry_allowed_ = true;
             try {
                 execute_body(body, member_index);
             } catch (const KernelDeopt&) {
+                loop_entry_allowed_ = false;
                 if (member.native.lazy_template != no_slot) {
-                    note_lazy_work(member.native.lazy_template, executed_steps_);
+                    note_lazy_work(member.native.lazy_template,
+                        executed_steps_ - std::exchange(loop_entry_reported_, 0U));
                 }
                 throw;
             }
             if (member.native.lazy_template != no_slot) {
-                note_lazy_work(member.native.lazy_template, executed_steps_);
+                note_lazy_work(member.native.lazy_template,
+                    executed_steps_ - std::exchange(loop_entry_reported_, 0U));
+            }
+            if (loop_entry_) {
+                // The run goes on in its native code from the loop header
+                // the bytecode stopped at (execute_body).
+                behavioral_entry_ = *std::exchange(loop_entry_, std::nullopt);
+                if (profile_) {
+                    ++profile_counts_["runs continued in native code at a loop header"];
+                }
+                run_native(member.native, body, member_index, false, 0U);
             }
         }
     } catch (const KernelDeopt& deopt) {
