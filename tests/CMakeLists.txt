@@ -7160,6 +7160,21 @@ if(TARGET fsim)
     set_tests_properties(fsim.compliance.bf_protected_array_kept.forced_deopt_cached PROPERTIES
       LABELS "application;compliance"
       TIMEOUT 300)
+    # Deletes in the middle of an associative array of wide elements by the
+    # bytecode tier (generated code deletes inline), which moves the shorter
+    # side of the elements (erase_key_slot).
+    add_test(
+      NAME fsim.compliance.bf_sv_associative_middle_erase.bytecode
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_sv_associative_middle_erase.sv"
+        "-DFSIM_ENGINE=v4"
+        "-DFSIM_ENGINES=v4"
+        -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
+    set_tests_properties(fsim.compliance.bf_sv_associative_middle_erase.bytecode PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300
+      ENVIRONMENT "FSIM_STATIC_KERNEL_NATIVE=0")
     # A private array of records read and written a field at a time in
     # place: generated code, then forced deopts (RunInPlacePartsCase.cmake).
     add_test(

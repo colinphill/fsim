@@ -644,6 +644,24 @@ void erase_key_slot(StaticKernelDynamicContainer& container, const std::uint64_t
     if (wide_layout(container)) {
         const auto stride = wide_stride(container);
         const auto after = container.size - at - 1U;
+        // Fewer slots before the key than after it (a gapped array): those
+        // move up one slot and the first leaves (advance_front), as a FIFO's
+        // oldest does.
+        if (at < after && front_gapped(container) && container.size >= 16U
+            && container.capacity != 0U) {
+            std::memmove(container.keys + 1U, container.keys,
+                static_cast<std::size_t>(at) * sizeof(std::uint64_t));
+            std::memmove(container.data + stride, container.data,
+                static_cast<std::size_t>(at * stride) * sizeof(std::uint64_t));
+            if (advance_front(container)) {
+                return;
+            }
+            // (No room: the slots move back, and the later ones down.)
+            std::memmove(container.keys, container.keys + 1U,
+                static_cast<std::size_t>(at) * sizeof(std::uint64_t));
+            std::memmove(container.data, container.data + stride,
+                static_cast<std::size_t>(at * stride) * sizeof(std::uint64_t));
+        }
         std::memmove(container.keys + at, container.keys + at + 1U,
             static_cast<std::size_t>(after) * sizeof(std::uint64_t));
         std::memmove(container.data + at * stride, container.data + (at + 1U) * stride,
