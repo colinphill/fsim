@@ -638,12 +638,47 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
     if (string_element && declaration && whole_variable) {
         if (const auto text = hir_string_binding(*declaration, hir_process_scope_, true);
             text && text->local) {
-            const auto line = *text->local;
+            // The element read replaces VALUE's first min(its length,
+            // VALUE'LENGTH) elements; the rest keep their values, and
+            // LENGTH is the element's length (IEEE 1076-2008 5.5.2): the
+            // variable's length never changes.
+            const auto target = *text->local;
+            const auto line = allocate_string_register();
             process_.operations.emplace_back(FileReadLine { allocate_register(32U,
                                                                 frontend::ValueDomain::Integer),
                 handle, line, 0U, FileReadKind::line, true });
             const auto characters = allocate_register(32U, frontend::ValueDomain::Integer);
             process_.operations.emplace_back(StringLength { characters, line });
+            const auto capacity = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(StringLength { capacity, target });
+            const auto shorter = allocate_register(1U, frontend::ValueDomain::Logic4);
+            process_.operations.emplace_back(
+                Binary { BinaryOperator::less_signed, shorter, characters, capacity });
+            const auto taken = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(
+                ConditionalSelect { taken, shorter, characters, capacity });
+            const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+            const auto zero_index = load_integer(0, 32U, frontend::ValueDomain::Integer);
+            const auto last_taken = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(
+                IntegerBinary { IntegerBinaryOperator::subtract, last_taken, taken, one });
+            const auto last_kept = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(
+                IntegerBinary { IntegerBinaryOperator::subtract, last_kept, capacity, one });
+            const auto substring = [&](const StringRegisterId source, const RegisterId first,
+                                       const RegisterId last) {
+                StringMethod method;
+                method.operation = StringMethodOperator::substr;
+                method.source = source;
+                method.string_destination = allocate_string_register();
+                method.first = first;
+                method.second = last;
+                process_.operations.emplace_back(method);
+                return method.string_destination;
+            };
+            const auto head = substring(line, zero_index, last_taken);
+            const auto tail = substring(target, taken, last_kept);
+            process_.operations.emplace_back(ConcatenateStrings { target, { head, tail } });
             if (length) {
                 const auto length_declaration = hir_target_declaration(*length);
                 const auto length_binding = length_declaration
