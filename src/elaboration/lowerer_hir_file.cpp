@@ -4582,7 +4582,13 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                         *value, hir_process_scope_);
                     const auto part_domain = hir_expression_domain(
                         *value, hir_process_scope_);
-                    if (part_width && *part_width != target->width) {
+                    // (Also a part of the target's width: `p.k` through an
+                    // access value `p`, whose handle register has the
+                    // width of an INTEGER field, 8.3.)
+                    const auto written = specialized_hir_unit_->find_expression(*value);
+                    const bool whole_object = written && written->vhdl != nullptr
+                        && written->vhdl->kind == semantic::vhdl::ExpressionKind::name;
+                    if (part_width && (*part_width != target->width || !whole_object)) {
                         if (*part_width == 0U || !part_domain) {
                             return fail("FSIM-ELAB-VHTEXTIO-004",
                                 "TextIO read value must be a writable "
