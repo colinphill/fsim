@@ -19486,6 +19486,27 @@ bool Lowerer::can_lower_hir_string_expression(
                 contextual_aggregate->associations.front().value)) {
             return true;
         }
+        // One choice in a null STRING context (`string(1 to n)`, n = 0):
+        // lower_hir_string_expression takes OTHERS and a null range choice
+        // and refuses the rest (IEEE 1076-2008 9.3.3.3).
+        if (contextual_aggregate->associations.size() == 1U
+            && effective_context->constraints.size() == 1U
+            && effective_context->constraints.front().kind
+                == semantic::vhdl::RangeKind::array_index
+            && hir_vhdl_character_expression(
+                contextual_aggregate->associations.front().value)) {
+            const auto& range = effective_context->constraints.front();
+            const auto left = hir_range_left(range);
+            const auto right = hir_range_right(range);
+            const auto descending = range.direction_from_bounds
+                ? hir_vhdl_range_direction(range, process_scope)
+                : std::optional<bool> { range.descending };
+            if ((width && *width == 0U)
+                || (left && right && descending
+                    && (*descending ? *left < *right : *left > *right))) {
+                return true;
+            }
+        }
         if (!effective_context->constraints.empty()
             || contextual_aggregate->associations.empty()) {
             return false;

@@ -37557,34 +37557,137 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 const auto& range = effective->constraints.front();
                 const auto left = hir_range_left(range);
                 const auto right = hir_range_right(range);
-                return left && right
-                    && (range.descending ? *left < *right : *left > *right);
+                // (A range written as a name: the named range's direction.)
+                const auto descending = range.direction_from_bounds
+                    ? hir_vhdl_range_direction(range, hir_process_scope_)
+                    : std::optional<bool> { range.descending };
+                return left && right && descending
+                    && (*descending ? *left < *right : *left > *right);
             }();
-            // Only an aggregate that fits any null range: one OTHERS
-            // choice, or one range choice (a named index choice has an
-            // element the null range lacks: a length mismatch).
-            const bool fits_null = [&] {
+            // An aggregate in a null context range (string(1 to n), n = 0):
+            // one OTHERS choice is the null string; one range choice is the
+            // null string when its bounds are static and null, and when
+            // they are known only at run time (`x'range`, a range of a
+            // generic-sized object) its value, that many copies of the
+            // element, which a non-null range makes a length mismatch as in
+            // any context (IEEE 1076-2008 9.3.3.3). Any other choice (an
+            // index value) names an element the null range lacks.
+            enum class NullFit : std::uint8_t { no, empty, fill };
+            std::optional<semantic::vhdl::RangeConstraint> fill_choice;
+            const auto null_fit = [&] {
                 if (source.associations.size() != 1U) {
-                    return false;
+                    return NullFit::no;
                 }
                 const auto& only = source.associations.front();
                 if (only.choice_marker == support::ExpressionMarker::vhdl_others_choice) {
-                    return true;
+                    return NullFit::empty;
                 }
                 if (only.choices.size() != 1U) {
-                    return false;
+                    return NullFit::no;
                 }
-                const auto choice = hir_vhdl_range_choice(only.choices.front());
+                // The choice's range: written (`l to r`), a range attribute
+                // of an object or subtype (`x'range`, `s'reverse_range`),
+                // or a subtype name (`idx`) (9.3.3.1, 16.2).
+                const auto choice = [&]() -> std::optional<semantic::vhdl::RangeConstraint> {
+                    const auto id = only.choices.front();
+                    if (auto written = hir_vhdl_range_choice(id)) {
+                        return written;
+                    }
+                    const auto node = specialized_hir_unit_->find_expression(id);
+                    if (!node || node->vhdl == nullptr) {
+                        return std::nullopt;
+                    }
+                    if (node->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                        && hir_attribute_is(
+                            *node->vhdl, Attribute::range, Attribute::reverse_range)) {
+                        if (node->vhdl->operands.empty()) {
+                            return std::nullopt;
+                        }
+                        const auto prefix
+                            = hir_vhdl_expression_subtype(node->vhdl->operands.front());
+                        const auto effective_prefix
+                            = prefix ? hir_effective_vhdl_subtype(*prefix) : std::nullopt;
+                        if (!effective_prefix) {
+                            return std::nullopt;
+                        }
+                        const bool scalar_prefix = !effective_prefix->constraints.empty()
+                            && std::ranges::none_of(effective_prefix->constraints,
+                                [](const semantic::vhdl::RangeConstraint& range) {
+                                    return range.kind == semantic::vhdl::RangeKind::array_index;
+                                });
+                        for (const auto& range : effective_prefix->constraints) {
+                            // An array's index range, or the range of a
+                            // scalar subtype (`idx'range`, 16.2.2).
+                            if (range.kind != semantic::vhdl::RangeKind::array_index
+                                && !scalar_prefix) {
+                                continue;
+                            }
+                            auto result = range;
+                            if (hir_attribute_is(*node->vhdl, Attribute::reverse_range)) {
+                                std::swap(result.left, result.right);
+                                std::swap(result.left_expression, result.right_expression);
+                                result.descending = !result.descending;
+                            }
+                            return result;
+                        }
+                        return std::nullopt;
+                    }
+                    if (node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+                        const auto named = hir_vhdl_expression_subtype(id);
+                        const auto effective_named
+                            = named ? hir_effective_vhdl_subtype(*named) : std::nullopt;
+                        if (effective_named && effective_named->constraints.size() == 1U
+                            && effective_named->constraints.front().kind
+                                != semantic::vhdl::RangeKind::array_index) {
+                            return effective_named->constraints.front();
+                        }
+                    }
+                    return std::nullopt;
+                }();
                 if (!choice) {
-                    return false;
+                    return NullFit::no;
+                }
+                const auto choice_descending = choice->direction_from_bounds
+                    ? hir_vhdl_range_direction(*choice, hir_process_scope_)
+                    : std::optional<bool> { choice->descending };
+                if (!choice_descending) {
+                    return NullFit::no;
                 }
                 const auto left = hir_range_left(*choice);
                 const auto right = hir_range_right(*choice);
-                return left && right
-                    && (choice->descending ? *left < *right : *left > *right);
+                if (left && right) {
+                    return (*choice_descending ? *left < *right : *left > *right)
+                        ? NullFit::empty : NullFit::no;
+                }
+                fill_choice = *choice;
+                return NullFit::fill;
             }();
-            if (predefined_string && explicit_context_bounds && fits_null
+            if (predefined_string && explicit_context_bounds && null_fit != NullFit::no
                 && ((width && *width == 0U) || null_context)) {
+                if (null_fit == NullFit::fill) {
+                    const auto choice_span = hir_source_span(source.source);
+                    const auto length
+                        = lower_hir_vhdl_range_length(*fill_choice, 1, &choice_span);
+                    const auto value_id = source.associations.front().value;
+                    std::optional<RegisterId> character;
+                    if (const auto code = hir_vhdl_character_literal_code(value_id, 8U)) {
+                        character = load_integer(static_cast<std::int64_t>(*code), 32U,
+                            frontend::ValueDomain::Bit2);
+                    } else if (const auto lowered = lower_hir_expression(value_id, 8U)) {
+                        character = resize_register(*lowered, 32U, false);
+                    }
+                    if (!length || !character) {
+                        return rejected();
+                    }
+                    StringMethod fill;
+                    fill.operation = runtime::simir::StringMethodOperator::vhdl_string_fill;
+                    fill.string_destination = allocate_string_register();
+                    fill.source = fill.string_destination;
+                    fill.first = *length;
+                    fill.second = *character;
+                    process_.operations.emplace_back(fill);
+                    return fill.string_destination;
+                }
                 const auto destination = allocate_string_register();
                 process_.operations.emplace_back(
                     LoadStringConstant { destination, std::string { } });

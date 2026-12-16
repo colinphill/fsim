@@ -31057,11 +31057,83 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 expression.reset();
                 changed = true;
             };
+            // A range written as a name (`x'range`, `t'range`, a subtype
+            // name) has the direction of the range it names (IEEE 1076-2008
+            // 16.2.3), which its bounds alone cannot give for a null range
+            // (`1 to 0`): read it from the prefix while the bound
+            // expressions are still here.
+            const auto named_direction = [&]() -> std::optional<bool> {
+                if (!range.direction_from_bounds || !range.left_expression
+                    || !range.right_expression) {
+                    return std::nullopt;
+                }
+                const auto left_call = working_specialization.find_expression(
+                    *range.left_expression);
+                const auto right_call = working_specialization.find_expression(
+                    *range.right_expression);
+                if (!left_call || left_call->vhdl == nullptr || !right_call
+                    || right_call->vhdl == nullptr
+                    || left_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
+                    || right_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
+                    || left_call->vhdl->operands.size() != 1U
+                    || right_call->vhdl->operands.size() != 1U) {
+                    return std::nullopt;
+                }
+                const bool reverse = left_call->vhdl->text == "'right"
+                    && right_call->vhdl->text == "'left";
+                if (!reverse
+                    && (left_call->vhdl->text != "'left"
+                        || right_call->vhdl->text != "'right")) {
+                    return std::nullopt;
+                }
+                const auto prefix = working_specialization.find_expression(
+                    left_call->vhdl->operands.front());
+                if (!prefix || prefix->vhdl == nullptr
+                    || prefix->vhdl->kind != semantic::vhdl::ExpressionKind::name
+                    || !prefix->vhdl->referenced_name
+                    || !prefix->vhdl->referenced_name->selected) {
+                    return std::nullopt;
+                }
+                const auto named = working_specialization.find_declaration(
+                    *prefix->vhdl->referenced_name->selected);
+                if (!named || named->vhdl == nullptr || !named->vhdl->subtype) {
+                    return std::nullopt;
+                }
+                const auto effective = semantic::CompiledDesignResolver {
+                    working_specialization }
+                    .effective_vhdl_subtype(*named->vhdl->subtype, named->vhdl->scope);
+                if (!effective) {
+                    return std::nullopt;
+                }
+                for (const auto& named_range : effective->constraints) {
+                    if (named_range.kind != semantic::vhdl::RangeKind::array_index
+                        && named->vhdl->form != semantic::vhdl::DeclarationForm::subtype) {
+                        continue;
+                    }
+                    if (named_range.direction_from_bounds) {
+                        return std::nullopt;
+                    }
+                    return reverse ? !named_range.descending : named_range.descending;
+                }
+                // An object of unconstrained STRING or BIT_VECTOR takes its
+                // range from its value, in the direction of the index
+                // subtype, POSITIVE or NATURAL: ascending (5.3.2.2, 9.3.2).
+                const bool standard_array
+                    = effective->builtin_type
+                        == semantic::vhdl::BuiltinTypeIdentity::std_standard_string
+                    || effective->builtin_type
+                        == semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector;
+                if (effective->constraints.empty() && standard_array) {
+                    return reverse;
+                }
+                return std::nullopt;
+            }();
             bound(range.left, range.left_expression);
             bound(range.right, range.right_expression);
             if (range.left && range.right) {
                 if (range.direction_from_bounds) {
-                    range.descending = *range.left > *range.right;
+                    range.descending = named_direction
+                        ? *named_direction : *range.left > *range.right;
                     range.direction_from_bounds = false;
                 }
                 range.null = range.descending ? *range.left < *range.right

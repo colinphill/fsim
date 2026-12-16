@@ -2968,7 +2968,9 @@ private:
                         : std::nullopt;
                     const auto left = static_bound(range.left, range.left_expression);
                     const auto right = static_bound(range.right, range.right_expression);
-                    if (minimum && left && right
+                    // (A direction taken from the bounds cannot tell a
+                    // null range from its reverse: no report.)
+                    if (minimum && left && right && !range.direction_from_bounds
                         && !(range.descending ? *left < *right : *left > *right)
                         && std::min(*left, *right) < *minimum) {
                         report("FSIM-ELAB-VHARRAY-011",
@@ -8021,7 +8023,10 @@ private:
             const auto right = bound_value(range.right, range.right_expression);
             const bool null_range = left && right
                 && (range.descending ? *left < *right : *left > *right);
-            if (left && right && !null_range && std::min(*left, *right) < *minimum) {
+            // (A direction taken from the bounds cannot tell a null range
+            // from its reverse: no report.)
+            if (left && right && !null_range && !range.direction_from_bounds
+                && std::min(*left, *right) < *minimum) {
                 report("FSIM-ELAB-VHARRAY-011",
                     "an index constraint bound of VHDL object '" + stored.name
                         + "' is outside the index subtype",
