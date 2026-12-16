@@ -628,7 +628,7 @@ static std::optional<CompilationWorkspace> check_project_pass(
     for (const auto& group : groups) {
       for (const auto& input : group.inputs) {
         std::error_code size_error;
-        const auto size = std::filesystem::file_size(input.path, size_error);
+        const auto size = support::native_fs::file_size(input.path, size_error);
         source_bytes += size_error ? parse_bytes_per_job : size;
       }
     }
