@@ -3860,6 +3860,33 @@ private:
         return profiles;
     }
 
+    /// Whether apply(profile, operands, {}, first) certainly fails: an
+    /// operand whose formal has a known type has no interpretation of that
+    /// type (apply's operand_cost check without names or conversions). A
+    /// generic subprogram's profile is applied unchecked (apply's first
+    /// case), so it never misfits here.
+    [[nodiscard]] bool operator_operands_misfit(const Profile& profile,
+        const std::vector<ExpressionId>& operands, const std::size_t first)
+    {
+        if (profile.source == Profile::Source::declaration) {
+            if (const auto* found = declaration(profile.declaration);
+                found != nullptr && generic_subprogram(*found)) {
+                return false;
+            }
+        }
+        for (std::size_t index { }; index + first < operands.size()
+             && index < profile.parameters.size(); ++index) {
+            const auto& want = profile.parameters[index];
+            if (unknown_type(want)) {
+                continue;
+            }
+            if (!operand_cost(operands[index + first], want)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Interpretations operation(const Expression& e, const support::SymbolId designator,
         const std::size_t first, const vhdl::Name* expanded_name = nullptr)
     {
@@ -3904,6 +3931,16 @@ private:
             for (const auto& profile : *list) {
                 if (profile.parameters.size() != e.operands.size() - first
                     || !function_profile(profile)) {
+                    continue;
+                }
+                // apply() rejects a profile one of whose operands has no
+                // interpretation of its formal's (known) type; that check
+                // first, without apply's allocations (most of an operator's
+                // overloads are other types' predefined operations).
+                if (operator_operands_misfit(profile, e.operands, first)) {
+                    if (lookup_verify_enabled() && apply(profile, e.operands, { }, first)) {
+                        lookup_mismatch("vhdl typing operator prefilter");
+                    }
                     continue;
                 }
                 if (auto meaning = apply(profile, e.operands, { }, first)) {
