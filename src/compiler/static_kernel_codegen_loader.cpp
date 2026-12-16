@@ -30,6 +30,10 @@
 #error "FSIM_STATIC_KERNEL_CODEGEN_MODULE names the generator module"
 #endif
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+
 namespace fsim::compiler {
 namespace {
 
@@ -112,7 +116,9 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers) override
     {
+        const PriorityHold priority { priority_waiters_ };
         const std::scoped_lock compiling { compile_mutex_ };
+        priority.acquired();
         return generator().compile(templates, helpers);
     }
 
@@ -120,7 +126,9 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers, const std::uint32_t jobs) override
     {
+        const PriorityHold priority { priority_waiters_ };
         const std::scoped_lock compiling { compile_mutex_ };
+        priority.acquired();
         return generator().compile_on(templates, helpers, jobs);
     }
 
@@ -128,6 +136,12 @@ public:
         std::span<const StaticKernelTemplate> templates,
         const StaticKernelNativeHelpers& helpers, std::string& report) override
     {
+        // (The background compiler's: a compilation another thread waits
+        // for goes first; the mutex alone is not fair, and the background
+        // thread takes it again at once.)
+        while (priority_waiters_.load(std::memory_order_acquire) != 0) {
+            std::this_thread::yield();
+        }
         const std::scoped_lock compiling { compile_mutex_ };
         return generator().compile_reporting(templates, helpers, report);
     }
@@ -361,6 +375,27 @@ private:
     /// compiler (StaticKernel::LazyCompiler) and any kernel's own compiles
     /// share it.
     mutable std::mutex compile_mutex_;
+    /// Compilations waiting for compile_mutex_ that the background
+    /// compiler's compile_reporting yields to.
+    std::atomic<std::uint32_t> priority_waiters_ { };
+    /// Counts a waiting compilation until it holds the mutex.
+    struct PriorityHold {
+        std::atomic<std::uint32_t>& waiters;
+        mutable bool counted { true };
+        explicit PriorityHold(std::atomic<std::uint32_t>& count) : waiters { count }
+        {
+            waiters.fetch_add(1U, std::memory_order_acq_rel);
+        }
+        void acquired() const noexcept
+        {
+            if (std::exchange(counted, false)) {
+                waiters.fetch_sub(1U, std::memory_order_acq_rel);
+            }
+        }
+        ~PriorityHold() { acquired(); }
+        PriorityHold(const PriorityHold&) = delete;
+        PriorityHold& operator=(const PriorityHold&) = delete;
+    };
     mutable std::mutex mutex_;
     std::unique_ptr<StaticKernelCodegen> generator_;
     /// The code linked from the warm manifest (warm_available), the

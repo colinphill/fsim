@@ -501,7 +501,20 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
                     std::string report;
                     const auto started = std::chrono::steady_clock::now();
                     try {
-                        entries = codegen->compile_reporting(code, helpers, report);
+                        // One template per hold of the generator: a
+                        // compilation the kernel's thread needs meanwhile
+                        // (compile, compile_on) goes first (the loader's
+                        // priority) and waits for one template, not the
+                        // whole batch (cr_fc's first run: 22 such waited
+                        // 1.5 s; 0.9 s now, first run 5.5 -> 5.1-5.2 s).
+                        constexpr std::size_t chunk = 1U;
+                        for (std::size_t first = 0U; first < code.size(); first += chunk) {
+                            const auto count = std::min(chunk, code.size() - first);
+                            auto part = codegen->compile_reporting(
+                                std::span<const StaticKernelTemplate> { code }.subspan(first, count),
+                                helpers, report);
+                            entries.insert(entries.end(), part.begin(), part.end());
+                        }
                     } catch (...) {
                         failure = std::current_exception();
                     }
@@ -557,6 +570,16 @@ void Interpreter::Impl::StaticKernel::request_lazy_templates()
     lazy_compiler_->wake.notify_one();
 }
 
+std::size_t Interpreter::Impl::StaticKernel::tier_up_max_size()
+{
+    static const std::size_t size = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_TIER_UP_MAX");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                               : std::size_t { 0 };
+    }();
+    return size;
+}
+
 void Interpreter::Impl::StaticKernel::install_lazy_templates()
 {
     if (worker_lane_ != nullptr) {
@@ -595,11 +618,7 @@ void Interpreter::Impl::StaticKernel::install_lazy_templates()
     // Measured 12-15 (N=512): scoreboard first run 6.9 -> 6.6 s, but cr_fc's
     // first run 5.5 -> 7.8-8.4 s with its main thread off the CPU ~4 s while
     // the worker compiled (not yet traced to its lock), so it stays off.
-    static const std::size_t tier_up_max = [] {
-        const char* text = std::getenv("FSIM_STATIC_KERNEL_TIER_UP_MAX");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
-                               : std::size_t { 0 };
-    }();
+    const auto tier_up_max = tier_up_max_size();
     if (lazy_tier_up_.size() < lazy_templates_.size()) {
         lazy_tier_up_.resize(lazy_templates_.size(), 0U);
     }
@@ -2427,9 +2446,32 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     const bool ahead_of_time = codegen.ahead_of_time();
     lazy_threshold_ = ahead_of_time ? 0U : lazy_threshold;
     native_helpers_ = helpers;
-    const auto built = ahead_of_time
+    auto built = ahead_of_time
         ? std::vector<StaticKernelNativeEntry>(templates.size(), nullptr)
         : codegen.available(templates, helpers);
+    if (!ahead_of_time && tier_up_max_size() != 0U) {
+        // A small template an earlier run tiered up (install_lazy_templates)
+        // links its optimizing-backend code when the cache has it.
+        std::vector<StaticKernelTemplate> upgraded;
+        std::vector<std::size_t> upgraded_of;
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto size = templates[index].body->code.size();
+            if (templates[index].tier < 2U && size >= 64U && size <= tier_up_max_size()) {
+                upgraded.push_back(templates[index]);
+                upgraded.back().tier = 2U;
+                upgraded_of.push_back(index);
+            }
+        }
+        if (!upgraded.empty()) {
+            const auto found = codegen.available(upgraded, helpers);
+            for (std::size_t at = 0U; at < found.size() && at < upgraded_of.size(); ++at) {
+                if (found[at] != nullptr) {
+                    built[upgraded_of[at]] = found[at];
+                    templates[upgraded_of[at]].tier = 2U;
+                }
+            }
+        }
+    }
     // Per template, the templates of the programs its members' code calls
     // (lean invocations, which generated code calls directly: REPLAN C1
     // B1). A template is compiled with its callers' code (eager with an

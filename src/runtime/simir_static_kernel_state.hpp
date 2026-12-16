@@ -5666,6 +5666,8 @@ private:
     /// Per lazy template: 1 its optimizing-backend code is compiling, 2
     /// installed (install_lazy_templates, H5-B tier-up).
     std::vector<std::uint8_t> lazy_tier_up_;
+    /// FSIM_STATIC_KERNEL_TIER_UP_MAX (0: no tier-up).
+    [[nodiscard]] static std::size_t tier_up_max_size();
     void queue_lazy_template(std::uint32_t lazy_template);
     /// Two-state templates' full-semantics code, compiled on demand.
     std::vector<LazyTemplate> full_templates_;
