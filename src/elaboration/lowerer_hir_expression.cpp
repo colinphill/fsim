@@ -37006,6 +37006,25 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
     if (const auto target = hir_vhdl_alias_target_expression(expression_id)) {
         return lower_hir_string_expression(*target, contextual_subtype);
     }
+    // A signal of a null STRING subtype (`string(1 to n)`, n = 0) holds
+    // the null string (IEEE 1076-2008 5.3.2.2): no bits to read.
+    if (const auto record = specialized_hir_unit_->find_expression(expression_id);
+        record && record->vhdl != nullptr
+        && record->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+        if (const auto declaration_id = hir_referenced_declaration(expression_id)) {
+            const auto declaration = specialized_hir_unit_->find_declaration(*declaration_id);
+            if (declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->form == semantic::vhdl::DeclarationForm::signal
+                && hir_expression_width(expression_id, hir_process_scope_)
+                    == std::optional<std::size_t> { 0U }
+                && hir_expression_is_string(expression_id, hir_process_scope_)) {
+                const auto destination = allocate_string_register();
+                process_.operations.emplace_back(
+                    LoadStringConstant { destination, std::string { } });
+                return destination;
+            }
+        }
+    }
     // `a when c else b` (IEEE 1076-2008 10.5.3, 10.6.3): the STRING value
     // the condition chooses; the other operand is not evaluated.
     if (const auto chosen = specialized_hir_unit_->find_expression(
@@ -37541,7 +37560,30 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 return left && right
                     && (range.descending ? *left < *right : *left > *right);
             }();
-            if (predefined_string && explicit_context_bounds
+            // Only an aggregate that fits any null range: one OTHERS
+            // choice, or one range choice (a named index choice has an
+            // element the null range lacks: a length mismatch).
+            const bool fits_null = [&] {
+                if (source.associations.size() != 1U) {
+                    return false;
+                }
+                const auto& only = source.associations.front();
+                if (only.choice_marker == support::ExpressionMarker::vhdl_others_choice) {
+                    return true;
+                }
+                if (only.choices.size() != 1U) {
+                    return false;
+                }
+                const auto choice = hir_vhdl_range_choice(only.choices.front());
+                if (!choice) {
+                    return false;
+                }
+                const auto left = hir_range_left(*choice);
+                const auto right = hir_range_right(*choice);
+                return left && right
+                    && (choice->descending ? *left < *right : *left > *right);
+            }();
+            if (predefined_string && explicit_context_bounds && fits_null
                 && ((width && *width == 0U) || null_context)) {
                 const auto destination = allocate_string_register();
                 process_.operations.emplace_back(

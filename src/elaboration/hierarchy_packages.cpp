@@ -31646,6 +31646,22 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 }
             }
         }
+        // An object of a null array subtype (`string(1 to n)`, n = 0)
+        // initialized by an aggregate of one OTHERS choice is the null
+        // array; its element is not evaluated (IEEE 1076-2008 9.3.3.3:
+        // the aggregate's index range is the context's).
+        if (!value && !static_value && width == 0U) {
+            const auto initializer = working_specialization.find_expression(
+                *declaration.initializer);
+            if (initializer && initializer->vhdl != nullptr
+                && initializer->vhdl->kind
+                    == semantic::vhdl::ExpressionKind::aggregate
+                && initializer->vhdl->associations.size() == 1U
+                && initializer->vhdl->associations.front().choice_marker
+                    == support::ExpressionMarker::vhdl_others_choice) {
+                static_value = PackedLogic4 { };
+            }
+        }
         // A constant name denotes the constant's evaluated value.
         if (!value && !static_value) {
             const auto initializer = working_specialization.find_expression(
