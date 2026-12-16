@@ -2456,6 +2456,7 @@ tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
 tests/fixtures/compliance/bf_vhdl_logic_conversion_runtime_length.vhd
+tests/fixtures/compliance/bf_vhdl_one_value_actual.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd

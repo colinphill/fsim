@@ -5085,6 +5085,50 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 ? 1U : 0U;
         }
     }
+    {
+        // A register no operation writes holds its initial value for the
+        // whole run (a constant or a variable's default the body only
+        // reads): its width is that value's. Unknown, it stopped the whole
+        // member compiling (an invocation's operand without width: UVVM's
+        // VVC command interpreters ran on the reference evaluator).
+        std::vector<std::uint8_t> written_at_all(register_count, 0U);
+        std::vector<WrittenRegister> writes;
+        const auto& listed = std::as_const(member).operations();
+        for (std::size_t at = 0U; at < listed.size(); ++at) {
+            writes.clear();
+            operation_written_registers(listed[at], writes);
+            for (const auto& write : writes) {
+                if (write.reg < register_count) {
+                    written_at_all[write.reg] = 1U;
+                }
+            }
+        }
+        for (RegisterId reg = 0U; reg < register_count && reg < member.registers.size(); ++reg) {
+            if (width[reg] == 0U && written_at_all[reg] == 0U) {
+                const auto initial = static_cast<std::uint32_t>(member.registers[reg].width());
+                if (initial != 0U) {
+                    width[reg] = initial;
+                }
+            }
+        }
+        // A value of a type with one value (UVVM's t_void, an enumeration of
+        // the one literal VOID: no bits) loads nothing: its register is
+        // never written and has no initial value. Passed to a formal, it is
+        // the formal's width of zeros (position 0, the one value).
+        for (std::size_t at = 0U; at < listed.size(); ++at) {
+            if (const auto* invoke = operation_get_if<InvokeSubprogram>(&listed[at])) {
+                for (const auto& copy : invoke->copies) {
+                    if (copy.kind == SubprogramRegisterKind::packed && !copy.out
+                        && copy.caller < register_count && width[copy.caller] == 0U
+                        && written_at_all[copy.caller] == 0U && copy.width != 0U
+                        && (copy.caller >= member.registers.size()
+                            || member.registers[copy.caller].width() == 0U)) {
+                        width[copy.caller] = copy.width;
+                    }
+                }
+            }
+        }
+    }
     if (profile_) {
         std::size_t wide_ops = 0U;
         std::size_t total_ops = 0U;
@@ -8383,6 +8427,52 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                                                   << " width=" << copy.width;
                                     }
                                 }
+                                // The operations writing the register (none:
+                                // only read, or written by what the width pass
+                                // does not model).
+                                const auto& listed = std::as_const(member).operations();
+                                std::vector<WrittenRegister> writes;
+                                for (std::uint32_t at = 0U; at < listed.size(); ++at) {
+                                    writes.clear();
+                                    operation_written_registers(listed[at], writes);
+                                    if (std::ranges::any_of(writes, [&](const WrittenRegister& w) {
+                                            return w.reg == operand;
+                                        })) {
+                                        std::cerr << " writer@" << at << "="
+                                                  << visit_operation([](const auto& written_op) {
+                                                         int status = 0;
+                                                         char* name = abi::__cxa_demangle(
+                                                             typeid(written_op).name(), nullptr,
+                                                             nullptr, &status);
+                                                         std::string text
+                                                             = name != nullptr ? name : "?";
+                                                         std::free(name);
+                                                         return text.substr(text.rfind(':') + 1U);
+                                                     }, listed[at])
+                                                  << (skip[at] != 0U ? "(pruned)" : "");
+                                    }
+                                }
+                                std::cerr << " initial_width="
+                                          << (operand < member.registers.size()
+                                                     ? static_cast<long long>(member.registers[operand].width())
+                                                     : -1LL)
+                                          << " registers=" << member.registers.size()
+                                          << " register_count=" << register_count;
+                                {
+                                    std::vector<RegisterId> reads;
+                                    std::optional<RegisterId> one;
+                                    for (std::uint32_t at = 0U; at < listed.size(); ++at) {
+                                        reads.clear();
+                                        one.reset();
+                                        complete_operation_registers(listed[at], reads, one);
+                                        if (std::ranges::find(reads, operand) != reads.end()
+                                            && at != pc) {
+                                            std::cerr << " reader@" << at;
+                                        }
+                                    }
+                                }
+                                std::cerr << " member_name="
+                                          << impl_.processes.program_view(member.process).name();
                                 std::cerr << '\n';
                             }
                             throw reject("generic_operand");
