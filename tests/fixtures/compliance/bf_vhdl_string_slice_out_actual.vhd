@@ -16,6 +16,9 @@ architecture sim of bf_vhdl_string_slice_out_actual is
   begin
     v := (v'range => 'o');
   end procedure;
+  procedure nop(v : inout string) is
+  begin
+  end procedure;
   procedure bump(v : inout string; seen : out string) is
   begin
     seen := v;
@@ -35,6 +38,10 @@ begin
     s8 := "12345678";
     bump(s8(4 to 6), t3);
     ok := ok and t3 = "456" and s8 = "123zzz78";
+    -- Null slices, also past the end, leave the variable as it is.
+    nop(s8(5 to 2));
+    nop(s8(20 to 10));
+    ok := ok and s8 = "123zzz78";
     if ok then
       report "PASS";
     else

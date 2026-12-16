@@ -4276,7 +4276,13 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     "TextIO SREAD requires line, string value, and "
                     "character-count actuals");
             }
-            const auto target = string_binding(*value);
+            // (The whole variable only: a slice or element VALUE is not
+            // the variable's register.)
+            const auto sread_value = specialized_hir_unit_->find_expression(*value);
+            const auto target = sread_value && sread_value->vhdl != nullptr
+                    && sread_value->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                ? string_binding(*value)
+                : std::nullopt;
             const auto width = hir_expression_width(
                 *value, hir_process_scope_);
             const auto length_binding = runtime_binding(*length);
@@ -4488,25 +4494,32 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             } else if (value_class == TextioScalarClass::string) {
                 const auto written = specialized_hir_unit_->find_expression(*value);
                 const bool slice_value = written && written->vhdl != nullptr
-                    && written->vhdl->kind == semantic::vhdl::ExpressionKind::slice
-                    && !written->vhdl->operands.empty();
+                    && ((written->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                            && !written->vhdl->operands.empty())
+                        || (written->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                            && written->vhdl->interpretation
+                                == semantic::vhdl::Interpretation::slice));
                 if (slice_value) {
-                    const auto base = specialized_hir_unit_->find_expression(
-                        written->vhdl->operands.front());
-                    const auto whole = base && base->vhdl != nullptr
-                            && base->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    const auto whole = hir_vhdl_written_name_slice(*value)
                         ? string_binding(written->vhdl->operands.front())
                         : std::nullopt;
                     const auto positions = whole && whole->local
                         ? lower_hir_vhdl_slice_positions(*value)
                         : std::nullopt;
-                    if (!positions) {
+                    // The slice's value: its bounds are checked as the
+                    // slice is evaluated, and its length is the scan's
+                    // (the register's retained bound, any slice length).
+                    const auto current = positions
+                        ? lower_hir_string_expression(*value)
+                        : std::nullopt;
+                    if (!current) {
                         return fail("FSIM-ELAB-VHTEXTIO-004",
                             "TextIO string read into a slice requires a slice "
-                            "of a writable STRING variable");
+                            "`l to r` of a writable STRING variable");
                     }
-                    string_slice = StringSlicePart {
-                        *whole->local, allocate_string_register(), *positions };
+                    const auto scanned = allocate_string_register();
+                    process_.operations.emplace_back(CopyStringRegister { scanned, *current });
+                    string_slice = StringSlicePart { *whole->local, scanned, *positions };
                 }
                 const auto target = slice_value
                     ? std::optional<HirStringBinding> { HirStringBinding {
@@ -4802,34 +4815,8 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     process_.operations.emplace_back(Branch {
                         *success, *skip + 1U, *skip + 1U, UnknownBranchPolicy::when_false });
                 }
-                const auto& part = *string_slice;
-                const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
-                const auto zero_index = load_integer(0, 32U, frontend::ValueDomain::Integer);
-                const auto before = allocate_register(32U, frontend::ValueDomain::Integer);
-                process_.operations.emplace_back(IntegerBinary {
-                    IntegerBinaryOperator::subtract, before, part.positions.first, one });
-                const auto after = allocate_register(32U, frontend::ValueDomain::Integer);
-                process_.operations.emplace_back(IntegerBinary {
-                    IntegerBinaryOperator::add, after, part.positions.last, one });
-                const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
-                process_.operations.emplace_back(StringLength { length, part.whole });
-                const auto last_index = allocate_register(32U, frontend::ValueDomain::Integer);
-                process_.operations.emplace_back(IntegerBinary {
-                    IntegerBinaryOperator::subtract, last_index, length, one });
-                const auto substring = [&](const RegisterId first, const RegisterId last) {
-                    StringMethod method;
-                    method.operation = StringMethodOperator::substr;
-                    method.source = part.whole;
-                    method.string_destination = allocate_string_register();
-                    method.first = first;
-                    method.second = last;
-                    process_.operations.emplace_back(method);
-                    return method.string_destination;
-                };
-                const auto head = substring(zero_index, before);
-                const auto tail = substring(after, last_index);
-                process_.operations.emplace_back(
-                    ConcatenateStrings { part.whole, { head, part.scanned, tail } });
+                emit_hir_vhdl_string_splice(
+                    string_slice->whole, string_slice->scanned, string_slice->positions);
                 if (skip) {
                     process_.operations[*skip] = Branch { *success, *skip + 1U,
                         static_cast<InstructionIndex>(process_.operations.size()),
@@ -5625,6 +5612,73 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             "elements with text images");
     }
     return result == HirVhdlFileImageResult::lowered;
+}
+
+void Lowerer::emit_hir_vhdl_string_splice(const StringRegisterId whole,
+    const StringRegisterId part, const HirVhdlSlicePositions& positions)
+{
+    // head = whole[0 .. first-1], tail = whole[max(last+1, first) ..]: a
+    // null slice (last before first) keeps every character.
+    const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    const auto zero_index = load_integer(0, 32U, frontend::ValueDomain::Integer);
+    const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(StringLength { length, whole });
+    const auto last_index = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, last_index, length, one });
+    // (A null slice may lie past the end, `s(20 to 10)`: the head is then
+    // the whole string.)
+    const auto first_before = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, first_before, positions.first, one });
+    const auto beyond = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(
+        Binary { BinaryOperator::less_signed, beyond, last_index, first_before });
+    const auto before = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(
+        ConditionalSelect { before, beyond, last_index, first_before });
+    const auto past = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, past, positions.last, one });
+    const auto behind = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(
+        Binary { BinaryOperator::less_signed, behind, past, positions.first });
+    const auto after = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(
+        ConditionalSelect { after, behind, positions.first, past });
+    const auto substring = [&](const RegisterId first, const RegisterId last) {
+        StringMethod method;
+        method.operation = StringMethodOperator::substr;
+        method.source = whole;
+        method.string_destination = allocate_string_register();
+        method.first = first;
+        method.second = last;
+        process_.operations.emplace_back(method);
+        return method.string_destination;
+    };
+    const auto head = substring(zero_index, before);
+    const auto tail = substring(after, last_index);
+    process_.operations.emplace_back(ConcatenateStrings { whole, { head, part, tail } });
+}
+
+bool Lowerer::hir_vhdl_written_name_slice(const semantic::ExpressionId slice) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto written = specialized_hir_unit_->find_expression(slice);
+    // (A written slice is prefix, left and right with its direction; a
+    // range-attribute slice `s(r'range)` is an index node typed as a
+    // slice.)
+    if (!written || written->vhdl == nullptr
+        || written->vhdl->kind != semantic::vhdl::ExpressionKind::slice
+        || written->vhdl->operands.size() != 3U
+        || written->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::none) {
+        return false;
+    }
+    const auto base = specialized_hir_unit_->find_expression(written->vhdl->operands.front());
+    return base && base->vhdl != nullptr
+        && base->vhdl->kind == semantic::vhdl::ExpressionKind::name;
 }
 
 std::optional<Lowerer::HirVhdlSlicePositions>

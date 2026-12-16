@@ -1907,6 +1907,14 @@ private:
     };
     [[nodiscard]] std::optional<HirVhdlSlicePositions>
     lower_hir_vhdl_slice_positions(semantic::ExpressionId slice_id);
+    // `whole` with the characters at `positions` (a slice's, possibly
+    // null) replaced by `part` (IEEE 1076-2008 8.5).
+    void emit_hir_vhdl_string_splice(StringRegisterId whole, StringRegisterId part,
+        const HirVhdlSlicePositions& positions);
+    // Whether `slice` is a slice of a name whose range is written as
+    // `l to r` / `l downto r` (lower_hir_vhdl_slice_positions' positions
+    // are its own).
+    [[nodiscard]] bool hir_vhdl_written_name_slice(semantic::ExpressionId slice) const;
     // The binary characters of a run-time slice of a BIT_VECTOR, for TextIO
     // WRITE (IEEE 1076-2019 16.4).
     [[nodiscard]] std::optional<StringRegisterId>
