@@ -1536,6 +1536,109 @@ Interpreter::Impl::StaticKernel::member_touched_containers(const std::uint32_t i
     return touched_containers_[index];
 }
 
+void Interpreter::Impl::StaticKernel::window_wide_reads(const std::uint32_t member_index,
+    CompiledBody& body)
+{
+    const auto& member = members_[member_index];
+    const auto& operations = std::as_const(member).operations();
+    const auto size = static_cast<std::uint32_t>(body.code.size());
+    if (operations.size() < size || debug_points_) {
+        return;
+    }
+    // Candidates: a wide associative read (its register d) whose next
+    // instruction extracts a field of d's chunks.
+    std::unordered_map<std::uint32_t, std::uint32_t> read_of;
+    for (std::uint32_t at = 0U; at + 1U < size; ++at) {
+        const auto& inst = body.code[at];
+        const auto& next = body.code[at + 1U];
+        if (inst.op == KOp::dyn && static_cast<DynOp>(inst.sub) == DynOp::assoc_read
+            && (inst.imm_a & dyn_layout_wide) != 0U
+            && (inst.imm_b & dyn_wide_operand) != 0U
+            && (inst.imm_b >> dyn_read_window_shift) == 0U && next.op == KOp::extract
+            && next.sub == 3U && next.x == inst.d && next.width != 0U && next.width <= 64U) {
+            read_of.emplace(inst.d, at);
+        }
+    }
+    if (read_of.empty()) {
+        return;
+    }
+    // (Members compile in parallel: the count is shared.)
+    const std::scoped_lock lock { round_trip_mutex_ };
+    // A register read anywhere else (or written back to an invoker), or
+    // an extract reached other than from its read, keeps the whole copy.
+    std::vector<std::uint32_t> use;
+    std::optional<std::uint32_t> def;
+    std::optional<std::uint32_t> also;
+    std::vector<std::uint32_t> next;
+    std::vector<RegisterId> complete_reads;
+    std::vector<std::uint32_t> entered(size + 1U, 0U);
+    for (const auto resume : body.resume_entries) {
+        if (resume < size) {
+            entered[resume] = 2U;
+        }
+    }
+    for (const auto target : body.return_targets) {
+        if (target < size) {
+            entered[target] = 2U;
+        }
+    }
+    if (body.entry < size) {
+        entered[body.entry] = 2U;
+    }
+    std::unordered_set<std::uint32_t> refused;
+    for (std::uint32_t at = 0U; at < size; ++at) {
+        const auto& inst = body.code[at];
+        kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+        for (const auto target : next) {
+            if (target <= size && target != at + 1U) {
+                entered[target] = 2U;
+            }
+        }
+        if (inst.op == KOp::call && inst.d < size) {
+            entered[inst.d] = 2U;
+        }
+        for (const auto reg : use) {
+            const auto found = read_of.find(reg);
+            if (found != read_of.end() && at != found->second + 1U) {
+                refused.insert(reg);
+            }
+        }
+        const bool indexed = inst.op == KOp::generic || inst.op == KOp::file
+            || inst.op == KOp::string_report || inst.op == KOp::vital_delay
+            || inst.op == KOp::vital_check || inst.op == KOp::vital_memory
+            || inst.op == KOp::host_attribute || inst.op == KOp::vhdl_assert
+            || inst.op == KOp::shaped || inst.op == KOp::sva_tick || inst.op == KOp::suspend
+            // (An operation-tier step reads its operation's registers.)
+            || inst.op == KOp::step;
+        if (indexed && inst.x < operations.size()) {
+            complete_reads.clear();
+            std::optional<RegisterId> one;
+            complete_operation_registers(operations[inst.x], complete_reads, one);
+            for (const auto reg : complete_reads) {
+                const auto storage = inst.y + reg;
+                if (read_of.contains(storage) || read_of.contains(reg)) {
+                    refused.insert(read_of.contains(storage) ? storage : reg);
+                }
+            }
+        }
+    }
+    const auto* outs = member.subprogram != no_slot
+        ? &program_out_registers(member.subprogram) : nullptr;
+    for (const auto& [reg, at] : read_of) {
+        const auto& extract = body.code[at + 1U];
+        if (refused.contains(reg) || entered[at + 1U] != 0U
+            || (outs != nullptr && std::ranges::find(*outs, reg) != outs->end())) {
+            continue;
+        }
+        const auto first = extract.offset / 64U;
+        const auto last = (extract.offset + extract.width - 1U) / 64U;
+        auto& read = body.code[at];
+        read.imm_b |= (std::uint64_t { first } << dyn_read_window_shift)
+            | (std::uint64_t { last - first + 1U } << (dyn_read_window_shift + 16U));
+        ++windowed_reads_;
+    }
+}
+
 void Interpreter::Impl::StaticKernel::elide_container_round_trips(
     const std::uint32_t member_index, CompiledBody& body)
 {
@@ -10927,6 +11030,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
         // A protected method's private variables written back and reloaded
         // around a call that cannot reach them (H2(c) part 2).
         elide_container_round_trips(member_index, body);
+        window_wide_reads(member_index, body);
         // Entry and resume points are the thread's (above); the 'U' and weak
         // tracking is the VHDL member's.
         track_unknowns(body, member_index);

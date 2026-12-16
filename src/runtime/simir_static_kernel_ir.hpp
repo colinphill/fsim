@@ -1031,6 +1031,12 @@ inline constexpr std::uint64_t dyn_wide_operand = 2U;
 /// takes a value only without 'U' or weak elements (the reference's
 /// element type check).
 inline constexpr std::uint64_t dyn_wide_register_masks = 4U;
+/// KInst::imm_b bits 32-47 and 48-63 of a wide-layout assoc_read: the
+/// first chunk and the count of the register's chunks (and mask chunks) it
+/// loads; a count of 0 loads them all. The instruction after it, the
+/// register's one reader, extracts a field of those chunks
+/// (window_wide_reads, H5-A).
+inline constexpr std::uint32_t dyn_read_window_shift = 32U;
 
 /// True for the DynFailure values that are warnings of a completed
 /// operation.

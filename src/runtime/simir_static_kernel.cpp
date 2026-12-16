@@ -3392,7 +3392,8 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   << direct + profile_program_calls_ + profile_program_calls_bytecode_
                   << " tuple_members=" << tuple_members_
                   << " elided_round_trips=" << elided_round_trips_
-                  << " in_place_parts=" << in_place_parts_ << '\n';
+                  << " in_place_parts=" << in_place_parts_
+                  << " windowed_reads=" << windowed_reads_ << '\n';
         {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> wide(
                 profile_wide_ops_.begin(), profile_wide_ops_.end());
@@ -3656,6 +3657,50 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
             ranked.emplace_back(count, op);
         }
         std::ranges::sort(ranked, std::greater<> { });
+        if (profile_pcs_ && !profile_pc_counts_.empty()) {
+            // Bytecode runs by source statement and by position.
+            std::map<std::string, std::uint64_t> by_source;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> by_pc;
+            std::uint64_t runs = 0U;
+            for (const auto& [key, count] : profile_pc_counts_) {
+                runs += count;
+                const auto member = static_cast<std::uint32_t>(key >> 32U);
+                const auto pc = static_cast<std::uint32_t>(key);
+                by_pc.emplace_back(count, key);
+                std::string where = "?";
+                if (member < members_.size()) {
+                    const auto& operations = std::as_const(members_[member]).operations();
+                    if (pc < operations.size()) {
+                        if (const auto source = statement_source(operations, pc)) {
+                            where = source->path.str() + ":" + std::to_string(source->line);
+                        }
+                    }
+                }
+                by_source[where] += count;
+            }
+            std::vector<std::pair<std::uint64_t, std::string>> ranked_sources;
+            for (const auto& [where, count] : by_source) {
+                ranked_sources.emplace_back(count, where);
+            }
+            std::ranges::sort(ranked_sources, std::greater<> { });
+            std::cerr << "fsim-kernel: bytecode-runs total=" << runs << '\n';
+            for (std::size_t rank = 0U; rank < ranked_sources.size() && rank < 30U; ++rank) {
+                std::cerr << "fsim-kernel: bytecode-source " << ranked_sources[rank].first << ' '
+                          << ranked_sources[rank].second << '\n';
+            }
+            std::ranges::sort(by_pc, std::greater<> { });
+            for (std::size_t rank = 0U; rank < by_pc.size() && rank < 30U; ++rank) {
+                const auto member = static_cast<std::uint32_t>(by_pc[rank].second >> 32U);
+                const auto pc = static_cast<std::uint32_t>(by_pc[rank].second);
+                std::cerr << "fsim-kernel: bytecode-pc " << by_pc[rank].first << " member="
+                          << member << " pc=" << pc << " op="
+                          << (member < members_.size() && members_[member].compiled
+                                     && pc < members_[member].compiled->code.size()
+                                 ? static_cast<int>(members_[member].compiled->code[pc].op)
+                                 : -1)
+                          << '\n';
+            }
+        }
         std::cerr << "fsim-kernel: op-mix total=" << total;
         for (std::size_t rank = 0U; rank < ranked.size() && rank < 24U; ++rank) {
             std::cerr << ' ' << ranked[rank].second << '=' << ranked[rank].first;

@@ -359,6 +359,9 @@ void Interpreter::Impl::StaticKernel::execute_body(
         }
         if (profile_) {
             profile_operations_ += 1U;
+            if (profile_pcs_) [[unlikely]] {
+                ++profile_pc_counts_[(std::uint64_t { member_index } << 32U) | (origin + at)];
+            }
         }
         switch (inst.op) {
         case KOp::nop:

@@ -2476,13 +2476,25 @@ DynFailure execute_dyn_wide(const KInst& inst, StaticKernelDynamicContainer& con
     const auto value_bytes = static_cast<std::size_t>(chunks) * sizeof(Word);
     const bool container_masks = (container.flags & dynamic_wide_masks_flag) != 0U;
     const bool register_masks = (inst.imm_b & dyn_wide_register_masks) != 0U;
+    // (A read's window: only the chunks its one reader extracts from.)
+    const auto window_first = static_cast<std::uint32_t>(
+        (inst.imm_b >> dyn_read_window_shift) & 0xFFFFU);
+    const auto window_count = static_cast<std::uint32_t>(
+        (inst.imm_b >> (dyn_read_window_shift + 16U)) & 0xFFFFU);
+    const bool windowed = op == DynOp::assoc_read && window_count != 0U
+        && window_first + window_count <= chunks;
     const auto load = [&](const std::uint32_t base, const std::uint64_t* image) {
-        std::memcpy(registers + base, image, value_bytes);
+        const auto first = windowed ? window_first : 0U;
+        const auto bytes_loaded = windowed
+            ? static_cast<std::size_t>(window_count) * sizeof(Word) : value_bytes;
+        std::memcpy(registers + base + first, image + 2U * first, bytes_loaded);
         if (register_masks) {
             if (container_masks) {
-                std::memcpy(registers + base + chunks, image + 2U * chunks, value_bytes);
+                std::memcpy(registers + base + chunks + first,
+                    image + 2U * chunks + 2U * first, bytes_loaded);
             } else {
-                std::memset(static_cast<void*>(registers + base + chunks), 0, value_bytes);
+                std::memset(static_cast<void*>(registers + base + chunks + first), 0,
+                    bytes_loaded);
             }
         }
     };

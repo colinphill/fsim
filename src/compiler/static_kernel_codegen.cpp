@@ -10433,16 +10433,29 @@ private:
         // (execute_dyn_wide's load and store).
         const bool register_masks = (inst.imm_b & detail::dyn_wide_register_masks) != 0U;
         auto* value_bytes = constant(2U * std::uint64_t { chunks } * sizeof(std::uint64_t));
+        // (A read's window: only the chunks its one reader extracts from,
+        // window_wide_reads.)
+        const auto window_first = static_cast<std::uint32_t>(
+            (inst.imm_b >> detail::dyn_read_window_shift) & 0xFFFFU);
+        const auto window_count = static_cast<std::uint32_t>(
+            (inst.imm_b >> (detail::dyn_read_window_shift + 16U)) & 0xFFFFU);
+        const bool windowed = op == DynOp::assoc_read && window_count != 0U
+            && window_first + window_count <= chunks;
         const auto load = [&](const std::uint32_t reg, llvm::Value* from) {
-            builder_.CreateMemCpy(register_image(reg), align, from, align, value_bytes);
+            const std::uint32_t first = windowed ? window_first : 0U;
+            auto* loaded = windowed
+                ? constant(2U * std::uint64_t { window_count } * sizeof(std::uint64_t))
+                : value_bytes;
+            builder_.CreateMemCpy(register_image(reg + first), align,
+                builder_.CreateConstInBoundsGEP1_64(i64_, from, 2U * first), align, loaded);
             if (register_masks) {
-                auto* to = register_image(reg + chunks);
+                auto* to = register_image(reg + chunks + first);
                 if (masks) {
                     builder_.CreateMemCpy(to, align,
-                        builder_.CreateConstInBoundsGEP1_64(i64_, from, 2U * chunks), align,
-                        value_bytes);
+                        builder_.CreateConstInBoundsGEP1_64(i64_, from, 2U * chunks + 2U * first),
+                        align, loaded);
                 } else {
-                    builder_.CreateMemSet(to, llvm::ConstantInt::get(i8_, 0U), value_bytes,
+                    builder_.CreateMemSet(to, llvm::ConstantInt::get(i8_, 0U), loaded,
                         align);
                 }
             }

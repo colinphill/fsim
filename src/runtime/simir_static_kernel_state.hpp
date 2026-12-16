@@ -3635,6 +3635,12 @@ private:
     /// takes over). Protected methods write back and reload their private
     /// variables around every call (flush/reload_hir_vhdl_protected_caches).
     void elide_container_round_trips(std::uint32_t member_index, CompiledBody& body);
+    /// A wide-layout associative read (a VHDL heap object) whose register's
+    /// one reader is the extract right after it loads only the chunks that
+    /// extract reads (dyn_read_window_shift; H5-A): a field of a heap object
+    /// without copying the object.
+    void window_wide_reads(std::uint32_t member_index, CompiledBody& body);
+    std::size_t windowed_reads_ { };
     /// The kernel containers member `index` (and the programs it invokes)
     /// may read or write, sorted; nullopt: any (a slot bound per
     /// activation, a cycle).
@@ -7240,6 +7246,10 @@ private:
     std::vector<std::uint64_t> profile_partition_counts_;
     std::vector<std::uint64_t> profile_partition_operations_;
     std::uint64_t profile_operations_ { };
+    /// FSIM_PROFILE_KERNEL_PCS (with FSIM_PROFILE_KERNEL): bytecode runs by
+    /// (member << 32 | SimIR position), reported by source line.
+    bool profile_pcs_ { std::getenv("FSIM_PROFILE_KERNEL_PCS") != nullptr };
+    std::unordered_map<std::uint64_t, std::uint64_t> profile_pc_counts_;
     std::uint64_t profile_input_changes_ { };
     std::uint64_t profile_publishes_ { };
     /// import_host_write's copy of a slot before the host value lands.

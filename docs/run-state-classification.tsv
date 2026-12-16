@@ -2140,6 +2140,9 @@ kernel.impl	touched_containers_	W	elision analysis cache (member_touched_contain
 kernel.impl	round_trip_mutex_	W	lock of the elision analysis while members compile in parallel; never run state
 kernel.impl	elided_round_trips_	Prof	profile counters
 kernel.impl	in_place_parts_	Prof	profile counters
+kernel.impl	windowed_reads_	Prof	profile counters
+kernel.impl	profile_pcs_	Prof	profile counters
+kernel.impl	profile_pc_counts_	Prof	profile counters
 kernel.impl	program_out_registers_	D	static: the callee registers each shared program's invocations copy out, from the plan (add_subprogram_members)
 kernel.impl	test_deopt_seen_	Prof	test hook counter (FSIM_STATIC_KERNEL_TEST_DEOPT); not run state
 kernel.impl	profile_reference_reasons_	Prof	profile counters
