@@ -310,20 +310,29 @@ endif()
 
 # Gate lanes run each design twice (owner D4, 12-16): the second simulation
 # starts from what the first kept in the workspace (the kernel image, bodies
-# and generated code) and must print what the first printed, timing figures
-# aside. A cached run once read a procedure's signal parameter's 'EVENT from
-# the wrong history and hung (443a18fc).
+# and generated code), must pass the same checks and must print what the
+# first printed (a simulation prints no timing; only fsim's opt-in profile
+# lines are left out). A cached run once read a procedure's signal
+# parameter's 'EVENT from the wrong history and hung (443a18fc).
 if(DEFINED ENV{FSIM_TEST_RERUN} AND NOT "$ENV{FSIM_TEST_RERUN}" STREQUAL "0")
-  function(rerun_normalized text out)
-    string(REGEX REPLACE "[^\n]*(elapsed|wall|seconds)[^\n]*" "" text "${text}")
-    string(REGEX REPLACE "[0-9]+(\\.[0-9]+)? ?(ms|s)([^A-Za-z0-9_]|$)" "\\3" text "${text}")
+  function(rerun_comparable text out)
+    string(REGEX REPLACE "(^|\n)(FSIM-PHASE|FSIM-PROFILE|fsim-profile:|fsim-kernel:)[^\n]*" ""
+      text "${text}")
     set(${out} "${text}" PARENT_SCOPE)
   endfunction()
   set(first_output "${step_output}")
   run_step(simulate-again simulate --engine "${FSIM_ENGINE}")
-  rerun_normalized("${first_output}" first_normalized)
-  rerun_normalized("${step_output}" again_normalized)
-  if(NOT first_normalized STREQUAL again_normalized)
+  if(step_output MATCHES "(error|failure|fatal)\\[" AND NOT EXISTS "${expected_errors_file}")
+    message(FATAL_ERROR
+      "${fixture_name} reported an error on its second run:\n${step_output}\nworkspace: ${workspace}")
+  endif()
+  if(NOT step_output MATCHES "(^|\n|: )PASS(\r?\n|$)")
+    message(FATAL_ERROR
+      "${fixture_name} did not print PASS on its second run:\n${step_output}\nworkspace: ${workspace}")
+  endif()
+  rerun_comparable("${first_output}" first_comparable)
+  rerun_comparable("${step_output}" again_comparable)
+  if(NOT first_comparable STREQUAL again_comparable)
     message(FATAL_ERROR
       "${fixture_name}: the second run printed something else.\nfirst:\n${first_output}\n"
       "second:\n${step_output}\nworkspace: ${workspace}")
