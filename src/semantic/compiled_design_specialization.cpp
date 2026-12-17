@@ -7410,6 +7410,15 @@ private:
                 for (auto& bit : bits) {
                     bit = bit == '0' ? '1' : '0';
                 }
+                // STD_LOGIC_1164's "not" returns 1 to the operand's length
+                // (its body, IEEE 1076-2008 16.7); the predefined one the
+                // operand's index range (9.2.2).
+                if (source.builtin_operator
+                        == vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_not
+                    && !bits.empty()) {
+                    const auto width = static_cast<std::int64_t>(bits.size());
+                    return vhdl_packed_value(std::move(bits), 1, width);
+                }
                 return vhdl_packed_value(std::move(bits),
                     operand->packed.left_bound,
                     operand->packed.right_bound);
@@ -14108,7 +14117,8 @@ private:
             // (STRING, INTEGER_VECTOR, ...) its index bounds.
             if (!range && index == 0U
                 && (attribute == Attribute::left || attribute == Attribute::right
-                    || attribute == Attribute::high || attribute == Attribute::low)
+                    || attribute == Attribute::high || attribute == Attribute::low
+                    || attribute == Attribute::ascending)
                 && (definition == nullptr || definition->array_dimensions.empty()
                     || definition->array_dimensions.front().unconstrained)
                 && declaration && declaration->vhdl != nullptr
@@ -14125,6 +14135,8 @@ private:
                 // Also (audit r19 F3b): a name of another unconstrained
                 // constant has that constant's bounds: the rule applies
                 // through it, recursively.
+                // The direction the rule gives (the index subtype's).
+                std::optional<bool> context_descending;
                 const auto context_bounds = [&](const auto& self, const ExpressionId initializer,
                                                 const std::size_t depth)
                     -> std::optional<std::pair<std::int64_t, std::int64_t>> {
@@ -14163,13 +14175,23 @@ private:
                         }
                         const auto right = start->second ? start->first - (*length - 1)
                                                          : start->first + (*length - 1);
+                        context_descending = start->second;
                         return std::pair { start->first, right };
                     }
-                    // (A predefined logical operation has its left operand's
-                    // index range, 9.2.2: not applied here until the
-                    // run-time bounds of such a constant follow it too,
-                    // KF-1216-22 - either alone would disagree with the
-                    // other.)
+                    // A predefined logical operation has its left operand's
+                    // index range (9.2.2; `not` its operand's): the rule
+                    // applies to that operand (KF-1216-22).
+                    if ((folded == Operation::logical_not
+                            || folded == Operation::logical_and
+                            || folded == Operation::logical_or
+                            || folded == Operation::logical_nand
+                            || folded == Operation::logical_nor
+                            || folded == Operation::logical_xor
+                            || folded == Operation::logical_xnor)
+                        && node.builtin_operator == vhdl::BuiltinOperatorIdentity::none
+                        && !node.resolved_declaration && !node.operands.empty()) {
+                        return self(self, node.operands.front(), depth + 1U);
+                    }
                     if (node.kind == vhdl::ExpressionKind::name) {
                         const auto named = named_declaration(
                             detail::ResolutionMemo::NamedDeclaration::attribute_prefix,
@@ -14189,7 +14211,13 @@ private:
                 };
                 std::optional<std::pair<std::int64_t, std::int64_t>> bounds
                     = context_bounds(context_bounds, *declaration->vhdl->initializer, 0U);
-                const auto value = bounds ? std::nullopt
+                if (attribute == Attribute::ascending) {
+                    if (bounds && context_descending) {
+                        return *context_descending ? 0 : 1;
+                    }
+                    bounds.reset();
+                }
+                const auto value = bounds || attribute == Attribute::ascending ? std::nullopt
                                           : evaluate_vhdl_value(*declaration->vhdl->initializer);
                 if (value && value->kind == VhdlConstantValue::Kind::packed
                     && (value->packed.bits.empty()

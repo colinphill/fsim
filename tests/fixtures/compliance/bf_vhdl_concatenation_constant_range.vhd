@@ -3,7 +3,11 @@
 -- IEEE 1076-2008 9.2.5, 5.3.2.2: an unconstrained constant initialized by a
 -- concatenation has the concatenation's index range, from the index subtype
 -- of its type; objects declared with that range (elaborated before the
--- process runs) get it too.
+-- process runs) get it too. A predefined logical operation has its (left)
+-- operand's index range (9.2.2), so `not (A & B)` has the concatenation's.
+library ieee;
+use ieee.std_logic_1164.all;
+
 entity bf_vhdl_concatenation_constant_range is
 end entity;
 
@@ -24,6 +28,15 @@ architecture sim of bf_vhdl_concatenation_constant_range is
   constant C5 : bit_vector := BC;
   constant C5_L : integer := C5'left;
   signal s5 : bit_vector(C5'range);
+  constant L1 : bit_vector := not (A & "01");
+  constant L2 : bit_vector := ("10" & "01") xor A;
+  constant L3 : bit_vector := A and ("00" & "11");
+  constant L4 : bit_vector := not "0101";
+  constant L5 : bit_vector := not BC;
+  constant L6 : std_logic_vector := not ("10" & "01");
+  constant L1_L : integer := L1'left;
+  constant L1_A : boolean := L1'ascending;
+  signal sl1 : bit_vector(L1'range);
   signal sbc : bit_vector(BC'range);
   signal s1 : bit_vector(C1'range);
   signal s3 : string(C3'range);
@@ -39,6 +52,16 @@ begin
     assert C4'left = 0 and C4'right = 4 and C4_L = 0 report "C4" severity failure;
     assert C5'left = 0 and C5'right = 4 and C5_L = 0 and s5'left = 0 and s5'right = 4
       report "C5" severity failure;
+    assert L1'left = 0 and L1'right = 5 and L1'ascending and L1_L = 0 and L1_A
+      and sl1'left = 0 and sl1'right = 5 report "L1" severity failure;
+    assert L2'left = 0 and L2'right = 3 and L2'ascending report "L2" severity failure;
+    assert L3'left = 7 and L3'right = 4 and not L3'ascending report "L3" severity failure;
+    assert L4'left = 0 and L4'right = 3 and L4'ascending report "L4" severity failure;
+    assert L5'left = 0 and L5'right = 4 and L5'ascending report "L5" severity failure;
+    -- (STD_LOGIC_1164's "not" is a function: its result is 1 to the length.)
+    assert L6'left = 1 and L6'right = 4 and L6'ascending report "L6" severity failure;
+    assert L1 = "010110" and L2 = "0011" and L3 = "0010" and L4 = "1010" and L5 = "01100"
+      and L6 = "0110" report "logical values" severity failure;
     assert BC = "10011" and C1 = "10101" and C4 = "11010" and C5 = BC report "values" severity failure;
     report "PASS";
     wait;

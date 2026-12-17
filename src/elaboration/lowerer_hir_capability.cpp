@@ -4668,21 +4668,47 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             declaration.subtype->type_mark.target)) {
         return std::nullopt;
     }
-    const auto value = specialized_hir_unit_->find_expression(
-        *declaration.initializer);
+    // A predefined logical operation has the index range of its (left)
+    // operand (IEEE 1076-2008 9.2.2): the rule below applies to that
+    // operand (KF-1216-22).
+    auto initializer = *declaration.initializer;
+    for (std::size_t depth { }; depth < 8U; ++depth) {
+        const auto operation = specialized_hir_unit_->find_expression(initializer);
+        if (!operation || operation->vhdl == nullptr
+            || operation->vhdl->resolved_declaration.has_value()
+            || operation->vhdl->builtin_operator
+                != semantic::vhdl::BuiltinOperatorIdentity::none
+            || (operation->vhdl->referenced_name
+                && (operation->vhdl->referenced_name->selected
+                    || !operation->vhdl->referenced_name->overloads.empty()))) {
+            break;
+        }
+        const auto symbol = operation->vhdl->operator_symbol;
+        const bool logical_not = operation->vhdl->kind == semantic::vhdl::ExpressionKind::unary
+            && symbol == VhdlOp::not_ && operation->vhdl->operands.size() == 1U;
+        const bool logical_binary = operation->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+            && operation->vhdl->operands.size() == 2U
+            && (symbol == VhdlOp::and_ || symbol == VhdlOp::or_ || symbol == VhdlOp::nand
+                || symbol == VhdlOp::nor || symbol == VhdlOp::xor_ || symbol == VhdlOp::xnor);
+        if (!logical_not && !logical_binary) {
+            break;
+        }
+        initializer = operation->vhdl->operands.front();
+    }
+    const auto value = specialized_hir_unit_->find_expression(initializer);
     if (!value || value->vhdl == nullptr) {
         return std::nullopt;
     }
     using Kind = semantic::vhdl::ExpressionKind;
     if (value->vhdl->kind == Kind::name) {
         if (auto range = hir_expression_range(
-                *declaration.initializer, process_scope)) {
+                initializer, process_scope)) {
             return range;
         }
         // Another unconstrained constant has the bounds of its own value
         // (5.3.2.2).
         const auto referenced = hir_referenced_declaration(
-            *declaration.initializer);
+            initializer);
         const auto source = referenced
             ? specialized_hir_unit_->find_declaration(*referenced)
             : std::nullopt;
@@ -4702,7 +4728,7 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
     if (value->vhdl->kind == Kind::call) {
         const auto constant = specialized_hir_unit_
             ->evaluate_vhdl_constant_expression(
-                *declaration.initializer);
+                initializer);
         if (constant) {
             if (const auto* packed = std::get_if<
                     semantic::SpecializedHirVhdlPackedValue>(&*constant)) {
@@ -4802,7 +4828,7 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
     auto range_width = width;
     if (positional_aggregate) {
         if (const auto aggregate_width = hir_vhdl_positional_aggregate_width(
-                *declaration.initializer, *declaration.subtype, nullptr)) {
+                initializer, *declaration.subtype, nullptr)) {
             range_width = *aggregate_width;
         }
     } else if (array_concatenation) {
@@ -6958,7 +6984,35 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
     }
     if (constraint->direction_from_bounds && !bounds.descending_register
         && !hir_vhdl_range_direction(*constraint, hir_process_scope_)) {
-        bounds.runtime_direction = *constraint;
+        // X'RANGE (X'REVERSE_RANGE) of an X with a static index range has
+        // that range's direction (its reverse); else X's at run time.
+        const auto left_call = constraint->left_expression
+            ? specialized_hir_unit_->find_expression(*constraint->left_expression)
+            : std::nullopt;
+        const bool attribute_bound = left_call && left_call->vhdl != nullptr
+            && left_call->vhdl->kind == semantic::vhdl::ExpressionKind::call
+            && left_call->vhdl->operands.size() == 1U
+            && (hir_attribute_is(*left_call->vhdl, Attribute::left)
+                || hir_attribute_is(*left_call->vhdl, Attribute::right));
+        const auto prefix_range = attribute_bound
+            ? hir_expression_range(left_call->vhdl->operands.front(), hir_process_scope_)
+            : std::nullopt;
+        const auto prefix_bounds = attribute_bound && !prefix_range
+                && hir_vhdl_runtime_string_prefix(left_call->vhdl->operands.front())
+            ? std::optional { hir_vhdl_runtime_string_bounds(left_call->vhdl->operands.front()) }
+            : std::nullopt;
+        const bool reverse = attribute_bound
+            && hir_attribute_is(*left_call->vhdl, Attribute::right);
+        if (prefix_range) {
+            bounds.descending = prefix_range->descending != reverse;
+        } else if (prefix_bounds && !prefix_bounds->descending_register
+            && !prefix_bounds->runtime_direction) {
+            // A STRING X whose direction is static though its bounds are not
+            // (a constant of a run-time length, 5.3.2.2).
+            bounds.descending = prefix_bounds->descending != reverse;
+        } else {
+            bounds.runtime_direction = *constraint;
+        }
     }
     return bounds;
 }
