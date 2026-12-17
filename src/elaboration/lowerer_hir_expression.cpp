@@ -36709,7 +36709,24 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
     // (hir_vhdl_runtime_string_bounds: an unconstrained formal's is its
     // actual's, 4.2.2.2), else its subtype's.
     std::optional<HirVhdlStringIndexBase> base;
-    if (hir_vhdl_runtime_string_prefix(slice->vhdl->operands[0])) {
+    // A function call's result has the bounds its return gave, which the
+    // call just lowered leaves in registers (KF-1217-3; audit r22 R22-P1:
+    // `id(e)(3 to 4)` took the result as 1 to its length).
+    std::optional<StringRegisterId> source_string;
+    if (const auto prefix = specialized_hir_unit_->find_expression(slice->vhdl->operands[0]);
+        prefix && prefix->vhdl != nullptr
+        && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && !prefix->vhdl->predefined_attribute) {
+        source_string = lower_hir_string_expression(slice->vhdl->operands[0]);
+        if (const auto found = hir_vhdl_string_value_bounds_.find(
+                slice->vhdl->operands[0].value());
+            source_string && found != hir_vhdl_string_value_bounds_.end()) {
+            base = HirVhdlStringIndexBase {
+                found->second.left, found->second.descending, false };
+        }
+    }
+    if (base) {
+    } else if (hir_vhdl_runtime_string_prefix(slice->vhdl->operands[0])) {
         base = lower_hir_vhdl_string_index_base(
             hir_vhdl_runtime_string_bounds(slice->vhdl->operands[0]));
         if (!base) {
@@ -36738,7 +36755,9 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
                 frontend::ValueDomain::Integer),
             std::nullopt, prefix_descending };
     }
-    const auto source_string = lower_hir_string_expression(slice->vhdl->operands[0]);
+    if (!source_string) {
+        source_string = lower_hir_string_expression(slice->vhdl->operands[0]);
+    }
     const auto bounds = lower_hir_vhdl_slice_bounds(slice_id);
     if (!bounds) {
         return std::nullopt;

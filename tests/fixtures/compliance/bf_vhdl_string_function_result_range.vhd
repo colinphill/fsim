@@ -81,6 +81,10 @@ architecture sim of bf_vhdl_string_function_result_range is
     check(b(v1), want_x);
     check(b(id(id(x))), want_x);
     check(b(qualified(x)), want_x);
+    -- A slice or element of the result is of its range (8.4, 8.5; audit r22
+    -- R22-P1).
+    check(id(x)(x'range) & id(x)(x'left) & id(x)(x'right),
+      x & x(x'left) & x(x'right));
     check(b(converted(x)), want_x);
     check(b(tail(x)), want_tail);
   end procedure;
