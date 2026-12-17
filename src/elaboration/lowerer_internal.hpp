@@ -3399,6 +3399,12 @@ private:
     // returning LINE), by expression; read by the store of that value.
     std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
         hir_vhdl_line_value_bounds_;
+    // The bounds a call of a function returning an unconstrained STRING gave
+    // its result, by the call's expression (KF-1217-3), for the process
+    // being lowered: read by an actual's bounds and by a constant it
+    // initializes.
+    std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
+        hir_vhdl_string_value_bounds_;
     // The bounds registers of the LINE object `prefix` (a name, or its
     // `.all`) denotes, or null.
     [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_line_bounds(
@@ -9602,6 +9608,11 @@ private:
         // The bounds registers of a LINE result (allocate_hir_vhdl_line_
         // frame_bounds); a LINE formal's are keyed by its string register.
         std::optional<HirVhdlStringFormalBounds> vhdl_line_result_bounds;
+        // The left bound and direction of an unconstrained STRING result
+        // (IEEE 1076-2008 6.4.2.2, 16.2: the returned value's, not 1 to its
+        // length; KF-1217-3), which each return stores and a shared
+        // program's invocation copies out (hir_shared_frame_interface).
+        std::optional<HirVhdlStringFormalBounds> vhdl_string_result_bounds;
         // The result subtype an open VHDL result type takes from the call's
         // context; part of the frame key.
         std::optional<semantic::vhdl::SubtypeIndication> vhdl_result_subtype;

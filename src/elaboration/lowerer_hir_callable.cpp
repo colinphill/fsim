@@ -18215,6 +18215,14 @@ Lowerer::lower_hir_vhdl_string_actual_base(
     if (!node || node->vhdl == nullptr) {
         return std::nullopt;
     }
+    // A function result has the bounds its return gave (KF-1217-3).
+    if (const auto found = hir_vhdl_string_value_bounds_.find(actual.value());
+        found != hir_vhdl_string_value_bounds_.end()) {
+        HirVhdlStringIndexBase base;
+        base.left = found->second.left;
+        base.descending_register = found->second.descending;
+        return base;
+    }
     // A slice has the range it writes (8.5), its left bound possibly
     // known only at run time.
     if (node->vhdl->kind == semantic::vhdl::ExpressionKind::slice
@@ -29371,6 +29379,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     }
     process_.operations.emplace_back(LoadStringConstant {
         frame.string_result, { } });
+    // A result no return gives bounds (a foreign function's) is 1 to its
+    // length (KF-1217-3).
+    if (const auto result_bounds = frame.vhdl_string_result_bounds) {
+        process_.operations.emplace_back(CopyRegister { result_bounds->left,
+            load_integer(1, 32U, frontend::ValueDomain::Integer) });
+        process_.operations.emplace_back(CopyRegister { result_bounds->descending,
+            load_integer(0, 1U, frontend::ValueDomain::Bit2) });
+    }
     for (std::size_t index { }; index < actuals->size(); ++index) {
         if (shaped_actuals[index]) {
             process_.operations.emplace_back(CopyContainerRegister {
@@ -29522,6 +29538,20 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         }
         hir_vhdl_line_value_bounds_.insert_or_assign(
             expression_id.value(), kept);
+    }
+    // An unconstrained STRING result's bounds, for an actual or a constant
+    // this call gives its value (KF-1217-3).
+    if (frame.vhdl_string_result_bounds) {
+        HirVhdlStringFormalBounds kept;
+        kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
+        kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(
+            CopyRegister { kept.left, frame.vhdl_string_result_bounds->left });
+        process_.operations.emplace_back(CopyRegister {
+            kept.descending, frame.vhdl_string_result_bounds->descending });
+        preserve_values.push_back(kept.left);
+        preserve_values.push_back(kept.descending);
+        hir_vhdl_string_value_bounds_.insert_or_assign(expression_id.value(), kept);
     }
     if (frame.type.automatic && !shared) {
         process_.operations.emplace_back(CallableFramePop {
@@ -31921,6 +31951,21 @@ bool Lowerer::lower_hir_callable_return(
             = hir_callable_frames_[index].vhdl_line_result_bounds) {
             store_hir_vhdl_line_bounds(
                 *result_bounds, *value, frame.string_result);
+        }
+        // An unconstrained STRING result has the returned value's index
+        // range (6.4.2.2, 16.2; KF-1217-3); a value whose bounds are not
+        // known here keeps 1 ascending (the call's preamble).
+        if (const auto result_bounds
+            = hir_callable_frames_[index].vhdl_string_result_bounds) {
+            if (const auto base = lower_hir_vhdl_string_actual_base(*value)) {
+                process_.operations.emplace_back(
+                    CopyRegister { result_bounds->left, base->left });
+                process_.operations.emplace_back(CopyRegister { result_bounds->descending,
+                    base->descending_register
+                        ? *base->descending_register
+                        : load_integer(base->descending ? 1 : 0, 1U,
+                              frontend::ValueDomain::Bit2) });
+            }
         }
         hir_callable_frames_[index].return_jumps.push_back(
             static_cast<InstructionIndex>(process_.operations.size()));

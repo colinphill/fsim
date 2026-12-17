@@ -1379,6 +1379,14 @@ Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
     } else if (frame.type.string) {
         interface.push_back({ SubprogramRegisterKind::string, true, 0U,
             frame.string_result });
+        // An unconstrained STRING result's left bound and direction
+        // (KF-1217-3), copied out with it.
+        if (frame.vhdl_string_result_bounds) {
+            interface.push_back({ SubprogramRegisterKind::packed, true, 0U,
+                frame.vhdl_string_result_bounds->left });
+            interface.push_back({ SubprogramRegisterKind::packed, true, 0U,
+                frame.vhdl_string_result_bounds->descending });
+        }
     } else {
         interface.push_back(
             { SubprogramRegisterKind::packed, true, 0U, frame.result });
@@ -2231,6 +2239,14 @@ Lowerer::lower_hir_shared_subprogram(
     } else if (frame.type.string) {
         adopted.string_result
             = adopt(SubprogramRegisterKind::string, frame.string_result);
+        if (frame.vhdl_string_result_bounds) {
+            adopted.vhdl_string_result_bounds = HirVhdlStringFormalBounds {
+                adopt(SubprogramRegisterKind::packed,
+                    frame.vhdl_string_result_bounds->left),
+                adopt(SubprogramRegisterKind::packed,
+                    frame.vhdl_string_result_bounds->descending),
+                std::nullopt };
+        }
     } else if (frame.function) {
         adopted.result = adopt(SubprogramRegisterKind::packed, frame.result);
     }

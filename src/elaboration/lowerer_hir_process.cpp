@@ -6832,6 +6832,7 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_text_bounds_.clear();
     hir_vhdl_line_bounds_.clear();
     hir_vhdl_line_value_bounds_.clear();
+    hir_vhdl_string_value_bounds_.clear();
     hir_vhdl_line_view_owners_.clear();
     hir_vhdl_line_heap_.reset();
     hir_vhdl_line_native_actuals_.clear();

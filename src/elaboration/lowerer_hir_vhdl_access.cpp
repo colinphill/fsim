@@ -3406,6 +3406,26 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
         frame.invocation_registers.push_back(*bounds.handle);
         frame.vhdl_line_result_bounds = bounds;
     }
+    // An unconstrained STRING result has the returned value's index range
+    // (IEEE 1076-2008 6.4.2.2, 16.2; KF-1217-3).
+    if (!frame.vhdl_line_result_bounds && !frame.vhdl_string_result_bounds && callable
+        && callable->vhdl != nullptr && callable->vhdl->callable
+        && callable->vhdl->callable->function
+        && callable->vhdl->callable->return_type && frame.type.string) {
+        const auto result = hir_effective_vhdl_subtype(*callable->vhdl->callable->return_type);
+        if (result && hir_vhdl_predefined_string_type(*result)
+            && std::ranges::none_of(result->constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                })) {
+            HirVhdlStringFormalBounds bounds;
+            bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
+            bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+            frame.invocation_registers.push_back(bounds.left);
+            frame.invocation_registers.push_back(bounds.descending);
+            frame.vhdl_string_result_bounds = bounds;
+        }
+    }
 }
 
 void Lowerer::finish_hir_vhdl_line_bounds(

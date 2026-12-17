@@ -7196,6 +7196,17 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 && !hir_expression_range(*object->vhdl->initializer, hir_process_scope_)) {
                 return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
             }
+            // A function result has the bounds its return gave, which the
+            // call left in registers of this activation (KF-1217-3).
+            if (const auto found = hir_vhdl_string_value_bounds_.find(
+                    object->vhdl->initializer->value());
+                found != hir_vhdl_string_value_bounds_.end()) {
+                HirVhdlRuntimeStringBounds bounds;
+                bounds.constrained = true;
+                bounds.left_register = found->second.left;
+                bounds.descending_register = found->second.descending;
+                return bounds;
+            }
             // A slice of such a value by its own range, `x(x'range)`, has
             // that range (8.5; KF-1217-1: taken as 1 ascending).
             if (const auto sliced = specialized_hir_unit_->find_expression(
