@@ -17,7 +17,7 @@ if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
 endif()
 foreach(variable IN ITEMS FSIM_STATIC_KERNEL FSIM_KERNEL_VERIFY FSIM_PROFILE_KERNEL
-    FSIM_PROFILE_PHASES FSIM_STATIC_KERNEL_PROGRAM_HEAPS)
+    FSIM_PROFILE_PHASES FSIM_STATIC_KERNEL_PROGRAM_HEAPS FSIM_STATIC_KERNEL_SYNC_LAZY)
   unset(ENV{${variable}})
 endforeach()
 set(expected "s=174988 d=12500")
@@ -50,7 +50,11 @@ function(run_case NAME ENGINE)
 endfunction()
 
 run_case(interpreter interpreter)
-run_case(kernel v4 FSIM_PROFILE_KERNEL=1 FSIM_STATIC_KERNEL_PROGRAM_HEAPS=1)
+# (FSIM_STATIC_KERNEL_SYNC_LAZY=1: the call sites' count needs the native
+# unit, which a loaded machine may compile only after the run ends; owner
+# 12-17, gate r22.)
+run_case(kernel v4 FSIM_PROFILE_KERNEL=1 FSIM_STATIC_KERNEL_PROGRAM_HEAPS=1
+  FSIM_STATIC_KERNEL_SYNC_LAZY=1)
 # FSIM_TEST_BYTECODE_ONLY=1: the gate's bytecode lane holds every template
 # on the bytecode tier, where no native call site exists to trade headers:
 # the lines are checked, the native call sites' counts are not (as
@@ -62,7 +66,7 @@ endif()
 if(NOT kernel_stderr MATCHES "count [0-9]+ native program call sites swapping containers")
   message(FATAL_ERROR "kernel: no call site swaps containers\n${kernel_stderr}")
 endif()
-run_case(default v4 FSIM_PROFILE_KERNEL=1)
+run_case(default v4 FSIM_PROFILE_KERNEL=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1)
 if(NOT default_stderr MATCHES "count [0-9]+ native program call sites swapping containers")
   message(FATAL_ERROR "default: no call site swaps containers\n${default_stderr}")
 endif()
