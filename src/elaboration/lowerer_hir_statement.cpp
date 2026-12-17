@@ -14905,8 +14905,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             switch (prefix.kind) {
             case semantic::vhdl::ExpressionKind::name:
                 return true;
+            // (A slice's static part offset is not placed here: refused,
+            // audit r20c T5.)
             case semantic::vhdl::ExpressionKind::index:
-            case semantic::vhdl::ExpressionKind::slice:
                 return !prefix.operands.empty()
                     && std::ranges::all_of(prefix.operands | std::views::drop(1),
                         [&](const semantic::ExpressionId bound) {

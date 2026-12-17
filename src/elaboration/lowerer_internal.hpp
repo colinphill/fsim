@@ -10005,12 +10005,9 @@ private:
     // protected type body) rather than the invoker's.
     [[nodiscard]] bool hir_activation_heap_local(
         const HirCallableFrame& frame, std::uint32_t type) const;
-    // `check_scope` false: only whether an object the invocation exchanges
-    // (a formal, the result, a protected object's private variable) can hold
-    // a value of one of `heaps`' types.
     [[nodiscard]] std::optional<std::string_view> hir_activation_heap_refusal(
         const HirCallableFrame& frame, const Lowerer& child,
-        const std::unordered_set<std::uint32_t>& heaps, bool check_scope = true) const;
+        const std::unordered_set<std::uint32_t>& heaps) const;
     // The design-wide key under which the body of `frame` may be recorded
     // and replayed: a package-level VHDL function, or a SystemVerilog
     // function declared at the top of the module being lowered, within

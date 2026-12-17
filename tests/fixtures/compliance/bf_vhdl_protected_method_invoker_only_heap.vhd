@@ -4,8 +4,10 @@
 -- protected method calls a package procedure that allocates and frees an
 -- object of the type through its own variable only, then keeps one in the
 -- object's private variable; the calling process holds an object of the
--- same type meanwhile. Each object keeps its own value (audit r20b H1:
--- the process's object was lost or written in the protected object's).
+-- same type meanwhile, and calls the procedure itself first (its body
+-- lowered for that call before the method's). Each object keeps its own
+-- value (audit r20b H1, r20c H2: the process's object was lost or written
+-- in the protected object's).
 package bf_vhdl_protected_method_invoker_only_heap_pkg is
   type iarr is array (natural range <>) of integer;
   type iarr_ptr is access iarr;
@@ -51,13 +53,17 @@ architecture sim of bf_vhdl_protected_method_invoker_only_heap is
 begin
   process
     variable mine : iarr_ptr;
+    variable r, own : integer := 0;
   begin
     mine := new iarr'(7, 8);
     for i in 1 to 3 loop
+      tmp(i, r);
+      own := own + r;
       first.add(i);
       mine(i mod 2) := mine(i mod 2) + 1;
       wait for 1 ns;
     end loop;
+    assert own = 6 report "own " & integer'image(own) severity failure;
     assert first.sum = 105 report "first " & integer'image(first.sum) severity failure;
     assert mine(0) = 8 and mine(1) = 10
       report "mine " & integer'image(mine(0)) & " " & integer'image(mine(1)) severity failure;

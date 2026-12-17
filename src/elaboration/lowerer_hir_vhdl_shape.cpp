@@ -1484,11 +1484,23 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
             if (auto operand = hir_vhdl_shape(source.operands.front());
                 operand && operand->complete() && operand->ranges.size() == 1U) {
                 facts = std::move(operand);
-            } else if (const auto range = hir_expression_range(
-                           source.operands.front(), hir_process_scope_)) {
-                HirVhdlShape left;
-                left.ranges.push_back(*range);
-                facts = std::move(left);
+            } else if (const auto operand_subtype = hir_vhdl_expression_subtype(
+                           source.operands.front());
+                operand_subtype && operand_subtype->type_mark.target.valid()
+                && [&] {
+                       const auto* base = semantic::vhdl_base_type_definition(
+                           *specialized_hir_unit_, operand_subtype->type_mark.target);
+                       return base != nullptr
+                           && base->form == semantic::vhdl::TypeForm::array;
+                   }()) {
+                // (An array operand only: a scalar `not` has no index
+                // range; audit r20c L1.)
+                if (const auto range = hir_expression_range(
+                        source.operands.front(), hir_process_scope_)) {
+                    HirVhdlShape left;
+                    left.ranges.push_back(*range);
+                    facts = std::move(left);
+                }
             }
         } else {
             for (std::size_t index { };
