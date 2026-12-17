@@ -35,6 +35,10 @@ entity bf_vhdl_string_function_result_range is
 end entity;
 
 architecture sim of bf_vhdl_string_function_result_range is
+  -- An architecture constant initialized by a call: its value is used on a
+  -- path that does not run before its bounds are read (audit r22 R22-1).
+  constant ka : string := id("abc");
+  signal go : boolean := false;
   procedure check(got, want : string) is
   begin
     assert got = want report "got " & got & " want " & want severity failure;
@@ -60,6 +64,11 @@ begin
       t(e, "3:5:true", "1:4:true");
     end loop;
     check(b(id(d)), "9:6:false");
+    if go then
+      report ka;
+    end if;
+    check(integer'image(ka'left) & ":" & integer'image(ka'right) & ":"
+      & integer'image(ka'length), "1:3:3");
     check(b(id("xy")), "1:2:true");
     report "PASS";
     wait;

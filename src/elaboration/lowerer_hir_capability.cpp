@@ -7197,14 +7197,17 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
             }
             // A function result has the bounds its return gave, which the
-            // call left in registers of this activation (KF-1217-3).
-            if (const auto found = hir_vhdl_string_value_bounds_.find(
-                    object->vhdl->initializer->value());
-                found != hir_vhdl_string_value_bounds_.end()) {
+            // call left in registers of the activation whose declarative part
+            // initialized the constant (KF-1217-3); elsewhere (another
+            // activation, a constant outside the body) they are not known
+            // here (audit r22 R22-1).
+            if (const auto found = hir_vhdl_string_constant_bounds_.find(formal.value());
+                found != hir_vhdl_string_constant_bounds_.end()
+                && found->second.activation == active_hir_callable_) {
                 HirVhdlRuntimeStringBounds bounds;
                 bounds.constrained = true;
-                bounds.left_register = found->second.left;
-                bounds.descending_register = found->second.descending;
+                bounds.left_register = found->second.bounds.left;
+                bounds.descending_register = found->second.bounds.descending;
                 return bounds;
             }
             // A slice of such a value by its own range, `x(x'range)`, has

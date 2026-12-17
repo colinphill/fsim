@@ -3405,6 +3405,19 @@ private:
     // initializes.
     std::unordered_map<std::uint32_t, HirVhdlStringFormalBounds>
         hir_vhdl_string_value_bounds_;
+    // The bounds a constant of the unconstrained STRING got from the
+    // function call initializing it, by declaration, with the activation
+    // whose declarative part initialized it (active_hir_callable_; none: the
+    // process's): read only in that activation, where its initialization
+    // precedes every read (audit r22 R22-1: an architecture constant's
+    // call is lowered where its value is used, not before its bounds).
+    struct HirVhdlStringConstantBounds {
+        std::optional<std::size_t> activation;
+        HirVhdlStringFormalBounds bounds;
+    };
+    std::unordered_map<std::uint32_t, HirVhdlStringConstantBounds>
+        hir_vhdl_string_constant_bounds_;
+    void note_hir_vhdl_string_constant_bounds(semantic::DeclarationId declaration);
     // The bounds registers of the LINE object `prefix` (a name, or its
     // `.all`) denotes, or null.
     [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_line_bounds(

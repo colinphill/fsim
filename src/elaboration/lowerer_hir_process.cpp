@@ -1929,6 +1929,27 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
     return check(valid);
 }
 
+void Lowerer::note_hir_vhdl_string_constant_bounds(
+    const semantic::DeclarationId declaration_id)
+{
+    if (specialized_hir_unit_ == nullptr || hir_vhdl_string_value_bounds_.empty()) {
+        return;
+    }
+    const auto declaration = specialized_hir_unit_->find_declaration(declaration_id);
+    if (!declaration || declaration->vhdl == nullptr
+        || declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
+        || !declaration->vhdl->initializer) {
+        return;
+    }
+    const auto found = hir_vhdl_string_value_bounds_.find(
+        declaration->vhdl->initializer->value());
+    if (found == hir_vhdl_string_value_bounds_.end()) {
+        return;
+    }
+    hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
+        HirVhdlStringConstantBounds { active_hir_callable_, found->second });
+}
+
 bool Lowerer::initialize_hir_declarations(
     const std::span<const semantic::DeclarationId> declarations)
 {
@@ -2432,6 +2453,14 @@ bool Lowerer::initialize_hir_declarations(
     // are in their own regions.
     std::set<std::pair<std::uint32_t, std::string>> declared_here;
     for (const auto declaration_id : declarations) {
+        // After this declaration's initialization (whichever way the body
+        // below leaves it): a STRING constant keeps its call's result bounds
+        // for this activation (KF-1217-3, R22-1).
+        struct ConstantBoundsNote {
+            Lowerer& lowerer;
+            semantic::DeclarationId declaration;
+            ~ConstantBoundsNote() { lowerer.note_hir_vhdl_string_constant_bounds(declaration); }
+        } const constant_bounds_note { *this, declaration_id };
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {
@@ -6833,6 +6862,7 @@ void Lowerer::reset_hir_process_state()
     hir_vhdl_line_bounds_.clear();
     hir_vhdl_line_value_bounds_.clear();
     hir_vhdl_string_value_bounds_.clear();
+    hir_vhdl_string_constant_bounds_.clear();
     hir_vhdl_line_view_owners_.clear();
     hir_vhdl_line_heap_.reset();
     hir_vhdl_line_native_actuals_.clear();
