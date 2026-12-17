@@ -5903,9 +5903,39 @@ std::optional<bool> Lowerer::hir_vhdl_string_prefix_range_direction(
     if (!hir_vhdl_runtime_string_prefix(prefix)) {
         return std::nullopt;
     }
+    // An access value's designated STRING (`p'range`, `p.all'range`) has
+    // the bounds its allocator gave it, which only run time knows: its
+    // static bounds are the subtype's default 1, ascending (audit r21
+    // R21-1).
+    const auto prefix_node = specialized_hir_unit_->find_expression(prefix);
+    if (left_call->vhdl->implicit_dereferences != 0U || !prefix_node
+        || prefix_node->vhdl == nullptr || prefix_node->vhdl->implicit_dereferences != 0U
+        || (prefix_node->vhdl->kind == semantic::vhdl::ExpressionKind::call
+            && prefix_node->vhdl->marker == support::ExpressionMarker::vhdl_dereference)) {
+        return std::nullopt;
+    }
     const auto bounds = hir_vhdl_runtime_string_bounds(prefix);
     if (bounds.descending_register || bounds.runtime_direction) {
         return std::nullopt;
+    }
+    // Bounds with no index constraint are STRING's default, 1 ascending:
+    // the range only of a constant initialized by a concatenation (9.2.5).
+    // Another initial value (a function result, a conversion, a slice, a
+    // designated object) has its own range (6.4.2.2), which only run time
+    // gives here (audit r21 R21-2).
+    if (!bounds.constrained) {
+        const auto declaration = hir_referenced_declaration(prefix);
+        const auto object = declaration
+            ? specialized_hir_unit_->find_declaration(*declaration) : std::nullopt;
+        const auto initial = object && object->vhdl != nullptr && object->vhdl->initializer
+            ? specialized_hir_unit_->find_expression(*object->vhdl->initializer)
+            : std::nullopt;
+        if (!initial || initial->vhdl == nullptr
+            || !(initial->vhdl->kind == semantic::vhdl::ExpressionKind::concatenation
+                || (initial->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                    && initial->vhdl->operator_symbol == VhdlOp::concat))) {
+            return std::nullopt;
+        }
     }
     return bounds.descending != hir_attribute_is(*left_call->vhdl, Attribute::right);
 }

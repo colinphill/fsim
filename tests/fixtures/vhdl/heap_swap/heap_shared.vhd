@@ -38,14 +38,17 @@ library ieee; use ieee.std_logic_1164.all; use work.heap_shared_pkg.all;
 entity heap_shared is end entity;
 architecture sim of heap_shared is
   shared variable q1, q2 : queue_t;
-  signal clk : std_logic := '0';
+  signal clk, step : std_logic := '0';
 begin
+  -- A second process: the feeding one is not the kernel's host, so the
+  -- kernel records an image a second run restores.
+  clk <= step;
   process
   begin
     for i in 1 to 3000 loop
       feed(q1, clk, i);
       feed(q2, clk, 2 * i);
-      if i mod 500 = 0 then clk <= not clk; wait for 1 ns; end if;
+      if i mod 500 = 0 then step <= not step; wait for 1 ns; end if;
     end loop;
     report "c1=" & integer'image(q1.count) & " t1=" & integer'image(q1.total)
       & " c2=" & integer'image(q2.count) & " t2=" & integer'image(q2.total);
