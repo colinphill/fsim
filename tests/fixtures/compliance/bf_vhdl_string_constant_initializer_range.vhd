@@ -23,6 +23,11 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
 
   constant ck : string(2 to 4) := "elb";
   constant cd : string(4 downto 2) := "dcb";
+  -- Null ranges: a copy has the original's (audit r22 R22-P5).
+  constant cn : string(5 to 4) := "";
+  constant cnd : string(4 downto 5) := "";
+  constant kn : string := cn;
+  constant knd : string := cnd;
 
   procedure t(x : string; want_x : string) is
     constant kq : string := string'(x);
@@ -56,7 +61,14 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
 begin
   process
     variable d : string(9 downto 6) := "wxyz";
+    variable vn : string(kn'range) := (others => 'n');
+    variable vnd : string(knd'range) := (others => 'n');
   begin
+    check(b(vn), "5:4:true");
+    check(b(vnd), "4:5:false");
+    vn := (others => 'm');
+    vnd := (others => 'm');
+    assert vn'length = 0 and vnd'length = 0 report "null lengths" severity failure;
     t(d, "9:6:false");
     t("abc", "1:3:true");
     report "PASS";

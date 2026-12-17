@@ -4760,6 +4760,27 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             || !source->vhdl->initializer || !source->vhdl->subtype) {
             return std::nullopt;
         }
+        // A constant of a constrained subtype has that subtype's range, a
+        // null one included (`cn : string(5 to 4)`: hir_expression_range
+        // has no packed width for it; audit r22 R22-P5).
+        if (const auto source_subtype = hir_effective_vhdl_subtype(*source->vhdl->subtype)) {
+            const auto index = std::ranges::find_if(source_subtype->constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                });
+            if (index != source_subtype->constraints.end()
+                && std::ranges::count_if(source_subtype->constraints,
+                       [](const semantic::vhdl::RangeConstraint& constraint) {
+                           return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                       }) == 1) {
+                const auto left = hir_range_left(*index);
+                const auto right = hir_range_right(*index);
+                const auto descending = hir_vhdl_constraint_descending(*index);
+                if (left && right && descending) {
+                    return HirPackedRange { *left, *right, *descending };
+                }
+            }
+        }
         const auto source_width = hir_expression_width(
             *source->vhdl->initializer, process_scope,
             &*source->vhdl->subtype);
