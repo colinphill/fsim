@@ -2452,6 +2452,7 @@ tests/fixtures/compliance/bf_uvvm_unit_name_other_compile_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_access_string_range.vhd
+tests/fixtures/compliance/bf_vhdl_aggregate_range_choice_direction.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
@@ -2470,6 +2471,7 @@ tests/fixtures/compliance/bf_vhdl_protected_method_invoker_only_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_reentry_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_private_line.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
+tests/fixtures/compliance/bf_vhdl_qualified_constrained_string_range.vhd
 tests/fixtures/compliance/bf_vhdl_read_into_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_read_string_element_length.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
