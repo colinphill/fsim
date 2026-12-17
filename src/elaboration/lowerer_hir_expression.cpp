@@ -37756,7 +37756,10 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
             }();
             if (fill_range) {
                 const auto* range = &*fill_range;
-                if (!range->left || !range->right) {
+                // (No static width: also a range whose bounds are static but
+                // whose direction is its prefix's, `string(kk'range)` of an
+                // unconstrained constant kk; KF-1217-2: refused.)
+                {
                     const auto choice_span = hir_source_span(source.source);
                     const auto length
                         = lower_hir_vhdl_range_length(*range, 1, &choice_span);

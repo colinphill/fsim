@@ -31,7 +31,7 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
     variable vs : string(ks'range);
     variable vq : string(kq'range);
     variable vc : string(kc'reverse_range) := (others => 'c');
-    variable vk : string(kk'range);
+    variable vk : string(kk'range) := (others => 'k');
   begin
     check(b(kq), want_x);
     check(integer'image(kq'left) & ":" & integer'image(kq'right), want_x(1 to 3));
@@ -42,6 +42,7 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
     check(b(kk), "2:4:true");
     check(integer'image(kk'left), "2");
     check(b(vk), "2:4:true");
+    assert vk = "kkk" report "vk value" severity failure;
     assert vc'left = x'right and vc'right = x'left report "vc range" severity failure;
   end procedure;
 begin
