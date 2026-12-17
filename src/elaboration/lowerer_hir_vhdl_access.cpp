@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <utility>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace fsim::elaboration {
 namespace {
@@ -3417,7 +3418,8 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
             && std::ranges::none_of(result->constraints,
                 [](const semantic::vhdl::RangeConstraint& constraint) {
                     return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                })) {
+                })
+            && hir_vhdl_string_result_needs_bounds(*callable->vhdl)) {
             HirVhdlStringFormalBounds bounds;
             bounds.left = allocate_register(32U, frontend::ValueDomain::Integer);
             bounds.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
@@ -3426,6 +3428,119 @@ void Lowerer::allocate_hir_vhdl_line_frame_bounds(
             frame.vhdl_string_result_bounds = bounds;
         }
     }
+}
+
+bool Lowerer::hir_vhdl_string_result_needs_bounds(
+    const semantic::vhdl::Declaration& callable) const
+{
+    std::unordered_set<const semantic::vhdl::Declaration*> visiting;
+    const auto needs_bounds = [&](const auto& self,
+                                  const semantic::vhdl::Declaration& function) -> bool {
+        if (!visiting.insert(&function).second || visiting.size() > 64U) {
+            return true;
+        }
+        using Kind = semantic::vhdl::ExpressionKind;
+        // A returned value whose range is statically 1 to its length,
+        // ascending.
+        const auto one_ascending = [&](const semantic::ExpressionId id) {
+            const auto node = specialized_hir_unit_->find_expression(id);
+            if (!node || node->vhdl == nullptr) {
+                return false;
+            }
+            const auto& value = *node->vhdl;
+            if (value.kind == Kind::string_literal || value.kind == Kind::concatenation
+                || (value.kind == Kind::binary
+                    && value.operator_symbol == support::VhdlOperator::concat)) {
+                return true;
+            }
+            if (value.kind == Kind::aggregate && !value.associations.empty()
+                && std::ranges::all_of(value.associations,
+                    [](const semantic::vhdl::AggregateAssociation& association) {
+                        return association.positional();
+                    })) {
+                return true;
+            }
+            // A slice written from 1 upward (8.5): `v(1 to n)`.
+            if (value.kind == Kind::slice && value.operands.size() == 3U
+                && value.range_direction == semantic::vhdl::WrittenRangeDirection::to
+                && hir_constant_integer(value.operands[1]) == std::optional<std::int64_t> { 1 }) {
+                return true;
+            }
+            if (value.kind == Kind::call && value.predefined_attribute) {
+                using Attribute = semantic::vhdl::PredefinedAttribute;
+                const auto attribute = *value.predefined_attribute;
+                return attribute == Attribute::image || attribute == Attribute::simple_name
+                    || attribute == Attribute::instance_name
+                    || attribute == Attribute::path_name;
+            }
+            // Another such function's result (its returns, recursively).
+            if (value.kind == Kind::call) {
+                const auto resolution
+                    = resolve_hir_vhdl_function_call(id, hir_process_scope_, 0U);
+                const auto body = resolution
+                    ? specialized_hir_unit_->find_declaration(resolution->body)
+                    : std::nullopt;
+                return body && body->vhdl != nullptr && body->vhdl->callable
+                    && body->vhdl->callable->function
+                    && !support::with_stack([&] { return self(self, *body->vhdl); });
+            }
+            if (value.kind != Kind::name || !value.operands.empty()) {
+                return false;
+            }
+            const auto declaration_id = hir_referenced_declaration(id);
+            const auto declaration = declaration_id
+                ? specialized_hir_unit_->find_declaration(*declaration_id)
+                : std::nullopt;
+            if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
+                || (declaration->vhdl->form != semantic::vhdl::DeclarationForm::variable
+                    && declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant)) {
+                return false;
+            }
+            const auto& constraints = declaration->vhdl->subtype->constraints;
+            return constraints.size() == 1U
+                && constraints.front().kind == semantic::vhdl::RangeKind::array_index
+                && !constraints.front().direction_from_bounds && !constraints.front().descending
+                && !constraints.front().null
+                && constraints.front().left == std::optional<std::int64_t> { 1 };
+        };
+        bool needs = false;
+        bool returns = false;
+        const auto walk = [&](const auto& walk_self,
+                              const std::span<const semantic::StatementId> statements,
+                              const std::size_t depth) -> void {
+            for (const auto id : statements) {
+                if (needs || depth > 256U) {
+                    needs = true;
+                    return;
+                }
+                const auto statement = specialized_hir_unit_->find_statement(id);
+                if (!statement || statement->vhdl == nullptr) {
+                    needs = true;
+                    return;
+                }
+                const auto& input = *statement->vhdl;
+                if (input.kind == semantic::vhdl::StatementKind::return_statement) {
+                    returns = true;
+                    if (!input.value || !one_ascending(*input.value)) {
+                        needs = true;
+                        return;
+                    }
+                }
+                support::with_stack([&] {
+                    walk_self(walk_self, input.statements, depth + 1U);
+                    walk_self(walk_self, input.else_statements, depth + 1U);
+                    for (const auto& alternative : input.alternatives) {
+                        walk_self(walk_self, alternative.statements, depth + 1U);
+                    }
+                });
+            }
+        };
+        walk(walk, function.statements, 0U);
+        visiting.erase(&function);
+        // (No return found: the body is elsewhere or not seen; keep them.)
+        return needs || !returns;
+    };
+    return needs_bounds(needs_bounds, callable);
 }
 
 void Lowerer::finish_hir_vhdl_line_bounds(

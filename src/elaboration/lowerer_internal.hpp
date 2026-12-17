@@ -3418,6 +3418,14 @@ private:
     std::unordered_map<std::uint32_t, HirVhdlStringConstantBounds>
         hir_vhdl_string_constant_bounds_;
     void note_hir_vhdl_string_constant_bounds(semantic::DeclarationId declaration);
+    // Whether a function returning the unconstrained STRING may return a
+    // value whose index range is not 1 to its length, ascending: then its
+    // frame carries the result's bounds (KF-1217-3); a function whose every
+    // return is a literal, concatenation, positional aggregate, image or name
+    // attribute, or an object of a STRING subtype written 1 to N, does not
+    // (census 12-17: every STRING function carried them).
+    [[nodiscard]] bool hir_vhdl_string_result_needs_bounds(
+        const semantic::vhdl::Declaration& callable) const;
     // The bounds registers of the LINE object `prefix` (a name, or its
     // `.all`) denotes, or null.
     [[nodiscard]] const HirVhdlStringFormalBounds* hir_vhdl_line_bounds(
