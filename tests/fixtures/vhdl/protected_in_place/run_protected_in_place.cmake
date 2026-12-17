@@ -102,3 +102,17 @@ run_case(verify v4 FSIM_KERNEL_VERIFY=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1
   FSIM_STATIC_KERNEL_LAZY_RUNS=0)
 run_case(default v4)
 run_case(twice v4)
+
+# Unconstrained array formals of more than 64 integers / records, which a
+# program copy for the actuals' shape holds as a packed register read by
+# element (closure audit item 1(b)).
+set(TOP bf_vhdl_unconstrained_wide_element_reads)
+run_case(interpreter interpreter)
+run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
+  FSIM_PROFILE_KERNEL=1)
+if(NOT kernel_stderr MATCHES "shaped formals")
+  message(FATAL_ERROR "${TOP} kernel: no formal became a packed register\n${kernel_stderr}")
+endif()
+run_case(verify v4 FSIM_KERNEL_VERIFY=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1
+  FSIM_STATIC_KERNEL_LAZY_RUNS=0)
+run_case(twice v4)

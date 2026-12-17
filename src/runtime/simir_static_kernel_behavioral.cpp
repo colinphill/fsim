@@ -3074,7 +3074,13 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     }
                     const bool down = shaped->directions[0] != 0U;
                     const auto span = down ? *low - *high : *high - *low;
-                    if (span < 0 || span >= 64) {
+                    // (Any count of elements a packed register holds: a wide
+                    // formal is passed by reference, closure audit item
+                    // 1(b); the bound keeps the register's width in 32 bits.)
+                    if (span < 0
+                        || static_cast<std::uint64_t>(span + 1)
+                                * std::max<std::uint64_t>(shaped->type.element_width, 1U)
+                            > (std::uint64_t { 1 } << 30U)) {
                         why = "span";
                         if (profile_) {
                             ++packed_refusals["span detail left=" + left->to_msb_string()
@@ -3097,6 +3103,72 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                     found.right = *high;
                     found.descending = down;
                     found.element_width = element;
+                    // The width the writers of `reg` give it when they agree
+                    // (0: unknown, or they differ). A register being resolved
+                    // further up (an element insert into itself) gives
+                    // `pending`, which agrees with any width.
+                    constexpr std::uint32_t pending = std::numeric_limits<std::uint32_t>::max();
+                    std::vector<RegisterId> visiting;
+                    const auto register_width_of = [&](const auto&,
+                                                       const auto& self_stated,
+                                                       const RegisterId reg,
+                                                       const std::uint32_t depth)
+                        -> std::uint32_t {
+                        if (std::ranges::find(visiting, reg) != visiting.end()) {
+                            return pending;
+                        }
+                        if (depth > 8U) {
+                            return 0U;
+                        }
+                        visiting.push_back(reg);
+                        std::uint32_t agreed = 0U;
+                        bool any = false;
+                        bool known = true;
+                        for (const auto& writer : operations) {
+                            std::vector<WrittenRegister> writes;
+                            static_kernel_compiled_detail::operation_written_registers(
+                                writer, writes);
+                            for (const auto& entry : writes) {
+                                if (entry.reg != reg) {
+                                    continue;
+                                }
+                                const auto width = entry.width != 0U
+                                    ? entry.width
+                                    : self_stated(self_stated, writer, depth + 1U);
+                                if (width == pending) {
+                                    continue;
+                                }
+                                known = known && width != 0U && (!any || width == agreed);
+                                agreed = width;
+                                any = true;
+                            }
+                        }
+                        visiting.pop_back();
+                        return !known ? 0U : any ? agreed : pending;
+                    };
+                    const auto stated_width = [&](const auto& self, const Operation& writer,
+                                                  const std::uint32_t depth) -> std::uint32_t {
+                        if (const auto* copy = operation_get_if<CopyRegister>(&writer)) {
+                            return register_width_of(register_width_of, self, copy->source,
+                                depth);
+                        }
+                        if (const auto* load = operation_get_if<LoadConstant>(&writer)) {
+                            return static_cast<std::uint32_t>(load->value.width());
+                        }
+                        if (const auto* insert = operation_get_if<Insert>(&writer)) {
+                            return register_width_of(register_width_of, self, insert->target,
+                                depth);
+                        }
+                        if (const auto* insert = operation_get_if<DynamicInsert>(&writer)) {
+                            return register_width_of(register_width_of, self, insert->target,
+                                depth);
+                        }
+                        if (const auto* insert = operation_get_if<DynamicPartInsert>(&writer)) {
+                            return register_width_of(register_width_of, self, insert->target,
+                                depth);
+                        }
+                        return 0U;
+                    };
                     for (const auto& other : operations) {
                         static_kernel_compiled_detail::operation_written_registers(
                             other, written);
@@ -3109,11 +3181,20 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                                 entry.width = static_kernel_compiled_detail::sampled_read_width(
                                     *read, signal_width_of(read->signal.id()));
                             }
-                            if (entry.reg == found.value && entry.width != found.width) {
+                            // (An operation that states no width, 0, writes
+                            // the width the kernel compile gives it: a copy
+                            // its source's, a constant its value's, an
+                            // insert its target's; stated_width.)
+                            const auto resolved = entry.width != 0U
+                                ? entry.width
+                                : stated_width(stated_width, other, 0U);
+                            if (entry.reg == found.value && resolved != found.width
+                                && resolved != pending) {
                                 why = "value_width";
                                 if (profile_) {
                                     ++packed_refusals["value_width detail written="
-                                        + std::to_string(entry.width) + " actual="
+                                        + std::to_string(entry.width) + " resolved="
+                                        + std::to_string(resolved) + " actual="
                                         + std::to_string(found.width) + " element="
                                         + std::to_string(element) + " writer="
                                         + operation_type_name(other)];
@@ -3822,7 +3903,11 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 return "shapes";
             }
         }
-        if (first.element_width != 1U || first.width == 0U) {
+        // (Elements of any width: one bit reads by DynamicExtract, a wider
+        // element by a part select at its bit offset; closure audit item
+        // 1(b).)
+        if (first.element_width == 0U || first.width == 0U
+            || first.width % first.element_width != 0U) {
             return "element_width";
         }
         auto& operations = copy.edit_operations();
@@ -3847,7 +3932,7 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                         ? op->dimension == 0U && op->width != 0U && op->width <= 64U
                         : op->operation == VhdlShapedOperation::element_read
                         ? op->operands.size() == 1U && op->inner.empty()
-                            && op->target == formal && op->width == 1U
+                            && op->target == formal && op->width == first.element_width
                             && index_ok(op->operands[0])
                         : op->operation == VhdlShapedOperation::to_packed
                         ? op->inner.empty() && op->width == first.width
@@ -3889,9 +3974,55 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 }
                 operations[at] = LoadConstant { op.value,
                     PackedLogic4::from_aval_bval(op.width, bits, 0U) };
-            } else if (op.operation == VhdlShapedOperation::element_read) {
+            } else if (op.operation == VhdlShapedOperation::element_read
+                && first.element_width == 1U) {
                 operations[at] = DynamicExtract { op.value, value,
                     DynamicIndex { op.operands[0], first.left, first.right, 0U, true } };
+            } else if (op.operation == VhdlShapedOperation::element_read) {
+                // A wider element: the index checked against the range
+                // (IEEE 1076-2008 8.4), its element's bit offset (the right
+                // bound's element is at offset 0, as DynamicIndex places
+                // it) times the element width, then a part select of the
+                // element. Appended, entered by a jump in place of the read
+                // and back, so no operation moves.
+                const auto index = op.operands[0];
+                const auto scratch = [&]() {
+                    const auto reg = static_cast<RegisterId>(copy.registers.size());
+                    copy.registers.push_back(PackedLogic4(32U, Logic4::zero));
+                    if (!copy.register_kinds.empty()) {
+                        copy.register_kinds.push_back(ValueKind::logic4);
+                    }
+                    return reg;
+                };
+                const auto right = scratch();
+                const auto distance = scratch();
+                const auto element = scratch();
+                const auto offset = scratch();
+                const auto descending = first.left > first.right;
+                const auto entry = static_cast<InstructionIndex>(operations.size());
+                operations.push_back(IntegerCheck { index, low, high, RunTimeCheck::index_range });
+                operations.push_back(LoadConstant { right,
+                    PackedLogic4::from_aval_bval(32U,
+                        static_cast<std::uint64_t>(first.right) & 0xffffffffU, 0U) });
+                operations.push_back(descending
+                        ? IntegerBinary { IntegerBinaryOperator::subtract, distance, index, right }
+                        : IntegerBinary { IntegerBinaryOperator::subtract, distance, right, index });
+                operations.push_back(LoadConstant { element,
+                    PackedLogic4::from_aval_bval(32U, first.element_width, 0U) });
+                operations.push_back(IntegerBinary { IntegerBinaryOperator::multiply, offset,
+                    distance, element });
+                DynamicPartSelect select;
+                select.destination = op.value;
+                select.source = value;
+                select.base = offset;
+                select.left = static_cast<std::int64_t>(first.width) - 1;
+                select.right = 0;
+                select.width = first.element_width;
+                select.increasing = true;
+                select.source_descending = true;
+                operations.push_back(select);
+                operations.push_back(Jump { static_cast<InstructionIndex>(at + 1U) });
+                operations[at] = Jump { entry };
             } else {
                 operations[at] = CopyRegister { op.value, value };
             }
