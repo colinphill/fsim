@@ -36725,7 +36725,11 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
                     continue;
                 }
                 prefix_left = hir_range_left(constraint);
-                prefix_descending = constraint.descending;
+                const auto direction = hir_vhdl_constraint_descending(constraint);
+                if (!direction) {
+                    return std::nullopt;
+                }
+                prefix_descending = *direction;
                 break;
             }
         }

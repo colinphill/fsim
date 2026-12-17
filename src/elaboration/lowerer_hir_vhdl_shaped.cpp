@@ -731,11 +731,12 @@ Lowerer::hir_vhdl_shaped_profile(
                 : constraint.right_expression
                 ? hir_constant_integer(*constraint.right_expression)
                 : std::nullopt;
-            if (!left || !right) {
+            const auto descending = hir_vhdl_constraint_descending(constraint);
+            if (!left || !right || !descending) {
                 profile.inner.clear();
                 break;
             }
-            VhdlShapeRange range { *left, *right, constraint.descending };
+            VhdlShapeRange range { *left, *right, *descending };
             const auto length = range.descending
                 ? (*left >= *right ? *left - *right + 1 : 0)
                 : (*right >= *left ? *right - *left + 1 : 0);
@@ -7937,6 +7938,22 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_string_range_as
         return std::nullopt;
     }
     const auto bounds = hir_vhdl_runtime_string_bounds(prefix);
+    if (!bounds.descending_register && bounds.runtime_direction) {
+        // X itself has the direction of its own named range (an alias of
+        // `string(Y'range)`, 6.6.2): read from Y.
+        const auto inner = lower_hir_vhdl_shaped_range_ascending(
+            *bounds.runtime_direction,
+            hir_source_span(bounds.runtime_direction->source));
+        if (!inner || !*inner) {
+            return std::optional<std::optional<RegisterId>> { std::nullopt };
+        }
+        if (!reverse) {
+            return std::optional { **inner };
+        }
+        const auto descending = allocate_register(1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(UnaryNot { descending, **inner });
+        return std::optional { descending };
+    }
     if (!bounds.descending_register) {
         return std::nullopt;
     }

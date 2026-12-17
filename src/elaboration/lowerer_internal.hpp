@@ -2511,6 +2511,15 @@ private:
     [[nodiscard]] std::optional<bool> hir_vhdl_range_direction(
         const semantic::vhdl::RangeConstraint& range,
         semantic::ScopeId process_scope) const;
+    // A constraint's direction: its own, or its bounds' for a range written
+    // with a range attribute (direction_from_bounds); nullopt if unknown.
+    [[nodiscard]] std::optional<bool> hir_vhdl_constraint_descending(
+        const semantic::vhdl::RangeConstraint& range) const
+    {
+        return range.direction_from_bounds
+            ? hir_vhdl_range_direction(range, hir_process_scope_)
+            : std::optional<bool> { range.descending };
+    }
     // The value and subtype of element `element` (LEFT, RIGHT or DIRECTION)
     // of the constant range record `object` names, the operand of a range
     // expression (IEEE 1076-2019 5.3.3.2).
@@ -3266,6 +3275,11 @@ private:
         // its `.all`): reading them dereferences it, so a null or
         // deallocated LINE is a run-time error (IEEE 1076-2008 5.4.1, 8.3).
         std::optional<semantic::ExpressionId> line_prefix;
+        // `string(X'range)` (or 'REVERSE_RANGE) of an X whose direction only
+        // run time gives, with no captured direction (an alias's subtype,
+        // 6.6.2): the range, whose direction is read from X when the bounds
+        // are lowered (lower_hir_vhdl_string_index_base, 16.2.3).
+        std::optional<semantic::vhdl::RangeConstraint> runtime_direction;
     };
     // The frame registers that hold such a formal's left bound and
     // direction for the running activation (HirCallableFrame). For a LINE

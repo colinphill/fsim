@@ -6956,6 +6956,10 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             bounds.descending_register = captured->descending_register;
         }
     }
+    if (constraint->direction_from_bounds && !bounds.descending_register
+        && !hir_vhdl_range_direction(*constraint, hir_process_scope_)) {
+        bounds.runtime_direction = *constraint;
+    }
     return bounds;
 }
 

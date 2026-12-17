@@ -18130,6 +18130,20 @@ Lowerer::lower_hir_vhdl_string_index_base(
         base.descending_register = bounds.descending_register;
         return base;
     }
+    // A direction only run time gives is read from the range's prefix now
+    // (16.2.3); never taken as ascending.
+    if (bounds.runtime_direction) {
+        const auto ascending = lower_hir_vhdl_shaped_range_ascending(
+            *bounds.runtime_direction,
+            hir_source_span(bounds.runtime_direction->source));
+        if (!ascending || !*ascending) {
+            return std::nullopt;
+        }
+        const auto descending
+            = allocate_register(1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(UnaryNot { descending, **ascending });
+        base.descending_register = descending;
+    }
     if (bounds.left) {
         base.left = load_integer(
             *bounds.left, 32U, frontend::ValueDomain::Integer);
@@ -24169,9 +24183,11 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_index_subtype_range(
                 }
                 const auto left = hir_range_left(constraint);
                 const auto right = hir_range_right(constraint);
-                if (left && right) {
+                const auto descending
+                    = hir_vhdl_constraint_descending(constraint);
+                if (left && right && descending) {
                     return HirPackedRange {
-                        *left, *right, constraint.descending
+                        *left, *right, *descending
                     };
                 }
             }
@@ -24398,9 +24414,11 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_string_actual_range(
                 }
                 const auto left = hir_range_left(constraint);
                 const auto right = hir_range_right(constraint);
-                if (left && right) {
+                const auto descending
+                    = hir_vhdl_constraint_descending(constraint);
+                if (left && right && descending) {
                     string_range = HirPackedRange {
-                        *left, *right, constraint.descending
+                        *left, *right, *descending
                     };
                 }
                 break;
@@ -24799,9 +24817,11 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
                     }
                     const auto left = hir_range_left(constraint);
                     const auto right = hir_range_right(constraint);
-                    if (left && right) {
+                    const auto descending
+                        = hir_vhdl_constraint_descending(constraint);
+                    if (left && right && descending) {
                         ranges[dimension] = HirPackedRange {
-                            *left, *right, constraint.descending
+                            *left, *right, *descending
                         };
                     }
                     ++dimension;
@@ -24826,9 +24846,11 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
                                    .constraint;
                         const auto left = hir_range_left(constraint);
                         const auto right = hir_range_right(constraint);
-                        if (left && right) {
+                        const auto descending
+                            = hir_vhdl_constraint_descending(constraint);
+                        if (left && right && descending) {
                             ranges[index] = HirPackedRange {
-                                *left, *right, constraint.descending
+                                *left, *right, *descending
                             };
                         }
                     }
@@ -32264,7 +32286,11 @@ std::optional<frontend::IntegerRange> Lowerer::hir_vhdl_logic9_range(
         if (std::min(*left, *right) <= 0 && std::max(*left, *right) >= dont_care) {
             return std::nullopt; // every value
         }
-        return frontend::IntegerRange { *left, *right, constraint.descending };
+        const auto descending = hir_vhdl_constraint_descending(constraint);
+        if (!descending) {
+            return std::nullopt;
+        }
+        return frontend::IntegerRange { *left, *right, *descending };
     }
     return std::nullopt;
 }
