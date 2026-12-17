@@ -5775,6 +5775,18 @@ public:
             emit_unknown_checks(at);
             const auto result_unknown = unknown_before(at);
             const auto result_weak = weak_before(at);
+            // FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT (a test hook): a body with
+            // aliased formals leaves its native code through the failure
+            // exit at its first operation, before it reads them; the
+            // bytecode that continues reads their own storage, so only
+            // materialization (the deopt and failure blocks, the site's
+            // settle) gives it the caller's words (KF-1217-18).
+            static const bool test_native_deopt
+                = std::getenv("FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT") != nullptr;
+            if (test_native_deopt && at == 0U && !aliases_.empty()
+                && builder_.GetInsertBlock()->getTerminator() == nullptr) {
+                fail_unless(llvm::ConstantInt::getFalse(context_), at);
+            }
             emit_instruction(at);
             end_word_scratch();
             unknown_after(at, result_unknown, result_weak);
@@ -26490,7 +26502,8 @@ private:
                  "FSIM_STATIC_KERNEL_HOT_THRESHOLD", "FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX",
                  "FSIM_STATIC_KERNEL_HOT_LAZY_MAX", "FSIM_STATIC_KERNEL_TIER_UP_MAX",
                  "FSIM_STATIC_KERNEL_PIPELINE", "FSIM_STATIC_KERNEL_HOT_PIPELINE",
-                 "FSIM_STATIC_KERNEL_LLVM_ARGS", "FSIM_STATIC_KERNEL_OUTLINE_STORES" }) {
+                 "FSIM_STATIC_KERNEL_LLVM_ARGS", "FSIM_STATIC_KERNEL_OUTLINE_STORES",
+                 "FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT" }) {
             const char* value = std::getenv(name);
             identity += ";";
             identity += name;

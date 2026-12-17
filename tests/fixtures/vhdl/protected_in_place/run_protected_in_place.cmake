@@ -27,7 +27,8 @@ endif()
 foreach(variable IN ITEMS FSIM_STATIC_KERNEL FSIM_KERNEL_VERIFY FSIM_PROFILE_KERNEL
     FSIM_PROFILE_PHASES FSIM_STATIC_KERNEL_SYNC_LAZY FSIM_STATIC_KERNEL_LAZY_RUNS
     FSIM_KERNEL_IMAGE_REQUIRED FSIM_STATIC_KERNEL_KEEP_ELEMENT_COPIES
-    FSIM_STATIC_KERNEL_KEEP_CALL_HELPERS FSIM_KERNEL_WIDE_MASK FSIM_STATIC_KERNEL_TEST_DEOPT)
+    FSIM_STATIC_KERNEL_KEEP_CALL_HELPERS FSIM_KERNEL_WIDE_MASK FSIM_STATIC_KERNEL_TEST_DEOPT
+    FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT)
   unset(ENV{${variable}})
 endforeach()
 set(compliance "${CMAKE_CURRENT_LIST_DIR}/../../compliance")
@@ -100,6 +101,15 @@ if(NOT kernel_stderr MATCHES "program_calls_direct=[1-9]")
 endif()
 run_case(verify v4 FSIM_KERNEL_VERIFY=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1
   FSIM_STATIC_KERNEL_LAZY_RUNS=0)
+# Every native activation with aliased formals leaves through the failure
+# exit before its first operation (FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT):
+# the bytecode that continues reads the formals' own storage, which only
+# materialization fills (KF-1217-18).
+run_case(native_deopt v4 FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT=1
+  FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0 FSIM_PROFILE_KERNEL=1)
+if(NOT native_deopt_stderr MATCHES "program_calls_finished=[1-9]")
+  message(FATAL_ERROR "${TOP} native_deopt: no native call ended through the finish path\n${native_deopt_stderr}")
+endif()
 run_case(default v4)
 run_case(twice v4)
 
