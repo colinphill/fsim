@@ -1372,12 +1372,19 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
         if (!recipe.accepted) {
             return false;
         }
+        // Origins compose: a body whose operations already stand for others
+        // (a program copy's appended blocks, shape_formal) keeps them.
+        std::vector<InstructionIndex> prior;
+        if (member.origin.size() == size) {
+            prior.assign(member.origin.begin(), member.origin.end());
+        }
         member.origin.resize(size);
         for (std::uint32_t index = 0U; index < size; ++index) {
-            member.origin[index] = index;
+            member.origin[index] = prior.empty() ? index : prior[index];
         }
-        member.origin.insert(member.origin.end(), recipe.origin.begin(),
-            recipe.origin.end());
+        for (const auto from : recipe.origin) {
+            member.origin.push_back(!prior.empty() && from < prior.size() ? prior[from] : from);
+        }
         member.edit_operations().reserve(size + recipe.out.size());
         for (std::size_t index = 0U; index < recipe.out.size(); ++index) {
             if (recipe.verbatim[index] == 0U) {

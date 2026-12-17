@@ -126,3 +126,23 @@ endif()
 run_case(verify v4 FSIM_KERNEL_VERIFY=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1
   FSIM_STATIC_KERNEL_LAZY_RUNS=0)
 run_case(twice v4)
+
+# One function, two unconstrained formals, sites whose actuals differ in
+# shape: program copies that hold one formal packed and the other packed or
+# as a container must each run their own operations, natively, after a
+# deoptimization and on the operation tier (audit r25 F1).
+set(TOP bf_vhdl_mixed_shaped_program_copies)
+run_case(interpreter interpreter)
+run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
+  FSIM_PROFILE_KERNEL=1)
+if(NOT kernel_stderr MATCHES "program_calls_direct=[1-9]")
+  message(FATAL_ERROR "${TOP} kernel: no program call ran natively\n${kernel_stderr}")
+endif()
+run_case(native_deopt v4 FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT=1
+  FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0 FSIM_PROFILE_KERNEL=1)
+if(NOT native_deopt_stderr MATCHES "program_calls_finished=[1-9]")
+  message(FATAL_ERROR "${TOP} native_deopt: no native call ended through the finish path\n${native_deopt_stderr}")
+endif()
+run_case(verify v4 FSIM_KERNEL_VERIFY=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1
+  FSIM_STATIC_KERNEL_LAZY_RUNS=0)
+run_case(twice v4)

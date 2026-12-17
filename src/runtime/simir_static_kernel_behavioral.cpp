@@ -3144,7 +3144,18 @@ void Interpreter::Impl::StaticKernel::add_program_specializations(const bool kee
                             }
                         }
                         visiting.pop_back();
-                        return !known ? 0U : any ? agreed : pending;
+                        if (!known) {
+                            return 0U;
+                        }
+                        if (any) {
+                            return agreed;
+                        }
+                        // No writer states a width (none, or only inserts
+                        // into itself): the register's elaborated width
+                        // (audit r25 F5: `pending` agreed with any width).
+                        return reg < member.registers.size() && member.registers[reg].width() != 0U
+                            ? static_cast<std::uint32_t>(member.registers[reg].width())
+                            : pending;
                     };
                     const auto stated_width = [&](const auto& self, const Operation& writer,
                                                   const std::uint32_t depth) -> std::uint32_t {
@@ -3956,6 +3967,24 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
         }
         const auto low = std::min(first.left, first.right);
         const auto high = std::max(first.left, first.right);
+        // The copy's operations are no longer its program's: code built for
+        // the program's body (the operation tier shares it by identity,
+        // operation_tier_slot) must not run them (audit r25 F1).
+        copy.body_identity = nullptr;
+        // Appended operations stand for the read they replace, so a check
+        // among them reports at its statement (statement_source by origin;
+        // audit r25 F3: the last statement's position before).
+        const auto append = [&](const InstructionIndex at, Operation operation) {
+            if (copy.origin.empty()) {
+                copy.origin.resize(operations.size());
+                for (std::size_t index = 0U; index < operations.size(); ++index) {
+                    copy.origin[index] = static_cast<InstructionIndex>(index);
+                }
+            }
+            const auto from = copy.origin[at];
+            operations.push_back(std::move(operation));
+            copy.origin.push_back(from);
+        };
         for (const auto at : uses) {
             const auto op = operation_get<VhdlShaped>(operations[at]);
             if (op.operation == VhdlShapedOperation::query) {
@@ -3976,8 +4005,16 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                     PackedLogic4::from_aval_bval(op.width, bits, 0U) };
             } else if (op.operation == VhdlShapedOperation::element_read
                 && first.element_width == 1U) {
-                operations[at] = DynamicExtract { op.value, value,
-                    DynamicIndex { op.operands[0], first.left, first.right, 0U, true } };
+                // The index checked against the range as the element read
+                // did (IEEE 1076-2008 8.4; audit r25 F4: the extract's own
+                // failure is an internal error with no position).
+                const auto entry = static_cast<InstructionIndex>(operations.size());
+                append(at, IntegerCheck { op.operands[0], low, high,
+                    RunTimeCheck::index_range });
+                append(at, DynamicExtract { op.value, value,
+                    DynamicIndex { op.operands[0], first.left, first.right, 0U, true } });
+                append(at, Jump { static_cast<InstructionIndex>(at + 1U) });
+                operations[at] = Jump { entry };
             } else if (op.operation == VhdlShapedOperation::element_read) {
                 // A wider element: the index checked against the range
                 // (IEEE 1076-2008 8.4), its element's bit offset (the right
@@ -4000,16 +4037,16 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 const auto offset = scratch();
                 const auto descending = first.left > first.right;
                 const auto entry = static_cast<InstructionIndex>(operations.size());
-                operations.push_back(IntegerCheck { index, low, high, RunTimeCheck::index_range });
-                operations.push_back(LoadConstant { right,
+                append(at, IntegerCheck { index, low, high, RunTimeCheck::index_range });
+                append(at, LoadConstant { right,
                     PackedLogic4::from_aval_bval(32U,
                         static_cast<std::uint64_t>(first.right) & 0xffffffffU, 0U) });
-                operations.push_back(descending
+                append(at, descending
                         ? IntegerBinary { IntegerBinaryOperator::subtract, distance, index, right }
                         : IntegerBinary { IntegerBinaryOperator::subtract, distance, right, index });
-                operations.push_back(LoadConstant { element,
+                append(at, LoadConstant { element,
                     PackedLogic4::from_aval_bval(32U, first.element_width, 0U) });
-                operations.push_back(IntegerBinary { IntegerBinaryOperator::multiply, offset,
+                append(at, IntegerBinary { IntegerBinaryOperator::multiply, offset,
                     distance, element });
                 DynamicPartSelect select;
                 select.destination = op.value;
@@ -4020,8 +4057,8 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 select.width = first.element_width;
                 select.increasing = true;
                 select.source_descending = true;
-                operations.push_back(select);
-                operations.push_back(Jump { static_cast<InstructionIndex>(at + 1U) });
+                append(at, select);
+                append(at, Jump { static_cast<InstructionIndex>(at + 1U) });
                 operations[at] = Jump { entry };
             } else {
                 operations[at] = CopyRegister { op.value, value };
@@ -4045,7 +4082,6 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
         if (spec.packed_actuals.empty()) {
             continue;
         }
-        original_size[index] = static_cast<std::uint32_t>(copy.operations().size());
         shaped_formals.clear();
         if (shapes) {
             std::vector<ContainerRegisterId> candidates;
@@ -4088,6 +4124,10 @@ void Interpreter::Impl::StaticKernel::apply_packed_actuals(
                 ++shaped;
             }
         }
+        // The body a pin specializes again (pin_member truncates to it):
+        // the copy's operations with the shapes' appended blocks (audit r25
+        // F2: recorded before them, a pin dropped the blocks its jumps reach).
+        original_size[index] = static_cast<std::uint32_t>(copy.operations().size());
         const bool specialized = specialize_member(index);
         done[index] = specialized ? 2U : 1U;
         if (!specialized) {

@@ -2465,6 +2465,7 @@ tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
 tests/fixtures/compliance/bf_vhdl_logic_conversion_runtime_length.vhd
+tests/fixtures/compliance/bf_vhdl_mixed_shaped_program_copies.vhd
 tests/fixtures/compliance/bf_vhdl_nested_member_dynamic_index.vhd
 tests/fixtures/compliance/bf_vhdl_null_named_range.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_aggregate.vhd
@@ -2995,6 +2996,8 @@ tests/fixtures/compliance/runtime_errors/be_r5_vhdl_out_slice_actual_out_of_rang
 tests/fixtures/compliance/runtime_errors/be_sv_sampled_class_property_time_zero_null.sv
 tests/fixtures/compliance/runtime_errors/be_vhdl_allocator_index_subtype.vhd
 tests/fixtures/compliance/runtime_errors/bf_function_end_without_return.vhd
+tests/fixtures/compliance/runtime_errors/bf_vhdl_bit_element_index_check_position.vhd
+tests/fixtures/compliance/runtime_errors/bf_vhdl_wide_element_index_check_position.vhd
 tests/fixtures/compliance/runtime_errors/e2_synopsys_conv_integer_too_large.vhd
 tests/fixtures/compliance/runtime_errors/e5_eval_guarded_executed_index.vhd
 tests/fixtures/compliance/runtime_errors/e5_eval_package_procedure_index.vhd
