@@ -4824,7 +4824,9 @@ bool Interpreter::Impl::StaticKernel::store_compiled_results(CompiledBody& body,
         } else {
             store_container_result(member, static_cast<ContainerRegisterId>(copy.caller),
                 std::move(results.containers[next_container]),
-                results.container_headers[next_container]);
+                results.container_headers[next_container],
+                next_container < results.container_moves.size()
+                    && results.container_moves[next_container] != 0U);
             ++next_container;
         }
     }
@@ -5952,6 +5954,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
     containers.clear();
     auto& container_headers = actuals.container_headers;
     container_headers.clear();
+    auto& container_moves = actuals.container_moves;
+    container_moves.clear();
     const auto container_copy = [&](const SubprogramCopy& copy) {
         return copy.kind == SubprogramRegisterKind::container
             && copy.caller < caller.container_registers.size()
@@ -6003,11 +6007,17 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                     ? std::move(caller.dynamic_containers[copy.caller])
                     : caller.dynamic_containers[copy.caller]);
             container_headers.push_back(no_container);
+            container_moves.push_back(0U);
         } else if (const auto held = container_copy(copy)
                 ? native_held_container(caller, copy.caller) : no_container;
             held != no_container) {
             containers.emplace_back();
             container_headers.push_back(held);
+            // (Not out of a lent register, nor in a recursive invocation,
+            // whose state is set aside and restored around it.)
+            container_moves.push_back(subprogram_copy_moves(copies, index)
+                    && !caller.kernel_dynamic_lent && caller_index != callee_index
+                ? 1U : 0U);
         } else {
             copy_failure(copy);
         }
@@ -6129,7 +6139,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::run_activation_body(
                 const auto id = static_cast<ContainerRegisterId>(copy.callee);
                 const auto source = container_headers[next_container];
                 store_container_result(callee, id, std::move(containers[next_container]),
-                    source);
+                    source, container_moves[next_container] != 0U);
                 ++next_container;
             }
         }
@@ -6408,6 +6418,7 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
     std::size_t string_count = 0U;
     containers.clear();
     results.container_headers.clear();
+    results.container_moves.clear();
     const auto copy_failure = [&](const SubprogramCopy& copy) {
         fail(caller_index, pc, copy.kind == SubprogramRegisterKind::string
                 ? "subprogram copy names an invalid string register"
@@ -6461,11 +6472,16 @@ void Interpreter::Impl::StaticKernel::collect_activation_results(
                 containers.push_back(value);
             }
             results.container_headers.push_back(no_container);
+            results.container_moves.push_back(0U);
         } else if (const auto held = container_copy(copy)
                 ? native_held_container(callee, copy.callee) : no_container;
             held != no_container) {
             containers.emplace_back();
             results.container_headers.push_back(held);
+            results.container_moves.push_back(callee_index != caller_index
+                    && out_copy_moves(callee, operation,
+                        static_cast<std::size_t>(&copy - operation.copies.data()))
+                ? 1U : 0U);
         } else {
             copy_failure(copy);
         }
@@ -6493,7 +6509,9 @@ void Interpreter::Impl::StaticKernel::store_activation_results(
         } else {
             store_container_result(caller, static_cast<ContainerRegisterId>(copy.caller),
                 std::move(results.containers[next_container]),
-                results.container_headers[next_container]);
+                results.container_headers[next_container],
+                next_container < results.container_moves.size()
+                    && results.container_moves[next_container] != 0U);
             ++next_container;
         }
     }
@@ -6567,7 +6585,7 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_held_container(
 
 void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
     const ContainerRegisterId id, Impl::SharedContainerValue&& value,
-    const std::uint32_t header)
+    const std::uint32_t header, const bool moves)
 {
     // A register the kernel holds natively takes the value in its header;
     // the others a value (one of the source header's type: the reference's
@@ -6592,6 +6610,22 @@ void Interpreter::Impl::StaticKernel::store_container_result(Member& member,
             if (expected) {
                 verify_container_copy(member, id, target, *expected);
             }
+            return;
+        }
+        // A value that moves (an in copy that comes back out, a dead
+        // register's out copy) trades headers with its target: the source's
+        // contents are not read again before the next copy sets them, and
+        // neither is a design object's (KF-1216-23: a caller's heap copied
+        // whole in and out of every call). FSIM_KERNEL_VERIFY copies.
+        if (moves && !verify_ && target != no_container && target != header
+            && containers_[target].storage == StaticKernelContainerStorage::dynamic
+            && containers_[header].storage == StaticKernelContainerStorage::dynamic
+            && containers_[target].object == no_container_object
+            && containers_[header].object == no_container_object
+            && containers_[target].type == containers_[header].type) {
+            std::swap(dynamic_headers_[containers_[target].dynamic_header],
+                dynamic_headers_[containers_[header].dynamic_header]);
+            profile_container_stores_[1] += profile_ ? 1U : 0U;
             return;
         }
         value = std::make_shared<ContainerValue>(

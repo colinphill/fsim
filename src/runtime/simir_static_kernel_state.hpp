@@ -2180,6 +2180,11 @@ private:
         /// kernel holds natively never parks, so the header is unchanged
         /// until the results are stored.)
         std::vector<std::uint32_t> container_headers;
+        /// By container copy with a header: 1 when the value moves (an in
+        /// copy that comes back out, subprogram_copy_moves; a dead
+        /// register's out copy, out_copy_moves), so the two headers trade
+        /// contents instead of copying them (store_container_result).
+        std::vector<std::uint8_t> container_moves;
     };
     /// By subprogram depth (subprogram_depth_ when the invocation starts):
     /// the actuals run_activation_body reads before an activation, and the
@@ -2404,7 +2409,7 @@ private:
     /// (`value`), or the header of kernel container `header`, converted to
     /// the register's format.
     void store_container_result(Member& member, ContainerRegisterId id,
-        Impl::SharedContainerValue&& value, std::uint32_t header);
+        Impl::SharedContainerValue&& value, std::uint32_t header, bool moves = false);
     void collect_activation_results(std::uint32_t callee_index, std::uint32_t caller,
         std::uint32_t pc, const InvokeSubprogram& operation, SubprogramResults& results,
         const CompiledBody* caller_body = nullptr);

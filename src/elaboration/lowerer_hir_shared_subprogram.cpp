@@ -2764,6 +2764,18 @@ Lowerer::lower_hir_shared_subprogram(
             if (method_heap_types.contains(type)) {
                 return refuse_content("side state access heap method reentry");
             }
+            // A heap no object the invocation exchanges can designate into
+            // (no formal, result or private variable holds a value of the
+            // type): the program would only copy the invoker's whole heap in
+            // and out of every call. It stays in line, on the invoker's heap
+            // itself, as before X3 (KF-1216-23: 100k calls took minutes).
+            if (const bool method = frame.vhdl_protected_receiver.has_value()
+                    || !frame.vhdl_protected_members.empty();
+                !method
+                && !hir_activation_heap_refusal(frame, child,
+                    std::unordered_set<std::uint32_t> { type }, false)) {
+                return refuse_content("side state access heap invoker's only");
+            }
             caller_heaps.push_back(type);
         }
     }
@@ -3106,7 +3118,7 @@ bool Lowerer::hir_activation_heap_local(
 
 std::optional<std::string_view> Lowerer::hir_activation_heap_refusal(
     const HirCallableFrame& frame, const Lowerer& child,
-    const std::unordered_set<std::uint32_t>& heaps) const
+    const std::unordered_set<std::uint32_t>& heaps, const bool check_scope) const
 {
     const auto& unit = *specialized_hir_unit_;
     const auto callee = unit.find_declaration(frame.declaration);
@@ -3133,7 +3145,7 @@ std::optional<std::string_view> Lowerer::hir_activation_heap_refusal(
             return "type declaration";
         }
         const auto scope = declared->vhdl->scope;
-        if (callee->vhdl->nested_scope != scope
+        if (check_scope && callee->vhdl->nested_scope != scope
             && !(method && callee->vhdl->scope == scope)) {
             return "type scope";
         }
