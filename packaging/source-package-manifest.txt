@@ -2460,6 +2460,7 @@ tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_constant_bound_std_ulogic_default.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
+tests/fixtures/compliance/bf_vhdl_forwarded_string_formal_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
