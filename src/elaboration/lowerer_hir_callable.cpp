@@ -18217,38 +18217,6 @@ Lowerer::lower_hir_vhdl_string_actual_base(
     if (!node || node->vhdl == nullptr) {
         return std::nullopt;
     }
-    // A shaped object's left bound and direction, from its container's
-    // shape at run time.
-    const auto shaped_base = [&](const auto& local)
-        -> std::optional<HirVhdlStringIndexBase> {
-        const auto bound = bind_hir_vhdl_shaped(
-            local, hir_source_span(node->vhdl->source));
-        if (!bound) {
-            return std::nullopt;
-        }
-        HirVhdlStringIndexBase base;
-        base.left = allocate_register(32U, frontend::ValueDomain::Integer);
-        const auto ascending = allocate_register(
-            1U, frontend::ValueDomain::Boolean);
-        for (const auto& [value, attribute, width] : {
-                 std::tuple { base.left,
-                     runtime::simir::VhdlShapedAttribute::left, 32U },
-                 std::tuple { ascending,
-                     runtime::simir::VhdlShapedAttribute::ascending,
-                     1U } }) {
-            process_.operations.emplace_back(runtime::simir::VhdlShaped {
-                runtime::simir::VhdlShapedOperation::query, { },
-                bound->local.container, value, { }, { }, { }, 0U,
-                attribute, width, { } });
-        }
-        const auto descending = allocate_register(
-            1U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(runtime::simir::Binary {
-            runtime::simir::BinaryOperator::bit_xor, descending, ascending,
-            load_integer(1, 1U, frontend::ValueDomain::Boolean) });
-        base.descending_register = descending;
-        return base;
-    };
     // A function result has the bounds its return gave (KF-1217-3).
     if (const auto found = hir_vhdl_string_value_bounds_.find(actual.value());
         found != hir_vhdl_string_value_bounds_.end()) {
@@ -18358,7 +18326,8 @@ Lowerer::lower_hir_vhdl_string_actual_base(
         }
         if (const auto* const local = hir_vhdl_shaped_prefix(
                 conversion->operand)) {
-            return shaped_base(*local);
+            return lower_hir_vhdl_shaped_string_base(
+                *local, hir_source_span(node->vhdl->source));
         }
     }
     if (hir_vhdl_runtime_string_prefix(actual)) {
@@ -18369,10 +18338,38 @@ Lowerer::lower_hir_vhdl_string_actual_base(
     // KF-1217-11: `p(tag, f_id(d))` forwarding s to show gave 1 to 3, not
     // 9 downto 7) has its container's bounds.
     if (const auto* const local = hir_vhdl_shaped_prefix(actual)) {
-        return shaped_base(*local);
+        return lower_hir_vhdl_shaped_string_base(
+                *local, hir_source_span(node->vhdl->source));
     }
     HirVhdlStringIndexBase base;
     base.left = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    return base;
+}
+
+std::optional<Lowerer::HirVhdlStringIndexBase>
+Lowerer::lower_hir_vhdl_shaped_string_base(
+    const HirVhdlShapedLocal& local, const frontend::SourceSpan& span)
+{
+    const auto bound = bind_hir_vhdl_shaped(local, span);
+    if (!bound) {
+        return std::nullopt;
+    }
+    HirVhdlStringIndexBase base;
+    base.left = allocate_register(32U, frontend::ValueDomain::Integer);
+    const auto ascending = allocate_register(1U, frontend::ValueDomain::Boolean);
+    for (const auto& [value, attribute, width] : {
+             std::tuple { base.left, runtime::simir::VhdlShapedAttribute::left, 32U },
+             std::tuple { ascending, runtime::simir::VhdlShapedAttribute::ascending, 1U } }) {
+        process_.operations.emplace_back(runtime::simir::VhdlShaped {
+            runtime::simir::VhdlShapedOperation::query, { },
+            bound->local.container, value, { }, { }, { }, 0U,
+            attribute, width, { } });
+    }
+    const auto descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(runtime::simir::Binary {
+        runtime::simir::BinaryOperator::bit_xor, descending, ascending,
+        load_integer(1, 1U, frontend::ValueDomain::Boolean) });
+    base.descending_register = descending;
     return base;
 }
 

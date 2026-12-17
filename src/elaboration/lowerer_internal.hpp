@@ -3357,6 +3357,10 @@ private:
     // standard leaves to the implementation, held from 1).
     [[nodiscard]] std::optional<HirVhdlStringIndexBase>
     lower_hir_vhdl_string_actual_base(semantic::ExpressionId actual);
+    // A shaped object's left bound and direction, queried from its
+    // container's shape at run time.
+    [[nodiscard]] std::optional<HirVhdlStringIndexBase> lower_hir_vhdl_shaped_string_base(
+        const HirVhdlShapedLocal& local, const frontend::SourceSpan& span);
     // Whether `expression` has one value for the whole activation: built
     // from literals, constants, generics and constant formals, their
     // predefined attributes and predefined operators (IEEE 1076-2008

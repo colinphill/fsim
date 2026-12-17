@@ -1932,13 +1932,45 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
 void Lowerer::note_hir_vhdl_string_constant_bounds(
     const semantic::DeclarationId declaration_id)
 {
-    if (specialized_hir_unit_ == nullptr || hir_vhdl_string_value_bounds_.empty()) {
+    if (specialized_hir_unit_ == nullptr) {
         return;
     }
     const auto declaration = specialized_hir_unit_->find_declaration(declaration_id);
     if (!declaration || declaration->vhdl == nullptr
         || declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
         || !declaration->vhdl->initializer) {
+        return;
+    }
+    // A copy of a shaped STRING object (a shaped formal holding a function
+    // result, 4.2.2.2) has its index range (6.4.2.2): its container's left
+    // bound and direction, read once here (audit r25 O2: taken as 1 to N).
+    if (const auto initial = specialized_hir_unit_->find_expression(
+            *declaration->vhdl->initializer);
+        initial && initial->vhdl != nullptr
+        && initial->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        && declaration->vhdl->subtype
+        && [&] {
+               const auto subtype = hir_effective_vhdl_subtype(*declaration->vhdl->subtype);
+               return subtype && subtype->unconstrained
+                   && hir_vhdl_predefined_string_type(*subtype)
+                   && std::ranges::none_of(subtype->constraints,
+                       [](const semantic::vhdl::RangeConstraint& constraint) {
+                           return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                       });
+           }()) {
+        if (const auto* const local = hir_vhdl_shaped_prefix(*declaration->vhdl->initializer)) {
+            if (const auto base = lower_hir_vhdl_shaped_string_base(
+                    *local, hir_source_span(initial->vhdl->source));
+                base && base->descending_register) {
+                hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
+                    HirVhdlStringConstantBounds { active_hir_callable_,
+                        HirVhdlStringFormalBounds { base->left, *base->descending_register,
+                            std::nullopt } });
+            }
+            return;
+        }
+    }
+    if (hir_vhdl_string_value_bounds_.empty()) {
         return;
     }
     const auto found = hir_vhdl_string_value_bounds_.find(
