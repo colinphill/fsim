@@ -22,11 +22,14 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
   end procedure;
 
   constant ck : string(2 to 4) := "elb";
+  constant cd : string(4 downto 2) := "dcb";
 
   procedure t(x : string; want_x : string) is
     constant kq : string := string'(x);
     constant kc : string := string(x);
     constant kk : string := ck;
+    constant kd : string := cd;
+    variable vd : string(kd'range) := "abc";
     constant ks : string := x(x'range);
     variable vs : string(ks'range);
     variable vq : string(kq'range);
@@ -43,6 +46,11 @@ architecture sim of bf_vhdl_string_constant_initializer_range is
     check(integer'image(kk'left), "2");
     check(b(vk), "2:4:true");
     assert vk = "kkk" report "vk value" severity failure;
+    vk := (others => 'q');
+    assert vk = "qqq" report "vk assignment" severity failure;
+    vd := (others => 'd');
+    check(b(vd), "4:2:false");
+    assert vd = "ddd" report "vd assignment" severity failure;
     assert vc'left = x'right and vc'right = x'left report "vc range" severity failure;
   end procedure;
 begin

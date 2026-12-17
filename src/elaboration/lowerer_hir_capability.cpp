@@ -19710,8 +19710,8 @@ bool Lowerer::can_lower_hir_string_expression(
             && effective_context->constraints.size() == 1U
             && effective_context->constraints.front().kind
                 == semantic::vhdl::RangeKind::array_index
-            && (!effective_context->constraints.front().left
-                || !effective_context->constraints.front().right)
+            // (Also static bounds whose direction is a prefix's,
+            // `string(kk'range)`: no static width; KF-1217-2/4.)
             && hir_vhdl_character_expression(
                 contextual_aggregate->associations.front().value)) {
             return true;

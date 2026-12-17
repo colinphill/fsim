@@ -12877,8 +12877,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         }
                         const auto left = hir_range_left(constraint);
                         const auto right = hir_range_right(constraint);
-                        return left && right
-                            && (constraint.descending
+                        // A range written as another object's (`kk'range`)
+                        // has that object's direction, not the stored one
+                        // (KF-1217-4: `vk := (others => c)` of a
+                        // `string(kk'range)` was taken as null and dropped).
+                        const auto descending = constraint.direction_from_bounds
+                            ? hir_vhdl_range_direction(constraint, hir_process_scope_)
+                            : std::optional<bool> { constraint.descending };
+                        return left && right && descending
+                            && (*descending
                                 ? *left < *right
                                 : *left > *right);
                     });
