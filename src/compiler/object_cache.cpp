@@ -18,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 
@@ -97,6 +98,13 @@ namespace {
 
 constexpr std::string_view kLockMagic = "FSIM-CACHE-LOCK-V1";
 constexpr std::chrono::milliseconds kLockPoll{5};
+#if defined(_WIN32)
+// How long a lock directory may keep refusing creation with access denied
+// before the refusal is reported. Windows refuses to create a directory
+// whose earlier removal is still pending (another handle, an indexer or a
+// virus scanner holds it), which a releasing owner leaves for a moment.
+constexpr std::chrono::milliseconds kPendingDeleteWait{5000};
+#endif
 
 struct ActiveLocks {
     std::mutex mutex;
@@ -317,6 +325,9 @@ CacheDirectoryLock::CacheDirectoryLock(
     const auto deadline = wait_forever
         ? std::chrono::steady_clock::time_point::max()
         : std::chrono::steady_clock::now() + wait_for;
+#if defined(_WIN32)
+    std::optional<std::chrono::steady_clock::time_point> pending_delete_since;
+#endif
     while (true) {
         error.clear();
         if (support::native_fs::create_directory(path_, error)) {
@@ -346,8 +357,29 @@ CacheDirectoryLock::CacheDirectoryLock(
             return;
         }
         if (error && error != std::errc::file_exists) {
+#if defined(_WIN32)
+            // A lock directory still pending removal after its owner
+            // released it refuses creation with access denied (CI r19:
+            // a second writer's begin_library failed right after the
+            // first released). Retry it like a held lock, for a bounded
+            // time so a directory that is truly not writable still fails.
+            if (error == std::errc::permission_denied) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!pending_delete_since) {
+                    pending_delete_since = now;
+                }
+                if (now - *pending_delete_since < kPendingDeleteWait
+                    && (wait_forever || now < deadline)) {
+                    std::this_thread::sleep_for(kLockPoll);
+                    continue;
+                }
+            }
+#endif
             return;
         }
+#if defined(_WIN32)
+        pending_delete_since.reset();
+#endif
         error.clear();
         if (recover_stale_lock(path_, token_, stale_after, error)) {
             continue;

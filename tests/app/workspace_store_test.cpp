@@ -701,16 +701,19 @@ void test_serialized_writers_and_symlinks()
     assert(first);
     std::promise<void> started;
     auto ready = started.get_future();
+    std::string second_error;
     auto second = std::async(std::launch::async, [&] {
         started.set_value();
-        std::string second_error;
         return store.begin_library("work", second_error);
     });
     ready.wait();
     assert(second.wait_for(std::chrono::milliseconds { 100 }) == std::future_status::timeout);
     first.reset();
     assert(second.wait_for(std::chrono::seconds { 5 }) == std::future_status::ready);
-    assert(second.get());
+    const auto second_transaction = second.get();
+    if (!second_transaction)
+        std::cerr << "second begin_library failed: " << second_error << '\n';
+    assert(second_transaction);
 
     const auto outside = temporary.root / "outside";
     fs::create_directory(outside);
