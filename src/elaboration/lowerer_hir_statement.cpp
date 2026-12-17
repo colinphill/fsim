@@ -14996,6 +14996,101 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 true,
             };
         }
+        // An element nested below a member of an element at a dynamic index
+        // (`v(i).f(3)(j)`, `v(i).f(j)(j + 2)`; IEEE 1076-2008 8.3, 8.4): the
+        // index levels are walked down to that member, and the element's
+        // position is the root element's plus the member's plus each
+        // level's within its prefix, every index checked when the
+        // assignment executes (KF-1216-20: the root object was indexed with
+        // the innermost index).
+        if (!dynamic_vhdl_selection && !vhdl_array_call && !vhdl_member
+            && !constant_selection && target_is_selected && index && !slice
+            && target_expression->vhdl != nullptr && binding
+            && binding->width != 0U
+            && binding->width - 1U
+                <= static_cast<std::size_t>(
+                    std::numeric_limits<std::int64_t>::max())) {
+            std::vector<std::pair<semantic::ExpressionId, semantic::ExpressionId>>
+                levels;
+            std::optional<HirVhdlMemberSelection> chain_member;
+            auto node = *target;
+            for (std::size_t depth { }; depth < 16U; ++depth) {
+                const auto view = specialized_hir_unit_->find_expression(node);
+                if (!view || view->vhdl == nullptr
+                    || view->vhdl->kind != semantic::vhdl::ExpressionKind::index
+                    || view->vhdl->operands.size() != 2U) {
+                    break;
+                }
+                levels.emplace_back(view->vhdl->operands[0], view->vhdl->operands[1]);
+                node = view->vhdl->operands[0];
+                if (auto member = hir_vhdl_member_selection(node)) {
+                    chain_member = std::move(member);
+                    break;
+                }
+            }
+            const auto chain_root = chain_member && chain_member->root.valid()
+                    && levels.size() >= 2U
+                ? specialized_hir_unit_->find_expression(chain_member->root)
+                : std::nullopt;
+            if (chain_root && chain_root->vhdl != nullptr
+                && chain_root->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                && chain_root->vhdl->operands.size() == 2U
+                && !hir_constant_selection(chain_member->root, hir_process_scope_)) {
+                const auto root_subtype = hir_vhdl_expression_subtype(chain_member->root);
+                const auto root_width = root_subtype && root_subtype->executable_width
+                    ? std::optional { static_cast<std::size_t>(*root_subtype->executable_width) }
+                    : std::nullopt;
+                const auto prefix_offset
+                    = hir_vhdl_static_part_offset(chain_root->vhdl->operands[0]);
+                const auto element_width = hir_expression_width(*target, hir_process_scope_);
+                if (!root_width || !prefix_offset || !element_width || *element_width == 0U
+                    || chain_member->offset > std::numeric_limits<std::uint32_t>::max()
+                    || *prefix_offset > std::numeric_limits<std::uint32_t>::max()
+                            - chain_member->offset) {
+                    return assignment_rejected(__LINE__);
+                }
+                auto offset = lower_hir_vhdl_dynamic_element_offset(
+                    chain_root->vhdl->operands[0], chain_root->vhdl->operands[1],
+                    *root_width,
+                    static_cast<std::uint32_t>(*prefix_offset + chain_member->offset));
+                if (!offset) {
+                    return assignment_rejected(__LINE__);
+                }
+                const auto to32 = [&](const RegisterId value) {
+                    return register_width(value) == 32U
+                        ? value
+                        : resize_register(value, 32U, true);
+                };
+                // Each level's element within its prefix, outermost first:
+                // level i selects levels[i - 1]'s prefix (the target for 0).
+                for (std::size_t level = levels.size(); level-- > 0U;) {
+                    const auto level_element = level == 0U
+                        ? element_width
+                        : hir_expression_width(levels[level - 1U].first, hir_process_scope_);
+                    if (!level_element || *level_element == 0U) {
+                        return assignment_rejected(__LINE__);
+                    }
+                    const auto within = lower_hir_vhdl_dynamic_element_offset(
+                        levels[level].first, levels[level].second, *level_element);
+                    if (!within) {
+                        return assignment_rejected(__LINE__);
+                    }
+                    const auto sum = allocate_register(32U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(IntegerBinary {
+                        IntegerBinaryOperator::add, sum, to32(*within), to32(*offset) });
+                    offset = sum;
+                }
+                dynamic_vhdl_selection = DynamicPartIndex {
+                    *offset,
+                    static_cast<std::int64_t>(binding->width - 1U),
+                    0,
+                    0U,
+                    static_cast<std::uint32_t>(*element_width),
+                    true,
+                    true,
+                };
+            }
+        }
         const auto dynamic_element_width
             = target_is_selected && index && !constant_selection
                 && target_expression->vhdl != nullptr

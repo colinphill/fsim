@@ -34198,6 +34198,17 @@ Lowerer::compute_hir_vhdl_array_selection(
     const bool value_root
         = user_attribute_root || function_result_root || access_object_root
         || explicit_dereference_root || external_root;
+    // An index of an element no selection above resolves (`r(i).f(3)(j)`:
+    // a prefix that is itself an index of a member reached through a
+    // dynamic index) is no element of the prefix's root object: rooting it
+    // there would index that object with this index (KF-1216-20).
+    if (indexed && !parent && !static_member_base && !value_root
+        && !slice_name && root_prefix_expression
+        && root_prefix_expression->vhdl != nullptr
+        && root_prefix_expression->vhdl->kind
+            == semantic::vhdl::ExpressionKind::index) {
+        return std::nullopt;
+    }
     auto declaration_id = parent
         ? (parent->declaration.valid()
                 ? std::optional { parent->declaration }

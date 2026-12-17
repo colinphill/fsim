@@ -2458,6 +2458,7 @@ tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
 tests/fixtures/compliance/bf_vhdl_logic_conversion_runtime_length.vhd
+tests/fixtures/compliance/bf_vhdl_nested_member_dynamic_index.vhd
 tests/fixtures/compliance/bf_vhdl_null_named_range.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_aggregate.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_signal.vhd
