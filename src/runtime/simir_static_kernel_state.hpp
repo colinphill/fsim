@@ -2047,6 +2047,34 @@ private:
     /// (CompiledBody::live_at_entry), those it only writes unread
     /// (ProgramSpecialization::unread, run_behavioral_code).
     void note_program_copy_reads(const Member& member, CompiledBody& body);
+    /// Each program's (SubprogramId) registers the packed in copies of its
+    /// invocations write. A member of the program that is no program copy
+    /// keeps no entry liveness: before its two-state code runs, these hold
+    /// known values (run_behavioral_code, a site's live checks), else the
+    /// full code runs, which keeps an unknown argument unknown (audit r26
+    /// F1: a 'U' or 'X' argument after a known call read as 0 or 1).
+    /// Filled once the members' bodies are given (compile_once).
+    std::vector<std::vector<RegisterId>> program_in_copies_;
+    bool program_in_copies_ready_ { };
+    void note_program_in_copies();
+    /// The registers of program_in_copies_ two-state code reads as
+    /// one-word values of `body` (the others are no two-state input).
+    template <typename Each>
+    void each_program_entry_input(const Member& member, const CompiledBody& body,
+        Each&& each) const
+    {
+        if (member.subprogram >= program_in_copies_.size()
+            || member.program_specialization < program_specializations_.size()) {
+            return;
+        }
+        for (const auto reg : program_in_copies_[member.subprogram]) {
+            if (reg < body.registers.size() && reg < body.register_widths.size()
+                && body.register_widths[reg] != 0U && body.register_widths[reg] <= 64U
+                && !(reg < body.wide_base.size() && body.wide_base[reg] != 0U)) {
+                each(reg);
+            }
+        }
+    }
     /// The specialized member an invocation activates: by (invoking member
     /// << 32 | the invocation's operation before specialization).
     std::unordered_map<std::uint64_t, std::uint32_t> specialized_callees_;

@@ -5652,6 +5652,23 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
                 checks.insert(checks.end(), { reg, shadow_of(reg) });
             }
         }
+        // A callee that is no program copy: every register the in copies
+        // write (program_in_copies_; run_behavioral_code's inputs_known).
+        if (callee.subprogram != no_slot
+            && callee.program_specialization >= program_specializations_.size()) {
+            if (!program_in_copies_ready_) {
+                refuse("callee_inputs_unplanned");
+                return;
+            }
+            each_program_entry_input(callee, body, [&](const RegisterId reg) {
+                const auto in_live = reg / 64U < body.live_at_entry.size()
+                    && (body.live_at_entry[reg / 64U] >> (reg % 64U) & 1U) != 0U;
+                if (!in_live) {
+                    checks.insert(checks.end(), { static_cast<std::uint32_t>(reg),
+                        shadow_of(static_cast<std::uint32_t>(reg)) });
+                }
+            });
+        }
         live = static_cast<std::uint32_t>(checks.size() / 2U);
         if (callee.program_specialization < program_specializations_.size()) {
             for (const auto reg : program_specializations_[callee.program_specialization].unread) {
@@ -11965,6 +11982,23 @@ void Interpreter::Impl::StaticKernel::run_behavioral_code(
                         return false;
                     }
                 }
+            }
+            // A program member that is no copy: what its callers' in copies
+            // wrote since registers_known looked (program_in_copies_).
+            if (member.subprogram != no_slot
+                && member.program_specialization >= program_specializations_.size()) {
+                if (!program_in_copies_ready_) {
+                    return false;
+                }
+                bool known = true;
+                each_program_entry_input(member, body, [&](const RegisterId reg) {
+                    known = known && body.registers[reg].b == 0U
+                        && !(body.shadow_base != 0U && reg < body.tracked.size()
+                            && body.tracked[reg] != 0U
+                            && (body.registers[body.shadow_base + reg].a != 0U
+                                || body.registers[body.shadow_base + reg].b != 0U));
+                });
+                return known;
             }
             return true;
         };

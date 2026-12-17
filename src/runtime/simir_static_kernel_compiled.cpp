@@ -1442,6 +1442,30 @@ void Interpreter::Impl::StaticKernel::note_program_copy_reads(const Member& memb
     }
 }
 
+void Interpreter::Impl::StaticKernel::note_program_in_copies()
+{
+    program_in_copies_.assign(impl_.subprograms.size(), { });
+    for (const auto& caller : members_) {
+        for (const auto& operation : caller.operations()) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
+            if (invoke == nullptr || invoke->callee >= program_in_copies_.size()) {
+                continue;
+            }
+            auto& registers = program_in_copies_[invoke->callee];
+            for (const auto& copy : invoke->copies) {
+                if (copy.kind == SubprogramRegisterKind::packed && !copy.out) {
+                    registers.push_back(copy.callee);
+                }
+            }
+        }
+    }
+    for (auto& registers : program_in_copies_) {
+        std::ranges::sort(registers);
+        registers.erase(std::unique(registers.begin(), registers.end()), registers.end());
+    }
+    program_in_copies_ready_ = true;
+}
+
 void Interpreter::Impl::StaticKernel::dump_compiled_member(const std::uint32_t index) const
 {
     std::cerr << "fsim-kernel-dump: " << profile_names_[index]
@@ -3173,6 +3197,7 @@ void Interpreter::Impl::StaticKernel::compile_members()
             note_program_copy_reads(member, *member.compiled);
         }
     }
+    note_program_in_copies();
     // Program-call sites are planned at their first calls (REPLAN C1 B1).
     reset_program_sites();
     if (profile_) {
