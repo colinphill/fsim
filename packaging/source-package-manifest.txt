@@ -2503,6 +2503,7 @@ tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_string_slice_out_actual.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_string_slice.vhd
+tests/fixtures/compliance/bf_vhdl_two_state_copy_unwritten_formals.vhd
 tests/fixtures/compliance/bf_vhdl_two_state_unknown_arguments.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_wide_element_reads.vhd
 tests/fixtures/compliance/bf_vhdl_value_sized_constant_range.vhd

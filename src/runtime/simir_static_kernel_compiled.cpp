@@ -1428,18 +1428,143 @@ void Interpreter::Impl::StaticKernel::note_program_copy_reads(const Member& memb
     }
     body.live_at_entry.assign((body.registers.size() + 63U) / 64U, 0U);
     specialization.unread.clear();
+    // A register the in copy wrote that no operation reads loses its X and
+    // 'U' marks before a two-state run (which writes values, not marks)
+    // only when every path to the program's return writes it whole: else
+    // the out copy may take the in copy's value, marks and all, so it is
+    // checked like one the body reads (audit r27 G1/G2: an inout formal
+    // written on one path only, or never, and a constant 'U' argument,
+    // came back '1').
+    std::vector<RegisterId> candidates;
     for (const auto reg : specialization.copied_in) {
-        if (reg >= use.size()) {
-            continue;
-        }
-        if (use[reg] == 1U) {
-            body.live_at_entry[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
-        } else if (use[reg] == 2U) {
-            // (One no operation touches keeps what its in copy
-            // wrote, for its out copy.)
-            specialization.unread.push_back(reg);
+        if (reg < use.size() && use[reg] == 2U) {
+            candidates.push_back(reg);
         }
     }
+    const auto written = always_written_at_return(member, candidates);
+    for (const auto reg : specialization.copied_in) {
+        if (reg >= use.size() || reg >= body.registers.size()) {
+            continue;
+        }
+        if (use[reg] == 2U && std::ranges::binary_search(written, reg)) {
+            specialization.unread.push_back(reg);
+        } else {
+            body.live_at_entry[reg / 64U] |= std::uint64_t { 1 } << (reg % 64U);
+        }
+    }
+}
+
+std::vector<RegisterId> Interpreter::Impl::StaticKernel::always_written_at_return(
+    const Member& member, std::vector<RegisterId> candidates)
+{
+    std::ranges::sort(candidates);
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    const auto& operations = member.operations();
+    const auto size = static_cast<std::uint32_t>(operations.size());
+    if (candidates.empty() || size == 0U) {
+        return { };
+    }
+    const auto count = candidates.size();
+    const auto words = (count + 63U) / 64U;
+    const auto bit_of = [&](const RegisterId reg) -> std::optional<std::size_t> {
+        const auto found = std::ranges::lower_bound(candidates, reg);
+        if (found == candidates.end() || *found != reg) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(found - candidates.begin());
+    };
+    std::vector<std::uint32_t> return_targets;
+    for (const auto& operation : operations) {
+        if (const auto* call = operation_get_if<Call>(&operation)) {
+            return_targets.push_back(call->return_target);
+        }
+    }
+    // Successors as prune_operations takes them; a program's run ends at
+    // its ReturnSubprogram (the out copies), a Halt or a Stop.
+    std::vector<std::vector<std::uint32_t>> successors(size);
+    // The candidate an operation writes whole (it does not read it too: an
+    // insert reads the register it updates).
+    std::vector<std::optional<std::size_t>> defines(size);
+    std::vector<std::uint8_t> exits(size, 0U);
+    std::vector<RegisterId> reads;
+    std::optional<RegisterId> write;
+    for (std::uint32_t pc = 0U; pc < size; ++pc) {
+        auto& next = successors[pc];
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            if constexpr (std::is_same_v<T, Jump>) {
+                next.push_back(op.target);
+            } else if constexpr (std::is_same_v<T, Branch>) {
+                next.push_back(op.when_true);
+                next.push_back(op.when_false);
+            } else if constexpr (std::is_same_v<T, Call>) {
+                next.push_back(op.target);
+            } else if constexpr (std::is_same_v<T, Return>) {
+                next.insert(next.end(), return_targets.begin(), return_targets.end());
+            } else if constexpr (std::is_same_v<T, ReturnSubprogram>) {
+                exits[pc] = 1U;
+            } else if constexpr (std::is_same_v<T, Halt> || std::is_same_v<T, Stop>) {
+            } else {
+                next.push_back(pc + 1U);
+            }
+        }, operations[pc]);
+        std::erase_if(next, [&](const std::uint32_t target) { return target >= size; });
+        complete_operation_registers(operations[pc], reads, write);
+        if (write && std::ranges::find(reads, *write) == reads.end()) {
+            defines[pc] = bit_of(*write);
+        }
+    }
+    // Forward must-analysis: the candidates written on every path from the
+    // entry (operation 0) to the start of each operation.
+    constexpr auto all = ~std::uint64_t { 0 };
+    std::vector<std::uint64_t> in(static_cast<std::size_t>(size) * words, all);
+    std::vector<std::uint8_t> reached(size, 0U);
+    std::fill_n(in.begin(), words, 0U);
+    reached[0] = 1U;
+    std::vector<std::uint64_t> out(words);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::uint32_t pc = 0U; pc < size; ++pc) {
+            if (reached[pc] == 0U) {
+                continue;
+            }
+            std::copy_n(in.begin() + static_cast<std::ptrdiff_t>(pc * words), words, out.begin());
+            if (defines[pc]) {
+                out[*defines[pc] / 64U] |= std::uint64_t { 1 } << (*defines[pc] % 64U);
+            }
+            for (const auto next : successors[pc]) {
+                auto* target = in.data() + static_cast<std::size_t>(next) * words;
+                for (std::size_t word = 0U; word < words; ++word) {
+                    const auto merged = reached[next] != 0U ? target[word] & out[word] : out[word];
+                    if (merged != target[word] || reached[next] == 0U) {
+                        changed = changed || merged != target[word] || reached[next] == 0U;
+                        target[word] = merged;
+                    }
+                }
+                reached[next] = 1U;
+            }
+        }
+    }
+    std::vector<std::uint64_t> at_return(words, all);
+    bool returns = false;
+    for (std::uint32_t pc = 0U; pc < size; ++pc) {
+        if (exits[pc] != 0U && reached[pc] != 0U) {
+            returns = true;
+            for (std::size_t word = 0U; word < words; ++word) {
+                at_return[word] &= in[static_cast<std::size_t>(pc) * words + word];
+            }
+        }
+    }
+    std::vector<RegisterId> result;
+    if (!returns) {
+        return result;
+    }
+    for (std::size_t index = 0U; index < count; ++index) {
+        if ((at_return[index / 64U] >> (index % 64U) & 1U) != 0U) {
+            result.push_back(candidates[index]);
+        }
+    }
+    return result;
 }
 
 void Interpreter::Impl::StaticKernel::note_program_in_copies()

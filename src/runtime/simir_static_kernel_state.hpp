@@ -2047,6 +2047,10 @@ private:
     /// (CompiledBody::live_at_entry), those it only writes unread
     /// (ProgramSpecialization::unread, run_behavioral_code).
     void note_program_copy_reads(const Member& member, CompiledBody& body);
+    /// Of `candidates`, the registers every path from the member's entry
+    /// to its ReturnSubprogram writes whole (note_program_copy_reads).
+    [[nodiscard]] static std::vector<RegisterId> always_written_at_return(
+        const Member& member, std::vector<RegisterId> candidates);
     /// Each program's (SubprogramId) registers the packed in copies of its
     /// invocations write. A member of the program that is no program copy
     /// keeps no entry liveness: before its two-state code runs, these hold
