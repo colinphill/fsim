@@ -2318,18 +2318,30 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                                                                     : 0U),
             template_vhdl[index] != 0U,
             two_state
+                // (A VHDL body without 'U'-tracked registers, shadow_base 0,
+                // too: its two-state entry checks the value planes alone,
+                // registers_known and run_behavioral_code; item 2: small
+                // called functions had only full code.)
                 && ((template_vhdl[index] != 0U
-                        && templates_[index]->shadow_base != 0U
                         // Weak elements need the full code (nothing holds
                         // their masks in two-state code).
                         && templates_[index]->weak == 0U)
                     || (two_state_sv && template_vhdl[index] == 0U))
-                // A specialized program copy (R7 S7) resumes only at its
-                // start, each activation with its arguments in place
-                // (run_behavioral_code checks they are known).
+                // A specialized program copy (R7 S7), and a behavioral body
+                // that never suspends (its only resume entry is operation
+                // 0, compile_behavioral), starts each activation at its
+                // start with its arguments in place (run_behavioral_code
+                // checks they are known); a thread resumed after a
+                // suspension may hold X values the check does not see.
                 && (templates_[index]->resume_entries.empty()
-                    || template_copy[index] == 1U)
+                    || template_copy[index] == 1U
+                    || std::ranges::all_of(templates_[index]->resume_entries,
+                        [](const std::uint32_t entry) { return entry == 0U; }))
                 && !unknown_constant(*templates_[index])
+                // Queue and heap operations have no two-state form
+                // (emit_dyn).
+                && std::ranges::none_of(templates_[index]->code,
+                    [](const KInst& inst) { return inst.op == KOp::dyn; })
                 && (size < 64U || template_units[index] * run_size >= two_state_min_weight) });
     }
     continuations_.assign(templates.size(), { });
