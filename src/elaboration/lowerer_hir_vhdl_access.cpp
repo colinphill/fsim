@@ -3787,9 +3787,25 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
             ConditionalSelect { destination, test, when_true, when_false });
         return destination;
     };
-    // The bounds' distance plus one, in the range's direction.
-    const auto distance = binary(BinaryOperator::subtract_signed, integer(),
+    // The bounds' distance plus one, in the range's direction: for a named
+    // range whose direction only run time gives (`s'range` of a run-time
+    // STRING), the one read now (16.2.3; audit r19 P2b: taken ascending).
+    std::optional<RegisterId> runtime_ascending;
+    if (range.direction_from_bounds && !hir_vhdl_range_direction(range, hir_process_scope_)) {
+        const auto runtime = lower_hir_vhdl_shaped_range_ascending(range,
+            span != nullptr ? *span : hir_source_span(range.source));
+        if (runtime && *runtime) {
+            runtime_ascending = **runtime;
+        }
+    }
+    auto distance = binary(BinaryOperator::subtract_signed, integer(),
         descending ? *left : *right, descending ? *right : *left);
+    if (runtime_ascending) {
+        const auto down = binary(BinaryOperator::subtract_signed, integer(), *left, *right);
+        distance = select(*runtime_ascending,
+            descending ? binary(BinaryOperator::subtract_signed, integer(), *right, *left) : distance,
+            down);
+    }
     const auto counted = binary(BinaryOperator::add_signed, integer(),
         distance, load_integer(1, 64U, ValueDomain::Integer));
     const auto zero = load_integer(0, 64U, ValueDomain::Integer);
