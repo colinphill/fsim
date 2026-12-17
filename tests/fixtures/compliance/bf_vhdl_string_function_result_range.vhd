@@ -44,6 +44,22 @@ architecture sim of bf_vhdl_string_function_result_range is
     assert got = want report "got " & got & " want " & want severity failure;
   end procedure;
 
+  -- A subprogram nested in the one whose constant it reads sees the
+  -- constant's range (audit r22b R22b-1).
+  procedure outer(x : string; want_x : string) is
+    constant k : string := id(x);
+    variable v : string(k'range) := k;
+    procedure inner is
+    begin
+      check(b(k), want_x);
+      check(b(v), want_x);
+      assert v(k'right) = x(x'right) report "inner last" severity failure;
+    end procedure;
+  begin
+    check(b(k), want_x);
+    inner;
+  end procedure;
+
   procedure t(x : string; want_x, want_tail : string) is
     constant k1 : string := id(x);
     variable v1 : string(k1'range);
@@ -64,6 +80,8 @@ begin
       t(e, "3:5:true", "1:4:true");
     end loop;
     check(b(id(d)), "9:6:false");
+    outer(d, "9:6:false");
+    outer(e, "3:5:true");
     if go then
       report ka;
     end if;

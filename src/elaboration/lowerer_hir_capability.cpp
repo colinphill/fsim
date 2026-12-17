@@ -7201,9 +7201,36 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
             // initialized the constant (KF-1217-3); elsewhere (another
             // activation, a constant outside the body) they are not known
             // here (audit r22 R22-1).
+            // A subprogram nested in that activation reads them too: in line,
+            // its registers are the enclosing activation's (audit r22b
+            // R22b-1); a shared program's own lowering has none recorded.
+            const auto initialized_here = [&](const std::optional<std::size_t> activation) {
+                if (!activation) {
+                    // The process's: only subprograms declared in it see it.
+                    return true;
+                }
+                auto frame = active_hir_callable_;
+                for (std::size_t depth { }; frame && depth < hir_callable_frames_.size(); ++depth) {
+                    if (*frame == *activation) {
+                        return true;
+                    }
+                    if (*frame >= hir_callable_frames_.size()) {
+                        return false;
+                    }
+                    const auto parent
+                        = hir_callable_frames_[*frame].enclosing_callable_invocation_identity;
+                    const auto found_parent = parent
+                        ? hir_callable_frame_by_identity_.find(*parent)
+                        : hir_callable_frame_by_identity_.end();
+                    frame = found_parent != hir_callable_frame_by_identity_.end()
+                        ? std::optional<std::size_t> { found_parent->second }
+                        : std::nullopt;
+                }
+                return false;
+            };
             if (const auto found = hir_vhdl_string_constant_bounds_.find(formal.value());
                 found != hir_vhdl_string_constant_bounds_.end()
-                && found->second.activation == active_hir_callable_) {
+                && initialized_here(found->second.activation)) {
                 HirVhdlRuntimeStringBounds bounds;
                 bounds.constrained = true;
                 bounds.left_register = found->second.bounds.left;
