@@ -2465,6 +2465,7 @@ tests/fixtures/compliance/bf_vhdl_null_range_string_signal.vhd
 tests/fixtures/compliance/bf_vhdl_one_value_actual.vhd
 tests/fixtures/compliance/bf_vhdl_package_heap_invoker_only.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_caller_heap.vhd
+tests/fixtures/compliance/bf_vhdl_protected_method_invoker_only_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_reentry_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_private_line.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd

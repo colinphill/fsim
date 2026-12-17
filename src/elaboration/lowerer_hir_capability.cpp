@@ -4668,9 +4668,8 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             declaration.subtype->type_mark.target)) {
         return std::nullopt;
     }
-    // A predefined logical operation has the index range of its (left)
-    // operand (IEEE 1076-2008 9.2.2): the rule below applies to that
-    // operand (KF-1216-22).
+    // A predefined `not` has the index range of its operand (IEEE 1076-2008
+    // 9.2.2): the rule below applies to that operand (KF-1216-22).
     auto initializer = *declaration.initializer;
     for (std::size_t depth { }; depth < 8U; ++depth) {
         const auto operation = specialized_hir_unit_->find_expression(initializer);
@@ -4686,11 +4685,8 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
         const auto symbol = operation->vhdl->operator_symbol;
         const bool logical_not = operation->vhdl->kind == semantic::vhdl::ExpressionKind::unary
             && symbol == VhdlOp::not_ && operation->vhdl->operands.size() == 1U;
-        const bool logical_binary = operation->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-            && operation->vhdl->operands.size() == 2U
-            && (symbol == VhdlOp::and_ || symbol == VhdlOp::or_ || symbol == VhdlOp::nand
-                || symbol == VhdlOp::nor || symbol == VhdlOp::xor_ || symbol == VhdlOp::xnor);
-        if (!logical_not && !logical_binary) {
+        // (Binary logical operations and shifts: KF-1216-26.)
+        if (!logical_not) {
             break;
         }
         initializer = operation->vhdl->operands.front();

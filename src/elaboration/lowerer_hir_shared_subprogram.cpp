@@ -2769,9 +2769,21 @@ Lowerer::lower_hir_shared_subprogram(
             // type): the program would only copy the invoker's whole heap in
             // and out of every call. It stays in line, on the invoker's heap
             // itself, as before X3 (KF-1216-23: 100k calls took minutes).
-            if (const bool method = frame.vhdl_protected_receiver.has_value()
-                    || !frame.vhdl_protected_members.empty();
-                !method
+            // Not when a protected method invokes it, directly or through
+            // the subprograms being lowered: the method's object may hold a
+            // heap of the type, which only the program form keeps apart
+            // (X3; audit r20b H1).
+            const auto is_method = [](const HirCallableFrame& candidate) {
+                return candidate.vhdl_protected_receiver.has_value()
+                    || !candidate.vhdl_protected_members.empty();
+            };
+            const bool method_invoked = std::ranges::any_of(hir_callable_frames_,
+                [&](const HirCallableFrame& candidate) {
+                    return &candidate != &frame && is_method(candidate);
+                });
+            // (Only a process body's call: a program's invoker is not known
+            // here, a method's possibly; audit r20b m4.)
+            if (!is_method(frame) && !method_invoked && !hir_shared_child_
                 && !hir_activation_heap_refusal(frame, child,
                     std::unordered_set<std::uint32_t> { type }, false)) {
                 return refuse_content("side state access heap invoker's only");

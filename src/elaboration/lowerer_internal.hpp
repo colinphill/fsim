@@ -2508,6 +2508,11 @@ private:
         bool returned, bool record_result,
         const std::function<std::optional<HirVhdlFunctionResultShape>()>&
             compute) const;
+    // Whether `expression` (an indexed name, slice or field, walked down to
+    // its object) has a run-time index below a record field: 0 no; 1 yes;
+    // 2 with an array element of the dynamic element's record between them
+    // (`v(i).r(2).f`), which no path places (audit r20b T2-T4).
+    [[nodiscard]] int hir_vhdl_dynamic_below_member(semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<bool> hir_vhdl_range_direction(
         const semantic::vhdl::RangeConstraint& range,
         semantic::ScopeId process_scope) const;

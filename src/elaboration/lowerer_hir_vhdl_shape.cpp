@@ -1473,17 +1473,34 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
             }
         }
     } else if (predefined_array_operator) {
-        // The left operand's index range only (9.2.2: never the right
-        // operand's when the left's is not known here; audit r20 F2), from
-        // its shape or, for a literal, aggregate or concatenation, its value.
-        if (auto operand = hir_vhdl_shape(source.operands.front());
-            operand && operand->complete() && operand->ranges.size() == 1U) {
-            facts = std::move(operand);
-        } else if (const auto range = hir_expression_range(
-                       source.operands.front(), hir_process_scope_)) {
-            HirVhdlShape left;
-            left.ranges.push_back(*range);
-            facts = std::move(left);
+        // `not` and a shift have their (left) operand's index range (9.2.2,
+        // 9.2.4); a binary logical operation the left one's, or the array
+        // operand's when the left is a scalar (STD_LOGIC_1164's scalar-array
+        // forms). Only `not` takes its operand's value range when its shape
+        // is unknown (KF-1216-22); a binary operation whose left operand's
+        // shape is unknown keeps the first known one's (audit r20b A1-A3:
+        // the left-only rule broke the scalar-left forms; KF-1216-26).
+        if (source.kind == Kind::unary) {
+            if (auto operand = hir_vhdl_shape(source.operands.front());
+                operand && operand->complete() && operand->ranges.size() == 1U) {
+                facts = std::move(operand);
+            } else if (const auto range = hir_expression_range(
+                           source.operands.front(), hir_process_scope_)) {
+                HirVhdlShape left;
+                left.ranges.push_back(*range);
+                facts = std::move(left);
+            }
+        } else {
+            for (std::size_t index { };
+                index < (shifting ? 1U : source.operands.size());
+                ++index) {
+                if (auto operand = hir_vhdl_shape(source.operands[index]);
+                    operand && operand->complete()
+                    && operand->ranges.size() == 1U) {
+                    facts = std::move(operand);
+                    break;
+                }
+            }
         }
     } else if (concatenation && !result) {
         // The predefined "&" yields its array operands' type (9.2.5); the

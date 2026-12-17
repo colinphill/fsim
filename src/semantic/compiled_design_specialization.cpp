@@ -14217,16 +14217,10 @@ private:
                         context_descending = start->second;
                         return std::pair { start->first, right };
                     }
-                    // A predefined logical operation has its left operand's
-                    // index range (9.2.2; `not` its operand's): the rule
-                    // applies to that operand (KF-1216-22).
-                    if ((folded == Operation::logical_not
-                            || folded == Operation::logical_and
-                            || folded == Operation::logical_or
-                            || folded == Operation::logical_nand
-                            || folded == Operation::logical_nor
-                            || folded == Operation::logical_xor
-                            || folded == Operation::logical_xnor)
+                    // A predefined `not` has its operand's index range
+                    // (9.2.2): the rule applies to that operand (KF-1216-22;
+                    // binary logical operations and shifts: KF-1216-26).
+                    if (folded == Operation::logical_not
                         && node.builtin_operator == vhdl::BuiltinOperatorIdentity::none
                         && !node.resolved_declaration && !node.operands.empty()) {
                         return self(self, node.operands.front(), depth + 1U);

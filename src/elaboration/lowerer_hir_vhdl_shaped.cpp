@@ -7367,6 +7367,13 @@ std::optional<bool> Lowerer::lower_hir_vhdl_packed_dynamic_slice_assignment(
         refused("whole object prefix");
         return std::nullopt;
     }
+    // A part below a record field of a dynamically indexed element: its
+    // capture is placed at a static offset (audit r20b T2), refused.
+    if (hir_vhdl_dynamic_below_member(prefix) != 0 && part && part->vhdl != nullptr
+        && part->vhdl->kind != semantic::vhdl::ExpressionKind::call) {
+        refused("dynamic element below a field");
+        return false;
+    }
     const auto range = hir_expression_range(prefix, hir_process_scope_);
     const auto update = capture_hir_packed_update_target(prefix);
     if (!range || !update

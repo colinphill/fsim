@@ -14411,6 +14411,20 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         const auto target_is_selected
             = index || slice || vhdl_array_call.has_value();
+        // A selection whose chain has a run-time index below a record field
+        // (`v(i).f(2)(3)`, `v(i).r(2).f(3)`, `v(i).f(1)(lo downto 0)`): only
+        // the paths that place the dynamic element (the member path of a
+        // dynamic root, the chain walk below) may write it; any other one
+        // would place it at a static offset, in another element (audit r20b
+        // T2-T4), and is refused.
+        // (1: a run-time index below one record field; 2: below two or more,
+        // which no path places: refused.)
+        const int nested_dynamic_member = target_expression->vhdl != nullptr
+            ? hir_vhdl_dynamic_below_member(*target) : 0;
+        if (nested_dynamic_member > 1) {
+            return assignment_rejected(__LINE__);
+        }
+        bool nested_dynamic_placed = false;
         if (target_is_selected && !vhdl_array_call
             && (target_operands.size() != (index ? 2U : 3U)
                 || hir_target_declaration(target_operands.front())
@@ -14875,6 +14889,43 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 true,
             };
         }
+        // Whether the prefix of a dynamically indexed root is a static part
+        // of the object (a name, its static indices, slices and fields): its
+        // offset is then one constant (hir_vhdl_static_part_offset). A prefix
+        // with a run-time index of its own (`v(i).f(2)` below `v(i).f(2).g`)
+        // is not, and is refused rather than placed by that constant (audit
+        // r20b T3, T4).
+        const auto static_prefix = [&](const auto& self, const semantic::ExpressionId id,
+                                       const std::size_t depth) -> bool {
+            const auto node = specialized_hir_unit_->find_expression(id);
+            if (depth > 16U || !node || node->vhdl == nullptr) {
+                return false;
+            }
+            const auto& prefix = *node->vhdl;
+            switch (prefix.kind) {
+            case semantic::vhdl::ExpressionKind::name:
+                return true;
+            case semantic::vhdl::ExpressionKind::index:
+            case semantic::vhdl::ExpressionKind::slice:
+                return !prefix.operands.empty()
+                    && std::ranges::all_of(prefix.operands | std::views::drop(1),
+                        [&](const semantic::ExpressionId bound) {
+                            return hir_constant_integer(bound).has_value();
+                        })
+                    && self(self, prefix.operands.front(), depth + 1U);
+            case semantic::vhdl::ExpressionKind::call:
+                return prefix.marker == support::ExpressionMarker::vhdl_member
+                    && prefix.operands.size() == 1U
+                    && self(self, prefix.operands.front(), depth + 1U);
+            default:
+                return false;
+            }
+        };
+        if (vhdl_root_dynamic_index && vhdl_member && member_offset
+            && member_width
+            && !static_prefix(static_prefix, vhdl_root_expression->vhdl->operands[0], 0U)) {
+            return assignment_rejected(__LINE__);
+        }
         if (vhdl_root_dynamic_index && vhdl_member && member_offset
             && member_width) {
             const auto& root = *vhdl_root_expression->vhdl;
@@ -14986,6 +15037,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         : resize_register(*offset, 32U, true) });
                 offset = base;
             }
+            nested_dynamic_placed = true;
             dynamic_vhdl_selection = DynamicPartIndex {
                 *offset,
                 static_cast<std::int64_t>(binding->width - 1U),
@@ -15041,6 +15093,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && chain_root->vhdl->kind == semantic::vhdl::ExpressionKind::index
                 && chain_root->vhdl->operands.size() == 2U
                 && !hir_constant_selection(chain_member->root, hir_process_scope_)) {
+                if (!static_prefix(static_prefix, chain_root->vhdl->operands[0], 0U)) {
+                    return assignment_rejected(__LINE__);
+                }
                 const auto root_subtype = hir_vhdl_expression_subtype(chain_member->root);
                 const auto root_width = root_subtype && root_subtype->executable_width
                     ? std::optional { static_cast<std::size_t>(*root_subtype->executable_width) }
@@ -15130,6 +15185,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // (A static selection the generic path found counts from the
                 // member, not the object: superseded.)
                 constant_selection.reset();
+                nested_dynamic_placed = true;
             }
         }
         const auto dynamic_element_width
@@ -15819,6 +15875,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             if (!dynamic_vhdl_selection) {
                 return diagnostics_.size() != diagnostics_before;
             }
+        }
+        if (nested_dynamic_member != 0 && !nested_dynamic_placed) {
+            return assignment_rejected(__LINE__);
         }
         const auto dynamic_part_width = slice && !constant_selection
             ? hir_dynamic_part_width(*target, hir_process_scope_)
@@ -33050,6 +33109,45 @@ void Lowerer::lower_hir_vhdl_statement_failure(std::string message,
         check,
     });
     process_.operations.emplace_back(Halt { false });
+}
+
+int Lowerer::hir_vhdl_dynamic_below_member(const semantic::ExpressionId expression) const
+{
+    // Walking down from the target: a field seen, then an index (or
+    // slice) below it, then another field, before the run-time index: an
+    // element of an array inside the dynamic element's record (`v(i).r(2).f`)
+    // that no path places (2); fields only between the target's selections
+    // and the run-time index (`v(i).g.f(j)`) are the member path's (1).
+    bool member_seen = false;
+    bool indexed_after_member = false;
+    bool nested = false;
+    auto node = expression;
+    for (std::size_t depth { }; depth < 32U; ++depth) {
+        const auto view = specialized_hir_unit_->find_expression(node);
+        if (!view || view->vhdl == nullptr || view->vhdl->operands.empty()) {
+            return 0;
+        }
+        const auto& part = *view->vhdl;
+        if (part.kind == semantic::vhdl::ExpressionKind::call
+            && part.marker == support::ExpressionMarker::vhdl_member) {
+            nested = nested || indexed_after_member;
+            member_seen = true;
+        } else if (part.kind == semantic::vhdl::ExpressionKind::index
+            || part.kind == semantic::vhdl::ExpressionKind::slice) {
+            if (member_seen && part.kind == semantic::vhdl::ExpressionKind::index
+                && std::ranges::any_of(part.operands | std::views::drop(1),
+                    [&](const semantic::ExpressionId selector) {
+                        return !hir_constant_integer(selector).has_value();
+                    })) {
+                return nested ? 2 : 1;
+            }
+            indexed_after_member = indexed_after_member || member_seen;
+        } else {
+            return 0;
+        }
+        node = part.operands.front();
+    }
+    return 0;
 }
 
 } // namespace fsim::elaboration
