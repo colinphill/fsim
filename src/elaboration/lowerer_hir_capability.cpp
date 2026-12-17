@@ -4706,7 +4706,22 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             return source && source->vhdl != nullptr
                 && source->vhdl->form == semantic::vhdl::DeclarationForm::constant
                 && source->vhdl->initializer && source->vhdl->subtype
-                && source->vhdl->subtype->constraints.empty();
+                && source->vhdl->subtype->constraints.empty()
+                // (An array constant: a BIT constant has no index range,
+                // audit r20e F2.)
+                && [&] {
+                       const auto& subtype = *source->vhdl->subtype;
+                       if (subtype.type_mark.target.valid()) {
+                           const auto* base = semantic::vhdl_base_type_definition(
+                               *specialized_hir_unit_, subtype.type_mark.target);
+                           return base != nullptr
+                               && base->form == semantic::vhdl::TypeForm::array;
+                       }
+                       return source->vhdl->scope.valid()
+                           && hir_vhdl_standard_array_builtin_type(subtype,
+                                  source->vhdl->scope, hir_resolver())
+                               != semantic::vhdl::BuiltinTypeIdentity::none;
+                   }();
         }();
         if (!logical_not || !operand || operand->vhdl == nullptr
             || !(operand->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal

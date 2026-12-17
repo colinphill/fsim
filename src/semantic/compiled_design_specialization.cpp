@@ -14256,6 +14256,18 @@ private:
                                 [](const vhdl::RangeConstraint& constraint) {
                                     return constraint.kind == vhdl::RangeKind::array_index;
                                 })) {
+                            // A type mark that names a constrained subtype
+                            // gives the constant that subtype's range, not
+                            // its value's (5.3.2.2; audit r20e F1).
+                            const auto effective = CompiledDesignResolver { unit_ }
+                                .effective_vhdl_subtype(*other->vhdl->subtype, other->vhdl->scope);
+                            if (!effective
+                                || std::ranges::any_of(effective->constraints,
+                                    [](const vhdl::RangeConstraint& constraint) {
+                                        return constraint.kind == vhdl::RangeKind::array_index;
+                                    })) {
+                                return std::nullopt;
+                            }
                             return self(self, *other->vhdl->initializer, depth + 1U);
                         }
                     }
