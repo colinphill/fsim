@@ -14324,6 +14324,7 @@ Lowerer::lower_hir_class_callable_invocation(
     // class handle, IEEE 1800-2023 8.4, 8.11: REPLAN R4).
     const auto shared = hir_shared_subprogram(frame_index);
     hir_shared_argument_sources_.clear();
+    stage_hir_frame_actuals(frame_index, lowered_actuals);
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -26451,6 +26452,7 @@ Lowerer::lower_hir_function_call_value(
     // design's subprogram program (gate BF P1).
     const auto shared = hir_shared_subprogram(frame_index);
     hir_shared_argument_sources_.clear();
+    stage_hir_frame_actuals(frame_index, lowered_actuals);
     // Inout formals the shared invocation copies back itself.
     std::vector<std::size_t> direct_copy_outs;
     auto& frame = hir_callable_frames_[frame_index];
@@ -29475,6 +29477,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     // interface copy (hir_shared_frame_interface).
     const auto shared = hir_shared_subprogram(frame_index);
     hir_shared_argument_sources_.clear();
+    stage_hir_frame_actuals(frame_index, lowered_actuals);
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -29535,7 +29538,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                     frame.string_arguments[index], { } });
             }
         } else if (lowered_actuals[index]) {
-            if (shared && hir_shared_argument_source(frame.arguments[index], *lowered_actuals[index])) {
+            // An in formal only: a copied-out formal's caller copy-out reads
+            // the frame register (audit r23 F2).
+            if (shared && index < frame.directions.size()
+                && frame.directions[index] == frontend::PortDirection::Input
+                && hir_shared_argument_source(frame.arguments[index], *lowered_actuals[index])) {
                 hir_shared_argument_sources_.insert_or_assign(
                     frame.arguments[index], *lowered_actuals[index]);
             } else {
@@ -31604,6 +31611,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     // design's subprogram program (gate BF P1).
     const auto shared = hir_shared_subprogram(frame_index);
     hir_shared_argument_sources_.clear();
+    stage_hir_frame_actuals(frame_index, lowered_actuals);
     auto& frame = hir_callable_frames_[frame_index];
     if (!shared) {
         const auto push_site = static_cast<InstructionIndex>(

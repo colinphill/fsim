@@ -8825,9 +8825,15 @@ Interpreter::Impl::StaticKernel::resolve_element_write(const Pending& pending)
                 "invalid dynamic part-select container element write");
         }
     }
+    // (A Logic9 value goes to an array that keeps nine-valued elements
+    // with their masks, four planes: a reference step after a deopt in a
+    // body whose round trips of such an element were elided, audit r23 F3.)
     if ((type.element_kind != ContainerElementKind::Packed
             && type.element_kind != ContainerElementKind::Scalar)
-        || value.width() != type.element_width || value.is_logic9()
+        || value.width() != type.element_width
+        || (value.is_logic9()
+            && !(container.storage == StaticKernelContainerStorage::elements
+                && container.element_planes == 4U))
         || (type.two_state && has_unknown(value))) {
         fail(member, instruction, "container element write type mismatch");
     }

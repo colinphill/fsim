@@ -9804,6 +9804,13 @@ private:
     // 1: a 450,000-bit array was copied twice per call). Read and cleared by
     // emit_hir_shared_invocation.
     std::unordered_map<RegisterId, RegisterId> hir_shared_argument_sources_;
+    // A call's in actuals that are the called frame's own argument
+    // registers at another position (a recursive `f(b, a)` inside f): each
+    // copied to a temporary first, as the frame copies would overwrite it
+    // before it is read (IEEE 1076-2008 4.2.2.1, 14.6: every actual is
+    // evaluated before the call). Audit r23 P1.
+    void stage_hir_frame_actuals(std::size_t frame_index,
+        std::vector<std::optional<RegisterId>>& actuals);
     // Whether `actual` can stand for in-mode frame register `argument` of
     // a shared invocation (a wide register of its width and domain).
     [[nodiscard]] bool hir_shared_argument_source(RegisterId argument,

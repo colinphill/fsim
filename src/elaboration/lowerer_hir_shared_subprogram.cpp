@@ -1364,6 +1364,31 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     return key;
 }
 
+void Lowerer::stage_hir_frame_actuals(const std::size_t frame_index,
+    std::vector<std::optional<RegisterId>>& actuals)
+{
+    if (frame_index >= hir_callable_frames_.size()) {
+        return;
+    }
+    const auto arguments = hir_callable_frames_[frame_index].arguments;
+    const auto& directions = hir_callable_frames_[frame_index].directions;
+    for (std::size_t index { }; index < actuals.size(); ++index) {
+        if (!actuals[index] || index >= directions.size()
+            || directions[index] != frontend::PortDirection::Input) {
+            continue;
+        }
+        const auto found = std::ranges::find(arguments, *actuals[index]);
+        if (found == arguments.end()
+            || static_cast<std::size_t>(found - arguments.begin()) == index) {
+            continue;
+        }
+        const auto staged = allocate_register(
+            register_width(*actuals[index]), register_domain(*actuals[index]));
+        process_.operations.emplace_back(CopyRegister { staged, *actuals[index] });
+        actuals[index] = staged;
+    }
+}
+
 bool Lowerer::hir_shared_argument_source(
     const RegisterId argument, const RegisterId actual) const
 {

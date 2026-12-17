@@ -2359,6 +2359,7 @@ tests/fixtures/compliance/bf_r5_sv_interface_port_replay_20261208.sv
 tests/fixtures/compliance/bf_r5_vhdl_kernel_body_copies_20261208.vhd
 tests/fixtures/compliance/bf_sv_associative_front_erase.sv
 tests/fixtures/compliance/bf_sv_associative_middle_erase.sv
+tests/fixtures/compliance/bf_sv_string_function_inout_wide.sv
 tests/fixtures/compliance/bf_sv_wide_associative.sv
 tests/fixtures/compliance/bf_textio_read_object_part.vhd
 tests/fixtures/compliance/bf_uvvm_access_double_dereference_shaped.vhd
@@ -2470,6 +2471,7 @@ tests/fixtures/compliance/bf_vhdl_package_heap_invoker_only.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_caller_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_invoker_only_heap.vhd
 tests/fixtures/compliance/bf_vhdl_protected_method_reentry_heap.vhd
+tests/fixtures/compliance/bf_vhdl_protected_narrow_nine_valued.vhd
 tests/fixtures/compliance/bf_vhdl_protected_nine_valued_elements.vhd
 tests/fixtures/compliance/bf_vhdl_protected_private_line.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
@@ -2479,6 +2481,7 @@ tests/fixtures/compliance/bf_vhdl_read_string_element_length.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
 tests/fixtures/compliance/bf_vhdl_record_nine_valued_default.vhd
 tests/fixtures/compliance/bf_vhdl_recursive_signal_param_wait.vhd
+tests/fixtures/compliance/bf_vhdl_recursive_swap_wide_in.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd
 tests/fixtures/compliance/bf_vhdl_shared_string_variable_report.vhd
 tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd
@@ -2488,6 +2491,7 @@ tests/fixtures/compliance/bf_vhdl_string_constant_copy_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_constant_initializer_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_range_local.vhd
+tests/fixtures/compliance/bf_vhdl_string_function_inout_wide.vhd
 tests/fixtures/compliance/bf_vhdl_string_function_result_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_string_slice_out_actual.vhd

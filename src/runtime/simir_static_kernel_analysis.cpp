@@ -686,9 +686,13 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
                 source = inst.sub == 0U;
                 break;
             // An element of a nine-valued array with its masks.
+            // (And a part of a four-plane element read in place, as the
+            // dynamic_part_select it replaces: audit r23 F1.)
             case KOp::mem_read:
-                source = inst.sub == 0U
-                    && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U;
+                source = (inst.sub == 0U
+                             && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U)
+                    || (inst.sub == 2U
+                        && (inst.imm_b & static_kernel_detail::mem_part_four_planes) != 0U);
                 break;
             case KOp::load_host:
                 source = inst.sub == 1U;

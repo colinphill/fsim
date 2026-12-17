@@ -26784,8 +26784,11 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
             left = literals[static_cast<std::size_t>(*chain_left->left)];
         }
         // An element of a composite (a record's vector field) has no caller
-        // to give it 'U': STD_ULOGIC'LEFT (KF-1216-13, KF-1217-5).
-        if (!left && depth > 0U) {
+        // to give it 'U': STD_ULOGIC'LEFT (KF-1216-13, KF-1217-5). Not with
+        // a range whose left bound is not known here (`range lo to '1'`,
+        // lo a constant): its default is that bound, so none is given
+        // (audit r23 F6).
+        if (!left && depth > 0U && chain_left == nullptr) {
             left = 'U';
         }
         if (!scalar || !left || literals.find(*left) == std::string_view::npos) {
