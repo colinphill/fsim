@@ -6626,14 +6626,20 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
         // The objects a program binds and then runs an operation on that
         // the wide associative layout does not (as the process scan above
-        // checks for processes). Default on since audit r19 F2 (a method
-        // passing its object's heap to a program that allocates in it: a
-        // reference-format heap register made each call copy the heap);
-        // FSIM_STATIC_KERNEL_PROGRAM_HEAPS=0 keeps such heaps shared
-        // reference values (the programs route's switch did before).
+        // checks for processes). FSIM_STATIC_KERNEL_PROGRAM_HEAPS=1 (or the
+        // programs route, FSIM_VHDL_ARCHITECTURE_PROGRAMS) owns such heaps
+        // as kernel dynamic storage: a method passing its object's heap to a
+        // program that allocates in it then trades headers instead of
+        // copying the heap at each call (audit r19 F2). Off by default:
+        // measured 12-16, UVVM uart's second run 1.95 -> 3.3 s (a slot-bound
+        // program's per-activation writes convert the object whole).
         static const bool architecture_programs = [] {
-            const char* text = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_HEAPS");
-            return text == nullptr || std::string_view { text } != "0";
+            const char* heaps = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_HEAPS");
+            if (heaps != nullptr) {
+                return std::string_view { heaps } != "0";
+            }
+            const char* text = std::getenv("FSIM_VHDL_ARCHITECTURE_PROGRAMS");
+            return text != nullptr && std::string_view { text } != "0";
         }();
         std::vector<std::uint8_t> program_wide_refused(object_count, 0U);
         for (std::size_t id = 0U; architecture_programs && id < subprograms_.size(); ++id) {
