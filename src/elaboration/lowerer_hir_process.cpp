@@ -1941,73 +1941,122 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
         || !declaration->vhdl->initializer) {
         return;
     }
-    // A copy of a shaped STRING object (a shaped formal holding a function
-    // result, 4.2.2.2) has its index range (6.4.2.2): its container's left
-    // bound and direction, read once here (audit r25 O2: taken as 1 to N).
-    // So do its slice by its own range, `s(s'range)` (8.5), and its
-    // qualified expression (9.3.5) (audit r26 F2).
-    const auto copied_name = [&]() -> std::optional<semantic::ExpressionId> {
-        const auto initial = specialized_hir_unit_->find_expression(
-            *declaration->vhdl->initializer);
-        if (!initial || initial->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        const auto& node = *initial->vhdl;
-        if (node.kind == semantic::vhdl::ExpressionKind::name) {
-            return *declaration->vhdl->initializer;
-        }
-        if (node.kind == semantic::vhdl::ExpressionKind::call && node.operands.size() == 1U
-            && node.marker == support::ExpressionMarker::vhdl_qualified) {
-            const auto operand = specialized_hir_unit_->find_expression(node.operands.front());
-            if (operand && operand->vhdl != nullptr
-                && operand->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
-                return node.operands.front();
-            }
-            return std::nullopt;
-        }
-        if (node.kind != semantic::vhdl::ExpressionKind::index || node.operands.size() != 2U) {
-            return std::nullopt;
-        }
-        const auto base = specialized_hir_unit_->find_expression(node.operands[0]);
-        const auto range = specialized_hir_unit_->find_expression(node.operands[1]);
-        const auto base_declaration = hir_referenced_declaration(node.operands[0]);
-        if (base && base->vhdl != nullptr
-            && base->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && range && range->vhdl != nullptr
-            && range->vhdl->kind == semantic::vhdl::ExpressionKind::call
-            && range->vhdl->operands.size() == 1U && range->vhdl->predefined_attribute
-            && *range->vhdl->predefined_attribute
-                == semantic::vhdl::PredefinedAttribute::range
-            && base_declaration
-            && hir_referenced_declaration(range->vhdl->operands.front()) == base_declaration) {
-            return node.operands[0];
-        }
-        return std::nullopt;
+    // A constant of the unconstrained STRING subtype has its initial
+    // value's index range (6.4.2.2), recorded here when only run time gives
+    // it: a copy of a shaped STRING object (a shaped formal holding a
+    // function result, 4.2.2.2) its container's left bound and direction
+    // (audit r25 O2); a slice (8.5) the range it writes or its range
+    // attribute denotes (audit r27 S1); through a qualified expression or a
+    // conversion to STRING (9.3.5, 9.3.6), its operand's (audit r26 F2).
+    const auto unconstrained_string = declaration->vhdl->subtype && [&] {
+        const auto subtype = hir_effective_vhdl_subtype(*declaration->vhdl->subtype);
+        return subtype && subtype->unconstrained && hir_vhdl_predefined_string_type(*subtype)
+            && std::ranges::none_of(subtype->constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                });
     }();
-    if (const auto initial = copied_name
-            ? specialized_hir_unit_->find_expression(*copied_name)
-            : std::nullopt;
-        initial && initial->vhdl != nullptr
-        && declaration->vhdl->subtype
-        && [&] {
-               const auto subtype = hir_effective_vhdl_subtype(*declaration->vhdl->subtype);
-               return subtype && subtype->unconstrained
-                   && hir_vhdl_predefined_string_type(*subtype)
-                   && std::ranges::none_of(subtype->constraints,
-                       [](const semantic::vhdl::RangeConstraint& constraint) {
-                           return constraint.kind == semantic::vhdl::RangeKind::array_index;
-                       });
-           }()) {
-        if (const auto* const local = hir_vhdl_shaped_prefix(*copied_name)) {
-            if (const auto base = lower_hir_vhdl_shaped_string_base(
-                    *local, hir_source_span(initial->vhdl->source));
-                base && base->descending_register) {
-                hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
-                    HirVhdlStringConstantBounds { active_hir_callable_,
-                        HirVhdlStringFormalBounds { base->left, *base->descending_register,
-                            std::nullopt } });
+    if (unconstrained_string) {
+        auto value = *declaration->vhdl->initializer;
+        for (std::size_t depth { }; depth < 16U; ++depth) {
+            const auto node = specialized_hir_unit_->find_expression(value);
+            // A name sliced by its own range, `s(s'RANGE)` (8.5), is that
+            // name's range.
+            if (node && node->vhdl != nullptr
+                && node->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                && node->vhdl->operands.size() == 2U) {
+                const auto base_name = specialized_hir_unit_->find_expression(
+                    node->vhdl->operands[0]);
+                const auto selector = specialized_hir_unit_->find_expression(
+                    node->vhdl->operands[1]);
+                const auto base_declaration = hir_referenced_declaration(node->vhdl->operands[0]);
+                if (base_name && base_name->vhdl != nullptr
+                    && base_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    && selector && selector->vhdl != nullptr
+                    && selector->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                    && selector->vhdl->operands.size() == 1U
+                    && selector->vhdl->predefined_attribute
+                    && *selector->vhdl->predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::range
+                    && base_declaration
+                    && hir_referenced_declaration(selector->vhdl->operands.front())
+                        == base_declaration) {
+                    value = node->vhdl->operands[0];
+                    continue;
+                }
             }
-            return;
+            if (!node || node->vhdl == nullptr
+                || node->vhdl->kind != semantic::vhdl::ExpressionKind::call
+                || node->vhdl->operands.size() != 1U
+                || !(node->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+                    || hir_vhdl_string_identity_conversion(*node->vhdl, value))) {
+                break;
+            }
+            // (A qualified expression's constrained type mark gives its
+            // own range.)
+            if (node->vhdl->marker == support::ExpressionMarker::vhdl_qualified) {
+                const auto marked = hir_vhdl_expression_subtype(value);
+                const auto effective = marked ? hir_effective_vhdl_subtype(*marked) : std::nullopt;
+                if (!effective
+                    || std::ranges::any_of(effective->constraints,
+                        [](const semantic::vhdl::RangeConstraint& constraint) {
+                            return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                        })) {
+                    break;
+                }
+            }
+            value = node->vhdl->operands.front();
+        }
+        const auto node = specialized_hir_unit_->find_expression(value);
+        const auto record = [&](const HirVhdlStringIndexBase& base) {
+            const auto descending = base.descending_register
+                ? *base.descending_register
+                : load_integer(base.descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2);
+            hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
+                HirVhdlStringConstantBounds { active_hir_callable_,
+                    HirVhdlStringFormalBounds { base.left, descending, std::nullopt } });
+        };
+        if (node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+            if (const auto* const local = hir_vhdl_shaped_prefix(value)) {
+                if (const auto base = lower_hir_vhdl_shaped_string_base(
+                        *local, hir_source_span(node->vhdl->source))) {
+                    record(*base);
+                }
+                return;
+            }
+        }
+        const auto runtime_slice = node && node->vhdl != nullptr
+            && ((node->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                    && node->vhdl->operands.size() == 3U
+                    && node->vhdl->range_direction
+                        != semantic::vhdl::WrittenRangeDirection::none)
+                || (node->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                    && node->vhdl->operands.size() == 2U
+                    && [&] {
+                           const auto selector = specialized_hir_unit_->find_expression(
+                               node->vhdl->operands[1]);
+                           return selector && selector->vhdl != nullptr
+                               && selector->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                               && selector->vhdl->predefined_attribute
+                               && (*selector->vhdl->predefined_attribute
+                                       == semantic::vhdl::PredefinedAttribute::range
+                                   || *selector->vhdl->predefined_attribute
+                                       == semantic::vhdl::PredefinedAttribute::reverse_range);
+                       }()))
+            && !hir_expression_range(value, hir_process_scope_);
+        // (A name reached through a qualified expression, a conversion or a
+        // slice by its own range: the lookup of the constant's bounds sees
+        // only the initializer.)
+        const auto peeled_runtime_name = value != *declaration->vhdl->initializer
+            && node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && !hir_expression_range(value, hir_process_scope_);
+        if (runtime_slice || peeled_runtime_name) {
+            if (const auto base = lower_hir_vhdl_string_actual_base(value)) {
+                record(*base);
+                return;
+            }
         }
     }
     if (hir_vhdl_string_value_bounds_.empty()) {

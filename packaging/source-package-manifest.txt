@@ -2497,6 +2497,7 @@ tests/fixtures/compliance/bf_vhdl_string_constant_copy_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_constant_initializer_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_range_local.vhd
+tests/fixtures/compliance/bf_vhdl_string_formal_slice_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_string_function_inout_wide.vhd
 tests/fixtures/compliance/bf_vhdl_string_function_result_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
