@@ -14115,18 +14115,34 @@ private:
                 && declaration->vhdl->form == vhdl::DeclarationForm::constant
                 && declaration->vhdl->initializer) {
                 // A string literal or a positional aggregate whose context
-                // is the unconstrained array type (9.3.2, 9.3.3.3): the left
-                // bound and direction of the index subtype of the type, as
-                // many elements as the value has. (First: a packed value of
-                // such a literal carries the bounds of its bit layout, the
-                // leftmost element highest, not the literal's.)
+                // is the unconstrained array type (9.3.2, 9.3.3.3), or a
+                // predefined concatenation (9.2.5, as evaluate_vhdl_concatenation
+                // bounds an array value: audit r19 F3): the left bound and
+                // direction of the index subtype of the type, as many
+                // elements as the value has. (First: a packed value of such
+                // a value carries the bounds of its bit layout, the leftmost
+                // element highest, not the value's.)
                 std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
                 const auto written = unit_.find_expression(*declaration->vhdl->initializer);
                 if (written && written->vhdl != nullptr
                     && (written->vhdl->kind == vhdl::ExpressionKind::string_literal
                         || (written->vhdl->kind == vhdl::ExpressionKind::aggregate
-                            && vhdl::positional_aggregate(*written->vhdl)))) {
-                    const auto length = vhdl_value_shape_length(*declaration->vhdl->initializer, 0U);
+                            && vhdl::positional_aggregate(*written->vhdl))
+                        || written->vhdl->kind == vhdl::ExpressionKind::concatenation
+                        || (written->vhdl->kind == vhdl::ExpressionKind::binary
+                            && vhdl_folded_operation(*written->vhdl).operation
+                                == vhdl::PredefinedOperation::concatenate))) {
+                    auto length = vhdl_value_shape_length(*declaration->vhdl->initializer, 0U);
+                    if (!length) {
+                        // (A concatenation's shape: its value's length.)
+                        if (const auto whole = evaluate_vhdl_value(*declaration->vhdl->initializer)) {
+                            if (whole->kind == VhdlConstantValue::Kind::packed) {
+                                length = static_cast<std::int64_t>(whole->packed.bits.size());
+                            } else if (whole->kind == VhdlConstantValue::Kind::array) {
+                                length = static_cast<std::int64_t>(whole->elements.size());
+                            }
+                        }
+                    }
                     const auto start = index_subtype_start(subtype, definition);
                     if (length && *length > 0 && start) {
                         const auto right = start->second ? start->first - (*length - 1)

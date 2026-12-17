@@ -5067,6 +5067,7 @@ void Interpreter::Impl::StaticKernel::reset_program_sites()
     program_site_rows_.assign(members_.size(), nullptr);
     program_site_copies_.clear();
     program_site_string_pairs_.clear();
+    object_swap_sites_.clear();
     program_site_table_.rows = program_site_rows_.data();
     program_site_table_.members = static_cast<std::uint32_t>(program_site_rows_.size());
 }
@@ -5165,15 +5166,32 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     static const bool keep_call_helpers
         = std::getenv("FSIM_STATIC_KERNEL_KEEP_CALL_HELPERS") != nullptr;
     std::vector<std::uint32_t> swaps;
-    const auto swappable = [&](const Member& side, const ContainerRegisterId id) {
+    // The caller's register may alias a kernel dynamic object no observer
+    // follows (a protected method passing its object's heap to a program
+    // that allocates in it, SubprogramRecord::caller_heaps): the object's
+    // header trades places with the callee's for the call and comes back
+    // with its changes, as the helper's copy in and out would (audit r19
+    // F2: that copy made each call cost the heap's size).
+    bool object_swap = false;
+    const auto swappable = [&](const Member& side, const ContainerRegisterId id,
+                               const bool object_allowed) {
         if (id >= side.container_registers.size() || side.generic_container(id)) {
             return no_container;
         }
         const auto held = side.container_registers[id];
-        return held < containers_.size()
-                && containers_[held].storage == StaticKernelContainerStorage::dynamic
-                && containers_[held].object == no_container_object
-            ? held : no_container;
+        if (held >= containers_.size()
+            || containers_[held].storage != StaticKernelContainerStorage::dynamic) {
+            return no_container;
+        }
+        if (containers_[held].object == no_container_object) {
+            return held;
+        }
+        if (!object_allowed || verify_objects_ != nullptr
+            || (held < observed_containers_.size() && observed_containers_[held] != 0U)) {
+            return no_container;
+        }
+        object_swap = true;
+        return held;
     };
     const bool containers_swap = [&] {
         if (lean.containers_in.empty() && lean.containers_out.empty()) {
@@ -5191,8 +5209,8 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
             }
             taken[back] = 1U;
             const auto [from, to] = lean.containers_in[index];
-            const auto mine = swappable(caller, from);
-            const auto theirs = swappable(callee, to);
+            const auto mine = swappable(caller, from, true);
+            const auto theirs = swappable(callee, to, false);
             if (mine == no_container || theirs == no_container || mine == theirs
                 || containers_[mine].type != containers_[theirs].type) {
                 return false;
@@ -5228,8 +5246,31 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
                     + std::to_string(held.count) + "x" + std::to_string(held.type.element_width)
                     + (held.type.associative ? "a" : "") + (held.type.fixed ? "f" : "");
             };
+            // The caller's side: g a generic (reference-format) register,
+            // else its storage, o an object it aliases, w that object
+            // followed by an observer.
+            const auto mine = [&](const ContainerRegisterId id) {
+                if (id >= caller.container_registers.size()) {
+                    return std::string { "?" };
+                }
+                if (caller.generic_container(id)) {
+                    return std::string { "g" };
+                }
+                const auto held = caller.container_registers[id];
+                if (held >= containers_.size()) {
+                    return std::string { "?" };
+                }
+                return std::to_string(static_cast<int>(containers_[held].storage))
+                    + (containers_[held].object != no_container_object ? "o" : "")
+                    + (held < observed_containers_.size() && observed_containers_[held] != 0U
+                            ? "w" : "");
+            };
             for (const auto& [from, to] : lean.containers_in) {
-                text += " in=" + shape(to);
+                text += " in=" + shape(to) + "<" + mine(from);
+            }
+            if (lean.containers_back.size() != lean.containers_in.size()
+                || lean.containers_out.size() != lean.containers_in.size()) {
+                text += " unpaired";
             }
             for (const auto& [from, to] : lean.containers_out) {
                 text += " out=" + shape(from);
@@ -5370,6 +5411,9 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     program_site_copies_.push_back(std::move(checks));
     site.checks = program_site_copies_.back().data();
     site.swap_count = static_cast<std::uint32_t>(swaps.size() / 2U);
+    if (object_swap && site.swap_count != 0U) {
+        object_swap_sites_.push_back(&site);
+    }
     program_site_copies_.push_back(std::move(swaps));
     site.swaps = program_site_copies_.back().data();
     // String actuals and results, copied by generated code (as

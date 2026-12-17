@@ -2451,6 +2451,7 @@ tests/fixtures/compliance/bf_uvvm_unit_name_other_compile.vhd
 tests/fixtures/compliance/bf_uvvm_unit_name_other_compile_pkg.vhd.in
 tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
+tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
@@ -5209,6 +5210,14 @@ tests/fixtures/vhdl/bit_vector_homograph/bit_vector_homograph.expected
 tests/fixtures/vhdl/bit_vector_homograph/bit_vector_homograph.expected.license
 tests/fixtures/vhdl/bit_vector_homograph/bit_vector_homograph.vhd
 tests/fixtures/vhdl/bit_vector_homograph/run_bit_vector_homograph.cmake
+tests/fixtures/vhdl/body_cache_heaps/q0.vhd
+tests/fixtures/vhdl/body_cache_heaps/q1.vhd
+tests/fixtures/vhdl/body_cache_heaps/q2.vhd
+tests/fixtures/vhdl/body_cache_heaps/q3.vhd
+tests/fixtures/vhdl/body_cache_heaps/run_body_cache_heaps.cmake
+tests/fixtures/vhdl/body_cache_heaps/tq1.vhd
+tests/fixtures/vhdl/body_cache_heaps/tq3.vhd
+tests/fixtures/vhdl/body_cache_heaps/tq4.vhd
 tests/fixtures/vhdl/boolean_loop_parameter/boolean_loop_parameter.expected
 tests/fixtures/vhdl/boolean_loop_parameter/boolean_loop_parameter.expected.license
 tests/fixtures/vhdl/boolean_loop_parameter/boolean_loop_parameter.vhd
@@ -5228,6 +5237,8 @@ tests/fixtures/vhdl/generic_type_operators/generic_type_operators.expected
 tests/fixtures/vhdl/generic_type_operators/generic_type_operators.expected.license
 tests/fixtures/vhdl/generic_type_operators/generic_type_operators.vhd
 tests/fixtures/vhdl/generic_type_operators/run_generic_type_operators.cmake
+tests/fixtures/vhdl/heap_swap/heap_swap.vhd
+tests/fixtures/vhdl/heap_swap/run_heap_swap.cmake
 tests/fixtures/vhdl/inline_ops/assertion_action_control.expected
 tests/fixtures/vhdl/inline_ops/assertion_action_control.expected.license
 tests/fixtures/vhdl/inline_ops/assertion_action_control.sv

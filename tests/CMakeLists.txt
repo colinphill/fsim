@@ -10716,6 +10716,32 @@ set_tests_properties(fsim.application.vhdl-behavioral-process PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
   TIMEOUT 600)
 
+# A protected method's heap passed to an allocating program trades headers
+# instead of being copied at each call (audit r19 F2).
+add_test(
+  NAME fsim.application.vhdl-heap-swap
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/heap_swap/run_heap_swap.cmake"
+)
+set_tests_properties(fsim.application.vhdl-heap-swap PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
+# The lowered-body cache relocates a program's invoker-heap type ids when
+# the design's type table changes between elaborations (audit r19 F1).
+add_test(
+  NAME fsim.application.vhdl-body-cache-heaps
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/body_cache_heaps/run_body_cache_heaps.cmake"
+)
+set_tests_properties(fsim.application.vhdl-body-cache-heaps PROPERTIES
+  LABELS "application;vhdl;cache;positive"
+  TIMEOUT 600)
+
 # A VHDL process's first activation goes on in its native code at a loop
 # header once that code is compiled (loop entry): the run's lines, the
 # hand-over count, the switch that turns it off, and the verified replay.

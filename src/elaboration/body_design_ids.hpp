@@ -145,6 +145,11 @@ namespace detail {
             } else if constexpr (std::is_same_v<V,
                                      ElaboratedDesign::CachedProtectedSlotSource>) {
                 id(DesignIdKind::container, value.representative);
+                // A heap slot's access type: a HIR type index of this design
+                // (audit r19 F1: relocated as the other type ids are).
+                if (value.heap_type) {
+                    id(DesignIdKind::hir_nominal_type, *value.heap_type);
+                }
             } else if constexpr (std::is_same_v<V, runtime::simir::MonitorValue>) {
                 // Its signal is an operand only for a signal value.
                 if (value.kind == runtime::simir::MonitorValueKind::signal) {
@@ -375,6 +380,11 @@ template <typename Visit>
     }
     walk(slot_drivers);
     walk(container_slots);
+    // The access types whose heap each invocation passes (HIR type indexes,
+    // emit_hir_shared_invocation): relocated like any type id (audit r19 F1).
+    for (auto& type : caller_heaps) {
+        walk.id(DesignIdKind::hir_nominal_type, type);
+    }
     return walk.ok;
 }
 

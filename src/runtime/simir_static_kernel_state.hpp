@@ -6571,6 +6571,12 @@ private:
     /// copy and the container change hook (publish_dynamic_object).
     std::vector<std::uint8_t> observed_containers_;
     bool dynamic_observed_ { };
+    /// Program call sites whose swaps trade a caller's register aliasing a
+    /// kernel dynamic object (a protected object's heap) with the callee's
+    /// header: generated code does not publish the object at the swap back,
+    /// so an object an observer starts to follow sends them to the helper
+    /// (watch_dynamic_object). Pointers into program_site_table_'s rows.
+    std::vector<StaticKernelProgramSite*> object_swap_sites_;
 public:
     /// A host observer follows design container `object` (a VPI memory's
     /// words or a value-change watch): when the kernel holds it as a

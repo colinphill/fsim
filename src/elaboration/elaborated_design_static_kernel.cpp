@@ -6624,12 +6624,16 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 }
             }
         }
-        // (Programs route) the objects a program binds and then runs an
-        // operation on that the wide associative layout does not (as the
-        // process scan above checks for processes).
+        // The objects a program binds and then runs an operation on that
+        // the wide associative layout does not (as the process scan above
+        // checks for processes). Default on since audit r19 F2 (a method
+        // passing its object's heap to a program that allocates in it: a
+        // reference-format heap register made each call copy the heap);
+        // FSIM_STATIC_KERNEL_PROGRAM_HEAPS=0 keeps such heaps shared
+        // reference values (the programs route's switch did before).
         static const bool architecture_programs = [] {
-            const char* text = std::getenv("FSIM_VHDL_ARCHITECTURE_PROGRAMS");
-            return text != nullptr && std::string_view { text } != "0";
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_HEAPS");
+            return text == nullptr || std::string_view { text } != "0";
         }();
         std::vector<std::uint8_t> program_wide_refused(object_count, 0U);
         for (std::size_t id = 0U; architecture_programs && id < subprograms_.size(); ++id) {
@@ -6795,8 +6799,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 program_reached[object] = 1U;
                 continue;
             }
-            // FSIM_VHDL_ARCHITECTURE_PROGRAMS (the programs route, owner D1
-            // 12-16): a heap or other dynamic object of a type the kernel
+            // (FSIM_STATIC_KERNEL_PROGRAM_HEAPS, default on; first for the
+            // programs route, owner D1 12-16): a heap or other dynamic object of a type the kernel
             // holds natively, reached only by kernel members' programs (a
             // protected type's access heap named by its method programs),
             // is the kernel's dynamic storage, which those programs' bound

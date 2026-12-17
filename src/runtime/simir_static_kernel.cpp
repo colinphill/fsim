@@ -13336,6 +13336,11 @@ void Interpreter::Impl::StaticKernel::watch_dynamic_object(const ContainerObject
         return;
     }
     dynamic_observed_ = true;
+    // Sites trading an object's header publish nothing at the swap back:
+    // the helper runs them from now on (it writes the object back).
+    for (auto* const site : std::exchange(object_swap_sites_, { })) {
+        site->state = 2U;
+    }
     // The host copy starts from the kernel's value.
     publish_dynamic_object(container);
     // The object's writers report each write from their next run on.
