@@ -6495,6 +6495,9 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // holds as element storage though no process names them (H4, owner
     // 12-15).
     std::vector<std::uint8_t> program_reached(object_count, 0U);
+    // Program heaps (FSIM_STATIC_KERNEL_PROGRAM_HEAPS) the kernel holds as
+    // dynamic storage (StaticKernelContainerSpec::program_heap).
+    std::vector<std::uint8_t> program_heap(object_count, 0U);
     if (!host_all && !observe_all && !publish_all && !access.debug) {
         // Named by a host process or by a program a host process reaches.
         std::vector<std::uint8_t> named(object_count, 0U);
@@ -6626,20 +6629,17 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
         // The objects a program binds and then runs an operation on that
         // the wide associative layout does not (as the process scan above
-        // checks for processes). FSIM_STATIC_KERNEL_PROGRAM_HEAPS=1 (or the
-        // programs route, FSIM_VHDL_ARCHITECTURE_PROGRAMS) owns such heaps
-        // as kernel dynamic storage: a method passing its object's heap to a
+        // checks for processes). FSIM_STATIC_KERNEL_PROGRAM_HEAPS owns such
+        // heaps as kernel dynamic storage: a method passing its object's heap to a
         // program that allocates in it then trades headers instead of
-        // copying the heap at each call (audit r19 F2). Off by default:
-        // measured 12-16, UVVM uart's second run 1.95 -> 3.3 s (a slot-bound
-        // program's per-activation writes convert the object whole).
+        // copying the heap at each call (audit r19 F2). On by default (owner
+        // Q-R19-1, 12-17); =0 turns it off. A heap a program binds per
+        // activation stays a shared value (the kernel's
+        // share_slot_bound_program_heaps): UVVM uart's second run was 1.81
+        // -> 3.14 s when such heaps were kernel storage too.
         static const bool architecture_programs = [] {
             const char* heaps = std::getenv("FSIM_STATIC_KERNEL_PROGRAM_HEAPS");
-            if (heaps != nullptr) {
-                return std::string_view { heaps } != "0";
-            }
-            const char* text = std::getenv("FSIM_VHDL_ARCHITECTURE_PROGRAMS");
-            return text != nullptr && std::string_view { text } != "0";
+            return heaps == nullptr || std::string_view { heaps } != "0";
         }();
         std::vector<std::uint8_t> program_wide_refused(object_count, 0U);
         for (std::size_t id = 0U; architecture_programs && id < subprograms_.size(); ++id) {
@@ -6816,6 +6816,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 && program_wide_refused[object] == 0U) {
                 owned_container[object] = 1U;
                 program_reached[object] = 1U;
+                program_heap[object] = 1U;
                 if (plan_profile) {
                     std::cerr << "fsim-kernel-plan: container object=" << value.name
                               << " program_dynamic\n";
@@ -6847,6 +6848,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             container.element_signals = std::move(element_signals[object]);
         } else if (kernel_dynamic(static_cast<ContainerObjectId>(object))) {
             container.storage = StaticKernelContainerStorage::dynamic;
+            container.program_heap = program_heap[object] != 0U;
         }
         if (accessors[object].empty() && program_reached[object] == 0U
             && container.storage == StaticKernelContainerStorage::elements && plan_profile) {
@@ -7233,7 +7235,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
 namespace detail {
 namespace {
 
-constexpr std::string_view plan_magic { "fsim-static-kernel-plan-v10" };
+constexpr std::string_view plan_magic { "fsim-static-kernel-plan-v11" };
 
 class PlanWriter {
 public:
@@ -7350,7 +7352,8 @@ std::string static_kernel_plan_identity()
              "FSIM_STATIC_KERNEL_VHDL_BEHAVIORAL",
              "FSIM_STATIC_KERNEL_HOSTED_POSTPONED",
              "FSIM_STATIC_KERNEL_DEAD_LOGIC",
-             "FSIM_STATIC_KERNEL_DELTA_COLLAPSE" }) {
+             "FSIM_STATIC_KERNEL_DELTA_COLLAPSE",
+             "FSIM_STATIC_KERNEL_PROGRAM_HEAPS" }) {
         const char* value = std::getenv(name);
         identity += ";";
         identity += name;
@@ -7406,6 +7409,7 @@ std::string serialize_static_kernel_plan(const StaticKernelPlan& plan)
         out.put(container.storage);
         out.list(container.element_signals, [&](const auto signal) { out.put(signal); });
         out.put(container.packed_signal);
+        out.put(container.program_heap);
     });
     out.list(spec.reference_objects, [&](const auto object) { out.put(object); });
     out.put(spec.vhdl);
@@ -7485,7 +7489,10 @@ std::optional<StaticKernelPlan> restore_static_kernel_plan(
                    && in.get(container.storage)
                    && container.storage <= StaticKernelContainerStorage::dynamic
                    && signal_list(container.element_signals)
-                   && in.get(container.packed_signal);
+                   && in.get(container.packed_signal)
+                   && in.get(container.program_heap)
+                   && (!container.program_heap
+                       || container.storage == StaticKernelContainerStorage::dynamic);
            })
         && in.list(spec->reference_objects, [&](ContainerObjectId& object) {
                return in.get(object) && object < containers;

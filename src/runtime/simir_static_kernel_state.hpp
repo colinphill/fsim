@@ -5112,6 +5112,10 @@ private:
     /// (build_fresh and an image restore); an object the kernel cannot hold
     /// so stays the host's.
     void build_references(const StaticKernelRuntimeSpec& spec);
+    /// Holds `object` as one shared value unless the host must see its
+    /// writes as they happen (build_references).
+    void share_reference(ContainerObjectId object);
+    void share_slot_bound_program_heaps(const StaticKernelRuntimeSpec& spec);
     /// Gives a shared-value object back to the host: its value becomes the
     /// host's copy and the host's paths take it from then on.
     void release_reference(ContainerObjectId object);

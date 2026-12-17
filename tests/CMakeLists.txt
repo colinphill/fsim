@@ -10729,6 +10729,19 @@ set_tests_properties(fsim.application.vhdl-heap-swap PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
   TIMEOUT 600)
 
+# A protected object's heap a program binds per activation stays a shared
+# value, not kernel storage copied whole at each call (owner Q-R19-1).
+add_test(
+  NAME fsim.application.vhdl-heap-shared
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/heap_swap/run_heap_shared.cmake"
+)
+set_tests_properties(fsim.application.vhdl-heap-shared PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
 # The lowered-body cache relocates a program's invoker-heap type ids when
 # the design's type table changes between elaborations (audit r19 F1).
 add_test(

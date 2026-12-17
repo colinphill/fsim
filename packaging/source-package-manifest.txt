@@ -5244,7 +5244,9 @@ tests/fixtures/vhdl/generic_type_operators/generic_type_operators.expected
 tests/fixtures/vhdl/generic_type_operators/generic_type_operators.expected.license
 tests/fixtures/vhdl/generic_type_operators/generic_type_operators.vhd
 tests/fixtures/vhdl/generic_type_operators/run_generic_type_operators.cmake
+tests/fixtures/vhdl/heap_swap/heap_shared.vhd
 tests/fixtures/vhdl/heap_swap/heap_swap.vhd
+tests/fixtures/vhdl/heap_swap/run_heap_shared.cmake
 tests/fixtures/vhdl/heap_swap/run_heap_swap.cmake
 tests/fixtures/vhdl/inline_ops/assertion_action_control.expected
 tests/fixtures/vhdl/inline_ops/assertion_action_control.expected.license

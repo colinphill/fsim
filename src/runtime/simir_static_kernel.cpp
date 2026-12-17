@@ -1963,6 +1963,7 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
     }
     const auto scheduled_members = static_cast<std::uint32_t>(members_.size());
     add_subprogram_members(keep_names);
+    share_slot_bound_program_heaps(spec);
     // A program's wait (gate BF P1) waits on its signals as a thread of
     // the invoking member does.
     // A wait on a contextual program's slot waits on every actual the slot
@@ -7987,21 +7988,102 @@ void Interpreter::Impl::StaticKernel::build_references(
             throw std::invalid_argument(
                 "static kernel shared-value object is invalid");
         }
-        const auto& host = impl_.container_objects[object];
-        // An object whose writes the host must see as they happen (a
-        // process waits on it, a reference to its value is exposed, signals
-        // alias it) stays the host's.
-        if (host.slice_alias || host.change_signal
-            || (object < impl_.container_dynamic_fanout.size()
-                && !impl_.container_dynamic_fanout[object].empty())
-            || (object < impl_.container_value_reference_exposed.size()
-                && impl_.container_value_reference_exposed[object] != 0U)
-            || impl_.container_has_signal_alias(object)) {
+        share_reference(object);
+    }
+    // Program heaps share_slot_bound_program_heaps gave up as kernel storage
+    // (a restored image's containers say so), in the specification's order
+    // as that function shares them.
+    for (const auto& container : spec.containers) {
+        if (container.program_heap && container.object < container_of_object_.size()
+            && container_of_object_[container.object] == no_container
+            && reference_of_object_[container.object] == no_container) {
+            share_reference(container.object);
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::share_reference(const ContainerObjectId object)
+{
+    const auto& host = impl_.container_objects[object];
+    // An object whose writes the host must see as they happen (a process
+    // waits on it, a reference to its value is exposed, signals alias it)
+    // stays the host's.
+    if (host.slice_alias || host.change_signal
+        || (object < impl_.container_dynamic_fanout.size()
+            && !impl_.container_dynamic_fanout[object].empty())
+        || (object < impl_.container_value_reference_exposed.size()
+            && impl_.container_value_reference_exposed[object] != 0U)
+        || impl_.container_has_signal_alias(object)) {
+        return;
+    }
+    reference_of_object_[object] = static_cast<std::uint32_t>(references_.size());
+    references_.push_back(std::make_shared<ContainerValue>(host.initial_value));
+    reference_objects_.push_back(object);
+}
+
+void Interpreter::Impl::StaticKernel::share_slot_bound_program_heaps(
+    const StaticKernelRuntimeSpec& spec)
+{
+    // A program heap (StaticKernelContainerSpec::program_heap) is kernel
+    // storage so that the fixed members binding it (H4(b) tuple members)
+    // alias it. A member binding its slots per activation cannot: its
+    // reference-format register reads the whole heap at each binding and
+    // writes it back whole (Q-R19-1, 12-17: UVVM uart's VVC queue methods,
+    // one program for several VVCs' queues, 1.81 -> 3.14 s). Such a heap is
+    // held as one shared value instead, as without program heaps.
+    std::vector<std::uint8_t> candidate(container_of_object_.size(), 0U);
+    bool any = false;
+    for (const auto& container : spec.containers) {
+        if (container.program_heap && container.object < candidate.size()
+            && container_of_object_[container.object] != no_container) {
+            candidate[container.object] = 1U;
+            any = true;
+        }
+    }
+    if (!any) {
+        return;
+    }
+    std::vector<std::uint8_t> per_activation(candidate.size(), 0U);
+    bool unknown = false;
+    for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+        const auto& member = members_[index];
+        const auto& operations = member.operations();
+        for (std::uint32_t at = 0U; at < operations.size(); ++at) {
+            const auto* invoke = operation_get_if<InvokeSubprogram>(&operations[at]);
+            if (invoke == nullptr || invoke->containers.empty()) {
+                continue;
+            }
+            const auto site = (std::uint64_t { index } << 32U)
+                | (at < member.origin.size() ? member.origin[at] : at);
+            if (const auto callee = specialized_callees_.find(site);
+                callee != specialized_callees_.end() && callee->second < members_.size()
+                && members_[callee->second].fixed_containers) {
+                continue;
+            }
+            for (const auto ref : invoke->containers) {
+                const auto object = member_object(member, ref);
+                if (object < per_activation.size()) {
+                    per_activation[object] = 1U;
+                } else if (member.subprogram == no_slot) {
+                    // A process's own slot: the objects it passes are not
+                    // known here (a program's slots are, at its own sites).
+                    unknown = true;
+                }
+            }
+        }
+    }
+    for (const auto& container : spec.containers) {
+        const auto object = container.object;
+        if (object >= candidate.size() || candidate[object] == 0U
+            || (!unknown && per_activation[object] == 0U)) {
             continue;
         }
-        reference_of_object_[object] = static_cast<std::uint32_t>(references_.size());
-        references_.push_back(std::make_shared<ContainerValue>(host.initial_value));
-        reference_objects_.push_back(object);
+        if (profile_) {
+            ++profile_counts_["program heap shared (bound per activation)"];
+        }
+        containers_[container_of_object_[object]].object = no_container_object;
+        container_of_object_[object] = no_container;
+        share_reference(object);
     }
 }
 

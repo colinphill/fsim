@@ -137,6 +137,12 @@ struct StaticKernelContainerSpec {
     };
     std::vector<SignalId> element_signals;
     SignalId packed_signal { };
+    /// A dynamic object reached only by kernel members' programs (a
+    /// protected type's access heap, FSIM_STATIC_KERNEL_PROGRAM_HEAPS). The
+    /// kernel holds it as one shared value instead
+    /// (share_slot_bound_program_heaps) when a program binds it per
+    /// activation, where no register can be its storage.
+    bool program_heap { };
 };
 
 /// One member's driven bit range of a kernel-owned signal (width 0 is the
