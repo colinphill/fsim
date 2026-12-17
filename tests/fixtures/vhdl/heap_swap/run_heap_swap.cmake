@@ -51,6 +51,14 @@ endfunction()
 
 run_case(interpreter interpreter)
 run_case(kernel v4 FSIM_PROFILE_KERNEL=1 FSIM_STATIC_KERNEL_PROGRAM_HEAPS=1)
+# FSIM_TEST_BYTECODE_ONLY=1: the gate's bytecode lane holds every template
+# on the bytecode tier, where no native call site exists to trade headers:
+# the lines are checked, the native call sites' counts are not (as
+# contextual-subprograms skips its native-unit pins).
+if("$ENV{FSIM_TEST_BYTECODE_ONLY}" STREQUAL "1")
+  run_case(off v4 FSIM_STATIC_KERNEL_PROGRAM_HEAPS=0)
+  return()
+endif()
 if(NOT kernel_stderr MATCHES "count [0-9]+ native program call sites swapping containers")
   message(FATAL_ERROR "kernel: no call site swaps containers\n${kernel_stderr}")
 endif()
