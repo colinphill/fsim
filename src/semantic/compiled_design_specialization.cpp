@@ -14223,6 +14223,25 @@ private:
                     if (folded == Operation::logical_not
                         && node.builtin_operator == vhdl::BuiltinOperatorIdentity::none
                         && !node.resolved_declaration && !node.operands.empty()) {
+                        // Only into a literal, aggregate, concatenation or
+                        // another such `not` (audit r20d N2: a record
+                        // field's name took a wrong range).
+                        const auto not_operand = unit_.find_expression(node.operands.front());
+                        const bool not_walkable = not_operand && not_operand->vhdl != nullptr
+                            && (not_operand->vhdl->kind == vhdl::ExpressionKind::string_literal
+                                || not_operand->vhdl->kind == vhdl::ExpressionKind::aggregate
+                                || not_operand->vhdl->kind == vhdl::ExpressionKind::concatenation
+                                || not_operand->vhdl->kind == vhdl::ExpressionKind::binary
+                                || not_operand->vhdl->kind == vhdl::ExpressionKind::unary
+                                // (Another unconstrained constant's name: the
+                                // name rule below; never a field of one.)
+                                || (not_operand->vhdl->kind == vhdl::ExpressionKind::name
+                                    && !(not_operand->vhdl->referenced_name
+                                        && not_operand->vhdl->referenced_name->selected_parts
+                                            != 0U)));
+                        if (!not_walkable) {
+                            return std::nullopt;
+                        }
                         return self(self, node.operands.front(), depth + 1U);
                     }
                     if (node.kind == vhdl::ExpressionKind::name) {

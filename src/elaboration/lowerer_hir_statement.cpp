@@ -14905,8 +14905,36 @@ bool Lowerer::lower_hir_statement_unsuspended(
             switch (prefix.kind) {
             case semantic::vhdl::ExpressionKind::name:
                 return true;
-            // (A slice's static part offset is not placed here: refused,
-            // audit r20c T5.)
+            // A constant slice of the object (or of its static elements) is
+            // a static part; one of a record field's array is not placed
+            // here (audit r20c T5, r20d F1).
+            case semantic::vhdl::ExpressionKind::slice: {
+                if (prefix.operands.size() != 3U
+                    || !hir_constant_integer(prefix.operands[1])
+                    || !hir_constant_integer(prefix.operands[2])) {
+                    return false;
+                }
+                auto below = prefix.operands.front();
+                for (std::size_t step { }; step < 16U; ++step) {
+                    const auto part = specialized_hir_unit_->find_expression(below);
+                    if (!part || part->vhdl == nullptr) {
+                        return false;
+                    }
+                    if (part->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+                        if (part->vhdl->referenced_name
+                            && part->vhdl->referenced_name->selected_parts != 0U) {
+                            return false;
+                        }
+                        break;
+                    }
+                    if (part->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                        || part->vhdl->operands.empty()) {
+                        return false;
+                    }
+                    below = part->vhdl->operands.front();
+                }
+                return self(self, prefix.operands.front(), depth + 1U);
+            }
             case semantic::vhdl::ExpressionKind::index:
                 return !prefix.operands.empty()
                     && std::ranges::all_of(prefix.operands | std::views::drop(1),

@@ -4685,8 +4685,38 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
         const auto symbol = operation->vhdl->operator_symbol;
         const bool logical_not = operation->vhdl->kind == semantic::vhdl::ExpressionKind::unary
             && symbol == VhdlOp::not_ && operation->vhdl->operands.size() == 1U;
-        // (Binary logical operations and shifts: KF-1216-26.)
-        if (!logical_not) {
+        // (Binary logical operations and shifts: KF-1216-26.) Only into an
+        // operand whose range this rule gives (a literal, aggregate or
+        // concatenation): others keep the operation's own (audit r20d N1).
+        const auto operand = logical_not
+            ? specialized_hir_unit_->find_expression(operation->vhdl->operands.front())
+            : std::nullopt;
+        // (Or another unconstrained array constant's name, whose own value
+        // gives its range: `not BC`.)
+        const auto constant_name = [&] {
+            if (!operand || operand->vhdl == nullptr
+                || operand->vhdl->kind != semantic::vhdl::ExpressionKind::name
+                || (operand->vhdl->referenced_name
+                    && operand->vhdl->referenced_name->selected_parts != 0U)) {
+                return false;
+            }
+            const auto referenced = hir_referenced_declaration(operation->vhdl->operands.front());
+            const auto source = referenced
+                ? specialized_hir_unit_->find_declaration(*referenced) : std::nullopt;
+            return source && source->vhdl != nullptr
+                && source->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                && source->vhdl->initializer && source->vhdl->subtype
+                && source->vhdl->subtype->constraints.empty();
+        }();
+        if (!logical_not || !operand || operand->vhdl == nullptr
+            || !(operand->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
+                || operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+                || operand->vhdl->kind == semantic::vhdl::ExpressionKind::concatenation
+                || (operand->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                    && operand->vhdl->operator_symbol == VhdlOp::concat)
+                || (operand->vhdl->kind == semantic::vhdl::ExpressionKind::unary
+                    && operand->vhdl->operator_symbol == VhdlOp::not_)
+                || constant_name)) {
             break;
         }
         initializer = operation->vhdl->operands.front();
