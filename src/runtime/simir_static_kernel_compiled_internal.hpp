@@ -1504,6 +1504,12 @@ public:
             put(load.first);
             put(load.second);
         });
+        list(body.alias_slots, [&](const CompiledBody::AliasSlot& alias) {
+            put(alias.first);
+            put(alias.pairs);
+            put(alias.slot);
+            put(alias.inout);
+        });
         put(body.frame_stack_base);
         list(body.frame_saves, [&](const CompiledBody::FrameSave& save) {
             put(save.identity);
@@ -1932,6 +1938,10 @@ public:
             && grouped(body.resume_entries)
             && list(body.elided_loads, [&](std::pair<std::uint32_t, std::uint32_t>& load) {
                    return get(load.first) && get(load.second);
+               })
+            && list(body.alias_slots, [&](CompiledBody::AliasSlot& alias) {
+                   return get(alias.first) && get(alias.pairs) && get(alias.slot)
+                       && get(alias.inout);
                })
             && get(body.frame_stack_base)
             && list(body.frame_saves, [&](CompiledBody::FrameSave& save) {

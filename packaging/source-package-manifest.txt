@@ -2454,6 +2454,7 @@ tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_access_string_range.vhd
 tests/fixtures/compliance/bf_vhdl_aggregate_range_choice_direction.vhd
+tests/fixtures/compliance/bf_vhdl_composite_by_reference.vhd
 tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
@@ -5691,6 +5692,7 @@ tests/fixtures/vhdl/package_use_visibility/package_use_visibility.expected
 tests/fixtures/vhdl/package_use_visibility/package_use_visibility.expected.license
 tests/fixtures/vhdl/package_use_visibility/package_use_visibility.vhd
 tests/fixtures/vhdl/package_use_visibility/run_package_use_visibility.cmake
+tests/fixtures/vhdl/protected_in_place/run_protected_in_place.cmake
 tests/fixtures/vhdl/provided_type_homograph/provided_type_homograph.expected
 tests/fixtures/vhdl/provided_type_homograph/provided_type_homograph.expected.license
 tests/fixtures/vhdl/provided_type_homograph/provided_type_homograph.vhd

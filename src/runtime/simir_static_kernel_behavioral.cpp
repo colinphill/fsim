@@ -5355,33 +5355,89 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     // does not give are cleared (copy_lean_wide; a source with masks always
     // has a target with them, wide_of). Closure audit item 1: a record
     // actual or result no longer keeps the call on the helper.
+    // (Five words a run: from, to, pairs, kind, alias slot;
+    // StaticKernelProgramSite::runs.)
     std::vector<std::uint32_t> runs;
     const auto add_wide = [&](const LeanWide& wide) {
         if (wide.from_masks && wide.to_masks) {
-            runs.insert(runs.end(), { wide.from, wide.to, 2U * wide.chunks, 0U });
+            runs.insert(runs.end(), { wide.from, wide.to, 2U * wide.chunks, 0U, 0U });
             return;
         }
-        runs.insert(runs.end(), { wide.from, wide.to, wide.chunks, 0U });
+        runs.insert(runs.end(), { wide.from, wide.to, wide.chunks, 0U, 0U });
         if (wide.to_masks) {
-            runs.insert(runs.end(), { 0U, wide.to + wide.chunks, wide.chunks, 1U });
+            runs.insert(runs.end(), { 0U, wide.to + wide.chunks, wide.chunks, 1U, 0U });
         }
     };
+    // A callee formal with an alias slot (CompiledBody::alias_slots) whose
+    // actual has its exact layout reads (and an inout writes) the caller's
+    // words: the slot takes their address instead of a copy (closure audit
+    // item 1(a)).
+    const auto alias_for = [&](const LeanWide& wide)
+        -> const static_kernel_detail::CompiledBody::AliasSlot* {
+        if (wide.from_masks != wide.to_masks || !callee.compiled) {
+            return nullptr;
+        }
+        const auto pairs = wide.to_masks ? 2U * wide.chunks : wide.chunks;
+        for (const auto& alias : callee.compiled->alias_slots) {
+            if (alias.first == wide.to && alias.pairs == pairs) {
+                return &alias;
+            }
+        }
+        return nullptr;
+    };
+    std::vector<const static_kernel_detail::CompiledBody::AliasSlot*> aliased;
     for (const auto& word : lean.packed_in) {
         add(word, 0U);
     }
     for (const auto& wide : lean.wide_in) {
+        if (const auto* alias = alias_for(wide)) {
+            runs.insert(runs.end(), { wide.from, alias->first, alias->pairs, 2U, alias->slot });
+            aliased.push_back(alias);
+            continue;
+        }
         add_wide(wide);
     }
     const auto in = static_cast<std::uint32_t>(copies.size() / 2U);
-    const auto runs_in = static_cast<std::uint32_t>(runs.size() / 4U);
+    const auto runs_in = static_cast<std::uint32_t>(runs.size() / 5U);
     for (const auto& word : lean.packed_out) {
         add(word, 2U);
     }
     for (const auto& wide : lean.wide_out) {
+        const auto found = std::ranges::find_if(aliased,
+            [&](const auto* alias) { return alias->first == wide.from; });
+        if (found != aliased.end()) {
+            // Copied back only when the callee left native code (its slot
+            // cleared, the formal in own storage); the slot cleared after.
+            runs.insert(runs.end(),
+                { wide.from, wide.to, (*found)->pairs, 3U, (*found)->slot });
+            aliased.erase(found);
+            continue;
+        }
         add_wide(wide);
     }
+    if (profile_) {
+        // FSIM_PROFILE_KERNEL: the callee's alias slots and the formals this
+        // site passes by reference.
+        std::cerr << "fsim-kernel: alias site callee=" << lean.callee
+                  << " slots=" << (callee.compiled ? callee.compiled->alias_slots.size() : 0U)
+                  << " wide_in=" << lean.wide_in.size() << " aliased=" << aliased.size();
+        for (const auto& wide : lean.wide_in) {
+            std::cerr << " in=" << wide.from << ">" << wide.to << "x" << wide.chunks
+                      << (wide.from_masks ? "m" : "") << (wide.to_masks ? "m" : "");
+        }
+        if (callee.compiled) {
+            for (const auto& alias : callee.compiled->alias_slots) {
+                std::cerr << " slot=" << alias.first << "+" << alias.pairs << "@" << alias.slot;
+            }
+        }
+        std::cerr << '\n';
+    }
+    for (const auto* alias : aliased) {
+        // An in formal: its slot cleared after the call.
+        runs.insert(runs.end(), { alias->first, 0U, 0U, 3U, alias->slot });
+    }
     const auto out = static_cast<std::uint32_t>(copies.size() / 2U) - in;
-    const auto runs_out = static_cast<std::uint32_t>(runs.size() / 4U) - runs_in;
+    const auto runs_out = static_cast<std::uint32_t>(runs.size() / 5U) - runs_in;
     // (Planned once the callee has code, which is compiled with its
     // callers' code: build_native's callees_of. `reserved` marks the site
     // eligible meanwhile.)

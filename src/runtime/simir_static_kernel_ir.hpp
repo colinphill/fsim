@@ -1831,6 +1831,23 @@ struct CompiledBody {
     /// container. A deopt gives each register its element, as the
     /// reference evaluator's program still reads it.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> elided_loads;
+    /// A program's wide formal registers of mode in or inout that native
+    /// code may read (and an inout write) in the caller's storage for the
+    /// activation (closure audit item 1(a), IEEE 1076-2008 4.2.2.1): the
+    /// formal's first storage pair, its pairs (chunks, then mask chunks),
+    /// the register-file pair whose a word a native program-call site sets
+    /// to the caller's address (0: the formal's own storage), and whether
+    /// it is inout. Native code that leaves to other code first copies the
+    /// caller's words into the formal's own storage and clears the slot
+    /// (bytecode, helpers and the reference evaluator see own storage).
+    struct AliasSlot {
+        std::uint32_t first { };
+        std::uint32_t pairs { };
+        std::uint32_t slot { };
+        std::uint32_t inout { };
+        friend bool operator==(const AliasSlot&, const AliasSlot&) = default;
+    };
+    std::vector<AliasSlot> alias_slots;
     /// VHDL: registers live at the entry (one bit each); only these must
     /// carry exact values from one activation to the next.
     std::vector<std::uint64_t> live_at_entry;

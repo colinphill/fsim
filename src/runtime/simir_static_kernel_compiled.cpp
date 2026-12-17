@@ -1391,6 +1391,9 @@ std::string compiled_body_difference(
     if (a.elided_loads != b.elided_loads) {
         return "elided_loads";
     }
+    if (a.alias_slots != b.alias_slots) {
+        return "alias_slots";
+    }
     if (a.sva_plans != b.sva_plans) {
         return "sva_plans";
     }
@@ -11444,6 +11447,31 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             any = true;
         }
         if (any) {
+            // A never-suspending VHDL program's wide formals of mode in and
+            // inout: an alias slot each (CompiledBody::alias_slots).
+            if (member.vhdl && member.subprogram != no_slot
+                && member.subprogram < subprogram_suspends_.size()
+                && subprogram_suspends_[member.subprogram] == 0U
+                && member.subprogram < subprogram_interface_widths_.size()) {
+                const auto& outs = program_out_registers(member.subprogram);
+                std::vector<RegisterId> formals;
+                for (const auto& [reg, formal_width] : subprogram_interface_widths_[member.subprogram]) {
+                    if (reg < register_count && storage[reg] != 0U
+                        && std::ranges::find(formals, reg) == formals.end()) {
+                        formals.push_back(reg);
+                    }
+                }
+                std::ranges::sort(formals);
+                for (const auto reg : formals) {
+                    const auto chunks = wide_chunks(width[reg]);
+                    const auto slot = static_cast<std::uint32_t>(body.registers.size());
+                    body.registers.resize(slot + 1U, Word { });
+                    body.register_widths.resize(slot + 1U, 0U);
+                    body.alias_slots.push_back({ storage[reg],
+                        has_unknowns(reg) ? 2U * chunks : chunks, slot,
+                        std::ranges::find(outs, reg) != outs.end() ? 1U : 0U });
+                }
+            }
             body.wide_base.assign(body.registers.size(), 0U);
             for (RegisterId reg = 0U; reg < register_count; ++reg) {
                 if (storage[reg] != 0U) {

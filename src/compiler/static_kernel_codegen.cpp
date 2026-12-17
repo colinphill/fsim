@@ -5665,6 +5665,7 @@ public:
         }
         arena_ = builder_.CreateLoad(ptr_, frame_field(0U), "arena");
         bindings_ = builder_.CreateLoad(ptr_, frame_field(8U), "bindings");
+        begin_aliases();
         // A VHDL process's first run enters at operation 0, its prologue
         // (static_kernel_prologue_entry in `reserved`).
         const bool prologue
@@ -5799,7 +5800,87 @@ public:
         if (flush_exits()) {
             flush_local_registers();
         }
+        // (Aliased formals too: the code that continues reads own storage.)
+        materialize_aliases();
         builder_.CreateRet(llvm::ConstantInt::get(i32_, 1U));
+        aliases_.clear();
+    }
+
+    // ---- Aliased formals (CompiledBody::alias_slots, closure audit 1(a)) ----
+    //
+    // A native program-call site sets a formal's slot to the caller's words
+    // (run kind 2): native code reads and writes the formal there while the
+    // slot is set. Code that may reach the register file another way (a
+    // helper, a program call, a frame save, a register image, the failure
+    // exit) first materializes: the caller's words into the formal's own
+    // storage, and the slot cleared, so it and everything after it in the
+    // activation use own storage (the call site then copies an inout back,
+    // kind 3). At most one copy an activation, as before aliasing.
+
+    /// The body's alias slots, for the function being emitted.
+    void begin_aliases()
+    {
+        aliases_.clear();
+        for (const auto& slot : body_.alias_slots) {
+            aliases_.push_back(&slot);
+        }
+    }
+
+    /// The alias slot whose formal holds register-file pair `reg`, if any.
+    [[nodiscard]] const detail::CompiledBody::AliasSlot* alias_of(
+        const std::uint64_t reg) const noexcept
+    {
+        for (const auto* alias : aliases_) {
+            if (reg >= alias->first && reg < alias->first + alias->pairs) {
+                return alias;
+            }
+        }
+        return nullptr;
+    }
+
+    /// The formal's words here: the caller's while its slot is set, else its
+    /// own storage (the slot read at each access: an escape clears it).
+    [[nodiscard]] llvm::Value* alias_base(const detail::CompiledBody::AliasSlot& alias)
+    {
+        auto* raw = builder_.CreateLoad(i64_,
+            builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                static_cast<std::uint64_t>(alias.slot) * 2U));
+        return builder_.CreateSelect(builder_.CreateICmpNE(raw, constant(0U)),
+            builder_.CreateIntToPtr(raw, ptr_),
+            builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                static_cast<std::uint64_t>(alias.first) * 2U));
+    }
+
+    /// Code that may reach the register file other than through
+    /// chunk_address / dynamic_chunk_address follows: materialize here.
+    void alias_escape()
+    {
+        auto* block = builder_.GetInsertBlock();
+        if (aliases_.empty() || block == nullptr || block->getTerminator() != nullptr
+            || block->getParent() != &function_) {
+            return;
+        }
+        materialize_aliases();
+    }
+
+    /// Copies each set slot's caller words into the formal's own storage and
+    /// clears the slot (no copy when it is clear).
+    void materialize_aliases()
+    {
+        const llvm::Align align { 8U };
+        for (const auto* alias : aliases_) {
+            auto* slot_word = builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                static_cast<std::uint64_t>(alias->slot) * 2U);
+            auto* raw = builder_.CreateLoad(i64_, slot_word);
+            auto* aliased = builder_.CreateICmpNE(raw, constant(0U));
+            auto* own = builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                static_cast<std::uint64_t>(alias->first) * 2U);
+            builder_.CreateMemMove(own, align,
+                builder_.CreateSelect(aliased, builder_.CreateIntToPtr(raw, ptr_), own), align,
+                builder_.CreateSelect(aliased,
+                    constant(static_cast<std::uint64_t>(alias->pairs) * 16U), constant(0U)));
+            builder_.CreateStore(constant(0U), slot_word);
+        }
     }
 
     /// Whether an exit continues from the register file: VHDL
@@ -6637,6 +6718,7 @@ private:
     /// file, as the helper reads and writes them.
     void emit_program_call(const KInst& inst, const std::uint32_t at)
     {
+        alias_escape();
         // The invocation's code is one function per module (H5-A: it was
         // ~430 IR instructions at every site), table-driven by the site.
         auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
@@ -6945,7 +7027,9 @@ private:
             auto* index = ir.CreateLoad(i32_, counter);
             ir.CreateCondBr(ir.CreateICmpULT(index, count), body, after);
             ir.SetInsertPoint(body);
-            auto* run = ir.CreateZExt(ir.CreateShl(ir.CreateAdd(first, index), 2U), i64_);
+            auto* run = ir.CreateZExt(
+                ir.CreateMul(ir.CreateAdd(first, index), llvm::ConstantInt::get(i32_, 5U)),
+                i64_);
             const auto word = [&](const std::uint64_t at) {
                 return ir.CreateZExt(ir.CreateLoad(i32_,
                                          ir.CreateInBoundsGEP(i32_, wide_runs,
@@ -6956,15 +7040,37 @@ private:
             auto* target = word(1U);
             // (A pair is two words, 16 bytes.)
             auto* bytes = ir.CreateShl(word(2U), 4U);
+            auto* kind = word(3U);
             auto* target_address = ir.CreateInBoundsGEP(i64_, to, ir.CreateShl(target, 1U));
+            auto* source_address = ir.CreateInBoundsGEP(i64_, from, ir.CreateShl(source, 1U));
             const llvm::Align align { 8U };
-            ir.CreateCondBr(ir.CreateICmpNE(word(3U), constant(0U)), zero, copy);
+            auto* alias = llvm::BasicBlock::Create(context_, std::string { name } + "_alias",
+                fn);
+            auto* back = llvm::BasicBlock::Create(context_, std::string { name } + "_back",
+                fn);
+            auto* kinds = ir.CreateSwitch(kind, copy, 3U);
+            kinds->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(i64_), 1U), zero);
+            kinds->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(i64_), 2U), alias);
+            kinds->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(i64_), 3U), back);
             ir.SetInsertPoint(copy);
-            ir.CreateMemCpy(target_address, align,
-                ir.CreateInBoundsGEP(i64_, from, ir.CreateShl(source, 1U)), align, bytes);
+            ir.CreateMemCpy(target_address, align, source_address, align, bytes);
             ir.CreateBr(next);
             ir.SetInsertPoint(zero);
             ir.CreateMemSet(target_address, llvm::ConstantInt::get(i8_, 0U), bytes, align);
+            ir.CreateBr(next);
+            // Kind 2: set right before the callee's code runs (alias_runs),
+            // not here, ahead of the checks that may take the helper.
+            ir.SetInsertPoint(alias);
+            ir.CreateBr(next);
+            // Kind 3: the slot is in `from`, the callee's file.
+            ir.SetInsertPoint(back);
+            {
+                auto* slot_word = ir.CreateInBoundsGEP(i64_, from, ir.CreateShl(word(4U), 1U));
+                auto* cleared = ir.CreateICmpEQ(ir.CreateLoad(i64_, slot_word), constant(0U));
+                ir.CreateMemCpy(target_address, align, source_address, align,
+                    ir.CreateSelect(cleared, bytes, constant(0U)));
+                ir.CreateStore(constant(0U), slot_word);
+            }
             ir.CreateBr(next);
             ir.SetInsertPoint(next);
             ir.CreateStore(
@@ -7196,6 +7302,62 @@ private:
         ir.CreateStore(ir.CreateSelect(two_state,
                                  llvm::ConstantInt::get(i8_, 1U), was_running),
             running);
+        // Alias runs (kind 2): the callee's slot takes the caller pairs'
+        // address right before its code runs (`settle` false); at an end
+        // through the helper, a slot still set has its caller words copied
+        // into the formal's own storage and is cleared (`settle` true).
+        const auto alias_runs = [&](const bool settle, const char* name) {
+            auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head",
+                fn);
+            auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body",
+                fn);
+            auto* act = llvm::BasicBlock::Create(context_, std::string { name } + "_act",
+                fn);
+            auto* next = llvm::BasicBlock::Create(context_, std::string { name } + "_next",
+                fn);
+            auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end",
+                fn);
+            ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter);
+            ir.CreateCondBr(ir.CreateICmpULT(index, runs_in), body, after);
+            ir.SetInsertPoint(body);
+            auto* run = ir.CreateZExt(
+                ir.CreateMul(index, llvm::ConstantInt::get(i32_, 5U)), i64_);
+            const auto word = [&](const std::uint64_t at) {
+                return ir.CreateZExt(ir.CreateLoad(i32_,
+                                         ir.CreateInBoundsGEP(i32_, wide_runs,
+                                             ir.CreateAdd(run, constant(at)))),
+                    i64_);
+            };
+            ir.CreateCondBr(ir.CreateICmpEQ(word(3U), constant(2U)), act, next);
+            ir.SetInsertPoint(act);
+            auto* slot_word = ir.CreateInBoundsGEP(i64_, callee_registers,
+                ir.CreateShl(word(4U), 1U));
+            if (!settle) {
+                ir.CreateStore(ir.CreatePtrToInt(
+                                   ir.CreateInBoundsGEP(i64_, registers, ir.CreateShl(word(0U), 1U)),
+                                   i64_),
+                    slot_word);
+            } else {
+                const llvm::Align align { 8U };
+                auto* raw = ir.CreateLoad(i64_, slot_word);
+                auto* aliased = ir.CreateICmpNE(raw, constant(0U));
+                auto* own = ir.CreateInBoundsGEP(i64_, callee_registers,
+                    ir.CreateShl(word(1U), 1U));
+                ir.CreateMemMove(own, align,
+                    ir.CreateSelect(aliased, ir.CreateIntToPtr(raw, ptr_), own), align,
+                    ir.CreateSelect(aliased, ir.CreateShl(word(2U), 4U), constant(0U)));
+                ir.CreateStore(constant(0U), slot_word);
+            }
+            ir.CreateBr(next);
+            ir.SetInsertPoint(next);
+            ir.CreateStore(ir.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
+        };
+        alias_runs(false, "pcall_alias");
         auto* status = ir.CreateCall(entry_type, entry, { frame, callee_registers });
         ir.CreateStore(was_running, running);
         {
@@ -7228,6 +7390,7 @@ private:
         each_pair(out_check_end, out_zero_end, "pcall_out_zero", clear(registers));
         ir.CreateBr(done);
         ir.SetInsertPoint(finish);
+        alias_runs(true, "pcall_alias_settle");
         ir.CreateCall(finish_type, helper_symbol("fsim_sk_program_finish", finish_type),
             { caller, registers, at, frame, status });
         ir.CreateBr(done);
@@ -7848,6 +8011,8 @@ private:
     [[nodiscard]] llvm::Value* helper_symbol(const char* name,
         llvm::FunctionType* type)
     {
+        // (A helper may reach the register file.)
+        alias_escape();
         return module_.getOrInsertFunction(name, type).getCallee();
     }
 
@@ -7936,6 +8101,10 @@ private:
     [[nodiscard]] llvm::Value* chunk_address(const std::uint32_t reg,
         const std::uint64_t word)
     {
+        if (const auto* alias = alias_of(reg)) {
+            return builder_.CreateConstInBoundsGEP1_64(i64_, alias_base(*alias),
+                (static_cast<std::uint64_t>(reg) - alias->first) * 2U + word);
+        }
         return builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
             static_cast<std::uint64_t>(reg) * 2U + word);
     }
@@ -10667,6 +10836,9 @@ private:
             return builder_.CreateIntToPtr(dyn_load(header, dyn_fill), ptr_);
         };
         const auto register_image = [&](const std::uint32_t reg) {
+            if (alias_of(reg) != nullptr) {
+                alias_escape();
+            }
             return builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
                 static_cast<std::uint64_t>(reg) * 2U);
         };
@@ -17234,6 +17406,12 @@ private:
     [[nodiscard]] llvm::Value* dynamic_chunk_address(const std::uint32_t reg,
         llvm::Value* chunk, const std::uint64_t plane)
     {
+        if (const auto* alias = alias_of(reg)) {
+            return builder_.CreateInBoundsGEP(i64_, alias_base(*alias),
+                builder_.CreateAdd(builder_.CreateShl(chunk, constant(1U)),
+                    constant((static_cast<std::uint64_t>(reg) - alias->first) * 2U
+                        + plane)));
+        }
         return builder_.CreateInBoundsGEP(i64_, registers_,
             builder_.CreateAdd(builder_.CreateShl(chunk, constant(1U)),
                 constant(static_cast<std::uint64_t>(reg) * 2U + plane)));
@@ -19500,6 +19678,9 @@ private:
         // The register-file storage indices it covers (none for scratch).
         std::uint32_t first { };
         std::uint32_t span { };
+        // A register's storage (its own words, or an aliased formal's
+        // caller words: base is then the alias's, not registers_).
+        bool file { };
     };
 
     /// The wide register at storage index `reg` (`bits` wide).
@@ -19507,10 +19688,15 @@ private:
         const std::uint32_t bits, const bool masks, const bool weak)
     {
         const auto chunks = detail::wide_chunks(bits);
-        const auto planes = static_cast<std::uint64_t>(reg) * 2U;
-        const auto mask_planes = static_cast<std::uint64_t>(reg + chunks) * 2U;
+        // (An aliased formal's words relative to its slot's base: the
+        // caller's while the slot is set, closure audit item 1(a).)
+        const auto* alias = alias_of(reg);
+        const std::uint64_t origin = alias != nullptr ? alias->first : 0U;
+        const auto planes = (static_cast<std::uint64_t>(reg) - origin) * 2U;
+        const auto mask_planes = (static_cast<std::uint64_t>(reg + chunks) - origin) * 2U;
         WordPlanes words;
-        words.base = registers_;
+        words.base = alias != nullptr ? alias_base(*alias) : registers_;
+        words.file = true;
         words.stride = 2U;
         words.offset = { planes, planes + 1U, mask_planes, mask_planes + 1U };
         words.present = { true, true, masks, masks && weak };
@@ -20518,7 +20704,7 @@ private:
         const bool masks = wide_has(inst, detail::wide_alu_masks, 0U);
         auto out = register_words(inst.d, inst.width, masks, masks);
         for (const auto* source : sources) {
-            if (source->base != registers_) {
+            if (!source->file) {
                 continue;
             }
             const bool overlap = source->first < out.first + out.span
@@ -20534,7 +20720,7 @@ private:
 
     void commit_words(const KInst& inst, const WordPlanes& out)
     {
-        if (out.base == registers_) {
+        if (out.file) {
             return;
         }
         const bool masks = wide_has(inst, detail::wide_alu_masks, 0U);
@@ -21891,10 +22077,15 @@ private:
             // The thread runner and the next run read the register file.
             flush_local_registers();
             if (inst.aux == 1U) {
+                // (Its address only: nothing runs here. A program's caller
+                // takes the results or, other than at its return, settles
+                // aliased formals before a helper continues: no
+                // alias_escape.)
                 auto* type = llvm::FunctionType::get(i32_, { ptr_, i32_, i32_ }, false);
                 builder_.CreateStore(
-                    helper_symbol(
-                        ("fsim_sk_boundary_" + std::to_string(inst.sub)).c_str(), type),
+                    module_.getOrInsertFunction(
+                        ("fsim_sk_boundary_" + std::to_string(inst.sub)).c_str(), type)
+                        .getCallee(),
                     frame_field(72U));
             }
             builder_.CreateRet(llvm::ConstantInt::get(i32_, 3U));
@@ -23455,6 +23646,7 @@ private:
     [[nodiscard]] llvm::Value* register_word(llvm::Value* reg,
         const std::uint32_t plane)
     {
+        alias_escape();
         auto* index = builder_.CreateAdd(builder_.CreateShl(reg, constant(1U)),
             constant(plane));
         return builder_.CreateInBoundsGEP(i64_, registers_, index);
@@ -23482,6 +23674,7 @@ private:
     void copy_frame_items(const detail::CompiledBody::FrameSave& save, llvm::Value* base,
         const bool to_frame)
     {
+        alias_escape();
         const auto items = save.item_end - save.item_begin;
         const auto copy = [&](llvm::Value* index, llvm::Value* count, llvm::Value* offset) {
             auto* registers = builder_.CreateInBoundsGEP(i64_, registers_,
@@ -24955,6 +25148,8 @@ private:
     std::unordered_map<std::uint32_t, llvm::Value*> slot_pointers_;
     llvm::BasicBlock* return_block_ { };
     llvm::BasicBlock* failure_block_ { };
+    /// The body's alias slots in the function being emitted (begin_aliases).
+    std::vector<const detail::CompiledBody::AliasSlot*> aliases_;
     /// Step code: the one switch over the return targets every Return step
     /// branches to (its position in `return_next_`).
     llvm::BasicBlock* return_dispatch_ { };
@@ -26390,6 +26585,13 @@ private:
             append(operand.unknown);
         }
         append_all(body.wide_base);
+        append(body.alias_slots.size());
+        for (const auto& alias : body.alias_slots) {
+            append(alias.first);
+            append(alias.pairs);
+            append(alias.slot);
+            append(alias.inout);
+        }
         append_all(body.string_operands);
         append_all(body.coverage_counters);
         append_all(body.string_formats);

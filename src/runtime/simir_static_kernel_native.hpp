@@ -579,10 +579,13 @@ struct StaticKernelProgramSite {
     std::uint32_t clear_count { };
     std::uint32_t reserved_strings { };
     /// Wide registers copied whole: `runs_in` runs before the call (caller
-    /// to callee), then `runs_out` after it (callee to caller), four words
-    /// each: the first register-file pair of each side, the pairs, and 1
-    /// to clear the target's pairs instead (mask chunks the source does
-    /// not keep). Generated code copies each run as one block.
+    /// to callee), then `runs_out` after it (callee to caller), five words
+    /// each: the first register-file pair of each side, the pairs, the
+    /// kind, an alias slot. Kind 0 copies one block, 1 clears the target's
+    /// pairs (mask chunks the source does not keep), 2 (in) sets the
+    /// callee's alias slot (CompiledBody::alias_slots) to the caller pairs'
+    /// address instead of copying, 3 (out) copies the formal back only when
+    /// its slot was cleared (the callee left native code), then clears it.
     const std::uint32_t* runs { };
     std::uint32_t runs_in { };
     std::uint32_t runs_out { };
