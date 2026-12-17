@@ -2272,6 +2272,10 @@ private:
     lower_hir_vhdl_shaped_range_ascending(
         const semantic::vhdl::RangeConstraint& range,
         const frontend::SourceSpan& span);
+    // The same for X a STRING held as a runtime string whose direction only
+    // run time gives (its descending register, hir_vhdl_runtime_string_bounds).
+    [[nodiscard]] std::optional<std::optional<RegisterId>>
+    lower_hir_vhdl_string_range_ascending(const semantic::vhdl::RangeConstraint& range);
     [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_name(
         semantic::ExpressionId expression) const;
     [[nodiscard]] const HirVhdlShapedLocal* hir_vhdl_shaped_element(
@@ -9364,6 +9368,11 @@ private:
         // run time, 16.2.3): a one-bit register, 1 when ascending;
         // `descending` is then unused.
         std::optional<RegisterId> ascending;
+        // With `ascending`, its negation (1 when descending), for the run-time
+        // bounds of a STRING whose index range is such a named range
+        // (`string(s'range)` of an `s` whose direction only run time gives,
+        // hir_vhdl_runtime_string_bounds).
+        std::optional<RegisterId> descending_register;
         // A REAL range (5.2.5): the bounds are 64-bit REAL values.
         bool real { };
     };

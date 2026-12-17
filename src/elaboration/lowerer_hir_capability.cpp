@@ -6946,11 +6946,14 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
         ? hir_vhdl_range_direction(*constraint, hir_process_scope_).value_or(false)
         : constraint->descending;
     // A left bound the object's elaboration evaluated (14.4.2.1): the value
-    // captured then (initialize_hir_declarations).
-    if (!bounds.left) {
-        if (const auto* const captured
-            = hir_vhdl_captured_scalar_range(constraint->source)) {
+    // captured then (initialize_hir_declarations), with the direction when
+    // only that elaboration gave it (a named range of a run-time STRING).
+    if (const auto* const captured = hir_vhdl_captured_scalar_range(constraint->source)) {
+        if (!bounds.left) {
             bounds.left_register = captured->left;
+        }
+        if (captured->descending_register) {
+            bounds.descending_register = captured->descending_register;
         }
     }
     return bounds;

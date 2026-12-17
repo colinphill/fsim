@@ -2189,7 +2189,7 @@ bool Lowerer::initialize_hir_declarations(
                 if (left && right) {
                     HirVhdlCapturedScalarRange captured {
                         scalar_range->source, *left, *right, *descending,
-                        std::nullopt, true };
+                        std::nullopt, std::nullopt, true };
                     hir_vhdl_captured_scalar_ranges_.push_back(captured);
                     if (active_hir_callable_
                         && *active_hir_callable_
@@ -2314,6 +2314,7 @@ bool Lowerer::initialize_hir_declarations(
             *right,
             descending.value_or(false),
             ascending,
+            std::nullopt,
             false,
         };
         hir_vhdl_captured_scalar_ranges_.push_back(captured);
@@ -2343,6 +2344,47 @@ bool Lowerer::initialize_hir_declarations(
             declaration.vhdl->subtype->constraints,
             semantic::vhdl::RangeKind::array_index,
             &semantic::vhdl::RangeConstraint::kind);
+        if (constraint != declaration.vhdl->subtype->constraints.end()
+            && constraint->direction_from_bounds && constraint->source.valid()
+            && constraint->left_expression
+            && hir_vhdl_captured_scalar_range(constraint->source) == nullptr
+            && !hir_vhdl_range_direction(*constraint, hir_process_scope_)) {
+            // `string(s'range)` (or 'REVERSE_RANGE) of a STRING `s` whose
+            // direction only run time gives (an unconstrained formal's
+            // actual's, 4.2.2.2): the direction is `s`'s, read when the
+            // declaration is elaborated (5.3.2.2, 16.2.3), with the left
+            // bound; readers take both from the capture
+            // (hir_vhdl_runtime_string_bounds). (Audit r19 P2: it was taken
+            // as ascending.)
+            const auto effective
+                = hir_effective_vhdl_subtype(*declaration.vhdl->subtype);
+            if (!effective || !hir_vhdl_predefined_string_type(*effective)) {
+                return;
+            }
+            const auto span = hir_source_span(constraint->source);
+            const auto runtime = lower_hir_vhdl_shaped_range_ascending(*constraint, span);
+            if (!runtime || !*runtime) {
+                return;
+            }
+            const auto left = lower_hir_expression(*constraint->left_expression, 32U);
+            if (!left || register_domain(*left) != frontend::ValueDomain::Integer) {
+                return;
+            }
+            const auto snapshot = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(CopyRegister { snapshot,
+                register_width(*left) == 32U ? *left : resize_register(*left, 32U, true) });
+            const auto descending = allocate_register(1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(UnaryNot { descending, **runtime });
+            const HirVhdlCapturedScalarRange captured { constraint->source,
+                snapshot, snapshot, false, **runtime, descending, false };
+            hir_vhdl_captured_scalar_ranges_.push_back(captured);
+            if (active_hir_callable_
+                && *active_hir_callable_ < hir_callable_frames_.size()) {
+                hir_callable_frames_[*active_hir_callable_]
+                    .body_vhdl_scalar_ranges.push_back(captured);
+            }
+            return;
+        }
         if (constraint == declaration.vhdl->subtype->constraints.end()
             || constraint->direction_from_bounds
             || !constraint->source.valid() || !constraint->left_expression
@@ -2377,7 +2419,7 @@ bool Lowerer::initialize_hir_declarations(
             register_width(*left) == 32U ? *left
                                          : resize_register(*left, 32U, true) });
         const HirVhdlCapturedScalarRange captured { constraint->source,
-            snapshot, snapshot, constraint->descending, std::nullopt, false };
+            snapshot, snapshot, constraint->descending, std::nullopt, std::nullopt, false };
         hir_vhdl_captured_scalar_ranges_.push_back(captured);
         if (active_hir_callable_
             && *active_hir_callable_ < hir_callable_frames_.size()) {
@@ -2854,20 +2896,35 @@ bool Lowerer::initialize_hir_declarations(
                             }
                             // `X'range` takes X's direction (IEEE 1076-2008 5.3.2.2); a STRING
                             // register models an ascending index when it is unknown.
-                            const bool descending = range.direction_from_bounds
+                            const auto static_direction = range.direction_from_bounds
                                 ? hir_vhdl_range_direction(range, hir_process_scope_)
-                                      .value_or(false)
-                                : range.descending;
+                                : std::optional<bool> { range.descending };
+                            const bool descending = static_direction.value_or(false);
+                            // `string(s'range)` of an `s` whose direction only
+                            // run time gives: read it now (16.2.3; audit r19
+                            // P2: a descending `s` gave an empty string).
+                            std::optional<RegisterId> runtime_ascending;
+                            if (!static_direction && range.direction_from_bounds) {
+                                const auto runtime = lower_hir_vhdl_shaped_range_ascending(
+                                    range, hir_source_span(range.source));
+                                if (runtime && *runtime) {
+                                    runtime_ascending = **runtime;
+                                }
+                            }
                             const auto left = hir_range_left(range);
                             const auto right = hir_range_right(range);
+                            // (Static bounds with a direction only run time
+                            // gives take the run-time extent below.)
+                            const bool static_bounds = left && right
+                                && (static_direction || !runtime_ascending);
                             const bool null_range = range.null
-                                || (left && right
+                                || (static_bounds
                                     && (descending
                                             ? *left < *right
                                             : *left > *right));
                             if (null_range) {
                                 byte_count = 0U;
-                            } else if (left && right) {
+                            } else if (static_bounds) {
                                 const auto distance
                                     = support::index_distance(*left, *right);
                                 if (distance
@@ -2911,7 +2968,7 @@ bool Lowerer::initialize_hir_declarations(
                                 if (!left_register || !right_register) {
                                     return init_failed(__LINE__);
                                 }
-                                const auto non_null = allocate_register(
+                                auto non_null = allocate_register(
                                     1U, frontend::ValueDomain::Bit2);
                                 process_.operations.emplace_back(Binary {
                                     descending
@@ -2921,6 +2978,18 @@ bool Lowerer::initialize_hir_declarations(
                                     *left_register,
                                     *right_register,
                                 });
+                                if (runtime_ascending) {
+                                    const auto down = allocate_register(
+                                        1U, frontend::ValueDomain::Bit2);
+                                    process_.operations.emplace_back(Binary {
+                                        BinaryOperator::greater_equal_signed,
+                                        down, *left_register, *right_register });
+                                    const auto either = allocate_register(
+                                        1U, frontend::ValueDomain::Bit2);
+                                    process_.operations.emplace_back(ConditionalSelect {
+                                        either, *runtime_ascending, non_null, down });
+                                    non_null = either;
+                                }
                                 process_.operations.emplace_back(
                                     LoadStringConstant { destination, { } });
                                 const auto branch
@@ -2932,7 +3001,7 @@ bool Lowerer::initialize_hir_declarations(
                                     0U,
                                     UnknownBranchPolicy::when_false,
                                 });
-                                const auto difference = allocate_register(
+                                auto difference = allocate_register(
                                     64U, frontend::ValueDomain::Integer);
                                 process_.operations.emplace_back(
                                     IntegerBinary {
@@ -2945,6 +3014,18 @@ bool Lowerer::initialize_hir_declarations(
                                             ? *right_register
                                             : *left_register,
                                     });
+                                if (runtime_ascending) {
+                                    const auto down = allocate_register(
+                                        64U, frontend::ValueDomain::Integer);
+                                    process_.operations.emplace_back(IntegerBinary {
+                                        IntegerBinaryOperator::subtract, down,
+                                        *left_register, *right_register });
+                                    const auto either = allocate_register(
+                                        64U, frontend::ValueDomain::Integer);
+                                    process_.operations.emplace_back(ConditionalSelect {
+                                        either, *runtime_ascending, difference, down });
+                                    difference = either;
+                                }
                                 const auto one = load_integer(
                                     1, 64U, frontend::ValueDomain::Integer);
                                 const auto raw_extent = allocate_register(

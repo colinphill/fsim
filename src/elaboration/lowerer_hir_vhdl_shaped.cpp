@@ -949,8 +949,11 @@ Lowerer::lower_hir_vhdl_shaped_range_ascending(
     const frontend::SourceSpan& span)
 {
     if (!range.direction_from_bounds || !range.left_expression
-        || !range.right_expression || !hir_vhdl_shaped_active()) {
+        || !range.right_expression) {
         return std::nullopt;
+    }
+    if (!hir_vhdl_shaped_active()) {
+        return lower_hir_vhdl_string_range_ascending(range);
     }
     const auto left_call = specialized_hir_unit_->find_expression(
         *range.left_expression);
@@ -983,7 +986,7 @@ Lowerer::lower_hir_vhdl_shaped_range_ascending(
         : nullptr;
     if (local == nullptr || other == nullptr
         || local->container != other->container) {
-        return std::nullopt;
+        return lower_hir_vhdl_string_range_ascending(range);
     }
     const auto bound = bind_hir_vhdl_shaped(*local, span);
     if (!bound) {
@@ -7901,6 +7904,48 @@ void Lowerer::lower_hir_vhdl_numeric_zero_divisor(
         UnknownBranchPolicy::when_false };
     process_.operations[zero_test] = Branch { not_zero, join, zero_arm,
         UnknownBranchPolicy::when_false };
+}
+
+
+std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_string_range_ascending(
+    const semantic::vhdl::RangeConstraint& range)
+{
+    // `X'range` / `X'reverse_range` of a STRING X held as a runtime string
+    // whose direction only run time gives (an unconstrained formal's
+    // actual's, 4.2.2.2; a LINE's object): X's direction register
+    // (hir_vhdl_runtime_string_bounds), against it for 'REVERSE_RANGE
+    // (16.2.3; audit r19 P2).
+    if (specialized_hir_unit_ == nullptr || !range.left_expression || !range.right_expression) {
+        return std::nullopt;
+    }
+    const auto left_call = specialized_hir_unit_->find_expression(*range.left_expression);
+    const auto right_call = specialized_hir_unit_->find_expression(*range.right_expression);
+    if (!left_call || left_call->vhdl == nullptr || !right_call || right_call->vhdl == nullptr
+        || left_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || right_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || left_call->vhdl->operands.size() != 1U || right_call->vhdl->operands.size() != 1U) {
+        return std::nullopt;
+    }
+    using Attribute = semantic::vhdl::PredefinedAttribute;
+    const auto is = [](const semantic::vhdl::Expression& call, const Attribute which) {
+        return call.predefined_attribute && *call.predefined_attribute == which;
+    };
+    const bool reverse = is(*left_call->vhdl, Attribute::right) && is(*right_call->vhdl, Attribute::left);
+    const bool forward = is(*left_call->vhdl, Attribute::left) && is(*right_call->vhdl, Attribute::right);
+    const auto prefix = left_call->vhdl->operands.front();
+    if ((!forward && !reverse) || !hir_vhdl_runtime_string_range(prefix)) {
+        return std::nullopt;
+    }
+    const auto bounds = hir_vhdl_runtime_string_bounds(prefix);
+    if (!bounds.descending_register) {
+        return std::nullopt;
+    }
+    if (reverse) {
+        return std::optional { *bounds.descending_register };
+    }
+    const auto ascending = allocate_register(1U, frontend::ValueDomain::Boolean);
+    process_.operations.emplace_back(UnaryNot { ascending, *bounds.descending_register });
+    return std::optional { ascending };
 }
 
 } // namespace fsim::elaboration

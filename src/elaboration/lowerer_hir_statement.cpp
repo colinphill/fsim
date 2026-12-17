@@ -14906,6 +14906,24 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 selected_offset += within->offset;
                 selected_width = within->width;
             }
+            // An element of the member at an index known only at run time
+            // (`v(i).f(j + 1)`): its position within the member is computed
+            // when the assignment executes, with the index check (8.4;
+            // audit r19 P1: the whole member was written).
+            std::optional<RegisterId> member_element;
+            if (target_is_selected && index && !slice && !within
+                && target_expression->vhdl != nullptr) {
+                const auto element = hir_expression_width(*target, hir_process_scope_);
+                if (!element || *element == 0U || *element > *member_width) {
+                    return assignment_rejected(__LINE__);
+                }
+                member_element = lower_hir_vhdl_dynamic_element_offset(
+                    target_operands[0], target_operands[1], *element);
+                if (!member_element) {
+                    return assignment_rejected(__LINE__);
+                }
+                selected_width = *element;
+            }
             // A slice of the member with bounds known only at run time
             // (`v(i).f(n to n + 2)`): its length is its bounds' constant
             // difference, its position within the member is computed when
@@ -14953,6 +14971,16 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     32U, frontend::ValueDomain::Integer);
                 process_.operations.emplace_back(IntegerBinary {
                     IntegerBinaryOperator::add, base, member_slice->base,
+                    register_width(*offset) == 32U
+                        ? *offset
+                        : resize_register(*offset, 32U, true) });
+                offset = base;
+            }
+            if (member_element) {
+                const auto base = allocate_register(
+                    32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(IntegerBinary {
+                    IntegerBinaryOperator::add, base, *member_element,
                     register_width(*offset) == 32U
                         ? *offset
                         : resize_register(*offset, 32U, true) });
