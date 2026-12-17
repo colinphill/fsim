@@ -18282,6 +18282,33 @@ Lowerer::lower_hir_vhdl_string_actual_base(
         base.descending = range->descending;
         return base;
     }
+    // One range choice whose bounds only run time gives (`(n to n + 2 =>
+    // 'r')`): from its low bound, in the index subtype's direction, as for
+    // static choices (9.3.3.3: a choice gives its direction only when its
+    // expression has the aggregate's type; audit r22 R22-P6: taken as 1).
+    if (node->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        && node->vhdl->associations.size() == 1U
+        && node->vhdl->associations.front().choices.size() == 1U) {
+        const auto choice = specialized_hir_unit_->find_expression(
+            node->vhdl->associations.front().choices.front());
+        if (choice && choice->vhdl != nullptr
+            && choice->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+            && choice->vhdl->operands.size() == 2U
+            && choice->vhdl->range_direction
+                != semantic::vhdl::WrittenRangeDirection::none) {
+            const bool downto = choice->vhdl->range_direction
+                == semantic::vhdl::WrittenRangeDirection::downto;
+            if (const auto low = lower_hir_expression(
+                    choice->vhdl->operands[downto ? 1U : 0U], 32U)) {
+                HirVhdlStringIndexBase base;
+                base.left = register_width(*low) == 32U
+                    ? *low
+                    : resize_register(*low, 32U, true);
+                base.descending = false;
+                return base;
+            }
+        }
+    }
     // A conversion to STRING of another array of CHARACTER has the
     // operand's bounds (9.3.6; a constrained STRING subtype gives its own,
     // the static range above): a static range, or a shaped object's.

@@ -92,12 +92,17 @@ begin
   process
     variable d : string(9 downto 6) := "wxyz";
     variable e : string(3 to 5) := "abc";
+    variable n : integer := 3;
   begin
     for i in 1 to 3 loop
       t(d, "9:6:false", "1:5:true");
       t(e, "3:5:true", "1:4:true");
     end loop;
     check(b(id(d)), "9:6:false");
+    -- An aggregate actual of one range choice known at run time has its
+    -- bounds, in the index subtype's direction (9.3.3.3; audit r22 R22-P6;
+    -- the descending choice is left out: nvc and xsim differ there).
+    check(b((n to n + 2 => 'r')), "3:5:true");
     check(b(qualified(d)) & " " & b(converted(d)), "9:6:false 9:6:false");
     outer(d, "9:6:false");
     outer(e, "3:5:true");
