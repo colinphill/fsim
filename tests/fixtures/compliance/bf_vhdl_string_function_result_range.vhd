@@ -39,6 +39,18 @@ architecture sim of bf_vhdl_string_function_result_range is
   -- path that does not run before its bounds are read (audit r22 R22-1).
   constant ka : string := id("abc");
   signal go : boolean := false;
+  -- A qualified expression or a conversion to STRING (the unconstrained
+  -- type mark) has its operand's range (9.3.5, 9.3.6; audit r22 P2).
+  function qualified(s : string) return string is
+  begin
+    return string'(s);
+  end function;
+
+  function converted(s : string) return string is
+  begin
+    return string(s);
+  end function;
+
   procedure check(got, want : string) is
   begin
     assert got = want report "got " & got & " want " & want severity failure;
@@ -68,6 +80,8 @@ architecture sim of bf_vhdl_string_function_result_range is
     check(b(k1), want_x);
     check(b(v1), want_x);
     check(b(id(id(x))), want_x);
+    check(b(qualified(x)), want_x);
+    check(b(converted(x)), want_x);
     check(b(tail(x)), want_tail);
   end procedure;
 begin
@@ -80,6 +94,7 @@ begin
       t(e, "3:5:true", "1:4:true");
     end loop;
     check(b(id(d)), "9:6:false");
+    check(b(qualified(d)) & " " & b(converted(d)), "9:6:false 9:6:false");
     outer(d, "9:6:false");
     outer(e, "3:5:true");
     if go then

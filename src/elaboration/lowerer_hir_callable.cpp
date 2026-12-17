@@ -18223,6 +18223,31 @@ Lowerer::lower_hir_vhdl_string_actual_base(
         base.descending_register = found->second.descending;
         return base;
     }
+    // A qualified expression or a conversion to STRING has its operand's
+    // index range (IEEE 1076-2008 9.3.5, 9.3.6; audit r22 R22-P2: `return
+    // string'(s)` gave 1 to its length).
+    if (node->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && node->vhdl->operands.size() == 1U
+        && (node->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+            || hir_vhdl_string_identity_conversion(*node->vhdl, actual))
+        && hir_expression_is_string(node->vhdl->operands.front(), hir_process_scope_)
+        // (A qualified expression's constrained type mark gives its own
+        // range; hir_vhdl_string_identity_conversion takes only the
+        // unconstrained STRING mark.)
+        && [&] {
+               if (node->vhdl->marker != support::ExpressionMarker::vhdl_qualified) {
+                   return true;
+               }
+               const auto marked = hir_vhdl_expression_subtype(actual);
+               const auto effective = marked ? hir_effective_vhdl_subtype(*marked) : std::nullopt;
+               return effective
+                   && std::ranges::none_of(effective->constraints,
+                       [](const semantic::vhdl::RangeConstraint& constraint) {
+                           return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                       });
+           }()) {
+        return lower_hir_vhdl_string_actual_base(node->vhdl->operands.front());
+    }
     // A slice has the range it writes (8.5), its left bound possibly
     // known only at run time.
     if (node->vhdl->kind == semantic::vhdl::ExpressionKind::slice
