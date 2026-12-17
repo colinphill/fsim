@@ -5420,7 +5420,16 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
         // site passes by reference.
         std::cerr << "fsim-kernel: alias site callee=" << lean.callee
                   << " slots=" << (callee.compiled ? callee.compiled->alias_slots.size() : 0U)
-                  << " wide_in=" << lean.wide_in.size() << " aliased=" << aliased.size();
+                  << " wide_in=" << lean.wide_in.size() << " aliased="
+                  // (Every formal passed by reference: its run of kind 2,
+                  // in and inout alike; audit r24 G1.)
+                  << [&] {
+                         std::size_t count = 0U;
+                         for (std::size_t run = 0U; run < runs_in; ++run) {
+                             count += runs[5U * run + 3U] == 2U ? 1U : 0U;
+                         }
+                         return count;
+                     }();
         for (const auto& wide : lean.wide_in) {
             std::cerr << " in=" << wide.from << ">" << wide.to << "x" << wide.chunks
                       << (wide.from_masks ? "m" : "") << (wide.to_masks ? "m" : "");

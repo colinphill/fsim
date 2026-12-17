@@ -26674,12 +26674,18 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
             element_subtype, *element_width, depth + 1U, true); });
         // A nine-valued element: within a composite (a record's vector
         // field) and for an array of records, whose other fields need their
-        // own values; a whole vector of STD_ULOGIC takes its default
-        // elsewhere (KF-1216-13, KF-1217-5).
+        // own values; a whole vector of STD_ULOGIC takes its 'U' default
+        // elsewhere (KF-1216-13, KF-1217-5), but not a vector of a subtype
+        // whose left bound is another value (`range lo to '1'`, lo = 'X':
+        // audit r24, r23_d2's arr).
         const auto* element_definition = semantic::vhdl_base_type_definition(
             *specialized_hir_unit_, element_subtype.type_mark.target);
+        const auto all_u = [&](const PackedLogic4& element) {
+            const auto text = element.to_msb_string();
+            return std::ranges::all_of(text, [](const char c) { return c == 'U'; });
+        };
         if (!value
-            || (value->is_logic9() && depth == 0U
+            || (value->is_logic9() && depth == 0U && all_u(*value)
                 && (element_definition == nullptr
                     || element_definition->form != semantic::vhdl::TypeForm::record))) {
             return std::nullopt;
@@ -26783,12 +26789,21 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
             && static_cast<std::size_t>(*chain_left->left) < literals.size()) {
             left = literals[static_cast<std::size_t>(*chain_left->left)];
         }
+        // A left bound that is a constant (`range lo to '1'`, lo a
+        // constant): its value, folded as the integer and character
+        // bounds are (audit r23 F6, r24 F1).
+        if (!left && chain_left != nullptr && chain_left->left_expression) {
+            if (const auto position = hir_constant_integer(*chain_left->left_expression);
+                position && *position >= 0
+                && static_cast<std::size_t>(*position) < literals.size()) {
+                left = literals[static_cast<std::size_t>(*position)];
+            }
+        }
         // An element of a composite (a record's vector field) has no caller
-        // to give it 'U': STD_ULOGIC'LEFT (KF-1216-13, KF-1217-5). Not with
-        // a range whose left bound is not known here (`range lo to '1'`,
-        // lo a constant): its default is that bound, so none is given
-        // (audit r23 F6).
-        if (!left && depth > 0U && chain_left == nullptr) {
+        // to give it 'U': STD_ULOGIC'LEFT (KF-1216-13, KF-1217-5); a range
+        // bound not known here keeps that too, rather than leaving the
+        // whole composite without a default (KF-1217-10).
+        if (!left && depth > 0U) {
             left = 'U';
         }
         if (!scalar || !left || literals.find(*left) == std::string_view::npos) {

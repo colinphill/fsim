@@ -2457,6 +2457,7 @@ tests/fixtures/compliance/bf_vhdl_aggregate_range_choice_direction.vhd
 tests/fixtures/compliance/bf_vhdl_composite_by_reference.vhd
 tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
+tests/fixtures/compliance/bf_vhdl_constant_bound_std_ulogic_default.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
@@ -2498,6 +2499,7 @@ tests/fixtures/compliance/bf_vhdl_string_member_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_string_slice_out_actual.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_string_slice.vhd
+tests/fixtures/compliance/bf_vhdl_unconstrained_wide_element_reads.vhd
 tests/fixtures/compliance/bf_vhdl_value_sized_constant_range.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd
 tests/fixtures/compliance/d8_aggregate_unconstrained_rows.vhd
