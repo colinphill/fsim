@@ -1273,14 +1273,21 @@ void execute_container_operation(const VhdlShaped& operation,
             container_error(id, pc,
                 "a VHDL shaped value's element has the wrong width");
         }
-        PackedLogic4 payload = filler.is_logic9()
-            ? PackedLogic4::from_logic9_msb_string(
-                  std::string(static_cast<std::size_t>(count) * width, 'U'))
-            : PackedLogic4(static_cast<std::size_t>(count) * width,
-                  Logic4::zero);
-        for (std::uint64_t ordinal { }; ordinal < count; ++ordinal) {
-            payload.insert_bits(filler,
-                static_cast<std::size_t>(ordinal) * width);
+        // Every element is the filler: copied in doubling runs, the buffer's
+        // first contents never read (insert_bits promotes it to nine values
+        // for a nine-valued filler; closure audit 12-17 item 1: a 'U' text of
+        // the whole value converted per call was 57% of a record-array call).
+        const auto total = static_cast<std::size_t>(count) * width;
+        PackedLogic4 payload(total, Logic4::zero);
+        if (total != 0U) {
+            payload.insert_bits(filler, 0U);
+            for (std::size_t filled { width }; filled < total;) {
+                const auto run = std::min(filled, total - filled);
+                payload.insert_bits(payload.extract_bits(0U, run), filled);
+                filled += run;
+            }
+        } else if (filler.is_logic9()) {
+            payload = payload.promoted_to_logic9();
         }
         value.elements.push_back(std::move(payload));
         access.container(operation.target) = std::move(value);
@@ -1592,14 +1599,17 @@ void execute_container_operation(const VhdlShaped& operation,
         const auto count = static_cast<std::int64_t>(
             (left.width() + right.width()) / element_width);
         const auto total = left.width() + right.width();
-        PackedLogic4 joined = left.is_logic9() || right.is_logic9()
-            ? PackedLogic4::from_logic9_msb_string(std::string(total, 'U'))
-            : PackedLogic4(total, Logic4::zero);
+        // (Both parts overwrite the buffer; insert_bits promotes it for a
+        // nine-valued part, without a 'U' text of the whole value.)
+        PackedLogic4 joined(total, Logic4::zero);
         if (right.width() != 0U) {
             joined.insert_bits(right, 0U);
         }
         if (left.width() != 0U) {
             joined.insert_bits(left, right.width());
+        }
+        if ((left.is_logic9() || right.is_logic9()) && !joined.is_logic9()) {
+            joined = joined.promoted_to_logic9();
         }
         left = std::move(joined);
         range.right = range.descending ? range.left - (count - 1)
