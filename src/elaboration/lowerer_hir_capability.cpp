@@ -7196,6 +7196,35 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 && !hir_expression_range(*object->vhdl->initializer, hir_process_scope_)) {
                 return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
             }
+            // A slice of such a value by its own range, `x(x'range)`, has
+            // that range (8.5; KF-1217-1: taken as 1 ascending).
+            if (const auto sliced = specialized_hir_unit_->find_expression(
+                    *object->vhdl->initializer);
+                sliced && sliced->vhdl != nullptr
+                && sliced->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                && sliced->vhdl->operands.size() == 2U
+                && sliced->vhdl->operands.front() != prefix) {
+                const auto base = sliced->vhdl->operands[0];
+                const auto base_name = specialized_hir_unit_->find_expression(base);
+                const auto range = specialized_hir_unit_->find_expression(
+                    sliced->vhdl->operands[1]);
+                const auto base_declaration = hir_referenced_declaration(base);
+                if (base_name && base_name->vhdl != nullptr
+                    && base_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    && range && range->vhdl != nullptr
+                    && range->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                    && range->vhdl->operands.size() == 1U
+                    && range->vhdl->predefined_attribute
+                    && *range->vhdl->predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::range
+                    && base_declaration
+                    && hir_referenced_declaration(range->vhdl->operands.front())
+                        == base_declaration
+                    && hir_vhdl_runtime_string_prefix(base)
+                    && !hir_expression_range(base, hir_process_scope_)) {
+                    return hir_vhdl_runtime_string_bounds(base);
+                }
+            }
             // A qualified expression or a conversion to STRING of such a
             // value has the operand's index range (IEEE 1076-2008 9.3.5,
             // 9.3.6; KF-1217-1: taken as 1 ascending).
