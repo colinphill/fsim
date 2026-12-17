@@ -7196,6 +7196,27 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 && !hir_expression_range(*object->vhdl->initializer, hir_process_scope_)) {
                 return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
             }
+            // A qualified expression or a conversion to STRING of such a
+            // value has the operand's index range (IEEE 1076-2008 9.3.5,
+            // 9.3.6; KF-1217-1: taken as 1 ascending).
+            if (const auto initial_call = specialized_hir_unit_->find_expression(
+                    *object->vhdl->initializer);
+                initial_call && initial_call->vhdl != nullptr
+                && initial_call->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                && initial_call->vhdl->operands.size() == 1U
+                && initial_call->vhdl->operands.front() != prefix
+                && (initial_call->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+                    || hir_vhdl_string_identity_conversion(
+                        *initial_call->vhdl, *object->vhdl->initializer))) {
+                const auto operand = initial_call->vhdl->operands.front();
+                const auto operand_name = specialized_hir_unit_->find_expression(operand);
+                if (operand_name && operand_name->vhdl != nullptr
+                    && operand_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    && hir_vhdl_runtime_string_prefix(operand)
+                    && !hir_expression_range(operand, hir_process_scope_)) {
+                    return hir_vhdl_runtime_string_bounds(operand);
+                }
+            }
             const auto object_scope = object->vhdl->scope.valid()
                 ? object->vhdl->scope
                 : hir_process_scope_;
@@ -20491,19 +20512,35 @@ Lowerer::hir_vhdl_attribute_profile(
                 == semantic::vhdl::BuiltinTypeIdentity::
                     std_standard_bit_vector;
         }();
+        // STD.STANDARD STRING likewise (KF-1217-1: `constant k : string :=
+        // ck` took 1 to its length, not ck's range).
+        const auto targetless_predefined_string = [&] {
+            if (!subtype || subtype->type_mark.target.valid()
+                || subtype->domain != semantic::vhdl::ValueDomain::string
+                || !declaration->vhdl->scope.valid()) {
+                return false;
+            }
+            return hir_vhdl_standard_array_builtin_type(
+                       *subtype,
+                       declaration->vhdl->scope,
+                       hir_resolver())
+                == semantic::vhdl::BuiltinTypeIdentity::std_standard_string;
+        }();
         if (!direct_type
             && declaration->vhdl->form
                 == semantic::vhdl::DeclarationForm::constant
             && constant_initializer && subtype
             && subtype->constraints.empty()
             && (subtype->type_mark.target.valid()
-                || targetless_predefined_bit_vector)) {
+                || targetless_predefined_bit_vector
+                || targetless_predefined_string)) {
             const auto* array = subtype->type_mark.target.valid()
                 ? vhdl_array_definition(
                       *specialized_hir_unit_, subtype->type_mark.target)
                 : nullptr;
             if ((array != nullptr && array->array_dimensions.size() == 1U)
-                || targetless_predefined_bit_vector) {
+                || targetless_predefined_bit_vector
+                || targetless_predefined_string) {
                 const auto width = hir_expression_width(
                     source.operands.front(), process_scope);
                 auto value_declaration = *declaration->vhdl;

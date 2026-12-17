@@ -24425,6 +24425,15 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_string_actual_range(
             }
         }
     }
+    // A name keeps its own range: an unconstrained constant has its value's
+    // (6.4.2.2: `constant k : string := ck` is ck's), not 1 to its length
+    // (KF-1217-1).
+    if (!string_range && !parameterless_function_name && actual_expression_view
+        && actual_expression_view->vhdl != nullptr
+        && actual_expression_view->vhdl->kind == semantic::vhdl::ExpressionKind::name
+        && hir_vhdl_predefined_string_type(formal_subtype)) {
+        string_range = hir_expression_range(actual, hir_process_scope_);
+    }
     if (!string_range && !parameterless_function_name
         && (!actual_expression_view
             || actual_expression_view->vhdl == nullptr
