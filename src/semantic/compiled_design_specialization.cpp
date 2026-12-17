@@ -14122,34 +14122,73 @@ private:
                 // elements as the value has. (First: a packed value of such
                 // a value carries the bounds of its bit layout, the leftmost
                 // element highest, not the value's.)
-                std::optional<std::pair<std::int64_t, std::int64_t>> bounds;
-                const auto written = unit_.find_expression(*declaration->vhdl->initializer);
-                if (written && written->vhdl != nullptr
-                    && (written->vhdl->kind == vhdl::ExpressionKind::string_literal
-                        || (written->vhdl->kind == vhdl::ExpressionKind::aggregate
-                            && vhdl::positional_aggregate(*written->vhdl))
-                        || written->vhdl->kind == vhdl::ExpressionKind::concatenation
-                        || (written->vhdl->kind == vhdl::ExpressionKind::binary
-                            && vhdl_folded_operation(*written->vhdl).operation
-                                == vhdl::PredefinedOperation::concatenate))) {
-                    auto length = vhdl_value_shape_length(*declaration->vhdl->initializer, 0U);
-                    if (!length) {
-                        // (A concatenation's shape: its value's length.)
-                        if (const auto whole = evaluate_vhdl_value(*declaration->vhdl->initializer)) {
-                            if (whole->kind == VhdlConstantValue::Kind::packed) {
-                                length = static_cast<std::int64_t>(whole->packed.bits.size());
-                            } else if (whole->kind == VhdlConstantValue::Kind::array) {
-                                length = static_cast<std::int64_t>(whole->elements.size());
+                // Also (audit r19 F3b): a name of another unconstrained
+                // constant has that constant's bounds: the rule applies
+                // through it, recursively.
+                const auto context_bounds = [&](const auto& self, const ExpressionId initializer,
+                                                const std::size_t depth)
+                    -> std::optional<std::pair<std::int64_t, std::int64_t>> {
+                    if (depth > 8U) {
+                        return std::nullopt;
+                    }
+                    const auto written = unit_.find_expression(initializer);
+                    if (!written || written->vhdl == nullptr) {
+                        return std::nullopt;
+                    }
+                    const auto& node = *written->vhdl;
+                    const auto folded = node.kind == vhdl::ExpressionKind::binary
+                            || node.kind == vhdl::ExpressionKind::unary
+                        ? std::optional { vhdl_folded_operation(node).operation }
+                        : std::nullopt;
+                    using Operation = vhdl::PredefinedOperation;
+                    if (node.kind == vhdl::ExpressionKind::string_literal
+                        || (node.kind == vhdl::ExpressionKind::aggregate
+                            && vhdl::positional_aggregate(node))
+                        || node.kind == vhdl::ExpressionKind::concatenation
+                        || folded == Operation::concatenate) {
+                        auto length = vhdl_value_shape_length(initializer, 0U);
+                        if (!length) {
+                            // (A concatenation's shape: its value's length.)
+                            if (const auto whole = evaluate_vhdl_value(initializer)) {
+                                if (whole->kind == VhdlConstantValue::Kind::packed) {
+                                    length = static_cast<std::int64_t>(whole->packed.bits.size());
+                                } else if (whole->kind == VhdlConstantValue::Kind::array) {
+                                    length = static_cast<std::int64_t>(whole->elements.size());
+                                }
                             }
                         }
-                    }
-                    const auto start = index_subtype_start(subtype, definition);
-                    if (length && *length > 0 && start) {
+                        const auto start = index_subtype_start(subtype, definition);
+                        if (!length || *length <= 0 || !start) {
+                            return std::nullopt;
+                        }
                         const auto right = start->second ? start->first - (*length - 1)
                                                          : start->first + (*length - 1);
-                        bounds = std::pair { start->first, right };
+                        return std::pair { start->first, right };
                     }
-                }
+                    // (A predefined logical operation has its left operand's
+                    // index range, 9.2.2: not applied here until the
+                    // run-time bounds of such a constant follow it too,
+                    // KF-1216-22 - either alone would disagree with the
+                    // other.)
+                    if (node.kind == vhdl::ExpressionKind::name) {
+                        const auto named = named_declaration(
+                            detail::ResolutionMemo::NamedDeclaration::attribute_prefix,
+                            initializer, attribute_prefix);
+                        const auto other = named ? unit_.find_declaration(*named) : std::nullopt;
+                        if (other && other->vhdl != nullptr
+                            && other->vhdl->form == vhdl::DeclarationForm::constant
+                            && other->vhdl->initializer && other->vhdl->subtype
+                            && std::ranges::none_of(other->vhdl->subtype->constraints,
+                                [](const vhdl::RangeConstraint& constraint) {
+                                    return constraint.kind == vhdl::RangeKind::array_index;
+                                })) {
+                            return self(self, *other->vhdl->initializer, depth + 1U);
+                        }
+                    }
+                    return std::nullopt;
+                };
+                std::optional<std::pair<std::int64_t, std::int64_t>> bounds
+                    = context_bounds(context_bounds, *declaration->vhdl->initializer, 0U);
                 const auto value = bounds ? std::nullopt
                                           : evaluate_vhdl_value(*declaration->vhdl->initializer);
                 if (value && value->kind == VhdlConstantValue::Kind::packed

@@ -20,6 +20,10 @@ architecture sim of bf_vhdl_concatenation_constant_range is
   constant C1_L : integer := C1'left;
   constant C1_R : integer := C1'right;
   constant C4_L : integer := C4'left;
+  -- A constant initialized by another such constant has its bounds.
+  constant C5 : bit_vector := BC;
+  constant C5_L : integer := C5'left;
+  signal s5 : bit_vector(C5'range);
   signal sbc : bit_vector(BC'range);
   signal s1 : bit_vector(C1'range);
   signal s3 : string(C3'range);
@@ -33,7 +37,9 @@ begin
     assert C2'left = 0 and C2'right = 1 report "C2" severity failure;
     assert C3'left = 1 and C3'right = 5 and s3'left = 1 and s3'right = 5 report "C3" severity failure;
     assert C4'left = 0 and C4'right = 4 and C4_L = 0 report "C4" severity failure;
-    assert BC = "10011" and C1 = "10101" and C4 = "11010" report "values" severity failure;
+    assert C5'left = 0 and C5'right = 4 and C5_L = 0 and s5'left = 0 and s5'right = 4
+      report "C5" severity failure;
+    assert BC = "10011" and C1 = "10101" and C4 = "11010" and C5 = BC report "values" severity failure;
     report "PASS";
     wait;
   end process;
