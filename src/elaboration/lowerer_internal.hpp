@@ -2513,6 +2513,12 @@ private:
     // 2 with an array element of the dynamic element's record between them
     // (`v(i).r(2).f`), which no path places (audit r20b T2-T4).
     [[nodiscard]] int hir_vhdl_dynamic_below_member(semantic::ExpressionId expression) const;
+    // `X'range` / `X'reverse_range` (`range` is X'left to X'right or the
+    // reverse) of a run-time STRING X whose direction is static though its
+    // bounds are not: that direction (descending), reversed for
+    // 'REVERSE_RANGE; nullopt otherwise (audit r20 R9).
+    [[nodiscard]] std::optional<bool> hir_vhdl_string_prefix_range_direction(
+        const semantic::vhdl::RangeConstraint& range) const;
     [[nodiscard]] std::optional<bool> hir_vhdl_range_direction(
         const semantic::vhdl::RangeConstraint& range,
         semantic::ScopeId process_scope) const;

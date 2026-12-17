@@ -3763,7 +3763,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
     if (!left || !right) {
         return std::nullopt;
     }
-    const bool descending = range.direction_from_bounds
+    bool descending = range.direction_from_bounds
         ? hir_vhdl_range_direction(range, hir_process_scope_)
               .value_or(range.descending)
         : range.descending;
@@ -3796,6 +3796,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_range_length(
             span != nullptr ? *span : hir_source_span(range.source));
         if (runtime && *runtime) {
             runtime_ascending = **runtime;
+        } else if (const auto prefix_direction
+                   = hir_vhdl_string_prefix_range_direction(range)) {
+            // A STRING X whose bounds only run time gives but whose
+            // direction is static: its direction (audit r20 R9: the
+            // placeholder direction gave a negative length).
+            descending = *prefix_direction;
         }
     }
     auto distance = binary(BinaryOperator::subtract_signed, integer(),

@@ -2897,7 +2897,14 @@ bool Lowerer::initialize_hir_declarations(
                             // `X'range` takes X's direction (IEEE 1076-2008 5.3.2.2); a STRING
                             // register models an ascending index when it is unknown.
                             const auto static_direction = range.direction_from_bounds
-                                ? hir_vhdl_range_direction(range, hir_process_scope_)
+                                ? [&] {
+                                      // (Or X's own static STRING direction:
+                                      // audit r20 R9, `k'reverse_range`.)
+                                      const auto direction = hir_vhdl_range_direction(
+                                          range, hir_process_scope_);
+                                      return direction ? direction
+                                                       : hir_vhdl_string_prefix_range_direction(range);
+                                  }()
                                 : std::optional<bool> { range.descending };
                             const bool descending = static_direction.value_or(false);
                             // `string(s'range)` of an `s` whose direction only

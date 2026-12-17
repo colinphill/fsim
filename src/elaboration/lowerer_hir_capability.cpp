@@ -5885,6 +5885,31 @@ Lowerer::hir_vhdl_range_record_element(const semantic::ExpressionId object,
     return std::nullopt;
 }
 
+std::optional<bool> Lowerer::hir_vhdl_string_prefix_range_direction(
+    const semantic::vhdl::RangeConstraint& range) const
+{
+    if (!range.direction_from_bounds || !range.left_expression) {
+        return std::nullopt;
+    }
+    const auto left_call = specialized_hir_unit_->find_expression(*range.left_expression);
+    if (!left_call || left_call->vhdl == nullptr
+        || left_call->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || left_call->vhdl->operands.size() != 1U
+        || (!hir_attribute_is(*left_call->vhdl, Attribute::left)
+            && !hir_attribute_is(*left_call->vhdl, Attribute::right))) {
+        return std::nullopt;
+    }
+    const auto prefix = left_call->vhdl->operands.front();
+    if (!hir_vhdl_runtime_string_prefix(prefix)) {
+        return std::nullopt;
+    }
+    const auto bounds = hir_vhdl_runtime_string_bounds(prefix);
+    if (bounds.descending_register || bounds.runtime_direction) {
+        return std::nullopt;
+    }
+    return bounds.descending != hir_attribute_is(*left_call->vhdl, Attribute::right);
+}
+
 std::optional<bool> Lowerer::hir_vhdl_range_direction(
     const semantic::vhdl::RangeConstraint& range,
     const semantic::ScopeId process_scope) const
@@ -7129,6 +7154,18 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                     return constraint.kind
                         == semantic::vhdl::RangeKind::array_index;
                 })) {
+            // A copy of another STRING whose bounds only run time gives (an
+            // unconstrained formal, another such constant): that value's
+            // bounds (6.4.2.2; audit r20 R9: taken as 1 ascending).
+            if (const auto initial_name = specialized_hir_unit_->find_expression(
+                    *object->vhdl->initializer);
+                initial_name && initial_name->vhdl != nullptr
+                && initial_name->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                && *object->vhdl->initializer != prefix
+                && hir_vhdl_runtime_string_prefix(*object->vhdl->initializer)
+                && !hir_expression_range(*object->vhdl->initializer, hir_process_scope_)) {
+                return hir_vhdl_runtime_string_bounds(*object->vhdl->initializer);
+            }
             const auto object_scope = object->vhdl->scope.valid()
                 ? object->vhdl->scope
                 : hir_process_scope_;
