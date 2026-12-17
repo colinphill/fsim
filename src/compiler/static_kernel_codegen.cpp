@@ -358,7 +358,10 @@ static_assert(offsetof(runtime::simir::StaticKernelProgramSite, strings_in) == 2
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, strings_out) == 260U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, clear) == 264U);
 static_assert(offsetof(runtime::simir::StaticKernelProgramSite, clear_count) == 272U);
-static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 280U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, runs) == 280U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, runs_in) == 288U);
+static_assert(offsetof(runtime::simir::StaticKernelProgramSite, runs_out) == 292U);
+static_assert(sizeof(runtime::simir::StaticKernelProgramSite) == 296U);
 static_assert(offsetof(runtime::simir::StaticKernelString, data) == 0U);
 static_assert(offsetof(runtime::simir::StaticKernelString, size) == 8U);
 static_assert(offsetof(runtime::simir::StaticKernelString, capacity) == 16U);
@@ -6111,7 +6114,9 @@ private:
                 }
                 return true;
             case KOp::wide_part_insert:
-                reads = { inst.y, inst.z };
+                // A wide source (sub 1) is wide storage, never local.
+                reads = inst.sub == 1U ? std::vector<std::uint32_t> { inst.z }
+                                       : std::vector<std::uint32_t> { inst.y, inst.z };
                 return true;
             case KOp::wide_alu: {
                 // The narrow operands (a shift amount, a condition, a
@@ -6699,7 +6704,8 @@ private:
         auto* member = ir.CreateZExt(member32, i64_);
         auto* row = ir.CreateLoad(ptr_, ir.CreateInBoundsGEP(ptr_, rows, member));
         require(ir.CreateIsNotNull(row), "pcall_row");
-        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_), constant(280U)));
+        auto* site = ir.CreateInBoundsGEP(i8_, row, ir.CreateMul(ir.CreateZExt(z, i64_),
+            constant(sizeof(runtime::simir::StaticKernelProgramSite))));
         require(ir.CreateAnd(
                     ir.CreateICmpEQ(ir.CreateLoad(i32_, field(site, 0U)),
                         llvm::ConstantInt::get(i32_, 1U)),
@@ -6913,6 +6919,61 @@ private:
         };
         copy_words(llvm::ConstantInt::get(i32_, 0U), in, registers, callee_registers,
             "pcall_in");
+        // Wide registers (StaticKernelProgramSite::runs): runs [first,
+        // first + count), each one block of register-file pairs copied, or
+        // cleared.
+        auto* wide_runs = ir.CreateLoad(ptr_, field(site, 280U));
+        auto* runs_in = ir.CreateLoad(i32_, field(site, 288U));
+        auto* runs_out = ir.CreateLoad(i32_, field(site, 292U));
+        const auto copy_runs = [&](llvm::Value* first, llvm::Value* count, llvm::Value* from,
+                                   llvm::Value* to, const char* name) {
+            auto* head = llvm::BasicBlock::Create(context_, std::string { name } + "_head",
+                fn);
+            auto* body = llvm::BasicBlock::Create(context_, std::string { name } + "_body",
+                fn);
+            auto* copy = llvm::BasicBlock::Create(context_, std::string { name } + "_copy",
+                fn);
+            auto* zero = llvm::BasicBlock::Create(context_, std::string { name } + "_zero",
+                fn);
+            auto* next = llvm::BasicBlock::Create(context_, std::string { name } + "_next",
+                fn);
+            auto* after = llvm::BasicBlock::Create(context_, std::string { name } + "_end",
+                fn);
+            ir.CreateStore(llvm::ConstantInt::get(i32_, 0U), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(head);
+            auto* index = ir.CreateLoad(i32_, counter);
+            ir.CreateCondBr(ir.CreateICmpULT(index, count), body, after);
+            ir.SetInsertPoint(body);
+            auto* run = ir.CreateZExt(ir.CreateShl(ir.CreateAdd(first, index), 2U), i64_);
+            const auto word = [&](const std::uint64_t at) {
+                return ir.CreateZExt(ir.CreateLoad(i32_,
+                                         ir.CreateInBoundsGEP(i32_, wide_runs,
+                                             ir.CreateAdd(run, constant(at)))),
+                    i64_);
+            };
+            auto* source = word(0U);
+            auto* target = word(1U);
+            // (A pair is two words, 16 bytes.)
+            auto* bytes = ir.CreateShl(word(2U), 4U);
+            auto* target_address = ir.CreateInBoundsGEP(i64_, to, ir.CreateShl(target, 1U));
+            const llvm::Align align { 8U };
+            ir.CreateCondBr(ir.CreateICmpNE(word(3U), constant(0U)), zero, copy);
+            ir.SetInsertPoint(copy);
+            ir.CreateMemCpy(target_address, align,
+                ir.CreateInBoundsGEP(i64_, from, ir.CreateShl(source, 1U)), align, bytes);
+            ir.CreateBr(next);
+            ir.SetInsertPoint(zero);
+            ir.CreateMemSet(target_address, llvm::ConstantInt::get(i8_, 0U), bytes, align);
+            ir.CreateBr(next);
+            ir.SetInsertPoint(next);
+            ir.CreateStore(
+                ir.CreateAdd(index, llvm::ConstantInt::get(i32_, 1U)), counter);
+            ir.CreateBr(head);
+            ir.SetInsertPoint(after);
+        };
+        copy_runs(llvm::ConstantInt::get(i32_, 0U), runs_in, registers, callee_registers,
+            "pcall_runs_in");
         // `checks`: live, unread, in_check, in_zero, out_check, out_zero
         // pairs (StaticKernelProgramSite).
         auto* checks = ir.CreateLoad(ptr_, field(site, 152U));
@@ -7163,6 +7224,7 @@ private:
         swap_headers("pcall_swap_back");
         copy_strings(strings_in, ir.CreateAdd(strings_in, strings_out), "pcall_strings_out");
         copy_words(in, out, callee_registers, registers, "pcall_out");
+        copy_runs(runs_in, runs_out, callee_registers, registers, "pcall_runs_out");
         each_pair(out_check_end, out_zero_end, "pcall_out_zero", clear(registers));
         ir.CreateBr(done);
         ir.SetInsertPoint(finish);
@@ -14077,7 +14139,12 @@ private:
             builder_.CreateOr(storage_is(3U), builder_.CreateOr(storage_is(1U), storage_is(2U))));
         ok = builder_.CreateAnd(ok, builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
                                         llvm::ConstantInt::get(i32_, element_width)));
-        ok = builder_.CreateAnd(ok, builder_.CreateNot(four_planes(element.info)));
+        // A nine-valued element (mem_part_four_planes): kernel-held words
+        // with its 'U' and weak masks; otherwise two planes.
+        const bool four = (inst.imm_b & detail::mem_part_four_planes) != 0U;
+        ok = builder_.CreateAnd(ok, four
+                ? builder_.CreateAnd(storage_is(3U), four_planes(element.info))
+                : builder_.CreateNot(four_planes(element.info)));
         fail_unless(ok, at);
         const auto location = wide_memory_location(element, detail::wide_chunks(element_width));
         const auto signed_constant = [&](const std::int64_t value) {
@@ -14166,16 +14233,39 @@ private:
                                        builder_.CreateAnd(plane_bits(1U, position), window),
                                        background),
                     m) };
+            // The part's 'U' and weak masks (bits outside the window read
+            // X); masks the destination cannot hold deoptimize before it
+            // is written (a wide one without mask chunks, weak elements in
+            // a body without weak support).
+            llvm::Value* unknown = constant(0U);
+            llvm::Value* weak = constant(0U);
+            if (four) {
+                unknown = builder_.CreateAnd(plane_bits(2U, position), window);
+                weak = builder_.CreateAnd(plane_bits(3U, position), window);
+                const bool held_masks = !wide
+                    || (inst.imm_b & detail::mem_part_destination_masks) != 0U;
+                llvm::Value* refused = held_masks
+                    ? static_cast<llvm::Value*>(llvm::ConstantInt::getFalse(context_))
+                    : nonzero(builder_.CreateOr(unknown, weak));
+                if (!weak_mode()) {
+                    refused = builder_.CreateOr(refused, nonzero(weak));
+                }
+                if (!llvm::isa<llvm::ConstantInt>(refused)) {
+                    fail_unless(builder_.CreateNot(refused), at);
+                }
+            }
             if (!wide) {
                 store_register(inst.d, result);
-                break;
+                last_unknown_ = unknown;
+                last_weak_ = four && weak_mode() ? weak : nullptr;
+                return;
             }
             builder_.CreateStore(result.a, dynamic_chunk_address(inst.d, constant(chunk), 0U));
             builder_.CreateStore(result.b, dynamic_chunk_address(inst.d, constant(chunk), 1U));
             if ((inst.imm_b & detail::mem_part_destination_masks) != 0U) {
                 const auto masks = inst.d + static_cast<std::uint32_t>(chunks);
-                builder_.CreateStore(constant(0U), dynamic_chunk_address(masks, constant(chunk), 0U));
-                builder_.CreateStore(constant(0U), dynamic_chunk_address(masks, constant(chunk), 1U));
+                builder_.CreateStore(unknown, dynamic_chunk_address(masks, constant(chunk), 0U));
+                builder_.CreateStore(weak, dynamic_chunk_address(masks, constant(chunk), 1U));
             }
         }
         last_unknown_ = constant(0U);
@@ -14192,6 +14282,10 @@ private:
     /// element) deoptimizes.
     void emit_mem_part_write(const KInst& inst, const std::uint32_t at)
     {
+        if (inst.width > 64U) {
+            emit_mem_part_write_wide(inst, at);
+            return;
+        }
         const auto& part = body_.parts[inst.aux - 1U];
         const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
         const auto value = load_register(inst.x);
@@ -14211,13 +14305,18 @@ private:
         auto* ok = builder_.CreateAnd(element.in_range, builder_.CreateOr(held, slot));
         ok = builder_.CreateAnd(ok, builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
                                         llvm::ConstantInt::get(i32_, element_width)));
-        ok = builder_.CreateAnd(ok, builder_.CreateNot(four_planes(element.info)));
+        // A nine-valued element (mem_part_four_planes): kernel-held words
+        // that store the source's 'U' and weak masks too.
+        const bool four = (inst.imm_b & detail::mem_part_four_planes) != 0U;
+        ok = builder_.CreateAnd(ok, four
+                ? builder_.CreateAnd(held, four_planes(element.info))
+                : builder_.CreateNot(four_planes(element.info)));
         ok = builder_.CreateAnd(ok, builder_.CreateNot(builder_.CreateAnd(two_state,
                                         nonzero(builder_.CreateAnd(value.b,
                                             constant(mask_of(inst.width)))))));
         ok = builder_.CreateAnd(ok, builder_.CreateOr(builder_.CreateNot(fields.write),
                                         builder_.CreateAnd(fields.follows, fields.inside)));
-        if ((inst.imm_b & 1U) != 0U) {
+        if (!four && (inst.imm_b & 1U) != 0U) {
             // The register keeps 'U' and weak elements, the element does
             // not: a source with them is the reference's.
             auto* masks = unknown_of(inst.x);
@@ -14236,6 +14335,57 @@ private:
         const Pair placed {
             builder_.CreateAnd(builder_.CreateLShr(value.a, fields.first_bit), fields.bits),
             builder_.CreateAnd(builder_.CreateLShr(value.b, fields.first_bit), fields.bits) };
+        if (four) {
+            // The source's masks into the element's mask planes (none
+            // without imm_b bit 0), before the value's planes, whose store
+            // skips an unchanged value: a kernel-held element announces no
+            // change.
+            llvm::Value* unknown = constant(0U);
+            llvm::Value* weak = constant(0U);
+            if ((inst.imm_b & 1U) != 0U) {
+                unknown = unknown_of(inst.x);
+                if (weak_mode()) {
+                    weak = weak_of(inst.x);
+                }
+            }
+            auto* bit = builder_.CreateAdd(location.bit, fields.offset);
+            auto* word = builder_.CreateLShr(bit, constant(6U));
+            auto* shift = builder_.CreateAnd(bit, constant(63U));
+            auto* spans = builder_.CreateAnd(
+                builder_.CreateICmpUGT(builder_.CreateAdd(shift, fields.count), constant(64U)),
+                builder_.CreateICmpULT(builder_.CreateAdd(word, constant(1U)), location.words));
+            auto* spill = builder_.CreateAnd(builder_.CreateSub(constant(64U), shift),
+                constant(63U));
+            const auto put_plane = [&](const std::uint64_t plane, llvm::Value* bits) {
+                auto* field = builder_.CreateAnd(
+                    builder_.CreateLShr(bits, fields.first_bit), fields.bits);
+                auto* first = builder_.CreateAdd(location.arena_offset,
+                    builder_.CreateMul(location.words, constant(plane)));
+                auto* low_address = builder_.CreateInBoundsGEP(i64_, arena_,
+                    builder_.CreateAdd(first, word));
+                auto* low = builder_.CreateLoad(i64_, low_address);
+                builder_.CreateStore(builder_.CreateOr(
+                                         builder_.CreateAnd(low, builder_.CreateNot(
+                                             builder_.CreateShl(fields.bits, shift))),
+                                         builder_.CreateShl(field, shift)),
+                    low_address);
+                // The field's bits past the word, into the next.
+                auto* high_address = builder_.CreateInBoundsGEP(i64_, arena_,
+                    builder_.CreateAdd(first,
+                        builder_.CreateSelect(spans, builder_.CreateAdd(word, constant(1U)),
+                            word)));
+                auto* high = builder_.CreateLoad(i64_, high_address);
+                builder_.CreateStore(builder_.CreateSelect(spans,
+                                         builder_.CreateOr(
+                                             builder_.CreateAnd(high, builder_.CreateNot(
+                                                 builder_.CreateLShr(fields.bits, spill))),
+                                             builder_.CreateLShr(field, spill)),
+                                         high),
+                    high_address);
+            };
+            put_plane(2U, unknown);
+            put_plane(3U, weak);
+        }
         // A kernel-held element announces no change (as the whole-element
         // store).
         auto* silent = builder_.CreateOr(held, nonzero(builder_.CreateAnd(flags, constant(8U))));
@@ -17089,6 +17239,193 @@ private:
                 constant(static_cast<std::uint64_t>(reg) * 2U + plane)));
     }
 
+    /// Puts the `width` bits of the words `source(k)` (k an i64 value) at
+    /// bit `offset` of the words whose addresses are `target(word)`, keeping
+    /// the others, in a word loop over the source's words (closure audit
+    /// item 1: a record placed into an array of records).
+    template <typename Source, typename Target>
+    void emit_place_bits(const std::uint32_t width, const Source& source,
+        const Target& target, llvm::Value* offset)
+    {
+        const auto chunks = detail::wide_chunks(width);
+        const auto last_bits = width - 64U * (chunks - 1U);
+        (void)word_loop(constant(chunks), Carried {},
+            [&](llvm::Value* index, const Carried&) {
+                auto* last = builder_.CreateICmpEQ(index, constant(chunks - 1U));
+                auto* bits = builder_.CreateSelect(last, constant(last_bits), constant(64U));
+                auto* m = builder_.CreateSelect(last, constant(mask_of(last_bits)),
+                    constant(mask_of(64U)));
+                auto* value = builder_.CreateAnd(source(index), m);
+                auto* bit = builder_.CreateAdd(offset, builder_.CreateShl(index, constant(6U)));
+                auto* word = builder_.CreateLShr(bit, constant(6U));
+                auto* shift = builder_.CreateAnd(bit, constant(63U));
+                auto* spans = builder_.CreateAnd(builder_.CreateICmpNE(shift, constant(0U)),
+                    builder_.CreateICmpUGT(builder_.CreateAdd(shift, bits), constant(64U)));
+                auto* spill = builder_.CreateAnd(builder_.CreateSub(constant(64U), shift),
+                    constant(63U));
+                auto* low_address = target(word);
+                auto* low = builder_.CreateLoad(i64_, low_address);
+                builder_.CreateStore(builder_.CreateOr(
+                                         builder_.CreateAnd(low,
+                                             builder_.CreateNot(builder_.CreateShl(m, shift))),
+                                         builder_.CreateShl(value, shift)),
+                    low_address);
+                // (Without a spill the low word again, unchanged.)
+                auto* high_address = target(builder_.CreateSelect(spans,
+                    builder_.CreateAdd(word, constant(1U)), word));
+                auto* high = builder_.CreateLoad(i64_, high_address);
+                builder_.CreateStore(builder_.CreateSelect(spans,
+                                         builder_.CreateOr(
+                                             builder_.CreateAnd(high,
+                                                 builder_.CreateNot(builder_.CreateLShr(m, spill))),
+                                             builder_.CreateLShr(value, spill)),
+                                         high),
+                    high_address);
+                return Carried {};
+            });
+    }
+
+    /// A part write's field is the whole source, in order, inside the
+    /// target (part_write_fields).
+    [[nodiscard]] llvm::Value* whole_part_field(const PartWriteFields& fields,
+        const std::uint32_t source_width)
+    {
+        return builder_.CreateAnd(builder_.CreateAnd(fields.follows, fields.inside),
+            builder_.CreateAnd(builder_.CreateICmpEQ(fields.first_bit, constant(0U)),
+                builder_.CreateICmpEQ(fields.count, constant(source_width))));
+    }
+
+    /// KOp::wide_part_insert sub 1: a wide source y (chunks, then mask chunks
+    /// with imm_b bit 0) placed whole into a copy of the target x, as
+    /// execute_wide; a write of only part of it deoptimizes.
+    void emit_wide_part_insert_wide(const KInst& inst, const std::uint32_t at)
+    {
+        const auto& part = body_.parts[inst.aux];
+        const auto chunks = detail::wide_chunks(inst.width);
+        const auto source_chunks = detail::wide_chunks(part.width);
+        const bool masks = inst.imm_a != 0U;
+        const bool source_masks = (inst.imm_b & 1U) != 0U;
+        const auto fields = part_write_fields(part, load_register(inst.z), inst.width);
+        fail_unless(builder_.CreateOr(builder_.CreateNot(fields.write),
+                        whole_part_field(fields, part.width)),
+            at);
+        if (inst.d != inst.x) {
+            const auto copied = masks ? 2U * chunks : chunks;
+            (void)word_loop(constant(copied), Carried {},
+                [&](llvm::Value* index, const Carried&) {
+                    for (std::uint64_t word = 0U; word < 2U; ++word) {
+                        builder_.CreateStore(builder_.CreateLoad(i64_,
+                                                 dynamic_chunk_address(inst.x, index, word)),
+                            dynamic_chunk_address(inst.d, index, word));
+                    }
+                    return Carried {};
+                });
+        }
+        auto* store = llvm::BasicBlock::Create(context_, "wide_part_place", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "wide_part_placed", &function_);
+        builder_.CreateCondBr(fields.write, store, done);
+        builder_.SetInsertPoint(store);
+        for (std::uint64_t plane = 0U; plane < 2U; ++plane) {
+            emit_place_bits(part.width,
+                [&](llvm::Value* index) {
+                    return builder_.CreateLoad(i64_, dynamic_chunk_address(inst.y, index, plane));
+                },
+                [&](llvm::Value* word) { return dynamic_chunk_address(inst.d, word, plane); },
+                fields.offset);
+            if (masks) {
+                emit_place_bits(part.width,
+                    [&](llvm::Value* index) -> llvm::Value* {
+                        return source_masks
+                            ? static_cast<llvm::Value*>(builder_.CreateLoad(i64_,
+                                  dynamic_chunk_address(inst.y + source_chunks, index, plane)))
+                            : constant(0U);
+                    },
+                    [&](llvm::Value* word) {
+                        return dynamic_chunk_address(inst.d + chunks, word, plane);
+                    },
+                    fields.offset);
+            }
+        }
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+    }
+
+    /// KOp::mem_write sub 2 of a wide source (chunks, then mask chunks with
+    /// imm_b bit 0): placed whole into a kernel-held element in place, its
+    /// masks into a four-plane element's mask planes. Anything else (other
+    /// storage, a two-state array, masks a two-plane element cannot hold, a
+    /// write of only part of the source) deoptimizes.
+    void emit_mem_part_write_wide(const KInst& inst, const std::uint32_t at)
+    {
+        const auto& part = body_.parts[inst.aux - 1U];
+        const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
+        const auto source_chunks = detail::wide_chunks(inst.width);
+        const bool four = (inst.imm_b & detail::mem_part_four_planes) != 0U;
+        const bool source_masks = (inst.imm_b & 1U) != 0U;
+        const auto index = load_register(inst.y);
+        const auto base = load_register(inst.z);
+        const auto element = memory_element(inst.d, index, inst.offset,
+            (inst.flags & detail::flag_linear) != 0U);
+        auto* flags = builder_.CreateZExt(info_field(element.info, i32_, 60U), i64_);
+        auto* two_state = nonzero(builder_.CreateAnd(flags, constant(1U)));
+        auto* held = builder_.CreateICmpEQ(element.storage, llvm::ConstantInt::get(i32_, 3U));
+        const auto fields = part_write_fields(part, base, element_width);
+        auto* ok = builder_.CreateAnd(element.in_range, held);
+        ok = builder_.CreateAnd(ok, builder_.CreateICmpEQ(info_field(element.info, i32_, 56U),
+                                        llvm::ConstantInt::get(i32_, element_width)));
+        ok = builder_.CreateAnd(ok, four ? four_planes(element.info)
+                                         : builder_.CreateNot(four_planes(element.info)));
+        ok = builder_.CreateAnd(ok, builder_.CreateNot(two_state));
+        ok = builder_.CreateAnd(ok, builder_.CreateOr(builder_.CreateNot(fields.write),
+                                        whole_part_field(fields, inst.width)));
+        if (!four && source_masks) {
+            // A two-plane element holds no 'U' or weak elements.
+            const auto last_bits = inst.width - 64U * (source_chunks - 1U);
+            const auto any = word_loop(constant(source_chunks), Carried { constant(0U) },
+                [&](llvm::Value* chunk, const Carried& carried) {
+                    auto* m = builder_.CreateSelect(
+                        builder_.CreateICmpEQ(chunk, constant(source_chunks - 1U)),
+                        constant(mask_of(last_bits)), constant(mask_of(64U)));
+                    auto* bits = builder_.CreateOr(
+                        builder_.CreateLoad(i64_,
+                            dynamic_chunk_address(inst.x + source_chunks, chunk, 0U)),
+                        builder_.CreateLoad(i64_,
+                            dynamic_chunk_address(inst.x + source_chunks, chunk, 1U)));
+                    return Carried { builder_.CreateOr(carried[0], builder_.CreateAnd(bits, m)) };
+                });
+            ok = builder_.CreateAnd(ok, builder_.CreateNot(nonzero(any[0])));
+        }
+        fail_unless(ok, at);
+        auto* store = llvm::BasicBlock::Create(context_, "mem_part_place", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "mem_part_placed", &function_);
+        builder_.CreateCondBr(fields.write, store, done);
+        builder_.SetInsertPoint(store);
+        const auto location = wide_memory_location(element, detail::wide_chunks(element_width));
+        auto* bit = builder_.CreateAdd(location.bit, fields.offset);
+        const auto planes = four ? 4U : 2U;
+        for (std::uint64_t plane = 0U; plane < planes; ++plane) {
+            auto* plane_first = builder_.CreateAdd(location.arena_offset,
+                builder_.CreateMul(location.words, constant(plane)));
+            emit_place_bits(inst.width,
+                [&](llvm::Value* chunk) -> llvm::Value* {
+                    if (plane < 2U) {
+                        return builder_.CreateLoad(i64_, dynamic_chunk_address(inst.x, chunk, plane));
+                    }
+                    return source_masks
+                        ? static_cast<llvm::Value*>(builder_.CreateLoad(i64_,
+                              dynamic_chunk_address(inst.x + source_chunks, chunk, plane - 2U)))
+                        : constant(0U);
+                },
+                [&](llvm::Value* word) {
+                    return builder_.CreateInBoundsGEP(i64_, arena_,
+                        builder_.CreateAdd(plane_first, word));
+                },
+                bit);
+        }
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+    }
+
     /// KOp::wide_part_insert, as execute_wide: the part selection of the
     /// base register z (kernel_word::dynamic_part_write) places the narrow
     /// source y into a copy of the target x. The selection's in-range
@@ -17099,6 +17436,10 @@ private:
     /// nothing.
     void emit_wide_part_insert(const KInst& inst, const std::uint32_t at)
     {
+        if (inst.sub == 1U) {
+            emit_wide_part_insert_wide(inst, at);
+            return;
+        }
         const auto& part = body_.parts[inst.aux];
         const auto chunks = detail::wide_chunks(inst.width);
         const bool masks = inst.imm_a != 0U;

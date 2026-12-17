@@ -139,6 +139,12 @@ constexpr std::uint64_t mem_part_destination_masks = 1U << 1U;
 constexpr std::uint64_t mem_part_increasing = 1U << 2U;
 constexpr std::uint64_t mem_part_descending = 1U << 3U;
 constexpr std::uint64_t mem_part_two_state = 1U << 4U;
+/// Read and write (imm_b): the element is nine-valued with its 'U' and weak
+/// masks (four planes, kernel-held). The read gives the part's masks (a
+/// narrow destination's tracked masks, a wide one's mask chunks with
+/// mem_part_destination_masks; masks it cannot hold deoptimize); the write
+/// stores its source's (none without imm_b bit 0).
+constexpr std::uint64_t mem_part_four_planes = 1U << 5U;
 /// The largest part a mem_read sub 2 reads (bits).
 constexpr std::uint32_t mem_part_max_width = 1024U;
 /// store_slot_part and store_slot_dynamic with flag_nba only: the store is a

@@ -1755,6 +1755,17 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             && containers_[container].element_planes != 4U
             && !containers_[container].type.associative;
     };
+    // A single nine-valued element with its 'U' and weak masks (four
+    // planes): a register equals it with its masks, so only a wide load
+    // that gives the register the element's masks and a wide write-back
+    // that stores the register's count.
+    const auto four_plane_container = [&](const std::uint32_t container) {
+        return container < containers_.size() && rebound[container] == 0U
+            && containers_[container].count == 1U
+            && containers_[container].element_planes == 4U
+            && containers_[container].storage == StaticKernelContainerStorage::elements
+            && !containers_[container].type.associative;
+    };
     // A whole-element read of a single-element container into a register of
     // the element's width: afterwards the register equals the element.
     const auto element_read = [&](const std::uint32_t at) -> const ContainerRead* {
@@ -1762,7 +1773,8 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         // (aux: the destination's masks, which a two-plane element clears.)
         if (inst.op != KOp::mem_read
             || (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
-            || !plain_container(inst.x)) {
+            || !(plain_container(inst.x)
+                || (four_plane_container(inst.x) && inst.sub == 1U && inst.aux != 0U))) {
             return nullptr;
         }
         const auto* read = operation_get_if<ContainerRead>(&operations[at]);
@@ -1778,7 +1790,9 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         const auto& inst = body.code[at];
         if (inst.op != KOp::mem_write || inst.aux != 0U || (inst.flags & flag_nba) != 0U
             || (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
-            || !plain_container(inst.d)) {
+            || !(plain_container(inst.d)
+                || (four_plane_container(inst.d) && inst.sub == 1U
+                    && (inst.imm_b & 1U) != 0U))) {
             return false;
         }
         const auto* stored = operation_get_if<ContainerWrite>(&operations[at]);
@@ -2242,7 +2256,8 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                 role.emplace(at, inst.x);
             } else if (inst.op == KOp::wide_part_insert && inst.d == inst.x
                 && inst.y < body.register_widths.size()
-                && body.register_widths[inst.y] != 0U && body.register_widths[inst.y] <= 64U
+                && body.register_widths[inst.y] != 0U
+                && (inst.sub == 1U || body.register_widths[inst.y] <= 64U)
                 && inst.aux < body.parts.size()) {
                 candidates[inst.d].inserts.push_back(at);
                 role.emplace(at, inst.d);
@@ -2366,8 +2381,15 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             if (keep) {
                 const auto& container = containers_[candidate.container];
                 if (container.storage != StaticKernelContainerStorage::elements
-                    || container.element_planes != 2U) {
+                    || (container.element_planes != 2U && container.element_planes != 4U)) {
                     why = "storage";
+                } else if (container.type.two_state
+                    && std::ranges::any_of(candidate.inserts, [&](const std::uint32_t at) {
+                           return body.code[at].sub == 1U;
+                       })) {
+                    // A wide insert into a two-state array converts X and
+                    // Z: the reference's (emit_mem_part_write_wide).
+                    why = "two_state_wide";
                 } else if (!constant_index(candidate.index,
                                (candidate.index_flags & flag_linear) != 0U
                                    ? 0 : container.type.index_left,
@@ -2435,6 +2457,8 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         for (const auto& [reg, candidate] : candidates) {
             const auto element_width = static_cast<std::uint32_t>(
                 containers_[candidate.container].type.element_width);
+            const auto four_planes = containers_[candidate.container].element_planes == 4U
+                ? static_kernel_detail::mem_part_four_planes : 0U;
             for (const auto at : candidate.loads) {
                 const auto* load = element_read(at);
                 body.elided_loads.emplace_back(load->destination, candidate.container);
@@ -2473,7 +2497,7 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                     read.z = inst.y;
                     read.aux = inst.aux + 1U;
                 }
-                read.imm_b = bits;
+                read.imm_b = bits | four_planes;
                 inst = read;
                 ++placed_parts;
             }
@@ -2493,7 +2517,11 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                 write.imm_a = element_width;
                 // A register with masks: a source with 'U' or weak elements
                 // deoptimizes.
-                write.imm_b = inst.imm_a != 0U ? 1U : 0U;
+                // Bit 0: the source has masks (a narrow register's tracked
+                // ones, a wide one's chunks).
+                write.imm_b = ((inst.sub == 1U ? (inst.imm_b & 1U) != 0U : inst.imm_a != 0U)
+                                      ? 1U : 0U)
+                    | four_planes;
                 inst = write;
                 ++placed_parts;
             }
@@ -8823,10 +8851,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     lowered = true;
                 } else if constexpr (std::is_same_v<T, DynamicPartInsert>) {
+                    // Sub 1: a wide (chunked) source, as a record element
+                    // put into an array of records (closure audit item 1).
+                    const bool wide_source = chunked(op.source);
                     if (!enabled(4U) || !chunked(op.destination) || !chunked(op.target)
                         || width[op.destination] != width[op.target]
                         || has_unknowns(op.destination) != has_unknowns(op.target)
-                        || !narrow_operand(op.source)
+                        || !(narrow_operand(op.source) || wide_source)
                         || width[op.source] != op.selection.width
                         || !narrow_operand(op.selection.base)
                         || width[op.selection.base] != 32U
@@ -8834,12 +8865,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         return;
                     }
                     inst.op = KOp::wide_part_insert;
+                    inst.sub = wide_source ? 1U : 0U;
                     inst.d = op.destination;
                     inst.x = op.target;
                     inst.y = op.source;
                     inst.z = op.selection.base;
                     inst.width = width[op.destination];
                     inst.imm_a = has_unknowns(op.destination) ? 1U : 0U;
+                    // A wide source's mask chunks (after its value's).
+                    inst.imm_b = wide_source && has_unknowns(op.source) ? 1U : 0U;
                     inst.aux = static_cast<std::uint32_t>(body.parts.size());
                     body.parts.push_back(op.selection);
                     lowered = true;
@@ -11092,7 +11126,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             check(inst.z);
             break;
         case KOp::wide_part_insert:
-            check(inst.y);
+            if (inst.sub == 0U) {
+                check(inst.y);
+            }
             check(inst.z);
             break;
         case KOp::branch:
@@ -11429,9 +11465,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     place(inst.d);
                     break;
                 case KOp::wide_copy:
+                    place(inst.d);
+                    place(inst.x);
+                    break;
                 case KOp::wide_part_insert:
                     place(inst.d);
                     place(inst.x);
+                    if (inst.sub == 1U) {
+                        place(inst.y);
+                    }
                     break;
                 case KOp::wide_store:
                     place(inst.x);
@@ -11469,7 +11511,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     }
                     break;
                 case KOp::mem_write:
-                    if (inst.sub == 1U) {
+                    // (Sub 2 of a wide source: an in-place part write of a
+                    // record, elide_container_round_trips.)
+                    if (inst.sub == 1U || (inst.sub == 2U && inst.width > 64U)) {
                         place(inst.x);
                     }
                     break;

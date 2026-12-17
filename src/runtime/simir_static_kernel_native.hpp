@@ -578,6 +578,14 @@ struct StaticKernelProgramSite {
     StaticKernelString* clear { };
     std::uint32_t clear_count { };
     std::uint32_t reserved_strings { };
+    /// Wide registers copied whole: `runs_in` runs before the call (caller
+    /// to callee), then `runs_out` after it (callee to caller), four words
+    /// each: the first register-file pair of each side, the pairs, and 1
+    /// to clear the target's pairs instead (mask chunks the source does
+    /// not keep). Generated code copies each run as one block.
+    const std::uint32_t* runs { };
+    std::uint32_t runs_in { };
+    std::uint32_t runs_out { };
 };
 
 /// Per member (fewer than `members`), its program-call sites by the call's

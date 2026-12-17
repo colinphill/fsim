@@ -5221,14 +5221,13 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
         }
         return true;
     }();
-    // The caller's own body (not a partition's or fused group's), and an
-    // invocation that copies narrow registers only, and swappable
-    // containers.
+    // The caller's own body (not a partition's or fused group's), and
+    // swappable containers. (Wide registers copy as their chunk words,
+    // below.)
     // (Generated code copies string actuals in and string results out
     // itself, from the site's string tables, below.)
     if (!caller.compiled || instance != &*caller.compiled || !callee.compiled
         || !containers_swap
-        || !lean.wide_in.empty() || !lean.wide_out.empty()
         || callee.subprogram == no_slot) {
         if (profile_ && caller.compiled && instance == &*caller.compiled && callee.compiled
             && callee.subprogram != no_slot) {
@@ -5351,14 +5350,38 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
             marks[side + 1U].insert(marks[side + 1U].end(), { word.to_shadow, 3U });
         }
     };
+    // A wide register copies as one run of its chunk pairs, with its mask
+    // chunks where both bodies keep them; a target's mask chunks the source
+    // does not give are cleared (copy_lean_wide; a source with masks always
+    // has a target with them, wide_of). Closure audit item 1: a record
+    // actual or result no longer keeps the call on the helper.
+    std::vector<std::uint32_t> runs;
+    const auto add_wide = [&](const LeanWide& wide) {
+        if (wide.from_masks && wide.to_masks) {
+            runs.insert(runs.end(), { wide.from, wide.to, 2U * wide.chunks, 0U });
+            return;
+        }
+        runs.insert(runs.end(), { wide.from, wide.to, wide.chunks, 0U });
+        if (wide.to_masks) {
+            runs.insert(runs.end(), { 0U, wide.to + wide.chunks, wide.chunks, 1U });
+        }
+    };
     for (const auto& word : lean.packed_in) {
         add(word, 0U);
     }
+    for (const auto& wide : lean.wide_in) {
+        add_wide(wide);
+    }
     const auto in = static_cast<std::uint32_t>(copies.size() / 2U);
+    const auto runs_in = static_cast<std::uint32_t>(runs.size() / 4U);
     for (const auto& word : lean.packed_out) {
         add(word, 2U);
     }
+    for (const auto& wide : lean.wide_out) {
+        add_wide(wide);
+    }
     const auto out = static_cast<std::uint32_t>(copies.size() / 2U) - in;
+    const auto runs_out = static_cast<std::uint32_t>(runs.size() / 4U) - runs_in;
     // (Planned once the callee has code, which is compiled with its
     // callers' code: build_native's callees_of. `reserved` marks the site
     // eligible meanwhile.)
@@ -5418,6 +5441,10 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     }
     program_site_copies_.push_back(std::move(swaps));
     site.swaps = program_site_copies_.back().data();
+    site.runs_in = runs_in;
+    site.runs_out = runs_out;
+    program_site_copies_.push_back(std::move(runs));
+    site.runs = program_site_copies_.back().data();
     // String actuals and results, copied by generated code (as
     // invoke_lean's strings_in and strings_out), and the callee's strings it
     // empties first (site.strings).

@@ -844,8 +844,10 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
         // source's (mem_nine_valued).
         case KOp::mem_read:
         case KOp::mem_write:
-            mode = inst.sub == 0U
-                    && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U
+            mode = (inst.sub == 0U
+                       && (inst.imm_b & static_kernel_detail::mem_nine_valued) != 0U)
+                    || (inst.sub == 2U
+                        && (inst.imm_b & static_kernel_detail::mem_part_four_planes) != 0U)
                 ? u_aware
                 : static_cast<std::uint8_t>(u_check | u_clear);
             break;

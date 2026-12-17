@@ -5699,18 +5699,83 @@ struct InPlaceElement {
     return shift == 0U ? low : (low >> shift) | (at(word + 1) << (64U - shift));
 }
 
+/// Where a dynamic part write of a source of the part's whole width lands
+/// (dynamic_part_write's field, in closed form): `write` false when it
+/// writes nothing (an unknown base, a selection outside the target);
+/// `valid` false when it writes only some of the source or out of order or
+/// outside `target_width` bits (the reference's to report or to write).
+struct WholePartWrite {
+    bool write { };
+    bool valid { true };
+    std::uint64_t offset { };
+};
+
+WholePartWrite whole_part_write(const DynamicPartIndex& part, const kw::Word base,
+    const std::uint32_t target_width)
+{
+    if ((base.b & kw::mask(32U)) != 0U) {
+        return { };
+    }
+    const bool descending = part.source_descending;
+    const auto edge = static_cast<std::int64_t>(part.width) - 1;
+    const auto lower = std::min(part.left, part.right);
+    const auto upper = std::max(part.left, part.right);
+    const auto selected_right = kw::sign_extend(base.a, 32U)
+        + (part.increasing ? (descending ? 0 : edge) : (descending ? -edge : 0));
+    const auto from = descending ? lower - selected_right : selected_right - upper;
+    const auto to = descending ? upper - selected_right : selected_right - lower;
+    const auto first = std::max(from, std::int64_t { 0 });
+    const auto last = std::min(to, edge);
+    if (first > last) {
+        return { };
+    }
+    const auto first_index = descending ? selected_right + first : selected_right - first;
+    const auto distance = first_index - part.right;
+    const auto offset = static_cast<std::uint64_t>(distance >= 0 ? distance : -distance)
+        + part.base_offset;
+    const auto count = static_cast<std::uint64_t>(last - first + 1);
+    const bool follows = count < 2U
+        || (descending ? first_index >= part.right : first_index <= part.right);
+    const bool inside = offset <= target_width && count <= target_width - offset;
+    return { true, first == 0 && last == edge && follows && inside, offset };
+}
+
+/// Puts the `count` bits of the words `source(0)`, `source(1)`, .. at bit
+/// `offset` of the words `target(n)` (references), keeping the others.
+template <typename Source, typename Target>
+void place_bits(const Source& source, const std::uint32_t count, const Target& target,
+    const std::uint64_t offset)
+{
+    for (std::uint32_t chunk = 0U; 64U * chunk < count; ++chunk) {
+        const auto bits = std::min(64U, count - 64U * chunk);
+        const auto m = kw::mask(bits);
+        const auto value = source(chunk) & m;
+        const auto at = offset + 64U * chunk;
+        const auto word = static_cast<std::size_t>(at / 64U);
+        const auto shift = static_cast<std::uint32_t>(at % 64U);
+        auto& low = target(word);
+        low = (low & ~(m << shift)) | (value << shift);
+        if (shift != 0U && shift + bits > 64U) {
+            auto& high = target(word + 1U);
+            high = (high & ~(m >> (64U - shift))) | (value >> (64U - shift));
+        }
+    }
+}
+
 } // namespace
 
 bool Interpreter::Impl::StaticKernel::read_part_in_place(const CompiledBody& body,
     Word* registers, const KInst& inst)
 {
     // The element (as KOp::mem_read sub 1 finds it): kernel arena words,
-    // two planes, at a known index inside the array.
+    // two planes (four with a nine-valued element's 'U' and weak masks,
+    // mem_part_four_planes), at a known index inside the array.
     const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
     const auto& container = containers_[inst.x];
     const auto& type = container.type;
+    const bool four = (inst.imm_b & static_kernel_detail::mem_part_four_planes) != 0U;
     if (container.storage != StaticKernelContainerStorage::elements
-        || container.element_planes != 2U || type.element_width != element_width
+        || container.element_planes != (four ? 4U : 2U) || type.element_width != element_width
         || inst.aux == 0U || inst.aux > body.parts.size()) {
         return false;
     }
@@ -5758,32 +5823,64 @@ bool Interpreter::Impl::StaticKernel::read_part_in_place(const CompiledBody& bod
     high = std::min({ high, edge, static_cast<std::int64_t>(element_width) - 1 - first });
     const bool any = known && low <= high;
     const bool wide = (inst.imm_b & static_kernel_detail::mem_part_wide_destination) != 0U;
+    const bool destination_masks
+        = (inst.imm_b & static_kernel_detail::mem_part_destination_masks) != 0U;
     const auto chunks = wide_chunks(bits);
+    // The window of result chunk `chunk` (the bits read from the element).
+    const auto window_of = [&](const std::uint32_t chunk) {
+        const auto chunk_bits = std::min(64U, bits - 64U * chunk);
+        const auto from = static_cast<std::int64_t>(64U * chunk);
+        if (!any) {
+            return std::uint64_t { 0 };
+        }
+        const auto window_low = std::max(low - from, std::int64_t { 0 });
+        const auto window_high = std::min(high - from, static_cast<std::int64_t>(chunk_bits) - 1);
+        return window_low <= window_high
+            ? kw::mask(static_cast<std::uint32_t>(window_high - window_low + 1)) << window_low
+            : std::uint64_t { 0 };
+    };
+    if (four) {
+        // Masks the destination cannot hold (a wide one without mask
+        // chunks, weak elements in a body without weak support) are the
+        // reference's: nothing written yet.
+        for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
+            const auto window = window_of(chunk);
+            const auto position = first + static_cast<std::int64_t>(64U * chunk);
+            const auto unknown = plane_bits(planes + 2U * words, words, position) & window;
+            const auto weak = plane_bits(planes + 3U * words, words, position) & window;
+            if ((wide && !destination_masks && (unknown | weak) != 0U)
+                || (weak != 0U && body.weak == 0U)) {
+                return false;
+            }
+            if (!wide) {
+                break;
+            }
+        }
+    }
     for (std::uint32_t chunk = 0U; chunk < chunks; ++chunk) {
         const auto chunk_bits = std::min(64U, bits - 64U * chunk);
         const auto m = kw::mask(chunk_bits);
         const auto from = static_cast<std::int64_t>(64U * chunk);
-        std::uint64_t window = 0U;
-        if (any) {
-            const auto window_low = std::max(low - from, std::int64_t { 0 });
-            const auto window_high = std::min(high - from, static_cast<std::int64_t>(chunk_bits) - 1);
-            if (window_low <= window_high) {
-                window = kw::mask(static_cast<std::uint32_t>(window_high - window_low + 1))
-                    << window_low;
-            }
-        }
+        const auto window = window_of(chunk);
         const auto position = first + from;
         const auto fill = two_state ? std::uint64_t { 0 } : m;
         const Word result {
             ((plane_bits(planes, words, position) & window) | (fill & ~window)) & m,
             ((plane_bits(planes + words, words, position) & window) | (fill & ~window)) & m };
+        // The part's 'U' and weak masks (bits outside the window read X).
+        const Word masks = four
+            ? Word { plane_bits(planes + 2U * words, words, position) & window,
+                  plane_bits(planes + 3U * words, words, position) & window }
+            : Word { };
         if (!wide) {
             registers[inst.d] = result;
+            scratch().last_unknown = masks.a;
+            scratch().last_weak = masks.b;
             return true;
         }
         registers[inst.d + chunk] = result;
-        if ((inst.imm_b & static_kernel_detail::mem_part_destination_masks) != 0U) {
-            registers[inst.d + chunks + chunk] = { };
+        if (destination_masks) {
+            registers[inst.d + chunks + chunk] = masks;
         }
     }
     return true;
@@ -5795,10 +5892,10 @@ bool Interpreter::Impl::StaticKernel::write_part_in_place(const CompiledBody& bo
     const auto element_width = static_cast<std::uint32_t>(inst.imm_a);
     auto& container = containers_[inst.d];
     const auto& type = container.type;
+    const bool four = (inst.imm_b & static_kernel_detail::mem_part_four_planes) != 0U;
     if (container.storage != StaticKernelContainerStorage::elements
-        || container.element_planes != 2U || type.element_width != element_width
-        || inst.aux == 0U || inst.aux > body.parts.size() || inst.width == 0U
-        || inst.width > 64U) {
+        || container.element_planes != (four ? 4U : 2U) || type.element_width != element_width
+        || inst.aux == 0U || inst.aux > body.parts.size() || inst.width == 0U) {
         return false;
     }
     const auto index = registers[inst.y];
@@ -5819,10 +5916,59 @@ bool Interpreter::Impl::StaticKernel::write_part_in_place(const CompiledBody& bo
         }
         ordinal = fixed_offset(type, static_cast<std::int32_t>(value));
     }
+    if (inst.width > 64U) {
+        // A wide source (its chunks, then its mask chunks with imm_b bit 0),
+        // written whole (closure audit item 1).
+        const auto& part = body.parts[inst.aux - 1U];
+        const auto placed = whole_part_write(part, registers[inst.z], element_width);
+        if (!placed.valid) {
+            return false;
+        }
+        if (!placed.write) {
+            return true;
+        }
+        const auto source_chunks = wide_chunks(inst.width);
+        const bool source_masks = (inst.imm_b & 1U) != 0U;
+        for (std::uint32_t chunk = 0U; chunk < source_chunks; ++chunk) {
+            const auto m = kw::mask(std::min(64U, inst.width - 64U * chunk));
+            if (!four && source_masks
+                && ((registers[inst.x + source_chunks + chunk].a
+                        | registers[inst.x + source_chunks + chunk].b) & m) != 0U) {
+                return false;
+            }
+            if (type.two_state && (registers[inst.x + chunk].b & m) != 0U) {
+                return false;
+            }
+        }
+        const auto words = container.element_words;
+        auto* const planes = arena_.data() + container.element_offset
+            + std::size_t { container.element_stride() } * ordinal;
+        const auto plane = [&](const std::uint32_t index) {
+            return [planes, words, index](const std::size_t w) -> std::uint64_t& {
+                return planes[std::size_t { index } * words + w];
+            };
+        };
+        place_bits([&](const std::uint32_t c) { return registers[inst.x + c].a; },
+            inst.width, plane(0U), placed.offset);
+        place_bits([&](const std::uint32_t c) { return registers[inst.x + c].b; },
+            inst.width, plane(1U), placed.offset);
+        if (four) {
+            place_bits([&](const std::uint32_t c) {
+                return source_masks ? registers[inst.x + source_chunks + c].a
+                                    : std::uint64_t { 0 }; },
+                inst.width, plane(2U), placed.offset);
+            place_bits([&](const std::uint32_t c) {
+                return source_masks ? registers[inst.x + source_chunks + c].b
+                                    : std::uint64_t { 0 }; },
+                inst.width, plane(3U), placed.offset);
+        }
+        return true;
+    }
     const auto source = registers[inst.x];
-    // 'U' or weak elements are the reference's (the register keeps them, the
-    // element does not).
-    if (((masks.a | masks.b) & kw::mask(inst.width)) != 0U) {
+    // 'U' or weak elements of a two-plane element are the reference's (the
+    // register keeps them, the element does not); a four-plane one stores
+    // them.
+    if (!four && ((masks.a | masks.b) & kw::mask(inst.width)) != 0U) {
         return false;
     }
     // X or Z into a two-state element converts: the reference's write.
@@ -5876,6 +6022,10 @@ bool Interpreter::Impl::StaticKernel::write_part_in_place(const CompiledBody& bo
     };
     put(planes, source.a);
     put(planes + words, source.b);
+    if (four) {
+        put(planes + 2U * words, masks.a);
+        put(planes + 3U * words, masks.b);
+    }
     return true;
 }
 
@@ -6367,6 +6517,45 @@ void Interpreter::Impl::StaticKernel::execute_wide(const CompiledBody& body,
     }
     case KOp::wide_part_insert: {
         const auto& part = body.parts[inst.aux];
+        if (inst.sub == 1U) {
+            // A wide source y (chunks, then mask chunks with imm_b bit 0)
+            // placed whole into a copy of the target x.
+            const auto placed = whole_part_write(part, z, inst.width);
+            if (!placed.valid) {
+                throw KernelDeopt { at, false };
+            }
+            const bool masks = inst.imm_a != 0U;
+            if (inst.d != inst.x) {
+                const auto count = masks ? 2U * chunks : chunks;
+                for (std::uint32_t index = 0U; index < count; ++index) {
+                    registers[inst.d + index] = registers[inst.x + index];
+                }
+            }
+            if (!placed.write) {
+                return;
+            }
+            const auto source_chunks = wide_chunks(part.width);
+            const bool source_masks = (inst.imm_b & 1U) != 0U;
+            place_bits([&](const std::uint32_t c) { return registers[inst.y + c].a; },
+                part.width, [&](const std::size_t w) -> std::uint64_t& {
+                    return registers[inst.d + w].a; }, placed.offset);
+            place_bits([&](const std::uint32_t c) { return registers[inst.y + c].b; },
+                part.width, [&](const std::size_t w) -> std::uint64_t& {
+                    return registers[inst.d + w].b; }, placed.offset);
+            if (masks) {
+                place_bits([&](const std::uint32_t c) {
+                    return source_masks ? registers[inst.y + source_chunks + c].a
+                                        : std::uint64_t { 0 }; },
+                    part.width, [&](const std::size_t w) -> std::uint64_t& {
+                        return registers[inst.d + chunks + w].a; }, placed.offset);
+                place_bits([&](const std::uint32_t c) {
+                    return source_masks ? registers[inst.y + source_chunks + c].b
+                                        : std::uint64_t { 0 }; },
+                    part.width, [&](const std::size_t w) -> std::uint64_t& {
+                        return registers[inst.d + chunks + w].b; }, placed.offset);
+            }
+            return;
+        }
         const auto write = kw::dynamic_part_write(y, z, part);
         // An invalid write, or one outside the target, is the reference's
         // to report (nothing written yet).
