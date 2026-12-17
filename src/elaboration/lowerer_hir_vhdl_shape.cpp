@@ -1473,16 +1473,17 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
             }
         }
     } else if (predefined_array_operator) {
-        for (std::size_t index { };
-            index < (shifting || source.operands.size() == 1U
-                    ? 1U : source.operands.size());
-            ++index) {
-            if (auto operand = hir_vhdl_shape(source.operands[index]);
-                operand && operand->complete()
-                && operand->ranges.size() == 1U) {
-                facts = std::move(operand);
-                break;
-            }
+        // The left operand's index range only (9.2.2: never the right
+        // operand's when the left's is not known here; audit r20 F2), from
+        // its shape or, for a literal, aggregate or concatenation, its value.
+        if (auto operand = hir_vhdl_shape(source.operands.front());
+            operand && operand->complete() && operand->ranges.size() == 1U) {
+            facts = std::move(operand);
+        } else if (const auto range = hir_expression_range(
+                       source.operands.front(), hir_process_scope_)) {
+            HirVhdlShape left;
+            left.ranges.push_back(*range);
+            facts = std::move(left);
         }
     } else if (concatenation && !result) {
         // The predefined "&" yields its array operands' type (9.2.5); the

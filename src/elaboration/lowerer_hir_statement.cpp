@@ -14996,25 +14996,33 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 true,
             };
         }
-        // An element nested below a member of an element at a dynamic index
-        // (`v(i).f(3)(j)`, `v(i).f(j)(j + 2)`; IEEE 1076-2008 8.3, 8.4): the
-        // index levels are walked down to that member, and the element's
-        // position is the root element's plus the member's plus each
-        // level's within its prefix, every index checked when the
-        // assignment executes (KF-1216-20: the root object was indexed with
-        // the innermost index).
+        // An element or slice nested below a member of an element at a
+        // dynamic index (`v(i).f(3)(j)`, `v(i).f(3)(4)`, `v(i).f(j)(3 downto
+        // 0)`; IEEE 1076-2008 8.3, 8.4, 8.5): the selection levels are
+        // walked down to that member, and the target's position is the root
+        // element's plus the member's plus each level's within its prefix,
+        // every index checked when the assignment executes, whether the
+        // inner indices are static or not (KF-1216-20; audit r20 F3-F5: a
+        // static inner selection or a slice was placed without the root's
+        // index).
         if (!dynamic_vhdl_selection && !vhdl_array_call && !vhdl_member
-            && !constant_selection && target_is_selected && index && !slice
+            && target_is_selected && (index || slice)
             && target_expression->vhdl != nullptr && binding
             && binding->width != 0U
             && binding->width - 1U
                 <= static_cast<std::size_t>(
                     std::numeric_limits<std::int64_t>::max())) {
-            std::vector<std::pair<semantic::ExpressionId, semantic::ExpressionId>>
-                levels;
+            // Each level: its prefix and its index (none for the slice).
+            std::vector<std::pair<semantic::ExpressionId,
+                std::optional<semantic::ExpressionId>>> levels;
             std::optional<HirVhdlMemberSelection> chain_member;
             auto node = *target;
-            for (std::size_t depth { }; depth < 16U; ++depth) {
+            if (slice) {
+                levels.emplace_back(target_operands[0], std::nullopt);
+                node = target_operands[0];
+                chain_member = hir_vhdl_member_selection(node);
+            }
+            for (std::size_t depth { }; depth < 16U && !chain_member; ++depth) {
                 const auto view = specialized_hir_unit_->find_expression(node);
                 if (!view || view->vhdl == nullptr
                     || view->vhdl->kind != semantic::vhdl::ExpressionKind::index
@@ -15023,10 +15031,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 }
                 levels.emplace_back(view->vhdl->operands[0], view->vhdl->operands[1]);
                 node = view->vhdl->operands[0];
-                if (auto member = hir_vhdl_member_selection(node)) {
-                    chain_member = std::move(member);
-                    break;
-                }
+                chain_member = hir_vhdl_member_selection(node);
             }
             const auto chain_root = chain_member && chain_member->root.valid()
                     && levels.size() >= 2U
@@ -15042,8 +15047,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     : std::nullopt;
                 const auto prefix_offset
                     = hir_vhdl_static_part_offset(chain_root->vhdl->operands[0]);
-                const auto element_width = hir_expression_width(*target, hir_process_scope_);
-                if (!root_width || !prefix_offset || !element_width || *element_width == 0U
+                if (!root_width || !prefix_offset
                     || chain_member->offset > std::numeric_limits<std::uint32_t>::max()
                     || *prefix_offset > std::numeric_limits<std::uint32_t>::max()
                             - chain_member->offset) {
@@ -15061,34 +15065,71 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         ? value
                         : resize_register(value, 32U, true);
                 };
-                // Each level's element within its prefix, outermost first:
-                // level i selects levels[i - 1]'s prefix (the target for 0).
+                const auto add = [&](const RegisterId within) {
+                    const auto sum = allocate_register(32U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(IntegerBinary {
+                        IntegerBinaryOperator::add, sum, to32(within), to32(*offset) });
+                    offset = sum;
+                };
+                std::optional<std::size_t> selected_width;
+                // Outermost first: level i selects within levels[i].first; its
+                // element is levels[i - 1].first (the target for 0).
                 for (std::size_t level = levels.size(); level-- > 0U;) {
-                    const auto level_element = level == 0U
-                        ? element_width
-                        : hir_expression_width(levels[level - 1U].first, hir_process_scope_);
+                    const auto& [prefix, selector] = levels[level];
+                    if (!selector) {
+                        // The slice (the target): its position and length
+                        // within its prefix (8.5).
+                        const auto prefix_width = hir_expression_width(prefix, hir_process_scope_);
+                        const auto prefix_subtype = hir_vhdl_expression_subtype(prefix);
+                        const auto element = prefix_subtype
+                            ? hir_vhdl_vector_element_width(*prefix_subtype)
+                            : std::nullopt;
+                        const auto length = hir_vhdl_symbolic_slice_length(*target);
+                        if (!prefix_width || !element || !length || *length == 0U
+                            || *length * *element > *prefix_width) {
+                            return assignment_rejected(__LINE__);
+                        }
+                        const auto diagnostics_before = diagnostics_.size();
+                        const auto part = lower_hir_vhdl_dynamic_slice(*target,
+                            *prefix_width, *length * *element);
+                        if (!part) {
+                            return diagnostics_.size() != diagnostics_before
+                                || assignment_rejected(__LINE__);
+                        }
+                        add(part->base);
+                        selected_width = part->width;
+                        continue;
+                    }
+                    const auto level_element = hir_expression_width(
+                        level == 0U ? *target : levels[level - 1U].first, hir_process_scope_);
                     if (!level_element || *level_element == 0U) {
                         return assignment_rejected(__LINE__);
                     }
                     const auto within = lower_hir_vhdl_dynamic_element_offset(
-                        levels[level].first, levels[level].second, *level_element);
+                        prefix, *selector, *level_element);
                     if (!within) {
                         return assignment_rejected(__LINE__);
                     }
-                    const auto sum = allocate_register(32U, frontend::ValueDomain::Integer);
-                    process_.operations.emplace_back(IntegerBinary {
-                        IntegerBinaryOperator::add, sum, to32(*within), to32(*offset) });
-                    offset = sum;
+                    add(*within);
+                    if (level == 0U) {
+                        selected_width = *level_element;
+                    }
+                }
+                if (!selected_width || *selected_width == 0U) {
+                    return assignment_rejected(__LINE__);
                 }
                 dynamic_vhdl_selection = DynamicPartIndex {
                     *offset,
                     static_cast<std::int64_t>(binding->width - 1U),
                     0,
                     0U,
-                    static_cast<std::uint32_t>(*element_width),
+                    static_cast<std::uint32_t>(*selected_width),
                     true,
                     true,
                 };
+                // (A static selection the generic path found counts from the
+                // member, not the object: superseded.)
+                constant_selection.reset();
             }
         }
         const auto dynamic_element_width

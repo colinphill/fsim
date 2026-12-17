@@ -7413,10 +7413,49 @@ private:
                 // STD_LOGIC_1164's "not" returns 1 to the operand's length
                 // (its body, IEEE 1076-2008 16.7); the predefined one the
                 // operand's index range (9.2.2).
+                // NUMERIC_STD's (whose operators share the identity) returns
+                // L'LENGTH - 1 downto 0 (audit r20 F1).
                 if (source.builtin_operator
                         == vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_not
                     && !bits.empty()) {
                     const auto width = static_cast<std::int64_t>(bits.size());
+                    // By the operand's or the result's type (the identity is
+                    // one of the two packages' only); else not folded.
+                    const auto resolver = CompiledDesignResolver { unit_ };
+                    const auto effective_of = [&](const ExpressionId id) {
+                        const auto subtype = vhdl_expression_subtype(id);
+                        return subtype
+                            ? resolver.effective_vhdl_subtype(*subtype, source.scope)
+                            : std::nullopt;
+                    };
+                    const auto operand_effective = effective_of(source.operands.front());
+                    const auto result_effective = effective_of(expression_id);
+                    const auto numeric = [&](const auto& effective) {
+                        return effective
+                            && vhdl_numeric_std_vector_signedness(*effective, source.scope)
+                                .has_value();
+                    };
+                    const auto logic = [&](const auto& effective) {
+                        return effective
+                            && (effective->builtin_type
+                                    == vhdl::BuiltinTypeIdentity::ieee_std_logic_1164_std_logic_vector
+                                || effective->builtin_type
+                                    == vhdl::BuiltinTypeIdentity::ieee_std_logic_1164_std_ulogic_vector);
+                    };
+                    const auto operand_node = unit_.find_expression(source.operands.front());
+                    const bool written_value = operand_node && operand_node->vhdl != nullptr
+                        && (operand_node->vhdl->kind == Kind::string_literal
+                            || operand_node->vhdl->kind == Kind::aggregate
+                            || operand_node->vhdl->kind == Kind::concatenation
+                            || (operand_node->vhdl->kind == Kind::binary
+                                && vhdl_folded_operation(*operand_node->vhdl).operation
+                                    == vhdl::PredefinedOperation::concatenate));
+                    if (numeric(operand_effective) || numeric(result_effective)) {
+                        return vhdl_packed_value(std::move(bits), width - 1, 0);
+                    }
+                    if (!logic(operand_effective) && !logic(result_effective) && !written_value) {
+                        return std::nullopt;
+                    }
                     return vhdl_packed_value(std::move(bits), 1, width);
                 }
                 return vhdl_packed_value(std::move(bits),
