@@ -26624,8 +26624,10 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
             if (*element_width == 0U) {
                 continue;
             }
-            if (value->is_logic9() || result.is_logic9()
-                || value->width() < *element_width) {
+            // A nine-valued element (STD_ULOGIC's 'U') makes the record's
+            // value nine-valued; the other elements keep their values
+            // (insert_bits promotes them; KF-1216-13, KF-1217-5).
+            if (value->width() < *element_width) {
                 return std::nullopt;
             }
             result.insert_bits(*element_width == value->width()
@@ -26649,7 +26651,16 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
         }
         const auto value = support::with_stack([&] { return hir_vhdl_default_value(
             element_subtype, *element_width, depth + 1U, true); });
-        if (!value || value->is_logic9()) {
+        // A nine-valued element: within a composite (a record's vector
+        // field) and for an array of records, whose other fields need their
+        // own values; a whole vector of STD_ULOGIC takes its default
+        // elsewhere (KF-1216-13, KF-1217-5).
+        const auto* element_definition = semantic::vhdl_base_type_definition(
+            *specialized_hir_unit_, element_subtype.type_mark.target);
+        if (!value
+            || (value->is_logic9() && depth == 0U
+                && (element_definition == nullptr
+                    || element_definition->form != semantic::vhdl::TypeForm::record))) {
             return std::nullopt;
         }
         return repeated_packed_element(*value, *element_width, width);
@@ -26750,6 +26761,11 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
             && *chain_left->left >= 0
             && static_cast<std::size_t>(*chain_left->left) < literals.size()) {
             left = literals[static_cast<std::size_t>(*chain_left->left)];
+        }
+        // An element of a composite (a record's vector field) has no caller
+        // to give it 'U': STD_ULOGIC'LEFT (KF-1216-13, KF-1217-5).
+        if (!left && depth > 0U) {
+            left = 'U';
         }
         if (!scalar || !left || literals.find(*left) == std::string_view::npos) {
             return std::nullopt;
