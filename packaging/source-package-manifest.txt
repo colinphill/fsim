@@ -2453,6 +2453,7 @@ tests/fixtures/compliance/bf_uvvm_unsigned_signal_formal_length.vhd
 tests/fixtures/compliance/bf_vhdl2019_protected_pool_first_call.vhd
 tests/fixtures/compliance/bf_vhdl_access_string_range.vhd
 tests/fixtures/compliance/bf_vhdl_aggregate_range_choice_direction.vhd
+tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd

@@ -14323,6 +14323,7 @@ Lowerer::lower_hir_class_callable_invocation(
     // R3); a class method's too, the object it runs on an argument (a
     // class handle, IEEE 1800-2023 8.4, 8.11: REPLAN R4).
     const auto shared = hir_shared_subprogram(frame_index);
+    hir_shared_argument_sources_.clear();
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -26246,6 +26247,8 @@ Lowerer::lower_hir_function_call_value(
         lowered_container_actuals(actuals->size());
     std::vector<std::optional<HirPackedUpdateTarget>>
         packed_copy_out_targets(actuals->size());
+    // Inout actuals naming a whole wide variable (no capture; see below).
+    std::vector<std::uint8_t> inout_direct(actuals->size(), 0U);
     std::vector<std::optional<ContainerRegisterId>> shaped_actuals(
         actuals->size());
     for (std::size_t index = 0U; index < actuals->size(); ++index) {
@@ -26327,9 +26330,46 @@ Lowerer::lower_hir_function_call_value(
                     : frontend::ValueDomain::Bit2);
             continue;
         }
+        // An inout actual naming a whole wide variable of this process: the
+        // shared invocation copies it in and back itself (no capture; the
+        // copy site and copy-out read inout_direct).
+        if (!frame.argument_is_string[index] && !signal_actuals[index]
+            && index < frame.directions.size()
+            && frame.directions[index] == frontend::PortDirection::Inout
+            && (frame.argument_is_container.empty() || !frame.argument_is_container[index])) {
+            const auto node = specialized_hir_unit_->find_expression((*actuals)[index]);
+            const auto actual_declaration = node && node->vhdl != nullptr
+                    && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                    && node->vhdl->operands.empty()
+                    && !(node->vhdl->referenced_name
+                        && node->vhdl->referenced_name->selected_parts != 0U)
+                ? hir_referenced_declaration((*actuals)[index])
+                : std::nullopt;
+            const auto binding = actual_declaration
+                ? hir_runtime_binding(*actual_declaration, hir_process_scope_, true)
+                : std::nullopt;
+            // (A non-shared variable of this process, or of the subprogram
+            // being lowered, only: an outer one a frame views, or a protected
+            // object's private variable, is written back by the captured
+            // copy-out; inline-ops-protected-views.)
+            const auto declared = actual_declaration
+                ? specialized_hir_unit_->find_declaration(*actual_declaration)
+                : std::nullopt;
+            if (binding && binding->kind == HirRuntimeBindingKind::local && binding->local
+                && register_width(*binding->local) > 64U && declared
+                && declared->vhdl != nullptr
+                && declared->vhdl->form == semantic::vhdl::DeclarationForm::variable
+                && !declared->vhdl->shared
+                && (!active_hir_callable_
+                    || (*active_hir_callable_ < hir_callable_frames_.size()
+                        && declared->vhdl->scope
+                            == hir_callable_frames_[*active_hir_callable_].scope))) {
+                inout_direct[index] = 1U;
+            }
+        }
         if (!frame.argument_is_string[index]
             && class_method_copy_out(frame.directions[index])
-            && !signal_actuals[index]) {
+            && !signal_actuals[index] && inout_direct[index] == 0U) {
             packed_copy_out_targets[index]
                 = capture_hir_packed_update_target(
                     (*actuals)[index]);
@@ -26410,6 +26450,9 @@ Lowerer::lower_hir_function_call_value(
     // A body every caller with this frame key lowers alike runs as the
     // design's subprogram program (gate BF P1).
     const auto shared = hir_shared_subprogram(frame_index);
+    hir_shared_argument_sources_.clear();
+    // Inout formals the shared invocation copies back itself.
+    std::vector<std::size_t> direct_copy_outs;
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -26479,8 +26522,23 @@ Lowerer::lower_hir_function_call_value(
                 });
             }
         } else if (lowered_actuals[index]) {
-            process_.operations.emplace_back(CopyRegister {
-                frame.arguments[index], *lowered_actuals[index] });
+            // An inout actual that is a whole variable's own register is
+            // copied in from and back to by the invocation itself.
+            const bool whole_variable = inout_direct[index] != 0U;
+            if (shared && index < frame.directions.size()
+                && (frame.directions[index] == frontend::PortDirection::Input
+                    || (frame.directions[index] == frontend::PortDirection::Inout
+                        && whole_variable && !signal_actuals[index]))
+                && hir_shared_argument_source(frame.arguments[index], *lowered_actuals[index])) {
+                hir_shared_argument_sources_.insert_or_assign(
+                    frame.arguments[index], *lowered_actuals[index]);
+                if (frame.directions[index] == frontend::PortDirection::Inout) {
+                    direct_copy_outs.push_back(index);
+                }
+            } else {
+                process_.operations.emplace_back(CopyRegister {
+                    frame.arguments[index], *lowered_actuals[index] });
+            }
         } else if (protected_actuals[index]) {
             process_.operations.emplace_back(LoadConstant {
                 frame.arguments[index], PackedLogic4(1U, Logic4::zero) });
@@ -26546,9 +26604,11 @@ Lowerer::lower_hir_function_call_value(
     std::vector<RegisterId> preserve_packed;
     std::vector<ContainerRegisterId> preserve_containers;
     for (std::size_t index = 0U; index < actuals->size(); ++index) {
-        // A `ref` formal bound to its variable wrote it directly.
+        // A `ref` formal bound to its variable wrote it directly; so did the
+        // invocation an inout whole-variable actual (direct_copy_outs).
         if (!class_method_copy_out(frame.directions[index])
-            || standard_output_files[index] || signal_actuals[index]) {
+            || standard_output_files[index] || signal_actuals[index]
+            || std::ranges::find(direct_copy_outs, index) != direct_copy_outs.end()) {
             continue;
         }
         if (frame.argument_is_container[index]) {
@@ -29414,6 +29474,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     // design's subprogram program (gate BF P1), its STRING result an
     // interface copy (hir_shared_frame_interface).
     const auto shared = hir_shared_subprogram(frame_index);
+    hir_shared_argument_sources_.clear();
     auto& frame = hir_callable_frames_[frame_index];
     if (frame.type.automatic && !shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -29474,8 +29535,13 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                     frame.string_arguments[index], { } });
             }
         } else if (lowered_actuals[index]) {
-            process_.operations.emplace_back(CopyRegister {
-                frame.arguments[index], *lowered_actuals[index] });
+            if (shared && hir_shared_argument_source(frame.arguments[index], *lowered_actuals[index])) {
+                hir_shared_argument_sources_.insert_or_assign(
+                    frame.arguments[index], *lowered_actuals[index]);
+            } else {
+                process_.operations.emplace_back(CopyRegister {
+                    frame.arguments[index], *lowered_actuals[index] });
+            }
         } else {
             const auto formal = [&] {
                 const HirUnitSwap swap { *this, frame.callee_unit };
@@ -31353,6 +31419,10 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         actuals->size());
     std::vector<std::optional<HirPackedUpdateTarget>>
         copy_out_targets(actuals->size());
+    // Inout actuals naming a whole wide variable, and those a shared
+    // invocation copied back itself (item 1).
+    std::vector<std::uint8_t> inout_direct(actuals->size(), 0U);
+    std::vector<std::uint8_t> direct_copy_out(actuals->size(), 0U);
     std::vector<std::optional<ContainerRegisterId>> shaped_actuals(
         actuals->size());
     // The index and slice bounds of out and inout actual names, evaluated
@@ -31444,8 +31514,41 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             && actual_expression->vhdl != nullptr
             && actual_expression->vhdl->kind
                 == semantic::vhdl::ExpressionKind::aggregate;
+        // An inout actual naming a whole wide variable of this process: a
+        // shared invocation copies it in and back itself (closure audit
+        // 12-17 item 1; no capture, see the copy site and copy-out).
+        if (direction == frontend::PortDirection::Inout && !aggregate_actual
+            && !conversion_targets[index] && actual_expression
+            && actual_expression->vhdl != nullptr
+            && actual_expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && actual_expression->vhdl->operands.empty()
+            && !(actual_expression->vhdl->referenced_name
+                && actual_expression->vhdl->referenced_name->selected_parts != 0U)) {
+            const auto actual_declaration = hir_referenced_declaration((*actuals)[index]);
+            const auto binding = actual_declaration
+                ? hir_runtime_binding(*actual_declaration, hir_process_scope_, true)
+                : std::nullopt;
+            // (A non-shared variable of this process, or of the subprogram
+            // being lowered, only: an outer one a frame views, or a protected
+            // object's private variable, is written back by the captured
+            // copy-out; inline-ops-protected-views.)
+            const auto declared = actual_declaration
+                ? specialized_hir_unit_->find_declaration(*actual_declaration)
+                : std::nullopt;
+            if (binding && binding->kind == HirRuntimeBindingKind::local && binding->local
+                && register_width(*binding->local) > 64U && declared
+                && declared->vhdl != nullptr
+                && declared->vhdl->form == semantic::vhdl::DeclarationForm::variable
+                && !declared->vhdl->shared
+                && (!active_hir_callable_
+                    || (*active_hir_callable_ < hir_callable_frames_.size()
+                        && declared->vhdl->scope
+                            == hir_callable_frames_[*active_hir_callable_].scope))) {
+                inout_direct[index] = 1U;
+            }
+        }
         if (class_method_copy_out(direction) && !aggregate_actual
-            && !conversion_targets[index]) {
+            && !conversion_targets[index] && inout_direct[index] == 0U) {
             copy_out_targets[index]
                 = capture_hir_packed_update_target((*actuals)[index]);
             if (!copy_out_targets[index]) {
@@ -31500,6 +31603,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
     // A body every caller with this frame key lowers alike runs as the
     // design's subprogram program (gate BF P1).
     const auto shared = hir_shared_subprogram(frame_index);
+    hir_shared_argument_sources_.clear();
     auto& frame = hir_callable_frames_[frame_index];
     if (!shared) {
         const auto push_site = static_cast<InstructionIndex>(
@@ -31523,7 +31627,20 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                 *shaped_actuals[index] });
             continue;
         }
-        if (lowered_actuals[index]) {
+        if (lowered_actuals[index]
+            && shared && index < frame.directions.size()
+            && (frame.directions[index] == frontend::PortDirection::Input
+                || (frame.directions[index] == frontend::PortDirection::Inout
+                    && inout_direct[index] != 0U))
+            && hir_shared_argument_source(frame.arguments[index], *lowered_actuals[index])) {
+            // The invocation copies the actual in (and an inout whole
+            // variable back) itself: no frame-register copy (item 1).
+            hir_shared_argument_sources_.insert_or_assign(
+                frame.arguments[index], *lowered_actuals[index]);
+            if (frame.directions[index] == frontend::PortDirection::Inout) {
+                direct_copy_out[index] = 1U;
+            }
+        } else if (lowered_actuals[index]) {
             process_.operations.emplace_back(CopyRegister {
                 frame.arguments[index], *lowered_actuals[index] });
             continue;
@@ -31589,7 +31706,8 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         frame.arguments.size());
     std::vector<RegisterId> preserved_values;
     for (std::size_t index { }; index < frame.arguments.size(); ++index) {
-        if (!class_method_copy_out(frame.directions[index])) {
+        if (!class_method_copy_out(frame.directions[index])
+            || (index < direct_copy_out.size() && direct_copy_out[index] != 0U)) {
             continue;
         }
         copy_out_values[index] = allocate_register(

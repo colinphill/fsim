@@ -9797,6 +9797,17 @@ private:
     // body's value comes back. Nullopt when a formal has no such register.
     [[nodiscard]] std::optional<std::vector<runtime::simir::SubprogramCopy>>
     hir_shared_frame_interface(const HirCallableFrame& frame) const;
+    // For the shared invocation being lowered: an `in` formal's frame
+    // register whose actual's register the invocation copies in directly
+    // (no copy into the frame register first; the invocation's in copy is
+    // the parameter's copy: IEEE 1076-2008 4.2.2.1; closure audit 12-17 item
+    // 1: a 450,000-bit array was copied twice per call). Read and cleared by
+    // emit_hir_shared_invocation.
+    std::unordered_map<RegisterId, RegisterId> hir_shared_argument_sources_;
+    // Whether `actual` can stand for in-mode frame register `argument` of
+    // a shared invocation (a wide register of its width and domain).
+    [[nodiscard]] bool hir_shared_argument_source(RegisterId argument,
+        RegisterId actual) const;
     // The static link of a nested frame's program (REPLAN R4): the frames
     // lexically enclosing it, nearest first (`ancestors`, indices of this
     // lowerer's frames), and per ancestor the registers it makes visible

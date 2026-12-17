@@ -1364,6 +1364,14 @@ std::optional<CallableKey> Lowerer::hir_shared_subprogram_key(
     return key;
 }
 
+bool Lowerer::hir_shared_argument_source(
+    const RegisterId argument, const RegisterId actual) const
+{
+    return argument != actual && register_width(argument) > 64U
+        && register_width(argument) == register_width(actual)
+        && register_domain(argument) == register_domain(actual);
+}
+
 std::optional<std::vector<SubprogramCopy>>
 Lowerer::hir_shared_frame_interface(const HirCallableFrame& frame) const
 {
@@ -3335,13 +3343,22 @@ void Lowerer::emit_hir_shared_invocation(const HirCallableFrame& frame)
         const auto width = mine.kind == SubprogramRegisterKind::packed
             ? static_cast<std::uint32_t>(register_width(mine.callee))
             : 0U;
-        copies.push_back(
-            { mine.kind, false, mine.callee, theirs.callee, width });
+        // An in formal's actual is copied in directly (hir_shared_argument_
+        // sources_); its frame register holds nothing.
+        // An inout formal's whole-variable actual is copied in from and out
+        // to directly (the same map; the caller skips its copy-out).
+        const auto source = mine.kind == SubprogramRegisterKind::packed
+            ? hir_shared_argument_sources_.find(mine.callee)
+            : hir_shared_argument_sources_.end();
+        const auto caller_register = source != hir_shared_argument_sources_.end()
+            ? source->second : mine.callee;
+        copies.push_back({ mine.kind, false, caller_register, theirs.callee, width });
         if (mine.out) {
             copies.push_back(
-                { mine.kind, true, mine.callee, theirs.callee, width });
+                { mine.kind, true, caller_register, theirs.callee, width });
         }
     }
+    hir_shared_argument_sources_.clear();
     // The signals its slots denote in this call (REPLAN R3).
     const auto operands = hir_frame_signal_operands(frame);
     if (!operands
