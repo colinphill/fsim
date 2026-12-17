@@ -31640,6 +31640,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             if (frame.directions[index] == frontend::PortDirection::Inout) {
                 direct_copy_out[index] = 1U;
             }
+            // (Nothing initializes the frame register the invocation does
+            // not read.)
+            continue;
         } else if (lowered_actuals[index]) {
             process_.operations.emplace_back(CopyRegister {
                 frame.arguments[index], *lowered_actuals[index] });
