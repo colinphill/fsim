@@ -39415,13 +39415,12 @@ Lowerer::HirDeclaredDirection Lowerer::hir_vhdl_declared_index_direction(
                                      : HirDeclaredDirection::ascending;
     }
     // A range taken from a range attribute or a discrete subtype name
-    // (`bit_vector(sa'range)`, `(iup)`): its static bounds tell its
-    // direction when they differ (audit r41 F1).
-    const auto left = hir_range_left(constraint);
-    const auto right = hir_range_right(constraint);
-    if (left && right && *left != *right) {
-        return *left > *right ? HirDeclaredDirection::descending
-                              : HirDeclaredDirection::ascending;
+    // (`bit_vector(sa'range)`, `(iup)`) has the direction of the range it
+    // names (audit r41 F1), which its bounds do not tell: `3 to 2` is null
+    // and ascending (audit r42 F1).
+    if (const auto descending = hir_vhdl_constraint_descending(constraint)) {
+        return *descending ? HirDeclaredDirection::descending
+                           : HirDeclaredDirection::ascending;
     }
     return otherwise;
 }

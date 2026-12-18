@@ -2486,6 +2486,7 @@ tests/fixtures/compliance/bf_vhdl_mixed_shaped_program_copies.vhd
 tests/fixtures/compliance/bf_vhdl_nested_member_dynamic_index.vhd
 tests/fixtures/compliance/bf_vhdl_null_compare_value_range_prefix.vhd
 tests/fixtures/compliance/bf_vhdl_null_named_range.vhd
+tests/fixtures/compliance/bf_vhdl_null_named_range_slice_direction.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_aggregate.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_signal.vhd
 tests/fixtures/compliance/bf_vhdl_null_slice_other_direction.vhd
