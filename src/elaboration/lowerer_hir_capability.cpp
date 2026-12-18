@@ -19325,9 +19325,19 @@ bool Lowerer::hir_expression_is_string(
             return *initializer != expression_id
                 && hir_expression_is_string(*initializer, process_scope);
         }
-        return hir_string_binding(
-            *declaration, process_scope, false)
-            .has_value();
+        if (hir_string_binding(*declaration, process_scope, false)) {
+            return true;
+        }
+        // An object of the predefined STRING type held in a container with
+        // its own bounds (`variable sv : string(s'range) := s` with s a
+        // function result's formal; audit r34 L1: `report sv` and its
+        // slices were not typed as STRING).
+        const auto subtype = hir_vhdl_expression_subtype(expression_id);
+        const auto effective = subtype
+            ? hir_effective_vhdl_subtype(*subtype)
+            : std::nullopt;
+        return effective && hir_vhdl_predefined_string_type(*effective)
+            && hir_vhdl_shaped_prefix(expression_id) != nullptr;
     }
     if (expression->systemverilog == nullptr) {
         return false;

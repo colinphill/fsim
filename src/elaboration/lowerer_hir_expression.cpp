@@ -18274,6 +18274,92 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             return constant_relation(relation == VhdlOperator::ne
                 || relation == VhdlOperator::gt || relation == VhdlOperator::ge);
         }
+        // Against a slice whose range only run time gives (`v(x'RANGE)`,
+        // 8.5): a null array is equal to it when it is null and less than
+        // it otherwise (9.2.3; audit r34 L2: it was read at the null
+        // operand's width, and before that taken as never null).
+        if ((left_null || right_null)
+            && (relation == VhdlOperator::eq || relation == VhdlOperator::ne
+                || relation == VhdlOperator::lt || relation == VhdlOperator::le
+                || relation == VhdlOperator::gt || relation == VhdlOperator::ge)
+            && !native_numeric_vector(comparison->vhdl->operands[0])
+            && !native_numeric_vector(comparison->vhdl->operands[1])) {
+            const auto other_id = comparison->vhdl->operands[left_null ? 1U : 0U];
+            const auto other = specialized_hir_unit_->find_expression(other_id);
+            const bool slice_form = other && other->vhdl != nullptr
+                && (other->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                    || (other->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                        && other->vhdl->operands.size() == 2U
+                        && other->vhdl->interpretation
+                            == semantic::vhdl::Interpretation::slice));
+            // The slice's prefix an object's name: evaluating it has no
+            // effect, and its range is evaluated once, by its bounds below.
+            const auto prefix = slice_form
+                ? specialized_hir_unit_->find_expression(other->vhdl->operands.front())
+                : std::nullopt;
+            if (slice_form && prefix && prefix->vhdl != nullptr
+                && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                && !hir_expression_width(other_id, hir_process_scope_)) {
+                if (!lower_hir_vhdl_discarded_value(
+                        comparison->vhdl->operands[left_null ? 0U : 1U])) {
+                    return std::nullopt;
+                }
+                const auto sized_result = [&](const RegisterId bit) {
+                    return expected_width > 1U
+                        ? resize_register(bit, expected_width, false)
+                        : bit;
+                };
+                const auto bounds = lower_hir_vhdl_slice_bounds(other_id);
+                if (!bounds) {
+                    return std::nullopt;
+                }
+                {
+                    const auto compare = [&](const BinaryOperator operation,
+                                             const RegisterId lhs,
+                                             const RegisterId rhs) {
+                        const auto result = allocate_register(
+                            1U, frontend::ValueDomain::Boolean);
+                        process_.operations.emplace_back(
+                            Binary { operation, result, lhs, rhs });
+                        return result;
+                    };
+                    const auto ascending_null = compare(
+                        BinaryOperator::greater_signed, bounds->left, bounds->right);
+                    const auto descending_null = compare(
+                        BinaryOperator::less_signed, bounds->left, bounds->right);
+                    RegisterId other_null = bounds->descending
+                        ? descending_null
+                        : ascending_null;
+                    if (bounds->descending_register) {
+                        other_null = allocate_register(
+                            1U, frontend::ValueDomain::Boolean);
+                        process_.operations.emplace_back(ConditionalSelect {
+                            other_null, *bounds->descending_register,
+                            descending_null, ascending_null });
+                    }
+                    // The null operand on the left: = and >= hold when the
+                    // other is null, /= and < when it is not, <= always,
+                    // > never; mirrored on the right.
+                    const auto le = left_null ? VhdlOperator::le : VhdlOperator::ge;
+                    const auto gt = left_null ? VhdlOperator::gt : VhdlOperator::lt;
+                    if (relation == le || relation == gt) {
+                        // (The operands were evaluated above.)
+                        return load_integer(relation == le ? 1 : 0,
+                            expected_width != 0U ? expected_width : 1U,
+                            frontend::ValueDomain::Boolean);
+                    }
+                    if (relation == VhdlOperator::eq
+                        || relation == (left_null ? VhdlOperator::ge : VhdlOperator::le)) {
+                        return sized_result(other_null);
+                    }
+                    const auto other_not_null = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        UnaryNot { other_not_null, other_null });
+                    return sized_result(other_not_null);
+                }
+            }
+        }
         // Arrays whose lengths differ in some dimension or element level
         // are unequal under the predefined operator (IEEE 1076-2008 9.2.3),
         // even when their bits match. An overloaded "=" (NUMERIC_STD,
@@ -23937,7 +24023,19 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     != semantic::vhdl::ExpressionKind::aggregate) {
                 return std::nullopt;
             }
-            const auto subtype = hir_vhdl_expression_subtype(other);
+            auto subtype = hir_vhdl_expression_subtype(other);
+            // A slice is of its prefix's type (8.5; audit r34 L5: a slice of
+            // a function result's formal by a range attribute had none).
+            if (const auto slice = specialized_hir_unit_->find_expression(other);
+                !subtype && slice && slice->vhdl != nullptr
+                && !slice->vhdl->operands.empty()
+                && (slice->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                    || (slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                        && slice->vhdl->operands.size() == 2U
+                        && slice->vhdl->interpretation
+                            == semantic::vhdl::Interpretation::slice))) {
+                subtype = hir_vhdl_expression_subtype(slice->vhdl->operands.front());
+            }
             return subtype ? hir_effective_vhdl_subtype(*subtype)
                            : std::nullopt;
         };
@@ -23989,7 +24087,19 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     != semantic::vhdl::ExpressionKind::aggregate) {
                 return std::nullopt;
             }
-            const auto subtype = hir_vhdl_expression_subtype(other);
+            auto subtype = hir_vhdl_expression_subtype(other);
+            // A slice is of its prefix's type (8.5; audit r34 L5: a slice of
+            // a function result's formal by a range attribute had none).
+            if (const auto slice = specialized_hir_unit_->find_expression(other);
+                !subtype && slice && slice->vhdl != nullptr
+                && !slice->vhdl->operands.empty()
+                && (slice->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                    || (slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                        && slice->vhdl->operands.size() == 2U
+                        && slice->vhdl->interpretation
+                            == semantic::vhdl::Interpretation::slice))) {
+                subtype = hir_vhdl_expression_subtype(slice->vhdl->operands.front());
+            }
             return subtype ? hir_effective_vhdl_subtype(*subtype)
                            : std::nullopt;
         };
@@ -38335,8 +38445,19 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 // T'(string expression) denotes the operand's value, and
                 // T is the context of an aggregate operand (IEEE 1076-2008
                 // 9.3.3.3, 9.3.5).
-                return lower_hir_string_expression(
+                const auto text = lower_hir_string_expression(
                     source.operands.front(), &*qualified_subtype);
+                // Its evaluation converts the operand to T (9.3.5): a
+                // constrained T takes only a value of its length
+                // (KF-1217-55: `s3'(s(x'range))` took a shorter one).
+                if (text
+                    && !emit_hir_vhdl_string_subtype_length_check(*text,
+                        source.operands.front(), *qualified_subtype,
+                        hir_source_span(source.source),
+                        "qualified expression value")) {
+                    return std::nullopt;
+                }
+                return text;
             }
         }
         // STRING(s) of a STRING value s is s (IEEE 1076-2008 9.3.6).

@@ -2418,6 +2418,56 @@ void Lowerer::emit_hir_vhdl_string_length_check(
     };
 }
 
+bool Lowerer::emit_hir_vhdl_string_subtype_length_check(
+    const StringRegisterId value,
+    const semantic::ExpressionId expression,
+    const semantic::vhdl::SubtypeIndication& subtype,
+    const frontend::SourceSpan& span,
+    const std::string_view what)
+{
+    const auto effective = hir_effective_vhdl_subtype(subtype).value_or(subtype);
+    if (!hir_vhdl_predefined_string_type(effective)
+        || hir_expression_width(expression, hir_process_scope_)) {
+        return true;
+    }
+    const auto range = std::ranges::find_if(effective.constraints,
+        [](const auto& constraint) {
+            return constraint.kind == semantic::vhdl::RangeKind::array_index;
+        });
+    if (range == effective.constraints.end()) {
+        return true;
+    }
+    const auto left = hir_range_left(*range);
+    const auto right = hir_range_right(*range);
+    if (!left || !right) {
+        return true;
+    }
+    const bool null_range = range->descending ? *left < *right : *left > *right;
+    const auto length = null_range
+        ? std::uint64_t { }
+        : support::index_distance(*left, *right) + 1U;
+    if (length > static_cast<std::uint64_t>(
+            std::numeric_limits<std::int32_t>::max())) {
+        return false;
+    }
+    const auto value_length = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(StringLength { value_length, value });
+    const auto same = allocate_register(1U, frontend::ValueDomain::Boolean);
+    process_.operations.emplace_back(Binary { BinaryOperator::equal, same,
+        value_length,
+        load_integer(static_cast<std::int64_t>(length), 32U,
+            frontend::ValueDomain::Integer) });
+    process_.operations.emplace_back(Assert {
+        same,
+        "VHDL " + std::string { what } + " length does not match its subtype's length "
+            + std::to_string(length),
+        runtime::simir::AssertionSeverity::failure,
+        runtime_source_location(span),
+        runtime::simir::RunTimeCheck::length,
+    });
+    return true;
+}
+
 bool Lowerer::lower_hir_queue_push(
     const runtime::simir::ContainerRegisterId target,
     const runtime::simir::ContainerType& type,
@@ -13948,14 +13998,62 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (target_expression->vhdl == nullptr) {
                     return false;
                 }
-                const auto subtype = hir_vhdl_expression_subtype(*target);
-                const auto effective = subtype
-                    ? hir_effective_vhdl_subtype(*subtype)
-                    : std::nullopt;
-                return effective
-                    && effective->domain
-                    == semantic::vhdl::ValueDomain::string
-                    && hir_vhdl_predefined_string_type(*effective);
+                const auto predefined_string
+                    = [&](const semantic::ExpressionId expression) {
+                          auto subtype
+                              = hir_vhdl_expression_subtype(expression);
+                          // `l.all`, or `l` implicitly dereferenced (8.3):
+                          // the access type's designated subtype.
+                          const auto node
+                              = specialized_hir_unit_->find_expression(expression);
+                          if (node && node->vhdl != nullptr
+                              && node->vhdl->kind
+                                  == semantic::vhdl::ExpressionKind::call
+                              && node->vhdl->marker
+                                  == support::ExpressionMarker::vhdl_dereference
+                              && node->vhdl->operands.size() == 1U) {
+                              const auto access = hir_vhdl_expression_subtype(
+                                  node->vhdl->operands.front());
+                              subtype = access
+                                  ? hir_vhdl_designated_subtype(*access)
+                                  : std::nullopt;
+                          } else if (subtype) {
+                              if (const auto designated
+                                  = hir_vhdl_designated_subtype(*subtype)) {
+                                  subtype = designated;
+                              }
+                          }
+                          const auto is_string = [&](const auto& candidate) {
+                              return candidate.domain
+                                      == semantic::vhdl::ValueDomain::string
+                                  && hir_vhdl_predefined_string_type(candidate);
+                          };
+                          if (!subtype) {
+                              return false;
+                          }
+                          if (is_string(*subtype)) {
+                              return true;
+                          }
+                          const auto effective
+                              = hir_effective_vhdl_subtype(*subtype);
+                          return effective && is_string(*effective);
+                      };
+                if (predefined_string(*target)) {
+                    return true;
+                }
+                // A slice is of its prefix's type (IEEE 1076-2008 8.5):
+                // `l.all(2 to 4)` of a LINE's designated STRING (KF-1217-54:
+                // the whole string took the value).
+                const auto& form = *target_expression->vhdl;
+                return !form.operands.empty()
+                    && (form.kind == semantic::vhdl::ExpressionKind::slice
+                        || (form.kind == semantic::vhdl::ExpressionKind::index
+                            && form.operands.size() == 2U
+                            && form.interpretation
+                                == semantic::vhdl::Interpretation::slice))
+                    && (predefined_string(form.operands.front())
+                        // A LINE's designated STRING held as text (8.3).
+                        || hir_vhdl_runtime_string_prefix(form.operands.front()));
             }();
             if (string_binding->kind == HirStringBindingKind::local) {
                 if (!string_binding->local) {

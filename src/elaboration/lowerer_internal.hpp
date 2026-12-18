@@ -3032,6 +3032,15 @@ private:
     void emit_hir_vhdl_string_length_check(
         StringRegisterId target, StringRegisterId value,
         const frontend::SourceSpan& span);
+    // The check that `value`, a STRING whose length only run time gives
+    // (`expression` has no static width), has the length of `subtype` when
+    // that is a constrained STRING subtype with static bounds (IEEE
+    // 1076-2008 9.3.5, 4.2.2.1, 14.6): `what` names the value in the
+    // failure. False when the bounds' length is not representable.
+    [[nodiscard]] bool emit_hir_vhdl_string_subtype_length_check(
+        StringRegisterId value, semantic::ExpressionId expression,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const frontend::SourceSpan& span, std::string_view what);
     // The process class method (IEEE 1800-2023 9.7) a method call on a
     // process handle selects, looked up in the class's scope; none for any
     // other call.

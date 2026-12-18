@@ -26444,6 +26444,15 @@ Lowerer::lower_hir_function_call_value(
             if (!lowered_string_actuals[index]) {
                 return std::nullopt;
             }
+            // A constrained formal takes an actual of its length (4.2.2.1,
+            // 14.6; KF-1217-55).
+            if (formal_subtype
+                && !emit_hir_vhdl_string_subtype_length_check(
+                    *lowered_string_actuals[index], (*actuals)[index],
+                    *formal_subtype, hir_expression_span((*actuals)[index], frontend::SourceSpan { }),
+                    "actual")) {
+                return std::nullopt;
+            }
             continue;
         }
         // An interface function's formal has its instance's type (25.7).
@@ -29471,6 +29480,15 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
             if (!lowered_string_actuals[index]) {
                 return std::nullopt;
             }
+            // A constrained formal takes an actual of its length (4.2.2.1,
+            // 14.6; KF-1217-55).
+            if (formal_subtype
+                && !emit_hir_vhdl_string_subtype_length_check(
+                    *lowered_string_actuals[index], (*actuals)[index],
+                    *formal_subtype, hir_expression_span((*actuals)[index], frontend::SourceSpan { }),
+                    "actual")) {
+                return std::nullopt;
+            }
             continue;
         }
         const auto formal = hir_callable_formal_binding(
@@ -31547,6 +31565,15 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             lowered_string_actuals[index] = lower_hir_string_expression(
                 (*actuals)[index], string_context);
             if (!lowered_string_actuals[index]) {
+                return procedure_rejected(__LINE__);
+            }
+            // A constrained formal takes an actual of its length (4.2.2.1,
+            // 14.6; KF-1217-55).
+            if (formal_subtype
+                && !emit_hir_vhdl_string_subtype_length_check(
+                    *lowered_string_actuals[index], (*actuals)[index],
+                    *formal_subtype, hir_source_span(statement->vhdl->source),
+                    "actual")) {
                 return procedure_rejected(__LINE__);
             }
             continue;

@@ -5700,15 +5700,53 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
     }
     const auto prefix_subtype
         = hir_vhdl_expression_subtype(slice.operands.front());
-    if (!prefix_subtype) {
-        return std::nullopt;
-    }
-    const auto range = std::ranges::find_if(prefix_subtype->constraints,
-        [](const semantic::vhdl::RangeConstraint& constraint) {
-            return constraint.kind == semantic::vhdl::RangeKind::array_index;
-        });
-    if (range == prefix_subtype->constraints.end()) {
-        return std::nullopt;
+    const auto range = prefix_subtype
+        ? std::ranges::find_if(prefix_subtype->constraints,
+              [](const semantic::vhdl::RangeConstraint& constraint) {
+                  return constraint.kind == semantic::vhdl::RangeKind::array_index;
+              })
+        : decltype(prefix_subtype->constraints.end()) { };
+    if (!prefix_subtype || range == prefix_subtype->constraints.end()
+        || !hir_range_left(*range)) {
+        // A STRING whose index range only run time gives (a LINE's
+        // designated STRING, a formal's, KF-1217-54): positions from its
+        // run-time left bound and direction. The slice's direction against
+        // its prefix's is checked where the slice is read.
+        if (!hir_vhdl_runtime_string_prefix(slice.operands.front())) {
+            return std::nullopt;
+        }
+        const auto base = lower_hir_vhdl_string_index_base(
+            hir_vhdl_runtime_string_bounds(slice.operands.front()));
+        if (!base) {
+            return std::nullopt;
+        }
+        const auto first_position = lower_hir_vhdl_string_position(*base, bounds->left);
+        const auto last_position = lower_hir_vhdl_string_position(*base, bounds->right);
+        // A null slice: the position before its first.
+        const auto compare = [&](const BinaryOperator operation,
+                                 const RegisterId lhs, const RegisterId rhs) {
+            const auto result = allocate_register(1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary { operation, result, lhs, rhs });
+            return result;
+        };
+        const auto ascending_not_null = compare(
+            BinaryOperator::less_equal_signed, bounds->left, bounds->right);
+        const auto descending_not_null = compare(
+            BinaryOperator::greater_equal_signed, bounds->left, bounds->right);
+        auto not_null = bounds->descending ? descending_not_null : ascending_not_null;
+        if (bounds->descending_register) {
+            not_null = allocate_register(1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(ConditionalSelect { not_null,
+                *bounds->descending_register, descending_not_null, ascending_not_null });
+        }
+        const auto before = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(IntegerBinary {
+            IntegerBinaryOperator::subtract, before, first_position,
+            load_integer(1, 32U, frontend::ValueDomain::Integer) });
+        const auto last = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(
+            ConditionalSelect { last, not_null, last_position, before });
+        return HirVhdlSlicePositions { first_position, last };
     }
     // A slice that is not null has its prefix's direction (8.5): a
     // direction known only at run time (the range of a formal that takes

@@ -4067,9 +4067,16 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
             return Result { text_in_direction(*text, base->left, ascending) };
         }
     }
-    // A slice of such an object, written or by a range attribute (8.5): the
-    // bounds its evaluation gives (audit r33 L1: `string(s(x'range))`).
-    if (!left && !concatenation && hir_vhdl_runtime_string_slice(value_id)) {
+    // A slice, written or by a range attribute (8.5), of a STRING whose
+    // range only run time gives (a formal's, a shaped formal's, a slice's):
+    // the bounds its evaluation gives (audit r33 L1: `string(s(x'range))`;
+    // r34 L3/L4: with s a function result's formal, of a slice of a slice).
+    if (!left && !concatenation
+        && (source.kind == semantic::vhdl::ExpressionKind::slice
+            || (source.kind == semantic::vhdl::ExpressionKind::index
+                && source.operands.size() == 2U
+                && source.interpretation
+                    == semantic::vhdl::Interpretation::slice))) {
         if (const auto base = lower_hir_vhdl_string_actual_base(value_id)) {
             const auto text = lower_hir_string_expression(value_id);
             if (!text) {
