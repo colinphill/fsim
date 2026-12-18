@@ -277,7 +277,8 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         operation.target = *container;
         operation.source = *container;
         operation.value = destination;
-        operation.operands.push_back(*index);
+        operation.operands.push_back(
+            hir_vhdl_shaped_position(source.operands[1], *index));
         operation.width = static_cast<std::uint32_t>(width);
         process_.operations.emplace_back(std::move(operation));
         return std::optional { expected_width != 0U && expected_width != width

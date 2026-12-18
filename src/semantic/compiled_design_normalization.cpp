@@ -830,6 +830,43 @@ bool vhdl_call_targets_later_local_function(
         && definition_span->begin.offset > use_span->begin.offset;
 }
 
+// Whether a folded value belongs to the subtype a formal or a function's
+// result is declared with (IEEE 1076-2008 4.2.2.2, 10.13): known here only
+// for the STANDARD scalar subtypes, named without a constraint, whose
+// ranges are fixed (INTEGER, NATURAL, POSITIVE, BOOLEAN). Any other
+// subtype leaves the call unfolded: elaboration's evaluator, or the run
+// time, checks it (KF-1217-78: `fn(cm1)`, fn(x : NATURAL) and cm1 = -1,
+// was folded to its body's value 0 without the error).
+bool vhdl_folded_value_in_subtype(const vhdl::SubtypeIndication& subtype,
+    const ConstantValue& value)
+{
+    if (!subtype.constraints.empty() || !subtype.element_constraints.empty()
+        || !subtype.written_type_mark || !subtype.written_type_mark->analyzed
+        || subtype.written_type_mark->selected) {
+        return false;
+    }
+    using support::StandardDeclaration;
+    const auto standard = subtype.written_type_mark->standard;
+    if (standard == StandardDeclaration::boolean) {
+        return value.kind == ConstantKind::boolean;
+    }
+    if (value.kind != ConstantKind::integer) {
+        return false;
+    }
+    std::int64_t low { };
+    if (standard == StandardDeclaration::integer) {
+        low = std::numeric_limits<std::int32_t>::min();
+    } else if (standard == StandardDeclaration::natural) {
+        low = 0;
+    } else if (standard == StandardDeclaration::positive) {
+        low = 1;
+    } else {
+        return false;
+    }
+    return value.integer >= low
+        && value.integer <= std::numeric_limits<std::int32_t>::max();
+}
+
 std::optional<ConstantValue> evaluate_pure_vhdl_call(
     const CompiledDesign& design, const vhdl::Expression& expression,
     const ConstantBindings& caller_bindings,
@@ -884,6 +921,11 @@ std::optional<ConstantValue> evaluate_pure_vhdl_call(
         if (!value) {
             return finish(std::nullopt);
         }
+        const auto* formal = find_declaration(design.vhdl_hir, formals[index]);
+        if (formal == nullptr || !formal->subtype
+            || !vhdl_folded_value_in_subtype(*formal->subtype, *value)) {
+            return finish(std::nullopt);
+        }
         bindings.emplace_back(formals[index], *value);
     }
     const auto* statement = find_statement(
@@ -893,8 +935,15 @@ std::optional<ConstantValue> evaluate_pure_vhdl_call(
         || !statement->value) {
         return finish(std::nullopt);
     }
-    return finish(evaluate_vhdl_expression(design, *statement->value,
-        bindings, active_declarations, active_expressions, cached_formals));
+    auto result = evaluate_vhdl_expression(design, *statement->value,
+        bindings, active_declarations, active_expressions, cached_formals);
+    if (result
+        && (!declaration->callable->return_type
+            || !vhdl_folded_value_in_subtype(
+                *declaration->callable->return_type, *result))) {
+        result.reset();
+    }
+    return finish(result);
 }
 
 std::optional<ConstantValue> evaluate_vhdl_constant(

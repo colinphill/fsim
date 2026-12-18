@@ -8499,12 +8499,71 @@ private:
             if (expression.operands.size() != 1U) {
                 return std::nullopt;
             }
-            const auto value = evaluate_vhdl_value(
+            auto value = evaluate_vhdl_value(
                 expression.operands.front());
-            return value
-                    && value->kind == VhdlConstantValue::Kind::packed
-                ? value
-                : std::nullopt;
+            if (!value || value->kind != VhdlConstantValue::Kind::packed) {
+                return std::nullopt;
+            }
+            // A qualified expression has the index range its type mark
+            // gives, or, a mark that is unconstrained, its operand's
+            // (9.3.5); a string literal, or a concatenation that starts
+            // with one, takes NATURAL'LEFT = 0 and the ascending direction
+            // there (9.3.2, 9.2.5; KF-1217-82: `std_logic_vector'("10XZ")`
+            // kept the literal's default 3 downto 0, and an element of a
+            // constant of that value read the wrong position).
+            if (expression.marker == support::ExpressionMarker::vhdl_qualified) {
+                const auto count = static_cast<std::int64_t>(value->packed.bits.size());
+                const auto marked = vhdl_marked_subtype(expression);
+                const auto effective = marked
+                    ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                          *marked, expression.scope)
+                    : std::nullopt;
+                const auto* subtype = effective ? &*effective
+                    : marked                    ? &*marked
+                                                : nullptr;
+                const auto index = subtype != nullptr
+                    ? std::ranges::find_if(subtype->constraints,
+                          [](const vhdl::RangeConstraint& candidate) {
+                              return candidate.kind == vhdl::RangeKind::array_index;
+                          })
+                    : decltype(subtype->constraints.end()) { };
+                if (subtype != nullptr && index != subtype->constraints.end()) {
+                    if (!index->left || !index->right || index->direction_from_bounds) {
+                        return std::nullopt;
+                    }
+                    const auto width = vhdl_range_width(*index->left, *index->right);
+                    const bool null_range = index->descending
+                        ? *index->left < *index->right
+                        : *index->left > *index->right;
+                    const auto length = null_range ? std::int64_t { }
+                        : width ? static_cast<std::int64_t>(*width)
+                                : std::int64_t { -1 };
+                    if (length != count) {
+                        return std::nullopt;
+                    }
+                    value->packed.left_bound = *index->left;
+                    value->packed.right_bound = *index->right;
+                } else if (subtype != nullptr && count != 0) {
+                    const auto literal_start = [&] {
+                        auto current = unit_.find_expression(expression.operands.front());
+                        while (current && current->vhdl != nullptr
+                            && current->vhdl->kind == vhdl::ExpressionKind::binary
+                            && vhdl_folded_operation(*current->vhdl).operation
+                                == vhdl::PredefinedOperation::concatenate
+                            && !current->vhdl->operands.empty()) {
+                            current = unit_.find_expression(current->vhdl->operands.front());
+                        }
+                        return current && current->vhdl != nullptr
+                            && current->vhdl->kind == vhdl::ExpressionKind::string_literal;
+                    };
+                    if (!literal_start()) {
+                        return value;
+                    }
+                    value->packed.left_bound = 0;
+                    value->packed.right_bound = count - 1;
+                }
+            }
+            return value;
         }
         if (const auto provided = vhdl_provided_logic_call(expression)) {
             return evaluate_vhdl_provided_logic(expression, *provided);
@@ -8751,6 +8810,18 @@ private:
                 return std::nullopt;
             }
             value->second = *coerced;
+            // A scalar actual belongs to its formal's subtype (4.2.2.2);
+            // one outside it, or not known to be inside, leaves the call to
+            // run time, which checks it (KF-1217-78: `fn(-1)`, fn(x :
+            // natural), folded to its body's value without the error).
+            if (value->second.kind == VhdlConstantValue::Kind::integer) {
+                const auto inside = vhdl_value_in_frame_subtype(
+                    formal_id, *formal->vhdl, false, value->second.integer);
+                if (!inside || !*inside) {
+                    call_frames_.pop_back();
+                    return std::nullopt;
+                }
+            }
         }
         for (const auto child : declaration.children) {
             if (std::ranges::find(formals, child) != formals.end()) {
@@ -8870,6 +8941,16 @@ private:
             } else {
                 result = vhdl_coerce_callable_return(
                     std::move(*result), *cached->second);
+            }
+        }
+        // A scalar result belongs to the function's result subtype (10.13);
+        // one outside it, or not known to be inside, leaves the call to run
+        // time (KF-1217-78: `fneg(-1)` returning NATURAL folded to -1).
+        if (result && result->kind == VhdlConstantValue::Kind::integer) {
+            const auto inside = vhdl_value_in_frame_subtype(
+                callable_id, declaration, true, result->integer);
+            if (!inside || !*inside) {
+                result.reset();
             }
         }
         call_frames_.pop_back();
@@ -13522,11 +13603,6 @@ private:
     [[nodiscard]] std::optional<std::uint64_t> vhdl_actual_static_length(
         const ExpressionId actual)
     {
-        const auto view = unit_.find_expression(actual);
-        if (!view || view->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        const auto& expression = *view->vhdl;
         const auto length = [](const std::int64_t left, const std::int64_t right,
                                 const bool descending) -> std::uint64_t {
             if (descending ? left < right : left > right) {
@@ -13536,37 +13612,78 @@ private:
                                  : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left))
                 + 1U;
         };
-        if (expression.kind == vhdl::ExpressionKind::slice && expression.operands.size() == 3U
-            && expression.range_direction != vhdl::WrittenRangeDirection::none) {
-            const auto left = evaluate(expression.operands[1]);
-            const auto right = evaluate(expression.operands[2]);
-            if (!left || !right) {
+        // The static index range of a whole object of a constrained subtype
+        // (5.3.2.2).
+        struct StaticRange {
+            std::int64_t left { };
+            std::int64_t right { };
+            bool descending { };
+        };
+        const auto object_range = [&](const vhdl::Expression& expression)
+            -> std::optional<StaticRange> {
+            if (expression.kind != vhdl::ExpressionKind::name || !expression.referenced_name
+                || !expression.referenced_name->selected
+                || expression.referenced_name->selected_parts != 0U) {
                 return std::nullopt;
             }
-            return length(*left, *right,
-                expression.range_direction == vhdl::WrittenRangeDirection::downto);
-        }
-        if (expression.kind != vhdl::ExpressionKind::name || !expression.referenced_name
-            || !expression.referenced_name->selected || expression.referenced_name->selected_parts != 0U) {
+            const auto declaration = unit_.find_declaration(*expression.referenced_name->selected);
+            if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
+                || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
+                return std::nullopt;
+            }
+            const auto effective = CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                *declaration->vhdl->subtype, declaration->vhdl->scope);
+            const auto& subtype = effective ? *effective : *declaration->vhdl->subtype;
+            const auto index = std::ranges::find_if(subtype.constraints,
+                [](const vhdl::RangeConstraint& candidate) {
+                    return candidate.kind == vhdl::RangeKind::array_index;
+                });
+            if (index == subtype.constraints.end() || !index->left || !index->right
+                || index->direction_from_bounds) {
+                return std::nullopt;
+            }
+            return StaticRange { *index->left, *index->right, index->descending };
+        };
+        const auto view = unit_.find_expression(actual);
+        if (!view || view->vhdl == nullptr) {
             return std::nullopt;
         }
-        const auto declaration = unit_.find_declaration(*expression.referenced_name->selected);
-        if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
-            || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
+        const auto& expression = *view->vhdl;
+        // A slice `x(L to R)` with static bounds of such an object (8.5):
+        // only one whose bounds lie in x's range and whose direction is
+        // x's, as no check is left for the call (audit r37 N1: `l3(v5(4 to
+        // 6))`, v5 : string(1 to 5), folded without the bounds error).
+        if (expression.kind == vhdl::ExpressionKind::slice && expression.operands.size() == 3U
+            && expression.range_direction != vhdl::WrittenRangeDirection::none) {
+            const auto prefix = unit_.find_expression(expression.operands[0]);
+            const auto range = prefix && prefix->vhdl != nullptr
+                ? object_range(*prefix->vhdl)
+                : std::nullopt;
+            const auto left = range ? evaluate(expression.operands[1]) : std::nullopt;
+            const auto right = left ? evaluate(expression.operands[2]) : std::nullopt;
+            if (!range || !left || !right) {
+                return std::nullopt;
+            }
+            const bool descending
+                = expression.range_direction == vhdl::WrittenRangeDirection::downto;
+            const auto count = length(*left, *right, descending);
+            if (count == 0U) {
+                return count;
+            }
+            const auto low = std::min(range->left, range->right);
+            const auto high = std::max(range->left, range->right);
+            if (descending != range->descending
+                || length(range->left, range->right, range->descending) == 0U
+                || *left < low || *left > high || *right < low || *right > high) {
+                return std::nullopt;
+            }
+            return count;
+        }
+        const auto range = object_range(expression);
+        if (!range) {
             return std::nullopt;
         }
-        const auto effective = CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
-            *declaration->vhdl->subtype, declaration->vhdl->scope);
-        const auto& subtype = effective ? *effective : *declaration->vhdl->subtype;
-        const auto index = std::ranges::find_if(subtype.constraints,
-            [](const vhdl::RangeConstraint& candidate) {
-                return candidate.kind == vhdl::RangeKind::array_index;
-            });
-        if (index == subtype.constraints.end() || !index->left || !index->right
-            || index->direction_from_bounds) {
-            return std::nullopt;
-        }
-        return length(*index->left, *index->right, index->descending);
+        return length(range->left, range->right, range->descending);
     }
 
     // Whether the actual's own subtype keeps every value it can have inside

@@ -861,7 +861,10 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         // slice keeps the element's ranges.
         && ((profile.constraints.size() == 1U && profile.outer_rank == 0U)
             || (profile.constraints.size() == 2U && profile.outer_rank == 1U))
-        && (runtime_shape(value) || runtime_slice_prefix())) {
+        && (runtime_shape(value) || runtime_slice_prefix()
+            // A slice of a function's result whose range only its value
+            // gives (audit r36 O3).
+            || hir_vhdl_shaped_call_result_slice(value).has_value())) {
         const auto prefix = lower_hir_vhdl_shaped_materialize(
             profile, source->vhdl->operands[0], span);
         if (!prefix) {
@@ -925,7 +928,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
             if (!lowered) {
                 return std::nullopt;
             }
-            bounds.push_back(*lowered);
+            bounds.push_back(hir_vhdl_shaped_position(bound, *lowered));
         }
         const auto container = allocate_container_register(profile.type);
         slice_operation(container, std::move(bounds),

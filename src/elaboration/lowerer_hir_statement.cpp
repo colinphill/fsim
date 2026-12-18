@@ -24262,11 +24262,23 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             : std::nullopt;
                     }
                 }
+                // A parameter of an enumeration type, CHARACTER or BOOLEAN
+                // (an array indexed by one, 5.3.2.1) takes the positions an
+                // INTEGER counter walks (KF-1217-83: FSIM-ELAB-071).
+                const auto parameter_domain = parameter != hir_local_registers_.end()
+                    ? std::optional { register_domain(parameter->second) }
+                    : std::nullopt;
+                const bool position_parameter = parameter_domain
+                    && (*parameter_domain == frontend::ValueDomain::Bit2
+                        || *parameter_domain == frontend::ValueDomain::Boolean)
+                    && register_width(parameter->second) < 64U;
                 if (((local != nullptr && dimension) || environment_vector)
                     && parameter != hir_local_registers_.end()
-                    && register_domain(parameter->second)
-                        == frontend::ValueDomain::Integer) {
-                    const auto parameter_register = parameter->second;
+                    && (*parameter_domain == frontend::ValueDomain::Integer
+                        || (position_parameter && !environment_vector))) {
+                    const auto parameter_register = position_parameter
+                        ? allocate_register(64U, frontend::ValueDomain::Integer)
+                        : parameter->second;
                     const auto width = register_width(parameter_register);
                     const auto bound = environment_vector
                         ? std::nullopt
@@ -24348,6 +24360,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         active, 0U, 0U, UnknownBranchPolicy::when_false });
                     const auto body = static_cast<InstructionIndex>(
                         process_.operations.size());
+                    if (position_parameter) {
+                        process_.operations.emplace_back(CopyRegister {
+                            parameter->second,
+                            resize_register(parameter_register,
+                                register_width(parameter->second), false) });
+                    }
                     LoopControlContext loop;
                     loop.label = label;
                     loop.statement = statement_id;
@@ -24429,7 +24447,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto parameter = hir_local_registers_.find(
                     vhdl_loop_declaration->value());
                 if (prefix && !static_right
-                    && (bounds.left || bounds.left_register || bounds.initial_call)
+                    && (bounds.left || bounds.left_register)
                     && parameter != hir_local_registers_.end()
                     && register_domain(parameter->second)
                         == frontend::ValueDomain::Integer) {

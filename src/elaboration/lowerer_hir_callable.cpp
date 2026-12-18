@@ -18146,20 +18146,6 @@ Lowerer::lower_hir_vhdl_string_index_base(
         process_.operations.emplace_back(UnaryNot { descending, **ascending });
         base.descending_register = descending;
     }
-    // A constant's function-result range: the call evaluated now records
-    // its result's bounds (KF-1217-3, KF-1217-76).
-    if (bounds.initial_call) {
-        if (!lower_hir_string_expression(*bounds.initial_call)) {
-            return std::nullopt;
-        }
-        const auto found = hir_vhdl_string_value_bounds_.find(bounds.initial_call->value());
-        if (found == hir_vhdl_string_value_bounds_.end()) {
-            return std::nullopt;
-        }
-        base.left = signed32(found->second.left);
-        base.descending_register = found->second.descending;
-        return base;
-    }
     if (bounds.left) {
         base.left = load_integer(
             *bounds.left, 32U, frontend::ValueDomain::Integer);
@@ -28381,7 +28367,34 @@ bool Lowerer::lower_hir_vhdl_discarded_value(
         if (subtype && hir_vhdl_predefined_string_type(*subtype)) {
             return lower_hir_string_expression(expression_id).has_value();
         }
+        // A result whose length only its value gives, as a shaped value
+        // (KF-1217-80: `id(x)(cn'RANGE) = cn` lowered it at width 0).
+        if (!hir_expression_width(expression_id, hir_process_scope_)) {
+            if (const auto profile = hir_vhdl_shaped_call_profile(expression_id)) {
+                return lower_hir_vhdl_shaped_call(expression_id, *profile).has_value();
+            }
+        }
         return lower_hir_expression(expression_id, 0U).has_value();
+    }
+    // A slice evaluated checks its bounds against its prefix's index range
+    // and direction (8.5): its value lowered, which makes those checks
+    // (audit r37 N3: `vi(x24'RANGE) = ci(3 to 2)`, a relation its lengths
+    // decide, gave a value for a slice out of vi's range). A form the value
+    // lowering does not take keeps the operand walk below.
+    if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+        || (expression->vhdl->kind == semantic::vhdl::ExpressionKind::index
+            && expression->vhdl->operands.size() == 2U
+            && expression->vhdl->interpretation
+                == semantic::vhdl::Interpretation::slice)) {
+        if (const auto width = hir_expression_width(expression_id, hir_process_scope_);
+            width && *width != 0U) {
+            const auto mark = process_.operations.size();
+            const auto frames = hir_callable_frames_.size();
+            if (lower_hir_expression(expression_id, *width)) {
+                return true;
+            }
+            rollback_hir_lowering(mark, frames);
+        }
     }
     // The ids are copied: lowering a call reads other expressions.
     std::vector<semantic::ExpressionId> evaluated {
@@ -32482,6 +32495,51 @@ bool Lowerer::lower_hir_callable_return(
             expression && expression->systemverilog != nullptr
                 ? hir_expression_signed(returned_value)
                 : type.signed_value);
+    }
+    // A returned scalar value belongs to the function's result subtype
+    // (IEEE 1076-2008 10.13): a static range narrower than the value's
+    // register is checked (KF-1217-78: `fneg(v)` of a function returning
+    // NATURAL returned -1).
+    if (declaration && declaration->vhdl != nullptr
+        && declaration->vhdl->callable
+        && declaration->vhdl->callable->return_type
+        && expression && expression->vhdl != nullptr) {
+        const auto result = hir_effective_vhdl_subtype(
+            *declaration->vhdl->callable->return_type);
+        const auto domain = register_domain(*lowered);
+        const auto width = register_width(*lowered);
+        const bool scalar = result && result->constraints.size() == 1U
+            && (result->domain == semantic::vhdl::ValueDomain::integer
+                || result->domain == semantic::vhdl::ValueDomain::bit2
+                || result->domain == semantic::vhdl::ValueDomain::boolean)
+            && width != 0U && width < 64U
+            && (domain == frontend::ValueDomain::Integer
+                || domain == frontend::ValueDomain::Bit2
+                || domain == frontend::ValueDomain::Boolean);
+        const auto& range = scalar ? result->constraints.front()
+                                   : semantic::vhdl::RangeConstraint { };
+        const bool ranged = scalar
+            && (range.kind == semantic::vhdl::RangeKind::integer
+                || range.kind == semantic::vhdl::RangeKind::discrete
+                || range.kind == semantic::vhdl::RangeKind::enumeration)
+            && !range.direction_from_bounds && !range.null;
+        const auto left = ranged ? hir_range_left(range) : std::nullopt;
+        const auto right = ranged ? hir_range_right(range) : std::nullopt;
+        if (left && right
+            && (range.descending ? *left >= *right : *left <= *right)) {
+            const auto low = std::min(*left, *right);
+            const auto high = std::max(*left, *right);
+            const bool is_signed = domain == frontend::ValueDomain::Integer;
+            const std::int64_t held_low = is_signed
+                ? -(std::int64_t { 1 } << (width - 1U))
+                : 0;
+            const std::int64_t held_high = is_signed
+                ? (std::int64_t { 1 } << (width - 1U)) - 1
+                : (std::int64_t { 1 } << width) - 1;
+            if (low > held_low || high < held_high) {
+                process_.operations.emplace_back(IntegerCheck { *lowered, low, high });
+            }
+        }
     }
     // A returned access value designates an object of the return access
     // subtype (IEEE 1076-2008 10.13, 5.4.1).

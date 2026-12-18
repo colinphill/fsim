@@ -4673,6 +4673,25 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
     auto initializer = *declaration.initializer;
     for (std::size_t depth { }; depth < 8U; ++depth) {
         const auto operation = specialized_hir_unit_->find_expression(initializer);
+        // A qualified expression whose type mark is unconstrained has its
+        // operand's index range (9.3.5): `std_logic_vector'("10XZ")` is a
+        // string literal's, 0 to 3 (9.3.2; KF-1217-82: taken as the
+        // evaluated value's 3 downto 0).
+        if (operation && operation->vhdl != nullptr
+            && operation->vhdl->kind == semantic::vhdl::ExpressionKind::call
+            && operation->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+            && operation->vhdl->operands.size() == 1U) {
+            const auto marked = hir_vhdl_expression_subtype(initializer);
+            const auto effective = marked ? hir_effective_vhdl_subtype(*marked) : std::nullopt;
+            if (effective
+                && std::ranges::none_of(effective->constraints,
+                    [](const semantic::vhdl::RangeConstraint& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                    })) {
+                initializer = operation->vhdl->operands.front();
+                continue;
+            }
+        }
         if (!operation || operation->vhdl == nullptr
             || operation->vhdl->resolved_declaration.has_value()
             || operation->vhdl->builtin_operator
@@ -5000,7 +5019,34 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             if (operand_array != nullptr && operand_array->id == array->id) {
                 continue;
             }
-            // An element operand (9.2.5).
+            // An element operand (9.2.5). An abstract literal is one here:
+            // no other "&" is visible (above), so typing took it as this
+            // array's element (9.3.2, 12.5). An element of a STD.STANDARD
+            // type has no type row: its STANDARD base identifies it, of
+            // the operand's subtype too (16.3; audit r37 L2: `EL'(55) &
+            // T'(...)`, T an array of INTEGER, refused, so a constant so
+            // initialized had no index range).
+            if (operand_value && operand_value->vhdl != nullptr
+                && (operand_value->vhdl->kind == Kind::integer_literal
+                    || operand_value->vhdl->kind == Kind::real_literal)) {
+                continue;
+            }
+            if (operand_subtype && array->element_subtype && !element_root.valid()) {
+                const auto standard_of = [&](const semantic::vhdl::SubtypeIndication& marked) {
+                    auto standard = vhdl_mark_standard(marked);
+                    if (standard == support::StandardDeclaration::none) {
+                        if (const auto effective = hir_effective_vhdl_subtype(marked)) {
+                            standard = vhdl_mark_standard(*effective);
+                        }
+                    }
+                    return semantic::vhdl::standard_base_type(standard);
+                };
+                const auto element_standard = standard_of(*array->element_subtype);
+                if (element_standard != support::StandardDeclaration::none
+                    && standard_of(*operand_subtype) == element_standard) {
+                    continue;
+                }
+            }
             if (!operand_subtype || !element_root.valid()
                 || root_type(operand_subtype->type_mark.target)
                     != element_root) {
@@ -7347,49 +7393,6 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 bounds.left = range->left;
                 bounds.descending = range->descending;
                 return bounds;
-            }
-            // A function result whose bounds no activation here recorded (a
-            // constant of the architecture or a package): the call's own,
-            // evaluated where they are read, as the constant's value is
-            // (KF-1217-76: taken as 1 ascending). Only a pure function of
-            // activation-invariant actuals gives the same result there.
-            // A constant of a process or a subprogram is no such constant:
-            // its call may read the activation's formals and locals, which
-            // a nested subprogram reaches only through its frame.
-            const auto outer_constant = [&] {
-                const auto scope = object->vhdl->scope;
-                if (!scope.valid()) {
-                    return false;
-                }
-                if (hir_process_scope_.valid()
-                    && semantic::scope_within(specialized_hir_unit_->design().semantics,
-                        scope, hir_process_scope_)) {
-                    return false;
-                }
-                return !hir_vhdl_lexical_enclosing_callable(scope).has_value();
-            };
-            if (initial && initial->vhdl != nullptr
-                && object->vhdl->form == semantic::vhdl::DeclarationForm::constant
-                && outer_constant()
-                && initial->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                && !initial->vhdl->predefined_attribute
-                && initial->vhdl->marker != support::ExpressionMarker::vhdl_qualified
-                && std::ranges::all_of(initial->vhdl->operands,
-                    [&](const semantic::ExpressionId operand) {
-                        return hir_vhdl_activation_invariant(operand);
-                    })) {
-                const auto callee = hir_referenced_declaration(*object->vhdl->initializer);
-                const auto function = callee
-                    ? specialized_hir_unit_->find_declaration(*callee)
-                    : std::nullopt;
-                if (function && function->vhdl != nullptr && function->vhdl->callable
-                    && function->vhdl->callable->function
-                    && function->vhdl->callable->pure) {
-                    HirVhdlRuntimeStringBounds bounds;
-                    bounds.constrained = true;
-                    bounds.initial_call = *object->vhdl->initializer;
-                    return bounds;
-                }
             }
         }
     }
@@ -27715,6 +27718,23 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         const auto subtype = hir_vhdl_expression_subtype(expression_id);
         const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
                                        : std::nullopt;
+        // A string literal qualified by an unconstrained one-dimensional
+        // array mark has the literal's length (9.3.2, 9.3.5):
+        // `std_logic_vector'("10XZ01UH")` is 8 elements (audit r37 L2: no
+        // width, so neither had a constant initialized by its
+        // concatenation, nor a slice of that constant).
+        if (operand && operand->vhdl != nullptr
+            && operand->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
+            && root && root->first == semantic::vhdl::TypeForm::array
+            && effective && effective->unconstrained
+            && effective->constraints.empty()
+            && effective->element_constraints.empty()) {
+            if (const auto width = hir_expression_width(
+                    qualified->vhdl->operands.front(), process_scope, &*effective);
+                width && *width != 0U) {
+                return width;
+            }
+        }
         if (effective && effective->unconstrained
             && effective->constraints.empty()) {
             if (const auto bits = hir_vhdl_positional_aggregate_bits(

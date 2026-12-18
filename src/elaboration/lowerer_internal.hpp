@@ -2247,6 +2247,12 @@ private:
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
         const frontend::SourceSpan& span);
+    // `slice` a slice whose range only run time gives, compared with
+    // `other` of static, nonzero length and no shaped value (audit r37 O3):
+    // the slice's profile.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_dynamic_slice_relation_operand(
+        semantic::ExpressionId slice, semantic::ExpressionId other) const;
     // Whether `expression` is shaped although no shaped object is active:
     // a numeric function of run-time length or a concatenation with such a
     // dynamic slice.
@@ -2308,6 +2314,20 @@ private:
     };
     [[nodiscard]] std::optional<HirVhdlShapedSlice> hir_vhdl_shaped_slice(
         semantic::ExpressionId expression) const;
+    // A slice by a static 'RANGE or 'REVERSE_RANGE whose range lies outside
+    // its prefix's static index range, or runs the other way (8.5): the
+    // slice's width and whether the direction is what differs.
+    struct HirVhdlStaticSliceOutside {
+        std::size_t width { };
+        bool direction { };
+    };
+    [[nodiscard]] std::optional<HirVhdlStaticSliceOutside>
+    hir_vhdl_static_range_slice_outside(
+        semantic::ExpressionId expression, std::size_t expected_width) const;
+    // A written slice of a function's result whose index range only its
+    // value gives (4.2.1, 8.5): the result's profile.
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_call_result_slice(semantic::ExpressionId expression) const;
     // The slice operation, its bounds in operands[0..1]. A slice whose
     // direction is known only at run time (the range of a shaped r) holds
     // the one-bit descending register in operands[2]: it is emitted by
@@ -3317,12 +3337,6 @@ private:
         // 6.6.2): the range, whose direction is read from X when the bounds
         // are lowered (lower_hir_vhdl_string_index_base, 16.2.3).
         std::optional<semantic::vhdl::RangeConstraint> runtime_direction;
-        // A constant outside the activation whose initial value is a call
-        // of a pure function with activation-invariant actuals (an
-        // architecture's or package's, 6.4.2.2): its index range is the
-        // call's result's (16.2), from the call evaluated where the bounds
-        // are lowered (lower_hir_vhdl_string_index_base; KF-1217-76).
-        std::optional<semantic::ExpressionId> initial_call;
     };
     // The frame registers that hold such a formal's left bound and
     // direction for the running activation (HirCallableFrame). For a LINE
@@ -8687,6 +8701,13 @@ private:
     void initialize_delayed_net_driver(SignalId signal, std::size_t offset,
         std::size_t width, bool continuous_assignment);
     [[nodiscard]] RegisterId widen_enumeration_ordinal(RegisterId source);
+    // `value`, the lowered index or bound `expression` of a shaped
+    // operation, as the position the run time reads as a signed integer:
+    // an enumeration, CHARACTER, BOOLEAN or STD_ULOGIC value's ordinal
+    // widened (5.3.2.1; KF-1217-79: E2 of a four-literal type, held in two
+    // bits, was read as -2).
+    [[nodiscard]] RegisterId hir_vhdl_shaped_position(
+        semantic::ExpressionId expression, RegisterId value);
     void report(
         std::string code,
         std::string message,
