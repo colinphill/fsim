@@ -1930,8 +1930,11 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
 }
 
 void Lowerer::note_hir_vhdl_string_constant_bounds(
-    const semantic::DeclarationId declaration_id)
+    const semantic::DeclarationId declaration_id, const std::uint64_t slices_before)
 {
+    // What another lowering of this declaration recorded (another call
+    // site's activation) is not this one's.
+    hir_vhdl_string_constant_bounds_.erase(declaration_id.value());
     if (specialized_hir_unit_ == nullptr) {
         return;
     }
@@ -2008,13 +2011,20 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             value = node->vhdl->operands.front();
         }
         const auto node = specialized_hir_unit_->find_expression(value);
+        // (Copies made here: the constant keeps the range its declaration
+        // gave, whatever later changes the registers it came from, audit
+        // r28 F1.)
         const auto record = [&](const HirVhdlStringIndexBase& base) {
-            const auto descending = base.descending_register
-                ? *base.descending_register
-                : load_integer(base.descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2);
+            HirVhdlStringFormalBounds kept;
+            kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
+            kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(CopyRegister { kept.left, base.left });
+            process_.operations.emplace_back(CopyRegister { kept.descending,
+                base.descending_register
+                    ? *base.descending_register
+                    : load_integer(base.descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
             hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
-                HirVhdlStringConstantBounds { active_hir_callable_,
-                    HirVhdlStringFormalBounds { base.left, descending, std::nullopt } });
+                HirVhdlStringConstantBounds { active_hir_callable_, kept });
         };
         if (node && node->vhdl != nullptr
             && node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
@@ -2052,7 +2062,71 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             && node && node->vhdl != nullptr
             && node->vhdl->kind == semantic::vhdl::ExpressionKind::name
             && !hir_expression_range(value, hir_process_scope_);
-        if (runtime_slice || peeled_runtime_name) {
+        // A slice's bounds as its value's evaluation left them (once, audit
+        // r28 F1b); one lowered without that record (a shaped prefix's)
+        // has them derived again here only when that has no side effect:
+        // bounds of activation-invariant expressions (literals, constants,
+        // constant formals, their attributes, predefined operators) or the
+        // range of a name's range attribute.
+        if (runtime_slice) {
+            if (const auto found = hir_vhdl_string_slice_bounds_.find(value.value());
+                found != hir_vhdl_string_slice_bounds_.end()
+                && found->second.serial > slices_before) {
+                HirVhdlStringIndexBase base;
+                base.left = found->second.bounds.left;
+                base.descending_register = found->second.bounds.descending;
+                record(base);
+                return;
+            }
+            // (Right after the initial value's evaluation, with no function
+            // call in the bounds, evaluating them again gives the same
+            // values and changes nothing.)
+            const auto call_free = [&](const auto& self, const semantic::ExpressionId id,
+                                       const std::size_t depth) -> bool {
+                const auto found = specialized_hir_unit_->find_expression(id);
+                if (depth > 64U || !found || found->vhdl == nullptr) {
+                    return false;
+                }
+                const auto& operand = *found->vhdl;
+                const auto operands = [&] {
+                    return std::ranges::all_of(operand.operands,
+                        [&](const semantic::ExpressionId next) {
+                            return self(self, next, depth + 1U);
+                        });
+                };
+                switch (operand.kind) {
+                case semantic::vhdl::ExpressionKind::integer_literal:
+                case semantic::vhdl::ExpressionKind::real_literal:
+                case semantic::vhdl::ExpressionKind::boolean_literal:
+                case semantic::vhdl::ExpressionKind::logic_literal:
+                case semantic::vhdl::ExpressionKind::name:
+                    return true;
+                case semantic::vhdl::ExpressionKind::unary:
+                case semantic::vhdl::ExpressionKind::binary:
+                    return semantic::vhdl::applied_operator(operand).application
+                            == semantic::vhdl::OperatorApplication::predefined
+                        && operands();
+                case semantic::vhdl::ExpressionKind::call:
+                    return operand.predefined_attribute.has_value()
+                        && operand.interpretation == semantic::vhdl::Interpretation::attribute
+                        && operands();
+                default:
+                    return false;
+                }
+            };
+            const bool side_effect_free = std::ranges::all_of(
+                std::span { node->vhdl->operands }.subspan(1U),
+                [&](const semantic::ExpressionId bound) {
+                    return call_free(call_free, bound, 0U);
+                });
+            if (side_effect_free) {
+                if (const auto base = lower_hir_vhdl_string_actual_base(value)) {
+                    record(*base);
+                }
+            }
+            return;
+        }
+        if (peeled_runtime_name) {
             if (const auto base = lower_hir_vhdl_string_actual_base(value)) {
                 record(*base);
                 return;
@@ -2580,8 +2654,12 @@ bool Lowerer::initialize_hir_declarations(
         struct ConstantBoundsNote {
             Lowerer& lowerer;
             semantic::DeclarationId declaration;
-            ~ConstantBoundsNote() { lowerer.note_hir_vhdl_string_constant_bounds(declaration); }
-        } const constant_bounds_note { *this, declaration_id };
+            std::uint64_t slices_before;
+            ~ConstantBoundsNote()
+            {
+                lowerer.note_hir_vhdl_string_constant_bounds(declaration, slices_before);
+            }
+        } const constant_bounds_note { *this, declaration_id, hir_vhdl_string_slice_serial_ };
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {

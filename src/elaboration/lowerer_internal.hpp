@@ -3421,7 +3421,19 @@ private:
     };
     std::unordered_map<std::uint32_t, HirVhdlStringConstantBounds>
         hir_vhdl_string_constant_bounds_;
-    void note_hir_vhdl_string_constant_bounds(semantic::DeclarationId declaration);
+    void note_hir_vhdl_string_constant_bounds(semantic::DeclarationId declaration,
+        std::uint64_t slices_before);
+    // Each run-time string slice's bounds as lower_hir_vhdl_string_slice
+    // evaluated them, with the record's serial: a
+    // constant takes only those its own initialization made (a slice
+    // expression lowered again elsewhere, at another call site, keeps
+    // another activation's registers).
+    std::uint64_t hir_vhdl_string_slice_serial_ { };
+    struct HirVhdlStringSliceBounds {
+        HirVhdlStringFormalBounds bounds;
+        std::uint64_t serial { };
+    };
+    std::unordered_map<std::uint32_t, HirVhdlStringSliceBounds> hir_vhdl_string_slice_bounds_;
     // Whether a function returning the unconstrained STRING may return a
     // value whose index range is not 1 to its length, ascending: then its
     // frame carries the result's bounds (KF-1217-3); a function whose every

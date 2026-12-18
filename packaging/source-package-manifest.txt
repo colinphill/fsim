@@ -2491,6 +2491,7 @@ tests/fixtures/compliance/bf_vhdl_shaped_formal_constant_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_formal_slice_constant_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_shared_string_variable_report.vhd
 tests/fixtures/compliance/bf_vhdl_signal_param_event_rerun.vhd
+tests/fixtures/compliance/bf_vhdl_slice_constant_bounds_at_declaration.vhd
 tests/fixtures/compliance/bf_vhdl_slice_signal_formal_element.vhd
 tests/fixtures/compliance/bf_vhdl_string_attribute_range_actual.vhd
 tests/fixtures/compliance/bf_vhdl_string_constant_copy_range.vhd

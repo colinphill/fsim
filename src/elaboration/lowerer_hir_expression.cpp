@@ -36775,6 +36775,22 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
     if (register_width(*right) != 32U) {
         right = resize_register(*right, 32U, true);
     }
+    // The slice value's bounds, as evaluated here (once: an impure function
+    // in a bound runs once), for a constant it initializes (6.4.2.2; audit
+    // r28 F1/F1b: a constant re-evaluated them, after the bound's object
+    // changed and calling the function again).
+    {
+        HirVhdlStringFormalBounds kept;
+        kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
+        kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(CopyRegister { kept.left, *left });
+        process_.operations.emplace_back(CopyRegister { kept.descending,
+            descending_register
+                ? *descending_register
+                : load_integer(descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
+        hir_vhdl_string_slice_bounds_.insert_or_assign(slice_id.value(),
+            HirVhdlStringSliceBounds { kept, ++hir_vhdl_string_slice_serial_ });
+    }
     const auto offset = [&](const RegisterId bound) {
         return lower_hir_vhdl_string_position(*base, bound);
     };
