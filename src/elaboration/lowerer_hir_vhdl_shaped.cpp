@@ -2150,7 +2150,13 @@ Lowerer::lower_hir_vhdl_shaped_expression(
         const auto& operands = comparison->vhdl->operands;
         // Two STRING values held as text, or a slice of one (`s(r'RANGE)`,
         // 8.5), compare as their texts (9.2.3; lower_hir_expression).
-        if (hir_vhdl_string_comparison_operands(operands[0], operands[1])) {
+        // (Not a non-STRING slice whose range only run time gives against
+        // a value of static length: BIT_VECTOR constants also count as
+        // text there, whose lowering has no slice by a function result's
+        // 'RANGE; audit r38 N6.)
+        if (hir_vhdl_string_comparison_operands(operands[0], operands[1])
+            && !hir_vhdl_shaped_dynamic_slice_relation_operand(operands[0], operands[1])
+            && !hir_vhdl_shaped_dynamic_slice_relation_operand(operands[1], operands[0])) {
             return std::nullopt;
         }
         const bool lhs_shaped = hir_vhdl_shaped_value_profile(operands[0]).has_value();
@@ -2213,6 +2219,68 @@ Lowerer::lower_hir_vhdl_shaped_expression(
             } else {
                 packed = lower_hir_vhdl_shaped_value(operands[0], *slice, std::nullopt);
                 sliced = packed ? lower_hir_vhdl_shaped_dynamic_slice(operands[1], span())
+                                : std::nullopt;
+            }
+            if (!sliced || !packed) {
+                return std::optional<RegisterId> { };
+            }
+            const auto equal = allocate_register(1U, frontend::ValueDomain::Boolean);
+            VhdlShaped operation {
+                VhdlShapedOperation::equal_packed,
+                { },
+                *sliced,
+                equal,
+                { },
+                { },
+                { },
+                0U,
+                VhdlShapedAttribute::length,
+                1U,
+                { },
+            };
+            operation.operands.push_back(*packed);
+            process_.operations.emplace_back(std::move(operation));
+            if (semantic::vhdl::applied_operator(*comparison->vhdl).operation
+                == semantic::vhdl::PredefinedOperation::eq) {
+                return std::optional { equal };
+            }
+            const auto different = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(UnaryNot { different, equal });
+            return std::optional { different };
+        }
+        // A slice of a function's result whose range only run time gives
+        // and a value of static, nonzero length (`mk(3, 10)(k to m) = c2`):
+        // unequal when their lengths are, with no error (9.2.3; audit r38
+        // N8: lowered at the other's length, a false length error).
+        for (std::size_t index { }; index < 2U; ++index) {
+            const auto slice = operands[index];
+            const auto other = operands[1U - index];
+            const auto profile = hir_expression_width(slice, hir_process_scope_)
+                ? std::nullopt
+                : hir_vhdl_shaped_call_result_slice(slice);
+            if (!profile || profile->constraints.size() != 1U
+                || !profile->members.empty() || profile->element_width == 0U
+                || profile->element_domain == frontend::ValueDomain::String
+                || hir_vhdl_shaped_value_profile(other)
+                || hir_vhdl_shaped_dynamic_slice(other, true)) {
+                continue;
+            }
+            const auto other_width = hir_expression_width(other, hir_process_scope_);
+            if (!other_width || *other_width == 0U
+                || *other_width % profile->element_width != 0U) {
+                continue;
+            }
+            // The operands in order (9.2.3 evaluates both).
+            std::optional<ContainerRegisterId> sliced;
+            std::optional<RegisterId> packed;
+            if (index == 0U) {
+                sliced = lower_hir_vhdl_shaped_materialize(*profile, slice, span());
+                packed = sliced ? lower_hir_vhdl_shaped_value(other, *profile, std::nullopt)
+                                : std::nullopt;
+            } else {
+                packed = lower_hir_vhdl_shaped_value(other, *profile, std::nullopt);
+                sliced = packed ? lower_hir_vhdl_shaped_materialize(*profile, slice, span())
                                 : std::nullopt;
             }
             if (!sliced || !packed) {
@@ -4438,20 +4506,30 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_shaped_ordering
                                       : *lhs_slice;
     // Scalar elements whose encodings order as their values: INTEGER
     // (signed), and BIT, BOOLEAN, CHARACTER (a STRING's elements) and the
-    // other two-valued encodings (unsigned positions). REAL and nine-valued
-    // elements keep their own lowerings.
+    // other two-valued encodings (unsigned positions); STD_ULOGIC elements
+    // order by their positions, U X 0 1 Z W L H - (16.7; audit r38 N7:
+    // orderings of STD_LOGIC_VECTOR slices). REAL elements keep their own
+    // lowerings.
+    const bool logic9 = profile.element_domain == ValueDomain::Logic9;
     if (profile.constraints.size() != 1U || profile.outer_rank != 0U
         || !profile.members.empty() || profile.element_width == 0U
+        || (logic9 && profile.element_width != 1U)
         || (profile.element_domain != ValueDomain::Integer
             && profile.element_domain != ValueDomain::Bit2
             && profile.element_domain != ValueDomain::Boolean
-            && profile.element_domain != ValueDomain::String)
+            && profile.element_domain != ValueDomain::String && !logic9)
         || hir_vhdl_subtype_is_real(profile.element_subtype)) {
         return std::nullopt;
     }
     const auto container = [&](const std::size_t index,
                                const std::optional<HirVhdlShapedProfile>& own)
         -> std::optional<ContainerRegisterId> {
+        // (A slice of a function's result whose range only run time gives:
+        // the call evaluated and sliced, audit r38 N8.)
+        if (own && hir_vhdl_shaped_call_result_slice(operands[index])
+            && !hir_expression_width(operands[index], hir_process_scope_)) {
+            return lower_hir_vhdl_shaped_materialize(*own, operands[index], span);
+        }
         if (own) {
             const auto value = lower_hir_vhdl_shaped_container(
                 operands[index], span);
@@ -4563,10 +4641,36 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_shaped_ordering
     process_.operations.emplace_back(Branch {
         more, 0U, 0U, UnknownBranchPolicy::when_false });
     const auto body = static_cast<InstructionIndex>(process_.operations.size());
-    const auto left_element = element(left,
+    // A STD_ULOGIC element's position (16.7): the literal it equals.
+    const auto ordinal = [&](const RegisterId value) {
+        auto position_register = load_integer(0, 8U, ValueDomain::Integer);
+        for (std::int64_t literal_position = 1;
+             literal_position <= static_cast<std::int64_t>(runtime::Logic9::dont_care);
+             ++literal_position) {
+            const auto literal = allocate_register(1U, ValueDomain::Logic9);
+            process_.operations.emplace_back(LoadConstant {
+                literal,
+                PackedLogic4::from_logic9_msb_string(std::string(1U,
+                    runtime::to_char(static_cast<runtime::Logic9>(literal_position)))),
+            });
+            const auto same = binary(BinaryOperator::case_equal, value, literal,
+                1U, ValueDomain::Bit2);
+            const auto chosen = allocate_register(8U, ValueDomain::Integer);
+            process_.operations.emplace_back(ConditionalSelect { chosen, same,
+                load_integer(literal_position, 8U, ValueDomain::Integer),
+                position_register });
+            position_register = chosen;
+        }
+        return position_register;
+    };
+    auto left_element = element(left,
         index_of(left_bound, left_ascending));
-    const auto right_element = element(right,
+    auto right_element = element(right,
         index_of(right_bound, right_ascending));
+    if (logic9) {
+        left_element = ordinal(left_element);
+        right_element = ordinal(right_element);
+    }
     const auto less = binary(
         profile.element_domain == ValueDomain::Integer
             ? BinaryOperator::less_signed
@@ -5455,10 +5559,30 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         || source.operator_symbol == VhdlOperator::nor
         || source.operator_symbol == VhdlOperator::xnor;
     const auto domain = profile.element_domain;
-    // The result has the left operand's index range.
+    // The result has the left operand's index range (9.2.2), but for the
+    // STD_LOGIC_1164 functions of STD_ULOGIC_VECTOR, whose RESULT is
+    // `1 to L'LENGTH` (16.7; audit r38 N4: 'LEFT of the left operand).
+    const bool rebased = domain == Domain::Logic9;
     const auto result = allocate_container_register(profile.type);
-    process_.operations.emplace_back(
-        CopyContainerRegister { result, left.container });
+    if (rebased) {
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::create,
+            result,
+            { },
+            load_constant(profile.element_default, profile.element_domain),
+            { load_integer(1, 64U, Domain::Integer),
+                resize_register(length, 64U, true) },
+            { 0U },
+            profile.type,
+            0U,
+            VhdlShapedAttribute::length,
+            0U,
+            { },
+        });
+    } else {
+        process_.operations.emplace_back(
+            CopyContainerRegister { result, left.container });
+    }
     const auto element_index = [&](const Walk& operand,
                                    const RegisterId offset) {
         const auto up = allocate_register(width, Domain::Integer);
@@ -5506,9 +5630,15 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         process_.operations.emplace_back(UnaryNot { complement, combined });
         combined = complement;
     }
+    auto result_index = index;
+    if (rebased) {
+        result_index = allocate_register(width, Domain::Integer);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::add_signed, result_index, offset, step });
+    }
     process_.operations.emplace_back(VhdlShaped {
         VhdlShapedOperation::element_write, result, result, combined,
-        { index }, { }, { }, 0U, VhdlShapedAttribute::length, 1U, { } });
+        { result_index }, { }, { }, 0U, VhdlShapedAttribute::length, 1U, { } });
     const auto next = allocate_register(width, Domain::Integer);
     process_.operations.emplace_back(
         Binary { BinaryOperator::add_signed, next, offset, step });
@@ -7589,6 +7719,11 @@ Lowerer::hir_vhdl_shaped_dynamic_slice(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
+    // `T'(v(k to m))` of an unconstrained array mark is the slice's value
+    // with its index range (9.3.5; audit r38 N3 / O2).
+    if (const auto operand = hir_vhdl_qualified_operand_value(expression_id)) {
+        return hir_vhdl_shaped_dynamic_slice(*operand, range_selectors);
+    }
     const auto expression = specialized_hir_unit_->find_expression(expression_id);
     // Also `c(x'RANGE)` typing decided is a slice (8.5) whose range only
     // run time gives (KF-1217-61: x a shaped formal or a run-time STRING).
@@ -7630,6 +7765,9 @@ Lowerer::hir_vhdl_shaped_dynamic_slice(
 std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_dynamic_slice(
     const semantic::ExpressionId expression_id, const frontend::SourceSpan& span)
 {
+    if (const auto operand = hir_vhdl_qualified_operand_value(expression_id)) {
+        return lower_hir_vhdl_shaped_dynamic_slice(*operand, span);
+    }
     const auto profile = hir_vhdl_shaped_dynamic_slice(expression_id, true);
     if (!profile) {
         return std::nullopt;
@@ -7989,11 +8127,19 @@ bool Lowerer::hir_vhdl_shaped_runtime_value(
         }
     }
     // A predefined relation of two slices whose ranges only run time gives
-    // (KF-1217-80; lower_hir_vhdl_shaped_expression).
+    // (KF-1217-80; lower_hir_vhdl_shaped_expression), or of the results of
+    // logical operations of such slices (`(v(k to m) and v(p to q)) =
+    // (v(p to q) and v(k to m))`, audit r38 C1: a false length error).
+    const auto runtime_operand = [&](const semantic::ExpressionId operand) {
+        return hir_vhdl_shaped_dynamic_slice(operand, true).has_value()
+            || (hir_vhdl_shaped_runtime_value(operand)
+                && hir_vhdl_shaped_value_profile(operand).has_value());
+    };
     if (source.kind == semantic::vhdl::ExpressionKind::binary
         && source.operands.size() == 2U
-        && hir_vhdl_shaped_dynamic_slice(source.operands[0], true)
-        && hir_vhdl_shaped_dynamic_slice(source.operands[1], true)) {
+        && support::is_relational(source.operator_symbol)
+        && runtime_operand(source.operands[0])
+        && runtime_operand(source.operands[1])) {
         using Operation = semantic::vhdl::PredefinedOperation;
         const auto operation = predefined_array_operation(source);
         if (operation == Operation::lt || operation == Operation::le
@@ -8438,8 +8584,11 @@ Lowerer::hir_vhdl_shaped_dynamic_slice_relation_operand(
         || profile->element_width == 0U
         || profile->element_domain == frontend::ValueDomain::String
         || hir_vhdl_shaped_dynamic_slice(other, true)
-        || hir_vhdl_shaped_value_profile(other)
-        || hir_vhdl_string_comparison_operands(slice, other)) {
+        || hir_vhdl_shaped_value_profile(other)) {
+        // (STRING slices keep the string comparison: element domain String.
+        // hir_vhdl_string_comparison_operands also holds for BIT_VECTOR
+        // constants, whose string lowering has no slice by a function
+        // result's 'RANGE: audit r38 N6.)
         return std::nullopt;
     }
     const auto width = hir_expression_width(other, hir_process_scope_);
@@ -8447,6 +8596,43 @@ Lowerer::hir_vhdl_shaped_dynamic_slice_relation_operand(
         return std::nullopt;
     }
     return profile;
+}
+
+} // namespace fsim::elaboration
+
+namespace fsim::elaboration {
+
+bool Lowerer::hir_vhdl_shaped_runtime_operation(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(expression_id);
+    if (!expression || expression->vhdl == nullptr) {
+        return false;
+    }
+    const auto& source = *expression->vhdl;
+    const bool relation_or_logical
+        = (source.kind == semantic::vhdl::ExpressionKind::binary
+              && source.operands.size() == 2U
+              && (support::is_relational(source.operator_symbol)
+                  || support::is_logical(source.operator_symbol)))
+        || (source.kind == semantic::vhdl::ExpressionKind::unary
+            && source.operands.size() == 1U
+            && source.operator_symbol == support::VhdlOperator::not_);
+    // (A relation with a slice of static length of a function's result is
+    // lowered by the relation itself, its operand through the shaped call:
+    // bf1263 bf_vhdl_static_slice_of_call_result_range.)
+    if (relation_or_logical && source.kind == semantic::vhdl::ExpressionKind::binary
+        && std::ranges::any_of(source.operands,
+            [&](const semantic::ExpressionId operand) {
+                return hir_vhdl_shaped_call_result_slice(operand).has_value()
+                    && hir_expression_width(operand, hir_process_scope_).has_value();
+            })) {
+        return false;
+    }
+    return relation_or_logical && hir_vhdl_shaped_runtime_value(expression_id);
 }
 
 } // namespace fsim::elaboration

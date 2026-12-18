@@ -694,6 +694,73 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     const semantic::ExpressionId value_id,
     const frontend::SourceSpan& span)
 {
+    // A qualified expression whose type mark is a constrained array subtype
+    // converts its operand to that subtype (IEEE 1076-2008 9.3.5): of equal
+    // length, else the length error (assign), with the mark's index range
+    // (audit r38 N9: `T24'(id(v8)(cn'RANGE))` kept its operand's null
+    // range, no error).
+    if (const auto qualified = specialized_hir_unit_->find_expression(value_id);
+        vhdl_standard_ >= frontend::VhdlStandard::Vhdl2008
+        && profile.constraints.size() == 1U && profile.outer_rank == 0U
+        && profile.members.empty()
+        && qualified && qualified->vhdl != nullptr
+        && qualified->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && qualified->vhdl->marker == support::ExpressionMarker::vhdl_qualified
+        && qualified->vhdl->operands.size() == 1U) {
+        const auto operand_id = qualified->vhdl->operands.front();
+        const auto operand = specialized_hir_unit_->find_expression(operand_id);
+        const auto declared = hir_vhdl_expression_subtype(value_id);
+        const auto effective = declared ? hir_effective_vhdl_subtype(*declared)
+                                        : std::nullopt;
+        const auto mark = effective && !effective->unconstrained
+                && std::ranges::any_of(effective->constraints,
+                    [](const semantic::vhdl::RangeConstraint& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                    })
+            ? hir_vhdl_subtype_shape(*effective, qualified->vhdl->scope)
+            : std::nullopt;
+        if (operand && operand->vhdl != nullptr
+            && operand->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
+            && operand->vhdl->kind != semantic::vhdl::ExpressionKind::string_literal
+            && mark && mark->complete() && mark->ranges.size() == 1U
+            && mark->ranges.front()) {
+            const auto inner = lower_hir_vhdl_shaped_materialize(
+                profile, operand_id, span);
+            if (!inner) {
+                return std::nullopt;
+            }
+            const auto& range = *mark->ranges.front();
+            const auto converted = allocate_container_register(profile.type);
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::create,
+                converted,
+                { },
+                load_constant(profile.element_default, profile.element_domain),
+                { load_integer(range.left, 64U, frontend::ValueDomain::Integer),
+                    load_integer(range.right, 64U, frontend::ValueDomain::Integer) },
+                { static_cast<std::uint8_t>(range.descending ? 1U : 0U) },
+                profile.type,
+                0U,
+                VhdlShapedAttribute::length,
+                0U,
+                { },
+            });
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::assign,
+                converted,
+                *inner,
+                { },
+                { },
+                { },
+                { },
+                0U,
+                VhdlShapedAttribute::length,
+                0U,
+                { },
+            });
+            return converted;
+        }
+    }
     // A qualified expression denotes its operand's value (9.3.5).
     auto value = value_id;
     for (;;) {

@@ -2253,6 +2253,10 @@ private:
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_dynamic_slice_relation_operand(
         semantic::ExpressionId slice, semantic::ExpressionId other) const;
+    // A predefined relation or logical operation (`not` included) that
+    // hir_vhdl_shaped_runtime_value takes: shaped wherever it is evaluated.
+    [[nodiscard]] bool hir_vhdl_shaped_runtime_operation(
+        semantic::ExpressionId expression) const;
     // Whether `expression` is shaped although no shaped object is active:
     // a numeric function of run-time length or a concatenation with such a
     // dynamic slice.

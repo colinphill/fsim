@@ -18247,12 +18247,20 @@ Lowerer::hir_vhdl_qualified_operand_value(
         return std::nullopt;
     }
     const auto root = hir_vhdl_composite_root_type(expression_id);
-    if (!root || root->first != semantic::vhdl::TypeForm::array) {
-        return std::nullopt;
-    }
     const auto subtype = hir_vhdl_expression_subtype(expression_id);
     const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
                                    : std::nullopt;
+    // STD.STANDARD's array types (BIT_VECTOR, STRING, ...) have no root
+    // type here (audit r38 N3 / O2: `subtype T is bit_vector`,
+    // `T'(v8(k to 4))` then had a guessed width of one element).
+    const bool standard_array = !root && effective
+        && hir_vhdl_standard_array_builtin_type(*effective, expression->vhdl->scope,
+               hir_resolver())
+            != semantic::vhdl::BuiltinTypeIdentity::none;
+    if (!standard_array
+        && (!root || root->first != semantic::vhdl::TypeForm::array)) {
+        return std::nullopt;
+    }
     if (!effective || !effective->unconstrained
         || !effective->constraints.empty()
         || !effective->element_constraints.empty()) {
@@ -26957,9 +26965,14 @@ std::optional<std::uint64_t> Lowerer::hir_vhdl_character_literal_code(
     }
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
         && (expected_width == 0U || expected_width == 8U)
-        && !(expression->vhdl->referenced_name
-            && (expression->vhdl->referenced_name->selected
-                || !expression->vhdl->referenced_name->overloads.empty()))) {
+        && (!(expression->vhdl->referenced_name
+                && (expression->vhdl->referenced_name->selected
+                    || !expression->vhdl->referenced_name->overloads.empty()))
+            // Or typing took the name as CHARACTER's although a homograph
+            // of another enumeration type is visible (`type myc is ('a',
+            // soh)`; 12.5; audit r37 O2: myc's position was taken).
+            || semantic::vhdl_standard_type_is(expression->vhdl->type,
+                support::StandardDeclaration::character))) {
         // CHARACTER's non-graphic literals (NUL, ..., DEL, C128, ...) when
         // no declaration claims the name (IEEE 1076-2008 16.3).
         return vhdl_character_control_literal_code(expression->vhdl->text);

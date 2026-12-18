@@ -1449,7 +1449,31 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
         }
     } else if (source.kind == Kind::call && source.operands.size() == 1U
         && source.marker == support::ExpressionMarker::vhdl_qualified) {
-        facts = hir_vhdl_shape(source.operands.front());
+        // Evaluation converts the operand to the subtype the type mark
+        // denotes (IEEE 1076-2008 9.3.5): a fully constrained array mark
+        // gives its own index ranges (`b31'(vb(5 downto 3))` is 3 downto
+        // 1; audit r37 O5: the operand's 5 downto 3).
+        const auto mark_shape = [&]() -> std::optional<HirVhdlShape> {
+            if (vhdl_standard_ < frontend::VhdlStandard::Vhdl2008) {
+                return std::nullopt;
+            }
+            const auto declared = hir_vhdl_expression_subtype(expression_id);
+            const auto effective = declared ? hir_effective_vhdl_subtype(*declared)
+                                            : std::nullopt;
+            if (!effective || effective->unconstrained
+                || std::ranges::none_of(effective->constraints,
+                    [](const semantic::vhdl::RangeConstraint& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                    })) {
+                return std::nullopt;
+            }
+            auto own = hir_vhdl_subtype_shape(*effective, scope);
+            if (!own || !own->complete() || own->ranges.empty()) {
+                return std::nullopt;
+            }
+            return own;
+        }();
+        facts = mark_shape ? mark_shape : hir_vhdl_shape(source.operands.front());
         // An aggregate or literal operand has the type mark as its context
         // (IEEE 1076-2008 9.3.5).
         const auto operand = specialized_hir_unit_->find_expression(

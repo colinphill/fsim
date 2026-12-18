@@ -32804,6 +32804,57 @@ bool Lowerer::emit_hir_callable_scalar_range_check(
             span);
         return false;
     }
+    // A REAL formal of a narrower range (`x : real range 0.0 to 1.0`): its
+    // value must belong to it (4.2.2.1, 14.6; audit r37 O7 / r36 R1:
+    // never checked). Infinities and NaN lie outside every REAL range.
+    if (register_width(value) == 64U) {
+        if (const auto bounds = hir_vhdl_real_range(*subtype);
+            bounds
+            && (bounds->first != -std::numeric_limits<double>::max()
+                || bounds->second != std::numeric_limits<double>::max())) {
+            const auto bound = [&](const double limit) {
+                return load_constant(
+                    unsigned_value(std::bit_cast<std::uint64_t>(limit), 64U),
+                    frontend::ValueDomain::Bit2);
+            };
+            const auto compare = [&](const runtime::SystemVerilogScalarBinaryOperator operation,
+                                     const RegisterId limit) {
+                const auto result = allocate_register(1U, frontend::ValueDomain::Logic4);
+                process_.operations.emplace_back(SystemVerilogScalarBinary {
+                    operation, result, value, limit,
+                    frontend::SystemVerilogScalarKind::Real,
+                    frontend::SystemVerilogScalarKind::Real,
+                    frontend::SystemVerilogScalarKind::None });
+                return result;
+            };
+            const auto above = compare(
+                runtime::SystemVerilogScalarBinaryOperator::GreaterEqual, bound(bounds->first));
+            const auto below = compare(
+                runtime::SystemVerilogScalarBinaryOperator::LessEqual, bound(bounds->second));
+            const auto inside = allocate_register(1U, frontend::ValueDomain::Logic4);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::bit_and, inside, above, below });
+            const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+            process_.operations.emplace_back(Branch {
+                inside, 0U, 0U, UnknownBranchPolicy::when_false });
+            const auto failure = static_cast<InstructionIndex>(process_.operations.size());
+            process_.operations.emplace_back(Report {
+                "VHDL value outside of the REAL subtype range of "
+                    + declaration->vhdl->name,
+                runtime::simir::AssertionSeverity::failure,
+                runtime_source_location(hir_source_span(declaration->vhdl->source)),
+                runtime::simir::RunTimeCheck::value_range,
+            });
+            process_.operations.emplace_back(Halt { false });
+            process_.operations[branch] = Branch {
+                inside,
+                static_cast<InstructionIndex>(process_.operations.size()),
+                failure,
+                UnknownBranchPolicy::when_false,
+            };
+            return true;
+        }
+    }
     // A nine-value scalar formal of a narrower subtype (X01, ...): its
     // values (10.5.2.1 for parameters, 4.2.2.1).
     if (subtype->domain == semantic::vhdl::ValueDomain::logic9) {

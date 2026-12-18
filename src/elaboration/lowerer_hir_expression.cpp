@@ -14333,10 +14333,15 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
     // So is a slice of a function's result whose range only its value
     // gives (`mkb(7, 2)(5 downto 3)`, audit r36 O3: checked against 0 to
     // its length - 1).
+    // So are a predefined relation and a logical operation of slices whose
+    // ranges only run time gives (hir_vhdl_shaped_runtime_value), wherever
+    // they are evaluated (audit r38 C1 / N5 / N7: only where a shaped
+    // object was active, else a false length error or a refusal).
     if (hir_vhdl_shaped_active() || hir_vhdl_shaped_conversion(expression_id)
         || hir_vhdl_shaped_logic_conversion(expression_id)
         || (expected_width != 0U
-            && hir_vhdl_shaped_call_result_slice(expression_id))) {
+            && hir_vhdl_shaped_call_result_slice(expression_id))
+        || hir_vhdl_shaped_runtime_operation(expression_id)) {
         if (auto shaped = lower_hir_vhdl_shaped_expression(
                 expression_id, expected_width)) {
             return *shaped;
@@ -31624,28 +31629,6 @@ report(
             process_.operations[finish] = Jump { end };
             return destination;
         }
-        // VHDL array operands of a relation whose lengths are known neither
-        // here nor by a run-time width (`(b8(y'range) and g(y'range)) =
-        // b8(y'range)`, y a formal) have no width to lower them at: the
-        // relation's own (one) is a guess their length checks then fail
-        // (audit r37 N4: a false length error; 9.2.3). (With one operand
-        // of static length the other is lowered at that length.)
-        if (expression->vhdl != nullptr && source.operands.size() == 2U
-            && (source.vhdl(VhdlOperator::eq) || source.vhdl(VhdlOperator::ne)
-                || source.vhdl(VhdlOperator::lt) || source.vhdl(VhdlOperator::le)
-                || source.vhdl(VhdlOperator::gt) || source.vhdl(VhdlOperator::ge))
-            && std::ranges::all_of(source.operands,
-                [&](const semantic::ExpressionId operand) {
-                    const auto composite = hir_vhdl_composite_root_type(operand);
-                    return ((composite
-                                && composite->first == semantic::vhdl::TypeForm::array)
-                               || hir_vhdl_array_valued(operand))
-                        && !hir_expression_width(operand, hir_process_scope_)
-                        && !hir_vhdl_expression_runtime_width(
-                            operand, hir_process_scope_);
-                })) {
-            return std::nullopt;
-        }
         const auto lhs_width = hir_expression_width(
             source.operands[0], hir_process_scope_)
                                    .value_or(std::max<std::size_t>(expected_width, 1U));
@@ -36950,35 +36933,16 @@ Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
             selector, hir_process_scope_);
         const auto selector_node = specialized_hir_unit_->find_expression(
             selector);
-        if (attribute && attribute->discrete_range) {
-            left = load_integer(attribute->discrete_range->left, 32U,
-                frontend::ValueDomain::Integer);
-            right = load_integer(attribute->discrete_range->right, 32U,
-                frontend::ValueDomain::Integer);
-            descending = attribute->discrete_range->descending;
-        } else if (const auto* const range_local
-                   = selector_node && selector_node->vhdl != nullptr
-                       && selector_node->vhdl->operands.size() == 1U
-                   ? hir_vhdl_shaped_prefix(selector_node->vhdl->operands.front())
-                   : nullptr;
-                   range_local != nullptr
-                   && range_local->profile.constraints.size() == 1U) {
-            // The range of a shaped object (a formal whose actual is a
-            // function result): its container's, read now (16.2.3; audit
-            // r30 R1: `b(s(x'range))` with x : string(s'range) was not
-            // lowered).
-            const auto bound = bind_hir_vhdl_shaped(
-                *range_local, hir_source_span(selector_node->vhdl->source));
-            if (!bound) {
-                return std::nullopt;
-            }
+        // The bounds and direction a shaped container has now (16.2.3),
+        // in the attribute's direction.
+        const auto container_range = [&](const ContainerRegisterId container) {
             const auto query = [&](const runtime::simir::VhdlShapedAttribute attribute,
                                    const std::uint32_t width,
                                    const frontend::ValueDomain domain) {
                 const auto destination = allocate_register(width, domain);
                 process_.operations.emplace_back(runtime::simir::VhdlShaped {
                     runtime::simir::VhdlShapedOperation::query, { },
-                    bound->local.container, destination, { }, { }, { }, 0U,
+                    container, destination, { }, { }, { }, 0U,
                     attribute, width, { } });
                 return width == 32U || domain == frontend::ValueDomain::Boolean
                     ? destination
@@ -37007,6 +36971,53 @@ Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
                     load_integer(1, 1U, frontend::ValueDomain::Boolean) });
                 descending_register = flipped;
             }
+        };
+        if (attribute && attribute->discrete_range) {
+            left = load_integer(attribute->discrete_range->left, 32U,
+                frontend::ValueDomain::Integer);
+            right = load_integer(attribute->discrete_range->right, 32U,
+                frontend::ValueDomain::Integer);
+            descending = attribute->discrete_range->descending;
+        } else if (const auto* const range_local
+                   = selector_node && selector_node->vhdl != nullptr
+                       && selector_node->vhdl->operands.size() == 1U
+                   ? hir_vhdl_shaped_prefix(selector_node->vhdl->operands.front())
+                   : nullptr;
+                   range_local != nullptr
+                   && range_local->profile.constraints.size() == 1U) {
+            // The range of a shaped object (a formal whose actual is a
+            // function result): its container's, read now (16.2.3; audit
+            // r30 R1: `b(s(x'range))` with x : string(s'range) was not
+            // lowered).
+            const auto bound = bind_hir_vhdl_shaped(
+                *range_local, hir_source_span(selector_node->vhdl->source));
+            if (!bound) {
+                return std::nullopt;
+            }
+            container_range(bound->local.container);
+        } else if (const auto call_range = [&]() -> std::optional<semantic::ExpressionId> {
+                       // A call whose result is shaped, not a STRING
+                       // (`c8(mk(2, 4)'RANGE)`): its value's index range, the
+                       // call evaluated now (4.2.1, 16.2.3; audit r38 N6: no
+                       // bounds, so the slice was not lowered).
+                       if (!selector_node || selector_node->vhdl == nullptr
+                           || selector_node->vhdl->operands.size() != 1U) {
+                           return std::nullopt;
+                       }
+                       const auto call = selector_node->vhdl->operands.front();
+                       const auto profile = hir_vhdl_shaped_call_profile(call);
+                       return profile && profile->constraints.size() == 1U
+                               && profile->element_domain != frontend::ValueDomain::String
+                           ? std::optional { call }
+                           : std::nullopt;
+                   }();
+                   call_range) {
+            const auto value = lower_hir_vhdl_shaped_container(
+                *call_range, hir_source_span(selector_node->vhdl->source));
+            if (!value) {
+                return std::nullopt;
+            }
+            container_range(value->first);
         } else if (const auto range_call = [&]() -> std::optional<semantic::ExpressionId> {
                        // A function call's result (`f(..)'RANGE`): the bounds
                        // its return gave, which lowering the call records
@@ -44133,6 +44144,28 @@ Lowerer::hir_vhdl_static_range_slice_outside(
                 != semantic::vhdl::PredefinedAttribute::reverse_range)
         || attribute->vhdl->operands.size() != 1U) {
         return std::nullopt;
+    }
+    // An alias whose subtype indication is absent or unconstrained has
+    // the aliased object's index range (6.6.2), which hir_vhdl_index_range
+    // does not give for its name (audit r38 N1: a placeholder 0 downto 0,
+    // a false error); its slices are checked where they are lowered.
+    if (const auto prefix_node
+        = specialized_hir_unit_->find_expression(node->vhdl->operands.front());
+        prefix_node && prefix_node->vhdl != nullptr
+        && prefix_node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+        const auto selected = prefix_node->vhdl->referenced_name
+                && prefix_node->vhdl->referenced_name->selected
+            ? prefix_node->vhdl->referenced_name->selected
+            : hir_referenced_declaration(node->vhdl->operands.front());
+        const auto declaration = selected
+            ? specialized_hir_unit_->find_declaration(*selected)
+            : std::nullopt;
+        if (declaration && declaration->vhdl != nullptr
+            && declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
+            && (!declaration->vhdl->subtype
+                || declaration->vhdl->subtype->constraints.empty())) {
+            return std::nullopt;
+        }
     }
     auto range = hir_vhdl_index_range(attribute->vhdl->operands.front(), hir_process_scope_);
     const auto prefix = hir_vhdl_index_range(node->vhdl->operands.front(), hir_process_scope_);
