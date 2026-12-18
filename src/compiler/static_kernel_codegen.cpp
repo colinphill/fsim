@@ -6235,6 +6235,14 @@ private:
                 return true;
             }
             case KOp::net_delay:
+                // A projected write (sub 1) hands its SimIR operation to the
+                // helper, which reads every register it names (sources,
+                // run-time delays, a dynamic index) from the register file
+                // (KF-1218-36: result(position) <= v after 5 ns wrote
+                // position 0, the index register being local).
+                if (inst.sub == 1U) {
+                    return false;
+                }
                 reads = { inst.x };
                 return true;
             case KOp::call:
@@ -25970,9 +25978,9 @@ private:
             // Exits flush local registers (failure_block_), so VHDL bodies,
             // which deoptimize from the register file, may use them too
             // (FSIM_STATIC_KERNEL_VHDL_LOCALS=1). Off by default: with the
-            // unoptimized backend they cost compile time and gain nothing
-            // (KF-1218-36: with the optimizing backend, a Logic9 design with
-            // run-time projected slices computes wrong values, vhdl_logic9).
+            // unoptimized backend they cost compile time and gain nothing;
+            // with the optimizing backend UVVM cr_fc runs no faster (closure
+            // audit item 2 P2; the release suites pass with them on).
             static const bool vhdl_locals = [] {
                 const char* text = std::getenv("FSIM_STATIC_KERNEL_VHDL_LOCALS");
                 return text != nullptr && std::string_view { text } == "1";
