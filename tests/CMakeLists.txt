@@ -7174,6 +7174,18 @@ if(TARGET fsim)
     set_tests_properties(fsim.compliance.bf_protected_array_kept.forced_deopt_cached PROPERTIES
       LABELS "application;compliance"
       TIMEOUT 300)
+    # Operation-tier code compiled by one run is linked by the next one
+    # without the code generator (the warm manifest's late entries).
+    add_test(
+      NAME fsim.compliance.bf_vhdl_thread_procedure_waits.late_cached
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_vhdl_thread_procedure_waits.vhd"
+        "-DFSIM_TOP=bf_vhdl_thread_procedure_waits"
+        -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunLateTemplateCachedCase.cmake")
+    set_tests_properties(fsim.compliance.bf_vhdl_thread_procedure_waits.late_cached PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300)
     # A heap object's field read loads only the field's words, in generated
     # code from the first activation (window_wide_reads).
     add_test(

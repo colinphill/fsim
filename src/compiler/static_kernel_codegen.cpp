@@ -25471,6 +25471,16 @@ public:
                         Record { manifest->objects[*entry.object], entry.resume_points });
                 }
             }
+            // The late entries stay listed (their code is in the cache).
+            for (const auto& entry : manifest->late) {
+                if (entry.object && entry.symbol.starts_with(prefix)
+                    && entry.symbol.size() > prefix.size()) {
+                    auto key = entry.symbol.substr(prefix.size());
+                    records_.try_emplace(key,
+                        Record { manifest->objects[*entry.object], entry.resume_points });
+                    late_.try_emplace(entry.check, std::move(key));
+                }
+            }
         }
         note_warm_templates(templates, std::move(keys));
         warm_stored_ = text;
@@ -25499,6 +25509,7 @@ public:
             }
         }
         warm_templates_.assign(templates.begin(), templates.end());
+        warm_noted_ = true;
         warm_keys_ = std::move(keys);
         warm_set_.clear();
         warm_identities_.clear();
@@ -25541,6 +25552,32 @@ public:
         }
     }
 
+    /// Lists the batch's templates with code that are not the kernel's
+    /// canonical ones (Manifest::late), so a later run links their code
+    /// without loading the generator: an operation tier, a full template
+    /// continuing two-state code, a tier-up copy (closure audit item 3(a):
+    /// cached cr_fc loaded the generator for four operation tiers it found
+    /// in the cache).
+    void note_late_templates(std::span<const StaticKernelTemplate> templates,
+        const std::vector<std::string>& keys,
+        const std::vector<StaticKernelNativeEntry>& entries)
+    {
+        // (After the kernel's templates are noted, none of them or more:
+        // a kernel whose members all start without code still lists them.)
+        if (warm_key_.empty() || !cache_ || ahead_of_time_ || !warm_noted_) {
+            return;
+        }
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            if (entries[index] == nullptr || warm_set_.contains(keys[index])
+                || !records_.contains(keys[index])) {
+                continue;
+            }
+            if (late_.try_emplace(warm_manifest::check(templates[index]), keys[index]).second) {
+                warm_dirty_ = true;
+            }
+        }
+    }
+
     /// Stores the warm manifest when the code of its templates changed.
     void flush_warm_manifest()
     {
@@ -25573,6 +25610,22 @@ public:
             }
             entry.object = object->second;
             entry.symbol = symbol_name(warm_keys_[index]);
+            entry.resume_points = record->second.resume_points;
+        }
+        for (const auto& [check, key] : late_) {
+            const auto record = records_.find(key);
+            if (record == records_.end()) {
+                continue;
+            }
+            auto& entry = manifest.late.emplace_back();
+            entry.check = check;
+            const auto [object, added] = objects.try_emplace(record->second.object,
+                static_cast<std::uint32_t>(manifest.objects.size()));
+            if (added) {
+                manifest.objects.push_back(record->second.object);
+            }
+            entry.object = object->second;
+            entry.symbol = symbol_name(key);
             entry.resume_points = record->second.resume_points;
         }
         for (const auto& symbol : warm_automata_) {
@@ -25667,6 +25720,7 @@ public:
         if (ahead_of_time_ && cache_ && !index_.empty()) {
             store_index();
         }
+        note_late_templates(templates, keys, entries);
         const auto finished = std::chrono::steady_clock::now();
         write_perf_map(templates, entries);
         if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
@@ -27025,6 +27079,12 @@ private:
     std::vector<std::string> warm_automata_;
     std::string warm_stored_;
     bool warm_dirty_ { };
+    /// note_warm_templates ran (the kernel's templates, possibly none).
+    bool warm_noted_ { };
+    /// The manifest's late entries (warm_manifest::Manifest::late): by
+    /// check, the template key whose record holds the code; ordered, so the
+    /// manifest text is the same for the same set.
+    std::map<std::string, std::string> late_;
     /// The index of an ahead-of-time build for this kernel was found.
     bool image_ { };
     std::atomic<std::uint64_t> cache_hits_ { };

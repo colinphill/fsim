@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <unordered_map>
+#include <unordered_set>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -119,6 +120,11 @@ public:
         const PriorityHold priority { priority_waiters_ };
         const std::scoped_lock compiling { compile_mutex_ };
         priority.acquired();
+        if (!loaded()) {
+            if (auto entries = late_available(templates, helpers)) {
+                return std::move(*entries);
+            }
+        }
         return generator().compile(templates, helpers);
     }
 
@@ -166,6 +172,7 @@ public:
                 // The code this run compiles is listed for the next.
                 const std::scoped_lock compiling { compile_mutex_ };
                 warm_templates_.assign(templates.begin(), templates.end());
+                warm_noted_ = true;
                 warm_manifest_.clear();
             }
             if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
@@ -230,7 +237,7 @@ private:
         const StaticKernelNativeHelpers& helpers)
     {
         if (options_.warm_manifest_key.empty() || options_.ahead_of_time
-            || !warm_templates_.empty()
+            || warm_noted_
             || std::getenv("FSIM_STATIC_KERNEL_PERF_MAP") != nullptr) {
             return std::nullopt;
         }
@@ -275,7 +282,9 @@ private:
             },
             &imports);
         auto linker = std::make_unique<CachedObjectLinker>(std::move(imports));
+        std::size_t added = 0U;
         const auto add = [&](const std::string& key) {
+            ++added;
             std::error_code load_error;
             const auto object = cache.load_payload(key, load_error);
             return object
@@ -292,7 +301,11 @@ private:
                 return refuse("object");
             }
         }
-        if (!linker->link()) {
+        // (A kernel whose templates all start without code links nothing:
+        // the manifest still carries its late entries.)
+        if (added == 0U) {
+            linker.reset();
+        } else if (!linker->link()) {
             return refuse("link");
         }
         std::vector<StaticKernelNativeEntry> entries(templates.size(), nullptr);
@@ -321,7 +334,13 @@ private:
         }
         warm_linker_ = std::move(linker);
         warm_templates_.assign(templates.begin(), templates.end());
+        warm_noted_ = true;
         warm_manifest_.assign(text->text());
+        late_.clear();
+        for (const auto& entry : manifest->late) {
+            late_.try_emplace(entry.check, Late { manifest->objects[*entry.object],
+                                                entry.symbol, entry.resume_points });
+        }
         {
             const std::scoped_lock lock { mutex_ };
             warm_hits_ = restored;
@@ -339,6 +358,88 @@ private:
     {
         const std::scoped_lock lock { mutex_ };
         return generator_ != nullptr;
+    }
+
+    /// Templates compiled after the kernel's canonical ones in an earlier
+    /// run (warm_manifest::Manifest::late), all found by their checks:
+    /// their code linked here, without the generator; none when any is
+    /// missing or does not link (the generator then restores or compiles).
+    [[nodiscard]] std::optional<std::vector<StaticKernelNativeEntry>> late_available(
+        std::span<const StaticKernelTemplate> templates,
+        const StaticKernelNativeHelpers& helpers)
+    {
+        if (late_.empty() || templates.empty()) {
+            return std::nullopt;
+        }
+        std::vector<const Late*> found;
+        found.reserve(templates.size());
+        for (const auto& code : templates) {
+            const auto entry = late_.find(warm_manifest::check(code));
+            if (entry == late_.end()) {
+                return std::nullopt;
+            }
+            found.push_back(&entry->second);
+        }
+        const auto refuse = [](const char* const reason)
+            -> std::optional<std::vector<StaticKernelNativeEntry>> {
+            if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+                std::cerr << "fsim-profile: static-kernel-codegen late-link-refused="
+                          << reason << '\n';
+            }
+            return std::nullopt;
+        };
+        const ObjectCache cache { options_.cache_root };
+        std::unordered_map<std::string, const void*> imports;
+        runtime::simir::enumerate_static_kernel_imports(helpers,
+            [](void* const context, const char* const name, const void* const address) {
+                static_cast<std::unordered_map<std::string, const void*>*>(context)
+                    ->insert_or_assign(name, address);
+            },
+            &imports);
+        auto linker = std::make_unique<CachedObjectLinker>(std::move(imports));
+        std::unordered_set<std::string_view> added;
+        for (const auto* entry : found) {
+            if (!added.insert(entry->object).second) {
+                continue;
+            }
+            std::error_code error;
+            const auto object = cache.load_payload(entry->object, error);
+            if (!object
+                || !linker->add(std::as_bytes(std::span { object->text().data(),
+                    object->text().size() }))) {
+                return refuse("object");
+            }
+        }
+        if (!linker->link()) {
+            return refuse("link");
+        }
+        std::vector<StaticKernelNativeEntry> entries(templates.size(), nullptr);
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto* const code = linker->find(found[index]->symbol);
+            if (code == nullptr) {
+                return refuse("symbol");
+            }
+            entries[index] = reinterpret_cast<StaticKernelNativeEntry>(
+                const_cast<void*>(code));
+        }
+        // Committed: two-state templates' resume points, as the generator
+        // restores them.
+        for (std::size_t index = 0U; index < templates.size(); ++index) {
+            const auto& code = templates[index];
+            if (code.two_state && code.resume_points != nullptr) {
+                *code.resume_points = found[index]->resume_points;
+            }
+        }
+        late_linkers_.push_back(std::move(linker));
+        {
+            const std::scoped_lock lock { mutex_ };
+            warm_hits_ += templates.size();
+        }
+        if (std::getenv("FSIM_PROFILE_PHASES") != nullptr) {
+            std::cerr << "fsim-profile: static-kernel-codegen late-linked-without-generator="
+                      << templates.size() << '\n';
+        }
+        return entries;
     }
 
     [[nodiscard]] bool holds_native_code() const
@@ -362,7 +463,7 @@ private:
                 throw std::runtime_error {
                     "the native code generator did not start" };
             }
-            if (!warm_templates_.empty()) {
+            if (warm_noted_) {
                 // Its compilations keep the manifest current.
                 generator_->adopt_warm_manifest(warm_templates_, warm_manifest_);
             }
@@ -404,7 +505,19 @@ private:
     std::unique_ptr<CachedObjectLinker> warm_linker_;
     std::vector<StaticKernelTemplate> warm_templates_;
     std::string warm_manifest_;
+    /// The kernel's templates (possibly none) are in warm_templates_: the
+    /// warm manifest is linked or this run's code is listed for the next.
+    bool warm_noted_ { };
     std::uint64_t warm_hits_ { };
+    /// The warm manifest's late entries, by check (late_available), and
+    /// the linkers holding the code linked from them.
+    struct Late {
+        std::string object;
+        std::string symbol;
+        std::vector<std::uint32_t> resume_points;
+    };
+    std::unordered_map<std::string, Late> late_;
+    std::vector<std::unique_ptr<CachedObjectLinker>> late_linkers_;
     /// Loads the generator module ahead of its first use (constructor);
     /// joined first on destruction.
     std::jthread preload_;

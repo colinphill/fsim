@@ -1813,6 +1813,7 @@ tests/cmake/FsimTestWorkspace.cmake
 tests/cmake/RunForcedDeoptCachedCase.cmake
 tests/cmake/RunForeignConformanceCase.cmake
 tests/cmake/RunInPlacePartsCase.cmake
+tests/cmake/RunLateTemplateCachedCase.cmake
 tests/cmake/RunMixedStandardCase.cmake
 tests/cmake/RunSaveRestartCase.cmake
 tests/cmake/RunScopeTaskCase.cmake
@@ -2555,6 +2556,7 @@ tests/fixtures/compliance/bf_vhdl_string_slice_target_others_aggregate.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_string_slice.vhd
 tests/fixtures/compliance/bf_vhdl_textio_write_control_character.vhd
+tests/fixtures/compliance/bf_vhdl_thread_procedure_waits.vhd
 tests/fixtures/compliance/bf_vhdl_two_state_copy_unwritten_formals.vhd
 tests/fixtures/compliance/bf_vhdl_two_state_unknown_arguments.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_alias_runtime_slice_relations.vhd

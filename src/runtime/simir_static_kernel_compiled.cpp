@@ -3057,6 +3057,17 @@ void Interpreter::Impl::StaticKernel::compile_members()
             not_compiled_reason_[index] = "isolated_forks";
             continue;
         }
+        // FSIM_STATIC_KERNEL_TEST_OPERATION_TIER (a test hook): VHDL
+        // behavioral threads run on their operation tier, whose code a run
+        // compiles after the kernel's templates (the warm manifest's late
+        // entries: a later run links it without the generator).
+        static const bool test_operation_tier
+            = std::getenv("FSIM_STATIC_KERNEL_TEST_OPERATION_TIER") != nullptr;
+        if (test_operation_tier && members_[index].vhdl
+            && members_[index].kind == StaticKernelMemberKind::behavioral) {
+            not_compiled_reason_[index] = "test_operation_tier";
+            continue;
+        }
         // A verify replay applies an invocation's recorded register results
         // (replay_generic_record), not the slot writes its program makes (a
         // VHDL shared variable's): such a member stays on the operation

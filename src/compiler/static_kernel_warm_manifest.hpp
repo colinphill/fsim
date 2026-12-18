@@ -19,7 +19,7 @@
 
 namespace fsim::compiler::warm_manifest {
 
-inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
+inline constexpr std::string_view magic = "fsim-warm-manifest-v3\n";
 
 /// What a template's code depends on beyond the kernel's canonical
 /// templates (which the manifest's key names): a manifest entry is used only
@@ -28,6 +28,9 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
 /// differs from the one the code was compiled for never reuses that code
 /// (the generator's own lookup would miss and recompile); the directives'
 /// plans count by number here, their automata by their own cache keys.
+/// A late entry (Manifest::late) is found by its check alone, so the
+/// digest has 128 bits: two XXH64 streams of the same fields after
+/// different first bytes.
 [[nodiscard]] inline std::string check(
     const runtime::simir::StaticKernelTemplate& code, bool with_code = true);
 
@@ -48,11 +51,19 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
     // Fields gather in a buffer hashed per 64 KiB: a cr_fc template holds
     // ~450k instructions, and an update per field cost ~90 ms a run.
     support::Xxh64 digest;
+    support::Xxh64 second;
+    {
+        static constexpr char first_salt[] = "fsim-warm-check-a";
+        static constexpr char second_salt[] = "fsim-warm-check-b";
+        digest.update(std::string_view { first_salt });
+        second.update(std::string_view { second_salt });
+    }
     std::string buffer;
     constexpr std::size_t chunk = std::size_t { 1 } << 16U;
     buffer.reserve(chunk + 64U);
     const auto flush = [&] {
         digest.update(std::string_view { buffer });
+        second.update(std::string_view { buffer });
         buffer.clear();
     };
     const auto append = [&](const auto& value) {
@@ -117,12 +128,21 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
             append(operand.unknown);
         }
         append_all(body.wide_base);
+        // Aliased formals change the code (closure audit 1(a)).
+        append(body.alias_slots.size());
+        for (const auto& alias : body.alias_slots) {
+            append(alias.first);
+            append(alias.pairs);
+            append(alias.slot);
+            append(alias.inout);
+        }
         append_all(body.string_operands);
         append_all(body.coverage_counters);
         append_all(body.string_formats);
         append(body.string_bytes.size());
         flush();
         digest.update(std::string_view { body.string_bytes });
+        second.update(std::string_view { body.string_bytes });
         append(body.wide_constants.size());
         for (const auto& word : body.wide_constants) {
             append(word.a);
@@ -149,10 +169,12 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v2\n";
     }
     flush();
     static constexpr char digits[] = "0123456789abcdef";
-    const auto value = digest.finish();
-    std::string hex(16U, '0');
-    for (std::size_t nibble = 0U; nibble < 16U; ++nibble) {
-        hex[nibble] = digits[(value >> (60U - 4U * nibble)) & 15U];
+    std::string hex(32U, '0');
+    for (const auto [value, at] : { std::pair { digest.finish(), std::size_t { 0 } },
+             std::pair { second.finish(), std::size_t { 16 } } }) {
+        for (std::size_t nibble = 0U; nibble < 16U; ++nibble) {
+            hex[at + nibble] = digits[(value >> (60U - 4U * nibble)) & 15U];
+        }
     }
     return std::to_string(static_cast<unsigned>(code.tier)) + "."
         + std::to_string(flags) + "." + std::to_string(instructions) + "." + hex;
@@ -172,35 +194,44 @@ struct Manifest {
     /// The attempt automata the templates call: cache key and symbol.
     std::vector<std::pair<std::string, std::string>> automata;
     std::vector<Entry> entries;
+    /// Templates a run compiled or restored after the kernel's canonical
+    /// ones (an operation tier, a full template that continues two-state
+    /// code, a tier-up copy), each with code, found by its check: a later
+    /// run links them without the generator too (closure audit item 3(a)).
+    std::vector<Entry> late;
 };
 
-/// "magic" "<templates> <objects> <automata>\n", an object key per line,
-/// "<key> <symbol>" per automaton, then per template
-/// "<check> <object index|-> <symbol|-> <resume count> <resume point>...".
+/// "magic" "<templates> <objects> <automata> <late>\n", an object key per
+/// line, "<key> <symbol>" per automaton, then per template and per late
+/// entry "<check> <object index|-> <symbol|-> <resume count> <resume
+/// point>..." (a late entry always has an object).
 [[nodiscard]] inline std::string write(const Manifest& manifest)
 {
     std::string text { magic };
     text += std::to_string(manifest.entries.size()) + " "
         + std::to_string(manifest.objects.size()) + " "
-        + std::to_string(manifest.automata.size()) + "\n";
+        + std::to_string(manifest.automata.size()) + " "
+        + std::to_string(manifest.late.size()) + "\n";
     for (const auto& object : manifest.objects) {
         text += object + "\n";
     }
     for (const auto& [object, symbol] : manifest.automata) {
         text += object + " " + symbol + "\n";
     }
-    for (const auto& entry : manifest.entries) {
-        text += entry.check;
-        if (entry.object) {
-            text += " " + std::to_string(*entry.object) + " " + entry.symbol;
-        } else {
-            text += " - -";
+    for (const auto* list : { &manifest.entries, &manifest.late }) {
+        for (const auto& entry : *list) {
+            text += entry.check;
+            if (entry.object) {
+                text += " " + std::to_string(*entry.object) + " " + entry.symbol;
+            } else {
+                text += " - -";
+            }
+            text += " " + std::to_string(entry.resume_points.size());
+            for (const auto point : entry.resume_points) {
+                text += " " + std::to_string(point);
+            }
+            text += "\n";
         }
-        text += " " + std::to_string(entry.resume_points.size());
-        for (const auto point : entry.resume_points) {
-            text += " " + std::to_string(point);
-        }
-        text += "\n";
     }
     return text;
 }
@@ -236,8 +267,9 @@ struct Manifest {
     std::size_t templates { };
     std::size_t objects { };
     std::size_t automata { };
-    if (!number(templates) || !number(objects) || !number(automata)
-        || templates > limit || objects > limit || automata > limit) {
+    std::size_t late { };
+    if (!number(templates) || !number(objects) || !number(automata) || !number(late)
+        || templates > limit || objects > limit || automata > limit || late > limit) {
         return std::nullopt;
     }
     Manifest manifest;
@@ -258,29 +290,35 @@ struct Manifest {
         manifest.automata.emplace_back(std::string { *key }, std::string { *symbol });
     }
     manifest.entries.resize(templates);
-    for (auto& entry : manifest.entries) {
-        const auto checked = token();
-        const auto object = token();
-        const auto symbol = token();
-        std::size_t count { };
-        if (!checked || !object || !symbol || !number(count) || count > limit) {
-            return std::nullopt;
-        }
-        entry.check = *checked;
-        if (*object != "-") {
-            std::uint32_t index { };
-            const auto [end, error] = std::from_chars(object->data(),
-                object->data() + object->size(), index);
-            if (error != std::errc { } || end != object->data() + object->size()
-                || index >= manifest.objects.size() || *symbol == "-") {
+    manifest.late.resize(late);
+    for (auto* list : { &manifest.entries, &manifest.late }) {
+        for (auto& entry : *list) {
+            const auto checked = token();
+            const auto object = token();
+            const auto symbol = token();
+            std::size_t count { };
+            if (!checked || !object || !symbol || !number(count) || count > limit) {
                 return std::nullopt;
             }
-            entry.object = index;
-            entry.symbol = *symbol;
-        }
-        entry.resume_points.resize(count);
-        for (auto& point : entry.resume_points) {
-            if (!number(point)) {
+            entry.check = *checked;
+            if (*object != "-") {
+                std::uint32_t index { };
+                const auto [end, error] = std::from_chars(object->data(),
+                    object->data() + object->size(), index);
+                if (error != std::errc { } || end != object->data() + object->size()
+                    || index >= manifest.objects.size() || *symbol == "-") {
+                    return std::nullopt;
+                }
+                entry.object = index;
+                entry.symbol = *symbol;
+            }
+            entry.resume_points.resize(count);
+            for (auto& point : entry.resume_points) {
+                if (!number(point)) {
+                    return std::nullopt;
+                }
+            }
+            if (list == &manifest.late && !entry.object) {
                 return std::nullopt;
             }
         }
