@@ -1260,6 +1260,8 @@ kernel.impl	program_site_table_	D	rebuilt after restore: native program-call sit
 kernel.impl	program_site_rows_	D	rebuilt after restore: per member, its program-call sites (C1 B1)
 kernel.impl	program_site_storage_	D	rebuilt after restore: program-call site rows (C1 B1), planned again from the bodies
 kernel.impl	program_site_copies_	D	rebuilt after restore: the sites' register copy pairs (C1 B1)
+kernel.impl	program_in_copies_	D	rebuilt after restore: per shared program, the packed callee registers its callers copy in (note_program_in_copies in compile_once, after restored bodies; audit r26 F1)
+kernel.impl	program_in_copies_ready_	D	rebuilt after restore: whether program_in_copies_ was computed for this kernel build (set by note_program_in_copies)
 kernel.impl	object_swap_sites_	D	rebuilt after restore: sites of program_site_table_ trading an object-aliasing header (cleared by reset_program_sites)
 kernel.impl	program_site_string_pairs_	D	rebuilt after restore: the sites' string actual and result header pairs (12-16)
 kernel.impl	program_site_indirect_	Prof	profile: per program-call site, calls run through the helper and the bytecode (C1 B1)

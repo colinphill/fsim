@@ -36926,12 +36926,22 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
         compare(BinaryOperator::bit_or, outside(first), outside(second)));
     check(invalid,
         "VHDL slice bounds lie outside the index range of its prefix");
+    // A null slice is empty (8.5), whatever its direction: positions taken
+    // in the prefix's direction would select elements between its bounds
+    // when the range runs the other way (audit r31 S1: `bigd(x'range)`
+    // with x 5 to 4 and bigd 60 downto 1 gave two elements).
+    const auto before_first = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(Binary { BinaryOperator::subtract_signed,
+        before_first, first, load_integer(1, 32U, frontend::ValueDomain::Integer) });
+    const auto last = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(ConditionalSelect {
+        last, not_null, second, before_first });
     StringMethod method;
     method.operation = StringMethodOperator::substr;
     method.source = *source_string;
     method.string_destination = allocate_string_register();
     method.first = first;
-    method.second = second;
+    method.second = last;
     process_.operations.emplace_back(method);
     return HirVhdlStringSlice {
         method.string_destination, *left, descending, descending_register };
