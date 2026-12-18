@@ -138,8 +138,13 @@ run_case(kernel v4 FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0
 if(NOT kernel_stderr MATCHES "program_calls_direct=[1-9]")
   message(FATAL_ERROR "${TOP} kernel: no program call ran natively\n${kernel_stderr}")
 endif()
+# Its callee keeps its full-code form (FSIM_STATIC_KERNEL_TWO_STATE=0): a
+# direct call of a two-state callee needs the callee's registers known,
+# which every deoptimization this hook forces clears, so no call would be
+# direct and none would end through the finish path (owner Q-ITEM2-1).
 run_case(native_deopt v4 FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT=1
-  FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0 FSIM_PROFILE_KERNEL=1)
+  FSIM_STATIC_KERNEL_SYNC_LAZY=1 FSIM_STATIC_KERNEL_LAZY_RUNS=0 FSIM_PROFILE_KERNEL=1
+  FSIM_STATIC_KERNEL_TWO_STATE=0)
 if(NOT native_deopt_stderr MATCHES "program_calls_finished=[1-9]")
   message(FATAL_ERROR "${TOP} native_deopt: no native call ended through the finish path\n${native_deopt_stderr}")
 endif()

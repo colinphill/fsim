@@ -9,7 +9,10 @@
 # output.
 #
 # Each kernel run is the first in a new workspace (its code compiles during
-# the run, never from a cache):
+# the run, never from a cache). The kernel and verified runs compile a lazy
+# template on its request and wait for it (FSIM_STATIC_KERNEL_SYNC_LAZY), so
+# the hand-over at a loop header never depends on how fast the machine
+# compiles (CI r24e: a 224 ms compile outlived a 93 ms activation):
 #   - the interpreter, and the kernel, report the expected lines;
 #   - the kernel's run continues in native code at a loop header at least
 #     once (FSIM_PROFILE_KERNEL's "runs continued in native code at a loop
@@ -80,7 +83,7 @@ set(loop_header_count "count ([0-9]+) runs continued in native code at a loop he
 
 run_case(interpreter interpreter)
 
-run_case(kernel v4 FSIM_PROFILE_KERNEL=1)
+run_case(kernel v4 FSIM_PROFILE_KERNEL=1 FSIM_STATIC_KERNEL_SYNC_LAZY=1)
 if(NOT kernel_stderr MATCHES "${loop_header_count}" OR "${CMAKE_MATCH_1}" EQUAL 0)
   message(FATAL_ERROR "kernel: the run never continued in native code at a loop header\n${kernel_stderr}")
 endif()
@@ -90,7 +93,8 @@ if(off_stderr MATCHES "${loop_header_count}")
   message(FATAL_ERROR "off: FSIM_STATIC_KERNEL_LOOP_ENTRY=0 still continued at a loop header\n${off_stderr}")
 endif()
 
-run_case(verified v4 FSIM_PROFILE_KERNEL=1 FSIM_KERNEL_VERIFY=1)
+run_case(verified v4 FSIM_PROFILE_KERNEL=1 FSIM_KERNEL_VERIFY=1
+  FSIM_STATIC_KERNEL_SYNC_LAZY=1)
 if(NOT verified_stderr MATCHES "verified_thread_runs=([0-9]+)" OR "${CMAKE_MATCH_1}" EQUAL 0)
   message(FATAL_ERROR "verified: FSIM_KERNEL_VERIFY replayed no thread activation\n${verified_stderr}")
 endif()

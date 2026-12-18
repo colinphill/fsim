@@ -2357,7 +2357,14 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 // (emit_dyn).
                 && std::ranges::none_of(templates_[index]->code,
                     [](const KInst& inst) { return inst.op == KOp::dyn; })
-                && (size < 64U || template_units[index] * run_size >= two_state_min_weight) });
+                // A subprogram's body (a program copy or shared program)
+                // runs once per call, which its instances do not count
+                // (closure item 2, owner Q-ITEM2-1: UVVM's pos_of_leftmost
+                // scan, one instance, 150 M characters: 30.8 G -> 18.2 G
+                // instructions; cr_fc first run and RSS unchanged with every
+                // template given one).
+                && (size < 64U || template_units[index] * run_size >= two_state_min_weight
+                    || template_copy[index] == 1U || template_program[index] != 0U) });
     }
     continuations_.assign(templates.size(), { });
     for (std::size_t index = 0U; index < templates.size(); ++index) {
