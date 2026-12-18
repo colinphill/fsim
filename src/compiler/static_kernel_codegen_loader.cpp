@@ -222,6 +222,8 @@ private:
         key.add("kind", std::string_view { warm_manifest::magic });
         key.add("templates", options.warm_manifest_key);
         key.add("host", host);
+        // The generator's settings (its code differs under others).
+        key.add("knobs", warm_manifest::knob_identity());
         key.add("generator", std::to_string(size) + ";"
                 + std::to_string(
                 // A stamp: libc++ counts file time in 128 bits.

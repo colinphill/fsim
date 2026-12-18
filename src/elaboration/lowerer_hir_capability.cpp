@@ -21791,7 +21791,11 @@ Lowerer::hir_vhdl_attribute_profile(
         // Otherwise the prefix value's shape: an element, member or alias
         // of an object whose bounds come from its actual (IEEE 1076-2008
         // 16.2.3, 5.3.2.2).
-        if (!range && !prefix_profile->type_prefix) {
+        // Not an alias with its own index range: its view's bounds are not
+        // its object's (6.6.2 d); audit r43 P1).
+        const auto viewing_alias = hir_referenced_declaration(source.operands.front());
+        if (!range && !prefix_profile->type_prefix
+            && !(viewing_alias && hir_vhdl_alias_view_constraint(*viewing_alias))) {
             if (const auto shape = hir_vhdl_shape(source.operands.front());
                 shape && index < shape->ranges.size()
                 && shape->ranges[index]) {
@@ -23748,6 +23752,9 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
     if (const auto attribute = hir_vhdl_attribute_profile(
             expression_id, process_scope)) {
         return attribute->domain;
+    }
+    if (const auto ascending = hir_vhdl_alias_view_attribute_ascending(expression_id)) {
+        return *ascending ? frontend::ValueDomain::Boolean : frontend::ValueDomain::Integer;
     }
     if (const auto slice_attribute
         = hir_vhdl_dynamic_slice_attribute(expression_id)) {
@@ -28350,6 +28357,11 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
     if (const auto attribute = hir_vhdl_attribute_profile(
             expression_id, process_scope)) {
         return attribute->width;
+    }
+    // An alias view's integer bound or 'LENGTH, or its 'ASCENDING
+    // (lower_hir_vhdl_alias_view_attribute).
+    if (const auto ascending = hir_vhdl_alias_view_attribute_ascending(expression_id)) {
+        return *ascending ? 1U : 32U;
     }
     if (const auto slice_attribute
         = hir_vhdl_dynamic_slice_attribute(expression_id)) {
@@ -38051,6 +38063,8 @@ bool Lowerer::can_lower_hir_expression(
                 ? attribute->constant.has_value()
                     || (attribute->value
                         && expression_supported(*attribute->value))
+                : hir_vhdl_alias_view_attribute_ascending(expression_id)
+                ? true
                 : runtime_string_attribute
                 ? can_lower_hir_string_expression(
                       source.operands.front(), process_scope)

@@ -700,6 +700,8 @@ public:
             // object (or alias) an alias of a whole object names.
             std::optional<ExpressionId> part;
             const vhdl::Name* object { };
+            // An alias's view (not a block port's).
+            bool alias { };
         };
         const auto viewed_part = [&](const vhdl::Expression& e) -> std::optional<ViewedPart> {
             if (e.kind != vhdl::ExpressionKind::name || !e.referenced_name
@@ -724,11 +726,11 @@ public:
                 }
                 if (alias->subtype && index_constrained(*alias->subtype, 0U)) {
                     if (alias->initializer) {
-                        return ViewedPart { &*alias->subtype, alias->initializer, nullptr };
+                        return ViewedPart { &*alias->subtype, alias->initializer, nullptr, true };
                     }
                     const auto& target = *alias->alias_target;
                     if (target.analyzed && target.selected && target.selected_parts == 0U) {
-                        return ViewedPart { &*alias->subtype, std::nullopt, &target };
+                        return ViewedPart { &*alias->subtype, std::nullopt, &target, true };
                     }
                     return std::nullopt;
                 }
@@ -913,7 +915,85 @@ public:
                     object_range = view_index_range(*range);
                 }
             }
-            const auto view_of = view_index_range(*view_range);
+            auto view_of = view_index_range(*view_range);
+            // A left bound is copied into each use only when evaluating it
+            // there gives the value it had when the view or the object was
+            // elaborated (14.4.2.1, 14.4.2.6): literals and names of
+            // objects no activation changes (a constant other than a loop
+            // parameter, a generic, a formal of class constant) under
+            // operators. Typing has not run yet: any other bound (a
+            // variable's value, an attribute, a call) is read through the
+            // view's or the object's 'LEFT, which elaboration evaluates
+            // once (audit r43 P1: `alias a : string(n to ...) is v` read the
+            // variable N at each element read). The view's 'LEFT is read so
+            // only for the one index range a written direction gives
+            // (lower_hir_vhdl_alias_view_attribute).
+            const auto invariant_bound = [&](const auto& self, const ExpressionId id,
+                                             const unsigned depth) -> bool {
+                const auto bound = node_of(id);
+                if (!bound || depth > 32U) {
+                    return false;
+                }
+                switch (bound->kind) {
+                case vhdl::ExpressionKind::integer_literal:
+                case vhdl::ExpressionKind::real_literal:
+                case vhdl::ExpressionKind::boolean_literal:
+                case vhdl::ExpressionKind::logic_literal:
+                    return true;
+                case vhdl::ExpressionKind::unary:
+                case vhdl::ExpressionKind::binary:
+                    return !bound->operands.empty()
+                        && std::ranges::all_of(bound->operands, [&](const ExpressionId operand) {
+                               return self(self, operand, depth + 1U);
+                           });
+                case vhdl::ExpressionKind::name: {
+                    if (!bound->referenced_name || !bound->referenced_name->analyzed
+                        || !bound->referenced_name->selected
+                        || bound->referenced_name->selected_parts != 0U
+                        || bound->implicit_dereferences != 0U) {
+                        return false;
+                    }
+                    const auto* const named
+                        = hir.find_declaration(*bound->referenced_name->selected);
+                    if (named == nullptr) {
+                        return false;
+                    }
+                    switch (named->form) {
+                    case vhdl::DeclarationForm::generic_constant:
+                    case vhdl::DeclarationForm::enumeration_literal:
+                        return true;
+                    case vhdl::DeclarationForm::constant: {
+                        const auto* const region = design_.find_scope(named->scope);
+                        return region == nullptr || region->role != ScopeRole::loop_parameters;
+                    }
+                    case vhdl::DeclarationForm::port:
+                        return named->object_class == vhdl::ObjectClass::constant;
+                    default:
+                        return false;
+                    }
+                }
+                default:
+                    return false;
+                }
+            };
+            const auto one_written_range = [&](const vhdl::SubtypeIndication& subtype) {
+                return std::ranges::count(subtype.constraints, vhdl::RangeKind::array_index,
+                           &vhdl::RangeConstraint::kind)
+                    == 1
+                    && !view_range->direction_from_bounds;
+            };
+            if (viewed->alias && !view_of.left && view_of.left_expression
+                && one_written_range(*viewed->view)
+                && !invariant_bound(invariant_bound, *view_of.left_expression, 0U)) {
+                view_of.left_expression.reset();
+            }
+            // The object's declared range (not a slice's written one, whose
+            // bounds a static name keeps static, 6.6.2, 8.1).
+            if (viewed->alias && !object_range.left && object_range.left_expression
+                && !(object_node && is_slice(*object_node))
+                && !invariant_bound(invariant_bound, *object_range.left_expression, 0U)) {
+                object_range.left_expression.reset();
+            }
             // 'ASCENDING is no attribute of VHDL-1987 (1076-1993 14.1).
             if ((!view_of.descending || !object_range.descending)
                 && edition_of(regions_, use.scope) < 1993U) {

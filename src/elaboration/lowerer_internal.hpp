@@ -2332,6 +2332,25 @@ private:
     // subtype's length cannot be lowered.
     [[nodiscard]] bool lower_hir_vhdl_alias_element_check(
         semantic::DeclarationId alias);
+    // The index range an object alias's own subtype indication gives its
+    // view (6.6.2 c) 2)): its only array index constraint, with a written
+    // direction; null for any other declaration.
+    [[nodiscard]] const semantic::vhdl::RangeConstraint*
+    hir_vhdl_alias_view_constraint(semantic::DeclarationId alias) const;
+    // 'LEFT, 'RIGHT, 'LOW, 'HIGH, 'LENGTH or 'ASCENDING of an alias whose
+    // view bounds do not fold (6.6.2 d), 16.2.3): the bounds captured when
+    // the alias was elaborated, or its bound expressions when they are
+    // activation invariant. Nullopt for any other expression; a nullopt
+    // value when the bounds cannot be read.
+    // Whether `expression` is such an attribute of an alias whose view
+    // bounds do not fold (lower_hir_vhdl_alias_view_attribute lowers it):
+    // true for 'ASCENDING (BOOLEAN), false for an integer bound or 'LENGTH;
+    // nullopt for any other expression.
+    [[nodiscard]] std::optional<bool> hir_vhdl_alias_view_attribute_ascending(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] std::optional<std::optional<RegisterId>>
+    lower_hir_vhdl_alias_view_attribute(
+        semantic::ExpressionId expression, std::size_t expected_width);
     [[nodiscard]] std::optional<bool> lower_hir_vhdl_shaped_alias(
         semantic::DeclarationId declaration);
     // The shaped object that a name of an alias of all of it denotes, for a

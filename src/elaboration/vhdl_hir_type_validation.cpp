@@ -6000,7 +6000,12 @@ private:
                                 || target->vhdl->form == Form::generic_constant
                                 || target->vhdl->form == Form::generate_parameter);
                     } else {
-                        result = (stored.form == Form::constant && !loop_parameter)
+                        result = (stored.form == Form::constant && !loop_parameter
+                                     && !(exclude_dynamic_
+                                         && dynamically_elaborated(stored)
+                                         && !locally_static_object(stored,
+                                             expression.scope, active_expressions,
+                                             active_declarations, depth)))
                             || (stored.callable && stored.callable->function
                                 && stored.callable->pure)
                             || stored.form == Form::generic_constant
@@ -8450,6 +8455,102 @@ private:
             }
             subtype = constrained_element(
                 subtype, "", *definition->element_subtype);
+        }
+    }
+
+    // Whether a declaration is elaborated each time a subprogram is called
+    // (14.6 b)): it is declared within a subprogram.
+    [[nodiscard]] bool dynamically_elaborated(
+        const semantic::vhdl::Declaration& declaration) const
+    {
+        const auto& design = specialization_.design();
+        const auto& scopes = design.semantics.scopes();
+        auto scope = declaration.scope;
+        while (scope.valid() && scope.value() < scopes.size()) {
+            if (design.callable_of_scope(scope)) {
+                return true;
+            }
+            const auto parent = scopes[scope.value()].parent;
+            if (!parent) {
+                break;
+            }
+            scope = *parent;
+        }
+        return false;
+    }
+
+    // IEEE 1076-2008 6.6.2 c), 8.1 (1076-1993 4.3.3.1, 6.1): the name an
+    // object alias declaration aliases is a static name: each expression
+    // in it (an index, a slice's bounds) is a static expression, locally
+    // (9.4.2) or globally (9.4.3) static, and no access value in it is
+    // dereferenced, explicitly or implicitly. A globally static primary
+    // denotes no dynamically elaborated object (9.4.3, 14.6): not a
+    // subprogram's formal, nor its own constant unless that is locally
+    // static. (Audit r43: `alias e : character is v(k)` of formals v and k
+    // was accepted, its element chosen at each use; nvc "aliased name is
+    // not static", xsim VRFC 10-8737.) A name form not decided here (a
+    // range attribute as an index, a call) reports nothing. Reports
+    // FSIM-ELAB-VHALIAS-005.
+    void validate_alias_static_name(const semantic::vhdl::Declaration& alias)
+    {
+        using Kind = semantic::vhdl::ExpressionKind;
+        const auto static_expression = [&](const semantic::ExpressionId id) {
+            if (locally_static(id)) {
+                return true;
+            }
+            const bool saved = exclude_dynamic_;
+            exclude_dynamic_ = true;
+            const bool result = globally_static(id);
+            exclude_dynamic_ = saved;
+            return result;
+        };
+        // A range attribute (`v(s'range)`) names a discrete range, not an
+        // expression: not decided here.
+        const auto range_attribute = [&](const semantic::ExpressionId id) {
+            const auto found = specialization_.find_expression(id);
+            return found && found->vhdl != nullptr
+                && found->vhdl->kind == Kind::call
+                && (found->vhdl->predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::range
+                    || found->vhdl->predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::reverse_range);
+        };
+        const auto static_name = [&](const auto& self, const semantic::ExpressionId id,
+                                     const unsigned depth) -> bool {
+            const auto found = specialization_.find_expression(id);
+            if (depth > 64U || !found || found->vhdl == nullptr) {
+                return true;
+            }
+            const auto& name = *found->vhdl;
+            if (name.implicit_dereferences != 0U
+                || name.marker == support::ExpressionMarker::vhdl_dereference) {
+                return false;
+            }
+            switch (name.kind) {
+            case Kind::index:
+            case Kind::slice: {
+                if (name.operands.empty() || !self(self, name.operands.front(), depth + 1U)) {
+                    return name.operands.empty();
+                }
+                return std::all_of(name.operands.begin() + 1, name.operands.end(),
+                    [&](const semantic::ExpressionId operand) {
+                        return range_attribute(operand) || static_expression(operand);
+                    });
+            }
+            case Kind::call:
+                return name.marker != support::ExpressionMarker::vhdl_member
+                    || name.operands.empty() || self(self, name.operands.front(), depth + 1U);
+            default:
+                return true;
+            }
+        };
+        if (!static_name(static_name, *alias.initializer, 0U)) {
+            report("FSIM-ELAB-VHALIAS-005",
+                "the name VHDL alias '" + alias.name
+                    + "' aliases is not a static name: an index or bound in it is not a "
+                      "static expression, or it dereferences an access value "
+                      "(IEEE 1076-2008 6.6.2, 8.1, 9.4)",
+                alias.source);
         }
     }
 
@@ -13610,6 +13711,10 @@ private:
                 && selected_scope(stored.scope)) {
                 validate_object_alias(stored);
             }
+            if (stored.form == Form::alias && stored.initializer
+                && !stored.alias_signature && selected_scope(stored.scope)) {
+                validate_alias_static_name(stored);
+            }
             if (stored.subtype && stored.initializer && selected_scope(stored.scope)
                 && (stored.form == Form::constant || stored.form == Form::variable
                     || stored.form == Form::signal || stored.form == Form::generic_constant
@@ -15064,6 +15169,10 @@ private:
     // Set while globally_static decides: locally_static_expression then
     // answers 9.4.3 rather than 9.4.2.
     mutable bool globally_ { };
+    // With globally_: a primary that denotes a dynamically elaborated
+    // object (a formal, a subprogram's own constant, 9.4.3, 14.6) is not
+    // globally static (validate_alias_static_name).
+    mutable bool exclude_dynamic_ { };
     // Set while a callee's formal subtype is read (mark_scope).
     mutable std::optional<semantic::ScopeId> mark_scope_;
     const semantic::vhdl::Unit& entity_;

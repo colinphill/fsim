@@ -2314,6 +2314,7 @@ scheduler.
 | `FSIM-ELAB-VHALIAS-002` | error | The subtype indication of a VHDL object alias is not of the aliased object's type (IEEE 1076-2008 6.6.2). |
 | `FSIM-ELAB-VHALIAS-003` | error | A VHDL array alias whose subtype indication defines an index range has a different number of elements than the slice or whole object it names, both static (IEEE 1076-2008 6.6.2 c) 2), 14.4.2.6; 1076-1993 4.3.3.1, 12.3.1.5). An object whose range only a call gives (an unconstrained formal) is checked each time the alias is elaborated, as a run-time failure. |
 | `FSIM-ELAB-VHALIAS-004` | error | A VHDL alias with a subtype indication names a type or subtype; only an object alias has a subtype indication (IEEE 1076-2008 6.6.1). |
+| `FSIM-ELAB-VHALIAS-005` | error | The name a VHDL object alias aliases is not a static name: an index or slice bound in it is neither locally nor globally static (a formal, a variable, an impure call; a subprogram's own constant only when locally static), or it dereferences an access value (IEEE 1076-2008 6.6.2 c), 8.1, 9.4.3, 14.6). |
 | `FSIM-ELAB-VHARRAY-001` | error | A VHDL array element subtype is missing, indefinite, zero-width, integer, string, unknown, or otherwise outside the bounded packed runtime. |
 | `FSIM-ELAB-VHARRAY-003` | error | A VHDL array constraint lies outside its `integer`, `natural`, or `positive` index subtype. |
 | `FSIM-ELAB-VHARRAY-005` | error | A VHDL array object uses an unconstrained or otherwise nonconcrete array subtype. |

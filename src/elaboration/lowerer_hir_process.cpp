@@ -1845,6 +1845,80 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
     }
     const auto view_left = hir_range_left(*view_range);
     const auto view_right = hir_range_right(*view_range);
+    // Whether the view's length is the object's 'LENGTH whatever it is
+    // (`string(1 to v'length)`, `(v'length - 1 downto 0)`, `(0 to
+    // v'length - 1)`): its high bound is the object's 'LENGTH plus k and
+    // its low bound the literal k + 1, so high - low + 1 = v'LENGTH, null
+    // ranges included (5.3.2.2).
+    struct Affine {
+        bool length { };
+        std::int64_t offset { };
+    };
+    const auto affine = [&](const auto& self, const std::optional<std::int64_t> value,
+                            const std::optional<semantic::ExpressionId> id,
+                            const int depth) -> std::optional<Affine> {
+        if (value) {
+            return Affine { false, *value };
+        }
+        if (!id || depth > 8) {
+            return std::nullopt;
+        }
+        const auto found = specialized_hir_unit_->find_expression(*id);
+        if (!found || found->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        const auto& e = *found->vhdl;
+        if (e.kind == semantic::vhdl::ExpressionKind::integer_literal) {
+            const auto constant = hir_constant_integer(*id);
+            return constant ? std::optional { Affine { false, *constant } } : std::nullopt;
+        }
+        if (e.kind == semantic::vhdl::ExpressionKind::call
+            && e.predefined_attribute == semantic::vhdl::PredefinedAttribute::length
+            && e.operands.size() == 1U) {
+            const auto prefix = specialized_hir_unit_->find_expression(e.operands.front());
+            if (!prefix || prefix->vhdl == nullptr
+                || prefix->vhdl->kind != semantic::vhdl::ExpressionKind::name
+                || !prefix->vhdl->referenced_name
+                || !prefix->vhdl->referenced_name->selected
+                || prefix->vhdl->referenced_name->selected_parts != 0U) {
+                return std::nullopt;
+            }
+            const auto named = *prefix->vhdl->referenced_name->selected;
+            const auto denoted = hir_vhdl_alias_object(named).value_or(named);
+            return denoted == *object ? std::optional { Affine { true, 0 } } : std::nullopt;
+        }
+        if (e.kind == semantic::vhdl::ExpressionKind::binary && e.operands.size() == 2U
+            && (e.operator_symbol == support::VhdlOperator::plus
+                || e.operator_symbol == support::VhdlOperator::minus)) {
+            const auto left = self(self, std::nullopt, e.operands[0], depth + 1);
+            const auto right = self(self, std::nullopt, e.operands[1], depth + 1);
+            if (!left || !right || right->length
+                || (e.operator_symbol == support::VhdlOperator::minus
+                    && right->offset == std::numeric_limits<std::int64_t>::min())) {
+                return std::nullopt;
+            }
+            const auto term = e.operator_symbol == support::VhdlOperator::minus
+                ? -right->offset
+                : right->offset;
+            std::int64_t sum { };
+            if (__builtin_add_overflow(left->offset, term, &sum)) {
+                return std::nullopt;
+            }
+            return Affine { left->length, sum };
+        }
+        return std::nullopt;
+    };
+    const auto view_has_object_length = [&]() {
+        const auto left = affine(affine, view_left, view_range->left_expression, 0);
+        const auto right = affine(affine, view_right, view_range->right_expression, 0);
+        if (!left || !right) {
+            return false;
+        }
+        const auto& high = view_range->descending ? *left : *right;
+        const auto& low = view_range->descending ? *right : *left;
+        return high.length && !low.length && low.offset != std::numeric_limits<std::int64_t>::min()
+            && high.offset == low.offset - 1;
+    };
     // The object's length: the range the call proved, or its runtime
     // string's length.
     std::optional<std::int64_t> object_length;
@@ -1858,7 +1932,13 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
                   support::index_distance(range.left, range.right) + 1U)
             : 0;
     } else if (const auto binding = hir_string_binding(*object, hir_process_scope_, true);
-               binding && binding->local && hir_vhdl_callable_formal_range(*object, 0U)) {
+               binding && binding->local) {
+        // A STRING held as a run-time string (a formal of a shared program,
+        // whose call proves no range, audit r43 P2), its length read. A view
+        // whose length is the object's own 'LENGTH needs no check.
+        if (view_has_object_length()) {
+            return true;
+        }
         runtime_length = allocate_register(32U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(StringLength { *runtime_length, *binding->local });
     } else {
@@ -2666,6 +2746,70 @@ bool Lowerer::initialize_hir_declarations(
                 .body_vhdl_scalar_ranges.push_back(captured);
         }
     };
+    // The bounds of the index range an object alias's subtype indication
+    // gives its view (6.6.2 c) 2)) that are no static value and may change
+    // during the activation (a variable's value, a signal's, an impure
+    // call's: hir_vhdl_activation_invariant) are evaluated when the alias
+    // is elaborated (14.4.2.1, 14.4.2.6) and captured: the alias's
+    // attributes, which the indexes of its elements are remapped with,
+    // read the capture (lower_hir_vhdl_alias_view_attribute), never the
+    // expressions again (audit r43 P1). A bound that cannot be lowered
+    // here is not captured; a read of it then fails.
+    const auto capture_alias_view_bounds = [&](const semantic::DeclarationId alias_id) {
+        const auto* const constraint = hir_vhdl_alias_view_constraint(alias_id);
+        if (constraint == nullptr
+            || hir_vhdl_captured_scalar_range(constraint->source) != nullptr) {
+            return;
+        }
+        const auto folded_left = hir_range_left(*constraint);
+        const auto folded_right = hir_range_right(*constraint);
+        const auto invariant = [&](const std::optional<std::int64_t> folded,
+                                   const std::optional<semantic::ExpressionId> expression) {
+            return folded || (expression && hir_vhdl_activation_invariant(*expression));
+        };
+        if (invariant(folded_left, constraint->left_expression)
+            && invariant(folded_right, constraint->right_expression)) {
+            return;
+        }
+        const auto capture = [&](const std::optional<std::int64_t> folded,
+                                 const std::optional<semantic::ExpressionId> expression)
+            -> std::optional<RegisterId> {
+            if (folded) {
+                return load_integer(*folded, 32U, frontend::ValueDomain::Integer);
+            }
+            if (!expression) {
+                return std::nullopt;
+            }
+            auto expression_scope = hir_process_scope_;
+            if (const auto record = specialized_hir_unit_->find_expression(*expression);
+                record && record->vhdl != nullptr && record->vhdl->scope.valid()) {
+                expression_scope = record->vhdl->scope;
+            }
+            const auto saved_scope = hir_process_scope_;
+            hir_process_scope_ = expression_scope;
+            const auto value = lower_hir_expression(*expression, 32U);
+            hir_process_scope_ = saved_scope;
+            if (!value || register_domain(*value) != frontend::ValueDomain::Integer) {
+                return std::nullopt;
+            }
+            const auto snapshot = allocate_register(32U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(CopyRegister { snapshot,
+                register_width(*value) == 32U ? *value : resize_register(*value, 32U, true) });
+            return snapshot;
+        };
+        const auto left = capture(folded_left, constraint->left_expression);
+        const auto right = capture(folded_right, constraint->right_expression);
+        if (!left || !right) {
+            return;
+        }
+        const HirVhdlCapturedScalarRange captured { constraint->source, *left, *right,
+            constraint->descending, std::nullopt, std::nullopt, false };
+        hir_vhdl_captured_scalar_ranges_.push_back(captured);
+        if (active_hir_callable_ && *active_hir_callable_ < hir_callable_frames_.size()) {
+            hir_callable_frames_[*active_hir_callable_].body_vhdl_scalar_ranges.push_back(
+                captured);
+        }
+    };
     // A variable homograph is one of the same declarative region (12.3): the
     // variables of the packages of a process's declarative part (4.7, 4.9)
     // are in their own regions.
@@ -2724,6 +2868,7 @@ bool Lowerer::initialize_hir_declarations(
             return init_failed(__LINE__);
         }
         capture_string_left_bound(*declaration);
+        capture_alias_view_bounds(declaration_id);
         const auto vhdl_loop_parameter = [&] {
             if (declaration->vhdl == nullptr
                 || declaration->vhdl->form

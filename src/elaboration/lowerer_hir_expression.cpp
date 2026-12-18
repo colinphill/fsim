@@ -3344,6 +3344,162 @@ RegisterId Lowerer::hir_vhdl_captured_direction_select(
     return result;
 }
 
+const semantic::vhdl::RangeConstraint* Lowerer::hir_vhdl_alias_view_constraint(
+    const semantic::DeclarationId alias_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return nullptr;
+    }
+    const auto alias = specialized_hir_unit_->find_declaration(alias_id);
+    if (!alias || alias->vhdl == nullptr
+        || alias->vhdl->form != semantic::vhdl::DeclarationForm::alias
+        || alias->vhdl->alias_signature || !alias->vhdl->subtype) {
+        return nullptr;
+    }
+    const semantic::vhdl::RangeConstraint* found { };
+    for (const auto& constraint : alias->vhdl->subtype->constraints) {
+        if (constraint.kind != semantic::vhdl::RangeKind::array_index) {
+            continue;
+        }
+        if (found != nullptr) {
+            return nullptr;
+        }
+        found = &constraint;
+    }
+    return found != nullptr && !found->direction_from_bounds && found->source.valid()
+        ? found
+        : nullptr;
+}
+
+std::optional<bool> Lowerer::hir_vhdl_alias_view_attribute_ascending(
+    const semantic::ExpressionId expression_id) const
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || expression->vhdl->operands.size() != 1U
+        || !hir_attribute_is(*expression->vhdl, Attribute::left, Attribute::right,
+            Attribute::low, Attribute::high, Attribute::length, Attribute::ascending)) {
+        return std::nullopt;
+    }
+    const auto prefix = specialized_hir_unit_->find_expression(
+        expression->vhdl->operands.front());
+    if (!prefix || prefix->vhdl == nullptr
+        || prefix->vhdl->kind != semantic::vhdl::ExpressionKind::name
+        || !prefix->vhdl->referenced_name || !prefix->vhdl->referenced_name->selected
+        || prefix->vhdl->referenced_name->selected_parts != 0U
+        || prefix->vhdl->implicit_dereferences != 0U) {
+        return std::nullopt;
+    }
+    const auto* const constraint
+        = hir_vhdl_alias_view_constraint(*prefix->vhdl->referenced_name->selected);
+    if (constraint == nullptr
+        || (hir_range_left(*constraint) && hir_range_right(*constraint))) {
+        return std::nullopt;
+    }
+    return hir_attribute_is(*expression->vhdl, Attribute::ascending);
+}
+
+std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_alias_view_attribute(
+    const semantic::ExpressionId expression_id, const std::size_t expected_width)
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+        || expression->vhdl->operands.size() != 1U
+        || !hir_attribute_is(*expression->vhdl, Attribute::left, Attribute::right,
+            Attribute::low, Attribute::high, Attribute::length, Attribute::ascending)) {
+        return std::nullopt;
+    }
+    // A static view's attribute folds (hir_vhdl_attribute_profile).
+    if (!hir_vhdl_alias_view_attribute_ascending(expression_id)) {
+        return std::nullopt;
+    }
+    const auto& source = *expression->vhdl;
+    const auto prefix = specialized_hir_unit_->find_expression(source.operands.front());
+    const auto* const constraint
+        = hir_vhdl_alias_view_constraint(*prefix->vhdl->referenced_name->selected);
+    const auto folded_left = hir_range_left(*constraint);
+    const auto folded_right = hir_range_right(*constraint);
+    if (hir_attribute_is(source, Attribute::ascending)) {
+        return std::optional { load_integer(
+            constraint->descending ? 0 : 1, 1U, frontend::ValueDomain::Boolean) };
+    }
+    std::optional<RegisterId> left;
+    std::optional<RegisterId> right;
+    if (const auto* const captured = hir_vhdl_captured_scalar_range(constraint->source)) {
+        left = captured->left;
+        right = captured->right;
+    } else {
+        // Bounds that are the same whenever they are evaluated in the
+        // activation (a formal's 'LENGTH, a constant).
+        const auto bound = [&](const std::optional<std::int64_t> folded,
+                               const std::optional<semantic::ExpressionId> bound_expression)
+            -> std::optional<RegisterId> {
+            if (folded) {
+                return load_integer(*folded, 32U, frontend::ValueDomain::Integer);
+            }
+            if (!bound_expression || !hir_vhdl_activation_invariant(*bound_expression)) {
+                return std::nullopt;
+            }
+            auto lowered = lower_hir_expression(*bound_expression, 32U);
+            if (lowered && register_domain(*lowered) != frontend::ValueDomain::Integer) {
+                return std::nullopt;
+            }
+            if (lowered && register_width(*lowered) != 32U) {
+                lowered = resize_register(*lowered, 32U, true);
+            }
+            return lowered;
+        };
+        left = bound(folded_left, constraint->left_expression);
+        right = bound(folded_right, constraint->right_expression);
+    }
+    if (!left || !right || register_domain(*left) != frontend::ValueDomain::Integer
+        || register_domain(*right) != frontend::ValueDomain::Integer) {
+        return std::optional<std::optional<RegisterId>> { std::nullopt };
+    }
+    const bool descending = constraint->descending;
+    const auto width = expected_width != 0U ? expected_width : 32U;
+    const auto result = [&](const RegisterId value) {
+        const auto destination = allocate_register(width, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(CopyRegister { destination,
+            register_width(value) == width ? value : resize_register(value, width, true) });
+        return std::optional { std::optional { destination } };
+    };
+    if (hir_attribute_is(source, Attribute::left)) {
+        return result(*left);
+    }
+    if (hir_attribute_is(source, Attribute::right)) {
+        return result(*right);
+    }
+    if (hir_attribute_is(source, Attribute::low)) {
+        return result(descending ? *right : *left);
+    }
+    if (hir_attribute_is(source, Attribute::high)) {
+        return result(descending ? *left : *right);
+    }
+    // 'LENGTH: max(0, |high - low| + 1) in the range's direction.
+    const auto wide = [&](const RegisterId value) {
+        return register_width(value) == 64U ? value : resize_register(value, 64U, true);
+    };
+    const auto span = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary { IntegerBinaryOperator::subtract, span,
+        wide(descending ? *left : *right), wide(descending ? *right : *left) });
+    const auto counted = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary { IntegerBinaryOperator::add, counted, span,
+        load_integer(1, 64U, frontend::ValueDomain::Integer) });
+    const auto zero = load_integer(0, 64U, frontend::ValueDomain::Integer);
+    const auto null_range = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary { BinaryOperator::less_signed, null_range, counted, zero });
+    const auto length = allocate_register(64U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(ConditionalSelect { length, null_range, zero, counted });
+    return result(length);
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_captured_scalar_attribute(
     const semantic::ExpressionId expression_id,
     const std::size_t expected_width)
@@ -3791,6 +3947,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_attribute(
             return lower_hir_vhdl_environment_vector_attribute(*vector,
                 which, expected_width != 0U ? expected_width : 32U);
         }
+    }
+    // An alias whose view's bounds do not fold has its view's attributes,
+    // never its object's (6.6.2 d); audit r43 P1).
+    if (const auto view = lower_hir_vhdl_alias_view_attribute(
+            expression_id, expected_width)) {
+        return *view;
     }
     HirVhdlAttributeFailure failure { HirVhdlAttributeFailure::none };
     const auto attribute = hir_vhdl_attribute_profile(

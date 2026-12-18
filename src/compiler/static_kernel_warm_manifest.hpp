@@ -10,6 +10,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,7 +20,130 @@
 
 namespace fsim::compiler::warm_manifest {
 
-inline constexpr std::string_view magic = "fsim-warm-manifest-v3\n";
+inline constexpr std::string_view magic = "fsim-warm-manifest-v4\n";
+
+/// FSIM_KERNEL_SVA_CHECK: every generated tick is followed by the host
+/// monitor's on a copy of the block, and the blocks must agree
+/// (StaticKernel::sva_check_run).
+[[nodiscard]] inline bool sva_verify_enabled()
+{
+    // FSIM_KERNEL_VERIFY: the generated tick records itself for the replay.
+    static const bool enabled = std::getenv("FSIM_KERNEL_VERIFY") != nullptr;
+    return enabled;
+}
+
+[[nodiscard]] inline bool sva_check_enabled()
+{
+    static const bool enabled = std::getenv("FSIM_KERNEL_SVA_CHECK") != nullptr;
+    return enabled;
+}
+
+/// Appends the bytes of a directive's plan that its automaton depends on;
+/// the source positions only with `positions` (a template's key: its
+/// position tables), not for the automaton's own symbol (sva_automaton_
+/// symbol), which every site of the plan shares.
+inline void append_sva_plan(std::string& text,
+    const runtime::simir::static_kernel_detail::SvaNativePlan& plan, const bool positions)
+{
+    const auto append = [&](const auto& value) {
+        text.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    const auto append_all = [&](const auto& values) {
+        append(values.size());
+        for (const auto& value : values) {
+            append(value);
+        }
+    };
+    append(plan.root);
+    append(plan.every_match);
+    append_all(plan.clock_guards);
+    append(plan.sequences.size());
+    for (const auto& sequence : plan.sequences) {
+        append(sequence.counters);
+        append(sequence.locals_base);
+        append(sequence.state_base);
+        append(sequence.code.size());
+        for (const auto& step : sequence.code) {
+            append(step.op);
+            append(step.a);
+            append(step.b);
+            append(step.c);
+            append(step.lo);
+            append(step.hi);
+            if (positions) {
+                append(step.line);
+                append(step.column);
+            }
+            append(step.lo_slot);
+            append(step.hi_slot);
+        }
+    }
+    append(plan.properties.size());
+    for (const auto& property : plan.properties) {
+        append(property.kind);
+        append(property.overlapped);
+        append(property.synchronous);
+        append(property.strong);
+        append(property.clock);
+        append(property.sequence);
+        append(property.child);
+        append_all(property.children);
+        append(property.guard);
+        append(property.lo);
+        append(property.lo_slot);
+        append(property.hi);
+        append(property.hi_slot);
+        if (positions) {
+            append(property.line);
+            append(property.column);
+        }
+        append(property.guard_expression);
+        append_all(property.initializers);
+        append_all(property.instances);
+    }
+    if (positions) {
+        append_all(plan.guard_positions);
+    } else {
+        append(plan.guard_positions.size());
+    }
+    append_all(plan.local_offset);
+    append_all(plan.local_size);
+    append_all(plan.local_width);
+    append(plan.locals_words);
+    append_all(plan.expression_target);
+    append(plan.local_sets.size());
+    for (const auto& set : plan.local_sets) {
+        append_all(set);
+    }
+    append(plan.memo_stride);
+}
+
+/// The settings the generator's code depends on (its identity's, and the
+/// manifest key's: a manifest written under other settings is not linked).
+[[nodiscard]] inline std::string knob_identity()
+{
+    std::string identity;
+    for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
+             "FSIM_STATIC_KERNEL_VHDL_LOCALS",
+             "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
+             "FSIM_STATIC_KERNEL_OPT_MIN_SIZE", "FSIM_STATIC_KERNEL_OPT_FULL",
+             "FSIM_STATIC_KERNEL_OPT_LEVEL",
+             "FSIM_STATIC_KERNEL_CODEGEN_LEVEL", "FSIM_STATIC_KERNEL_NO_FAST_ISEL",
+             "FSIM_STATIC_KERNEL_HOT_LEVEL", "FSIM_STATIC_KERNEL_HOT_FAST_ISEL",
+             "FSIM_STATIC_KERNEL_WARM_LEVEL", "FSIM_STATIC_KERNEL_WARM_FAST_ISEL",
+             "FSIM_STATIC_KERNEL_HOT_THRESHOLD", "FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX",
+             "FSIM_STATIC_KERNEL_HOT_LAZY_MAX", "FSIM_STATIC_KERNEL_TIER_UP_MAX",
+             "FSIM_STATIC_KERNEL_PIPELINE", "FSIM_STATIC_KERNEL_HOT_PIPELINE",
+             "FSIM_STATIC_KERNEL_LLVM_ARGS", "FSIM_STATIC_KERNEL_OUTLINE_STORES",
+             "FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT" }) {
+        const char* value = std::getenv(name);
+        identity += ";";
+        identity += name;
+        identity += "=";
+        identity += value != nullptr ? value : "-";
+    }
+    return identity;
+}
 
 /// What a template's code depends on beyond the kernel's canonical
 /// templates (which the manifest's key names): a manifest entry is used only
@@ -27,7 +151,8 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v3\n";
 /// generator's content key (template_key) reads, so a restored body that
 /// differs from the one the code was compiled for never reuses that code
 /// (the generator's own lookup would miss and recompile); the directives'
-/// plans count by number here, their automata by their own cache keys.
+/// plans with their checking modes too (the code embeds their layouts),
+/// their automata by their own cache keys.
 /// A late entry (Manifest::late) is found by its check alone, so the
 /// digest has 128 bits: two XXH64 streams of the same fields after
 /// different first bytes.
@@ -148,7 +273,21 @@ inline constexpr std::string_view magic = "fsim-warm-manifest-v3\n";
             append(word.a);
             append(word.b);
         }
+        // The directives' plans (their layouts are in the code) and whether
+        // they are checked, as template_key digests them.
         append(body.sva_plans.size());
+        if (!body.sva_plans.empty()) {
+            std::string plans;
+            for (const auto& plan : body.sva_plans) {
+                append_sva_plan(plans, plan, true);
+            }
+            append(plans.size());
+            flush();
+            digest.update(std::string_view { plans });
+            second.update(std::string_view { plans });
+        }
+        append(sva_check_enabled());
+        append(sva_verify_enabled());
         append(body.entry);
         append_all(body.return_targets);
         append(body.shadow_base);

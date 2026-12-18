@@ -493,100 +493,11 @@ struct Pair {
     llvm::Value* b { };
 };
 
-/// FSIM_KERNEL_SVA_CHECK: every generated tick is followed by the host
-/// monitor's on a copy of the block, and the blocks must agree
-/// (StaticKernel::sva_check_run).
-[[nodiscard]] bool sva_verify_enabled()
-{
-    // FSIM_KERNEL_VERIFY: the generated tick records itself for the replay.
-    static const bool enabled = std::getenv("FSIM_KERNEL_VERIFY") != nullptr;
-    return enabled;
-}
-
-[[nodiscard]] bool sva_check_enabled()
-{
-    static const bool enabled = std::getenv("FSIM_KERNEL_SVA_CHECK") != nullptr;
-    return enabled;
-}
-
-/// Appends the bytes of a directive's plan that its automaton depends on;
-/// the source positions only with `positions` (a template's key: its
-/// position tables), not for the automaton's own symbol (sva_automaton_
-/// symbol), which every site of the plan shares.
-void append_sva_plan(std::string& text, const detail::SvaNativePlan& plan, const bool positions)
-{
-    const auto append = [&](const auto& value) {
-        text.append(reinterpret_cast<const char*>(&value), sizeof(value));
-    };
-    const auto append_all = [&](const auto& values) {
-        append(values.size());
-        for (const auto& value : values) {
-            append(value);
-        }
-    };
-    append(plan.root);
-    append(plan.every_match);
-    append_all(plan.clock_guards);
-    append(plan.sequences.size());
-    for (const auto& sequence : plan.sequences) {
-        append(sequence.counters);
-        append(sequence.locals_base);
-        append(sequence.state_base);
-        append(sequence.code.size());
-        for (const auto& step : sequence.code) {
-            append(step.op);
-            append(step.a);
-            append(step.b);
-            append(step.c);
-            append(step.lo);
-            append(step.hi);
-            if (positions) {
-                append(step.line);
-                append(step.column);
-            }
-            append(step.lo_slot);
-            append(step.hi_slot);
-        }
-    }
-    append(plan.properties.size());
-    for (const auto& property : plan.properties) {
-        append(property.kind);
-        append(property.overlapped);
-        append(property.synchronous);
-        append(property.strong);
-        append(property.clock);
-        append(property.sequence);
-        append(property.child);
-        append_all(property.children);
-        append(property.guard);
-        append(property.lo);
-        append(property.lo_slot);
-        append(property.hi);
-        append(property.hi_slot);
-        if (positions) {
-            append(property.line);
-            append(property.column);
-        }
-        append(property.guard_expression);
-        append_all(property.initializers);
-        append_all(property.instances);
-    }
-    if (positions) {
-        append_all(plan.guard_positions);
-    } else {
-        append(plan.guard_positions.size());
-    }
-    append_all(plan.local_offset);
-    append_all(plan.local_size);
-    append_all(plan.local_width);
-    append(plan.locals_words);
-    append_all(plan.expression_target);
-    append(plan.local_sets.size());
-    for (const auto& set : plan.local_sets) {
-        append_all(set);
-    }
-    append(plan.memo_stride);
-}
+// (sva_verify_enabled, sva_check_enabled and append_sva_plan are the warm
+// manifest's: its check digests the plans as template_key does.)
+using warm_manifest::append_sva_plan;
+using warm_manifest::sva_check_enabled;
+using warm_manifest::sva_verify_enabled;
 
 /// The symbol of a plan's automaton (SvaAutomatonEmitter::tick_function):
 /// one function per distinct plan for the whole design, which every tick
@@ -26636,25 +26547,9 @@ private:
         identity += FSIM_BUILD_CONFIGURATION ";";
         identity += LLVM_VERSION_STRING ";";
         identity += host;
-        for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
-                 "FSIM_STATIC_KERNEL_VHDL_LOCALS",
-                 "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
-                 "FSIM_STATIC_KERNEL_OPT_MIN_SIZE", "FSIM_STATIC_KERNEL_OPT_FULL",
-                 "FSIM_STATIC_KERNEL_OPT_LEVEL",
-                 "FSIM_STATIC_KERNEL_CODEGEN_LEVEL", "FSIM_STATIC_KERNEL_NO_FAST_ISEL",
-                 "FSIM_STATIC_KERNEL_HOT_LEVEL", "FSIM_STATIC_KERNEL_HOT_FAST_ISEL",
-                 "FSIM_STATIC_KERNEL_WARM_LEVEL", "FSIM_STATIC_KERNEL_WARM_FAST_ISEL",
-                 "FSIM_STATIC_KERNEL_HOT_THRESHOLD", "FSIM_STATIC_KERNEL_HOT_PROGRAM_MAX",
-                 "FSIM_STATIC_KERNEL_HOT_LAZY_MAX", "FSIM_STATIC_KERNEL_TIER_UP_MAX",
-                 "FSIM_STATIC_KERNEL_PIPELINE", "FSIM_STATIC_KERNEL_HOT_PIPELINE",
-                 "FSIM_STATIC_KERNEL_LLVM_ARGS", "FSIM_STATIC_KERNEL_OUTLINE_STORES",
-                 "FSIM_STATIC_KERNEL_TEST_NATIVE_DEOPT" }) {
-            const char* value = std::getenv(name);
-            identity += ";";
-            identity += name;
-            identity += "=";
-            identity += value != nullptr ? value : "-";
-        }
+        // The settings that change the code (shared with the warm
+        // manifest's key, which a run links code under without this module).
+        identity += warm_manifest::knob_identity();
         return identity;
     }
 
