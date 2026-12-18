@@ -6878,6 +6878,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 return true;
             case StringMethodOperator::compare:
             case StringMethodOperator::icompare:
+            case StringMethodOperator::vhdl_logic9_compare:
                 if (!string(op.source) || !string(op.argument) || !integer_result()) {
                     return false;
                 }
@@ -6885,7 +6886,10 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.d = narrow(op.destination);
                 inst.z = op.source;
                 inst.imm_b = op.argument;
-                inst.imm_a = op.operation == StringMethodOperator::icompare ? 1U : 0U;
+                // (imm_a: 0 bytes, 1 ASCII case folded, 2 STD_ULOGIC positions.)
+                inst.imm_a = op.operation == StringMethodOperator::icompare ? 1U
+                    : op.operation == StringMethodOperator::vhdl_logic9_compare ? 2U
+                                                                                : 0U;
                 return true;
             case StringMethodOperator::substr:
                 if (!string(op.source) || !string(op.string_destination)

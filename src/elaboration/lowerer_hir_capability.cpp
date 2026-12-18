@@ -38692,8 +38692,13 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_min_max(
     std::optional<RegisterId> best;
     for (std::size_t offset { }; offset < shape->array_width;
          offset += element_width) {
+        // (A STD_ULOGIC element stays nine-valued: choose orders it by
+        // position, audit r41 O2: MAXIMUM ("X1U") was 'X'.)
         const auto item = allocate_register(element_width,
-            shape->real ? ValueDomain::Bit2 : ValueDomain::Integer);
+            shape->real ? ValueDomain::Bit2
+                : register_domain(*source) == ValueDomain::Logic9 && element_width == 1U
+                ? ValueDomain::Logic9
+                : ValueDomain::Integer);
         process_.operations.emplace_back(Extract {
             item, *source, static_cast<std::uint32_t>(offset),
             static_cast<std::uint32_t>(element_width) });
@@ -39353,6 +39358,72 @@ std::optional<std::size_t> hir_vhdl_matching_element(
         : std::optional<std::size_t> { found->second };
     verify_hir_vhdl_element(elements, element.name, result, site);
     return result;
+}
+
+Lowerer::HirDeclaredDirection Lowerer::hir_vhdl_declared_index_direction(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return HirDeclaredDirection::none;
+    }
+    const auto node = specialized_hir_unit_->find_expression(expression_id);
+    if (!node || node->vhdl == nullptr
+        || node->vhdl->kind != semantic::vhdl::ExpressionKind::name
+        || !node->vhdl->referenced_name || !node->vhdl->referenced_name->selected
+        || node->vhdl->referenced_name->selected_parts != 0U) {
+        return HirDeclaredDirection::none;
+    }
+    auto selected = *node->vhdl->referenced_name->selected;
+    auto declaration = specialized_hir_unit_->find_declaration(selected);
+    if (!declaration || declaration->vhdl == nullptr) {
+        return HirDeclaredDirection::none;
+    }
+    // (An alias of an element or a slice, Declaration::initializer, has
+    // its part's range, which hir_expression_range follows.)
+    const bool alias = declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
+        && !declaration->vhdl->initializer;
+    // An alias viewing a whole object with the object's subtype (6.6.2 c)
+    // has its ranges; one of an alias declared with a subtype, that
+    // alias's (`alias b1 is b0`).
+    if (alias) {
+        if (const auto object = whole_object_alias_target(*specialized_hir_unit_, selected)) {
+            selected = *object;
+            declaration = specialized_hir_unit_->find_declaration(selected);
+            if (!declaration || declaration->vhdl == nullptr) {
+                return HirDeclaredDirection::unknown;
+            }
+        }
+    }
+    const auto otherwise = alias ? HirDeclaredDirection::unknown : HirDeclaredDirection::none;
+    if (!declaration->vhdl->subtype) {
+        return otherwise;
+    }
+    const auto is_index = [](const semantic::vhdl::RangeConstraint& range) {
+        return range.kind == semantic::vhdl::RangeKind::array_index;
+    };
+    auto own = std::optional { *declaration->vhdl->subtype };
+    if (std::ranges::none_of(own->constraints, is_index)) {
+        // A named constrained subtype (`variable w : word`).
+        own = hir_effective_vhdl_subtype(*own);
+    }
+    if (!own || std::ranges::count_if(own->constraints, is_index) != 1) {
+        return otherwise;
+    }
+    const auto& constraint = *std::ranges::find_if(own->constraints, is_index);
+    if (!constraint.direction_from_bounds) {
+        return constraint.descending ? HirDeclaredDirection::descending
+                                     : HirDeclaredDirection::ascending;
+    }
+    // A range taken from a range attribute or a discrete subtype name
+    // (`bit_vector(sa'range)`, `(iup)`): its static bounds tell its
+    // direction when they differ (audit r41 F1).
+    const auto left = hir_range_left(constraint);
+    const auto right = hir_range_right(constraint);
+    if (left && right && *left != *right) {
+        return *left > *right ? HirDeclaredDirection::descending
+                              : HirDeclaredDirection::ascending;
+    }
+    return otherwise;
 }
 
 bool Lowerer::hir_vhdl_unconstrained_alias_name(

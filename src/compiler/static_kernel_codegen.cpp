@@ -15,6 +15,7 @@
 #include "../runtime/simir_static_kernel_native.hpp"
 #include "static_kernel_warm_manifest.hpp"
 #include "fsim/runtime/systemverilog_scalar.hpp"
+#include "fsim/runtime/string_methods.hpp"
 
 #include <llvm/ExecutionEngine/ObjectCache.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
@@ -10639,9 +10640,22 @@ private:
         auto* left_data = str_data(left);
         auto* right_data = str_data(right);
         auto* order = str_slot(i64_, constant(0U));
-        const bool fold = inst.imm_a != 0U;
+        const bool fold = inst.imm_a == 1U;
+        const bool logic9 = inst.imm_a == 2U;
         const auto folded = [&](llvm::Value* byte) -> llvm::Value* {
             auto* wide = builder_.CreateZExt(byte, i64_);
+            if (logic9) {
+                // STD_ULOGIC characters by position (U X 0 1 Z W L H -,
+                // runtime::simir::logic9_character_rank).
+                llvm::Value* rank = builder_.CreateAdd(wide, constant(16U));
+                for (const char character : std::string_view { "UX01ZWLH-" }) {
+                    const auto byte_value = static_cast<unsigned char>(character);
+                    rank = builder_.CreateSelect(
+                        builder_.CreateICmpEQ(wide, constant(byte_value)),
+                        constant(runtime::simir::logic9_character_rank(byte_value)), rank);
+                }
+                return rank;
+            }
             if (!fold) {
                 return wide;
             }

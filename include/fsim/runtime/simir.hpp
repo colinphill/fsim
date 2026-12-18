@@ -241,7 +241,12 @@ enum class StringMethodOperator : std::uint8_t {
     // T'VALUE of STD.STANDARD STRING: a STRING is its own string
     // representation, so the result is the source string without its
     // leading and trailing whitespace (IEEE 1076-2019 5.7, 16.2.2).
-    vhdl_string_value
+    vhdl_string_value,
+    // The predefined ordering of two arrays of STD_ULOGIC elements held as
+    // strings of their characters: lexicographic by element position
+    // (U X 0 1 Z W L H -, IEEE 1076-2008 9.2.3), a proper prefix the
+    // lesser; compare's result convention.
+    vhdl_logic9_compare
 };
 struct StringMethod {
     StringMethodOperator operation { };

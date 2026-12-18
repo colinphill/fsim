@@ -77,6 +77,23 @@ std::int32_t string_compare(
         : lhs.size() < rhs.size() ? -1 : 1;
 }
 
+std::int32_t string_compare_logic9(
+    const std::string_view lhs,
+    const std::string_view rhs)
+{
+    const auto count = std::min(lhs.size(), rhs.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto left = logic9_character_rank(static_cast<unsigned char>(lhs[index]));
+        const auto right = logic9_character_rank(static_cast<unsigned char>(rhs[index]));
+        if (left != right) {
+            return left < right ? -1 : 1;
+        }
+    }
+    return lhs.size() == rhs.size()
+        ? 0
+        : lhs.size() < rhs.size() ? -1 : 1;
+}
+
 std::string string_change_case(
     const std::string_view value,
     const bool uppercase)
@@ -604,6 +621,11 @@ StringMethodResult execute_string_method(
                 source, operation == StringMethodOperator::toupper)
         };
     }
+    if (operation == StringMethodOperator::vhdl_logic9_compare) {
+        return { { static_cast<std::uint32_t>(string_compare_logic9(source, argument)) },
+            std::nullopt,
+            std::nullopt };
+    }
     if (operation == StringMethodOperator::compare
         || operation == StringMethodOperator::icompare) {
         return { { static_cast<std::uint32_t>(string_compare(
@@ -948,6 +970,7 @@ void Interpreter::Impl::execute_string(
     };
     const bool compare = operation.operation == StringMethodOperator::compare
         || operation.operation == StringMethodOperator::icompare
+        || operation.operation == StringMethodOperator::vhdl_logic9_compare
         || operation.operation
             == StringMethodOperator::vhdl_enumeration_value
         || operation.operation == StringMethodOperator::vhdl_physical_value;

@@ -1942,10 +1942,12 @@ DynFailure execute_str(const KInst& inst, const CompiledBody& body, KernelString
         strings[inst.offset] = string_change_case(strings[inst.z].view(), inst.imm_a != 0U);
         return DynFailure::none;
     case StrOp::order:
-        registers[inst.d] = { static_cast<std::uint32_t>(
-                                  string_compare(strings[inst.z].view(),
-                                      strings[static_cast<std::size_t>(inst.imm_b)].view(),
-                                      inst.imm_a != 0U)),
+        registers[inst.d] = { static_cast<std::uint32_t>(inst.imm_a == 2U
+                                      ? string_compare_logic9(strings[inst.z].view(),
+                                            strings[static_cast<std::size_t>(inst.imm_b)].view())
+                                      : string_compare(strings[inst.z].view(),
+                                            strings[static_cast<std::size_t>(inst.imm_b)].view(),
+                                            inst.imm_a != 0U)),
             0U };
         return DynFailure::none;
     case StrOp::substr:

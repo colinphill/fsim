@@ -25,6 +25,27 @@ struct StringMethodResult {
 [[nodiscard]] std::int32_t string_compare(
     std::string_view lhs, std::string_view rhs,
     bool case_insensitive);
+/// The order of two strings of STD_ULOGIC characters by element position
+/// (StringMethodOperator::vhdl_logic9_compare).
+[[nodiscard]] std::int32_t string_compare_logic9(
+    std::string_view lhs, std::string_view rhs);
+/// The position of a STD_ULOGIC character (U X 0 1 Z W L H -: 0 .. 8);
+/// any other byte orders after them, by its value.
+[[nodiscard]] constexpr unsigned logic9_character_rank(const unsigned char byte) noexcept
+{
+    switch (byte) {
+    case 'U': return 0U;
+    case 'X': return 1U;
+    case '0': return 2U;
+    case '1': return 3U;
+    case 'Z': return 4U;
+    case 'W': return 5U;
+    case 'L': return 6U;
+    case 'H': return 7U;
+    case '-': return 8U;
+    default: return 16U + byte;
+    }
+}
 [[nodiscard]] std::string string_change_case(
     std::string_view value, bool uppercase);
 [[nodiscard]] std::string string_substr(

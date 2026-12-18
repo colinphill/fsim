@@ -9768,6 +9768,7 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                     const bool compare
                         = op.operation == StringMethodOperator::compare
                         || op.operation == StringMethodOperator::icompare
+                        || op.operation == StringMethodOperator::vhdl_logic9_compare
                         || op.operation
                             == StringMethodOperator::vhdl_enumeration_value
                         || op.operation

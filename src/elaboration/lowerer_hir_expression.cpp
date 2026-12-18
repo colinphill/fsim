@@ -24267,26 +24267,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                    || string_ordering == semantic::vhdl::PredefinedOperation::gt
                    || string_ordering == semantic::vhdl::PredefinedOperation::ge)
                && hir_vhdl_string_comparison_operands(
-                   expression->vhdl->operands[0], expression->vhdl->operands[1])
-               // STD_ULOGIC elements order by position (U X 0 1 Z W L H -,
-               // 9.2.3), not by the characters a string register holds for
-               // them (audit r40 O1: "X01Z" < "X01W" was FALSE, 'Z' after
-               // 'W'): the array ordering takes them.
-               && !std::ranges::any_of(expression->vhdl->operands,
-                   [&](const semantic::ExpressionId operand) {
-                       const auto subtype = hir_vhdl_expression_subtype(operand);
-                       if (!subtype) {
-                           return false;
-                       }
-                       const auto provided = vhdl_provided_type_of_subtype(
-                           *specialized_hir_unit_, *subtype);
-                       return provided == semantic::vhdl::ProvidedType::std_ulogic_vector
-                           || provided == semantic::vhdl::ProvidedType::std_logic_vector
-                           || hir_effective_vhdl_subtype(*subtype)
-                                  .value_or(*subtype)
-                                  .domain
-                               == semantic::vhdl::ValueDomain::logic9;
-                   })) {
+                   expression->vhdl->operands[0], expression->vhdl->operands[1])) {
         // The predefined ordering of a string type typing stored (9.2.3):
         // lexicographic from the left element, CHARACTER elements ordered by
         // position (the unsigned byte a string register holds), a proper
@@ -24330,8 +24311,37 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         if (!lhs || !rhs) {
             return std::nullopt;
         }
+        // STD_ULOGIC elements order by position (U X 0 1 Z W L H -, 9.2.3),
+        // not by the characters the string registers hold for them (audit
+        // r40 O1: "X01Z" < "X01W" was FALSE; r41 O1: of concatenations).
+        const auto logic9_array = [&](const auto& self,
+                                      const semantic::ExpressionId operand) -> bool {
+            if (const auto subtype = hir_vhdl_expression_subtype(operand)) {
+                const auto provided = vhdl_provided_type_of_subtype(
+                    *specialized_hir_unit_, *subtype);
+                if (provided == semantic::vhdl::ProvidedType::std_ulogic_vector
+                    || provided == semantic::vhdl::ProvidedType::std_logic_vector
+                    || provided == semantic::vhdl::ProvidedType::std_ulogic
+                    || provided == semantic::vhdl::ProvidedType::std_logic
+                    || hir_effective_vhdl_subtype(*subtype).value_or(*subtype).domain
+                        == semantic::vhdl::ValueDomain::logic9) {
+                    return true;
+                }
+            }
+            const auto record = specialized_hir_unit_->find_expression(operand);
+            return record && record->vhdl != nullptr
+                && record->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                && hir_vhdl_operator(*record->vhdl) == support::VhdlOperator::concat
+                && std::ranges::any_of(record->vhdl->operands,
+                    [&](const semantic::ExpressionId part) { return self(self, part); });
+        };
         StringMethod method;
-        method.operation = StringMethodOperator::compare;
+        method.operation = std::ranges::any_of(expression->vhdl->operands,
+                               [&](const semantic::ExpressionId operand) {
+                                   return logic9_array(logic9_array, operand);
+                               })
+            ? StringMethodOperator::vhdl_logic9_compare
+            : StringMethodOperator::compare;
         method.destination = allocate_register(
             32U, frontend::ValueDomain::Integer);
         method.source = *lhs;
@@ -44332,8 +44342,18 @@ bool Lowerer::hir_vhdl_static_slice_direction_mismatch(
     // : slv(1 to x'length) is x` of a signal x(7 downto 0) runs upward;
     // audit r40 N2), told also when its bounds are run time's, equal or
     // null (`w(5 downto 6)` of w(5 to 5); audit r40 N4).
-    if (const auto declared = hir_vhdl_declared_index_direction(*prefix)) {
-        return *declared != *descending;
+    switch (hir_vhdl_declared_index_direction(*prefix)) {
+    case HirDeclaredDirection::ascending:
+        return *descending;
+    case HirDeclaredDirection::descending:
+        return !*descending;
+    case HirDeclaredDirection::unknown:
+        // An alias whose direction is not told here (audit r41 F1: its
+        // object's range is not its own) is checked nowhere rather than
+        // against the object's direction.
+        return false;
+    case HirDeclaredDirection::none:
+        break;
     }
     const auto prefix_range = hir_expression_range(*prefix, hir_process_scope_);
     if (!prefix_range || !hir_expression_width(*prefix, hir_process_scope_)
@@ -44342,44 +44362,6 @@ bool Lowerer::hir_vhdl_static_slice_direction_mismatch(
         return false;
     }
     return prefix_range->descending != *descending;
-}
-
-std::optional<bool> Lowerer::hir_vhdl_declared_index_direction(
-    const semantic::ExpressionId expression_id) const
-{
-    if (specialized_hir_unit_ == nullptr) {
-        return std::nullopt;
-    }
-    const auto node = specialized_hir_unit_->find_expression(expression_id);
-    if (!node || node->vhdl == nullptr
-        || node->vhdl->kind != semantic::vhdl::ExpressionKind::name
-        || !node->vhdl->referenced_name || !node->vhdl->referenced_name->selected
-        || node->vhdl->referenced_name->selected_parts != 0U) {
-        return std::nullopt;
-    }
-    const auto declaration = specialized_hir_unit_->find_declaration(
-        *node->vhdl->referenced_name->selected);
-    if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype) {
-        return std::nullopt;
-    }
-    const auto is_index = [](const semantic::vhdl::RangeConstraint& range) {
-        return range.kind == semantic::vhdl::RangeKind::array_index;
-    };
-    auto own = std::optional { *declaration->vhdl->subtype };
-    if (std::ranges::none_of(own->constraints, is_index)) {
-        // A named constrained subtype (`variable w : word`).
-        own = hir_effective_vhdl_subtype(*own);
-    }
-    if (!own || std::ranges::count_if(own->constraints, is_index) != 1) {
-        return std::nullopt;
-    }
-    const auto constraint = std::ranges::find_if(own->constraints, is_index);
-    // (A range taken from a range attribute or a subtype name has the
-    // direction of what it names, not one written here.)
-    if (constraint->direction_from_bounds) {
-        return std::nullopt;
-    }
-    return constraint->descending;
 }
 
 void Lowerer::lower_hir_vhdl_slice_direction_failure(
