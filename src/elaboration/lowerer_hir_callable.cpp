@@ -28785,7 +28785,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                 justified, { before, *value, after } });
             return justified;
         }
+        // The format appends to its destination: start from an empty
+        // string each time this is evaluated (KF-1217-53: in a loop or a
+        // procedure called again it kept the text of the evaluation before).
         const auto destination = allocate_string_register();
+        process_.operations.emplace_back(LoadStringConstant { destination, { } });
         StringMethod operation;
         operation.operation = StringMethodOperator::format_string;
         operation.source = destination;
