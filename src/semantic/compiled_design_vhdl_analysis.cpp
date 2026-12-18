@@ -919,6 +919,9 @@ public:
                 && edition_of(regions_, use.scope) < 1993U) {
                 return std::nullopt;
             }
+            // The view's direction, while the index of an element of a
+            // whole array is built (vhdl_view_index_to, _downto).
+            auto view_mark = support::ExpressionMarker::none;
             ViewIndexNodes nodes;
             nodes.literal = [&](const std::int64_t value) {
                 const auto magnitude = make(vhdl::ExpressionKind::integer_literal,
@@ -940,8 +943,13 @@ public:
             };
             nodes.conditional = [&](const ExpressionId condition, const ExpressionId when_true,
                                     const ExpressionId when_false) {
-                return make(vhdl::ExpressionKind::conditional, "when",
-                    { condition, when_true, when_false });
+                vhdl::Expression made;
+                made.kind = vhdl::ExpressionKind::conditional;
+                made.text = "when";
+                made.source = node.source;
+                made.operands = { condition, when_true, when_false };
+                made.marker = view_mark;
+                return store(fresh(std::move(made), use));
             };
             nodes.copy = [&](const ExpressionId id) { return copy(id, use, false, depth + 1); };
             // The index as the result keeps it: the use's own (its node is
@@ -1005,6 +1013,7 @@ public:
                 }
                 auto element_of
                     = element_source ? copy(*element_source, use, false, depth + 1) : object();
+                const auto whole_part = element_of;
                 for (int strip = 0; strip < 64; ++strip) {
                     const auto slice = node_of(element_of);
                     if (!slice || slice->kind != vhdl::ExpressionKind::slice
@@ -1014,7 +1023,16 @@ public:
                     }
                     element_of = slice->operands[0];
                 }
+                // The part is the whole array the element is read from (no
+                // slice of it stripped): an element's position in the view
+                // is its position in that array.
+                if (!written_slice && element_of == whole_part && view_of.descending) {
+                    view_mark = *view_of.descending
+                        ? support::ExpressionMarker::vhdl_view_index_downto
+                        : support::ExpressionMarker::vhdl_view_index_to;
+                }
                 const auto index = view_index(node.operands[1], view_of, object_range, nodes);
+                view_mark = support::ExpressionMarker::none;
                 if (!index) {
                     return std::nullopt;
                 }

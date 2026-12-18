@@ -18163,6 +18163,45 @@ Lowerer::lower_hir_vhdl_string_index_base(
     return base;
 }
 
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_view_position(
+    const semantic::ExpressionId index)
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto chosen = specialized_hir_unit_->find_expression(index);
+    if (!chosen || chosen->vhdl == nullptr
+        || chosen->vhdl->kind != semantic::vhdl::ExpressionKind::conditional
+        || (chosen->vhdl->marker != support::ExpressionMarker::vhdl_view_index_to
+            && chosen->vhdl->marker != support::ExpressionMarker::vhdl_view_index_downto)
+        || chosen->vhdl->operands.size() != 3U) {
+        return std::nullopt;
+    }
+    // The + branch, part'LEFT + (i - view'LEFT) (IEEE 1076-2019 6.6.2, 8.4:
+    // the elements correspond by position).
+    const auto shifted = specialized_hir_unit_->find_expression(chosen->vhdl->operands[1]);
+    if (!shifted || shifted->vhdl == nullptr
+        || shifted->vhdl->kind != semantic::vhdl::ExpressionKind::binary
+        || shifted->vhdl->operands.size() != 2U) {
+        return std::nullopt;
+    }
+    auto distance = lower_hir_expression(shifted->vhdl->operands[1], 32U);
+    if (!distance) {
+        return std::nullopt;
+    }
+    if (register_width(*distance) != 32U) {
+        distance = resize_register(*distance, 32U, true);
+    }
+    if (chosen->vhdl->marker == support::ExpressionMarker::vhdl_view_index_to) {
+        return distance;
+    }
+    const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
+    const auto position = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, position, zero, *distance });
+    return position;
+}
+
 RegisterId Lowerer::lower_hir_vhdl_string_position(
     const HirVhdlStringIndexBase& base, const RegisterId index)
 {

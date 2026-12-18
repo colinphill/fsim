@@ -228,6 +228,17 @@ enum class ExpressionMarker : std::uint8_t {
     // 9.3.7): an operand of the vhdl_subtype node after its index ranges;
     // its operands are the element's index ranges, each typed on its own.
     vhdl_element_constraint,
+    // The index of an element of a view of a whole array (an alias with a
+    // subtype indication, a block port viewing its actual; IEEE 1076-2019
+    // 6.6.2, 6.5.7.1, 8.4) whose direction only run time gives: the
+    // conditional on the directions that analysis writes in place of the
+    // view's index i, marked by the view's direction. Either branch is
+    // part'LEFT +/- (i - view'LEFT) (operands[1] is the + branch), so the
+    // element's position from the array's left is i - view'LEFT (an
+    // ascending view) or view'LEFT - i (a descending one), which a reader
+    // of the array by position may take instead.
+    vhdl_view_index_to,
+    vhdl_view_index_downto,
 
     // One past the last marker.
     end_,

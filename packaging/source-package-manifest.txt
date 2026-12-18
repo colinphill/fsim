@@ -2560,6 +2560,7 @@ tests/fixtures/compliance/bf_vhdl_two_state_unknown_arguments.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_alias_runtime_slice_relations.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_wide_element_reads.vhd
 tests/fixtures/compliance/bf_vhdl_value_sized_constant_range.vhd
+tests/fixtures/compliance/bf_vhdl_view_element_position.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd
 tests/fixtures/compliance/d8_aggregate_unconstrained_rows.vhd
 tests/fixtures/compliance/d8_alias_element_slice.vhd
@@ -3077,6 +3078,7 @@ tests/fixtures/compliance/runtime_errors/bf_vhdl_qualified_string_length_check.v
 tests/fixtures/compliance/runtime_errors/bf_vhdl_real_formal_range_check.vhd
 tests/fixtures/compliance/runtime_errors/bf_vhdl_scalar_function_string_formal_length_check.vhd
 tests/fixtures/compliance/runtime_errors/bf_vhdl_unused_scalar_formal_subtype_check.vhd
+tests/fixtures/compliance/runtime_errors/bf_vhdl_view_index_outside.vhd
 tests/fixtures/compliance/runtime_errors/bf_vhdl_wide_element_index_check_position.vhd
 tests/fixtures/compliance/runtime_errors/e2_synopsys_conv_integer_too_large.vhd
 tests/fixtures/compliance/runtime_errors/e5_eval_guarded_executed_index.vhd

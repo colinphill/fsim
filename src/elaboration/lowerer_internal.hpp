@@ -3440,6 +3440,12 @@ private:
     // The zero-based position, counted from the left end, of `index` (a
     // signed 32-bit register) in a range with this left bound and
     // direction; and the index at such a position.
+    /// The position from the left of the array that an element of a view
+    /// of the whole array reads (support::ExpressionMarker::vhdl_view_index_to,
+    /// _downto on its index): i - view'LEFT or view'LEFT - i; none for any other
+    /// index.
+    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_view_position(
+        semantic::ExpressionId index);
     [[nodiscard]] RegisterId lower_hir_vhdl_string_position(
         const HirVhdlStringIndexBase& base, RegisterId index);
     [[nodiscard]] RegisterId lower_hir_vhdl_string_index_at(

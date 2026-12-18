@@ -14938,25 +14938,49 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
                     return std::nullopt;
                 }
             }
-            // The prefix's index range (hir_vhdl_runtime_string_bounds),
-            // static or of the running activation (4.2.2.2), or the slice's.
-            const auto base = slice
-                ? std::optional { HirVhdlStringIndexBase {
-                      slice->left, slice->descending_register,
-                      slice->descending } }
-                : lower_hir_vhdl_string_index_base(
-                      hir_vhdl_runtime_string_bounds(element->vhdl->operands[0]));
-            if (!base) {
-                return std::nullopt;
+            // An element of a view of the whole string (an alias with a
+            // subtype indication of an unconstrained formal, the UVVM
+            // `alias a : string(1 to v'length) is v` scan) is at its
+            // position in the view (6.6.2, 8.4): the remapped index and its
+            // conversion back to a position cancel (closure audit item 2:
+            // 25 operations per character).
+            const auto view_position = slice
+                ? std::optional<RegisterId> { }
+                : lower_hir_vhdl_view_position(element->vhdl->operands[1]);
+            std::optional<HirVhdlStringIndexBase> base;
+            if (view_position) {
+                // Reading a LINE's designated object dereferences it.
+                const auto bounds = hir_vhdl_runtime_string_bounds(element->vhdl->operands[0]);
+                if (bounds.line_prefix) {
+                    emit_hir_vhdl_line_null_check(*bounds.line_prefix);
+                }
+            } else {
+                // The prefix's index range (hir_vhdl_runtime_string_bounds),
+                // static or of the running activation (4.2.2.2), or the
+                // slice's.
+                base = slice
+                    ? std::optional { HirVhdlStringIndexBase {
+                          slice->left, slice->descending_register,
+                          slice->descending } }
+                    : lower_hir_vhdl_string_index_base(
+                          hir_vhdl_runtime_string_bounds(element->vhdl->operands[0]));
+                if (!base) {
+                    return std::nullopt;
+                }
             }
-            auto index = lower_hir_expression(element->vhdl->operands[1], 32U);
-            if (!index) {
-                return std::nullopt;
+            std::optional<RegisterId> index;
+            if (!view_position) {
+                index = lower_hir_expression(element->vhdl->operands[1], 32U);
+                if (!index) {
+                    return std::nullopt;
+                }
+                if (register_width(*index) != 32U) {
+                    index = resize_register(*index, 32U, true);
+                }
             }
-            if (register_width(*index) != 32U) {
-                index = resize_register(*index, 32U, true);
-            }
-            const auto offset = lower_hir_vhdl_string_position(*base, *index);
+            const auto offset = view_position
+                ? *view_position
+                : lower_hir_vhdl_string_position(*base, *index);
             const auto source_string = slice
                 ? std::optional { slice->text }
                 : prefix_string && prefix_string->local

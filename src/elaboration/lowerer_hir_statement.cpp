@@ -24454,10 +24454,19 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto static_right = constraints.empty()
                     ? std::nullopt
                     : hir_range_right(constraints.front());
+                const auto static_left = constraints.empty()
+                    ? std::nullopt
+                    : hir_range_left(constraints.front());
                 const auto parameter = hir_local_registers_.find(
                     vhdl_loop_declaration->value());
-                if (prefix && !static_right
-                    && (bounds.left || bounds.left_register)
+                // Either bound only run time gives: a left bound written as
+                // an expression the activation cannot change (`string(20 +
+                // v'length downto 21)` of an alias of a formal v,
+                // lower_hir_vhdl_string_index_base) is computed once.
+                if (prefix && (!static_right || !static_left)
+                    && (bounds.left || bounds.left_register
+                        || (bounds.left_expression
+                            && hir_vhdl_activation_invariant(*bounds.left_expression)))
                     && parameter != hir_local_registers_.end()
                     && register_domain(parameter->second)
                         == frontend::ValueDomain::Integer) {
