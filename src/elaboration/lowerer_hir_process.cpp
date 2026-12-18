@@ -1845,6 +1845,44 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
     }
     const auto view_left = hir_range_left(*view_range);
     const auto view_right = hir_range_right(*view_range);
+    // Whether `named` denotes the object itself: the object, or an alias of
+    // the whole object without a view of its own, through aliases of such
+    // aliases (6.6.2). An alias of a part, or one with its own index
+    // range, has its own length (audit r44 F4: `alias a : string(1 to
+    // v'length) is h` with `alias h : string(1 to 2) is v(2 to 3)` was
+    // checked against V's length).
+    const auto whole_object = [&](semantic::DeclarationId named) {
+        for (int depth = 0; depth < 64; ++depth) {
+            if (named == *object) {
+                return true;
+            }
+            const auto declaration = specialized_hir_unit_->find_declaration(named);
+            if (!declaration || declaration->vhdl == nullptr
+                || declaration->vhdl->form != semantic::vhdl::DeclarationForm::alias
+                || declaration->vhdl->initializer || !declaration->vhdl->alias_target
+                || !declaration->vhdl->alias_target->selected
+                || hir_vhdl_alias_view_constraint(named) != nullptr) {
+                return false;
+            }
+            if (declaration->vhdl->subtype) {
+                const auto own = hir_effective_vhdl_subtype(*declaration->vhdl->subtype)
+                                     .value_or(*declaration->vhdl->subtype);
+                if (std::ranges::any_of(own.constraints, [](const auto& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index
+                            && !constraint.direction_from_bounds;
+                    })) {
+                    return false;
+                }
+            }
+            named = *declaration->vhdl->alias_target->selected;
+        }
+        return false;
+    };
+    if (!alias->vhdl->alias_target || !alias->vhdl->alias_target->selected
+        || !whole_object(*alias->vhdl->alias_target->selected)) {
+        // Not decided here: no check (scheduled, KF-1218-41).
+        return true;
+    }
     // Whether the view's length is the object's 'LENGTH whatever it is
     // (`string(1 to v'length)`, `(v'length - 1 downto 0)`, `(0 to
     // v'length - 1)`): its high bound is the object's 'LENGTH plus k and
@@ -1883,9 +1921,9 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
                 || prefix->vhdl->referenced_name->selected_parts != 0U) {
                 return std::nullopt;
             }
-            const auto named = *prefix->vhdl->referenced_name->selected;
-            const auto denoted = hir_vhdl_alias_object(named).value_or(named);
-            return denoted == *object ? std::optional { Affine { true, 0 } } : std::nullopt;
+            return whole_object(*prefix->vhdl->referenced_name->selected)
+                ? std::optional { Affine { true, 0 } }
+                : std::nullopt;
         }
         if (e.kind == semantic::vhdl::ExpressionKind::binary && e.operands.size() == 2U
             && (e.operator_symbol == support::VhdlOperator::plus
@@ -1982,8 +2020,17 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
         }
         return lowered;
     };
-    const auto left = bound(view_left, view_range->left_expression);
-    const auto right = bound(view_right, view_range->right_expression);
+    // Bounds the alias's elaboration captured are read, not evaluated
+    // again (14.4.2.6: the subtype indication is elaborated once; audit r44
+    // F2: an impure call in a bound ran twice).
+    const auto* const view_constraint = hir_vhdl_alias_view_constraint(alias_id);
+    const auto* const captured = view_constraint != nullptr
+        ? hir_vhdl_captured_scalar_range(view_constraint->source)
+        : nullptr;
+    const auto left = captured != nullptr ? std::optional { captured->left }
+                                          : bound(view_left, view_range->left_expression);
+    const auto right = captured != nullptr ? std::optional { captured->right }
+                                           : bound(view_right, view_range->right_expression);
     if (!left || !right) {
         return false;
     }

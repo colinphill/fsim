@@ -37,6 +37,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -6000,12 +6001,22 @@ private:
                                 || target->vhdl->form == Form::generic_constant
                                 || target->vhdl->form == Form::generate_parameter);
                     } else {
+                        // A subprogram's own constant is static only when
+                        // it is locally static (9.4.2 b), decided by the
+                        // locally static rules (audit r44 F5: decided
+                        // globally, `v'high` of a formal passed 9.4.3 k).
+                        const auto locally_static_constant = [&] {
+                            const bool saved = std::exchange(globally_, false);
+                            const bool local = locally_static_object(stored,
+                                expression.scope, active_expressions,
+                                active_declarations, depth);
+                            globally_ = saved;
+                            return local;
+                        };
                         result = (stored.form == Form::constant && !loop_parameter
                                      && !(exclude_dynamic_
                                          && dynamically_elaborated(stored)
-                                         && !locally_static_object(stored,
-                                             expression.scope, active_expressions,
-                                             active_declarations, depth)))
+                                         && !locally_static_constant()))
                             || (stored.callable && stored.callable->function
                                 && stored.callable->pure)
                             || stored.form == Form::generic_constant
@@ -6202,6 +6213,15 @@ private:
                 if (expression.operands.empty()) {
                     return finish(false);
                 }
+                // 9.4.2 l): an object name of a locally static subtype. A
+                // formal of a subprogram whose declared subtype is not
+                // fully constrained has its actual's subtype (4.2.2.2),
+                // known only when the call is elaborated (audit r44 F5:
+                // `constant hi : integer := v'high; alias x is v(hi)` was
+                // accepted for an unconstrained formal V).
+                if (unconstrained_subprogram_formal(expression.operands.front())) {
+                    return finish(false);
+                }
                 const auto prefix = expression_subtype(
                     expression.operands.front());
                 if (!prefix
@@ -6266,6 +6286,13 @@ private:
             return finish(!expression.operands.empty()
                 && (globally_ || ieee_operations_locally_static(expression.scope))
                 && all_operands_static());
+        // A conditional expression (IEEE 1076-2019 9.4.2, 9.4.3: static when
+        // its conditions and values are); before VHDL-2019 only the element
+        // position of an alias view builds one (complete_part_alias_names:
+        // `n(0)` of `alias n : slv(7 downto 0) is v` reads V'ASCENDING; audit
+        // r44 F1 reported that name as not static).
+        case Kind::conditional:
+            return finish(expression.operands.size() == 3U && all_operands_static());
         case Kind::aggregate:
             if (!globally_ && !ieee_operations_locally_static(expression.scope)) {
                 return finish(false);
@@ -8456,6 +8483,39 @@ private:
             subtype = constrained_element(
                 subtype, "", *definition->element_subtype);
         }
+    }
+
+    // Whether `id` is a simple name of a formal of a subprogram (an
+    // interface object of a callable's scope) whose declared subtype is
+    // not fully constrained (4.2.2.2: it takes its actual's).
+    [[nodiscard]] bool unconstrained_subprogram_formal(const semantic::ExpressionId id) const
+    {
+        const auto found = specialization_.find_expression(id);
+        if (!found || found->vhdl == nullptr
+            || found->vhdl->kind != semantic::vhdl::ExpressionKind::name
+            || (found->vhdl->referenced_name
+                && found->vhdl->referenced_name->selected_parts != 0U)) {
+            return false;
+        }
+        // As the static walk resolves a name (Kind::name).
+        const auto declaration_id = found->vhdl->referenced_name
+                && found->vhdl->referenced_name->selected
+            ? found->vhdl->referenced_name->selected
+            : semantic::CompiledDesignResolver { specialization_ }
+                  .resolve_expression_name(id)
+                  .unique();
+        const auto declaration = declaration_id
+            ? specialization_.find_declaration(*declaration_id)
+            : std::nullopt;
+        if (!declaration || declaration->vhdl == nullptr
+            || declaration->vhdl->form != semantic::vhdl::DeclarationForm::port
+            || !declaration->vhdl->subtype || !dynamically_elaborated(*declaration->vhdl)) {
+            return false;
+        }
+        const auto effective = semantic::CompiledDesignResolver { specialization_ }
+                                   .effective_vhdl_subtype(
+                                       *declaration->vhdl->subtype, declaration->vhdl->scope);
+        return !effective || effective->unconstrained;
     }
 
     // Whether a declaration is elaborated each time a subprogram is called

@@ -5879,9 +5879,17 @@ private:
         if (subtype.builtin_type != vhdl::BuiltinTypeIdentity::none) {
             return true;
         }
+        // A bound folded to an integer says so; bounds known only when the
+        // view is elaborated (`std_logic_vector(vn + 7 downto vn)`) leave it
+        // to the type mark's index subtype (audit r44 F3: such a view of an
+        // inout formal was not remapped, its element I read as the object's
+        // element I).
         for (const auto& range : subtype.constraints) {
             if (range.kind == vhdl::RangeKind::array_index) {
-                return range.left.has_value() || range.right.has_value();
+                if (range.left.has_value() || range.right.has_value()) {
+                    return true;
+                }
+                break;
             }
         }
         const auto& mark = subtype.written_type_mark;
