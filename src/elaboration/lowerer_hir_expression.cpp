@@ -14993,17 +14993,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
             // 1076-2008 8.4).
             const auto length = allocate_register(32U, frontend::ValueDomain::Bit2);
             process_.operations.emplace_back(StringLength { length, *source_string });
-            const auto zero
-                = load_integer(0, 32U, frontend::ValueDomain::Integer);
-            const auto below = allocate_register(1U, frontend::ValueDomain::Logic4);
-            process_.operations.emplace_back(Binary {
-                BinaryOperator::less_signed, below, offset, zero });
-            const auto beyond = allocate_register(1U, frontend::ValueDomain::Logic4);
-            process_.operations.emplace_back(Binary {
-                BinaryOperator::greater_equal_signed, beyond, offset, length });
+            // Outside when offset < 0 or offset >= length: one unsigned
+            // comparison of the 32-bit words (a negative offset reads as at
+            // least 2**31, beyond any length).
             const auto outside = allocate_register(1U, frontend::ValueDomain::Logic4);
             process_.operations.emplace_back(Binary {
-                BinaryOperator::bit_or, outside, below, beyond });
+                BinaryOperator::greater_equal_unsigned, outside, offset, length });
             const auto branch = static_cast<InstructionIndex>(process_.operations.size());
             process_.operations.emplace_back(Branch {
                 outside, 0U, 0U, UnknownBranchPolicy::when_false });
