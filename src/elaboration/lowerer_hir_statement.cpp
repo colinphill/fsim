@@ -14120,8 +14120,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (!choice || choice->vhdl == nullptr
                     || choice->vhdl->kind != semantic::vhdl::ExpressionKind::call
                     || choice->vhdl->operands.size() != 1U
-                    || (choice->vhdl->text != "'range"
-                        && choice->vhdl->text != "'reverse_range")
+                    || !choice->vhdl->predefined_attribute
+                    || (*choice->vhdl->predefined_attribute
+                            != semantic::vhdl::PredefinedAttribute::range
+                        && *choice->vhdl->predefined_attribute
+                            != semantic::vhdl::PredefinedAttribute::reverse_range)
                     || !hir_expression_is_string(
                         choice->vhdl->operands.front(), hir_process_scope_)) {
                     return std::nullopt;

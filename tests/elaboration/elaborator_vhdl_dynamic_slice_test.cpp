@@ -258,7 +258,11 @@ end architecture;
   const auto bad_direction = compile_and_elaborate(
       invalid.design, "vhdl:work.bad_direction(rtl)");
   assert(!bad_direction.ok());
-  assert(has_diagnostic(bad_direction, "FSIM-ELAB-VHSLICE-001"));
+  // A slice whose range runs the other way from its prefix is an error
+  // (IEEE 1076-2008 8.5; owner Q-R31-1): type validation rejects this one,
+  // whose prefix and written direction are static; lowering would make it
+  // the run-time slice error.
+  assert(has_diagnostic(bad_direction, "FSIM-ELAB-VHARRAYSEL-004"));
 
   // The bound of the wrong type is rejected by expression analysis
   // (IEEE 1076-2019 12.5), so it lives in its own design.

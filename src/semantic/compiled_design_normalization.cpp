@@ -832,18 +832,35 @@ bool vhdl_call_targets_later_local_function(
 
 // Whether a folded value belongs to the subtype a formal or a function's
 // result is declared with (IEEE 1076-2008 4.2.2.2, 10.13): known here only
-// for the STANDARD scalar subtypes, named without a constraint, whose
-// ranges are fixed (INTEGER, NATURAL, POSITIVE, BOOLEAN). Any other
-// subtype leaves the call unfolded: elaboration's evaluator, or the run
-// time, checks it (KF-1217-78: `fn(cm1)`, fn(x : NATURAL) and cm1 = -1,
-// was folded to its body's value 0 without the error).
+// for the STANDARD scalar subtypes (INTEGER, NATURAL, POSITIVE, BOOLEAN),
+// whose ranges are fixed, with any range constraint the subtype carries
+// (the one resolution records for the mark, or a written one) static and
+// holding the value. Any other subtype leaves the call unfolded:
+// elaboration's evaluator, or the run time, checks it (KF-1217-78:
+// `fn(cm1)`, fn(x : NATURAL) and cm1 = -1, was folded to its body's value 0
+// without the error).
 bool vhdl_folded_value_in_subtype(const vhdl::SubtypeIndication& subtype,
     const ConstantValue& value)
 {
-    if (!subtype.constraints.empty() || !subtype.element_constraints.empty()
-        || !subtype.written_type_mark || !subtype.written_type_mark->analyzed
+    if (!subtype.element_constraints.empty() || !subtype.written_type_mark
+        || !subtype.written_type_mark->analyzed
         || subtype.written_type_mark->selected) {
         return false;
+    }
+    for (const auto& constraint : subtype.constraints) {
+        if (value.kind != ConstantKind::integer
+            || constraint.kind != vhdl::RangeKind::integer
+            || constraint.direction_from_bounds || constraint.null
+            || !constraint.left || !constraint.right) {
+            return false;
+        }
+        const auto low = constraint.descending ? *constraint.right
+                                               : *constraint.left;
+        const auto high = constraint.descending ? *constraint.left
+                                                : *constraint.right;
+        if (value.integer < low || value.integer > high) {
+            return false;
+        }
     }
     using support::StandardDeclaration;
     const auto standard = subtype.written_type_mark->standard;

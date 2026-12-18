@@ -10936,6 +10936,21 @@ void test_compiled_design_normalization()
     vhdl_formal_record.source = sv_add_source;
     vhdl_formal_record.origin = sv_add_origin;
     vhdl_formal_record.initializer = ExpressionId::from_index(1);
+    // The formal and the result are of subtype INTEGER, as analysis
+    // records them: a call folds only when its values are known to belong
+    // to them (4.2.2.2, 10.13).
+    const auto vhdl_integer_subtype = [&] {
+        vhdl::SubtypeIndication subtype;
+        subtype.type_mark.spelling = "integer";
+        auto mark = vhdl_name("integer", sv_add_source);
+        mark.standard = fsim::support::StandardDeclaration::integer;
+        mark.analyzed = true;
+        subtype.written_type_mark = mark;
+        subtype.provided_type = vhdl::ProvidedType::integer;
+        subtype.domain = vhdl::ValueDomain::integer;
+        return subtype;
+    };
+    vhdl_formal_record.subtype = vhdl_integer_subtype();
     design.mutable_vhdl().mutable_declarations().push_back(
         vhdl_formal_record);
     auto vhdl_formal_name = vhdl_expression(
@@ -10978,6 +10993,7 @@ void test_compiled_design_normalization()
     vhdl_function_record.callable->function = true;
     vhdl_function_record.callable->pure = true;
     vhdl_function_record.callable->defined = true;
+    vhdl_function_record.callable->return_type = vhdl_integer_subtype();
     vhdl_function_record.callable->formals.push_back(vhdl_formal);
     vhdl_function_record.statements.push_back(vhdl_return);
     design.mutable_vhdl().mutable_declarations().push_back(
