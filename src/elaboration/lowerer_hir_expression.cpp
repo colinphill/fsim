@@ -348,7 +348,15 @@ bool systemverilog_sampled_value_preserves_signal(
 RegisterId Lowerer::hir_vhdl_shaped_position(
     const semantic::ExpressionId expression, const RegisterId value)
 {
+    // An index held in a BIT-family or BOOLEAN register is an enumeration
+    // position whatever typing the selector stores (a bound attribute of an
+    // enumeration-indexed object, 16.2.3): unsigned (audit r48 B1: `w(w'right)`
+    // with W'RIGHT = s2 read index -2).
+    const auto domain = register_domain(value);
     return hir_vhdl_position_index(expression, hir_process_scope_)
+            || ((domain == frontend::ValueDomain::Bit2
+                    || domain == frontend::ValueDomain::Boolean)
+                && register_width(value) < 64U)
         ? widen_enumeration_ordinal(value)
         : value;
 }

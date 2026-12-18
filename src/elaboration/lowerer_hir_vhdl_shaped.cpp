@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <unordered_set>
 #include <string_view>
 #include <utility>
 
@@ -1318,25 +1319,70 @@ Lowerer::hir_vhdl_shaped_enumeration_bound(
         return std::nullopt;
     }
     static_cast<void>(expression_id);
-    // The index type is that of the bounds the object's index constraint
-    // writes (the stored typing of the attribute name gives none).
-    if (use.local == nullptr || use.dimension >= use.local->profile.constraints.size()) {
+    if (use.local == nullptr) {
+        return std::nullopt;
+    }
+    // BIT and BOOLEAN bounds only: one bit, read without sign either way. A
+    // wider enumeration keeps its position in an INTEGER register (a value
+    // narrowed to its own width would be read back signed).
+    const auto layout = [](const support::StandardDeclaration row)
+        -> std::optional<std::pair<frontend::ValueDomain, std::size_t>> {
+        if (row == support::StandardDeclaration::bit) {
+            return std::pair { frontend::ValueDomain::Bit2, std::size_t { 1 } };
+        }
+        if (row == support::StandardDeclaration::boolean) {
+            return std::pair { frontend::ValueDomain::Boolean, std::size_t { 1 } };
+        }
+        return std::nullopt;
+    };
+    // The index subtype of the array type the object is declared with
+    // (5.3.2.1), through subtypes and aliases.
+    auto array_type = use.local->profile.subtype.type_mark.target;
+    std::unordered_set<std::uint32_t> visited;
+    while (array_type.valid() && visited.insert(array_type.value()).second) {
+        const auto type = specialized_hir_unit_->find_type(array_type);
+        if (!type || type->vhdl == nullptr) {
+            break;
+        }
+        if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
+            if (use.dimension >= type->vhdl->array_dimensions.size()) {
+                return std::nullopt;
+            }
+            const auto& dimension = type->vhdl->array_dimensions[use.dimension];
+            if (dimension.implied_index_subtype) {
+                break;
+            }
+            const auto& index = dimension.index_subtype;
+            if (index.standard != support::StandardDeclaration::none) {
+                return layout(semantic::vhdl::standard_base_type(index.standard));
+            }
+            const auto declaration = index.selected
+                ? specialized_hir_unit_->find_declaration(*index.selected)
+                : std::nullopt;
+            if (declaration && declaration->vhdl != nullptr && declaration->vhdl->subtype
+                && !declaration->vhdl->declared_type) {
+                return layout(hir_vhdl_standard_type(*declaration->vhdl->subtype));
+            }
+            return std::nullopt;
+        }
+        if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+            && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+            break;
+        }
+        array_type = type->vhdl->base.type_mark.target;
+    }
+    // Otherwise the type of a bound the index constraint writes.
+    if (use.dimension >= use.local->profile.constraints.size()) {
         return std::nullopt;
     }
     const auto& range = use.local->profile.constraints[use.dimension];
     for (const auto& written : { range.left_expression, range.right_expression }) {
-        if (!written) {
-            continue;
+        const auto subtype = written ? hir_vhdl_expression_subtype(*written) : std::nullopt;
+        if (subtype) {
+            if (const auto found = layout(hir_vhdl_standard_type(*subtype))) {
+                return found;
+            }
         }
-        const auto domain = hir_expression_domain(*written, hir_process_scope_);
-        const auto width = hir_expression_width(*written, hir_process_scope_);
-        if (!domain || !width || *width == 0U || *width >= 64U) {
-            continue;
-        }
-        if (*domain == frontend::ValueDomain::Bit2 || *domain == frontend::ValueDomain::Boolean) {
-            return std::pair { *domain, *width };
-        }
-        return std::nullopt;
     }
     return std::nullopt;
 }
