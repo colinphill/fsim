@@ -488,6 +488,15 @@ struct SpecializedHirIntegralEvaluation {
     std::vector<SpecializedHirConstantEffect> effects;
 };
 
+/// A subtype check a folded VHDL call still owes at run time (IEEE
+/// 1076-2008 4.2.2.2, 14.6): its scalar actual, read where the folded
+/// expression is evaluated, belongs to the formal's range low..high.
+struct SpecializedHirDeferredActualCheck {
+    ExpressionId actual;
+    std::int64_t low { };
+    std::int64_t high { };
+};
+
 using SpecializedHirIntegralBinding =
     std::function<std::optional<ExpressionId>(DeclarationId)>;
 
@@ -654,6 +663,17 @@ public:
     evaluate_integral_expression(
         ExpressionId expression,
         const SpecializedHirIntegralBinding& binding) const;
+
+    /// As evaluate_integral_expression, where a VHDL call of the expression
+    /// whose value does not depend on a scalar actual read at run time
+    /// still folds: the actual's formal subtype check that the call would
+    /// make is returned in `checks`, for the caller to make where it
+    /// evaluates the expression (Q-R36-1). Only a call the expression
+    /// evaluates whenever it is evaluated (not under a short-circuit or
+    /// conditional operand), and only its own actuals, defer a check.
+    [[nodiscard]] std::optional<std::int64_t>
+    evaluate_integral_expression_deferring_checks(ExpressionId expression,
+        std::vector<SpecializedHirDeferredActualCheck>& checks) const;
 
     /// Evaluate a bound of a VHDL range as a position in its type (IEEE
     /// 1076-2019 5.2.1) where the integral evaluation gives something else:

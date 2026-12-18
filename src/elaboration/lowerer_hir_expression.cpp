@@ -20827,9 +20827,49 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             }
             // A class parameter of the running specialization (IEEE
             // 1800-2017 8.25) has the class unit's value.
-            return hir_class_unit_parameter_expression(expression_id)
-                ? hir_constant_integer(expression_id)
-                : fold_unit.evaluate_integral_expression(expression_id);
+            if (hir_class_unit_parameter_expression(expression_id)) {
+                return hir_constant_integer(expression_id);
+            }
+            if (const auto folded
+                = fold_unit.evaluate_integral_expression(expression_id)) {
+                return folded;
+            }
+            // A VHDL call whose value does not depend on its scalar actual
+            // folds with only the subtype check the call makes of that
+            // actual (IEEE 1076-2008 4.2.2.2, 14.6; Q-R36-1: `fc(n)`,
+            // fc(x : NATURAL) return 3, ran the call for its check).
+            if (expression->vhdl == nullptr || !width || *width == 0U) {
+                return std::nullopt;
+            }
+            std::vector<semantic::SpecializedHirDeferredActualCheck> checks;
+            const auto deferred
+                = fold_unit.evaluate_integral_expression_deferring_checks(
+                    expression_id, checks);
+            if (!deferred || checks.empty()) {
+                return std::nullopt;
+            }
+            for (const auto& check : checks) {
+                std::unordered_set<std::uint32_t> visiting;
+                if (hir_expression_domain(check.actual, hir_process_scope_)
+                        != frontend::ValueDomain::Integer
+                    || !can_lower_hir_expression(
+                        check.actual, hir_process_scope_, visiting)) {
+                    return std::nullopt;
+                }
+            }
+            const auto mark = process_.operations.size();
+            for (const auto& check : checks) {
+                const auto actual = lower_hir_expression(check.actual,
+                    hir_expression_width(check.actual, hir_process_scope_)
+                        .value_or(32U));
+                if (!actual) {
+                    process_.operations.resize(mark);
+                    return std::nullopt;
+                }
+                process_.operations.emplace_back(
+                    IntegerCheck { *actual, check.low, check.high });
+            }
+            return deferred;
         }();
         if (value && width && *width != 0U) {
             const auto domain = hir_expression_domain(

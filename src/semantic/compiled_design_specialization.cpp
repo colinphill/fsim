@@ -13717,6 +13717,120 @@ private:
         return low(own) >= low(formal) && high(own) <= high(formal);
     }
 
+    // Whether evaluating `from` always evaluates `target` (a descendant):
+    // the path holds only calls, unary operations and predefined binary
+    // operations other than the short-circuit ones (IEEE 1076-2008 9.2.2:
+    // AND, OR, NAND, NOR of BIT or BOOLEAN evaluate their right operand
+    // only as needed; this evaluator evaluates both).
+    [[nodiscard]] bool vhdl_unconditionally_evaluated(const ExpressionId from,
+        const ExpressionId target, const std::size_t depth = 0U) const
+    {
+        if (from == target) {
+            return true;
+        }
+        const auto view = unit_.find_expression(from);
+        if (depth > 64U || !view || view->vhdl == nullptr) {
+            return false;
+        }
+        const auto& expression = *view->vhdl;
+        using K = vhdl::ExpressionKind;
+        if (expression.kind == K::binary) {
+            const auto applied = vhdl::applied_operator(expression);
+            using P = vhdl::PredefinedOperation;
+            if (applied.application != vhdl::OperatorApplication::predefined
+                || applied.operation == P::logical_and
+                || applied.operation == P::logical_or
+                || applied.operation == P::logical_nand
+                || applied.operation == P::logical_nor) {
+                return false;
+            }
+        } else if (expression.kind != K::unary && expression.kind != K::call) {
+            return false;
+        }
+        return std::ranges::any_of(expression.operands,
+            [&](const ExpressionId operand) {
+                return vhdl_unconditionally_evaluated(operand, target, depth + 1U);
+            });
+    }
+
+    // Defers the formal subtype check of a scalar `actual` with no value
+    // here (Q-R36-1): only for a call of the expression being folded (not
+    // one inside a called body, nor one reached through a name's
+    // initializer), evaluated whenever that expression is, and only when
+    // the caller asked for deferred checks.
+    [[nodiscard]] bool defer_vhdl_actual_check(const ExpressionId actual,
+        const VhdlFrameScalarRange& formal)
+    {
+        // The actual is read again where the check is made: only one made
+        // of names, literals and predefined operations, which has no effect.
+        const auto effect_free = [&](const auto& self, const ExpressionId id,
+                                     const std::size_t depth) -> bool {
+            const auto view = unit_.find_expression(id);
+            if (depth > 32U || !view || view->vhdl == nullptr) {
+                return false;
+            }
+            const auto& expression = *view->vhdl;
+            using K = vhdl::ExpressionKind;
+            switch (expression.kind) {
+            case K::name: {
+                // An object's name; a function's name is a call (9.3.4).
+                if (!expression.operands.empty() || !expression.referenced_name
+                    || !expression.referenced_name->selected) {
+                    return false;
+                }
+                const auto declaration = unit_.find_declaration(
+                    *expression.referenced_name->selected);
+                return declaration && declaration->vhdl != nullptr
+                    && !declaration->vhdl->callable;
+            }
+            case K::integer_literal:
+                return true;
+            case K::unary:
+            case K::binary:
+                return vhdl::applied_operator(expression).application
+                        == vhdl::OperatorApplication::predefined
+                    && std::ranges::all_of(expression.operands,
+                        [&](const ExpressionId operand) {
+                            return self(self, operand, depth + 1U);
+                        });
+            default:
+                return false;
+            }
+        };
+        if (deferred_checks_ == nullptr || !deferred_root_
+            || call_frames_.size() != 1U
+            || !effect_free(effect_free, actual, 0U)
+            || !vhdl_unconditionally_evaluated(*deferred_root_, actual)) {
+            return false;
+        }
+        const auto low = formal.descending ? formal.right : formal.left;
+        const auto high = formal.descending ? formal.left : formal.right;
+        if (low > high) {
+            return false;
+        }
+        deferred_checks_->push_back({ actual, low, high });
+        return true;
+    }
+
+public:
+    // The value of `expression` with the actual checks it defers (see
+    // SpecializedHirUnit::evaluate_integral_expression_deferring_checks).
+    [[nodiscard]] std::optional<std::int64_t> evaluate_deferring_checks(
+        const ExpressionId expression,
+        std::vector<SpecializedHirDeferredActualCheck>& checks)
+    {
+        deferred_checks_ = &checks;
+        deferred_root_ = expression;
+        auto value = runtime_integral(evaluate(expression), expression);
+        deferred_checks_ = nullptr;
+        deferred_root_.reset();
+        if (!value) {
+            checks.clear();
+        }
+        return value;
+    }
+
+private:
     [[nodiscard]] std::optional<std::int64_t> execute_vhdl_integral_callable(
         const vhdl::Declaration& declaration, CallFrame frame)
     {
@@ -13804,8 +13918,11 @@ private:
                         && actual && vhdl_reads_dynamic_object(*actual, 0U)) {
                         const auto range
                             = vhdl_frame_scalar_range(formal, *view->vhdl, false);
-                        if (!range
-                            || (*range && !vhdl_actual_within_scalar_range(*actual, **range))) {
+                        if ((!range
+                                || (*range
+                                    && !vhdl_actual_within_scalar_range(*actual, **range)))
+                            && !(range && *range
+                                && defer_vhdl_actual_check(*actual, **range))) {
                             return refuse();
                         }
                     }
@@ -17629,6 +17746,10 @@ private:
     const SpecializedHirIntegralBinding* binding_ { };
     std::shared_ptr<detail::VhdlInitializerMemoContext>
         initializer_memo_context_;
+    // Where evaluate_deferring_checks collects the actual checks it defers,
+    // and the expression it folds; null and empty otherwise.
+    std::vector<SpecializedHirDeferredActualCheck>* deferred_checks_ { };
+    std::optional<ExpressionId> deferred_root_;
     bool profile_vhdl_initializers_ { };
     std::uint64_t vhdl_initializer_profile_id_ { };
     std::map<DeclarationId, VhdlInitializerProfile>
@@ -21925,6 +22046,24 @@ SpecializedHirUnit::evaluate_integral_expression(
     };
     return evaluator.runtime_integral(
         evaluator.evaluate(expression), expression);
+}
+
+std::optional<std::int64_t>
+SpecializedHirUnit::evaluate_integral_expression_deferring_checks(
+    const ExpressionId expression,
+    std::vector<SpecializedHirDeferredActualCheck>& checks) const
+{
+    checks.clear();
+    if (language() != Language::vhdl) {
+        return std::nullopt;
+    }
+    // Not memoized with integral_values: a value that owes checks is not
+    // the expression's static value.
+    HirIntegralEvaluator evaluator {
+        *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
+        nullptr, initializer_memo_context_
+    };
+    return evaluator.evaluate_deferring_checks(expression, checks);
 }
 
 std::optional<std::int64_t> SpecializedHirUnit::evaluate_vhdl_position(
