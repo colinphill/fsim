@@ -25970,7 +25970,9 @@ private:
             // Exits flush local registers (failure_block_), so VHDL bodies,
             // which deoptimize from the register file, may use them too
             // (FSIM_STATIC_KERNEL_VHDL_LOCALS=1). Off by default: with the
-            // unoptimized backend they cost compile time and gain nothing.
+            // unoptimized backend they cost compile time and gain nothing
+            // (KF-1218-36: with the optimizing backend, a Logic9 design with
+            // run-time projected slices computes wrong values, vhdl_logic9).
             static const bool vhdl_locals = [] {
                 const char* text = std::getenv("FSIM_STATIC_KERNEL_VHDL_LOCALS");
                 return text != nullptr && std::string_view { text } == "1";
@@ -26092,20 +26094,23 @@ private:
             // times, never read): 27130 -> 10360 bytes, its two-state code
             // 6483 -> 2255; rs mixed P1+b0 -O3 50.7 -> 48.1 G instructions,
             // 3.84 -> 3.26 s, compile time not higher (R7 S7, 12-09).
-            // Cold templates compiled while simulating only need registers
-            // promoted for the fast instruction selector. Ahead of time they
-            // also get their control flow simplified: the unoptimized backend
-            // spills live values at every block boundary, and simplifycfg
-            // merges straight-line blocks (original_codec simulate -0.14 s
-            // for +0.2 s of elaborate).
+            // Cold templates get their registers promoted for the fast
+            // instruction selector and their control flow simplified: the
+            // unoptimized backend spills live values at every block boundary
+            // (one block per KIR instruction), and simplifycfg merges
+            // straight-line blocks (original_codec simulate -0.14 s for
+            // +0.2 s of elaborate). Compiled while simulating too (closure
+            // audit item 2): a small function's loop called 10^6 times ran
+            // 18% fewer instructions (x.vhd 2.67 -> 2.20 G, small_hot 4.67 ->
+            // 3.83 G), UVVM cr_fc's and the scoreboard's first runs, which
+            // compile their kernels then, unchanged.
             const char* custom = std::getenv(tier == 2U
                     && std::getenv("FSIM_STATIC_KERNEL_HOT_PIPELINE") != nullptr
                 ? "FSIM_STATIC_KERNEL_HOT_PIPELINE" : "FSIM_STATIC_KERNEL_PIPELINE");
             if (auto error = builder.parsePassPipeline(pipeline,
                     custom != nullptr  ? custom
                         : tier != 0U   ? "function(sroa,early-cse,dse,simplifycfg)"
-                        : ahead_of_time_ ? "function(sroa,simplifycfg)"
-                                         : "function(sroa)")) {
+                                       : "function(sroa,simplifycfg)")) {
                 throw std::runtime_error(error_text(std::move(error)));
             }
             pipeline.run(*module, module_analyses);
