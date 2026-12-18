@@ -720,7 +720,24 @@ bool ObjectCache::open_connection(const bool create, std::error_code& error) con
         connection.checked = true;
         return true;
     }
-    const bool other_format = marker && marker->starts_with(kMarkerPrefix);
+    // A marker of this cache whose bytes are damaged (a power failure while
+    // the cache was first made can leave it empty): the directory is this
+    // cache's when nothing else is in it but entries and temporary files,
+    // and it is rebuilt like a cache of another format (audit r45 C1: every
+    // run missed, silently).
+    const auto only_cache_files = [&] {
+        std::error_code listing;
+        for (const auto& entry : support::native_fs::directory_iterator(root, listing)) {
+            const auto name = entry.path().filename().string();
+            if (name != kMarkerName && !valid_cache_key(name)
+                && !(name.starts_with(".") && name.ends_with(kTemporarySuffix))) {
+                return false;
+            }
+        }
+        return !listing;
+    };
+    const bool other_format = marker
+        && (marker->starts_with(kMarkerPrefix) || only_cache_files());
     if (!other_format) {
         // A directory holding anything but this cache's files is not one.
         // (A marker another creator is still writing is its temporary file.)
@@ -999,6 +1016,15 @@ bool ObjectCache::prune(
         result.remaining_bytes -= entry.size;
     }
     return true;
+}
+
+void remove_legacy_object_cache(const std::filesystem::path& database) noexcept {
+    for (const std::string_view suffix : {"", "-journal", "-wal", "-shm"}) {
+        std::error_code ignored;
+        auto path = database;
+        path += std::string{suffix};
+        support::native_fs::remove(path, ignored);
+    }
 }
 
 bool valid_cache_key(const std::string_view key) noexcept {

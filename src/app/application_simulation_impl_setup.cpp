@@ -7,7 +7,6 @@
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "../runtime/simir_static_kernel.hpp"
 #include "../runtime/simir_static_kernel_native.hpp"
-#include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/semantic/sva_plan.hpp"
 #if defined(FSIM_HAS_LLVM)
@@ -287,8 +286,7 @@ void prune_static_kernel_cache(const BuiltProject& built)
     const compiler::ObjectCache cache {
         built.cache_path / "static-kernel.objects" };
     // The SQLite file an earlier fsim kept the cache in is never read again.
-    std::error_code removed;
-    support::native_fs::remove(built.cache_path / "static-kernel.sqlite3", removed);
+    compiler::remove_legacy_object_cache(built.cache_path / "static-kernel.sqlite3");
     compiler::ObjectCachePruneOptions options;
     options.maximum_bytes = static_kernel_cache_budget_bytes;
     compiler::ObjectCachePruneResult result;

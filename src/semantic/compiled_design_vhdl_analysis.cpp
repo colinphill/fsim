@@ -806,7 +806,15 @@ public:
                 return std::nullopt;
             }
             const auto* const view_range = first_index_range(*viewed->view, 0U);
-            if (view_range == nullptr || !integer_indexed(*viewed->view, 0U)) {
+            // An enumeration index type (`array (color range <>)`): the
+            // index arithmetic is on positions (audit r45 A4: a view with
+            // bounds known only when elaborated read element I of the object).
+            const auto* const enumeration_mark = view_range != nullptr
+                    && !integer_indexed(*viewed->view, 0U)
+                ? enumeration_index_mark(*viewed->view, 0U)
+                : nullptr;
+            if (view_range == nullptr
+                || (enumeration_mark == nullptr && !integer_indexed(*viewed->view, 0U))) {
                 return std::nullopt;
             }
             const auto make = [&](const vhdl::ExpressionKind kind, std::string text,
@@ -1046,6 +1054,26 @@ public:
                     { copy(object(), use, true, depth + 1) });
             };
             nodes.literal_value = literal_value;
+            if (enumeration_mark != nullptr) {
+                const auto type_mark = [&] {
+                    vhdl::Expression named;
+                    named.kind = vhdl::ExpressionKind::name;
+                    named.text = std::string { enumeration_mark->text() };
+                    named.source = node.source;
+                    named.referenced_name = *enumeration_mark;
+                    return store(fresh(std::move(named), use));
+                };
+                nodes.position = [&, type_mark](const ExpressionId operand) {
+                    return make(vhdl::ExpressionKind::call, "'pos", { type_mark(), operand });
+                };
+                nodes.value = [&, type_mark](const ExpressionId operand) {
+                    return make(vhdl::ExpressionKind::call, "'val", { type_mark(), operand });
+                };
+                // Bounds are read as written or through 'LEFT, never as
+                // folded numbers.
+                view_of.left.reset();
+                object_range.left.reset();
+            }
             // A slice of the view keeps its elements' order: its direction
             // in the part is the written one when the view and the part
             // have the same direction, else the other.
@@ -5919,10 +5947,74 @@ private:
         const auto& dimension = type->array_dimensions.front();
         using Standard = support::StandardDeclaration;
         const auto index = dimension.index_subtype.standard;
-        return index == Standard::integer || index == Standard::natural
+        if (index == Standard::integer || index == Standard::natural
             || index == Standard::positive
             || (dimension.constraint
-                && (dimension.constraint->left || dimension.constraint->right));
+                && (dimension.constraint->left || dimension.constraint->right))) {
+            return true;
+        }
+        // Any integer type or subtype as the index subtype (`type idx is
+        // range 0 to 63`, `subtype small is integer range 0 to 63`; audit
+        // r45 A4: such a view was not remapped, its element I read as the
+        // object's element I). An enumeration index is not remapped here.
+        if (dimension.implied_index_subtype) {
+            return false;
+        }
+        vhdl::SubtypeIndication index_mark;
+        index_mark.written_type_mark = dimension.index_subtype;
+        try {
+            return Types { design_ }.class_of(vhdl_base_type_of(design_, index_mark))
+                == TypeClass::integer;
+        } catch (const std::logic_error&) {
+            return false;
+        }
+    }
+
+    /// The index subtype mark of the first index of an array subtype
+    /// whose index type is an enumeration type (5.2.2.1, 5.3.2.1); null
+    /// otherwise.
+    [[nodiscard]] const vhdl::Name* enumeration_index_mark(
+        const vhdl::SubtypeIndication& subtype, const unsigned depth) const
+    {
+        const auto& mark = subtype.written_type_mark;
+        if (depth > 64U || !mark || !mark->analyzed || !mark->selected
+            || mark->selected_parts != 0U) {
+            return nullptr;
+        }
+        const auto* const declaration = design_.vhdl_hir.find_declaration(*mark->selected);
+        if (declaration == nullptr) {
+            return nullptr;
+        }
+        if (declaration->form == vhdl::DeclarationForm::subtype && declaration->subtype) {
+            return enumeration_index_mark(*declaration->subtype, depth + 1U);
+        }
+        const auto* const type = declaration->declared_type
+            ? design_.vhdl_hir.find_type(*declaration->declared_type)
+            : nullptr;
+        if (type == nullptr) {
+            return nullptr;
+        }
+        if (type->form == vhdl::TypeForm::subtype) {
+            return enumeration_index_mark(type->base, depth + 1U);
+        }
+        if (type->form != vhdl::TypeForm::array || type->array_dimensions.empty()
+            || type->array_dimensions.front().implied_index_subtype) {
+            return nullptr;
+        }
+        const auto& index = type->array_dimensions.front().index_subtype;
+        if (!index.analyzed || !index.selected || index.selected_parts != 0U) {
+            return nullptr;
+        }
+        vhdl::SubtypeIndication index_mark;
+        index_mark.written_type_mark = index;
+        try {
+            return Types { design_ }.class_of(vhdl_base_type_of(design_, index_mark))
+                    == TypeClass::enumeration
+                ? &index
+                : nullptr;
+        } catch (const std::logic_error&) {
+            return nullptr;
+        }
     }
 
     /// One index range of a view or of the part it views: its left bound
@@ -5961,6 +6053,10 @@ private:
         std::function<ExpressionId(const char*)> view_attribute;
         std::function<ExpressionId(const char*)> object_attribute;
         std::function<std::optional<std::int64_t>(ExpressionId)> literal_value;
+        /// An enumeration index (5.2.2.1): T'POS of an index or bound and
+        /// T'VAL of the result, T the view's index type; else none.
+        std::function<ExpressionId(ExpressionId)> position;
+        std::function<ExpressionId(ExpressionId)> value;
     };
 
     /// IEEE 1076-2019 6.6.2, 6.5.7.1, 8.4: the index of the element of a
@@ -5979,29 +6075,38 @@ private:
     [[nodiscard]] static std::optional<ExpressionId> view_index(const ExpressionId index,
         const ViewIndexRange& view, const ViewIndexRange& part, const ViewIndexNodes& nodes)
     {
-        if (const auto value = nodes.literal_value(index);
-            value && view.left && part.left && view.descending && part.descending) {
+        if (const auto value = nodes.literal_value(index); value && !nodes.position
+            && view.left && part.left && view.descending && part.descending) {
             const auto distance = *value - *view.left;
             return nodes.literal(
                 *view.descending == *part.descending ? *part.left + distance : *part.left - distance);
         }
+        // An enumeration index is computed on positions (16.2.2 'POS,
+        // 'VAL): a folded bound is known only as a value of the index type.
+        const auto position = [&](const ExpressionId id) {
+            return nodes.position ? nodes.position(id) : id;
+        };
+        const auto value = [&](const ExpressionId id) {
+            return nodes.value ? nodes.value(id) : id;
+        };
         const auto view_left = [&] {
-            return view.left ? nodes.literal(*view.left)
-                : view.left_expression ? nodes.copy(*view.left_expression)
-                                       : nodes.view_attribute("'left");
+            return view.left && !nodes.position ? nodes.literal(*view.left)
+                : view.left_expression ? position(nodes.copy(*view.left_expression))
+                                       : position(nodes.view_attribute("'left"));
         };
         const auto part_left = [&] {
-            return part.left ? nodes.literal(*part.left)
-                : part.left_expression ? nodes.copy(*part.left_expression)
-                                       : nodes.object_attribute("'left");
+            return part.left && !nodes.position ? nodes.literal(*part.left)
+                : part.left_expression ? position(nodes.copy(*part.left_expression))
+                                       : position(nodes.object_attribute("'left"));
         };
         using Op = support::VhdlOperator;
-        const auto shifted = [&](const Op operation, const ExpressionId position) {
-            return nodes.binary(operation, part_left(), nodes.binary(Op::minus, position, view_left()));
+        const auto shifted = [&](const Op operation, const ExpressionId index_id) {
+            return nodes.binary(operation, part_left(),
+                nodes.binary(Op::minus, position(index_id), view_left()));
         };
         if (view.descending && part.descending) {
-            return shifted(*view.descending == *part.descending ? Op::plus : Op::minus,
-                nodes.own(index));
+            return value(shifted(*view.descending == *part.descending ? Op::plus : Op::minus,
+                nodes.own(index)));
         }
         // Whether both ascend or both descend: a static direction is
         // folded (`alias a : string(1 to v'length) is v` reads only
@@ -6016,8 +6121,8 @@ private:
             ? direction(part.descending, nodes.view_attribute("'ascending"))
             : nodes.binary(Op::eq, nodes.object_attribute("'ascending"),
                   nodes.view_attribute("'ascending"));
-        return nodes.conditional(
-            same, shifted(Op::plus, nodes.own(index)), shifted(Op::minus, nodes.copy(index)));
+        return value(nodes.conditional(
+            same, shifted(Op::plus, nodes.own(index)), shifted(Op::minus, nodes.copy(index))));
     }
 
     /// Whether `subtype` is index constrained: by its own constraint or by

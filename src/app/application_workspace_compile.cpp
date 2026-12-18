@@ -890,6 +890,10 @@ namespace {
                 if (!files.contains(file)) {
                     continue;
                 }
+                if (input.severity == elaboration::DiagnosticSeverity::warning) {
+                    diagnostics.warning(input.code, input.message, span(input.span), input.origin);
+                    continue;
+                }
                 diagnostics.error(input.code, input.message, span(input.span), input.origin);
                 clean = false;
             }

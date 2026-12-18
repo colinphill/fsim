@@ -3121,6 +3121,20 @@ private:
         std::string message,
         frontend::SourceSpan source,
         std::source_location where = std::source_location::current());
+    // A warning (the design is accepted); dropped without a message list.
+    void report_warning(
+        std::string code, std::string message, frontend::SourceSpan source)
+    {
+        if (messages_ != nullptr) {
+            messages_->push_back(frontend::Diagnostic {
+                frontend::DiagnosticSeverity::Warning,
+                std::move(code),
+                std::move(message),
+                std::move(source),
+                { },
+            });
+        }
+    }
     // FSIM-ELAB-HIR-001 for a statement or process the lowering failed
     // (`message` + the lowerer's rejection `detail`), except when it has no
     // rejection detail and the lowering already reported its error (every

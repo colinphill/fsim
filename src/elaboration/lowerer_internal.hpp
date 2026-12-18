@@ -8791,6 +8791,11 @@ private:
         RegisterId source,
         std::size_t width,
         bool sign_extend);
+    // The position of a discrete scalar value (16.2.2 'POS) as a 32-bit
+    // INTEGER register: an integer value sign-extended, an enumeration
+    // value (held as its unsigned position) zero-extended; none for another
+    // domain.
+    [[nodiscard]] std::optional<RegisterId> discrete_position_register(RegisterId value);
     [[nodiscard]] RegisterId convert_to_two_state(RegisterId source);
     // The `width` bits of `whole` at `offset` as a value of `domain`: a
     // 2-state member of 4-state storage (a packed structure with any 4-state

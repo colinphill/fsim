@@ -37187,7 +37187,14 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
             const auto issues = validate_vhdl_hir_types(
                 *specialized, *entity, architecture,
                 &vhdl_lowering_index_);
+            types_clean = true;
             for (const auto& issue : issues) {
+                if (issue.warning) {
+                    report_warning(issue.code, issue.message,
+                        compiled_source_span(*compiled_, issue.source));
+                    continue;
+                }
+                types_clean = false;
                 nondiscrete_generate_range
                     = nondiscrete_generate_range
                     || issue.code == "FSIM-ELAB-VHLOOP-001";
@@ -37197,7 +37204,6 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     compiled_source_span(*compiled_, issue.source),
                     issue.origin);
             }
-            types_clean = issues.empty();
         }
         const auto access_type_declarations_valid
             = validate_compiled_vhdl_access_type_declarations(
@@ -38232,14 +38238,21 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 *child_interface_specialization,
                 *target_entity,
                 *child->vhdl, &vhdl_lowering_index_);
+            bool child_clean = true;
             for (const auto& issue : issues) {
+                if (issue.warning) {
+                    report_warning(issue.code, issue.message,
+                        compiled_source_span(*compiled_, issue.source));
+                    continue;
+                }
+                child_clean = false;
                 report(
                     issue.code,
                     issue.message,
                     compiled_source_span(*compiled_, issue.source),
                     issue.origin);
             }
-            if (issues.empty()) {
+            if (child_clean) {
                 record_clean_vhdl_validation(child->identity->id,
                     target_entity, child_actuals, false);
             }

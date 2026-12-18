@@ -24592,6 +24592,114 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     return true;
                 }
             }
+            // `for k in a'range` of an alias viewing its object with an
+            // index range only its elaboration gives (`iarr(vn to vn + 3)`,
+            // 6.6.2, 14.4.2.6): from the bounds the alias's elaboration
+            // captured, in the view's written direction (16.2.3: A'RANGE is
+            // A'LEFT to/downto A'RIGHT, 'REVERSE_RANGE the other way round;
+            // audit r45 A3: FSIM-ELAB-071).
+            if (vhdl_loop_declaration && statement->vhdl->loop_initial
+                && !statement->vhdl->loop_limit) {
+                const auto attribute = specialized_hir_unit_->find_expression(
+                    *statement->vhdl->loop_initial);
+                const auto prefix = attribute && attribute->vhdl != nullptr
+                        && attribute->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                        && hir_vhdl_range_attribute(*attribute->vhdl, true)
+                        && attribute->vhdl->operands.size() == 1U
+                    ? specialized_hir_unit_->find_expression(attribute->vhdl->operands.front())
+                    : std::nullopt;
+                const auto* const view = prefix && prefix->vhdl != nullptr
+                        && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
+                        && prefix->vhdl->referenced_name
+                        && prefix->vhdl->referenced_name->selected
+                        && prefix->vhdl->referenced_name->selected_parts == 0U
+                    ? hir_vhdl_alias_view_constraint(*prefix->vhdl->referenced_name->selected)
+                    : nullptr;
+                const auto* const captured = view != nullptr && !view->direction_from_bounds
+                    ? hir_vhdl_captured_scalar_range(view->source)
+                    : nullptr;
+                const auto parameter = hir_local_registers_.find(
+                    vhdl_loop_declaration->value());
+                if (captured != nullptr && parameter != hir_local_registers_.end()
+                    && register_domain(parameter->second) == frontend::ValueDomain::Integer) {
+                    const bool reverse = hir_vhdl_reverse_range_attribute(*attribute->vhdl);
+                    const bool descending = view->descending != reverse;
+                    const auto parameter_register = parameter->second;
+                    const auto width = register_width(parameter_register);
+                    const auto wide = [&](const RegisterId value, const std::size_t to) {
+                        return register_width(value) == to ? value
+                                                           : resize_register(value, to, true);
+                    };
+                    const auto first = wide(reverse ? captured->right : captured->left, 64U);
+                    const auto last = wide(reverse ? captured->left : captured->right, 64U);
+                    // The number of values: max(0, |last - first| + 1) in the
+                    // walk's direction.
+                    const auto span_register = allocate_register(64U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary { BinaryOperator::subtract_signed,
+                        span_register, descending ? first : last, descending ? last : first });
+                    const auto zero = load_integer(0, 64U, frontend::ValueDomain::Integer);
+                    const auto one = load_integer(1, 64U, frontend::ValueDomain::Integer);
+                    const auto remaining = allocate_register(64U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::add_signed, remaining, span_register, one });
+                    process_.operations.emplace_back(
+                        CopyRegister { parameter_register, wide(first, width) });
+                    const auto step = load_integer(descending ? -1 : 1, width,
+                        frontend::ValueDomain::Integer);
+                    const auto loop_start = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    const auto active = allocate_register(1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::greater_signed, active, remaining, zero });
+                    const auto loop_branch = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        active, 0U, 0U, UnknownBranchPolicy::when_false });
+                    const auto body = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    LoopControlContext loop;
+                    loop.label = label;
+                    loop.statement = statement_id;
+                    loop_controls_.push_back(std::move(loop));
+                    if (!lower_hir_statements(statements)) {
+                        loop_controls_.pop_back();
+                        restore_scope();
+                        return false;
+                    }
+                    auto control = std::move(loop_controls_.back());
+                    loop_controls_.pop_back();
+                    const auto advance = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    patch_hir_jumps(control.continue_jumps, advance);
+                    const auto left = allocate_register(64U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::subtract_signed, left, remaining, one });
+                    process_.operations.emplace_back(CopyRegister { remaining, left });
+                    const auto more = allocate_register(1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::greater_signed, more, remaining, zero });
+                    const auto more_branch = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    process_.operations.emplace_back(Branch {
+                        more, 0U, 0U, UnknownBranchPolicy::when_false });
+                    const auto store_next = static_cast<InstructionIndex>(
+                        process_.operations.size());
+                    emit_loop_pass_point(true);
+                    const auto next = allocate_register(width, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::add_signed, next, parameter_register, step });
+                    process_.operations.emplace_back(CopyRegister { parameter_register, next });
+                    process_.operations.emplace_back(Jump { loop_start });
+                    const auto end = static_cast<InstructionIndex>(process_.operations.size());
+                    process_.operations[loop_branch] = Branch {
+                        active, body, end, UnknownBranchPolicy::when_false };
+                    process_.operations[more_branch] = Branch {
+                        more, store_next, end, UnknownBranchPolicy::when_false };
+                    patch_hir_jumps(control.break_jumps, end);
+                    restore_scope();
+                    return true;
+                }
+            }
             if (vhdl_loop_declaration
                 && (!vhdl_first_static || !vhdl_last_static)) {
                 report(

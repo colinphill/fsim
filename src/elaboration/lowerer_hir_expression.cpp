@@ -3446,14 +3446,9 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_alias_view_attr
             if (!bound_expression || !hir_vhdl_activation_invariant(*bound_expression)) {
                 return std::nullopt;
             }
-            auto lowered = lower_hir_expression(*bound_expression, 32U);
-            if (lowered && register_domain(*lowered) != frontend::ValueDomain::Integer) {
-                return std::nullopt;
-            }
-            if (lowered && register_width(*lowered) != 32U) {
-                lowered = resize_register(*lowered, 32U, true);
-            }
-            return lowered;
+            // An enumeration bound as its position.
+            const auto lowered = lower_hir_expression(*bound_expression, 32U);
+            return lowered ? discrete_position_register(*lowered) : std::nullopt;
         };
         left = bound(folded_left, constraint->left_expression);
         right = bound(folded_right, constraint->right_expression);
@@ -3470,6 +3465,31 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_alias_view_attr
             register_width(value) == width ? value : resize_register(value, width, true) });
         return std::optional { std::optional { destination } };
     };
+    // A bound of an enumeration index (LEFT, RIGHT, LOW, HIGH) is a value
+    // of the index type: the position back in its own width and domain.
+    const auto value_domain = hir_expression_domain(expression_id, hir_process_scope_);
+    const auto value_width = hir_expression_width(expression_id, hir_process_scope_);
+    const bool enumeration_bound = value_domain
+        && *value_domain != frontend::ValueDomain::Integer && value_width && *value_width != 0U
+        && *value_width < 32U && !hir_attribute_is(source, Attribute::length);
+    if (enumeration_bound) {
+        const auto bound_value = [&](const RegisterId position) {
+            const auto destination = allocate_register(*value_width, *value_domain);
+            process_.operations.emplace_back(
+                CopyRegister { destination, resize_register(position, *value_width, false) });
+            return std::optional { std::optional { destination } };
+        };
+        if (hir_attribute_is(source, Attribute::left)) {
+            return bound_value(*left);
+        }
+        if (hir_attribute_is(source, Attribute::right)) {
+            return bound_value(*right);
+        }
+        if (hir_attribute_is(source, Attribute::low)) {
+            return bound_value(descending ? *right : *left);
+        }
+        return bound_value(descending ? *left : *right);
+    }
     if (hir_attribute_is(source, Attribute::left)) {
         return result(*left);
     }
@@ -31864,10 +31884,18 @@ report(
             source.operands[0], hir_process_scope_);
         const auto rhs_boolean_domain = hir_expression_domain(
             source.operands[1], hir_process_scope_);
+        // AND, OR, NAND and NOR of BOOLEAN are short-circuit operations
+        // (IEEE 1076-2008 9.2.2): the right operand is evaluated only when
+        // the left one does not decide the result (audit r45 B1: NAND and
+        // NOR evaluated it, and a failing check in it stopped the run).
+        const bool vhdl_and_family = source.vhdl(VhdlOperator::and_)
+            || source.vhdl(VhdlOperator::nand);
+        const bool vhdl_negated = source.vhdl(VhdlOperator::nand)
+            || source.vhdl(VhdlOperator::nor);
         const auto vhdl_short_circuit
             = language_ == frontend::Language::Vhdl2008
-            && (source.vhdl(VhdlOperator::and_)
-                || source.vhdl(VhdlOperator::or_))
+            && (vhdl_and_family || source.vhdl(VhdlOperator::or_)
+                || source.vhdl(VhdlOperator::nor))
             && lhs_boolean_domain
             && *lhs_boolean_domain == frontend::ValueDomain::Boolean
             && rhs_boolean_domain
@@ -31886,8 +31914,14 @@ report(
                 *lhs, 0U, 0U, UnknownBranchPolicy::error });
             const auto short_path = static_cast<InstructionIndex>(
                 process_.operations.size());
-            process_.operations.emplace_back(CopyRegister {
-                destination, *lhs });
+            const auto result_of = [&](const RegisterId value) {
+                if (vhdl_negated) {
+                    process_.operations.emplace_back(UnaryNot { destination, value });
+                } else {
+                    process_.operations.emplace_back(CopyRegister { destination, value });
+                }
+            };
+            result_of(*lhs);
             const auto finish = static_cast<InstructionIndex>(
                 process_.operations.size());
             process_.operations.emplace_back(Jump { 0U });
@@ -31898,14 +31932,13 @@ report(
             if (!rhs || register_width(*rhs) != 1U) {
                 return std::nullopt;
             }
-            process_.operations.emplace_back(CopyRegister {
-                destination, *rhs });
+            result_of(*rhs);
             const auto end = static_cast<InstructionIndex>(
                 process_.operations.size());
             process_.operations[branch] = Branch {
                 *lhs,
-                source.vhdl(VhdlOperator::and_) ? rhs_path : short_path,
-                source.vhdl(VhdlOperator::and_) ? short_path : rhs_path,
+                vhdl_and_family ? rhs_path : short_path,
+                vhdl_and_family ? short_path : rhs_path,
                 UnknownBranchPolicy::error,
             };
             process_.operations[finish] = Jump { end };

@@ -562,6 +562,8 @@ inline constexpr std::string_view vhdl_foreign_architecture_process_suffix {
 enum class DiagnosticSeverity : std::uint8_t {
     error,
     fatal,
+    // Accepted: reported, the design builds (FSIM-ELAB-VHALIAS-006).
+    warning,
 };
 
 struct Diagnostic {

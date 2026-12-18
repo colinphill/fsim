@@ -22,6 +22,8 @@ struct VhdlHirTypeValidationIssue {
     semantic::SourceSpanId source;
     /// The fsim source line that found it (FSIM_DIAGNOSTIC_ORIGIN).
     std::source_location origin { std::source_location::current() };
+    /// A warning: the design is accepted (FSIM-ELAB-VHALIAS-006).
+    bool warning { };
 };
 
 /// Whether a VHDL expression is locally static (IEEE 1076-2019 9.4.2). The

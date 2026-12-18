@@ -121,4 +121,9 @@ private:
 
 [[nodiscard]] bool valid_cache_key(std::string_view key) noexcept;
 
+/// Removes the SQLite database an earlier fsim kept an object cache in
+/// (`database`) and its journal, WAL and shared-memory files; none is read
+/// again. Missing files are no error.
+void remove_legacy_object_cache(const std::filesystem::path& database) noexcept;
+
 } // namespace fsim::compiler

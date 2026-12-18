@@ -504,6 +504,70 @@ int main() {
     }
     assert(!std::filesystem::exists(older_database / "ab"));
 
+    // A damaged marker (empty after a power failure, a wrong byte) in a
+    // directory of nothing but cache entries is rebuilt, not a cache that
+    // misses for good; with anything else in it the directory stays as it is.
+    for (const std::string_view damaged : {std::string_view{}, std::string_view{"fsim objekt cache 1\n"}}) {
+        const auto damaged_database = root / ("damaged-" + std::to_string(damaged.size()));
+        {
+            const ObjectCache fresh{damaged_database};
+            assert(fresh.store(key, payload, error));
+        }
+        {
+            std::ofstream marker(damaged_database / "fsim-object-cache",
+                std::ios::binary | std::ios::trunc);
+            marker << damaged;
+        }
+        {
+            const ObjectCache reopened{damaged_database};
+            assert(!reopened.load(key, error));
+            assert(reopened.store(key, payload, error));
+            const auto stored = reopened.load(key, error);
+            assert(stored && !error);
+        }
+        {
+            const ObjectCache again{damaged_database};
+            const auto stored = again.load(key, error);
+            assert(stored && !error);
+        }
+    }
+    {
+        const auto mixed_database = root / "damaged-mixed";
+        {
+            const ObjectCache fresh{mixed_database};
+            assert(fresh.store(key, payload, error));
+        }
+        {
+            std::ofstream marker(mixed_database / "fsim-object-cache",
+                std::ios::binary | std::ios::trunc);
+            std::ofstream kept(mixed_database / "kept", std::ios::binary);
+            kept << "kept";
+        }
+        assert(!ObjectCache{mixed_database}.store(key, payload, error));
+        assert(error == std::errc::illegal_byte_sequence);
+        assert(std::filesystem::file_size(mixed_database / "kept") == 4U);
+        assert(std::filesystem::file_size(mixed_database / key) > 0U);
+    }
+
+    // The SQLite database an earlier fsim kept a cache in goes with its
+    // side files; others stay.
+    {
+        const auto legacy = root / "legacy";
+        std::filesystem::create_directories(legacy, error);
+        for (const char* name : {"systemc.sqlite3", "systemc.sqlite3-journal",
+                 "systemc.sqlite3-wal", "systemc.sqlite3-shm", "kept.sqlite3"}) {
+            std::ofstream file(legacy / name, std::ios::binary);
+            file << "x";
+        }
+        fsim::compiler::remove_legacy_object_cache(legacy / "systemc.sqlite3");
+        fsim::compiler::remove_legacy_object_cache(legacy / "absent.sqlite3");
+        assert(!std::filesystem::exists(legacy / "systemc.sqlite3"));
+        assert(!std::filesystem::exists(legacy / "systemc.sqlite3-journal"));
+        assert(!std::filesystem::exists(legacy / "systemc.sqlite3-wal"));
+        assert(!std::filesystem::exists(legacy / "systemc.sqlite3-shm"));
+        assert(std::filesystem::exists(legacy / "kept.sqlite3"));
+    }
+
     // A v268 namespace entry cannot satisfy the current native-object key.
     CacheKeyBuilder legacy_native;
     const auto legacy_native_key = legacy_native

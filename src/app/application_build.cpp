@@ -757,12 +757,19 @@ std::optional<BuiltProject> build_checked_project(
     // 14.4.1), as an architecture's are with its generics.
     {
         const auto issues = elaboration::validate_vhdl_package_instances(*checked);
+        bool failed = false;
         for (const auto& input : issues) {
             const auto source = intern_semantic_span(checked->semantics, input.span);
+            if (input.severity == elaboration::DiagnosticSeverity::warning) {
+                diagnostics.warning(input.code, input.message,
+                    diagnostic_span(checked->semantics, source), input.origin);
+                continue;
+            }
+            failed = true;
             diagnostics.error(input.code, input.message,
                 diagnostic_span(checked->semantics, source), input.origin);
         }
-        if (!issues.empty()) {
+        if (failed) {
             return std::nullopt;
         }
     }

@@ -2314,6 +2314,20 @@ private:
         }
     }
 
+    // A warning: reported, the design accepted.
+    void warn(
+        std::string code,
+        std::string message,
+        const semantic::SourceSpanId source,
+        const std::source_location where = std::source_location::current())
+    {
+        const auto key = code + ":" + std::to_string(source.value());
+        if (reported_.insert(key).second) {
+            issues_.push_back({
+                std::move(code), std::move(message), source, where, true });
+        }
+    }
+
     bool source_is_within(
         const semantic::SourceSpanId inner,
         const semantic::SourceSpanId outer) const
@@ -6013,10 +6027,20 @@ private:
                             globally_ = saved;
                             return local;
                         };
+                        // Owner Q-R45-A5: accepted with a warning (the
+                        // tools' reading) when its initial value is globally
+                        // static and names no dynamically elaborated object.
+                        const auto lenient_constant = [&] {
+                            return lenient_constants_ && stored.initializer
+                                && !names_dynamic_object(*stored.initializer, 0U)
+                                && locally_static_object(stored, expression.scope,
+                                    active_expressions, active_declarations, depth);
+                        };
                         result = (stored.form == Form::constant && !loop_parameter
                                      && !(exclude_dynamic_
                                          && dynamically_elaborated(stored)
-                                         && !locally_static_constant()))
+                                         && !locally_static_constant()
+                                         && !lenient_constant()))
                             || (stored.callable && stored.callable->function
                                 && stored.callable->pure)
                             || stored.form == Form::generic_constant
@@ -8518,6 +8542,48 @@ private:
         return !effective || effective->unconstrained;
     }
 
+    // Whether an expression names an object declared in a subprogram (a
+    // formal, a variable, a constant: 14.6) anywhere in it.
+    [[nodiscard]] bool names_dynamic_object(
+        const semantic::ExpressionId id, const unsigned depth) const
+    {
+        const auto found = specialization_.find_expression(id);
+        if (depth > 64U || !found || found->vhdl == nullptr) {
+            return depth > 64U;
+        }
+        const auto& e = *found->vhdl;
+        if (e.kind == semantic::vhdl::ExpressionKind::name
+            && e.interpretation != semantic::vhdl::Interpretation::type_mark
+            && e.interpretation != semantic::vhdl::Interpretation::enumeration_literal) {
+            const auto declaration_id = e.referenced_name && e.referenced_name->selected
+                ? e.referenced_name->selected
+                : semantic::CompiledDesignResolver { specialization_ }
+                      .resolve_expression_name(id)
+                      .unique();
+            const auto declaration = declaration_id
+                ? specialization_.find_declaration(*declaration_id)
+                : std::nullopt;
+            using Form = semantic::vhdl::DeclarationForm;
+            if (declaration && declaration->vhdl != nullptr
+                && (declaration->vhdl->form == Form::port
+                    || declaration->vhdl->form == Form::variable
+                    || declaration->vhdl->form == Form::signal
+                    || declaration->vhdl->form == Form::constant
+                    || declaration->vhdl->form == Form::file
+                    || declaration->vhdl->form == Form::alias)
+                && dynamically_elaborated(*declaration->vhdl)) {
+                return true;
+            }
+        }
+        return std::ranges::any_of(e.operands,
+                   [&](const semantic::ExpressionId operand) {
+                       return names_dynamic_object(operand, depth + 1U);
+                   })
+            || std::ranges::any_of(e.associations, [&](const auto& association) {
+                   return names_dynamic_object(association.value, depth + 1U);
+               });
+    }
+
     // Whether a declaration is elaborated each time a subprogram is called
     // (14.6 b)): it is declared within a subprogram.
     [[nodiscard]] bool dynamically_elaborated(
@@ -8575,6 +8641,65 @@ private:
                     || found->vhdl->predefined_attribute
                         == semantic::vhdl::PredefinedAttribute::reverse_range);
         };
+        // An index (or slice bound) of a view of a part (`xv(0)` of `alias xv
+        // : iarr(len - 1 downto 0) is w`) analysis rewrote into the part's
+        // index, part'LEFT +/- (i - view'LEFT), a conditional on 'ASCENDING
+        // when a direction is not static (complete_part_alias_names,
+        // view_index). Each node it built has the indexed name's own source;
+        // the name as written is the view's, and only the index written in
+        // it is judged (8.1): the view's bounds were fixed when the alias was
+        // elaborated (14.4.2.6) and the part's name was judged with its own
+        // alias (audit r45 A1, A2: the copied bound `len` made the name not
+        // static).
+        const auto written_index_static = [&](const auto& self, const semantic::ExpressionId id,
+                                              const semantic::SourceSpanId name_source,
+                                              const unsigned depth) -> bool {
+            const auto found = specialization_.find_expression(id);
+            if (depth > 64U || !found || found->vhdl == nullptr
+                || !name_source.valid() || found->vhdl->source != name_source) {
+                return range_attribute(id) || static_expression(id);
+            }
+            const auto& made = *found->vhdl;
+            const auto generated = [&](const semantic::ExpressionId operand, const Kind kind) {
+                const auto node = specialization_.find_expression(operand);
+                return node && node->vhdl != nullptr && node->vhdl->source == name_source
+                    && node->vhdl->kind == kind;
+            };
+            switch (made.kind) {
+            case Kind::conditional:
+                // The condition reads 'ASCENDING of the view and the part.
+                return made.operands.size() == 3U
+                    && self(self, made.operands[1], name_source, depth + 1U)
+                    && self(self, made.operands[2], name_source, depth + 1U);
+            case Kind::binary:
+                if (made.operands.size() != 2U) {
+                    return static_expression(id);
+                }
+                // part'LEFT +/- position: the position (built, a binary).
+                if (generated(made.operands[1], Kind::binary)) {
+                    return self(self, made.operands[1], name_source, depth + 1U);
+                }
+                // The position, index - view'LEFT: the index.
+                return self(self, made.operands[0], name_source, depth + 1U);
+            case Kind::call:
+                // T'POS / T'VAL of an enumeration index's position: its
+                // argument.
+                if (made.operands.size() == 2U
+                    && (made.predefined_attribute == semantic::vhdl::PredefinedAttribute::pos
+                        || made.predefined_attribute
+                            == semantic::vhdl::PredefinedAttribute::val)) {
+                    return self(self, made.operands[1], name_source, depth + 1U);
+                }
+                // 'LEFT of the view or the part.
+                return true;
+            case Kind::integer_literal:
+            case Kind::unary:
+                // A folded index, a negative literal.
+                return true;
+            default:
+                return static_expression(id);
+            }
+        };
         const auto static_name = [&](const auto& self, const semantic::ExpressionId id,
                                      const unsigned depth) -> bool {
             const auto found = specialization_.find_expression(id);
@@ -8594,7 +8719,8 @@ private:
                 }
                 return std::all_of(name.operands.begin() + 1, name.operands.end(),
                     [&](const semantic::ExpressionId operand) {
-                        return range_attribute(operand) || static_expression(operand);
+                        return written_index_static(
+                            written_index_static, operand, name.source, 0U);
                     });
             }
             case Kind::call:
@@ -8605,6 +8731,23 @@ private:
             }
         };
         if (!static_name(static_name, *alias.initializer, 0U)) {
+            // A subprogram's own constant with a globally static initial
+            // value that names no dynamically elaborated object: not static
+            // (9.4.3: it is dynamically elaborated; 9.4.2 b)), accepted with
+            // a warning as other tools accept it (owner Q-R45-A5).
+            lenient_constants_ = true;
+            const bool lenient = static_name(static_name, *alias.initializer, 0U);
+            lenient_constants_ = false;
+            if (lenient) {
+                warn("FSIM-ELAB-VHALIAS-006",
+                    "the name VHDL alias '" + alias.name
+                        + "' aliases is not a static name: an index or bound in it is a "
+                          "constant declared in a subprogram, which is elaborated with "
+                          "each call (IEEE 1076-2008 6.6.2, 8.1, 9.4.3, 14.6); accepted, "
+                          "the element named when the alias is elaborated",
+                    alias.source);
+                return;
+            }
             report("FSIM-ELAB-VHALIAS-005",
                 "the name VHDL alias '" + alias.name
                     + "' aliases is not a static name: an index or bound in it is not a "
@@ -15233,6 +15376,8 @@ private:
     // object (a formal, a subprogram's own constant, 9.4.3, 14.6) is not
     // globally static (validate_alias_static_name).
     mutable bool exclude_dynamic_ { };
+    // validate_alias_static_name's second judgment (owner Q-R45-A5).
+    mutable bool lenient_constants_ { };
     // Set while a callee's formal subtype is read (mark_scope).
     mutable std::optional<semantic::ScopeId> mark_scope_;
     const semantic::vhdl::Unit& entity_;
@@ -15371,6 +15516,9 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
             diagnostic.origin = issue.origin;
             diagnostic.span = elaboration_detail::compiled_source_span(
                 compiled, issue.source);
+            if (issue.warning) {
+                diagnostic.severity = DiagnosticSeverity::warning;
+            }
             result.push_back(std::move(diagnostic));
         }
     };
@@ -15545,6 +15693,9 @@ std::vector<Diagnostic> validate_vhdl_package_instances(
             diagnostic.origin = issue.origin;
             diagnostic.span = elaboration_detail::compiled_source_span(
                 compiled, issue.source);
+            if (issue.warning) {
+                diagnostic.severity = DiagnosticSeverity::warning;
+            }
             result.push_back(std::move(diagnostic));
         }
     }

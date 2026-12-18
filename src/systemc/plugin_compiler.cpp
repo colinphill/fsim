@@ -518,6 +518,8 @@ std::optional<PluginCompilePlan> plan_plugin_compile(
     plan.cache_key = key;
     plan.host_fingerprint = host_fingerprint;
     plan.cache_database = cache_directory / "systemc.objects";
+    // The SQLite file an earlier fsim kept the cache in is never read again.
+    compiler::remove_legacy_object_cache(cache_directory / "systemc.sqlite3");
     plan.library_path = artifact_directory / shared_library_filename();
     plan.build_path = artifact_directory
         / (std::filesystem::path { shared_library_filename() }.stem().string() + ".build"

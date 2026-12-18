@@ -343,6 +343,24 @@ frontend::ValueDomain Lowerer::register_domain(
     return register_domains_.at(static_cast<std::size_t>(id));
 }
 
+std::optional<RegisterId> Lowerer::discrete_position_register(const RegisterId value)
+{
+    const auto domain = register_domain(value);
+    if (domain == frontend::ValueDomain::Integer) {
+        return register_width(value) == 32U ? value : resize_register(value, 32U, true);
+    }
+    // An enumeration value (BOOLEAN, CHARACTER, a declared one) is its
+    // position, unsigned (audit r45 A4: a view with enumeration bounds known
+    // only at run time had no captured range and no attributes).
+    if (domain != frontend::ValueDomain::Bit2 && domain != frontend::ValueDomain::Boolean) {
+        return std::nullopt;
+    }
+    const auto widened = resize_register(value, 32U, false);
+    const auto position = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister { position, widened });
+    return position;
+}
+
 RegisterId Lowerer::resize_register(
     const RegisterId source,
     const std::size_t width,
@@ -2014,11 +2032,9 @@ bool Lowerer::lower_hir_vhdl_alias_element_check(
         if (!expression) {
             return std::nullopt;
         }
-        auto lowered = lower_hir_expression(*expression, 32U);
-        if (lowered && register_width(*lowered) != 32U) {
-            lowered = resize_register(*lowered, 32U, true);
-        }
-        return lowered;
+        // An enumeration bound counts by position.
+        const auto lowered = lower_hir_expression(*expression, 32U);
+        return lowered ? discrete_position_register(*lowered) : std::nullopt;
     };
     // Bounds the alias's elaboration captured are read, not evaluated
     // again (14.4.2.6: the subtype indication is elaborated once; audit r44
@@ -2836,12 +2852,13 @@ bool Lowerer::initialize_hir_declarations(
             hir_process_scope_ = expression_scope;
             const auto value = lower_hir_expression(*expression, 32U);
             hir_process_scope_ = saved_scope;
-            if (!value || register_domain(*value) != frontend::ValueDomain::Integer) {
+            // An enumeration bound is captured as its position.
+            const auto position = value ? discrete_position_register(*value) : std::nullopt;
+            if (!position) {
                 return std::nullopt;
             }
             const auto snapshot = allocate_register(32U, frontend::ValueDomain::Integer);
-            process_.operations.emplace_back(CopyRegister { snapshot,
-                register_width(*value) == 32U ? *value : resize_register(*value, 32U, true) });
+            process_.operations.emplace_back(CopyRegister { snapshot, *position });
             return snapshot;
         };
         const auto left = capture(folded_left, constraint->left_expression);
