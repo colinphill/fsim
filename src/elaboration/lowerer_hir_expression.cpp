@@ -18297,6 +18297,60 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             const auto prefix = slice_form
                 ? specialized_hir_unit_->find_expression(other->vhdl->operands.front())
                 : std::nullopt;
+            // A slice of a function's result (`id(v)(x'RANGE)`), whose
+            // range only run time gives: the slice evaluated as a shaped
+            // value, which calls the function and checks the slice's bounds
+            // (8.5); its length decides the relation (9.2.3; audit r36 F2:
+            // the slice was sized by the null operand, a false length
+            // error).
+            if (slice_form && prefix && prefix->vhdl != nullptr
+                && prefix->vhdl->kind != semantic::vhdl::ExpressionKind::name
+                && !hir_expression_width(other_id, hir_process_scope_)) {
+                if (const auto call_profile
+                    = hir_vhdl_shaped_call_profile(other->vhdl->operands.front());
+                    call_profile && call_profile->constraints.size() == 1U
+                    && call_profile->outer_rank == 0U && call_profile->members.empty()) {
+                    if (!lower_hir_vhdl_discarded_value(
+                            comparison->vhdl->operands[left_null ? 0U : 1U])) {
+                        return std::nullopt;
+                    }
+                    const auto sliced = lower_hir_vhdl_shaped_materialize(*call_profile,
+                        other_id, hir_source_span(other->vhdl->source));
+                    if (!sliced) {
+                        return std::nullopt;
+                    }
+                    const auto length = allocate_register(64U, frontend::ValueDomain::Integer);
+                    process_.operations.emplace_back(VhdlShaped {
+                        VhdlShapedOperation::query, { }, *sliced, length, { }, { },
+                        { }, 0U, VhdlShapedAttribute::length, 64U, { } });
+                    const auto other_null = allocate_register(1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(Binary { BinaryOperator::equal, other_null,
+                        length, load_integer(0, 64U, frontend::ValueDomain::Integer) });
+                    const auto sized_result = [&](const RegisterId bit) {
+                        return expected_width > 1U
+                            ? resize_register(bit, expected_width, false)
+                            : bit;
+                    };
+                    // As below: = and >= (null on the left) when the other is
+                    // null, /= and < when not, <= always, > never.
+                    const auto le = left_null ? VhdlOperator::le : VhdlOperator::ge;
+                    const auto gt = left_null ? VhdlOperator::gt : VhdlOperator::lt;
+                    if (relation == le || relation == gt) {
+                        return load_integer(relation == le ? 1 : 0,
+                            expected_width != 0U ? expected_width : 1U,
+                            frontend::ValueDomain::Boolean);
+                    }
+                    if (relation == VhdlOperator::eq
+                        || relation == (left_null ? VhdlOperator::ge : VhdlOperator::le)) {
+                        return sized_result(other_null);
+                    }
+                    const auto other_not_null = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        UnaryNot { other_not_null, other_null });
+                    return sized_result(other_not_null);
+                }
+            }
             if (slice_form && prefix && prefix->vhdl != nullptr
                 && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
                 && !hir_expression_width(other_id, hir_process_scope_)) {
@@ -18350,13 +18404,26 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                                       == semantic::vhdl::RangeKind::array_index;
                               })
                         : decltype(prefix_subtype->constraints.end()) { };
-                    const auto prefix_left = prefix_subtype
+                    auto prefix_left = prefix_subtype
                             && prefix_range != prefix_subtype->constraints.end()
                         ? hir_range_left(*prefix_range)
                         : std::nullopt;
-                    const auto prefix_right = prefix_left
+                    auto prefix_right = prefix_left
                         ? hir_range_right(*prefix_range)
                         : std::nullopt;
+                    bool prefix_descending = prefix_left && prefix_right
+                        && prefix_range->descending;
+                    // An object of an unconstrained subtype whose value
+                    // gives its range (a constant, 5.3.2.2; audit r36 L2:
+                    // `ku(ax'RANGE) = cn`, ku a constant of BIT_VECTOR).
+                    if (!prefix_left || !prefix_right) {
+                        if (const auto value_range = hir_vhdl_index_range(
+                                other->vhdl->operands.front(), hir_process_scope_)) {
+                            prefix_left = value_range->left;
+                            prefix_right = value_range->right;
+                            prefix_descending = value_range->descending;
+                        }
+                    }
                     if (prefix_left && prefix_right) {
                         const auto location
                             = runtime_source_location(hir_source_span(other->vhdl->source));
@@ -18366,7 +18433,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                             other_null, 0U, 0U, UnknownBranchPolicy::when_false });
                         const auto checks
                             = static_cast<InstructionIndex>(process_.operations.size());
-                        const bool prefix_descending = prefix_range->descending;
                         RegisterId same_direction = load_integer(
                             bounds->descending == prefix_descending ? 1 : 0, 1U,
                             frontend::ValueDomain::Boolean);
@@ -18399,6 +18465,18 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         // A STRING known only at run time: evaluating the
                         // slice checks it.
                         if (!lower_hir_vhdl_string_slice(other_id)) {
+                            return std::nullopt;
+                        }
+                    } else if (hir_vhdl_shaped_value_profile(other_id)
+                        || hir_vhdl_shaped_dynamic_slice(other_id, true)) {
+                        // An array whose range only run time gives (an
+                        // alias or formal of an unconstrained subtype):
+                        // evaluating the slice as a shaped value checks it.
+                        const auto span = hir_source_span(other->vhdl->source);
+                        const bool evaluated = hir_vhdl_shaped_dynamic_slice(other_id, true)
+                            ? lower_hir_vhdl_shaped_dynamic_slice(other_id, span).has_value()
+                            : lower_hir_vhdl_shaped_container(other_id, span).has_value();
+                        if (!evaluated) {
                             return std::nullopt;
                         }
                     } else {

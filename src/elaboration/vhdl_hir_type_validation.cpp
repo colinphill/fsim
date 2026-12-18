@@ -12865,8 +12865,13 @@ private:
                     const auto range_profile = range_prefix
                         ? profile(*range_prefix)
                         : TypeProfile { };
-                    if (range_profile.kind != ProfileKind::array
-                        || range_profile.dimensions.size() != 1U) {
+                    // A STRING is a one-dimensional array too (5.3.2.3); its
+                    // profile holds no dimension, so its range is placed in
+                    // the selected array when the slice is evaluated.
+                    const bool string_range = range_profile.kind == ProfileKind::string;
+                    if (!string_range
+                        && (range_profile.kind != ProfileKind::array
+                            || range_profile.dimensions.size() != 1U)) {
                         report(
                             "FSIM-ELAB-VHARRAYSEL-004",
                             "a VHDL array range selector requires a "
@@ -12911,6 +12916,9 @@ private:
                                 "selected array's index type",
                             expression.source);
                         return;
+                    }
+                    if (string_range) {
+                        continue;
                     }
                     const auto& range_dimension
                         = range_profile.dimensions.front();

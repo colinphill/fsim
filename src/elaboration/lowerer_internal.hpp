@@ -2238,9 +2238,12 @@ private:
         std::optional<RegisterId> lowered = std::nullopt);
     // A slice whose bounds are known only at run time of a one-dimensional
     // object of static length (8.5), as a concatenation operand: the
-    // prefix's profile (F-K-V142 R4d).
+    // prefix's profile (F-K-V142 R4d). With `range_selectors`, also
+    // `c(x'RANGE)` whose range only run time gives (KF-1217-61), which only
+    // lower_hir_vhdl_shaped_dynamic_slice lowers.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
-    hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression) const;
+    hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
+        bool range_selectors = false) const;
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_dynamic_slice(semantic::ExpressionId expression,
         const frontend::SourceSpan& span);
@@ -3314,6 +3317,12 @@ private:
         // 6.6.2): the range, whose direction is read from X when the bounds
         // are lowered (lower_hir_vhdl_string_index_base, 16.2.3).
         std::optional<semantic::vhdl::RangeConstraint> runtime_direction;
+        // A constant outside the activation whose initial value is a call
+        // of a pure function with activation-invariant actuals (an
+        // architecture's or package's, 6.4.2.2): its index range is the
+        // call's result's (16.2), from the call evaluated where the bounds
+        // are lowered (lower_hir_vhdl_string_index_base; KF-1217-76).
+        std::optional<semantic::ExpressionId> initial_call;
     };
     // The frame registers that hold such a formal's left bound and
     // direction for the running activation (HirCallableFrame). For a LINE

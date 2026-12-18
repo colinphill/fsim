@@ -5552,6 +5552,30 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 "STD.TEXTIO declares no WRITE for a value of this "
                 "enumeration type");
         }
+        // WRITE of a CHARACTER appends the character itself, a control
+        // character too (16.4: VALUE is the element written), never its
+        // image (audit r36 O1: `write(l, soh)` wrote "soh").
+        if (const auto subtype = hir_vhdl_expression_subtype(*value);
+            [&] {
+                const auto typed = specialized_hir_unit_->find_expression(*value);
+                return vhdl_value_standard_type(typed ? typed->vhdl : nullptr,
+                           subtype ? hir_vhdl_standard_type(*subtype)
+                                   : support::StandardDeclaration::none)
+                    == support::StandardDeclaration::character;
+            }()) {
+            if (const auto code = lower_hir_expression(*value, 8U);
+                code && register_width(*code) == 8U) {
+                const auto text = allocate_string_register();
+                process_.operations.emplace_back(LoadStringConstant { text, { } });
+                process_.operations.emplace_back(hir_format_packed(text, *code,
+                    8U, OutputFormat::character));
+                if (!lower_dynamic_field()) {
+                    return false;
+                }
+                append_string(text);
+                return true;
+            }
+        }
         if (const auto image = lower_hir_vhdl_runtime_image(*value,
                 std::nullopt, OutputFormat::binary, false)) {
             if (!lower_dynamic_field()) {

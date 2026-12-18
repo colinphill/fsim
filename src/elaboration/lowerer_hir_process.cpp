@@ -2026,6 +2026,23 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
                 HirVhdlStringConstantBounds { active_hir_callable_, kept });
         };
+        // The object a LINE designates (`l.all`) has the range its
+        // allocation gave (9.3.7), held in the LINE's bounds registers when
+        // it has them (KF-1217-69); copied now, as a later DEALLOCATE or
+        // write of the LINE changes them.
+        if (node && node->vhdl != nullptr
+            && node->vhdl->kind == semantic::vhdl::ExpressionKind::call
+            && node->vhdl->marker == support::ExpressionMarker::vhdl_dereference) {
+            if (const auto* const line = hir_vhdl_line_bounds(value)) {
+                HirVhdlStringIndexBase base;
+                base.left = register_width(line->left) == 32U
+                    ? line->left
+                    : resize_register(line->left, 32U, true);
+                base.descending_register = line->descending;
+                record(base);
+                return;
+            }
+        }
         if (node && node->vhdl != nullptr
             && node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
             if (const auto* const local = hir_vhdl_shaped_prefix(value)) {

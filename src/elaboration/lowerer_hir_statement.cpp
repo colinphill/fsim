@@ -2505,10 +2505,14 @@ bool Lowerer::emit_hir_vhdl_string_subtype_length_check(
     const std::string_view what)
 {
     const auto effective = hir_effective_vhdl_subtype(subtype).value_or(subtype);
-    if (!hir_vhdl_predefined_string_type(effective)
-        || hir_expression_width(expression, hir_process_scope_)) {
+    if (!hir_vhdl_predefined_string_type(effective)) {
         return true;
     }
+    // A value of static width has a static length, a CHARACTER being 8
+    // bits; one of the subtype's length needs no check, any other fails it
+    // when evaluated (audit r36 S1: `T24'(v8(cn'RANGE))`, a null slice by
+    // a static range, was taken as checked before the run).
+    const auto static_width = hir_expression_width(expression, hir_process_scope_);
     const auto range = std::ranges::find_if(effective.constraints,
         [](const auto& constraint) {
             return constraint.kind == semantic::vhdl::RangeKind::array_index;
@@ -2531,6 +2535,9 @@ bool Lowerer::emit_hir_vhdl_string_subtype_length_check(
     }
     // A value whose length is known here and right needs no check (audit
     // r35 P1: static slices and concatenations had it).
+    if (static_width && *static_width == length * 8U) {
+        return true;
+    }
     if (const auto known = hir_vhdl_static_string_length(expression);
         known && *known == length) {
         return true;
@@ -14062,16 +14069,109 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                 }
             }
+            // `s(r) := (others => c)` of a STRING slice: the aggregate has
+            // the slice's index range (9.3.3.3), so as many copies of c as
+            // the slice has elements, also when only run time gives them
+            // (a range attribute of a formal, a LINE's object; KF-1217-62).
+            // `s(r) := (x'RANGE => c)` with x a STRING: as many copies as x
+            // has elements (the assignment checks the lengths, 10.6.2.1).
+            struct OthersFill {
+                semantic::ExpressionId element;
+                semantic::ExpressionId length_of;
+            };
+            const auto others_fill = [&]() -> std::optional<OthersFill> {
+                if (process_randstate || statement->vhdl == nullptr
+                    || target_expression->vhdl == nullptr
+                    || !(target_expression->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::slice
+                        || (target_expression->vhdl->kind
+                                == semantic::vhdl::ExpressionKind::index
+                            && target_expression->vhdl->operands.size() == 2U
+                            && target_expression->vhdl->interpretation
+                                == semantic::vhdl::Interpretation::slice))
+                    || !hir_expression_is_string(*target, hir_process_scope_)) {
+                    return std::nullopt;
+                }
+                const auto aggregate = specialized_hir_unit_->find_expression(*value);
+                if (!aggregate || aggregate->vhdl == nullptr
+                    || aggregate->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
+                    || aggregate->vhdl->associations.size() != 1U
+                    || !hir_vhdl_character_expression(
+                        aggregate->vhdl->associations.front().value)) {
+                    return std::nullopt;
+                }
+                const auto& association = aggregate->vhdl->associations.front();
+                if (association.choice_marker
+                    == support::ExpressionMarker::vhdl_others_choice) {
+                    return OthersFill { association.value, *target };
+                }
+                if (association.choices.size() != 1U) {
+                    return std::nullopt;
+                }
+                const auto choice = specialized_hir_unit_->find_expression(
+                    association.choices.front());
+                if (!choice || choice->vhdl == nullptr
+                    || choice->vhdl->kind != semantic::vhdl::ExpressionKind::call
+                    || choice->vhdl->operands.size() != 1U
+                    || (choice->vhdl->text != "'range"
+                        && choice->vhdl->text != "'reverse_range")
+                    || !hir_expression_is_string(
+                        choice->vhdl->operands.front(), hir_process_scope_)) {
+                    return std::nullopt;
+                }
+                return OthersFill { association.value, choice->vhdl->operands.front() };
+            }();
+            const auto lower_others_fill = [&](const OthersFill& fill_value)
+                -> std::optional<StringRegisterId> {
+                const auto element = fill_value.element;
+                const auto selected = lower_hir_string_expression(fill_value.length_of);
+                if (!selected) {
+                    return std::nullopt;
+                }
+                const auto length = allocate_register(32U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(StringLength { length, *selected });
+                // The element is a CHARACTER: a literal is its written
+                // character, not a logic value (9.3.3.3, 16.3).
+                const auto character = [&]() -> std::optional<RegisterId> {
+                    const auto literal = specialized_hir_unit_->find_expression(element);
+                    if (literal && literal->vhdl != nullptr
+                        && literal->vhdl->kind == semantic::vhdl::ExpressionKind::logic_literal
+                        && literal->vhdl->text.size() == 3U) {
+                        return load_integer(static_cast<unsigned char>(literal->vhdl->text[1]),
+                            32U, frontend::ValueDomain::Bit2);
+                    }
+                    if (const auto code = hir_vhdl_character_literal_code(element, 8U)) {
+                        return load_integer(static_cast<std::int64_t>(*code), 32U,
+                            frontend::ValueDomain::Bit2);
+                    }
+                    const auto lowered_element = lower_hir_expression(element, 8U);
+                    return lowered_element
+                        ? std::optional { resize_register(*lowered_element, 32U, false) }
+                        : std::nullopt;
+                }();
+                if (!character) {
+                    return std::nullopt;
+                }
+                StringMethod fill;
+                fill.operation = runtime::simir::StringMethodOperator::vhdl_string_fill;
+                fill.string_destination = allocate_string_register();
+                fill.source = fill.string_destination;
+                fill.first = length;
+                fill.second = *character;
+                process_.operations.emplace_back(fill);
+                return fill.string_destination;
+            };
             if (signal_assignment || (nonblocking && !string_nonblocking)
                 || !can_lower_hir_string_expression(
                     *target, hir_process_scope_)
-                || (!process_randstate
+                || (!process_randstate && !others_fill
                     && !can_lower_hir_string_expression(
                         *value, hir_process_scope_, value_context))) {
                 return assignment_rejected(__LINE__);
             }
             const auto lowered = process_randstate
                 ? process_randstate
+                : others_fill ? lower_others_fill(*others_fill)
                 : lower_hir_string_expression(*value, value_context);
             if (!lowered) {
                 return assignment_rejected(__LINE__);
@@ -24329,7 +24429,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto parameter = hir_local_registers_.find(
                     vhdl_loop_declaration->value());
                 if (prefix && !static_right
-                    && (bounds.left || bounds.left_register)
+                    && (bounds.left || bounds.left_register || bounds.initial_call)
                     && parameter != hir_local_registers_.end()
                     && register_domain(parameter->second)
                         == frontend::ValueDomain::Integer) {

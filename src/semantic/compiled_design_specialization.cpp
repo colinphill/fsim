@@ -13516,6 +13516,90 @@ private:
             });
     }
 
+    // The index range length of an actual that its declaration or its
+    // static slice bounds give here: a whole object of a constrained
+    // subtype (5.3.2.2), or a slice `x(L to R)` with static bounds (8.5).
+    [[nodiscard]] std::optional<std::uint64_t> vhdl_actual_static_length(
+        const ExpressionId actual)
+    {
+        const auto view = unit_.find_expression(actual);
+        if (!view || view->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        const auto& expression = *view->vhdl;
+        const auto length = [](const std::int64_t left, const std::int64_t right,
+                                const bool descending) -> std::uint64_t {
+            if (descending ? left < right : left > right) {
+                return 0U;
+            }
+            return (left > right ? static_cast<std::uint64_t>(left) - static_cast<std::uint64_t>(right)
+                                 : static_cast<std::uint64_t>(right) - static_cast<std::uint64_t>(left))
+                + 1U;
+        };
+        if (expression.kind == vhdl::ExpressionKind::slice && expression.operands.size() == 3U
+            && expression.range_direction != vhdl::WrittenRangeDirection::none) {
+            const auto left = evaluate(expression.operands[1]);
+            const auto right = evaluate(expression.operands[2]);
+            if (!left || !right) {
+                return std::nullopt;
+            }
+            return length(*left, *right,
+                expression.range_direction == vhdl::WrittenRangeDirection::downto);
+        }
+        if (expression.kind != vhdl::ExpressionKind::name || !expression.referenced_name
+            || !expression.referenced_name->selected || expression.referenced_name->selected_parts != 0U) {
+            return std::nullopt;
+        }
+        const auto declaration = unit_.find_declaration(*expression.referenced_name->selected);
+        if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
+            || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
+            return std::nullopt;
+        }
+        const auto effective = CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+            *declaration->vhdl->subtype, declaration->vhdl->scope);
+        const auto& subtype = effective ? *effective : *declaration->vhdl->subtype;
+        const auto index = std::ranges::find_if(subtype.constraints,
+            [](const vhdl::RangeConstraint& candidate) {
+                return candidate.kind == vhdl::RangeKind::array_index;
+            });
+        if (index == subtype.constraints.end() || !index->left || !index->right
+            || index->direction_from_bounds) {
+            return std::nullopt;
+        }
+        return length(*index->left, *index->right, index->descending);
+    }
+
+    // Whether the actual's own subtype keeps every value it can have inside
+    // the formal's scalar range (4.2.2.2): then the call needs no check and
+    // folds whatever the actual's value (KF-1217-71: `w(b)`, b : byte).
+    [[nodiscard]] bool vhdl_actual_within_scalar_range(
+        const ExpressionId actual, const VhdlFrameScalarRange& formal)
+    {
+        const auto view = unit_.find_expression(actual);
+        if (!view || view->vhdl == nullptr || view->vhdl->kind != vhdl::ExpressionKind::name
+            || !view->vhdl->referenced_name || !view->vhdl->referenced_name->selected
+            || view->vhdl->referenced_name->selected_parts != 0U) {
+            return false;
+        }
+        const auto id = *view->vhdl->referenced_name->selected;
+        const auto declaration = unit_.find_declaration(id);
+        if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
+            || declaration->vhdl->form == vhdl::DeclarationForm::alias) {
+            return false;
+        }
+        const auto range = vhdl_frame_scalar_range(id, *declaration->vhdl, false);
+        if (!range || !*range) {
+            return false;
+        }
+        const auto low = [](const VhdlFrameScalarRange& r) { return r.descending ? r.right : r.left; };
+        const auto high = [](const VhdlFrameScalarRange& r) { return r.descending ? r.left : r.right; };
+        const auto& own = **range;
+        if (low(own) > high(own)) {
+            return false;
+        }
+        return low(own) >= low(formal) && high(own) <= high(formal);
+    }
+
     [[nodiscard]] std::optional<std::int64_t> execute_vhdl_integral_callable(
         const vhdl::Declaration& declaration, CallFrame frame)
     {
@@ -13555,7 +13639,27 @@ private:
                     const auto actual = known_text
                         ? std::nullopt
                         : vhdl_frame_actual(formal);
-                    if (index != subtype.constraints.end()
+                    // An actual whose own subtype or static slice has the
+                    // formal's length needs no check (KF-1217-71).
+                    const auto formal_length = [&]() -> std::optional<std::uint64_t> {
+                        if (index == subtype.constraints.end() || !index->left || !index->right
+                            || index->direction_from_bounds) {
+                            return std::nullopt;
+                        }
+                        const bool null_range = index->null
+                            || (*index->left != *index->right
+                                && index->descending != (*index->left > *index->right));
+                        return null_range ? std::uint64_t { }
+                            : (*index->left > *index->right
+                                      ? static_cast<std::uint64_t>(*index->left)
+                                          - static_cast<std::uint64_t>(*index->right)
+                                      : static_cast<std::uint64_t>(*index->right)
+                                          - static_cast<std::uint64_t>(*index->left))
+                                + 1U;
+                    }();
+                    const bool fits_statically = !known_text && actual && formal_length
+                        && vhdl_actual_static_length(*actual) == formal_length;
+                    if (index != subtype.constraints.end() && !fits_statically
                         && (known_text || !actual
                             || vhdl_reads_dynamic_object(*actual, 0U))) {
                         if (!known_text || !index->left || !index->right) {
@@ -13583,7 +13687,8 @@ private:
                         && actual && vhdl_reads_dynamic_object(*actual, 0U)) {
                         const auto range
                             = vhdl_frame_scalar_range(formal, *view->vhdl, false);
-                        if (!range || *range) {
+                        if (!range
+                            || (*range && !vhdl_actual_within_scalar_range(*actual, **range))) {
                             return refuse();
                         }
                     }

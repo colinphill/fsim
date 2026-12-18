@@ -830,22 +830,92 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     }
     // A slice whose bounds are known only at run time has the slice's own
     // index range (8.5): the prefix's value is sliced when it is evaluated.
-    if (source->vhdl->kind == semantic::vhdl::ExpressionKind::slice
-        && source->vhdl->operands.size() == 3U
-        && (source->vhdl->range_direction != semantic::vhdl::WrittenRangeDirection::none)
+    // So does a slice by a range attribute (`f(x'RANGE)`), and a slice of
+    // such a slice, whose own bounds are static (`f(x'RANGE)(3 to 3)`):
+    // its bounds are positions in the inner slice's index range, which run
+    // time gives (audit r36 F2).
+    const auto written_slice = [&](const semantic::vhdl::Expression& node) {
+        return node.kind == semantic::vhdl::ExpressionKind::slice
+            && node.operands.size() == 3U
+            && node.range_direction != semantic::vhdl::WrittenRangeDirection::none;
+    };
+    const auto range_slice = [&](const semantic::vhdl::Expression& node) {
+        return node.kind == semantic::vhdl::ExpressionKind::index
+            && node.interpretation == semantic::vhdl::Interpretation::slice
+            && node.operands.size() == 2U;
+    };
+    const auto runtime_shape = [&](const semantic::ExpressionId id) {
+        const auto shape = hir_vhdl_shape(id);
+        return !shape || !shape->complete();
+    };
+    const auto runtime_slice_prefix = [&] {
+        const auto prefix = specialized_hir_unit_->find_expression(
+            source->vhdl->operands[0]);
+        return prefix && prefix->vhdl != nullptr
+            && (written_slice(*prefix->vhdl) || range_slice(*prefix->vhdl))
+            && runtime_shape(source->vhdl->operands[0]);
+    };
+    if ((written_slice(*source->vhdl) || range_slice(*source->vhdl))
         // One index range, or the outer range of an array of unconstrained
         // arrays (UVVM axistream_vvc's `v_cmd.data_array(0 to n-1)`): the
         // slice keeps the element's ranges.
         && ((profile.constraints.size() == 1U && profile.outer_rank == 0U)
             || (profile.constraints.size() == 2U && profile.outer_rank == 1U))
-        && [&] {
-               const auto shape = hir_vhdl_shape(value);
-               return !shape || !shape->complete();
-           }()) {
+        && (runtime_shape(value) || runtime_slice_prefix())) {
         const auto prefix = lower_hir_vhdl_shaped_materialize(
             profile, source->vhdl->operands[0], span);
         if (!prefix) {
             return std::nullopt;
+        }
+        const auto slice_operation = [&](const ContainerRegisterId sliced,
+                                         std::vector<RegisterId> bounds,
+                                         const bool descending) {
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::slice,
+                sliced,
+                *prefix,
+                { },
+                std::move(bounds),
+                { static_cast<std::uint8_t>(descending ? 1U : 0U) },
+                profile.type,
+                0U,
+                VhdlShapedAttribute::length,
+                0U,
+                { },
+            });
+        };
+        if (range_slice(*source->vhdl)) {
+            // The bounds and direction of the range the attribute's prefix
+            // has now; a direction only run time gives selects the slice
+            // then.
+            const auto range = lower_hir_vhdl_slice_bounds(value);
+            if (!range) {
+                return std::nullopt;
+            }
+            const auto container = allocate_container_register(profile.type);
+            if (!range->descending_register) {
+                slice_operation(container, { range->left, range->right },
+                    range->descending);
+                return container;
+            }
+            const auto branch
+                = static_cast<InstructionIndex>(process_.operations.size());
+            process_.operations.emplace_back(Branch { });
+            const auto downward
+                = static_cast<InstructionIndex>(process_.operations.size());
+            slice_operation(container, { range->left, range->right }, true);
+            const auto jump
+                = static_cast<InstructionIndex>(process_.operations.size());
+            process_.operations.emplace_back(Jump { });
+            const auto upward
+                = static_cast<InstructionIndex>(process_.operations.size());
+            slice_operation(container, { range->left, range->right }, false);
+            const auto done
+                = static_cast<InstructionIndex>(process_.operations.size());
+            process_.operations[branch] = Branch { *range->descending_register,
+                downward, upward, UnknownBranchPolicy::when_false };
+            process_.operations[jump] = Jump { done };
+            return container;
         }
         std::vector<RegisterId> bounds;
         for (const auto bound :
@@ -858,20 +928,9 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
             bounds.push_back(*lowered);
         }
         const auto container = allocate_container_register(profile.type);
-        process_.operations.emplace_back(VhdlShaped {
-            VhdlShapedOperation::slice,
-            container,
-            *prefix,
-            { },
-            std::move(bounds),
-            { static_cast<std::uint8_t>(
-                source->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::downto ? 1U : 0U) },
-            profile.type,
-            0U,
-            VhdlShapedAttribute::length,
-            0U,
-            { },
-        });
+        slice_operation(container, std::move(bounds),
+            source->vhdl->range_direction
+                == semantic::vhdl::WrittenRangeDirection::downto);
         return container;
     }
     // A STRING value whose bounds no static subtype gives.

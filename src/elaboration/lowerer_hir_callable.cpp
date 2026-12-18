@@ -18146,6 +18146,20 @@ Lowerer::lower_hir_vhdl_string_index_base(
         process_.operations.emplace_back(UnaryNot { descending, **ascending });
         base.descending_register = descending;
     }
+    // A constant's function-result range: the call evaluated now records
+    // its result's bounds (KF-1217-3, KF-1217-76).
+    if (bounds.initial_call) {
+        if (!lower_hir_string_expression(*bounds.initial_call)) {
+            return std::nullopt;
+        }
+        const auto found = hir_vhdl_string_value_bounds_.find(bounds.initial_call->value());
+        if (found == hir_vhdl_string_value_bounds_.end()) {
+            return std::nullopt;
+        }
+        base.left = signed32(found->second.left);
+        base.descending_register = found->second.descending;
+        return base;
+    }
     if (bounds.left) {
         base.left = load_integer(
             *bounds.left, 32U, frontend::ValueDomain::Integer);

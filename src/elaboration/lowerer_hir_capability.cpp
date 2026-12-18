@@ -7193,8 +7193,20 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
         // A constant or variable of an unconstrained STRING subtype has the
         // index range of its initial value (IEEE 1076-2008 6.4.2.2,
         // 6.4.2.4): a function result's own bounds (16.2: not 1 to its
-        // length) when they are static.
-        const auto object = specialized_hir_unit_->find_declaration(formal);
+        // length) when they are static. A deferred constant's value is its
+        // full declaration's (4.8; KF-1217-76).
+        const auto object = [&] {
+            auto found = specialized_hir_unit_->find_declaration(formal);
+            if (found && found->vhdl != nullptr && found->vhdl->deferred
+                && !found->vhdl->initializer && found->vhdl->completion) {
+                if (const auto full
+                    = specialized_hir_unit_->find_declaration(*found->vhdl->completion);
+                    full && full->vhdl != nullptr && full->vhdl->initializer) {
+                    return full;
+                }
+            }
+            return found;
+        }();
         if (object && object->vhdl != nullptr && object->vhdl->subtype
             && object->vhdl->initializer
             && (object->vhdl->form == semantic::vhdl::DeclarationForm::constant
@@ -7335,6 +7347,49 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
                 bounds.left = range->left;
                 bounds.descending = range->descending;
                 return bounds;
+            }
+            // A function result whose bounds no activation here recorded (a
+            // constant of the architecture or a package): the call's own,
+            // evaluated where they are read, as the constant's value is
+            // (KF-1217-76: taken as 1 ascending). Only a pure function of
+            // activation-invariant actuals gives the same result there.
+            // A constant of a process or a subprogram is no such constant:
+            // its call may read the activation's formals and locals, which
+            // a nested subprogram reaches only through its frame.
+            const auto outer_constant = [&] {
+                const auto scope = object->vhdl->scope;
+                if (!scope.valid()) {
+                    return false;
+                }
+                if (hir_process_scope_.valid()
+                    && semantic::scope_within(specialized_hir_unit_->design().semantics,
+                        scope, hir_process_scope_)) {
+                    return false;
+                }
+                return !hir_vhdl_lexical_enclosing_callable(scope).has_value();
+            };
+            if (initial && initial->vhdl != nullptr
+                && object->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                && outer_constant()
+                && initial->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                && !initial->vhdl->predefined_attribute
+                && initial->vhdl->marker != support::ExpressionMarker::vhdl_qualified
+                && std::ranges::all_of(initial->vhdl->operands,
+                    [&](const semantic::ExpressionId operand) {
+                        return hir_vhdl_activation_invariant(operand);
+                    })) {
+                const auto callee = hir_referenced_declaration(*object->vhdl->initializer);
+                const auto function = callee
+                    ? specialized_hir_unit_->find_declaration(*callee)
+                    : std::nullopt;
+                if (function && function->vhdl != nullptr && function->vhdl->callable
+                    && function->vhdl->callable->function
+                    && function->vhdl->callable->pure) {
+                    HirVhdlRuntimeStringBounds bounds;
+                    bounds.constrained = true;
+                    bounds.initial_call = *object->vhdl->initializer;
+                    return bounds;
+                }
             }
         }
     }
@@ -30800,6 +30855,38 @@ Lowerer::hir_vhdl_conversion_profile(
                 = composite_definition->base.executable_width;
         }
     }
+    // A subtype of an unconstrained STANDARD array without a constraint
+    // (`subtype T is BIT_VECTOR`, 6.3) is unconstrained too: T'(v) is v
+    // (9.3.5) and T(v) has v's length (9.3.6), as for the STANDARD mark
+    // itself above (KF-1217-81: `'1' & T'("1011")` took T'(..) as one
+    // element).
+    if (subtype && declaration->vhdl->form == semantic::vhdl::DeclarationForm::subtype
+        && std::ranges::none_of(subtype->constraints,
+            [](const semantic::vhdl::RangeConstraint& constraint) {
+                return constraint.kind == semantic::vhdl::RangeKind::array_index;
+            })) {
+        using Identity = semantic::vhdl::BuiltinTypeIdentity;
+        const auto identity = hir_vhdl_standard_array_builtin_type(
+            *subtype, source.scope, hir_resolver());
+        if (identity != Identity::none && identity != Identity::std_standard_string) {
+            const auto operand_width = hir_expression_width(
+                source.operands.front(), source.scope);
+            if (!operand_width || *operand_width == 0U) {
+                return std::nullopt;
+            }
+            const auto domain = identity == Identity::std_standard_boolean_vector
+                ? frontend::ValueDomain::Boolean
+                : identity == Identity::std_standard_integer_vector
+                        || identity == Identity::std_standard_time_vector
+                ? frontend::ValueDomain::Integer
+                : identity == Identity::ieee_std_logic_1164_std_logic_vector
+                        || identity == Identity::ieee_std_logic_1164_std_ulogic_vector
+                ? vhdl_value_domain(subtype->domain)
+                : frontend::ValueDomain::Bit2;
+            return HirVhdlConversionProfile {
+                *operand_width, domain, subtype->signed_value, std::nullopt };
+        }
+    }
     auto width = subtype ? vhdl_subtype_width(*subtype)
                          : std::nullopt;
     // A constrained one-dimensional array of a named element type records
@@ -33408,6 +33495,12 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 if (count != 0U && *base->executable_width % count == 0U) {
                     stride = static_cast<std::size_t>(*base->executable_width / count);
                 }
+            }
+            // A prefix whose range only run time gives (`af(c24'RANGE)`,
+            // alias af : T(f'RANGE) of a formal): the element subtype's
+            // width (audit r36 F2: the slice took one element's width).
+            if (!stride) {
+                stride = hir_vhdl_vector_element_width(*base);
             }
             const auto attribute = hir_vhdl_attribute_profile(
                 source.operands[1], hir_process_scope_);

@@ -773,8 +773,16 @@ public:
         };
         view = [&](const vhdl::Expression& node, const vhdl::Expression& use, const bool whole,
                    const int depth, const bool copied) -> std::optional<vhdl::Expression> {
+            // `b(r'RANGE)` is a slice by the range (8.5), not an element: no
+            // index to remap (the view's slice keeps the alias).
+            const auto range_suffix = [&] {
+                const auto suffix = node.operands.size() == 2U
+                    ? node_of(node.operands[1]) : std::nullopt;
+                return suffix && suffix->kind == vhdl::ExpressionKind::call
+                    && (suffix->text == "'range" || suffix->text == "'reverse_range");
+            };
             const bool indexed = node.kind == vhdl::ExpressionKind::index
-                && node.operands.size() == 2U;
+                && node.operands.size() == 2U && !range_suffix();
             const bool sliced = whole && node.kind == vhdl::ExpressionKind::slice
                 && node.operands.size() == 3U
                 && node.range_direction != vhdl::WrittenRangeDirection::none;
