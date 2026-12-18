@@ -808,13 +808,22 @@ public:
             const auto* const view_range = first_index_range(*viewed->view, 0U);
             // An enumeration index type (`array (color range <>)`): the
             // index arithmetic is on positions (audit r45 A4: a view with
-            // bounds known only when elaborated read element I of the object).
+            // bounds known only when elaborated read element I of the
+            // object), whether or not a bound folds (audit r46 F1: a folded
+            // enumeration bound sent `barr(lo to true)` down the integer
+            // path).
             const auto* const enumeration_mark = view_range != nullptr
-                    && !integer_indexed(*viewed->view, 0U)
                 ? enumeration_index_mark(*viewed->view, 0U)
                 : nullptr;
             if (view_range == nullptr
                 || (enumeration_mark == nullptr && !integer_indexed(*viewed->view, 0U))) {
+                return std::nullopt;
+            }
+            // An element of a slice of an enumeration view is not remapped
+            // through positions: the slice's copied bounds were left untyped
+            // (audit r46 F3: FSIM-CLI-0003); such a slice is refused when it
+            // is lowered (KF-1218-43, as for an integer view).
+            if (enumeration_mark != nullptr && of_slice) {
                 return std::nullopt;
             }
             const auto make = [&](const vhdl::ExpressionKind kind, std::string text,
@@ -6001,8 +6010,11 @@ private:
             || type->array_dimensions.front().implied_index_subtype) {
             return nullptr;
         }
+        // A declared type or subtype, or one of STD.STANDARD (BOOLEAN, BIT,
+        // CHARACTER, SEVERITY_LEVEL; audit r46 F1: those were not remapped).
         const auto& index = type->array_dimensions.front().index_subtype;
-        if (!index.analyzed || !index.selected || index.selected_parts != 0U) {
+        if (!index.analyzed || index.selected_parts != 0U
+            || (!index.selected && index.standard == support::StandardDeclaration::none)) {
             return nullptr;
         }
         vhdl::SubtypeIndication index_mark;

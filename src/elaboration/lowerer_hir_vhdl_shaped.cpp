@@ -843,7 +843,16 @@ bool Lowerer::lower_hir_vhdl_shaped_declaration(
         if (source) {
             const auto width = hir_expression_width(
                 *source, hir_process_scope_).value_or(32U);
-            return lower_hir_expression(*source, width);
+            const auto value = lower_hir_expression(*source, width);
+            // An enumeration bound is its position, unsigned (audit r46: a
+            // view `starr(hi downto ...)` with HI = s4, 3'b100, was read as
+            // -4 and failed its matching-element check).
+            if (value
+                && (register_domain(*value) == frontend::ValueDomain::Bit2
+                    || register_domain(*value) == frontend::ValueDomain::Boolean)) {
+                return discrete_position_register(*value);
+            }
+            return value;
         }
         if (constant) {
             return load_integer(*constant, 64U, frontend::ValueDomain::Integer);

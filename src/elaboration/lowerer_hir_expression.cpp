@@ -31884,10 +31884,11 @@ report(
             source.operands[0], hir_process_scope_);
         const auto rhs_boolean_domain = hir_expression_domain(
             source.operands[1], hir_process_scope_);
-        // AND, OR, NAND and NOR of BOOLEAN are short-circuit operations
-        // (IEEE 1076-2008 9.2.2): the right operand is evaluated only when
-        // the left one does not decide the result (audit r45 B1: NAND and
-        // NOR evaluated it, and a failing check in it stopped the run).
+        // AND, OR, NAND and NOR of BIT and BOOLEAN are short-circuit
+        // operations (IEEE 1076-2008 9.2.2): the right operand is evaluated
+        // only when the left one does not decide the result (audit r45 B1:
+        // NAND and NOR evaluated it, and a failing check in it stopped the
+        // run; audit r46 F7: BIT evaluated it, an impure call ran).
         const bool vhdl_and_family = source.vhdl(VhdlOperator::and_)
             || source.vhdl(VhdlOperator::nand);
         const bool vhdl_negated = source.vhdl(VhdlOperator::nand)
@@ -31896,18 +31897,43 @@ report(
             = language_ == frontend::Language::Vhdl2008
             && (vhdl_and_family || source.vhdl(VhdlOperator::or_)
                 || source.vhdl(VhdlOperator::nor))
-            && lhs_boolean_domain
-            && *lhs_boolean_domain == frontend::ValueDomain::Boolean
-            && rhs_boolean_domain
-            && *rhs_boolean_domain == frontend::ValueDomain::Boolean;
+            && lhs_boolean_domain && rhs_boolean_domain
+            && ((*lhs_boolean_domain == frontend::ValueDomain::Boolean
+                    && *rhs_boolean_domain == frontend::ValueDomain::Boolean)
+                || (*lhs_boolean_domain == frontend::ValueDomain::Bit2
+                    && *rhs_boolean_domain == frontend::ValueDomain::Bit2
+                    && !hir_vhdl_array_valued(source.operands[0])
+                    && !hir_vhdl_array_valued(source.operands[1])
+                    && hir_expression_width(source.operands[0], hir_process_scope_)
+                        == std::optional<std::size_t> { 1U }
+                    && hir_expression_width(source.operands[1], hir_process_scope_)
+                        == std::optional<std::size_t> { 1U }
+                    // A right operand that is an object's name or a literal
+                    // has no effect and cannot fail: the same value either
+                    // way, without a branch.
+                    && [&] {
+                           const auto right = specialized_hir_unit_ != nullptr
+                               ? specialized_hir_unit_->find_expression(source.operands[1])
+                               : std::nullopt;
+                           if (!right || right->vhdl == nullptr) {
+                               return true;
+                           }
+                           const auto& e = *right->vhdl;
+                           using Kind = semantic::vhdl::ExpressionKind;
+                           using Meaning = semantic::vhdl::Interpretation;
+                           return !((e.kind == Kind::name && e.operands.empty()
+                                        && (e.interpretation == Meaning::object
+                                            || e.interpretation
+                                                == Meaning::enumeration_literal))
+                               || e.interpretation == Meaning::literal);
+                       }()));
         if (vhdl_short_circuit) {
             const auto lhs = lower_hir_expression(
                 source.operands[0], 1U);
             if (!lhs || register_width(*lhs) != 1U) {
                 return std::nullopt;
             }
-            const auto destination = allocate_register(
-                1U, frontend::ValueDomain::Boolean);
+            const auto destination = allocate_register(1U, *lhs_boolean_domain);
             const auto branch = static_cast<InstructionIndex>(
                 process_.operations.size());
             process_.operations.emplace_back(Branch {

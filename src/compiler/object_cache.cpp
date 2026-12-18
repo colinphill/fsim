@@ -636,6 +636,29 @@ private:
 #endif
 };
 
+// Whether `name` is a temporary file publish_file makes for the marker or
+// an entry: `.<marker or key>.<process>-<counter>.tmp`.
+[[nodiscard]] bool cache_temporary_name(const std::string_view name) {
+    if (!name.starts_with('.') || !name.ends_with(kTemporarySuffix)) {
+        return false;
+    }
+    const auto inner = name.substr(1U, name.size() - 1U - kTemporarySuffix.size());
+    const auto dot = inner.rfind('.');
+    if (dot == std::string_view::npos) {
+        return false;
+    }
+    const auto base = inner.substr(0U, dot);
+    const auto serial = inner.substr(dot + 1U);
+    const auto dash = serial.find('-');
+    const auto digits = [](const std::string_view text) {
+        return !text.empty() && std::ranges::all_of(text, [](const char c) {
+            return c >= '0' && c <= '9';
+        });
+    };
+    return (base == kMarkerName || valid_cache_key(base)) && dash != std::string_view::npos
+        && digits(serial.substr(0U, dash)) && digits(serial.substr(dash + 1U));
+}
+
 // Writes `contents` to `destination` through a temporary file beside it.
 [[nodiscard]] bool publish_file(const std::filesystem::path& destination,
     const std::span<const std::string_view> contents, std::error_code& error) {
@@ -721,23 +744,30 @@ bool ObjectCache::open_connection(const bool create, std::error_code& error) con
         return true;
     }
     // A marker of this cache whose bytes are damaged (a power failure while
-    // the cache was first made can leave it empty): the directory is this
-    // cache's when nothing else is in it but entries and temporary files,
-    // and it is rebuilt like a cache of another format (audit r45 C1: every
-    // run missed, silently).
+    // the cache was first made can leave it empty), or one lost while its
+    // entries stayed: the directory is this cache's when nothing else is in
+    // it but regular files named as its marker, entries and temporary files
+    // are, and it is rebuilt like a cache of another format (audit r45 C1,
+    // r46 F8: every run missed, silently). A directory or anything else in
+    // it makes it someone else's, never touched.
     const auto only_cache_files = [&] {
         std::error_code listing;
+        bool entries = false;
         for (const auto& entry : support::native_fs::directory_iterator(root, listing)) {
             const auto name = entry.path().filename().string();
-            if (name != kMarkerName && !valid_cache_key(name)
-                && !(name.starts_with(".") && name.ends_with(kTemporarySuffix))) {
+            std::error_code kind;
+            if (!entry.is_regular_file(kind) || entry.is_symlink(kind) || kind) {
+                return false;
+            }
+            if (valid_cache_key(name)) {
+                entries = true;
+            } else if (name != kMarkerName && !cache_temporary_name(name)) {
                 return false;
             }
         }
-        return !listing;
+        return !listing && (marker || entries);
     };
-    const bool other_format = marker
-        && (marker->starts_with(kMarkerPrefix) || only_cache_files());
+    const bool other_format = (marker && marker->starts_with(kMarkerPrefix)) || only_cache_files();
     if (!other_format) {
         // A directory holding anything but this cache's files is not one.
         // (A marker another creator is still writing is its temporary file.)

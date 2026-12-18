@@ -15534,6 +15534,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && target_expression->vhdl != nullptr
             ? hir_expression_width(*target, hir_process_scope_)
             : std::nullopt;
+        // An element of a null array (a formal whose actual has no elements):
+        // whatever the index, its check fails when the assignment executes
+        // (8.4, 14.7.4); the index is still evaluated first (audit r46 F4:
+        // the design was refused, though the assignment never ran).
+        if (!dynamic_vhdl_selection && dynamic_element_width && binding->width == 0U
+            && target_expression->vhdl != nullptr && target_operands.size() == 2U) {
+            if (!lower_hir_vhdl_discarded_value(target_operands[1])) {
+                return assignment_rejected(__LINE__);
+            }
+            lower_hir_vhdl_statement_failure(
+                "VHDL index is outside the index range of its prefix",
+                hir_source_span(target_expression->vhdl->source),
+                runtime::simir::RunTimeCheck::index_range);
+            return true;
+        }
         if (!dynamic_vhdl_selection && dynamic_element_width
             && *dynamic_element_width > 1U) {
             if (*dynamic_element_width

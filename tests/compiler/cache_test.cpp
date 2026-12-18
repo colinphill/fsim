@@ -549,6 +549,47 @@ int main() {
         assert(std::filesystem::file_size(mixed_database / key) > 0U);
     }
 
+    // A lost marker with the entries still there is rebuilt too.
+    {
+        const auto lost_database = root / "lost-marker";
+        {
+            const ObjectCache fresh{lost_database};
+            assert(fresh.store(key, payload, error));
+        }
+        assert(std::filesystem::remove(lost_database / "fsim-object-cache", error));
+        const ObjectCache reopened{lost_database};
+        assert(!reopened.load(key, error));
+        assert(reopened.store(key, payload, error));
+        const auto stored = reopened.load(key, error);
+        assert(stored && !error);
+        assert(std::filesystem::exists(lost_database / "fsim-object-cache"));
+    }
+    // Only regular files named as the cache names them: a directory named
+    // like an entry, or a file only ending in ".tmp", is someone else's.
+    for (const bool directory : {true, false}) {
+        const auto foreign_names = root / (directory ? "damaged-subdirectory" : "damaged-notes");
+        {
+            const ObjectCache fresh{foreign_names};
+            assert(fresh.store(key, payload, error));
+        }
+        {
+            std::ofstream marker(foreign_names / "fsim-object-cache",
+                std::ios::binary | std::ios::trunc);
+        }
+        const auto other = directory ? foreign_names / std::string(64U, 'a')
+                                     : foreign_names / ".notes.tmp";
+        if (directory) {
+            std::filesystem::create_directories(other / "kept", error);
+        } else {
+            std::ofstream notes(other, std::ios::binary);
+            notes << "notes";
+        }
+        assert(!ObjectCache{foreign_names}.store(key, payload, error));
+        assert(error == std::errc::illegal_byte_sequence);
+        assert(std::filesystem::exists(directory ? other / "kept" : other));
+        assert(std::filesystem::file_size(foreign_names / key) > 0U);
+    }
+
     // The SQLite database an earlier fsim kept a cache in goes with its
     // side files; others stay.
     {

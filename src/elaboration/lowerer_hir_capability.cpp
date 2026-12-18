@@ -22557,6 +22557,61 @@ Lowerer::hir_vhdl_attribute_profile(
                     contextual_enumeration_attribute = true;
                 }
             }
+            // A bound ('LEFT, 'RIGHT, 'LOW, 'HIGH) of a one-dimensional
+            // array object is a value of its index type (16.2.3), whatever
+            // object it is: an unconstrained constant-class formal, an alias
+            // with a view (audit r46 F2: `st'pos(w'left)` of a formal `w :
+            // starr` was refused).
+            if ((!value_root || *value_root != enumeration->id) && value_expression
+                && value_expression->vhdl != nullptr
+                && value_expression->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                && value_expression->vhdl->operands.size() == 1U
+                && hir_scalar_bound_attribute(*value_expression->vhdl)) {
+                const auto array_declaration
+                    = hir_referenced_declaration(value_expression->vhdl->operands.front());
+                const auto array_object = array_declaration
+                    ? specialized_hir_unit_->find_declaration(*array_declaration)
+                    : std::nullopt;
+                auto array_type = array_object && array_object->vhdl != nullptr
+                        && array_object->vhdl->subtype
+                    ? array_object->vhdl->subtype->type_mark.target
+                    : semantic::TypeId { };
+                std::unordered_set<std::uint32_t> visited;
+                while (array_type.valid() && visited.insert(array_type.value()).second) {
+                    const auto type = specialized_hir_unit_->find_type(array_type);
+                    if (!type || type->vhdl == nullptr) {
+                        break;
+                    }
+                    if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
+                        if (type->vhdl->array_dimensions.size() == 1U) {
+                            const auto& index = type->vhdl->array_dimensions.front().index_subtype;
+                            const auto index_declaration = index.selected
+                                ? specialized_hir_unit_->find_declaration(*index.selected)
+                                : std::nullopt;
+                            if (index_declaration && index_declaration->vhdl != nullptr) {
+                                semantic::vhdl::SubtypeIndication index_subtype;
+                                if (index_declaration->vhdl->declared_type) {
+                                    index_subtype.type_mark.target
+                                        = *index_declaration->vhdl->declared_type;
+                                } else if (index_declaration->vhdl->subtype) {
+                                    index_subtype = *index_declaration->vhdl->subtype;
+                                }
+                                const auto index_root = enumeration_root(index_subtype);
+                                if (index_root && *index_root == enumeration->id) {
+                                    value_root = index_root;
+                                    contextual_enumeration_attribute = true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                        && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+                        break;
+                    }
+                    array_type = type->vhdl->base.type_mark.target;
+                }
+            }
             if ((!value_root || *value_root != enumeration->id)
                 && !contextual_enumeration_literal) {
                 return fail(

@@ -233,8 +233,12 @@ std::vector<fsim::elaboration::Diagnostic> compile_diagnostics(
     for (const auto unit : source_units) {
         auto found = fsim::elaboration::validate_vhdl_architecture_analysis(
             *analyzed, unit, &facts);
-        result.insert(result.end(), std::make_move_iterator(found.begin()),
-            std::make_move_iterator(found.end()));
+        // A warning (FSIM-ELAB-VHALIAS-006) fails no compile.
+        for (auto& diagnostic : found) {
+            if (diagnostic.severity != fsim::elaboration::DiagnosticSeverity::warning) {
+                result.push_back(std::move(diagnostic));
+            }
+        }
     }
     // Each package's completion in its body (4.8, 4.10:
     // FSIM-FE-VHDECL-001..004), as the build of the design checks it with
