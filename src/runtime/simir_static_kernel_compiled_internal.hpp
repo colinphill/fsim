@@ -1319,6 +1319,26 @@ class BodyWriter {
 public:
     explicit BodyWriter(std::string& out) : out_ { out } { }
 
+    /// FSIM_PROFILE_PHASES: the bytes, and the all-zero groups, that the
+    /// bodies written take per field (what a record is made of).
+    struct FieldBytes {
+        static constexpr std::array<const char*, 8U> names { "code", "registers",
+            "widths", "containers", "wide_base", "wide_constants", "u_operands", "other" };
+        std::array<std::uint64_t, 8U> bytes { };
+        std::array<std::uint64_t, 8U> zero_groups { };
+        /// One line, "name=bytes/zero_groups ...".
+        [[nodiscard]] std::string line() const
+        {
+            std::string text;
+            for (std::size_t kind = 0U; kind < names.size(); ++kind) {
+                text += std::string { kind == 0U ? "" : " " } + names[kind] + '='
+                    + std::to_string(bytes[kind]) + '/' + std::to_string(zero_groups[kind]);
+            }
+            return text;
+        }
+    };
+    void count_fields(FieldBytes* const fields) noexcept { fields_ = fields; }
+
     void put(std::uint64_t value)
     {
         // (Built on the stack and appended once: a fresh kernel's recording
@@ -1367,6 +1387,7 @@ public:
         }
         std::array<char, 1U + 4U * 8U> bytes;
         std::size_t count = 0U;
+        zero_groups_ += classes == 0U ? 1U : 0U;
         bytes[count++] = static_cast<char>(classes);
         for (std::size_t index = 0U; index < values.size(); ++index) {
             for (unsigned byte = 0U; byte < group_sizes[(classes >> (2U * index)) & 3U];
@@ -1377,33 +1398,64 @@ public:
         out_.append(bytes.data(), count);
     }
     /// The count, then the values four at a time (the last group padded with
-    /// zeros).
+    /// zeros). In a zeroed vector (ZeroedRegisterAllocator: register files,
+    /// register widths, wide tables, mostly zero) a run of all-zero groups
+    /// is one zero class byte and the count of the run's further groups.
     template <typename T, typename Allocator>
         requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
     void grouped(const std::vector<T, Allocator>& values)
     {
         put(values.size());
-        for (std::size_t index = 0U; index < values.size(); index += 4U) {
+        const auto four_at = [&](const std::size_t group_index) {
             std::array<std::uint64_t, 4U> four { };
+            const auto index = group_index * 4U;
             for (std::size_t lane = 0U; lane < 4U && index + lane < values.size(); ++lane) {
                 four[lane] = static_cast<std::uint64_t>(values[index + lane]);
             }
-            group(four);
-        }
+            return four;
+        };
+        zero_runs((values.size() + 3U) / 4U, four_at,
+            !std::is_same_v<Allocator, std::allocator<T>>);
     }
     template <typename Allocator>
     void grouped(const std::vector<kernel_word::Word, Allocator>& words)
     {
         put(words.size());
-        for (std::size_t index = 0U; index < words.size(); index += 2U) {
+        const auto four_at = [&](const std::size_t group_index) {
             std::array<std::uint64_t, 4U> four { };
+            const auto index = group_index * 2U;
             four[0] = words[index].a;
             four[1] = words[index].b;
             if (index + 1U < words.size()) {
                 four[2] = words[index + 1U].a;
                 four[3] = words[index + 1U].b;
             }
-            group(four);
+            return four;
+        };
+        zero_runs((words.size() + 1U) / 2U, four_at,
+            !std::is_same_v<Allocator, std::allocator<kernel_word::Word>>);
+    }
+    /// `groups` groups (four_at); with `runs`, each run of all-zero ones as
+    /// its zero class byte and the count of the run's further groups.
+    template <typename F>
+    void zero_runs(const std::size_t groups, F&& four_at, const bool runs)
+    {
+        constexpr std::array<std::uint64_t, 4U> zero { };
+        for (std::size_t group_index = 0U; group_index < groups;) {
+            const auto four = four_at(group_index);
+            if (!runs || four != zero) {
+                group(four);
+                ++group_index;
+                continue;
+            }
+            std::size_t more = 0U;
+            while (group_index + 1U + more < groups && four_at(group_index + 1U + more) == zero) {
+                ++more;
+            }
+            out_.push_back('\0');
+            put(more);
+            zero_groups_ += 1U + more;
+            group_index += 1U + more;
         }
     }
     /// A body's instructions: their encoded bytes as they are while not
@@ -1435,21 +1487,39 @@ public:
     }
     void body(const static_kernel_detail::CompiledBody& body)
     {
-        grouped(body.code);
+        const auto body_begin = out_.size();
+        const auto body_zeros = zero_groups_;
+        std::uint64_t counted = 0U;
+        std::uint64_t counted_zeros = 0U;
+        // The field `kind` that `write` writes (count_fields).
+        const auto field = [&](const std::size_t kind, auto&& write) {
+            const auto begin = out_.size();
+            const auto zeros = zero_groups_;
+            write();
+            if (fields_ != nullptr) {
+                fields_->bytes[kind] += out_.size() - begin;
+                fields_->zero_groups[kind] += zero_groups_ - zeros;
+                counted += out_.size() - begin;
+                counted_zeros += zero_groups_ - zeros;
+            }
+        };
+        field(0U, [&] { grouped(body.code); });
         // 2: a canonical template's register count, without values
         // (canonicalize_unit); 1: all-zero values, by count; 0: the values.
         const bool count_only = body.registers.empty() && body.template_register_count != 0U;
         const bool zero = !count_only && std::ranges::all_of(body.registers,
             [](const kernel_word::Word& word) { return word.a == 0U && word.b == 0U; });
         put(count_only ? 2U : zero ? 1U : 0U);
-        if (count_only) {
-            put(body.template_register_count);
-        } else if (zero) {
-            put(body.registers.size());
-        } else {
-            grouped(body.registers);
-        }
-        grouped(body.register_widths);
+        field(1U, [&] {
+            if (count_only) {
+                put(body.template_register_count);
+            } else if (zero) {
+                put(body.registers.size());
+            } else {
+                grouped(body.registers);
+            }
+        });
+        field(2U, [&] { grouped(body.register_widths); });
         list(body.indices, [&](const DynamicIndex& index) {
             put(index.index);
             put_signed(index.left);
@@ -1471,11 +1541,11 @@ public:
             put(operand.width);
             put(operand.unknown);
         });
-        grouped(body.containers);
+        field(3U, [&] { grouped(body.containers); });
         put(body.entry);
         list(body.wide_registers, [&](const PackedLogic4& value) { packed(value); });
-        grouped(body.wide_base);
-        grouped(body.wide_constants);
+        field(4U, [&] { grouped(body.wide_base); });
+        field(5U, [&] { grouped(body.wide_constants); });
         grouped(body.string_operands);
         text(body.string_bytes);
         grouped(body.coverage_counters);
@@ -1496,8 +1566,10 @@ public:
         put(body.bound_slot_count);
         grouped(body.variable_stores);
         grouped(body.container_publishes);
-        grouped(body.u_operand_begin);
-        grouped(body.u_operands);
+        field(6U, [&] {
+            grouped(body.u_operand_begin);
+            grouped(body.u_operands);
+        });
         put(body.call_stack_base);
         grouped(body.resume_entries);
         list(body.elided_loads, [&](const std::pair<std::uint32_t, std::uint32_t>& load) {
@@ -1587,6 +1659,10 @@ public:
                 [&](const std::vector<std::uint32_t>& set) { grouped(set); });
             put(plan.memo_stride);
         });
+        if (fields_ != nullptr) {
+            fields_->bytes[7U] += out_.size() - body_begin - counted;
+            fields_->zero_groups[7U] += zero_groups_ - body_zeros - counted_zeros;
+        }
     }
     /// Width plus the raw bit planes (two four-state, four logic9).
     void packed(const PackedLogic4& value)
@@ -1620,6 +1696,8 @@ public:
 
 private:
     std::string& out_;
+    FieldBytes* fields_ { };
+    std::uint64_t zero_groups_ { };
 };
 
 class BodyReader {
@@ -1760,20 +1838,31 @@ public:
         requires std::is_integral_v<T> && (!std::is_same_v<T, bool>)
     bool grouped(std::vector<T, Allocator>& values)
     {
+        // A zeroed vector (ZeroedRegisterAllocator) leaves its zero entries
+        // unwritten, so their pages stay untouched (C2), and its runs of
+        // zero groups are skipped (BodyWriter::grouped).
+        constexpr bool zeroed = !std::is_same_v<Allocator, std::allocator<T>>;
         std::uint64_t count { };
-        // Each group of four takes at least one byte.
-        if (!get(count) || count / 4U > bytes_.size() - at_) {
+        // Each group of four takes at least one byte; a zeroed vector's
+        // run takes two for any length, and its values are registers'
+        // (fewer than 2^32).
+        if (!get(count)
+            || (zeroed ? count >= (std::uint64_t { 1 } << 32U)
+                       : count / 4U > bytes_.size() - at_)) {
             return false;
         }
-        // A zeroed vector (ZeroedRegisterAllocator) leaves its zero entries
-        // unwritten, so their pages stay untouched (C2).
-        constexpr bool zeroed = !std::is_same_v<Allocator, std::allocator<T>>;
-        if constexpr (zeroed) {
-            values.clear();
-        }
+        values.clear();
         values.resize(static_cast<std::size_t>(count));
+        const auto groups = (values.size() + 3U) / 4U;
         std::array<std::uint64_t, 4U> four { };
         for (std::size_t index = 0U; index < values.size(); index += 4U) {
+            if (const auto run = zeroed ? zero_run(index / 4U, groups) : std::nullopt) {
+                if (*run == 0U) {
+                    return false;
+                }
+                index += 4U * (*run - 1U);
+                continue;
+            }
             if (!group(four)) {
                 return false;
             }
@@ -1788,12 +1877,17 @@ public:
     template <typename Allocator>
     bool grouped(std::vector<kernel_word::Word, Allocator>& words)
     {
+        // (As the integers' form: a zeroed vector's runs of zero groups.)
+        constexpr bool zeroed = !std::is_same_v<Allocator, std::allocator<kernel_word::Word>>;
         std::uint64_t count { };
-        if (!get(count) || count / 2U > bytes_.size() - at_) {
+        if (!get(count)
+            || (zeroed ? count >= (std::uint64_t { 1 } << 32U)
+                       : count / 2U > bytes_.size() - at_)) {
             return false;
         }
         words.clear();
         words.resize(static_cast<std::size_t>(count));
+        const auto groups = (words.size() + 1U) / 2U;
         std::array<std::uint64_t, 4U> four { };
         // A zero word stays unwritten (C2: a register file's untouched
         // pages stay out of resident memory, ZeroedRegisterAllocator).
@@ -1804,6 +1898,13 @@ public:
             }
         };
         for (std::size_t index = 0U; index < words.size(); index += 2U) {
+            if (const auto run = zeroed ? zero_run(index / 2U, groups) : std::nullopt) {
+                if (*run == 0U) {
+                    return false;
+                }
+                index += 2U * (*run - 1U);
+                continue;
+            }
             if (!group(four)) {
                 return false;
             }
@@ -1813,6 +1914,22 @@ public:
             }
         }
         return true;
+    }
+    /// At a vector's group `group_index` of `groups`: none unless a run of
+    /// zero groups starts here (BodyWriter::zero_runs), else its length in
+    /// groups, 0 when the run is corrupt (longer than the vector).
+    std::optional<std::uint64_t> zero_run(const std::size_t group_index,
+        const std::size_t groups)
+    {
+        if (at_ >= bytes_.size() || bytes_[at_] != '\0') {
+            return std::nullopt;
+        }
+        ++at_;
+        std::uint64_t more { };
+        if (!get(more) || more >= groups - group_index) {
+            return 0U;
+        }
+        return more + 1U;
     }
     bool grouped(std::vector<KInst>& code)
     {

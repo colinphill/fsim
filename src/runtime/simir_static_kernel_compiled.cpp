@@ -80,7 +80,7 @@ namespace {
 // v19 (12-13): container ids kept by failed members (Q-C4-4).
 // v21 (12-16): contextual bound fields and frame saves' wide ranges (a
 // restored contextual program read its 'EVENT from the wrong history).
-constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v21" };
+constexpr std::string_view bodies_magic { "fsim-static-kernel-bodies-v22" };
 
 // The not-compiled reason of an operation kind the compiled tier has no form
 // for: "operation:" and the kind's name. The text lives for the process.
@@ -2893,10 +2893,16 @@ void Interpreter::Impl::StaticKernel::compile_members()
     if (recorded_bodies_) {
         recorded_entries.resize(members_.size());
     }
+    // FSIM_PROFILE_PHASES: the record's bytes by field.
+    static const bool profile_record = std::getenv("FSIM_PROFILE_PHASES") != nullptr;
+    BodyWriter::FieldBytes recorded_fields;
     // A compiled member's bookkeeping, and a member that did not compile.
     const auto finish = [&](const std::uint32_t index, const bool holds_dynamic) {
         if (recorded_bodies_) {
             BodyWriter writer { recorded_entries[index] };
+            if (profile_record) {
+                writer.count_fields(&recorded_fields);
+            }
             writer.put(index);
             writer.put(members_[index].process);
             writer.put(static_cast<std::uint64_t>(std::as_const(members_[index]).operations().size()));
@@ -3324,6 +3330,10 @@ void Interpreter::Impl::StaticKernel::compile_members()
         writer.put(recorded_count);
         for (const auto& entry : recorded_entries) {
             recorded_bodies_->append(entry);
+        }
+        if (profile_record) {
+            std::cerr << "fsim-profile: static-kernel-record bodies bytes="
+                      << recorded_bodies_->size() << ' ' << recorded_fields.line() << '\n';
         }
     }
     // A program copy's reads (compile_once) whatever gave it its body: a

@@ -2814,6 +2814,21 @@ void Interpreter::Impl::StaticKernel::apply_program_arena_aliases()
             continue;
         }
         const auto alias = dynamic_object_aliases(member, true);
+        // Each register's first binding of a known object, in one pass (a
+        // pass per register made the kernel's set-up quadratic in a
+        // program's operations).
+        constexpr std::uint32_t unbound = std::numeric_limits<std::uint32_t>::max() - 1U;
+        static_assert(unbound != no_container);
+        std::vector<std::uint32_t> first_bound(member.dynamic_containers.size(), unbound);
+        for (const auto& operation : std::as_const(member).operations()) {
+            const auto* bind = operation_get_if<ReadContainerObject>(&operation);
+            if (bind != nullptr && bind->destination < first_bound.size()
+                && first_bound[bind->destination] == unbound
+                && member_object(member, bind->object) < container_of_object_.size()) {
+                first_bound[bind->destination]
+                    = container_of_object_[member_object(member, bind->object)];
+            }
+        }
         for (std::size_t id = 0U; id < alias.size() && id < member.dynamic_containers.size();
              ++id) {
             if (!member.dynamic_containers[id]) {
@@ -2821,15 +2836,8 @@ void Interpreter::Impl::StaticKernel::apply_program_arena_aliases()
             }
             // The arena object its binding names (dynamic_object_aliases
             // found one, the same at every binding).
-            std::uint32_t object = no_container;
-            for (const auto& operation : std::as_const(member).operations()) {
-                const auto* bind = operation_get_if<ReadContainerObject>(&operation);
-                if (bind != nullptr && bind->destination == id
-                    && member_object(member, bind->object) < container_of_object_.size()) {
-                    object = container_of_object_[member_object(member, bind->object)];
-                    break;
-                }
-            }
+            const std::uint32_t object
+                = first_bound[id] == unbound ? no_container : first_bound[id];
             const char* declined = object == no_container ? nullptr
                 : containers_[object].storage != StaticKernelContainerStorage::elements
                 ? "storage"

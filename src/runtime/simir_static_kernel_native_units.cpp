@@ -33,7 +33,7 @@ using namespace static_kernel_compiled_detail;
 namespace kw = kernel_word;
 
 namespace {
-constexpr std::string_view native_magic { "fsim-static-kernel-templates-v10" };
+constexpr std::string_view native_magic { "fsim-static-kernel-templates-v11" };
 
 /// Whether two instructions of canonical bodies are the same; `shape` leaves
 /// open what units of one shape differ in (constants, field offsets).
@@ -2110,9 +2110,19 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     if (recorded_native_ && !restored) {
         recorded_native_->assign(native_magic);
         BodyWriter writer { *recorded_native_ };
+        // FSIM_PROFILE_PHASES: the record's bytes by field.
+        BodyWriter::FieldBytes fields;
+        const bool profile_record = std::getenv("FSIM_PROFILE_PHASES") != nullptr;
+        if (profile_record) {
+            writer.count_fields(&fields);
+        }
         writer.put(templates_.size());
         for (const auto& code : templates_) {
             writer.body(*code);
+        }
+        if (profile_record) {
+            std::cerr << "fsim-profile: static-kernel-record templates bodies_bytes="
+                      << recorded_native_->size() << ' ' << fields.line() << '\n';
         }
         writer.put(units.size());
         for (std::size_t unit = 0U; unit < units.size(); ++unit) {
