@@ -2481,6 +2481,7 @@ tests/fixtures/compliance/bf_vhdl_protected_nine_valued_elements.vhd
 tests/fixtures/compliance/bf_vhdl_protected_private_line.vhd
 tests/fixtures/compliance/bf_vhdl_protected_recursive_member_write.vhd
 tests/fixtures/compliance/bf_vhdl_qualified_constrained_string_range.vhd
+tests/fixtures/compliance/bf_vhdl_range_slice_static_comparison.vhd
 tests/fixtures/compliance/bf_vhdl_read_into_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_read_string_element_length.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd

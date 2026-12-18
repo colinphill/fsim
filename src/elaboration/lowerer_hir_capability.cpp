@@ -27749,11 +27749,14 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         return indexed_member->width;
     }
     // An element of a STRING held as a runtime string, or of a slice of
-    // one, is a CHARACTER.
+    // one, is a CHARACTER; `s(r'RANGE)`, which typing decided is a slice
+    // (8.5), is not one (audit r32 O1: sized as one CHARACTER, it compared
+    // unequal to "" as a constant).
     if (const auto element = specialized_hir_unit_->find_expression(expression_id);
         element && element->vhdl != nullptr
         && element->vhdl->kind == semantic::vhdl::ExpressionKind::index
-        && element->vhdl->operands.size() == 2U) {
+        && element->vhdl->operands.size() == 2U
+        && element->vhdl->interpretation != semantic::vhdl::Interpretation::slice) {
         if (hir_vhdl_runtime_string_prefix(element->vhdl->operands[0])
             || hir_vhdl_runtime_string_slice(element->vhdl->operands[0])) {
             return 8U;
