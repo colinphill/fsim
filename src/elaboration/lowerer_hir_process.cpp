@@ -2072,10 +2072,10 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
             if (const auto found = hir_vhdl_string_slice_bounds_.find(value.value());
                 found != hir_vhdl_string_slice_bounds_.end()
                 && found->second.serial > slices_before) {
-                HirVhdlStringIndexBase base;
-                base.left = found->second.bounds.left;
-                base.descending_register = found->second.bounds.descending;
-                record(base);
+                // Already copies the slice made at this declaration.
+                hir_vhdl_string_constant_bounds_.insert_or_assign(declaration_id.value(),
+                    HirVhdlStringConstantBounds { active_hir_callable_,
+                        found->second.bounds });
                 return;
             }
             // (Right after the initial value's evaluation, with no function
@@ -2663,13 +2663,41 @@ bool Lowerer::initialize_hir_declarations(
             std::uint64_t slices_before;
             ~ConstantBoundsNote()
             {
-                --lowerer.hir_vhdl_declarations_initializing_;
                 lowerer.note_hir_vhdl_string_constant_bounds(declaration, slices_before);
             }
         };
-        ++hir_vhdl_declarations_initializing_;
+        // Only an object whose subtype leaves an index range to its initial
+        // value reads a slice's bounds record (6.4.2.2, 6.4.2.4); a counter
+        // the note undoes either way.
+        const bool takes_initial_range = [&] {
+            const auto object = specialized_hir_unit_->find_declaration(declaration_id);
+            return object && object->vhdl != nullptr && object->vhdl->subtype
+                && object->vhdl->initializer
+                && (object->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                    || object->vhdl->form == semantic::vhdl::DeclarationForm::variable)
+                && std::ranges::none_of(object->vhdl->subtype->constraints,
+                    [](const semantic::vhdl::RangeConstraint& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                    });
+        }();
+        if (takes_initial_range) {
+            ++hir_vhdl_declarations_initializing_;
+        }
+        struct InitializingCount {
+            std::uint32_t& count;
+            bool counted;
+            ~InitializingCount()
+            {
+                if (counted) {
+                    --count;
+                }
+            }
+        };
+        // Destroyed in reverse: the count drops before the note runs.
         const ConstantBoundsNote constant_bounds_note { *this, declaration_id,
             hir_vhdl_string_slice_serial_ };
+        const InitializingCount initializing_count {
+            hir_vhdl_declarations_initializing_, takes_initial_range };
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {

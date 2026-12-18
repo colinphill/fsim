@@ -36624,6 +36624,57 @@ Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
             right = load_integer(attribute->discrete_range->right, 32U,
                 frontend::ValueDomain::Integer);
             descending = attribute->discrete_range->descending;
+        } else if (const auto* const range_local
+                   = selector_node && selector_node->vhdl != nullptr
+                       && selector_node->vhdl->operands.size() == 1U
+                   ? hir_vhdl_shaped_prefix(selector_node->vhdl->operands.front())
+                   : nullptr;
+                   range_local != nullptr
+                   && range_local->profile.constraints.size() == 1U) {
+            // The range of a shaped object (a formal whose actual is a
+            // function result): its container's, read now (16.2.3; audit
+            // r30 R1: `b(s(x'range))` with x : string(s'range) was not
+            // lowered).
+            const auto bound = bind_hir_vhdl_shaped(
+                *range_local, hir_source_span(selector_node->vhdl->source));
+            if (!bound) {
+                return std::nullopt;
+            }
+            const auto query = [&](const runtime::simir::VhdlShapedAttribute attribute,
+                                   const std::uint32_t width,
+                                   const frontend::ValueDomain domain) {
+                const auto destination = allocate_register(width, domain);
+                process_.operations.emplace_back(runtime::simir::VhdlShaped {
+                    runtime::simir::VhdlShapedOperation::query, { },
+                    bound->local.container, destination, { }, { }, { }, 0U,
+                    attribute, width, { } });
+                return width == 32U || domain == frontend::ValueDomain::Boolean
+                    ? destination
+                    : resize_register(destination, 32U, true);
+            };
+            const auto integer_width = static_cast<std::uint32_t>(
+                frontend::vhdl_predefined_integer_storage_width(
+                    vhdl_integer_standard()));
+            const auto range_left = query(runtime::simir::VhdlShapedAttribute::left,
+                integer_width, frontend::ValueDomain::Integer);
+            const auto range_right = query(runtime::simir::VhdlShapedAttribute::right,
+                integer_width, frontend::ValueDomain::Integer);
+            const auto ascending = query(runtime::simir::VhdlShapedAttribute::ascending,
+                1U, frontend::ValueDomain::Boolean);
+            // 'REVERSE_RANGE: 'RIGHT to|downto 'LEFT in the other direction.
+            const bool reverse = hir_attribute_is(*selector_node->vhdl,
+                Attribute::reverse_range);
+            left = reverse ? range_right : range_left;
+            right = reverse ? range_left : range_right;
+            if (reverse) {
+                descending_register = ascending;
+            } else {
+                const auto flipped = allocate_register(1U, frontend::ValueDomain::Bit2);
+                process_.operations.emplace_back(Binary { BinaryOperator::bit_xor,
+                    flipped, ascending,
+                    load_integer(1, 1U, frontend::ValueDomain::Boolean) });
+                descending_register = flipped;
+            }
         } else if (selector_node && selector_node->vhdl != nullptr
             && !selector_node->vhdl->operands.empty()
             && hir_vhdl_runtime_string_prefix(
