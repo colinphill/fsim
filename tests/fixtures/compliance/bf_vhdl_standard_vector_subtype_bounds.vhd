@@ -108,6 +108,8 @@ begin
     check("descending result slice", rd(7 downto 5), "011");
     check("call left", id(v8)'left, 1);
     check("chained subtype left", id2(v8)'left, 1);
+    check("chained subtype slice", id2(v8)(2 to 4), "011");
+    check("call slice", id(v8)(2 to 4), "011");
     check("local subtype left", idl(v8)'left, 1);
     check("formal left in callee", left_of(v8), 1);
     check("formal left of a slice", left_of(v8(3 to 5)), 3);

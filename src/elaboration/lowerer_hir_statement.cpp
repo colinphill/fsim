@@ -14129,16 +14129,25 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 // A slice is of its prefix's type (IEEE 1076-2008 8.5):
                 // `l.all(2 to 4)` of a LINE's designated STRING (KF-1217-54:
                 // the whole string took the value).
-                const auto& form = *target_expression->vhdl;
-                return !form.operands.empty()
-                    && (form.kind == semantic::vhdl::ExpressionKind::slice
-                        || (form.kind == semantic::vhdl::ExpressionKind::index
-                            && form.operands.size() == 2U
-                            && form.interpretation
-                                == semantic::vhdl::Interpretation::slice))
-                    && (predefined_string(form.operands.front())
+                // A slice of a slice is of the type of the object the chain
+                // names (`l(1 to 5)(2 to 3)`, audit r35 O1).
+                if (!hir_vhdl_slice_form(*target)) {
+                    return false;
+                }
+                auto prefix = target_expression->vhdl->operands.front();
+                for (std::size_t depth { }; depth < 64U; ++depth) {
+                    if (predefined_string(prefix)
                         // A LINE's designated STRING held as text (8.3).
-                        || hir_vhdl_runtime_string_prefix(form.operands.front()));
+                        || hir_vhdl_runtime_string_prefix(prefix)) {
+                        return true;
+                    }
+                    if (!hir_vhdl_slice_form(prefix)) {
+                        return false;
+                    }
+                    prefix = specialized_hir_unit_->find_expression(prefix)
+                                 ->vhdl->operands.front();
+                }
+                return false;
             }();
             if (string_binding->kind == HirStringBindingKind::local) {
                 if (!string_binding->local) {
@@ -14165,9 +14174,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     const auto& slice = *target_expression->vhdl;
                     const auto selection = [&]()
                         -> std::optional<StringSliceSelection> {
+                        // (A slice of a slice: its positions in the
+                        // object, at run time, below; audit r35 O1.)
                         if (slice.operands.size() != 3U
                             || slice.range_direction
-                    == semantic::vhdl::WrittenRangeDirection::none) {
+                    == semantic::vhdl::WrittenRangeDirection::none
+                            || hir_vhdl_slice_form(slice.operands.front())) {
                             return std::nullopt;
                         }
                         const auto prefix_subtype
@@ -14256,7 +14268,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         // length must equal the slice's, replaces positions
                         // first .. first+length-1 of the string.
                         const auto positions
-                            = lower_hir_vhdl_slice_positions(*target);
+                            = lower_hir_vhdl_slice_root_positions(*target);
                         const auto selected = positions
                             ? lower_hir_string_expression(*target)
                             : std::nullopt;

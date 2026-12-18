@@ -2290,6 +2290,8 @@ class HirIntegralEvaluator {
         std::optional<std::int64_t> result;
         std::optional<std::string> string_result;
         std::optional<VhdlConstantValue> vhdl_result;
+        // The actual of each formal of a VHDL call, as written.
+        std::map<DeclarationId, ExpressionId> actuals;
     };
 
     struct VhdlInitializerProfile {
@@ -13310,12 +13312,21 @@ private:
             frame.values.emplace(formals[index], evaluate((*actuals)[index]));
             frame.string_values.emplace(
                 formals[index], evaluate_string((*actuals)[index]));
+            frame.actuals.emplace(formals[index], (*actuals)[index]);
         }
         // As evaluate_vhdl_callable: package functions depend only on their
         // arguments.
+        // An argument with no value here leaves the key without it: such a
+        // call is not one the key names (KF-1217-67: `n3(vc(1 to i))` took
+        // the result cached for `n3(id("abc"))`, skipping its check).
+        const bool every_argument_known = std::ranges::all_of(formals,
+            [&](const DeclarationId formal) {
+                return frame.values.at(formal).has_value()
+                    || frame.string_values.at(formal).has_value();
+            });
         const bool memo = initializer_memo_context_ != nullptr
             && binding_ == nullptr && declaration.callable->pure
-            && vhdl_package_callable(declaration);
+            && vhdl_package_callable(declaration) && every_argument_known;
         // A pure function's result depends only on its arguments, so a call
         // that repeats an active call's arguments repeats it forever: it has
         // no value here.
@@ -13452,6 +13463,59 @@ private:
         return value >= low && value <= high;
     }
 
+    // The actual the running call associates with `formal`, if recorded.
+    [[nodiscard]] std::optional<ExpressionId> vhdl_frame_actual(
+        const DeclarationId formal) const
+    {
+        if (call_frames_.empty()) {
+            return std::nullopt;
+        }
+        const auto found = call_frames_.back().actuals.find(formal);
+        return found == call_frames_.back().actuals.end()
+            ? std::nullopt
+            : std::optional { found->second };
+    }
+
+    // Whether evaluating `id` reads an object whose value only run time
+    // gives: a variable, a signal or port, or a formal no active frame
+    // gives a value (a bounded walk; unknown forms count as dynamic).
+    [[nodiscard]] bool vhdl_reads_dynamic_object(
+        const ExpressionId id, const std::size_t depth) const
+    {
+        if (depth > 64U) {
+            return true;
+        }
+        const auto view = unit_.find_expression(id);
+        if (!view || view->vhdl == nullptr) {
+            return true;
+        }
+        const auto& expression = *view->vhdl;
+        if (expression.referenced_name && expression.referenced_name->selected) {
+            const auto declaration_id = *expression.referenced_name->selected;
+            const auto declaration = unit_.find_declaration(declaration_id);
+            if (declaration && declaration->vhdl != nullptr) {
+                const auto form = declaration->vhdl->form;
+                const bool known = std::ranges::any_of(call_frames_,
+                    [&](const CallFrame& frame) {
+                        const auto value = frame.values.find(declaration_id);
+                        const auto text = frame.string_values.find(declaration_id);
+                        return (value != frame.values.end() && value->second)
+                            || (text != frame.string_values.end() && text->second);
+                    });
+                if (!known
+                    && (form == vhdl::DeclarationForm::variable
+                        || form == vhdl::DeclarationForm::signal
+                        || form == vhdl::DeclarationForm::port)) {
+                    return true;
+                }
+            }
+        }
+        return std::ranges::any_of(expression.operands,
+            [&](const ExpressionId operand) {
+                return vhdl_reads_dynamic_object(operand, depth + 1U);
+            });
+    }
+
     [[nodiscard]] std::optional<std::int64_t> execute_vhdl_integral_callable(
         const vhdl::Declaration& declaration, CallFrame frame)
     {
@@ -13465,6 +13529,65 @@ private:
             for (const auto formal : declaration.callable->formals) {
                 const auto found = call_frames_.back().values.find(formal);
                 const auto view = unit_.find_declaration(formal);
+                // An array actual belongs to a constrained formal only when
+                // its length is the formal's (4.2.2.2, 14.6): one with no
+                // value here, or a STRING of another length, leaves the
+                // call to run time, which checks it (audit r35 O2:
+                // `n3(vc(1 to i))` gave s'LENGTH without the check).
+                if (view && view->vhdl != nullptr && view->vhdl->subtype
+                    && (found == call_frames_.back().values.end()
+                        || !found->second)) {
+                    const auto effective
+                        = CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                            *view->vhdl->subtype, view->vhdl->scope);
+                    const auto& subtype
+                        = effective ? *effective : *view->vhdl->subtype;
+                    const auto index = std::ranges::find_if(subtype.constraints,
+                        [](const vhdl::RangeConstraint& candidate) {
+                            return candidate.kind
+                                == vhdl::RangeKind::array_index;
+                        });
+                    const auto text
+                        = call_frames_.back().string_values.find(formal);
+                    const bool known_text
+                        = text != call_frames_.back().string_values.end()
+                        && text->second;
+                    const auto actual = known_text
+                        ? std::nullopt
+                        : vhdl_frame_actual(formal);
+                    if (index != subtype.constraints.end()
+                        && (known_text || !actual
+                            || vhdl_reads_dynamic_object(*actual, 0U))) {
+                        if (!known_text || !index->left || !index->right) {
+                            return refuse();
+                        }
+                        const bool null_range = index->null
+                            || (*index->left != *index->right
+                                && index->descending
+                                    != (*index->left > *index->right));
+                        const auto length = null_range ? std::uint64_t { }
+                            : (*index->left > *index->right
+                                      ? static_cast<std::uint64_t>(*index->left)
+                                          - static_cast<std::uint64_t>(*index->right)
+                                      : static_cast<std::uint64_t>(*index->right)
+                                          - static_cast<std::uint64_t>(*index->left))
+                                + 1U;
+                        if (length != text->second->size()) {
+                            return refuse();
+                        }
+                    }
+                    // A scalar actual with no value here: its formal's
+                    // subtype check (4.2.2.2) is left to run time too
+                    // (KF-1217-68: `f(i)`, f(x : natural) return 5, i = -1).
+                    if (index == subtype.constraints.end() && !known_text
+                        && actual && vhdl_reads_dynamic_object(*actual, 0U)) {
+                        const auto range
+                            = vhdl_frame_scalar_range(formal, *view->vhdl, false);
+                        if (!range || *range) {
+                            return refuse();
+                        }
+                    }
+                }
                 if (found == call_frames_.back().values.end()
                     || !found->second || !view || view->vhdl == nullptr) {
                     continue;

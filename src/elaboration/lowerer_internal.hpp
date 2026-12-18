@@ -1907,6 +1907,13 @@ private:
     };
     [[nodiscard]] std::optional<HirVhdlSlicePositions>
     lower_hir_vhdl_slice_positions(semantic::ExpressionId slice_id);
+    // The positions of a slice's bounds counted from the left end of the
+    // object its chain of slice prefixes names (`v(2 to 5)(2 to 3)`: 2, 3).
+    [[nodiscard]] std::optional<HirVhdlSlicePositions>
+    lower_hir_vhdl_slice_root_positions(semantic::ExpressionId slice_id,
+        std::size_t depth = 0U);
+    // A written slice or a range-attribute slice (`s(r'range)`, 8.5).
+    [[nodiscard]] bool hir_vhdl_slice_form(semantic::ExpressionId expression) const;
     // `whole` with the characters at `positions` (a slice's, possibly
     // null) replaced by `part` (IEEE 1076-2008 8.5).
     void emit_hir_vhdl_string_splice(StringRegisterId whole, StringRegisterId part,

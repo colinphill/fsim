@@ -5681,6 +5681,60 @@ bool Lowerer::hir_vhdl_written_name_slice(const semantic::ExpressionId slice) co
         && base->vhdl->kind == semantic::vhdl::ExpressionKind::name;
 }
 
+bool Lowerer::hir_vhdl_slice_form(const semantic::ExpressionId expression_id) const
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr) {
+        return false;
+    }
+    const auto& form = *expression->vhdl;
+    return (form.kind == semantic::vhdl::ExpressionKind::slice
+               && form.operands.size() == 3U)
+        || (form.kind == semantic::vhdl::ExpressionKind::index
+            && form.operands.size() == 2U
+            && form.interpretation == semantic::vhdl::Interpretation::slice);
+}
+
+std::optional<Lowerer::HirVhdlSlicePositions>
+Lowerer::lower_hir_vhdl_slice_root_positions(
+    const semantic::ExpressionId slice_id, const std::size_t depth)
+{
+    const auto expression = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(slice_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->operands.empty()) {
+        return std::nullopt;
+    }
+    const auto prefix = expression->vhdl->operands.front();
+    if (!hir_vhdl_slice_form(prefix)) {
+        return lower_hir_vhdl_slice_positions(slice_id);
+    }
+    if (depth >= 64U) {
+        return std::nullopt;
+    }
+    // A slice keeps its prefix's index values (8.5): the positions within
+    // the inner slice, moved by the inner slice's first position in the
+    // object (positions count from 0; audit r35 O1: `v(2 to 5)(2 to 3) :=
+    // "XY"` wrote from the first character).
+    const auto inner = lower_hir_vhdl_slice_root_positions(prefix, depth + 1U);
+    const auto outer = inner ? lower_hir_vhdl_slice_positions(slice_id)
+                             : std::nullopt;
+    if (!outer) {
+        return std::nullopt;
+    }
+    const auto offset = inner->first;
+    const auto moved = [&](const RegisterId position) {
+        const auto result = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(IntegerBinary {
+            IntegerBinaryOperator::add, result, position, offset });
+        return result;
+    };
+    return HirVhdlSlicePositions { moved(outer->first), moved(outer->last) };
+}
+
 std::optional<Lowerer::HirVhdlSlicePositions>
 Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
 {
@@ -5712,11 +5766,20 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
         // designated STRING, a formal's, KF-1217-54): positions from its
         // run-time left bound and direction. The slice's direction against
         // its prefix's is checked where the slice is read.
-        if (!hir_vhdl_runtime_string_prefix(slice.operands.front())) {
-            return std::nullopt;
+        std::optional<HirVhdlStringIndexBase> base;
+        if (hir_vhdl_runtime_string_prefix(slice.operands.front())) {
+            base = lower_hir_vhdl_string_index_base(
+                hir_vhdl_runtime_string_bounds(slice.operands.front()));
+        } else if (hir_vhdl_slice_form(slice.operands.front())) {
+            // A slice of a slice whose range only run time gives
+            // (`v(k to 5)(3 to 4)`): the inner slice's own index range
+            // (8.5), as its value is read (audit r35 O1).
+            const auto inner = lower_hir_vhdl_string_slice(slice.operands.front());
+            if (inner) {
+                base = HirVhdlStringIndexBase {
+                    inner->left, inner->descending_register, inner->descending };
+            }
         }
-        const auto base = lower_hir_vhdl_string_index_base(
-            hir_vhdl_runtime_string_bounds(slice.operands.front()));
         if (!base) {
             return std::nullopt;
         }

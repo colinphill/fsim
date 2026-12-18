@@ -20263,7 +20263,19 @@ Lowerer::compute_hir_vhdl_function_result_proof(
     // packed result representation. The two targetless IEEE vector types are
     // known one-dimensional arrays; other targetless spellings fail closed.
     const semantic::vhdl::TypeDefinition* return_array = nullptr;
-    if (return_subtype->type_mark.target.valid()) {
+    // A subtype of a STD.STANDARD vector (`subtype bits is bit_vector`) has
+    // a retained declaration but no retained base type payload: it is that
+    // vector, as a targetless mark is (KF-1217-64).
+    const bool standard_vector_subtype_return
+        = return_subtype->type_mark.target.valid()
+        && semantic::vhdl_base_type_definition(
+               *specialized_hir_unit_, return_subtype->type_mark.target)
+            == nullptr
+        && semantic::vhdl::is_standard_array_builtin(standard_return_identity)
+        && standard_return_identity
+            != semantic::vhdl::BuiltinTypeIdentity::std_standard_string;
+    if (return_subtype->type_mark.target.valid()
+        && !standard_vector_subtype_return) {
         return_array = semantic::vhdl_base_type_definition(
             *specialized_hir_unit_, return_subtype->type_mark.target);
         if (return_array == nullptr
@@ -20280,7 +20292,8 @@ Lowerer::compute_hir_vhdl_function_result_proof(
         const bool targetless_ieee_vector
             = identity == BuiltinType::ieee_std_logic_1164_std_logic_vector
             || identity == BuiltinType::ieee_std_logic_1164_std_ulogic_vector;
-        if (!targetless_standard_array && !targetless_ieee_vector) {
+        if (!targetless_standard_array && !targetless_ieee_vector
+            && !standard_vector_subtype_return) {
             return std::nullopt;
         }
     }
@@ -20333,8 +20346,11 @@ Lowerer::compute_hir_vhdl_function_result_proof(
             || !returned_formal->vhdl->subtype) {
             return std::nullopt;
         }
+        // The effective subtype carries the STANDARD identity of a mark
+        // that is a subtype of a STANDARD vector (KF-1217-64).
         const auto formal_identity = hir_vhdl_standard_array_builtin_type(
-            *returned_formal->vhdl->subtype,
+            hir_effective_vhdl_subtype(*returned_formal->vhdl->subtype)
+                .value_or(*returned_formal->vhdl->subtype),
             returned_formal->vhdl->scope, hir_resolver());
         if (formal_identity != standard_return_identity) {
             return std::nullopt;

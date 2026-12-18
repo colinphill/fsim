@@ -36757,6 +36757,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_string_piece(
             destination, std::string(1U, static_cast<char>(*code)) });
         return destination;
     }
+    // The element is the character itself, a control character too
+    // (`character'val(1)`), never its image (audit r35 O4: "soh").
+    if (const auto value = lower_hir_expression(operand, 8U);
+        value && register_width(*value) == 8U) {
+        const auto destination = allocate_string_register();
+        process_.operations.emplace_back(
+            LoadStringConstant { destination, std::string { } });
+        process_.operations.emplace_back(hir_format_packed(destination, *value,
+            8U, runtime::simir::OutputFormat::character));
+        return destination;
+    }
     return lower_hir_vhdl_runtime_image(operand, std::nullopt,
         runtime::simir::OutputFormat::character, false);
 }
