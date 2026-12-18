@@ -2296,7 +2296,12 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     // bodies (one to three instances, about 1000 instructions per run)
     // compiled twice for no gain; 4096 and 16384 measured alike, mixed b0
     // 3.33 -> 3.24 s, default budget 2.68 -> 2.63 s.
-    constexpr std::size_t two_state_min_weight { 4096 };
+    // FSIM_STATIC_KERNEL_TWO_STATE_WEIGHT overrides it (measurement).
+    static const std::size_t two_state_min_weight = [] {
+        const char* text = std::getenv("FSIM_STATIC_KERNEL_TWO_STATE_WEIGHT");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                               : std::size_t { 4096 };
+    }();
     for (std::size_t index = 0U; index < templates_.size(); ++index) {
         // Instances times size estimates how much run time a template
         // carries; only the heaviest get the slower optimizing backend.

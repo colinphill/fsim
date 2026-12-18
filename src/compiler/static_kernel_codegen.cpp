@@ -6255,6 +6255,14 @@ private:
                 // Frames address the register file by index: no register
                 // of the body is local.
                 return false;
+            case KOp::string_report:
+                // A report of a constant message (Report: a failed language
+                // check's message, a report statement's literal) names no
+                // register; its helper (fsim_sk_report) ignores the register
+                // file, and its deoptimizing or failing exits flush the
+                // locals (failure_block_). A computed message's helper reads
+                // its severity register through the pointer.
+                return inst.sub == detail::string_report_constant;
             case KOp::suspend:
                 return true;
             default:
@@ -26217,11 +26225,22 @@ private:
         if (const char* dump = std::getenv("FSIM_STATIC_KERNEL_DUMP_IR")) {
             // Diagnostic: the IR handed to instruction selection, one file per
             // group, preceded by the template index of each function.
-            auto file = support::native_fs::open_ofstream(
-                std::filesystem::path { dump }
+            // A generation compiles several groups of one tier (a
+            // template's two-state variant is another group): each later
+            // one gets the next free number (-2, -3, ...) after the tier.
+            const auto stem = std::filesystem::path { dump }
                 / ("static-kernel-" + std::to_string(generation_)
                     + (chunk != 0U ? "-" + std::to_string(chunk) : std::string { })
-                    + (tier == 2U ? "-hot.ll" : tier == 1U ? "-warm.ll" : "-cold.ll")));
+                    + (tier == 2U ? "-hot" : tier == 1U ? "-warm" : "-cold"));
+            static std::mutex dump_names;
+            const std::scoped_lock lock { dump_names };
+            auto path = stem;
+            path += ".ll";
+            for (std::size_t copy = 2U; std::filesystem::exists(path); ++copy) {
+                path = stem;
+                path += "-" + std::to_string(copy) + ".ll";
+            }
+            auto file = support::native_fs::open_ofstream(path);
             std::string text;
             llvm::raw_string_ostream stream(text);
             module->print(stream, nullptr);
