@@ -1308,6 +1308,39 @@ Lowerer::hir_vhdl_shaped_element_selectors(
     return { local, selectors };
 }
 
+std::optional<std::pair<frontend::ValueDomain, std::size_t>>
+Lowerer::hir_vhdl_shaped_enumeration_bound(
+    const semantic::ExpressionId expression_id, const HirVhdlShapedAttributeUse& use) const
+{
+    if (use.attribute != VhdlShapedAttribute::left && use.attribute != VhdlShapedAttribute::right
+        && use.attribute != VhdlShapedAttribute::low
+        && use.attribute != VhdlShapedAttribute::high) {
+        return std::nullopt;
+    }
+    static_cast<void>(expression_id);
+    // The index type is that of the bounds the object's index constraint
+    // writes (the stored typing of the attribute name gives none).
+    if (use.local == nullptr || use.dimension >= use.local->profile.constraints.size()) {
+        return std::nullopt;
+    }
+    const auto& range = use.local->profile.constraints[use.dimension];
+    for (const auto& written : { range.left_expression, range.right_expression }) {
+        if (!written) {
+            continue;
+        }
+        const auto domain = hir_expression_domain(*written, hir_process_scope_);
+        const auto width = hir_expression_width(*written, hir_process_scope_);
+        if (!domain || !width || *width == 0U || *width >= 64U) {
+            continue;
+        }
+        if (*domain == frontend::ValueDomain::Bit2 || *domain == frontend::ValueDomain::Boolean) {
+            return std::pair { *domain, *width };
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 std::optional<Lowerer::HirVhdlShapedAttributeUse>
 Lowerer::hir_vhdl_shaped_attribute(
     const semantic::ExpressionId expression_id) const
@@ -2038,6 +2071,9 @@ std::optional<std::size_t> Lowerer::hir_vhdl_shaped_width(
         return 1U;
     }
     if (const auto use = hir_vhdl_shaped_attribute(expression_id)) {
+        if (const auto bound = hir_vhdl_shaped_enumeration_bound(expression_id, *use)) {
+            return bound->second;
+        }
         return use->attribute == VhdlShapedAttribute::ascending
             ? 1U
             : static_cast<std::size_t>(
@@ -2098,6 +2134,9 @@ std::optional<frontend::ValueDomain> Lowerer::hir_vhdl_shaped_domain(
         return path->member->domain;
     }
     if (const auto use = hir_vhdl_shaped_attribute(expression_id)) {
+        if (const auto bound = hir_vhdl_shaped_enumeration_bound(expression_id, *use)) {
+            return bound->first;
+        }
         return use->attribute == VhdlShapedAttribute::ascending
             ? frontend::ValueDomain::Boolean
             : frontend::ValueDomain::Integer;
@@ -2477,6 +2516,31 @@ Lowerer::lower_hir_vhdl_shaped_expression(
             return std::optional<RegisterId> { };
         }
         const bool boolean = use->attribute == VhdlShapedAttribute::ascending;
+        // A bound of an enumeration index is a value of the index type, of
+        // its width (16.2.3; audit r47 A1: `bit'image(w'left)` printed 32
+        // digits): its position queried, then narrowed.
+        if (const auto enumeration = hir_vhdl_shaped_enumeration_bound(expression_id, *use)) {
+            const auto position = allocate_register(64U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::query,
+                { },
+                bound->local.container,
+                position,
+                { },
+                { },
+                { },
+                use->dimension,
+                use->attribute,
+                64U,
+                { },
+            });
+            const auto value = allocate_register(enumeration->second, enumeration->first);
+            process_.operations.emplace_back(CopyRegister { value,
+                resize_register(position, enumeration->second, false) });
+            return std::optional { expected_width != 0U && expected_width != enumeration->second
+                    ? resize_register(value, expected_width, false)
+                    : value };
+        }
         const auto width = boolean ? 1U
             : expected_width != 0U ? expected_width
             : static_cast<std::size_t>(

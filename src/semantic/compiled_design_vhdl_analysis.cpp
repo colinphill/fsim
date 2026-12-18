@@ -812,7 +812,39 @@ public:
             // object), whether or not a bound folds (audit r46 F1: a folded
             // enumeration bound sent `barr(lo to true)` down the integer
             // path).
-            const auto* const enumeration_mark = view_range != nullptr
+            // A view whose bounds both fold is remapped on the folded
+            // positions, as any static view (audit r47 A2: `charr('b' to
+            // 'c')` of an inout formal was refused on the enumeration path).
+            // So is a view whose bounds are literals (`charr('b' to 'c')`,
+            // `barr(false to true)`): the lowering names its elements.
+            const auto literal_bound = [&](const std::optional<std::int64_t> folded,
+                                           const std::optional<ExpressionId> written) {
+                if (folded) {
+                    return true;
+                }
+                const auto bound = written ? node_of(*written) : std::nullopt;
+                return bound
+                    && (bound->kind == vhdl::ExpressionKind::boolean_literal
+                        || bound->kind == vhdl::ExpressionKind::logic_literal
+                        || bound->kind == vhdl::ExpressionKind::integer_literal
+                        || (bound->kind == vhdl::ExpressionKind::name
+                            && (bound->text.starts_with('\'')
+                                || [&] {
+                                       const auto* const declaration
+                                           = bound->referenced_name
+                                               && bound->referenced_name->selected
+                                           ? design_.vhdl_hir.find_declaration(
+                                                 *bound->referenced_name->selected)
+                                           : nullptr;
+                                       return declaration != nullptr
+                                           && declaration->form
+                                               == vhdl::DeclarationForm::enumeration_literal;
+                                   }())));
+            };
+            const bool static_view = view_range != nullptr
+                && literal_bound(view_range->left, view_range->left_expression)
+                && literal_bound(view_range->right, view_range->right_expression);
+            const auto* const enumeration_mark = view_range != nullptr && !static_view
                 ? enumeration_index_mark(*viewed->view, 0U)
                 : nullptr;
             if (view_range == nullptr

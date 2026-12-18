@@ -33525,6 +33525,28 @@ std::optional<bool> Lowerer::lower_hir_vhdl_string_element_write(
         index = resize_register(*index, 32U, true);
     }
     const auto offset = lower_hir_vhdl_string_position(*base, *index);
+    // The index must belong to the string's index range (IEEE 1076-2008
+    // 8.4), as for an element read (audit r47 P2: a write outside it, a
+    // null actual's included, was dropped and the run went on). Outside
+    // when offset < 0 or offset >= length: one unsigned comparison.
+    const auto length = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(StringLength { length, *string_binding->local });
+    const auto outside = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::greater_equal_unsigned, outside, offset, length });
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch { outside, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto failure = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Report {
+        "index outside of the index range of a STRING",
+        runtime::simir::AssertionSeverity::failure,
+        runtime_source_location(hir_source_span(target_expression->vhdl->source)),
+        runtime::simir::RunTimeCheck::index_range,
+    });
+    process_.operations.emplace_back(Halt { false });
+    process_.operations[branch] = Branch { outside, failure,
+        static_cast<InstructionIndex>(process_.operations.size()),
+        UnknownBranchPolicy::when_false };
     process_.operations.emplace_back(StringReplaceByte {
         *string_binding->local,
         offset,

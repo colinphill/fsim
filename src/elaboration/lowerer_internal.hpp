@@ -1885,6 +1885,12 @@ private:
         VhdlShapedAttribute attribute { VhdlShapedAttribute::length };
         std::uint32_t dimension { };
     };
+    // The register domain and width of a 'LEFT/'RIGHT/'LOW/'HIGH of a
+    // shaped object whose index type is an enumeration type (16.2.3); none
+    // for an integer index or another attribute.
+    [[nodiscard]] std::optional<std::pair<frontend::ValueDomain, std::size_t>>
+    hir_vhdl_shaped_enumeration_bound(
+        semantic::ExpressionId expression_id, const HirVhdlShapedAttributeUse& use) const;
     // `element` constrained by the element constraints along `owner`'s
     // subtype chain (`t(open)(7 downto 0)`, IEEE 1076-2008 5.3.2.2), the
     // outermost taking precedence.
