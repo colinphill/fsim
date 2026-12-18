@@ -4067,6 +4067,24 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
             return Result { text_in_direction(*text, base->left, ascending) };
         }
     }
+    // A slice of such an object, written or by a range attribute (8.5): the
+    // bounds its evaluation gives (audit r33 L1: `string(s(x'range))`).
+    if (!left && !concatenation && hir_vhdl_runtime_string_slice(value_id)) {
+        if (const auto base = lower_hir_vhdl_string_actual_base(value_id)) {
+            const auto text = lower_hir_string_expression(value_id);
+            if (!text) {
+                return Result { std::optional<ContainerRegisterId> { } };
+            }
+            if (!base->descending_register) {
+                return Result { lower_hir_vhdl_shaped_text(
+                    profile, *text, base->left, base->descending) };
+            }
+            const auto ascending = allocate_register(1U, ValueDomain::Boolean);
+            process_.operations.emplace_back(
+                UnaryNot { ascending, *base->descending_register });
+            return Result { text_in_direction(*text, base->left, ascending) };
+        }
+    }
     if (!left) {
         return (shaped_rejected("STRING value without its bounds"),
             Result { std::optional<ContainerRegisterId> { } });

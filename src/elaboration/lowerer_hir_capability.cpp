@@ -27315,6 +27315,22 @@ std::optional<std::size_t> Lowerer::hir_expression_width(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
+    // `p(r'RANGE)` or `p(r'REVERSE_RANGE)`, a name typing decided is a slice
+    // (IEEE 1076-2008 8.5), has the length of the range r denotes: no static
+    // width unless that range is static, whatever p's own length (audit r33
+    // S1: a constrained constant's slice by a formal's range took the
+    // constant's whole width; r32 O1: a null one compared unequal to "").
+    if (const auto slice = specialized_hir_unit_->find_expression(expression_id);
+        slice && slice->vhdl != nullptr
+        && slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+        && slice->vhdl->operands.size() == 2U
+        && slice->vhdl->interpretation == semantic::vhdl::Interpretation::slice) {
+        const auto range = hir_vhdl_attribute_profile(
+            slice->vhdl->operands[1], process_scope);
+        if (!range || !range->discrete_range) {
+            return std::nullopt;
+        }
+    }
     // A PSL built-in function call (IEEE 1850-2010 5.2.3).
     if (const auto psl = hir_vhdl_psl_builtin_width(expression_id, process_scope)) {
         return *psl;

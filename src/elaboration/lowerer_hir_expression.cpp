@@ -36675,17 +36675,48 @@ Lowerer::lower_hir_vhdl_slice_bounds(const semantic::ExpressionId slice_id)
                     load_integer(1, 1U, frontend::ValueDomain::Boolean) });
                 descending_register = flipped;
             }
-        } else if (selector_node && selector_node->vhdl != nullptr
-            && !selector_node->vhdl->operands.empty()
-            && hir_vhdl_runtime_string_prefix(
-                selector_node->vhdl->operands.front())) {
+        } else if (const auto range_call = [&]() -> std::optional<semantic::ExpressionId> {
+                       // A function call's result (`f(..)'RANGE`): the bounds
+                       // its return gave, which lowering the call records
+                       // (KF-1217-3; audit r33 L2).
+                       if (!selector_node || selector_node->vhdl == nullptr
+                           || selector_node->vhdl->operands.size() != 1U) {
+                           return std::nullopt;
+                       }
+                       const auto call = specialized_hir_unit_->find_expression(
+                           selector_node->vhdl->operands.front());
+                       return call && call->vhdl != nullptr
+                               && call->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                               && !call->vhdl->predefined_attribute
+                               && hir_expression_is_string(
+                                   selector_node->vhdl->operands.front(), hir_process_scope_)
+                           ? std::optional { selector_node->vhdl->operands.front() }
+                           : std::nullopt;
+                   }();
+                   range_call
+                   || (selector_node && selector_node->vhdl != nullptr
+                       && !selector_node->vhdl->operands.empty()
+                       && hir_vhdl_runtime_string_prefix(
+                           selector_node->vhdl->operands.front()))) {
             // The range of a STRING whose index range is known only at run
-            // time (an unconstrained formal's, 4.2.2.2): its left bound,
-            // direction and length.
+            // time (an unconstrained formal's, 4.2.2.2, or a call's result):
+            // its left bound, direction and length.
             const auto range_prefix = selector_node->vhdl->operands.front();
-            const auto range_base = lower_hir_vhdl_string_index_base(
-                hir_vhdl_runtime_string_bounds(range_prefix));
-            const auto range_text = lower_hir_string_expression(range_prefix);
+            std::optional<HirVhdlStringIndexBase> range_base;
+            std::optional<StringRegisterId> range_text;
+            if (range_call) {
+                range_text = lower_hir_string_expression(range_prefix);
+                if (const auto found = hir_vhdl_string_value_bounds_.find(
+                        range_prefix.value());
+                    range_text && found != hir_vhdl_string_value_bounds_.end()) {
+                    range_base = HirVhdlStringIndexBase {
+                        found->second.left, found->second.descending, false };
+                }
+            } else {
+                range_base = lower_hir_vhdl_string_index_base(
+                    hir_vhdl_runtime_string_bounds(range_prefix));
+                range_text = lower_hir_string_expression(range_prefix);
+            }
             if (!range_base || !range_text) {
                 return std::nullopt;
             }
