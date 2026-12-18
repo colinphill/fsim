@@ -2418,6 +2418,85 @@ void Lowerer::emit_hir_vhdl_string_length_check(
     };
 }
 
+std::optional<std::uint64_t> Lowerer::hir_vhdl_static_string_length(
+    const semantic::ExpressionId expression_id, const std::size_t depth) const
+{
+    using Kind = semantic::vhdl::ExpressionKind;
+    const auto expression = specialized_hir_unit_ != nullptr && depth < 64U
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    if (!expression || expression->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto& source = *expression->vhdl;
+    const auto range_length = [](const std::int64_t left, const std::int64_t right,
+                                  const bool descending) -> std::uint64_t {
+        const bool null = descending ? left < right : left > right;
+        return null ? 0U : support::index_distance(left, right) + 1U;
+    };
+    // A slice with static bounds (8.5), written or by a range attribute.
+    if (source.kind == Kind::slice && source.operands.size() == 3U
+        && source.range_direction != semantic::vhdl::WrittenRangeDirection::none) {
+        const auto left = hir_constant_integer(source.operands[1]);
+        const auto right = hir_constant_integer(source.operands[2]);
+        if (!left || !right) {
+            return std::nullopt;
+        }
+        return range_length(*left, *right,
+            source.range_direction == semantic::vhdl::WrittenRangeDirection::downto);
+    }
+    if (source.kind == Kind::index && source.operands.size() == 2U
+        && source.interpretation == semantic::vhdl::Interpretation::slice) {
+        const auto attribute = hir_vhdl_attribute_profile(source.operands[1], hir_process_scope_);
+        if (!attribute || !attribute->discrete_range) {
+            return std::nullopt;
+        }
+        return range_length(attribute->discrete_range->left,
+            attribute->discrete_range->right, attribute->discrete_range->descending);
+    }
+    // A concatenation: its operands' lengths, an element counting one
+    // (9.2.5), unless it calls a user's "&".
+    if (((source.kind == Kind::binary
+             && source.operator_symbol == support::VhdlOperator::concat)
+            || source.kind == Kind::concatenation)
+        && !source.operands.empty()
+        && !(source.referenced_name
+            && resolve_hir_vhdl_function_call(expression_id, hir_process_scope_, 0U))) {
+        std::uint64_t total { };
+        for (const auto operand : source.operands) {
+            if (!hir_expression_is_string(operand, hir_process_scope_)) {
+                ++total;
+                continue;
+            }
+            const auto part = hir_vhdl_static_string_length(operand, depth + 1U);
+            if (!part) {
+                return std::nullopt;
+            }
+            total += *part;
+        }
+        return total;
+    }
+    if (const auto text = specialized_hir_unit_->evaluate_string_expression(expression_id)) {
+        return text->size();
+    }
+    // An object or value of a subtype with static bounds.
+    if (const auto subtype = hir_vhdl_expression_subtype(expression_id);
+        subtype && !subtype->unconstrained && hir_vhdl_predefined_string_type(*subtype)) {
+        const auto range = std::ranges::find_if(subtype->constraints,
+            [](const auto& constraint) {
+                return constraint.kind == semantic::vhdl::RangeKind::array_index;
+            });
+        if (range != subtype->constraints.end()) {
+            const auto left = hir_range_left(*range);
+            const auto right = hir_range_right(*range);
+            if (left && right) {
+                return range_length(*left, *right, range->descending);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 bool Lowerer::emit_hir_vhdl_string_subtype_length_check(
     const StringRegisterId value,
     const semantic::ExpressionId expression,
@@ -2449,6 +2528,12 @@ bool Lowerer::emit_hir_vhdl_string_subtype_length_check(
     if (length > static_cast<std::uint64_t>(
             std::numeric_limits<std::int32_t>::max())) {
         return false;
+    }
+    // A value whose length is known here and right needs no check (audit
+    // r35 P1: static slices and concatenations had it).
+    if (const auto known = hir_vhdl_static_string_length(expression);
+        known && *known == length) {
+        return true;
     }
     const auto value_length = allocate_register(32U, frontend::ValueDomain::Integer);
     process_.operations.emplace_back(StringLength { value_length, value });

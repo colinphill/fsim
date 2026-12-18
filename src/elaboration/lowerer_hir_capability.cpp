@@ -33385,6 +33385,70 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         if (!base) {
             return std::nullopt;
         }
+        // `c(r'RANGE)` typing decided is a slice (8.5) is of the prefix's
+        // subtype with the range's bounds when they are static, else
+        // unconstrained; never the element's (KF-1217-60: `c8(gb'RANGE)`,
+        // gb of another array type, was taken for a STD_ULOGIC element).
+        if (source.kind == semantic::vhdl::ExpressionKind::index
+            && source.interpretation == semantic::vhdl::Interpretation::slice
+            && source.operands.size() == 2U) {
+            auto selected = *base;
+            const auto found = std::ranges::find_if(selected.constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                });
+            // The element stride: the prefix's width over its length.
+            std::optional<std::size_t> stride;
+            if (found != selected.constraints.end() && found->left && found->right
+                && base->executable_width) {
+                const bool null = found->descending ? *found->left < *found->right
+                                                    : *found->left > *found->right;
+                const auto count = null ? std::uint64_t { 0U }
+                                        : index_distance(*found->left, *found->right) + 1U;
+                if (count != 0U && *base->executable_width % count == 0U) {
+                    stride = static_cast<std::size_t>(*base->executable_width / count);
+                }
+            }
+            const auto attribute = hir_vhdl_attribute_profile(
+                source.operands[1], hir_process_scope_);
+            if (attribute && attribute->discrete_range) {
+                const auto& range = *attribute->discrete_range;
+                semantic::vhdl::RangeConstraint constraint;
+                constraint.kind = semantic::vhdl::RangeKind::array_index;
+                constraint.left = range.left;
+                constraint.right = range.right;
+                constraint.descending = range.descending;
+                constraint.null = range.descending ? range.left < range.right
+                                                   : range.left > range.right;
+                constraint.source = source.source;
+                if (found != selected.constraints.end()) {
+                    *found = constraint;
+                } else {
+                    selected.constraints.insert(selected.constraints.begin(), constraint);
+                }
+                selected.unconstrained = false;
+                const auto count = constraint.null
+                    ? std::uint64_t { 0U }
+                    : index_distance(range.left, range.right) + 1U;
+                if (constraint.null) {
+                    selected.executable_width = 0U;
+                } else if (stride) {
+                    selected.executable_width = count * *stride;
+                } else {
+                    selected.executable_width.reset();
+                }
+            } else {
+                std::erase_if(selected.constraints,
+                    [](const semantic::vhdl::RangeConstraint& constraint) {
+                        return constraint.kind == semantic::vhdl::RangeKind::array_index;
+                    });
+                if (selected.constraints.empty()) {
+                    selected.unconstrained = true;
+                }
+                selected.executable_width.reset();
+            }
+            return selected;
+        }
         const auto array = base->type_mark.target.valid()
             ? vhdl_array_definition(
                   *specialized_hir_unit_, base->type_mark.target)

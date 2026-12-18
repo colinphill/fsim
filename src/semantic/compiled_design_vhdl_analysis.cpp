@@ -5500,6 +5500,41 @@ private:
                 break;
             }
         }
+        // A mark of a subtype declaration written without a constraint
+        // denotes that subtype (6.3), unconstrained when the subtype it
+        // names is (5.3.2.2): `subtype T is BIT_VECTOR`, or a subtype of
+        // such a subtype, followed to the indication that decides it.
+        if (!indication->unconstrained && indication->constraints.empty()
+            && indication->element_constraints.empty()) {
+            auto selected = mark.selected;
+            // A chain of subtype declarations is finite (each names one
+            // declared before it, 12.3); the bound only guards a malformed
+            // HIR.
+            for (std::size_t depth = 0U; selected && depth < 256U; ++depth) {
+                const auto* const named = design_.vhdl_hir.find_declaration(*selected);
+                if (named == nullptr || named->form != vhdl::DeclarationForm::subtype
+                    || !named->subtype || !named->subtype->constraints.empty()
+                    || !named->subtype->element_constraints.empty()) {
+                    break;
+                }
+                if (named->subtype->unconstrained) {
+                    indication->unconstrained = true;
+                    break;
+                }
+                const auto& next = named->subtype->written_type_mark;
+                if (next && !next->selected
+                    && vhdl::standard_array_element(next->standard)
+                        != support::StandardDeclaration::none) {
+                    // An unconstrained STANDARD array (16.3).
+                    indication->unconstrained = true;
+                    break;
+                }
+                if (!next || !next->selected || next->selected_parts != 0U) {
+                    break;
+                }
+                selected = next->selected;
+            }
+        }
         check_range_constraint(*indication);
         check_index_constraint(*indication);
     }

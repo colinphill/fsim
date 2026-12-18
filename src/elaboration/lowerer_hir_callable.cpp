@@ -24361,6 +24361,34 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_index_subtype_range(
     return std::nullopt;
 }
 
+std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_array_index_subtype(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    if (subtype.type_mark.target.valid()) {
+        const auto* definition = semantic::vhdl_base_type_definition(
+            *specialized_hir_unit_, subtype.type_mark.target);
+        if (definition != nullptr) {
+            if (definition->form != semantic::vhdl::TypeForm::array
+                || definition->array_dimensions.size() != 1U) {
+                return std::nullopt;
+            }
+            return hir_vhdl_index_subtype_range(
+                definition->array_dimensions.front().index_subtype);
+        }
+    }
+    // The STD.STANDARD vectors without a retained type payload (a subtype
+    // of one too), by the STANDARD row the mark denotes (12.3): STRING is
+    // indexed by POSITIVE, the others by NATURAL (IEEE 1076-2008 5.3.2.2,
+    // 16.3). The IEEE vectors always have a declaration.
+    semantic::vhdl::Name index_name;
+    index_name.standard = semantic::vhdl::standard_array_index(
+        hir_vhdl_standard_type(subtype));
+    if (index_name.standard == support::StandardDeclaration::none) {
+        return std::nullopt;
+    }
+    return hir_vhdl_index_subtype_range(index_name);
+}
+
 std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_literal_actual_range(
     const semantic::ExpressionId actual,
     const semantic::vhdl::SubtypeIndication& formal) const
@@ -24386,30 +24414,7 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_literal_actual_range(
     // A string literal is a positional aggregate of its characters (IEEE
     // 1076-2008 9.3.2, 9.3.3.3): it starts at the index subtype's left
     // bound and runs in that subtype's direction.
-    std::optional<HirPackedRange> index;
-    if (formal.type_mark.target.valid()) {
-        const auto* definition = semantic::vhdl_base_type_definition(
-            *specialized_hir_unit_, formal.type_mark.target);
-        if (definition == nullptr
-            || definition->form != semantic::vhdl::TypeForm::array
-            || definition->array_dimensions.size() != 1U) {
-            return std::nullopt;
-        }
-        index = hir_vhdl_index_subtype_range(
-            definition->array_dimensions.front().index_subtype);
-    } else {
-        // The STD.STANDARD vectors without a retained type payload, by the
-        // STANDARD row the mark denotes (12.3): STRING is indexed by
-        // POSITIVE, the others by NATURAL (IEEE 1076-2008 5.3.2.2, 16.3).
-        // The IEEE vectors always have a declaration.
-        semantic::vhdl::Name index_name;
-        index_name.standard = semantic::vhdl::standard_array_index(
-            hir_vhdl_standard_type(formal));
-        if (index_name.standard == support::StandardDeclaration::none) {
-            return std::nullopt;
-        }
-        index = hir_vhdl_index_subtype_range(index_name);
-    }
+    const auto index = hir_vhdl_array_index_subtype(formal);
     const auto count = literal->vhdl->decoded_string->size();
     if (!index || count > static_cast<std::size_t>(
                               std::numeric_limits<std::int32_t>::max())) {
@@ -24608,9 +24613,15 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
         const auto referenced_type = subtype.type_mark.target.valid()
             ? specialized_hir_unit_->find_type(subtype.type_mark.target)
             : std::nullopt;
+        // A STD.STANDARD vector has no retained type payload; neither has
+        // the base of a subtype of one (`subtype T is BIT_VECTOR`,
+        // KF-1217-57), whose own declaration is retained.
         const bool package_type_payload_missing
             = !subtype.type_mark.target.valid() || !referenced_type
-            || referenced_type->vhdl == nullptr;
+            || referenced_type->vhdl == nullptr
+            || semantic::vhdl_base_type_definition(
+                   *specialized_hir_unit_, subtype.type_mark.target)
+                == nullptr;
         if (!package_type_payload_missing) {
             return std::nullopt;
         }
@@ -31957,11 +31968,21 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             process_.operations.emplace_back(CopyStringRegister {
                 *string_copy_out[index], *string_copy_values[index] });
         }
+        std::optional<StringRegisterId> changed = string_copy_values[index]
+            ? string_copy_out[index]
+            : std::nullopt;
         if (index < string_slice_actuals.size() && string_slice_actuals[index]
             && string_copy_out[index]) {
             // The formal's value replaces the slice's positions.
             const auto& slice = *string_slice_actuals[index];
             emit_hir_vhdl_string_splice(slice.whole, *string_copy_out[index], slice.positions);
+            changed = slice.whole;
+        }
+        // An actual that is a LINE's designated STRING (`l.all`, `l(2 to
+        // 5)`): the object takes the value, before the views are reloaded
+        // below (audit r35 S3: the reload put the old text back).
+        if (changed && hir_vhdl_line_view_owners_.contains(*changed)) {
+            publish_hir_vhdl_line_view(*changed);
         }
     }
     for (std::size_t index { }; index < line_copy_values.size()

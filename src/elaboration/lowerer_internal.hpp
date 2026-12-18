@@ -3037,6 +3037,11 @@ private:
     // that is a constrained STRING subtype with static bounds (IEEE
     // 1076-2008 9.3.5, 4.2.2.1, 14.6): `what` names the value in the
     // failure. False when the bounds' length is not representable.
+    // The length of a STRING value when it is known before run time: a
+    // slice with static bounds, a concatenation of such, a static value, an
+    // object of a subtype with static bounds.
+    [[nodiscard]] std::optional<std::uint64_t> hir_vhdl_static_string_length(
+        semantic::ExpressionId expression, std::size_t depth = 0U) const;
     [[nodiscard]] bool emit_hir_vhdl_string_subtype_length_check(
         StringRegisterId value, semantic::ExpressionId expression,
         const semantic::vhdl::SubtypeIndication& subtype,
@@ -3583,6 +3588,11 @@ private:
     // constraint, its type's range, or a predefined INTEGER subtype.
     [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_index_subtype_range(
         const semantic::vhdl::Name& name) const;
+    // The index subtype S of a one-dimensional array subtype's base type
+    // (IEEE 1076-2008 5.3.2.2): a declared array type's, or a STD.STANDARD
+    // vector's by its row (POSITIVE for STRING, NATURAL for the others).
+    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_array_index_subtype(
+        const semantic::vhdl::SubtypeIndication& subtype) const;
     // The range a string literal actual gives an unconstrained one-dimensional
     // array formal: from the index subtype's left bound in its direction.
     [[nodiscard]] std::optional<HirPackedRange>

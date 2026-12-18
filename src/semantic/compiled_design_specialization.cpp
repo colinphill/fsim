@@ -13900,7 +13900,14 @@ private:
         }
         // An indexed name denotes an element of the named array, so the
         // attribute is the element subtype's (IEEE 1076-2008 8.4, 16.2.3).
-        // A slice or a nested selection is left to elaboration.
+        // A slice or a nested selection is left to elaboration: a slice by
+        // a range attribute (`c(g'RANGE)`, 8.5) is written as an index that
+        // typing took for a slice (KF-1217-58: its 'LENGTH was the element
+        // type's, 9 for STD_ULOGIC).
+        if (prefix->vhdl->kind == vhdl::ExpressionKind::index
+            && prefix->vhdl->interpretation == vhdl::Interpretation::slice) {
+            return std::nullopt;
+        }
         // Integer indices of a multidimensional object keep the call form,
         // the object's name with one actual per index.
         const bool indexed_call = prefix->vhdl->kind == vhdl::ExpressionKind::call

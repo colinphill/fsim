@@ -18337,6 +18337,73 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                             other_null, *bounds->descending_register,
                             descending_null, ascending_null });
                     }
+                    // A slice that is not null has both bounds in its
+                    // prefix's index range and the prefix's direction (8.5;
+                    // audit r35 S2: the fold skipped the checks evaluating
+                    // the slice makes).
+                    const auto prefix_subtype
+                        = hir_vhdl_expression_subtype(other->vhdl->operands.front());
+                    const auto prefix_range = prefix_subtype
+                        ? std::ranges::find_if(prefix_subtype->constraints,
+                              [](const semantic::vhdl::RangeConstraint& constraint) {
+                                  return constraint.kind
+                                      == semantic::vhdl::RangeKind::array_index;
+                              })
+                        : decltype(prefix_subtype->constraints.end()) { };
+                    const auto prefix_left = prefix_subtype
+                            && prefix_range != prefix_subtype->constraints.end()
+                        ? hir_range_left(*prefix_range)
+                        : std::nullopt;
+                    const auto prefix_right = prefix_left
+                        ? hir_range_right(*prefix_range)
+                        : std::nullopt;
+                    if (prefix_left && prefix_right) {
+                        const auto location
+                            = runtime_source_location(hir_source_span(other->vhdl->source));
+                        const auto branch
+                            = static_cast<InstructionIndex>(process_.operations.size());
+                        process_.operations.emplace_back(Branch {
+                            other_null, 0U, 0U, UnknownBranchPolicy::when_false });
+                        const auto checks
+                            = static_cast<InstructionIndex>(process_.operations.size());
+                        const bool prefix_descending = prefix_range->descending;
+                        RegisterId same_direction = load_integer(
+                            bounds->descending == prefix_descending ? 1 : 0, 1U,
+                            frontend::ValueDomain::Boolean);
+                        if (bounds->descending_register) {
+                            same_direction = compare(BinaryOperator::equal,
+                                *bounds->descending_register,
+                                load_integer(prefix_descending ? 1 : 0, 1U,
+                                    frontend::ValueDomain::Bit2));
+                        }
+                        process_.operations.emplace_back(Assert {
+                            same_direction,
+                            "VHDL slice direction differs from the direction of "
+                            "the index range of its prefix",
+                            runtime::simir::AssertionSeverity::failure,
+                            location,
+                            runtime::simir::RunTimeCheck::index_range,
+                        });
+                        const auto lower = std::min(*prefix_left, *prefix_right);
+                        const auto upper = std::max(*prefix_left, *prefix_right);
+                        process_.operations.emplace_back(IntegerCheck {
+                            bounds->left, lower, upper,
+                            runtime::simir::RunTimeCheck::index_range });
+                        process_.operations.emplace_back(IntegerCheck {
+                            bounds->right, lower, upper,
+                            runtime::simir::RunTimeCheck::index_range });
+                        process_.operations[branch] = Branch { other_null,
+                            static_cast<InstructionIndex>(process_.operations.size()),
+                            checks, UnknownBranchPolicy::when_false };
+                    } else if (hir_expression_is_string(other_id, hir_process_scope_)) {
+                        // A STRING known only at run time: evaluating the
+                        // slice checks it.
+                        if (!lower_hir_vhdl_string_slice(other_id)) {
+                            return std::nullopt;
+                        }
+                    } else {
+                        return std::nullopt;
+                    }
                     // The null operand on the left: = and >= hold when the
                     // other is null, /= and < when it is not, <= always,
                     // > never; mirrored on the right.
@@ -36952,10 +37019,30 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
                 break;
             }
         }
-        base = HirVhdlStringIndexBase {
-            load_integer(prefix_left.value_or(1), 32U,
-                frontend::ValueDomain::Integer),
-            std::nullopt, prefix_descending };
+        const auto inner = !prefix_left
+            ? specialized_hir_unit_->find_expression(slice->vhdl->operands[0])
+            : std::nullopt;
+        if (inner && inner->vhdl != nullptr
+            && (inner->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+                || (inner->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                    && inner->vhdl->interpretation
+                        == semantic::vhdl::Interpretation::slice))) {
+            // A slice of a slice whose bounds are known only at run time
+            // (`va(k + 1 to 5)(3 to 4)`) is indexed by the inner slice's own
+            // index range (8.5), not one from 1 (KF-1217-50).
+            const auto lowered = lower_hir_vhdl_string_slice(slice->vhdl->operands[0]);
+            if (!lowered) {
+                return std::nullopt;
+            }
+            base = HirVhdlStringIndexBase {
+                lowered->left, lowered->descending_register, lowered->descending };
+            source_string = lowered->text;
+        } else {
+            base = HirVhdlStringIndexBase {
+                load_integer(prefix_left.value_or(1), 32U,
+                    frontend::ValueDomain::Integer),
+                std::nullopt, prefix_descending };
+        }
     }
     if (!source_string) {
         source_string = lower_hir_string_expression(slice->vhdl->operands[0]);

@@ -5045,6 +5045,61 @@ Lowerer::lower_hir_vhdl_shaped_container(
         }
         process_.operations.emplace_back(std::move(append));
     }
+    // The result's direction is that of the index subtype S of its base
+    // type and its left bound is S'LEFT, whatever its operands' bounds
+    // (IEEE 1076-2008 9.2.5 a, b); when every operand is null it is the
+    // right operand, which the appends left in place (KF-1217-59).
+    if (profile->constraints.size() == 1U) {
+        const auto index = hir_vhdl_array_index_subtype(profile->subtype);
+        if (!index) {
+            return std::nullopt;
+        }
+        const auto length = allocate_register(64U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, result, length, { }, { },
+            { }, 0U, VhdlShapedAttribute::length, 64U, { } });
+        const auto empty = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary { BinaryOperator::equal, empty,
+            length, load_integer(0, 64U, frontend::ValueDomain::Integer) });
+        const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            empty, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto rebase = static_cast<InstructionIndex>(process_.operations.size());
+        const auto left = load_integer(index->left, 64U, frontend::ValueDomain::Integer);
+        const auto steps = allocate_register(64U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(IntegerBinary { IntegerBinaryOperator::subtract,
+            steps, length, load_integer(1, 64U, frontend::ValueDomain::Integer) });
+        const auto right = allocate_register(64U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(IntegerBinary {
+            index->descending ? IntegerBinaryOperator::subtract
+                              : IntegerBinaryOperator::add,
+            right, left, steps });
+        // Its right bound belongs to S (9.2.5).
+        process_.operations.emplace_back(IntegerCheck { right,
+            std::min(index->left, index->right), std::max(index->left, index->right),
+            runtime::simir::RunTimeCheck::index_range });
+        const auto rebased = allocate_container_register(profile->type);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::create,
+            rebased,
+            { },
+            load_constant(profile->element_default, profile->element_domain),
+            { left, right },
+            { static_cast<std::uint8_t>(index->descending ? 1U : 0U) },
+            profile->type,
+            0U,
+            VhdlShapedAttribute::length,
+            0U,
+            { },
+        });
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::assign, rebased, result, { }, { }, { },
+            profile->type, 0U, VhdlShapedAttribute::length, 0U, { } });
+        process_.operations.emplace_back(CopyContainerRegister { result, rebased });
+        process_.operations[branch] = Branch { empty,
+            static_cast<InstructionIndex>(process_.operations.size()), rebase,
+            UnknownBranchPolicy::when_false };
+    }
     return std::pair { result, std::move(*profile) };
 }
 
