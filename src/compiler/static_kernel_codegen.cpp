@@ -7597,8 +7597,33 @@ private:
         if (width >= 64U) {
             return value;
         }
+        if (width == 8U || width == 16U || width == 32U) {
+            // One movsx in unoptimized code, against a shift pair (closure
+            // audit item 2: a 32-bit integer statement sign-extends each
+            // operand).
+            return builder_.CreateSExt(builder_.CreateTrunc(value,
+                                           builder_.getIntNTy(width)),
+                i64_);
+        }
         auto* shift = constant(64U - width);
         return builder_.CreateAShr(builder_.CreateShl(value, shift), shift);
+    }
+
+    /// The low `width` bits of `value`, zero-extended: for 8, 16 and 32 bits
+    /// a truncation and extension (one move in unoptimized code) instead of
+    /// a mask that x86 must first load into a register.
+    [[nodiscard]] llvm::Value* low_bits(llvm::Value* value,
+        const std::uint32_t width)
+    {
+        if (width >= 64U) {
+            return value;
+        }
+        if (width == 8U || width == 16U || width == 32U) {
+            return builder_.CreateZExt(builder_.CreateTrunc(value,
+                                           builder_.getIntNTy(width)),
+                i64_);
+        }
+        return builder_.CreateAnd(value, constant(mask_of(width)));
     }
 
     [[nodiscard]] Pair emit_binary(const KInst& inst, const Pair l, const Pair r)
@@ -7635,6 +7660,21 @@ private:
                 unknown };
         case BinaryOperator::equal:
         case BinaryOperator::not_equal: {
+            if (const auto* none = llvm::dyn_cast<llvm::ConstantInt>(unknown);
+                none != nullptr && none->isZero()) {
+                // No unknown bit (two-state code): one compare of the low
+                // bits (cmp + set in unoptimized code).
+                const bool narrow = width == 8U || width == 16U || width == 32U;
+                auto* left = narrow
+                    ? builder_.CreateTrunc(l.a, builder_.getIntNTy(width))
+                    : low_bits(l.a, width);
+                auto* right = narrow
+                    ? builder_.CreateTrunc(r.a, builder_.getIntNTy(width))
+                    : low_bits(r.a, width);
+                return scalar_bool(operation == BinaryOperator::not_equal
+                        ? builder_.CreateICmpNE(left, right)
+                        : builder_.CreateICmpEQ(left, right));
+            }
             // A known differing bit decides the relation (IEEE 1800-2017
             // 11.4.5).
             auto* differ = nonzero(builder_.CreateAnd(
@@ -7726,17 +7766,17 @@ private:
         case BinaryOperator::add_unsigned:
         case BinaryOperator::add_signed:
             return select(has_unknown, x_value(width),
-                { builder_.CreateAnd(builder_.CreateAdd(l.a, r.a), m),
+                { low_bits(builder_.CreateAdd(l.a, r.a), width),
                     constant(0U) });
         case BinaryOperator::subtract_unsigned:
         case BinaryOperator::subtract_signed:
             return select(has_unknown, x_value(width),
-                { builder_.CreateAnd(builder_.CreateSub(l.a, r.a), m),
+                { low_bits(builder_.CreateSub(l.a, r.a), width),
                     constant(0U) });
         case BinaryOperator::multiply_unsigned:
         case BinaryOperator::multiply_signed:
             return select(has_unknown, x_value(width),
-                { builder_.CreateAnd(builder_.CreateMul(l.a, r.a), m),
+                { low_bits(builder_.CreateMul(l.a, r.a), width),
                     constant(0U) });
         case BinaryOperator::divide_unsigned:
         case BinaryOperator::modulo_unsigned: {
@@ -23529,7 +23569,7 @@ private:
             : builder_.CreateSelect(builder_.CreateICmpSLT(value, constant(0U)), negated,
                   value);
         last_unknown_ = constant(0U);
-        return { builder_.CreateAnd(result, m), constant(0U) };
+        return { low_bits(result, width), constant(0U) };
     }
 
     /// Inline integer_binary_value (IEEE 1076-2019 9.2.7, 9.2.8 on INTEGER):
@@ -23567,10 +23607,17 @@ private:
                 return { builder_.CreateExtractValue(call, 0U),
                     builder_.CreateExtractValue(call, 1U) };
             }
-            auto* plain = kind == 0 ? builder_.CreateAdd(a, b)
-                : kind == 1         ? builder_.CreateSub(a, b)
-                                    : builder_.CreateMul(a, b);
-            return { plain, builder_.CreateICmpNE(plain, sign_extend(plain, 32U)) };
+            // 32-bit operands: the 32-bit operation's overflow flag (add or
+            // imul, then jo), the result sign-extended back; it differs from
+            // the exact 64-bit result only when that flag is set.
+            const auto id = kind == 0 ? llvm::Intrinsic::sadd_with_overflow
+                : kind == 1           ? llvm::Intrinsic::ssub_with_overflow
+                                      : llvm::Intrinsic::smul_with_overflow;
+            auto* call = builder_.CreateBinaryIntrinsic(id,
+                builder_.CreateTrunc(a, builder_.getInt32Ty()),
+                builder_.CreateTrunc(b, builder_.getInt32Ty()));
+            return { builder_.CreateSExt(builder_.CreateExtractValue(call, 0U), i64_),
+                builder_.CreateExtractValue(call, 1U) };
         };
         llvm::Value* result = nullptr;
         switch (operation) {
@@ -23652,7 +23699,7 @@ private:
         }
         }
         last_unknown_ = constant(0U);
-        return { builder_.CreateAnd(result, m), constant(0U) };
+        return { low_bits(result, width), constant(0U) };
     }
 
     void emit_integer_check(const KInst& inst, const std::uint32_t at,
@@ -23663,13 +23710,11 @@ private:
         auto* m = constant(mask_of(width));
         auto* known = builder_.CreateICmpEQ(builder_.CreateAnd(x.b, m),
             constant(0U));
-        auto* bits = builder_.CreateAnd(x.a, m);
-        llvm::Value* value = bits;
-        if (width == 32U || width == 64U || lower < 0) {
-            if (width < 64U) {
-                auto* shift = constant(64U - width);
-                value = builder_.CreateAShr(builder_.CreateShl(bits, shift), shift);
-            }
+        llvm::Value* value = nullptr;
+        if ((width == 32U || lower < 0) && width < 64U) {
+            value = sign_extend(x.a, width);
+        } else {
+            value = low_bits(x.a, width);
         }
         auto* in_range = builder_.CreateAnd(
             builder_.CreateICmpSGE(value, constant(inst.imm_a)),
