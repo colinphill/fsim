@@ -6635,6 +6635,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
         if (!target_expression) {
             return assignment_rejected(__LINE__);
         }
+        // A target slice that runs the other way from its prefix is an
+        // error when the assignment is executed, a null one too (8.5; owner
+        // Q-R31-1).
+        if (target_expression->vhdl != nullptr
+            && hir_vhdl_static_slice_direction_mismatch(*target)) {
+            lower_hir_vhdl_slice_direction_failure(*target);
+        }
         // A call of a pure function whose body has no assertion, report,
         // wait or subprogram call has no effect but its value (IEEE
         // 1076-2008 4.1), whatever that value's length.

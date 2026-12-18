@@ -454,10 +454,19 @@ std::optional<semantic::DeclarationId> alias_target_declaration(
             break;
         }
         if (alias->vhdl->subtype) {
-            const auto effective = semantic::CompiledDesignResolver { unit }
-                .effective_vhdl_subtype(*alias->vhdl->subtype, alias->vhdl->scope);
+            const semantic::CompiledDesignResolver resolver { unit };
+            const auto effective = resolver.effective_vhdl_subtype(
+                *alias->vhdl->subtype, alias->vhdl->scope);
             const auto& viewed = effective ? *effective : *alias->vhdl->subtype;
-            if (!viewed.unconstrained
+            // STD.STANDARD's array types (BIT_VECTOR, STRING) have no
+            // effective subtype here; their mark alone is unconstrained
+            // (audit r39 N3: `alias a : bit_vector is v` was not viewed as
+            // v's subtype, a placeholder range).
+            const bool standard_open = !effective
+                && hir_vhdl_standard_array_builtin_type(
+                       viewed, alias->vhdl->scope, resolver)
+                    != semantic::vhdl::BuiltinTypeIdentity::none;
+            if ((!viewed.unconstrained && !standard_open)
                 || std::ranges::any_of(viewed.constraints,
                     [](const semantic::vhdl::RangeConstraint& constraint) {
                         return constraint.kind
@@ -26302,10 +26311,14 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
         ? frontend::ValueDomain::Bit2
         : element ? vhdl_value_domain(element->domain)
                   : frontend::ValueDomain::Unknown;
+    // STD_ULOGIC elements order by their positions (U X 0 1 Z W L H -,
+    // 9.2.3; audit r39 O1: refused).
+    const bool logic9_elements = domain == frontend::ValueDomain::Logic9
+        && element_width == std::optional<std::size_t> { 1U };
     if (!element_width || *element_width == 0U
         || (domain != frontend::ValueDomain::Integer
             && domain != frontend::ValueDomain::Bit2
-            && domain != frontend::ValueDomain::Boolean)) {
+            && domain != frontend::ValueDomain::Boolean && !logic9_elements)) {
         return rejected(__LINE__);
     }
     // An aggregate operand takes the other operand's type, not its bounds;
@@ -26374,7 +26387,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
     const auto right_count = right_width / *element_width;
     // Equal lengths of unsigned elements, the leftmost the most
     // significant: the lexicographic order is that of the whole values.
-    if (!signed_elements && !real_elements && left_count == right_count) {
+    if (!signed_elements && !real_elements && left_count == right_count
+        && (!logic9_elements || left_count <= 16U)) {
+        if (logic9_elements) {
+            lhs = lower_hir_vhdl_logic9_positions(*lhs);
+            rhs = lower_hir_vhdl_logic9_positions(*rhs);
+        }
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(Binary {
@@ -26395,7 +26413,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
             destination, value,
             static_cast<std::uint32_t>((total - 1U - index) * *element_width),
             static_cast<std::uint32_t>(*element_width) });
-        return destination;
+        return logic9_elements ? lower_hir_vhdl_logic9_positions(destination)
+                               : destination;
     };
     const auto compare = [&](const BinaryOperator operation, const RegisterId left,
                              const RegisterId right) {
@@ -26965,14 +26984,9 @@ std::optional<std::uint64_t> Lowerer::hir_vhdl_character_literal_code(
     }
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
         && (expected_width == 0U || expected_width == 8U)
-        && (!(expression->vhdl->referenced_name
-                && (expression->vhdl->referenced_name->selected
-                    || !expression->vhdl->referenced_name->overloads.empty()))
-            // Or typing took the name as CHARACTER's although a homograph
-            // of another enumeration type is visible (`type myc is ('a',
-            // soh)`; 12.5; audit r37 O2: myc's position was taken).
-            || semantic::vhdl_standard_type_is(expression->vhdl->type,
-                support::StandardDeclaration::character))) {
+        && !(expression->vhdl->referenced_name
+            && (expression->vhdl->referenced_name->selected
+                || !expression->vhdl->referenced_name->overloads.empty()))) {
         // CHARACTER's non-graphic literals (NUL, ..., DEL, C128, ...) when
         // no declaration claims the name (IEEE 1076-2008 16.3).
         return vhdl_character_control_literal_code(expression->vhdl->text);
@@ -27630,10 +27644,12 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
     if (const auto target = hir_vhdl_alias_target_expression(expression_id)) {
         return hir_expression_width(*target, process_scope, vhdl_array_context);
     }
-    // An alias without a subtype indication of a whole object (`alias AL is
-    // N;`) denotes that object, with its subtype (IEEE 1076-2019 6.6.2).
-    // Only the alias itself: an element selected through it (`AL.g`, 8.3)
-    // has the element's width.
+    // An alias of a whole object without a subtype indication (`alias AL is
+    // N;`), or with one of an unconstrained array subtype (`alias AL :
+    // BIT_VECTOR is N;`), denotes that object, with its subtype (IEEE
+    // 1076-2019 6.6.2; audit r39 N3: the latter had a placeholder width of
+    // one element). Only the alias itself: an element selected through it
+    // (`AL.g`, 8.3) has the element's width.
     const auto alias_name = specialized_hir_unit_->find_expression(
         expression_id);
     if (const auto selected = alias_name && alias_name->vhdl != nullptr
@@ -27641,11 +27657,13 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             ? hir_referenced_declaration(expression_id)
             : std::nullopt) {
         const auto alias = specialized_hir_unit_->find_declaration(*selected);
-        const auto object = alias && alias->vhdl != nullptr
-                && alias->vhdl->form == semantic::vhdl::DeclarationForm::alias
-                && !alias->vhdl->subtype && !alias->vhdl->initializer
+        const bool whole = alias && alias->vhdl != nullptr
+            && alias->vhdl->form == semantic::vhdl::DeclarationForm::alias
+            && !alias->vhdl->initializer;
+        const auto object = !whole ? std::nullopt
+            : !alias->vhdl->subtype
             ? hir_vhdl_alias_object(*selected)
-            : std::nullopt;
+            : whole_object_alias_target(*specialized_hir_unit_, *selected);
         const auto declared = object
             ? specialized_hir_unit_->find_declaration(*object)
             : std::nullopt;
@@ -39326,6 +39344,47 @@ std::optional<std::size_t> hir_vhdl_matching_element(
         : std::optional<std::size_t> { found->second };
     verify_hir_vhdl_element(elements, element.name, result, site);
     return result;
+}
+
+bool Lowerer::hir_vhdl_unconstrained_alias_name(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto name = specialized_hir_unit_->find_expression(expression_id);
+    if (!name || name->vhdl == nullptr
+        || name->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
+        return false;
+    }
+    const auto selected = name->vhdl->referenced_name
+            && name->vhdl->referenced_name->selected
+        ? name->vhdl->referenced_name->selected
+        : hir_referenced_declaration(expression_id);
+    const auto declaration = selected
+        ? specialized_hir_unit_->find_declaration(*selected)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr
+        || declaration->vhdl->form != semantic::vhdl::DeclarationForm::alias) {
+        return false;
+    }
+    // One viewed as the object's subtype has the object's ranges (6.6.2 c);
+    // whole_object_alias_target), and one of a part (an aliased name with
+    // an initializer) its part's; a named constrained subtype (`alias a :
+    // word is v`) constrains it.
+    if (whole_object_alias_target(*specialized_hir_unit_, *selected)
+        || hir_vhdl_alias_target_expression(expression_id)) {
+        return false;
+    }
+    if (!declaration->vhdl->subtype) {
+        return true;
+    }
+    const auto effective = hir_effective_vhdl_subtype(*declaration->vhdl->subtype)
+                               .value_or(*declaration->vhdl->subtype);
+    return std::ranges::none_of(effective.constraints,
+        [](const semantic::vhdl::RangeConstraint& constraint) {
+            return constraint.kind == semantic::vhdl::RangeKind::array_index;
+        });
 }
 
 } // namespace fsim::elaboration

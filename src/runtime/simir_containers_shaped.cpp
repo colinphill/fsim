@@ -183,13 +183,14 @@ struct ShapedPlace {
     }
     const VhdlShapeRange slice { first, last, descending };
     const auto length = shape_length(slice);
-    if (length == 0U) {
-        return { 0U, 0U };
-    }
     const auto& range = value.shape.front();
+    // The direction is checked for a null slice too (8.5; owner Q-R31-1).
     if (descending != range.descending) {
         check_error(process, instruction, RunTimeCheck::index_range,
             "a VHDL slice direction differs from its prefix's index range");
+    }
+    if (length == 0U) {
+        return { 0U, 0U };
     }
     // A slice of an array of arrays (IEEE 1076-2008 8.5, 5.3.2.2) selects
     // whole elements of its first dimension: each one row of the remaining

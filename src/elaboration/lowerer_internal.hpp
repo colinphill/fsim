@@ -1951,6 +1951,45 @@ private:
     // a qualified one, or a concatenation with one (9.2.5).
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    compute_hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
+    // hir_vhdl_shaped_value_profile and hir_vhdl_shaped_runtime_value of the
+    // expressions one outermost query asked about: those of a chain of
+    // logical operators ask each other of every operand, twice per level
+    // (audit r39 P1: elaboration doubled per operand). Within one query the
+    // lowerer's state does not change; cleared when it returns.
+    struct HirVhdlShapedQueryMemo {
+        // (unit, process scope, active callable, expression)
+        using Key = std::tuple<const void*, std::uint32_t, std::size_t, std::uint32_t>;
+        std::size_t depth { };
+        std::map<Key, std::optional<HirVhdlShapedProfile>> profiles;
+        std::map<Key, bool> runtime_values;
+    };
+    mutable HirVhdlShapedQueryMemo hir_vhdl_shaped_query_memo_;
+    [[nodiscard]] HirVhdlShapedQueryMemo::Key hir_vhdl_shaped_query_memo_key(
+        semantic::ExpressionId expression) const noexcept
+    {
+        return { specialized_hir_unit_, hir_process_scope_.value(),
+            active_hir_callable_.value_or(static_cast<std::size_t>(-1)),
+            expression.value() };
+    }
+    struct HirVhdlShapedQueryScope {
+        HirVhdlShapedQueryMemo& memo;
+        explicit HirVhdlShapedQueryScope(HirVhdlShapedQueryMemo& owner) noexcept
+            : memo(owner)
+        {
+            ++memo.depth;
+        }
+        HirVhdlShapedQueryScope(const HirVhdlShapedQueryScope&) = delete;
+        HirVhdlShapedQueryScope& operator=(const HirVhdlShapedQueryScope&) = delete;
+        ~HirVhdlShapedQueryScope()
+        {
+            if (--memo.depth == 0U) {
+                memo.profiles.clear();
+                memo.runtime_values.clear();
+            }
+        }
+    };
     // Such a value in a container register of its own shape.
     [[nodiscard]] std::optional<
         std::pair<ContainerRegisterId, HirVhdlShapedProfile>>
@@ -2257,10 +2296,26 @@ private:
     // hir_vhdl_shaped_runtime_value takes: shaped wherever it is evaluated.
     [[nodiscard]] bool hir_vhdl_shaped_runtime_operation(
         semantic::ExpressionId expression) const;
+    // A name of an object alias whose subtype indication is absent or has
+    // no constraint: it has the aliased object's index range (6.6.2), which
+    // the static range queries do not give for the name (placeholders).
+    [[nodiscard]] bool hir_vhdl_unconstrained_alias_name(
+        semantic::ExpressionId expression) const;
+    // A STD_ULOGIC value's element positions (U X 0 1 Z W L H -) from the
+    // left, 4 bits each: an unsigned integer in the value's predefined
+    // order (IEEE 1076-2008 9.2.3). At most 16 elements.
+    [[nodiscard]] RegisterId lower_hir_vhdl_logic9_positions(RegisterId value);
+    // Whether a logical operator's operand of static width is an array
+    // (wider than one element, a string literal or aggregate, or of an
+    // array subtype), not a scalar of the one-bit element type (9.2.2).
+    [[nodiscard]] bool hir_vhdl_static_array_operand(
+        semantic::ExpressionId operand) const;
     // Whether `expression` is shaped although no shaped object is active:
     // a numeric function of run-time length or a concatenation with such a
     // dynamic slice.
     [[nodiscard]] bool hir_vhdl_shaped_runtime_value(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] bool compute_hir_vhdl_shaped_runtime_value(
         semantic::ExpressionId expression) const;
     // `static_bounds`: as hir_vhdl_shaped_profile's.
     [[nodiscard]] bool lower_hir_vhdl_shaped_declaration(
@@ -2328,6 +2383,14 @@ private:
     [[nodiscard]] std::optional<HirVhdlStaticSliceOutside>
     hir_vhdl_static_range_slice_outside(
         semantic::ExpressionId expression, std::size_t expected_width) const;
+    // A slice whose range runs the other way from its prefix's index range,
+    // both directions known at elaboration, that is null or whose bounds
+    // only run time gives: an error when it is evaluated, null or not (IEEE
+    // 1076-2008 8.5; owner Q-R31-1). A non-null one of static bounds is
+    // reported by the bounds checks.
+    [[nodiscard]] bool hir_vhdl_static_slice_direction_mismatch(
+        semantic::ExpressionId expression) const;
+    void lower_hir_vhdl_slice_direction_failure(semantic::ExpressionId expression);
     // A written slice of a function's result whose index range only its
     // value gives (4.2.1, 8.5): the result's profile.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>

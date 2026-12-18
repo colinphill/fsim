@@ -18799,8 +18799,10 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     }
     // An actual of static index range keeps the formal's packed storage; a
     // slice whose bounds are known only at run time does not, even when its
-    // length is static.
-    const auto expression = specialized_hir_unit_->find_expression(actual);
+    // length is static. A qualification by an unconstrained mark is its
+    // operand's value (9.3.5; audit r39 N4: `id(T'(v(k to m)))`).
+    const auto value = hir_vhdl_qualified_operand_value(actual).value_or(actual);
+    const auto expression = specialized_hir_unit_->find_expression(value);
     if (!expression || expression->vhdl == nullptr) {
         return std::nullopt;
     }
@@ -18815,7 +18817,7 @@ Lowerer::hir_vhdl_shaped_formal_profile(
     // (allocate_hir_vhdl_string_formal_bounds). Another one (an object an
     // access value designates) keeps its own range through the shaped path.
     if (const auto text_prefix
-        = slice ? expression->vhdl->operands.front() : actual;
+        = slice ? expression->vhdl->operands.front() : value;
         hir_vhdl_predefined_string_type(*subtype)
         && hir_vhdl_runtime_string_prefix(text_prefix)
         && hir_vhdl_runtime_string_bounds(text_prefix).constrained) {
@@ -18825,7 +18827,7 @@ Lowerer::hir_vhdl_shaped_formal_profile(
         // Any actual: lower_hir_vhdl_shaped_materialize gives a value of
         // static shape its own index range.
     } else if (slice) {
-        if (const auto shape = hir_vhdl_shape(actual);
+        if (const auto shape = hir_vhdl_shape(value);
             shape && shape->complete()) {
             return std::nullopt;
         }
@@ -18854,7 +18856,7 @@ Lowerer::hir_vhdl_shaped_formal_profile(
                 && (runtime_shape
                     // a shared program passes bounds at run time
                     || (slice && [&] {
-                           const auto shape = hir_vhdl_shape(actual);
+                           const auto shape = hir_vhdl_shape(value);
                            return !shape || !shape->complete();
                        }())))
             || hir_vhdl_shaped_name(actual) != nullptr);

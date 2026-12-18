@@ -14323,6 +14323,17 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
     if (hir_vhdl_psl_builtin_marker(expression_id)) {
         return lower_hir_vhdl_psl_builtin(expression_id, expected_width);
     }
+    // A slice that runs the other way from its prefix is an error when it
+    // is evaluated, a null one too (8.5; owner Q-R31-1).
+    if (hir_vhdl_static_slice_direction_mismatch(expression_id)) {
+        lower_hir_vhdl_slice_direction_failure(expression_id);
+        const auto width = expected_width != 0U ? expected_width
+            : hir_expression_width(expression_id, hir_process_scope_).value_or(0U);
+        const auto destination = allocate_register(width, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(
+            LoadConstant { destination, PackedLogic4(width, Logic4::x) });
+        return destination;
+    }
     if (auto shaped = lower_hir_vhdl_shaped_range_use(
             expression_id, expected_width)) {
         return *shaped;
@@ -18445,12 +18456,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     if (prefix_left && prefix_right) {
                         const auto location
                             = runtime_source_location(hir_source_span(other->vhdl->source));
-                        const auto branch
-                            = static_cast<InstructionIndex>(process_.operations.size());
-                        process_.operations.emplace_back(Branch {
-                            other_null, 0U, 0U, UnknownBranchPolicy::when_false });
-                        const auto checks
-                            = static_cast<InstructionIndex>(process_.operations.size());
+                        // The direction is checked for a null slice too
+                        // (8.5; owner Q-R31-1); the bounds only for one that
+                        // is not null.
                         RegisterId same_direction = load_integer(
                             bounds->descending == prefix_descending ? 1 : 0, 1U,
                             frontend::ValueDomain::Boolean);
@@ -18468,6 +18476,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                             location,
                             runtime::simir::RunTimeCheck::index_range,
                         });
+                        const auto branch
+                            = static_cast<InstructionIndex>(process_.operations.size());
+                        process_.operations.emplace_back(Branch {
+                            other_null, 0U, 0U, UnknownBranchPolicy::when_false });
+                        const auto checks
+                            = static_cast<InstructionIndex>(process_.operations.size());
                         const auto lower = std::min(*prefix_left, *prefix_right);
                         const auto upper = std::max(*prefix_left, *prefix_right);
                         process_.operations.emplace_back(IntegerCheck {
@@ -19485,11 +19499,29 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             && operand->vhdl != nullptr
             && operand->vhdl->kind
                 == semantic::vhdl::ExpressionKind::logic_literal;
+        // Two subtypes of one STD.STANDARD array type (BIT_VECTOR, STRING,
+        // ...), which has no root type here, are of the same type (KF-1218-17:
+        // `subtype T24 is bit_vector(2 to 4)`, `T24'(v8(k to m))` with
+        // v8 of `subtype T is bit_vector` rejected).
+        const auto same_standard_array = [&] {
+            const auto standard = [&](const std::optional<semantic::vhdl::SubtypeIndication>& subtype) {
+                const auto effective = subtype ? hir_effective_vhdl_subtype(*subtype)
+                                               : std::nullopt;
+                return effective
+                    ? hir_vhdl_standard_array_builtin_type(
+                          *effective, expression->vhdl->scope, hir_resolver())
+                    : semantic::vhdl::BuiltinTypeIdentity::none;
+            };
+            const auto mark = standard(hir_vhdl_expression_subtype(expression_id));
+            return mark != semantic::vhdl::BuiltinTypeIdentity::none
+                && mark == standard(operand_subtype);
+        };
         const auto nominal_mismatch = !character_operand && target_type
             && operand_subtype
             && operand_subtype->type_mark.target.valid()
             && root_type(*target_type)
-                != root_type(operand_subtype->type_mark.target);
+                != root_type(operand_subtype->type_mark.target)
+            && !same_standard_array();
         const auto aggregate_operand = operand
             && operand->vhdl != nullptr
             && operand->vhdl->kind
@@ -33010,6 +33042,27 @@ report(
                                 *operand = normalized;
                             }
                         }
+                        // The predefined ordering of STD_ULOGIC values (and
+                        // of arrays of them, of one length) is that of the
+                        // positions of their elements (9.2.3; audit r39 O1:
+                        // the encodings, an 'X' operand gave FALSE).
+                        if (language_ == frontend::Language::Vhdl2008
+                            && vhdl_ordering_operator(source.vhdl_operator)
+                            && !numeric_relation && !synopsys_ordering
+                            && register_domain(own_lhs) == frontend::ValueDomain::Logic9
+                            && register_domain(own_rhs) == frontend::ValueDomain::Logic9
+                            && register_width(own_lhs) == register_width(own_rhs)
+                            && register_width(own_lhs) <= 16U) {
+                            lhs = lower_hir_vhdl_logic9_positions(own_lhs);
+                            rhs = lower_hir_vhdl_logic9_positions(own_rhs);
+                            operation = source.vhdl(VhdlOperator::lt)
+                                ? BinaryOperator::less_unsigned
+                                : source.vhdl(VhdlOperator::le)
+                                ? BinaryOperator::less_equal_unsigned
+                                : source.vhdl(VhdlOperator::gt)
+                                ? BinaryOperator::greater_unsigned
+                                : BinaryOperator::greater_equal_unsigned;
+                        }
                         process_.operations.emplace_back(Binary {
                             *operation, destination, *lhs, *rhs });
                         // NUMERIC_STD's and NUMERIC_BIT's "/", "rem" and
@@ -37285,8 +37338,8 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
             not_null, *descending_register, descending_not_null,
             ascending_not_null });
     }
-    // A slice that is not null has the direction of the prefix's index
-    // range (8.5).
+    // A slice has the direction of the prefix's index range, a null one
+    // too (8.5; owner Q-R31-1).
     std::optional<RegisterId> wrong_direction;
     if (base->descending_register || descending_register) {
         const auto direction = [&](const std::optional<RegisterId> runtime,
@@ -37295,12 +37348,12 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
                            : load_integer(fixed ? 1 : 0, 1U,
                                  frontend::ValueDomain::Bit2);
         };
-        wrong_direction = compare(BinaryOperator::bit_and, not_null,
-            compare(BinaryOperator::bit_xor,
-                direction(base->descending_register, base->descending),
-                direction(descending_register, descending)));
+        // A null slice too (8.5; owner Q-R31-1).
+        wrong_direction = compare(BinaryOperator::bit_xor,
+            direction(base->descending_register, base->descending),
+            direction(descending_register, descending));
     } else if (base->descending != descending) {
-        wrong_direction = not_null;
+        wrong_direction = load_integer(1, 1U, frontend::ValueDomain::Bit2);
     }
     const auto check = [&](const RegisterId invalid, const char* message) {
         const auto branch
@@ -44149,23 +44202,8 @@ Lowerer::hir_vhdl_static_range_slice_outside(
     // the aliased object's index range (6.6.2), which hir_vhdl_index_range
     // does not give for its name (audit r38 N1: a placeholder 0 downto 0,
     // a false error); its slices are checked where they are lowered.
-    if (const auto prefix_node
-        = specialized_hir_unit_->find_expression(node->vhdl->operands.front());
-        prefix_node && prefix_node->vhdl != nullptr
-        && prefix_node->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
-        const auto selected = prefix_node->vhdl->referenced_name
-                && prefix_node->vhdl->referenced_name->selected
-            ? prefix_node->vhdl->referenced_name->selected
-            : hir_referenced_declaration(node->vhdl->operands.front());
-        const auto declaration = selected
-            ? specialized_hir_unit_->find_declaration(*selected)
-            : std::nullopt;
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
-            && (!declaration->vhdl->subtype
-                || declaration->vhdl->subtype->constraints.empty())) {
-            return std::nullopt;
-        }
+    if (hir_vhdl_unconstrained_alias_name(node->vhdl->operands.front())) {
+        return std::nullopt;
     }
     auto range = hir_vhdl_index_range(attribute->vhdl->operands.front(), hir_process_scope_);
     const auto prefix = hir_vhdl_index_range(node->vhdl->operands.front(), hir_process_scope_);
@@ -44202,6 +44240,95 @@ Lowerer::hir_vhdl_static_range_slice_outside(
         return std::nullopt;
     }
     return HirVhdlStaticSliceOutside { *width, direction };
+}
+
+bool Lowerer::hir_vhdl_static_slice_direction_mismatch(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto node = specialized_hir_unit_->find_expression(expression_id);
+    if (!node || node->vhdl == nullptr) {
+        return false;
+    }
+    const auto& source = *node->vhdl;
+    std::optional<bool> descending;
+    bool null_or_runtime { };
+    std::optional<semantic::ExpressionId> prefix;
+    const auto null_range = [](const HirPackedRange& range) {
+        return range.descending ? range.left < range.right : range.left > range.right;
+    };
+    if (source.kind == semantic::vhdl::ExpressionKind::slice
+        && source.operands.size() == 3U
+        && source.range_direction != semantic::vhdl::WrittenRangeDirection::none) {
+        // `p(l to r)`, `p(l downto r)`: the written direction.
+        prefix = source.operands[0];
+        descending = source.range_direction == semantic::vhdl::WrittenRangeDirection::downto;
+        const auto left = hir_constant_integer(source.operands[1]);
+        const auto right = hir_constant_integer(source.operands[2]);
+        null_or_runtime = !left || !right
+            || (*descending ? *left < *right : *left > *right);
+    } else if (source.kind == semantic::vhdl::ExpressionKind::index
+        && source.interpretation == semantic::vhdl::Interpretation::slice
+        && source.operands.size() == 2U) {
+        // `p(x'RANGE)`, `p(x'REVERSE_RANGE)` of a static range.
+        const auto attribute = specialized_hir_unit_->find_expression(source.operands[1]);
+        if (!attribute || attribute->vhdl == nullptr
+            || !attribute->vhdl->predefined_attribute
+            || (*attribute->vhdl->predefined_attribute
+                    != semantic::vhdl::PredefinedAttribute::range
+                && *attribute->vhdl->predefined_attribute
+                    != semantic::vhdl::PredefinedAttribute::reverse_range)
+            || attribute->vhdl->operands.size() != 1U) {
+            return false;
+        }
+        auto range = hir_vhdl_index_range(attribute->vhdl->operands.front(), hir_process_scope_);
+        if (!range) {
+            return false;
+        }
+        const bool reverse = *attribute->vhdl->predefined_attribute
+            == semantic::vhdl::PredefinedAttribute::reverse_range;
+        if (reverse) {
+            std::swap(range->left, range->right);
+            range->descending = !range->descending;
+        }
+        prefix = source.operands[0];
+        descending = range->descending;
+        null_or_runtime = null_range(*range);
+    }
+    if (!prefix || !descending || !null_or_runtime
+        // A prefix whose index range only run time gives (an open formal of
+        // a shared program, a shaped object or call result) is checked when
+        // the slice is evaluated.
+        || hir_vhdl_shaped_prefix(*prefix) != nullptr
+        || hir_vhdl_shaped_name(*prefix) != nullptr
+        || hir_vhdl_shaped_value_profile(*prefix)
+        || hir_vhdl_shaped_call_profile(*prefix)
+        || hir_vhdl_unconstrained_alias_name(*prefix)) {
+        return false;
+    }
+    const auto prefix_range = hir_expression_range(*prefix, hir_process_scope_);
+    if (!prefix_range || !hir_expression_width(*prefix, hir_process_scope_)
+        || prefix_range->left == prefix_range->right) {
+        // (A one-element prefix's direction is not told by its bounds.)
+        return false;
+    }
+    return prefix_range->descending != *descending;
+}
+
+void Lowerer::lower_hir_vhdl_slice_direction_failure(
+    const semantic::ExpressionId expression_id)
+{
+    const auto node = specialized_hir_unit_->find_expression(expression_id);
+    process_.operations.emplace_back(Report {
+        "VHDL slice direction differs from the direction of the index range "
+        "of its prefix",
+        runtime::simir::AssertionSeverity::failure,
+        runtime_source_location(hir_source_span(node->vhdl->source)),
+        runtime::simir::RunTimeCheck::index_range,
+    });
+    process_.operations.emplace_back(Halt { false });
 }
 
 } // namespace fsim::elaboration

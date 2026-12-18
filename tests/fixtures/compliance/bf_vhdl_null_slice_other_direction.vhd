@@ -1,11 +1,10 @@
 -- fsim: top=bf_vhdl_null_slice_other_direction(sim) std=2008
 -- SPDX-License-Identifier: Apache-2.0
 -- A null slice of a STRING (IEEE 1076-2008 8.5) is empty and has the null
--- range's bounds, also when that range runs the other way from the prefix's
--- index range: fsim, like nvc, checks the direction of non-null slices only
--- (xsim rejects these; whether 8.5's direction rule also covers null slices
--- is an open question for the project, Q-R31-1). Elements between the
--- bounds must never be taken.
+-- range's bounds, whatever those bounds are, with no element between them
+-- taken. Its range runs the prefix's way: one running the other way is an
+-- error, a null slice too (8.5; owner Q-R31-1, runtime_errors/
+-- bf_vhdl_null_slice_direction_*).
 entity bf_vhdl_null_slice_other_direction is
 end entity;
 
@@ -30,7 +29,7 @@ begin
     end procedure;
     procedure p(tag : string; s : string) is
       variable x : string(s'range);
-      variable bigd : string(60 downto 1) := (others => '-');
+      variable bigd : string(1 to 60) := (others => '-');
       constant k : string := bigd(x'range);
     begin
       expect(tag & " bigd(x'range)", bigd(x'range), s'left, s'right);

@@ -5835,10 +5835,10 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
             ConditionalSelect { last, not_null, last_position, before });
         return HirVhdlSlicePositions { first_position, last };
     }
-    // A slice that is not null has its prefix's direction (8.5): a
-    // direction known only at run time (the range of a formal that takes
-    // its actual's, 4.2.2.2) is checked when the slice is evaluated, and a
-    // null slice selects no position.
+    // A slice has its prefix's direction, a null one too (8.5; owner
+    // Q-R31-1): a direction known only at run time (the range of a formal
+    // that takes its actual's, 4.2.2.2) is checked when the slice is
+    // evaluated, and a null slice selects no position.
     std::optional<RegisterId> not_null;
     if (bounds->descending_register) {
         const auto compare = [&](const BinaryOperator operation,
@@ -5857,11 +5857,10 @@ Lowerer::lower_hir_vhdl_slice_positions(const semantic::ExpressionId slice_id)
         process_.operations.emplace_back(ConditionalSelect { *not_null,
             *bounds->descending_register, descending_not_null,
             ascending_not_null });
-        const auto wrong_direction = compare(BinaryOperator::bit_and,
-            *not_null,
-            compare(BinaryOperator::bit_xor, *bounds->descending_register,
-                load_integer(range->descending ? 1 : 0, 1U,
-                    frontend::ValueDomain::Bit2)));
+        // A null slice too (owner Q-R31-1).
+        const auto wrong_direction = compare(BinaryOperator::bit_xor,
+            *bounds->descending_register,
+            load_integer(range->descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2));
         const auto branch
             = static_cast<InstructionIndex>(process_.operations.size());
         process_.operations.emplace_back(Branch { });

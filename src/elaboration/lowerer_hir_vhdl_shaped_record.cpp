@@ -694,6 +694,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     const semantic::ExpressionId value_id,
     const frontend::SourceSpan& span)
 {
+    // A slice that runs the other way from its prefix is an error when it
+    // is evaluated, a null one too (8.5; owner Q-R31-1).
+    if (hir_vhdl_static_slice_direction_mismatch(value_id)) {
+        lower_hir_vhdl_slice_direction_failure(value_id);
+    }
     // A qualified expression whose type mark is a constrained array subtype
     // converts its operand to that subtype (IEEE 1076-2008 9.3.5): of equal
     // length, else the length error (assign), with the mark's index range
