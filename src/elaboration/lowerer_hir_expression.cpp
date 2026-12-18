@@ -36726,6 +36726,16 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
         }
     }
     if (base) {
+    } else if (const auto* const local
+               = hir_vhdl_shaped_prefix(slice->vhdl->operands[0])) {
+        // A shaped object (a formal whose actual is a function result) has
+        // its container's index range (audit r29: `s(k'range)` was checked
+        // against 1 to s'length).
+        base = lower_hir_vhdl_shaped_string_base(
+            *local, hir_source_span(slice->vhdl->source));
+        if (!base) {
+            return std::nullopt;
+        }
     } else if (hir_vhdl_runtime_string_prefix(slice->vhdl->operands[0])) {
         base = lower_hir_vhdl_string_index_base(
             hir_vhdl_runtime_string_bounds(slice->vhdl->operands[0]));
@@ -36780,16 +36790,8 @@ Lowerer::lower_hir_vhdl_string_slice(const semantic::ExpressionId slice_id)
     // r28 F1/F1b: a constant re-evaluated them, after the bound's object
     // changed and calling the function again).
     {
-        HirVhdlStringFormalBounds kept;
-        kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
-        kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(CopyRegister { kept.left, *left });
-        process_.operations.emplace_back(CopyRegister { kept.descending,
-            descending_register
-                ? *descending_register
-                : load_integer(descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
-        hir_vhdl_string_slice_bounds_.insert_or_assign(slice_id.value(),
-            HirVhdlStringSliceBounds { kept, ++hir_vhdl_string_slice_serial_ });
+        record_hir_vhdl_string_slice_bounds(
+            slice_id, *left, descending, descending_register);
     }
     const auto offset = [&](const RegisterId bound) {
         return lower_hir_vhdl_string_position(*base, bound);

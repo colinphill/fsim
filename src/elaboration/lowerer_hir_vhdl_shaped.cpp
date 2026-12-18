@@ -1794,7 +1794,7 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
             return std::nullopt;
         }
         HirVhdlShapedSlice result { local, selector_id, selector_id, false,
-            selector_id };
+            selector_id, expression_id };
         if (const auto attribute
             = hir_vhdl_attribute_profile(selector_id, hir_process_scope_);
             attribute && attribute->discrete_range) {
@@ -1822,7 +1822,27 @@ std::optional<Lowerer::HirVhdlShapedSlice> Lowerer::hir_vhdl_shaped_slice(
     }
     return HirVhdlShapedSlice { local, expression->vhdl->operands[1],
         expression->vhdl->operands[2], expression->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::downto,
-        std::nullopt };
+        std::nullopt, expression_id };
+}
+
+void Lowerer::record_hir_vhdl_string_slice_bounds(
+    const semantic::ExpressionId slice, const RegisterId left,
+    const bool descending, const std::optional<RegisterId> descending_register)
+{
+    if (hir_vhdl_declarations_initializing_ == 0U) {
+        return;
+    }
+    HirVhdlStringFormalBounds kept;
+    kept.left = allocate_register(32U, frontend::ValueDomain::Integer);
+    kept.descending = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(CopyRegister { kept.left,
+        register_width(left) == 32U ? left : resize_register(left, 32U, true) });
+    process_.operations.emplace_back(CopyRegister { kept.descending,
+        descending_register
+            ? *descending_register
+            : load_integer(descending ? 1 : 0, 1U, frontend::ValueDomain::Bit2) });
+    hir_vhdl_string_slice_bounds_.insert_or_assign(slice.value(),
+        HirVhdlStringSliceBounds { kept, ++hir_vhdl_string_slice_serial_ });
 }
 
 std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
@@ -1853,6 +1873,11 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
                 frontend::ValueDomain::Integer));
             result.directions.push_back(
                 attribute->discrete_range->descending ? 1U : 0U);
+            if (slice.expression) {
+                record_hir_vhdl_string_slice_bounds(*slice.expression,
+                    result.operands[0], attribute->discrete_range->descending,
+                    std::nullopt);
+            }
             return result;
         }
         // r's range now (16.2.3): 'LEFT to|downto 'RIGHT, or for
@@ -1897,6 +1922,10 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
         result.operands = { reverse ? right : left, reverse ? left : right,
             descending };
         result.directions.push_back(0U);
+        if (slice.expression) {
+            record_hir_vhdl_string_slice_bounds(
+                *slice.expression, result.operands[0], false, descending);
+        }
         return result;
     }
     for (const auto bound : { slice.first, slice.last }) {
@@ -1908,6 +1937,12 @@ std::optional<VhdlShaped> Lowerer::lower_hir_vhdl_shaped_slice(
         result.operands.push_back(*lowered);
     }
     result.directions.push_back(slice.descending ? 1U : 0U);
+    // The bounds as evaluated here, once (an impure function in a bound runs
+    // once), for a constant the slice initializes (6.4.2.2; audit r29 G1/G2).
+    if (slice.expression) {
+        record_hir_vhdl_string_slice_bounds(*slice.expression,
+            result.operands[0], slice.descending, std::nullopt);
+    }
     return result;
 }
 
@@ -2327,7 +2362,7 @@ Lowerer::lower_hir_vhdl_shaped_expression(
                 sliced->vhdl->operands[2],
                 sliced->vhdl->range_direction
                     == semantic::vhdl::WrittenRangeDirection::downto,
-                std::nullopt };
+                std::nullopt, std::nullopt };
             auto operation = lower_hir_vhdl_shaped_slice(
                 slice, VhdlShapedOperation::slice_read);
             if (!operation) {

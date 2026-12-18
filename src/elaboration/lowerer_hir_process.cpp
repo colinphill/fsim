@@ -2099,8 +2099,14 @@ void Lowerer::note_hir_vhdl_string_constant_bounds(
                 case semantic::vhdl::ExpressionKind::real_literal:
                 case semantic::vhdl::ExpressionKind::boolean_literal:
                 case semantic::vhdl::ExpressionKind::logic_literal:
-                case semantic::vhdl::ExpressionKind::name:
                     return true;
+                case semantic::vhdl::ExpressionKind::name:
+                    // An object, literal or type mark; a function called
+                    // without parameters is a name too (audit r29 G1).
+                    return operand.interpretation == semantic::vhdl::Interpretation::object
+                        || operand.interpretation
+                            == semantic::vhdl::Interpretation::enumeration_literal
+                        || operand.interpretation == semantic::vhdl::Interpretation::type_mark;
                 case semantic::vhdl::ExpressionKind::unary:
                 case semantic::vhdl::ExpressionKind::binary:
                     return semantic::vhdl::applied_operator(operand).application
@@ -2657,9 +2663,13 @@ bool Lowerer::initialize_hir_declarations(
             std::uint64_t slices_before;
             ~ConstantBoundsNote()
             {
+                --lowerer.hir_vhdl_declarations_initializing_;
                 lowerer.note_hir_vhdl_string_constant_bounds(declaration, slices_before);
             }
-        } const constant_bounds_note { *this, declaration_id, hir_vhdl_string_slice_serial_ };
+        };
+        ++hir_vhdl_declarations_initializing_;
+        const ConstantBoundsNote constant_bounds_note { *this, declaration_id,
+            hir_vhdl_string_slice_serial_ };
         const auto declaration = specialized_hir_unit_->find_declaration(
             declaration_id);
         if (!declaration) {

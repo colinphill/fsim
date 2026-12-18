@@ -2293,6 +2293,8 @@ private:
         // `x(r'RANGE)` or `x(r'REVERSE_RANGE)` (8.5): the attribute name
         // whose range the slice has (first and last are not bounds then).
         std::optional<semantic::ExpressionId> range;
+        // The slice name itself, when the slice is one (not an element's).
+        std::optional<semantic::ExpressionId> expression;
     };
     [[nodiscard]] std::optional<HirVhdlShapedSlice> hir_vhdl_shaped_slice(
         semantic::ExpressionId expression) const;
@@ -3429,6 +3431,15 @@ private:
     // expression lowered again elsewhere, at another call site, keeps
     // another activation's registers).
     std::uint64_t hir_vhdl_string_slice_serial_ { };
+    // Declarations whose initial value is being lowered: slices record
+    // their bounds only then.
+    std::uint32_t hir_vhdl_declarations_initializing_ { };
+    // Records a slice's bounds as just evaluated (copies: `left` a signed
+    // 32-bit register, the direction `descending_register` when only run
+    // time gives it) for a constant the slice initializes.
+    void record_hir_vhdl_string_slice_bounds(semantic::ExpressionId slice,
+        RegisterId left, bool descending,
+        std::optional<RegisterId> descending_register);
     struct HirVhdlStringSliceBounds {
         HirVhdlStringFormalBounds bounds;
         std::uint64_t serial { };
