@@ -38587,13 +38587,22 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_min_max(
                 frontend::SystemVerilogScalarKind::Real,
                 frontend::SystemVerilogScalarKind::None });
         } else {
+            // STD_ULOGIC values order by position (U X 0 1 Z W L H -,
+            // 9.2.3): MAXIMUM ('U', '1') is '1' (audit r40 O2: the
+            // encodings gave 'X').
+            const bool logic9 = register_domain(left) == ValueDomain::Logic9
+                && register_domain(right) == ValueDomain::Logic9
+                && register_width(left) == register_width(right)
+                && register_width(left) <= 16U;
             process_.operations.emplace_back(Binary {
                 maximum
                     ? (signed_compare ? BinaryOperator::greater_signed
                                       : BinaryOperator::greater_unsigned)
                     : (signed_compare ? BinaryOperator::less_signed
                                       : BinaryOperator::less_unsigned),
-                condition, left, right });
+                condition,
+                logic9 ? lower_hir_vhdl_logic9_positions(left) : left,
+                logic9 ? lower_hir_vhdl_logic9_positions(right) : right });
         }
         const auto result = allocate_register(
             register_width(left), register_domain(left));

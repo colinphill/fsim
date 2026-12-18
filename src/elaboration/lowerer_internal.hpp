@@ -2388,6 +2388,11 @@ private:
     // only run time gives: an error when it is evaluated, null or not (IEEE
     // 1076-2008 8.5; owner Q-R31-1). A non-null one of static bounds is
     // reported by the bounds checks.
+    /// The direction of the index constraint a named object or alias is
+    /// declared with (an alias's own subtype, IEEE 1076-2008 6.6.2), when
+    /// written; none for one declared without one or of a range attribute.
+    [[nodiscard]] std::optional<bool> hir_vhdl_declared_index_direction(
+        semantic::ExpressionId expression) const;
     [[nodiscard]] bool hir_vhdl_static_slice_direction_mismatch(
         semantic::ExpressionId expression) const;
     void lower_hir_vhdl_slice_direction_failure(semantic::ExpressionId expression);

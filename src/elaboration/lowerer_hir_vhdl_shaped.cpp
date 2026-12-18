@@ -5610,8 +5610,9 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
     // The result has the left operand's index range (9.2.2), but for the
     // STD_LOGIC_1164 functions of STD_ULOGIC_VECTOR, whose RESULT is
     // `1 to L'LENGTH` (16.7; audit r38 N4: 'LEFT of the left operand), and
-    // the NUMERIC_STD / NUMERIC_BIT ones of UNSIGNED and SIGNED, whose
-    // RESULT is `L'LENGTH - 1 downto 0` (16.8.5; audit r39 N2: 1 to N).
+    // the NUMERIC_STD / NUMERIC_BIT ones of two UNSIGNED or SIGNED arrays,
+    // whose RESULT is `L'LENGTH - 1 downto 0` (16.8.5; audit r39 N2: 1 to
+    // N).
     enum class Rebase : std::uint8_t { none, one_up, zero_down };
     const auto rebase = [&] {
         // (A NUMERIC_STD operator also carries the STD_LOGIC_1164 builtin
@@ -5620,6 +5621,15 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_logical(
         if (native != nullptr
             && (native->package_id == semantic::VhdlNativePackage::ieee_numeric_std
                 || native->package_id == semantic::VhdlNativePackage::ieee_numeric_bit)) {
+            // With a scalar operand the 2008 bodies convert and call the
+            // STD_LOGIC_1164 function (1 to L'LENGTH) or the predefined BIT
+            // operator (the array operand's range): `UNSIGNED(L and
+            // STD_ULOGIC_VECTOR(R))` (audit r40 N1).
+            if (scalar_left || scalar_right) {
+                return native->package_id == semantic::VhdlNativePackage::ieee_numeric_std
+                    ? Rebase::one_up
+                    : Rebase::none;
+            }
             return Rebase::zero_down;
         }
         using Builtin = semantic::vhdl::BuiltinOperatorIdentity;
