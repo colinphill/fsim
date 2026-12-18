@@ -74,13 +74,16 @@ private:
     std::size_t size_{};
 };
 
-/// A persistent key-value cache in one SQLite database file. Each entry
-/// records its payload's xxh64 checksum, which every load verifies; a
-/// corrupt entry is a miss. Concurrent processes are serialized by SQLite's
-/// file locks. Copies share one connection.
+/// A persistent key-value cache in one directory: one file per entry,
+/// written whole and renamed into place, so concurrent processes see an
+/// entry before or after a store, never part of one. Each entry records its
+/// payload's xxh64 checksum and its key's, which every load verifies; a
+/// corrupt entry is a miss. A hit sets the entry file's modification time,
+/// the recency prune evicts by. A path that is not empty and not such a
+/// cache is never written to; a cache of another format is rebuilt.
 class ObjectCache final {
 public:
-    explicit ObjectCache(std::filesystem::path database);
+    explicit ObjectCache(std::filesystem::path directory);
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept;
 
@@ -94,8 +97,7 @@ public:
         std::string_view key, std::span<const std::byte> payload, std::error_code& error) const;
     bool erase(std::string_view key, std::error_code& error) const;
     /// Removes entries older than maximum_age, then least recently used
-    /// entries until both other limits hold, and returns the freed pages to
-    /// the file system.
+    /// entries until both other limits hold, and abandoned temporary files.
     bool prune(
         const ObjectCachePruneOptions& options,
         ObjectCachePruneResult& result,
@@ -104,9 +106,9 @@ public:
 private:
     struct Connection;
 
-    // Opens the database on first use; the caller holds the connection's
-    // mutex. Without `create`, a missing file is a miss rather than a new
-    // empty database.
+    // Checks on first use that the directory is a cache of this format.
+    // Without `create`, a missing directory is a miss rather than a new
+    // empty cache.
     [[nodiscard]] bool open_connection(bool create, std::error_code& error) const;
 
     std::shared_ptr<Connection> connection_;

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/compiler/object_cache.hpp"
 #include "fsim/compiler/cache_support.hpp"
-#include "fsim/support/sqlite_database.hpp"
 #include "fsim/support/sha256.hpp"
 
 #include <array>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -25,41 +26,47 @@
 
 namespace {
 
-// Runs SQL against a cache database; ?1 binds `key` when it is not empty.
-void execute(
-    const std::filesystem::path& database,
-    const std::string& sql,
-    const std::string_view key,
-    const bool create = false) {
-    fsim::support::sqlite::Database connection{"cache test"};
-    std::string error;
-    const bool opened = connection.open(database,
-        create ? fsim::support::sqlite::Database::OpenMode::read_write_create
-               : fsim::support::sqlite::Database::OpenMode::read_write_existing,
-        {}, error);
-    assert(opened);
-    if (key.empty()) {
-        const bool executed = connection.execute(sql.c_str(), error);
-        assert(executed);
-        return;
-    }
-    fsim::support::sqlite::Statement statement{connection, sql.c_str(), error};
-    const bool done = statement && statement.bind_text(1, key, error)
-        && statement.finish(error);
-    assert(done);
-    assert(connection.changes() == 1);
+// The file of one entry of a cache directory (ObjectCache: <key>, a
+// 32-byte header then the payload).
+std::filesystem::path entry_file(
+    const std::filesystem::path& cache, const std::string_view key) {
+    return cache / std::string{key};
 }
 
+// Rewrites an entry's file through `change` (header and payload bytes).
+template <typename Change>
+void rewrite_entry(
+    const std::filesystem::path& cache, const std::string_view key, Change change) {
+    const auto path = entry_file(cache, key);
+    std::string bytes;
+    {
+        std::ifstream stream(path, std::ios::binary);
+        assert(stream);
+        bytes.assign(std::istreambuf_iterator<char>{stream}, {});
+    }
+    assert(bytes.size() >= 32U);
+    change(bytes);
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    assert(stream);
+}
+
+// Sets the 8-byte little-endian header field at `offset`.
+void set_field(std::string& bytes, const std::size_t offset, const std::uint64_t value) {
+    for (std::size_t index = 0; index < 8U; ++index) {
+        bytes[offset + index] = static_cast<char>((value >> (index * 8U)) & 0xffU);
+    }
+}
+
+// An entry last used `age` ago (its file's modification time).
 void age_entry(
-    const std::filesystem::path& database,
+    const std::filesystem::path& cache,
     const std::string_view key,
     const std::chrono::seconds age) {
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch());
-    execute(database,
-        "UPDATE entries SET last_used = " + std::to_string((now - age).count())
-            + " WHERE key = ?1",
-        key);
+    std::error_code error;
+    std::filesystem::last_write_time(entry_file(cache, key),
+        std::filesystem::file_time_type::clock::now() - age, error);
+    assert(!error);
 }
 
 } // namespace
@@ -131,7 +138,7 @@ int main() {
     std::filesystem::remove_all(root, error);
     error.clear();
 
-    const auto database = root / "objects.sqlite3";
+    const auto database = root / "objects";
     ObjectCache cache{database};
     const std::array payload{
         std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
@@ -246,24 +253,25 @@ int main() {
 
     // Corrupt and truncated entries are isolated as cache misses with a stable
     // data-integrity error. A subsequent publisher can replace either entry.
-    execute(database, "UPDATE entries SET data = x'cafeba00' WHERE key = ?1", key);
+    rewrite_entry(database, key, [](std::string& bytes) {
+        bytes.replace(32U, 4U, "\xca\xfe\xba\x00");
+    });
     assert(!cache.load(key, error));
     assert(error == std::errc::illegal_byte_sequence);
     assert(cache.store(key, replacement, error));
-    execute(database, "UPDATE entries SET data = x'cafe' WHERE key = ?1", key);
+    rewrite_entry(database, key, [](std::string& bytes) { bytes.resize(34U); });
     assert(!cache.load(key, error));
     assert(error == std::errc::illegal_byte_sequence);
     assert(cache.store(key, replacement, error));
-    execute(database, "UPDATE entries SET checksum = 'xxh64:0' WHERE key = ?1", key);
+    rewrite_entry(database, key, [](std::string& bytes) { set_field(bytes, 16U, 0U); });
     assert(!cache.load(key, error));
     assert(error == std::errc::illegal_byte_sequence);
     assert(cache.store(key, replacement, error));
 
     // Entries have a governed size ceiling, checked before allocation.
-    execute(database,
-        "UPDATE entries SET size = " + std::to_string(maximum_cache_entry_bytes + 1U)
-            + " WHERE key = ?1",
-        key);
+    rewrite_entry(database, key, [&](std::string& bytes) {
+        set_field(bytes, 8U, maximum_cache_entry_bytes + 1U);
+    });
     assert(!cache.load(key, error));
     assert(error == std::errc::file_too_large);
     assert(cache.store(key, replacement, error));
@@ -271,7 +279,7 @@ int main() {
     // Valid cache hits require no write access. Restore owner write permission
     // before exercising replacement and cleanup on both POSIX and Windows.
     std::filesystem::permissions(
-        database,
+        entry_file(database, key),
         std::filesystem::perms::owner_write
             | std::filesystem::perms::group_write
             | std::filesystem::perms::others_write,
@@ -287,15 +295,15 @@ int main() {
             read_only->begin(), read_only->end(), replacement.begin(), replacement.end()));
     }
     std::filesystem::permissions(
-        database,
+        entry_file(database, key),
         std::filesystem::perms::owner_write,
         std::filesystem::perm_options::add,
         error);
     assert(!error);
 
-    // Concurrent writers, through one cache and through separate connections
-    // to the same file, serialize in SQLite and leave a complete entry and
-    // no side files behind.
+    // Concurrent writers, through one cache and through separate caches on
+    // the same directory, each publish a whole entry by rename and leave no
+    // temporary file behind.
     std::vector<std::future<std::pair<bool, std::error_code>>> publishers;
     for (int writer = 0; writer < 8; ++writer) {
         publishers.emplace_back(std::async(
@@ -320,8 +328,11 @@ int main() {
         concurrently_published->end(),
         replacement.begin(),
         replacement.end()));
-    for (const auto& entry : std::filesystem::directory_iterator{root}) {
-        assert(entry.path().filename() == "objects.sqlite3");
+    for (const auto& entry : std::filesystem::recursive_directory_iterator{database}) {
+        if (entry.is_regular_file()) {
+            const auto name = entry.path().filename().string();
+            assert(name == "fsim-object-cache" || name == key);
+        }
     }
 
     // Canonical keys are lowercase hexadecimal; case variants cannot alias
@@ -346,7 +357,7 @@ int main() {
         CacheKeyBuilder builder;
         return builder.add("identity", identity).finish();
     };
-    const auto eviction_database = root / "eviction.sqlite3";
+    const auto eviction_database = root / "eviction";
     ObjectCache eviction_cache{eviction_database};
     const auto key_a = make_key("entry-a");
     const auto key_b = make_key("entry-b");
@@ -409,21 +420,34 @@ int main() {
     assert(prune.removed_entries == 1);
     assert(prune.remaining_entries == 0);
 
-    // Pruning gives the freed pages back to the file system.
+    // Pruning gives the space back to the file system: the entry's file goes,
+    // and so does a temporary file a writer that died left over an hour ago.
     const std::vector<std::byte> large(8U * 1024U * 1024U, std::byte{0x5a});
-    assert(eviction_cache.store(make_key("entry-large"), large, error));
-    const auto stored_size = std::filesystem::file_size(eviction_database, error);
+    const auto large_key = make_key("entry-large");
+    assert(eviction_cache.store(large_key, large, error));
+    const auto stored_size = std::filesystem::file_size(
+        entry_file(eviction_database, large_key), error);
     assert(!error && stored_size > large.size());
+    const auto abandoned = entry_file(eviction_database, large_key).parent_path()
+        / ("." + large_key + ".1-0.tmp");
+    {
+        std::ofstream partial(abandoned, std::ios::binary);
+        partial << "partial";
+    }
+    std::filesystem::last_write_time(abandoned,
+        std::filesystem::file_time_type::clock::now() - std::chrono::hours{2}, error);
+    assert(!error);
     assert(eviction_cache.prune(remove_all, prune, error));
     assert(prune.removed_entries == 1);
-    assert(std::filesystem::file_size(eviction_database, error) < large.size() / 4U);
+    assert(!std::filesystem::exists(entry_file(eviction_database, large_key)));
+    assert(!std::filesystem::exists(abandoned));
 
     fsim::compiler::ObjectCachePruneOptions invalid;
     invalid.maximum_age = std::chrono::seconds{-1};
     assert(!eviction_cache.prune(invalid, prune, error));
     assert(error == std::errc::invalid_argument);
 
-    const auto absent_database = root / "absent.sqlite3";
+    const auto absent_database = root / "absent";
     ObjectCache absent{absent_database};
     fsim::compiler::ObjectCachePruneOptions no_limits;
     assert(absent.prune(no_limits, prune, error));
@@ -445,25 +469,40 @@ int main() {
         std::getline(foreign, text);
         assert(text == "not a database");
     }
-    const auto foreign_database = root / "foreign.sqlite3";
-    execute(foreign_database,
-        "PRAGMA application_id = 7; CREATE TABLE kept(value INTEGER)", { }, true);
+    // Nor is a directory holding anything else.
+    const auto foreign_database = root / "foreign";
+    std::filesystem::create_directories(foreign_database, error);
+    {
+        std::ofstream kept(foreign_database / "kept", std::ios::binary);
+        kept << "kept";
+    }
     assert(!ObjectCache{foreign_database}.store(key, payload, error));
     assert(error == std::errc::illegal_byte_sequence);
-    execute(foreign_database, "SELECT value FROM kept", { });
+    assert(!ObjectCache{foreign_database}.load(key, error));
+    assert(std::filesystem::file_size(foreign_database / "kept") == 4U);
+    assert(!std::filesystem::exists(foreign_database / "fsim-object-cache"));
 
-    // A cache of another schema version is rebuilt.
-    const auto older_database = root / "older.sqlite3";
-    execute(older_database,
-        "PRAGMA application_id = 1179863373; PRAGMA user_version = 99;"
-        " CREATE TABLE entries(key TEXT)",
-        { }, true);
+    // A cache of another format is a miss, then rebuilt: its entries go.
+    const auto older_database = root / "older";
+    std::filesystem::create_directories(older_database / "ab", error);
+    {
+        std::ofstream marker(older_database / "fsim-object-cache", std::ios::binary);
+        marker << "fsim object cache 0\n";
+        std::ofstream old_entry(older_database / "ab" / "old-entry", std::ios::binary);
+        old_entry << "old";
+    }
+    {
+        const ObjectCache older{older_database};
+        assert(!older.load(key, error));
+        assert(error == std::errc::no_such_file_or_directory);
+    }
     {
         const ObjectCache older{older_database};
         assert(older.store(key, payload, error));
         const auto rebuilt = older.load(key, error);
         assert(rebuilt && !error);
     }
+    assert(!std::filesystem::exists(older_database / "ab"));
 
     // A v268 namespace entry cannot satisfy the current native-object key.
     CacheKeyBuilder legacy_native;
@@ -478,7 +517,7 @@ int main() {
         .add("process-identity", "legacy-namespace-fixture")
         .finish();
     assert(legacy_native_key != current_native_key);
-    ObjectCache native_namespace{root / "native-namespace.sqlite3"};
+    ObjectCache native_namespace{root / "native-namespace"};
     assert(native_namespace.store(legacy_native_key, payload, error));
     assert(!error);
     assert(!native_namespace.load(current_native_key, error));

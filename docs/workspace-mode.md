@@ -20,8 +20,8 @@ workspace/
       default.fsimdesign
       regression.fsimdesign
     cache/
-      static-kernel.sqlite3
-      systemc.sqlite3
+      static-kernel.objects/
+      systemc.objects/
 ```
 
 Every artifact is a single file: a library catalog (`library.fsimcat`, fsim's

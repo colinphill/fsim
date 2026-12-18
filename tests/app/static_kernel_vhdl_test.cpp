@@ -20,13 +20,14 @@
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/compiler/static_kernel_codegen.hpp"
-#include "fsim/support/sqlite_database.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -488,19 +489,38 @@ struct RunCapture {
 
 /// Appends a byte to every entry of a cache database, which each entry's
 /// checksum then rejects.
-void corrupt_every_entry(const std::filesystem::path& database)
+// Appends a byte to every entry's payload and counts it in the entry's
+// size (ObjectCache: <directory>/<key>, a 32-byte header
+// whose bytes 8-15 hold the payload size), so each fails its checksum.
+void corrupt_every_entry(const std::filesystem::path& cache)
 {
-    fsim::support::sqlite::Database cache { "corrupted static-kernel cache" };
-    std::string error;
-    require(cache.open(database,
-                fsim::support::sqlite::Database::OpenMode::read_write_existing,
-                { }, error),
-        "the static-kernel cache must open");
-    require(cache.execute(
-                "UPDATE entries SET data = data || x'78', size = size + 1",
-                error),
-        "the static-kernel cache entries must be rewritten");
-    require(cache.changes() > 0, "the static-kernel cache must hold entries");
+    std::size_t corrupted { };
+    for (const auto& file : std::filesystem::recursive_directory_iterator { cache }) {
+        if (!file.is_regular_file() || file.path().filename().string().size() != 64U) {
+            continue;
+        }
+        std::string bytes;
+        {
+            std::ifstream stream { file.path(), std::ios::binary };
+            bytes.assign(std::istreambuf_iterator<char> { stream }, { });
+        }
+        require(bytes.size() >= 32U, "a static-kernel cache entry must have its header");
+        bytes += 'x';
+        std::uint64_t size { };
+        for (std::size_t index = 0U; index < 8U; ++index) {
+            size |= std::uint64_t { static_cast<unsigned char>(bytes[8U + index]) }
+                << (index * 8U);
+        }
+        ++size;
+        for (std::size_t index = 0U; index < 8U; ++index) {
+            bytes[8U + index] = static_cast<char>((size >> (index * 8U)) & 0xffU);
+        }
+        std::ofstream stream { file.path(), std::ios::binary | std::ios::trunc };
+        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        require(static_cast<bool>(stream), "a static-kernel cache entry must be rewritten");
+        ++corrupted;
+    }
+    require(corrupted > 0U, "the static-kernel cache must hold entries");
 }
 
 const std::vector<std::string> internal_paths {
@@ -635,8 +655,8 @@ int main()
             // Code built ahead of time, then loaded instead of compiled.
             const auto cache = root / "cache";
             const auto built = run(root / "aot", engine, true, cache, true);
-            require(std::filesystem::exists(cache / "static-kernel.sqlite3")
-                    && !std::filesystem::is_empty(cache / "static-kernel.sqlite3"),
+            require(std::filesystem::exists(cache / "static-kernel.objects")
+                    && !std::filesystem::is_empty(cache / "static-kernel.objects"),
                 "an ahead-of-time build must store the kernel's code");
             const auto loaded = run(root / "loaded", engine, true, cache, false);
             for (const auto* capture : { &built, &loaded }) {
@@ -652,7 +672,7 @@ int main()
                 "an intact static-kernel cache must load every entry");
             // A corrupt entry is a miss that is reported and erased: the run
             // compiles the kernel afresh, and the next run is a plain miss.
-            corrupt_every_entry(cache / "static-kernel.sqlite3");
+            corrupt_every_entry(cache / "static-kernel.objects");
             const auto corrupt = run(root / "corrupt", engine, true, cache, false);
             require(corrupt.lines == reference.lines
                     && corrupt.final_internal == reference.final_internal,

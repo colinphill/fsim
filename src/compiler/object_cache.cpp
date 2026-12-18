@@ -4,8 +4,8 @@
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/support/payload_checksum.hpp"
-#include "fsim/support/sqlite_database.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unordered_set>
 
@@ -30,6 +31,7 @@
 #else
 #  include <csignal>
 #  include <fcntl.h>
+#  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <unistd.h>
 #endif
@@ -39,10 +41,6 @@ namespace {
 
 constexpr std::uintmax_t kMaximumCacheEntryBytes =
     256U * 1024U * 1024U;
-// The database's application id is fsim's ("FSIM"); user_version is the
-// schema of the entries table. A database of another schema is rebuilt.
-constexpr std::int64_t kApplicationId = 0x4653494D;
-constexpr std::int64_t kCacheSchema = 1;
 
 std::atomic_uint64_t lock_counter{};
 
@@ -84,11 +82,6 @@ std::optional<std::vector<std::byte>> read_all(
         return std::nullopt;
     }
     return result;
-}
-
-[[nodiscard]] std::int64_t now_seconds() noexcept {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 } // namespace
@@ -495,131 +488,285 @@ std::string CacheKeyBuilder::finish() {
 
 struct ObjectCache::Connection {
     std::filesystem::path path;
+    // Whether the directory was found to be a cache of this format (a copy
+    // sharing the connection checks it once).
     std::mutex mutex;
-    support::sqlite::Database database;
-    bool open{};
+    bool checked{};
 };
 
 namespace {
 
-// Ends a transaction that was not committed.
-class Transaction final {
-public:
-    Transaction(support::sqlite::Database& database, const char* begin, std::string& error)
-        : database_(database), active_(database.execute(begin, error)) {}
-    Transaction(const Transaction&) = delete;
-    Transaction& operator=(const Transaction&) = delete;
-    ~Transaction() {
-        if (active_) {
-            std::string ignored;
-            static_cast<void>(database_.execute("ROLLBACK", ignored));
-        }
+// The cache is a directory: a marker file naming its format, and one file
+// per entry named by its key, flat (workspace state stays at most two
+// directories below .fsim, tests/app/workspace_long_paths_test.cpp), written
+// whole under a
+// temporary name beside it and renamed into place, so a reader sees the
+// old entry or the new one; an interrupted writer leaves only its
+// temporary file, which prune removes. An entry file is a 32-byte header,
+// then the payload:
+//   bytes  0-7   "FSIMOBJ1"
+//   bytes  8-15  payload size, little-endian
+//   bytes 16-23  xxh64 (seed 0) of the payload, little-endian
+//   bytes 24-31  xxh64 of the key, little-endian
+// A load verifies all four and reads nothing else; any mismatch is a
+// corrupt entry, a miss. The entry file's modification time is its last
+// use: a hit sets it, and prune removes the least recently used first.
+// Nothing is flushed to disk: an entry a power failure tears fails its
+// checksum and is rebuilt.
+constexpr std::string_view kEntryMagic{"FSIMOBJ1"};
+constexpr std::size_t kHeaderBytes = 32;
+constexpr std::string_view kMarkerName{"fsim-object-cache"};
+constexpr std::string_view kMarkerPrefix{"fsim object cache "};
+constexpr std::string_view kMarkerText{"fsim object cache 1\n"};
+constexpr std::string_view kTemporarySuffix{".tmp"};
+// A temporary file this old belongs to a writer that died.
+constexpr std::chrono::hours kAbandonedTemporaryAge{1};
+std::atomic_uint64_t temporary_counter{};
+
+void put_u64(char* out, const std::uint64_t value) noexcept {
+    for (std::size_t i = 0; i < 8U; ++i) {
+        out[i] = static_cast<char>((value >> (i * 8U)) & 0xffU);
     }
-    [[nodiscard]] bool active() const noexcept { return active_; }
-    [[nodiscard]] bool commit(std::string& error) {
-        active_ = false;
-        return database_.execute("COMMIT", error);
+}
+
+[[nodiscard]] std::uint64_t get_u64(const char* in) noexcept {
+    std::uint64_t value{};
+    for (std::size_t i = 0; i < 8U; ++i) {
+        value |= static_cast<std::uint64_t>(static_cast<unsigned char>(in[i])) << (i * 8U);
+    }
+    return value;
+}
+
+[[nodiscard]] std::filesystem::path entry_path(
+    const std::filesystem::path& root, const std::string_view key) {
+    return root / std::string{key};
+}
+
+[[nodiscard]] std::uint64_t current_process_id() noexcept {
+#if defined(_WIN32)
+    return static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+// A file opened for reading that others may still rename over or delete
+// (Windows: FILE_SHARE_DELETE, which std::ifstream does not grant).
+class EntryFile final {
+public:
+    explicit EntryFile(const std::filesystem::path& path, std::error_code& error) {
+#if defined(_WIN32)
+        handle_ = CreateFileW(support::path_for_native_io(path).c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            const auto native = GetLastError();
+            error = native == ERROR_FILE_NOT_FOUND || native == ERROR_PATH_NOT_FOUND
+                ? std::make_error_code(std::errc::no_such_file_or_directory)
+                : std::make_error_code(std::errc::io_error);
+        }
+#else
+        descriptor_ = ::open(support::path_for_native_io(path).c_str(), O_RDONLY | O_CLOEXEC);
+        if (descriptor_ < 0) {
+            error = errno == ENOENT || errno == ENOTDIR
+                ? std::make_error_code(std::errc::no_such_file_or_directory)
+                : std::make_error_code(std::errc::io_error);
+        }
+#endif
+    }
+    EntryFile(const EntryFile&) = delete;
+    EntryFile& operator=(const EntryFile&) = delete;
+    ~EntryFile() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+        }
+#else
+        if (descriptor_ >= 0) {
+            ::close(descriptor_);
+        }
+#endif
+    }
+    [[nodiscard]] std::optional<std::uint64_t> size() const noexcept {
+#if defined(_WIN32)
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(handle_, &size) || size.QuadPart < 0) {
+            return std::nullopt;
+        }
+        return static_cast<std::uint64_t>(size.QuadPart);
+#else
+        struct stat information{};
+        if (::fstat(descriptor_, &information) != 0 || information.st_size < 0) {
+            return std::nullopt;
+        }
+        return static_cast<std::uint64_t>(information.st_size);
+#endif
+    }
+    // Reads exactly `size` bytes from the current position.
+    [[nodiscard]] bool read(char* out, std::size_t size) noexcept {
+        while (size != 0U) {
+#if defined(_WIN32)
+            const auto chunk = static_cast<DWORD>(
+                std::min<std::size_t>(size, std::size_t{1} << 30U));
+            DWORD read_bytes{};
+            if (!::ReadFile(handle_, out, chunk, &read_bytes, nullptr) || read_bytes == 0U) {
+                return false;
+            }
+#else
+            const auto read_bytes = ::read(descriptor_, out,
+                std::min<std::size_t>(size, std::size_t{1} << 30U));
+            if (read_bytes < 0 && errno == EINTR) {
+                continue;
+            }
+            if (read_bytes <= 0) {
+                return false;
+            }
+#endif
+            out += read_bytes;
+            size -= static_cast<std::size_t>(read_bytes);
+        }
+        return true;
     }
 
 private:
-    support::sqlite::Database& database_;
-    bool active_{};
+#if defined(_WIN32)
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+#else
+    int descriptor_{-1};
+#endif
 };
 
-[[nodiscard]] bool create_schema(support::sqlite::Database& database, std::string& error) {
-    Transaction transaction{database, "BEGIN IMMEDIATE", error};
-    if (!transaction.active()) {
+// Writes `contents` to `destination` through a temporary file beside it.
+[[nodiscard]] bool publish_file(const std::filesystem::path& destination,
+    const std::span<const std::string_view> contents, std::error_code& error) {
+    const auto temporary = destination.parent_path()
+        / ("." + destination.filename().string() + "."
+            + std::to_string(current_process_id()) + "-"
+            + std::to_string(temporary_counter.fetch_add(1U)) + std::string{kTemporarySuffix});
+    {
+        auto stream = support::native_fs::open_ofstream(
+            temporary, std::ios::binary | std::ios::trunc);
+        for (const auto part : contents) {
+            if (!stream) {
+                break;
+            }
+            stream.write(part.data(), static_cast<std::streamsize>(part.size()));
+        }
+        stream.close();
+        if (!stream) {
+            std::error_code ignored;
+            support::native_fs::remove(temporary, ignored);
+            error = std::make_error_code(std::errc::io_error);
+            return false;
+        }
+    }
+    if (!detail::atomic_replace_file(temporary, destination, error)) {
+        std::error_code ignored;
+        support::native_fs::remove(temporary, ignored);
+        if (!error) {
+            error = std::make_error_code(std::errc::io_error);
+        }
         return false;
     }
-    // Another process may have created it since this one looked.
-    const auto id = database.pragma_integer("PRAGMA application_id", error);
-    const auto schema = database.pragma_integer("PRAGMA user_version", error);
-    if (!id || !schema) {
-        return false;
+    return true;
+}
+
+[[nodiscard]] std::optional<std::string> read_marker(const std::filesystem::path& root) {
+    std::error_code error;
+    EntryFile file{root / std::string{kMarkerName}, error};
+    if (error) {
+        return std::nullopt;
     }
-    if (*id == kApplicationId && *schema == kCacheSchema) {
-        return transaction.commit(error);
+    const auto size = file.size();
+    if (!size || *size > 256U) {
+        return std::string{};
     }
-    if (*id != 0 && *id != kApplicationId) {
-        error = database.context() + ": the file is not an fsim cache";
-        return false;
+    std::string text(static_cast<std::size_t>(*size), '\0');
+    if (!file.read(text.data(), text.size())) {
+        return std::string{};
     }
-    const auto statements = std::string{
-        "DROP TABLE IF EXISTS entries;"
-        "CREATE TABLE entries(key TEXT PRIMARY KEY NOT NULL, checksum TEXT NOT NULL,"
-        " size INTEGER NOT NULL, last_used INTEGER NOT NULL, data BLOB NOT NULL);"
-        "CREATE INDEX entries_by_use ON entries(last_used);"
-        "PRAGMA application_id = "} + std::to_string(kApplicationId)
-        + ";PRAGMA user_version = " + std::to_string(kCacheSchema) + ";";
-    return database.execute(statements.c_str(), error) && transaction.commit(error);
+    return text;
 }
 
 } // namespace
 
 bool ObjectCache::open_connection(const bool create, std::error_code& error) const {
     auto& connection = *connection_;
-    if (connection.open) {
+    const std::scoped_lock lock{connection.mutex};
+    if (connection.checked) {
         return true;
     }
+    const auto& root = connection.path;
     std::error_code status;
-    if (!create && !support::native_fs::exists(connection.path, status)) {
-        error = status ? status : std::make_error_code(std::errc::no_such_file_or_directory);
-        return false;
-    }
-    if (create && !connection.path.parent_path().empty()) {
-        support::native_fs::create_directories(connection.path.parent_path(), status);
-        // Racing first-time creators may report an existing directory.
-        if (status && !support::native_fs::is_directory(connection.path.parent_path(), status)) {
-            error = status ? status : std::make_error_code(std::errc::not_a_directory);
+    const auto root_status = support::native_fs::status(root, status);
+    if (!std::filesystem::exists(root_status)) {
+        if (!create) {
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
             return false;
         }
-    }
-    support::sqlite::Database database{
-        "object cache " + support::path_to_utf8(connection.path)};
-    support::sqlite::Database::Limits limits;
-    // A row is its payload plus a key, checksum and two integers.
-    limits.value_bytes = static_cast<std::int64_t>(kMaximumCacheEntryBytes) + 4096;
-    std::string message;
-    const auto mode = create ? support::sqlite::Database::OpenMode::read_write_create
-                             : support::sqlite::Database::OpenMode::read_write_existing;
-    if (!database.open(connection.path, mode, limits, message)) {
-        error = std::make_error_code(std::errc::io_error);
-        return false;
-    }
-    const auto id = database.pragma_integer("PRAGMA application_id", message);
-    const auto schema = database.pragma_integer("PRAGMA user_version", message);
-    if (!id || !schema) {
-        error = std::make_error_code(std::errc::illegal_byte_sequence);
-        return false;
-    }
-    if (*id != kApplicationId || *schema != kCacheSchema) {
-        // A new file: incremental vacuum lets prune give space back. It
-        // only takes effect before the first table exists.
-        if (*id == 0 && *schema == 0
-            && !database.execute("PRAGMA auto_vacuum = INCREMENTAL", message)) {
+        support::native_fs::create_directories(root, status);
+        // Racing first-time creators may report an existing directory.
+        if (status && !support::native_fs::is_directory(root, status)) {
             error = std::make_error_code(std::errc::io_error);
             return false;
         }
-        if (!create_schema(database, message)) {
-            error = std::make_error_code(*id != 0 && *id != kApplicationId
-                    ? std::errc::illegal_byte_sequence
-                    : std::errc::io_error);
+    } else if (!std::filesystem::is_directory(root_status)) {
+        // A file that is not a cache directory is never written to.
+        error = std::make_error_code(std::errc::illegal_byte_sequence);
+        return false;
+    }
+    const auto marker = read_marker(root);
+    if (marker && *marker == kMarkerText) {
+        connection.checked = true;
+        return true;
+    }
+    const bool other_format = marker && marker->starts_with(kMarkerPrefix);
+    if (!other_format) {
+        // A directory holding anything but this cache's files is not one.
+        // (A marker another creator is still writing is its temporary file.)
+        bool empty = true;
+        for (const auto& entry : support::native_fs::directory_iterator(root, status)) {
+            const auto name = entry.path().filename().string();
+            if (!(name.starts_with("." + std::string{kMarkerName} + ".")
+                    && name.ends_with(kTemporarySuffix))) {
+                empty = false;
+                break;
+            }
+        }
+        if (status || !empty || marker) {
+            error = std::make_error_code(std::errc::illegal_byte_sequence);
             return false;
         }
     }
-    // Losing the newest entries to a power failure only costs a rebuild.
-    if (!database.execute("PRAGMA synchronous = OFF", message)) {
-        error = std::make_error_code(std::errc::io_error);
+    if (!create) {
+        error = std::make_error_code(std::errc::no_such_file_or_directory);
         return false;
     }
-    connection.database = std::move(database);
-    connection.open = true;
+    if (other_format) {
+        // A cache of another format is rebuilt: its entries (and any
+        // directory it kept them in) go first; its marker is replaced.
+        std::vector<std::filesystem::path> stale;
+        for (const auto& entry : support::native_fs::directory_iterator(root, status)) {
+            if (entry.path().filename().string() != kMarkerName) {
+                stale.push_back(entry.path());
+            }
+        }
+        for (const auto& path : stale) {
+            std::error_code ignored;
+            support::native_fs::remove_all(path, ignored);
+        }
+    }
+    const std::array contents{kMarkerText};
+    if (!publish_file(root / std::string{kMarkerName}, contents, error)) {
+        return false;
+    }
+    connection.checked = true;
     return true;
 }
 
-ObjectCache::ObjectCache(std::filesystem::path database)
+ObjectCache::ObjectCache(std::filesystem::path directory)
     : connection_(std::make_shared<Connection>()) {
-    connection_->path = std::move(database);
+    connection_->path = std::move(directory);
 }
 
 const std::filesystem::path& ObjectCache::path() const noexcept {
@@ -643,78 +790,53 @@ std::optional<ObjectCachePayload> ObjectCache::load_payload(
         error = std::make_error_code(std::errc::invalid_argument);
         return std::nullopt;
     }
-    const std::scoped_lock lock{connection_->mutex};
     if (!open_connection(false, error)) {
+        if (error == std::errc::illegal_byte_sequence) {
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
+        }
         return std::nullopt;
     }
-    auto& database = connection_->database;
-    std::string message;
-    std::unique_ptr<char[]> buffer;
-    std::size_t size{};
-    std::string checksum;
-    {
-        // One read transaction, so the row and its blob are one version.
-        Transaction transaction{database, "BEGIN", message};
-        if (!transaction.active()) {
-            error = std::make_error_code(std::errc::io_error);
-            return std::nullopt;
-        }
-        std::int64_t row{};
-        {
-            support::sqlite::Statement query{database,
-                "SELECT rowid, checksum, size FROM entries WHERE key = ?1", message};
-            if (!query || !query.bind_text(1, key, message)) {
-                error = std::make_error_code(std::errc::io_error);
-                return std::nullopt;
-            }
-            const auto step = query.step(message);
-            if (step != support::sqlite::Step::row) {
-                error = std::make_error_code(step == support::sqlite::Step::done
-                        ? std::errc::no_such_file_or_directory
-                        : std::errc::io_error);
-                return std::nullopt;
-            }
-            const auto stored_row = query.integer(0, message);
-            const auto stored_checksum = query.text(1, message);
-            const auto stored_size = query.integer(2, message);
-            if (!stored_row || !stored_checksum || !stored_size || *stored_size < 0) {
-                error = std::make_error_code(std::errc::illegal_byte_sequence);
-                return std::nullopt;
-            }
-            // The entry ceiling is checked before allocation.
-            if (static_cast<std::uint64_t>(*stored_size) > kMaximumCacheEntryBytes) {
-                error = std::make_error_code(std::errc::file_too_large);
-                return std::nullopt;
-            }
-            row = *stored_row;
-            checksum = *stored_checksum;
-            size = static_cast<std::size_t>(*stored_size);
-        }
-        buffer = std::make_unique_for_overwrite<char[]>(size);
-        if (!database.read_blob("entries", "data", row, {buffer.get(), size}, message)) {
-            error = std::make_error_code(std::errc::illegal_byte_sequence);
-            return std::nullopt;
-        }
-        if (!transaction.commit(message)) {
-            error = std::make_error_code(std::errc::io_error);
-            return std::nullopt;
-        }
+    const auto path = entry_path(connection_->path, key);
+    EntryFile file{path, error};
+    if (error) {
+        return std::nullopt;
     }
-    // Entries are only ever written with an xxh64 checksum.
-    if (!checksum.starts_with("xxh64:") || !support::payload_checksum_spelling(checksum)
-        || !support::payload_checksum_matches({buffer.get(), size}, checksum)) {
+    const auto file_size = file.size();
+    std::array<char, kHeaderBytes> header{};
+    if (!file_size || *file_size < kHeaderBytes || !file.read(header.data(), header.size())
+        || std::string_view{header.data(), kEntryMagic.size()} != kEntryMagic) {
+        error = std::make_error_code(file_size ? std::errc::illegal_byte_sequence
+                                               : std::errc::io_error);
+        return std::nullopt;
+    }
+    const auto size = get_u64(header.data() + 8);
+    // The entry ceiling is checked before allocation.
+    if (size > kMaximumCacheEntryBytes) {
+        error = std::make_error_code(std::errc::file_too_large);
+        return std::nullopt;
+    }
+    if (size != *file_size - kHeaderBytes
+        || get_u64(header.data() + 24) != support::Xxh64::digest(key)) {
         error = std::make_error_code(std::errc::illegal_byte_sequence);
         return std::nullopt;
     }
-    // A hit refreshes LRU recency. Failing to record it (a read-only
-    // cache) never turns a valid hit into a failure.
-    support::sqlite::Statement touch{database,
-        "UPDATE entries SET last_used = ?2 WHERE key = ?1 AND last_used < ?2", message};
-    if (touch && touch.bind_text(1, key, message)
-        && touch.bind_integer(2, now_seconds(), message)) {
-        static_cast<void>(touch.finish(message));
+    auto buffer = std::make_unique_for_overwrite<char[]>(static_cast<std::size_t>(size));
+    if (!file.read(buffer.get(), static_cast<std::size_t>(size))
+        || support::Xxh64::digest({buffer.get(), static_cast<std::size_t>(size)})
+            != get_u64(header.data() + 16)) {
+        error = std::make_error_code(std::errc::illegal_byte_sequence);
+        return std::nullopt;
     }
-    return ObjectCachePayload{std::move(buffer), size};
+    // A hit refreshes LRU recency (its file's modification time). Failing
+    // to record it (a read-only cache) never turns a valid hit into a
+    // failure.
+    std::error_code ignored;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto used = support::native_fs::last_write_time(path, ignored);
+    if (!ignored && now - used > std::chrono::seconds{1}) {
+        support::native_fs::last_write_time(path, now, ignored);
+    }
+    return ObjectCachePayload{std::move(buffer), static_cast<std::size_t>(size)};
 }
 
 std::shared_ptr<const std::string_view> ObjectCachePayload::share() && {
@@ -741,29 +863,19 @@ bool ObjectCache::store(
         error = std::make_error_code(std::errc::file_too_large);
         return false;
     }
-    const std::scoped_lock lock{connection_->mutex};
     if (!open_connection(true, error)) {
         return false;
     }
-    // One statement, so a concurrent reader sees the old entry or the new.
-    std::string message;
+    const auto path = entry_path(connection_->path, key);
     const std::string_view bytes{
         reinterpret_cast<const char*>(payload.data()), payload.size()};
-    support::sqlite::Statement upsert{connection_->database,
-        "INSERT INTO entries(key, checksum, size, last_used, data)"
-        " VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(key) DO UPDATE SET"
-        " checksum = excluded.checksum, size = excluded.size,"
-        " last_used = excluded.last_used, data = excluded.data",
-        message};
-    if (!upsert || !upsert.bind_text(1, key, message)
-        || !upsert.bind_text(2, support::payload_checksum(bytes), message)
-        || !upsert.bind_integer(3, static_cast<std::int64_t>(payload.size()), message)
-        || !upsert.bind_integer(4, now_seconds(), message)
-        || !upsert.bind_blob(5, bytes, message) || !upsert.finish(message)) {
-        error = std::make_error_code(std::errc::io_error);
-        return false;
-    }
-    return true;
+    std::array<char, kHeaderBytes> header{};
+    std::ranges::copy(kEntryMagic, header.begin());
+    put_u64(header.data() + 8, static_cast<std::uint64_t>(payload.size()));
+    put_u64(header.data() + 16, support::Xxh64::digest(bytes));
+    put_u64(header.data() + 24, support::Xxh64::digest(key));
+    const std::array contents{std::string_view{header.data(), header.size()}, bytes};
+    return publish_file(path, contents, error);
 }
 
 std::uintmax_t maximum_object_cache_payload_bytes() noexcept
@@ -782,21 +894,19 @@ bool ObjectCache::erase(const std::string_view key, std::error_code& error) cons
         error = std::make_error_code(std::errc::invalid_argument);
         return false;
     }
-    const std::scoped_lock lock{connection_->mutex};
     if (!open_connection(false, error)) {
         if (error == std::errc::no_such_file_or_directory) {
             error.clear();
         }
         return false;
     }
-    std::string message;
-    support::sqlite::Statement remove{
-        connection_->database, "DELETE FROM entries WHERE key = ?1", message};
-    if (!remove || !remove.bind_text(1, key, message) || !remove.finish(message)) {
+    std::error_code status;
+    const bool removed = support::native_fs::remove(entry_path(connection_->path, key), status);
+    if (status && status != std::errc::no_such_file_or_directory) {
         error = std::make_error_code(std::errc::io_error);
         return false;
     }
-    return connection_->database.changes() != 0;
+    return removed;
 }
 
 bool ObjectCache::prune(
@@ -809,7 +919,6 @@ bool ObjectCache::prune(
         error = std::make_error_code(std::errc::invalid_argument);
         return false;
     }
-    const std::scoped_lock lock{connection_->mutex};
     if (!open_connection(false, error)) {
         if (error == std::errc::no_such_file_or_directory) {
             error.clear();
@@ -817,89 +926,77 @@ bool ObjectCache::prune(
         }
         return false;
     }
-    auto& database = connection_->database;
-    std::string message;
-    const auto failed = [&] {
-        error = std::make_error_code(std::errc::io_error);
-        return false;
+    using Clock = std::filesystem::file_time_type::clock;
+    const auto now = Clock::now();
+    struct Entry {
+        std::filesystem::path path;
+        std::string key;
+        std::uint64_t size{};
+        std::filesystem::file_time_type last_used{};
     };
+    std::vector<Entry> entries;
+    std::error_code status;
     {
-        Transaction transaction{database, "BEGIN IMMEDIATE", message};
-        if (!transaction.active()) {
-            return failed();
-        }
-        struct Entry {
-            std::string key;
-            std::uint64_t size{};
-            std::int64_t last_used{};
-        };
-        std::vector<Entry> entries;
-        {
-            support::sqlite::Statement query{database,
-                "SELECT key, size, last_used FROM entries ORDER BY last_used, key", message};
-            if (!query) {
-                return failed();
+        for (const auto& file :
+            support::native_fs::directory_iterator(connection_->path, status)) {
+            std::error_code ignored;
+            const auto name = file.path().filename().string();
+            const auto modified = support::native_fs::last_write_time(file.path(), ignored);
+            if (ignored) {
+                continue;
             }
-            while (true) {
-                const auto step = query.step(message);
-                if (step == support::sqlite::Step::done) {
-                    break;
+            if (name.ends_with(kTemporarySuffix)) {
+                // An interrupted writer's file.
+                if (now - modified > kAbandonedTemporaryAge) {
+                    support::native_fs::remove(file.path(), ignored);
                 }
-                const auto key = step == support::sqlite::Step::row
-                    ? query.text(0, message) : std::nullopt;
-                const auto size = key ? query.integer(1, message) : std::nullopt;
-                const auto last_used = size ? query.integer(2, message) : std::nullopt;
-                if (!last_used || *size < 0) {
-                    return failed();
-                }
-                entries.push_back({std::string{*key},
-                    static_cast<std::uint64_t>(*size), *last_used});
-                ++result.scanned_entries;
-                result.bytes_before += static_cast<std::uint64_t>(*size);
+                continue;
             }
-        }
-        result.remaining_entries = result.scanned_entries;
-        result.remaining_bytes = result.bytes_before;
-        support::sqlite::Statement remove{
-            database, "DELETE FROM entries WHERE key = ?1", message};
-        if (!remove) {
-            return failed();
-        }
-        const auto remove_entry = [&](const Entry& entry) {
-            if (!remove.reset(message) || !remove.bind_text(1, entry.key, message)
-                || !remove.finish(message)) {
-                return false;
+            const auto bytes = support::native_fs::file_size(file.path(), ignored);
+            if (ignored || !valid_cache_key(name)) {
+                continue;
             }
-            ++result.removed_entries;
-            result.bytes_removed += entry.size;
-            --result.remaining_entries;
-            result.remaining_bytes -= entry.size;
-            return true;
-        };
-        const auto over_limit = [&] {
-            return (options.maximum_entries
-                       && result.remaining_entries > *options.maximum_entries)
-                || (options.maximum_bytes
-                    && result.remaining_bytes > *options.maximum_bytes);
-        };
-        const auto cutoff = now_seconds()
-            - (options.maximum_age ? options.maximum_age->count() : 0);
-        // Oldest first: aged entries, then whatever the limits still need.
-        for (const auto& entry : entries) {
-            if (!(options.maximum_age && entry.last_used <= cutoff) && !over_limit()) {
-                break;
+            if (bytes < kHeaderBytes) {
+                // Not an entry a load accepts.
+                support::native_fs::remove(file.path(), ignored);
+                continue;
             }
-            if (!remove_entry(entry)) {
-                return failed();
-            }
-        }
-        if (!transaction.commit(message)) {
-            return failed();
+            entries.push_back({file.path(), name, bytes - kHeaderBytes, modified});
+            ++result.scanned_entries;
+            result.bytes_before += bytes - kHeaderBytes;
         }
     }
-    // Free pages go back to the file system; failing to do so loses nothing.
-    if (result.removed_entries != 0) {
-        static_cast<void>(database.execute("PRAGMA incremental_vacuum", message));
+    if (status) {
+        error = std::make_error_code(std::errc::io_error);
+        return false;
+    }
+    std::ranges::sort(entries, [](const Entry& left, const Entry& right) {
+        return left.last_used != right.last_used ? left.last_used < right.last_used
+                                                 : left.key < right.key;
+    });
+    result.remaining_entries = result.scanned_entries;
+    result.remaining_bytes = result.bytes_before;
+    const auto over_limit = [&] {
+        return (options.maximum_entries
+                   && result.remaining_entries > *options.maximum_entries)
+            || (options.maximum_bytes
+                && result.remaining_bytes > *options.maximum_bytes);
+    };
+    const auto cutoff = now - (options.maximum_age ? *options.maximum_age : std::chrono::seconds{});
+    // Oldest first: aged entries, then whatever the limits still need. An
+    // entry another process holds open (Windows) stays for a later prune.
+    for (const auto& entry : entries) {
+        if (!(options.maximum_age && entry.last_used <= cutoff) && !over_limit()) {
+            break;
+        }
+        std::error_code removal;
+        if (!support::native_fs::remove(entry.path, removal) || removal) {
+            continue;
+        }
+        ++result.removed_entries;
+        result.bytes_removed += entry.size;
+        --result.remaining_entries;
+        result.remaining_bytes -= entry.size;
     }
     return true;
 }

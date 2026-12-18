@@ -48,7 +48,7 @@ struct PluginCompilePlan {
     // This is suitable for exact admission of a precompiled plug-in whose
     // payload is separately content-addressed.
     std::string host_fingerprint;
-    // The cache database that keeps built libraries across processes. A
+    // The cache directory that keeps built libraries across processes. A
     // library is built in, or restored to, a private directory of this
     // process, which is removed when it exits.
     std::filesystem::path cache_database;

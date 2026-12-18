@@ -163,7 +163,7 @@ int main() {
     // With neither the copy nor the cache, one concurrent caller builds.
     filesystem::remove(repaired.library_path, error);
     assert(!error);
-    filesystem::remove(request.cache_directory / "systemc.sqlite3", error);
+    filesystem::remove_all(request.cache_directory / "systemc.objects", error);
     assert(!error);
     std::array<std::future<fsim::systemc::PluginCompileResult>, 3> builds;
     for (auto& build : builds) {

@@ -517,7 +517,7 @@ std::optional<PluginCompilePlan> plan_plugin_compile(
     plan.cacheable = cacheable;
     plan.cache_key = key;
     plan.host_fingerprint = host_fingerprint;
-    plan.cache_database = cache_directory / "systemc.sqlite3";
+    plan.cache_database = cache_directory / "systemc.objects";
     plan.library_path = artifact_directory / shared_library_filename();
     plan.build_path = artifact_directory
         / (std::filesystem::path { shared_library_filename() }.stem().string() + ".build"

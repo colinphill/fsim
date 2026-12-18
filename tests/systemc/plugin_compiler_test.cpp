@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/systemc/plugin_compiler.hpp"
 #include "fsim/support/environment.hpp"
-#include "fsim/support/sqlite_database.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <iterator>
@@ -54,22 +54,34 @@ void write_source(
 }
 
 // Runs one statement on the plug-in cache with ?1 bound to `key`.
+// The object cache's file of one entry (ObjectCache: <directory>/<key>, a
+// 32-byte header then the payload).
+std::filesystem::path cache_entry(
+    const std::filesystem::path& cache, const std::string& key) {
+    return cache / key;
+}
+
 void update_cache(
-    const std::filesystem::path& database,
-    const std::string& sql,
+    const std::filesystem::path& cache,
+    const std::function<void(std::string&)>& damage,
     const std::string& key) {
-    fsim::support::sqlite::Database connection{"plug-in cache test"};
-    fsim::support::sqlite::Database::Limits limits;
-    limits.value_bytes = std::int64_t{512} * 1024 * 1024;
-    std::string error;
-    const bool opened = connection.open(database,
-        fsim::support::sqlite::Database::OpenMode::read_write_existing, limits, error);
-    assert(opened);
-    fsim::support::sqlite::Statement statement{connection, sql.c_str(), error};
-    const bool done = statement && statement.bind_text(1, key, error)
-        && statement.finish(error);
-    assert(done);
-    assert(connection.changes() == 1);
+    const auto path = cache_entry(cache, key);
+    std::string bytes;
+    {
+        std::ifstream stream(path, std::ios::binary);
+        assert(stream);
+        bytes.assign(std::istreambuf_iterator<char>{stream}, {});
+    }
+    assert(bytes.size() >= 32U);
+    damage(bytes);
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    assert(stream);
+}
+
+void erase_cache_entry(const std::filesystem::path& cache, const std::string& key) {
+    std::error_code error;
+    assert(std::filesystem::remove(cache_entry(cache, key), error) && !error);
 }
 
 void write_text(const std::filesystem::path& path, const std::string& text) {
@@ -609,21 +621,25 @@ int main(const int argc, char** argv) {
     }
 #endif
 
-    // Built libraries are rows of one cache database beside nothing else.
-    const auto plugin_cache = request.cache_directory / "systemc.sqlite3";
-    assert(filesystem::is_regular_file(plugin_cache));
+    // Built libraries are entries of one cache directory beside nothing else.
+    const auto plugin_cache = request.cache_directory / "systemc.objects";
+    assert(filesystem::is_directory(plugin_cache));
     for (const auto& entry : filesystem::directory_iterator{request.cache_directory}) {
-        assert(entry.path().filename() == "systemc.sqlite3");
+        assert(entry.path().filename() == "systemc.objects");
     }
 
     // A library restored in this process is reused from its private path;
     // once that copy is gone, the next lookup reads the database. Corrupt,
     // truncated and missing entries are misses that the next build repairs,
     // after which the entry restores again.
-    const auto expect_repair = [&](const std::string& damage) {
+    const auto expect_repair = [&](const std::function<void(std::string&)>& damage) {
         filesystem::remove(first.library_path, error);
         assert(!error);
-        update_cache(plugin_cache, damage, first.cache_key);
+        if (damage) {
+            update_cache(plugin_cache, damage, first.cache_key);
+        } else {
+            erase_cache_entry(plugin_cache, first.cache_key);
+        }
         const auto repaired = fsim::systemc::compile_plugin(request, diagnostics);
         assert(repaired.success && !repaired.cache_hit);
         filesystem::remove(first.library_path, error);
@@ -633,14 +649,16 @@ int main(const int argc, char** argv) {
         assert(filesystem::file_size(restored.library_path)
             == filesystem::file_size(second.library_path));
     };
-    expect_repair("UPDATE entries SET data = x'00' || data WHERE key = ?1");
-    expect_repair("UPDATE entries SET data = x'7f454c46' WHERE key = ?1");
-    expect_repair("UPDATE entries SET checksum = 'xxh64:0000000000000000' WHERE key = ?1");
-    expect_repair("DELETE FROM entries WHERE key = ?1");
+    // A byte before the payload, a payload replaced by four bytes, a zero
+    // payload checksum, and no entry at all.
+    expect_repair([](std::string& bytes) { bytes.insert(32U, 1U, '\0'); });
+    expect_repair([](std::string& bytes) { bytes.resize(32U); bytes += "\x7f" "ELF"; });
+    expect_repair([](std::string& bytes) { bytes.replace(16U, 8U, 8U, '\0'); });
+    expect_repair({});
 
     // A stale build output of an earlier failed build is replaced.
     filesystem::remove(first.library_path, error);
-    update_cache(plugin_cache, "DELETE FROM entries WHERE key = ?1", first.cache_key);
+    erase_cache_entry(plugin_cache, first.cache_key);
     write_text(first_plan->build_path, "stale compiler output\n");
     const auto recovered_staging =
         fsim::systemc::compile_plugin(request, diagnostics);
@@ -651,7 +669,7 @@ int main(const int argc, char** argv) {
     // builds the missing entry, then reuse it.
     filesystem::remove(first.library_path, error);
     assert(!error);
-    update_cache(plugin_cache, "DELETE FROM entries WHERE key = ?1", first.cache_key);
+    erase_cache_entry(plugin_cache, first.cache_key);
     std::array<std::future<fsim::systemc::PluginCompileResult>, 3>
         concurrent_compiles;
     for (auto& future : concurrent_compiles) {

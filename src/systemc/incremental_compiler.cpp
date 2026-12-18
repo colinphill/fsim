@@ -1445,7 +1445,7 @@ namespace {
         result.input_digest = *digest;
         const auto base = working_directory(request.working_directory, diagnostics);
         const compiler::ObjectCache cache {
-            absolute_from(cache_directory, base) / "systemc.sqlite3"
+            absolute_from(cache_directory, base) / "systemc.objects"
         };
         std::string error;
         const auto directory = cached_artifact_directory(error);

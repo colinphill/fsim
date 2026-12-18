@@ -82,14 +82,14 @@ foreach(optimization IN ITEMS o0 o2)
   if(NOT selected)
     continue()
   endif()
-  set(kernel_cache "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.sqlite3")
+  set(kernel_cache "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.objects")
   # The optimization's cache (make_config: <work>/<optimization>/cache):
   # an ordinary elaboration publishes no kernel code; a simulation stores
   # the code it compiles for later runs, and `elaborate --aot` all of it
   # (docs/engine-v4-semantics.md; REPLAN C2, owner 12-10 "hits 0,
   # stores > 0"). So the cold run starts without a cache file and ends
   # with one.
-  file(REMOVE "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.sqlite3")
+  file(REMOVE_RECURSE "${FSIM_WORK_DIR}/${optimization}/cache/static-kernel.objects")
   run_stage(elaborate ${common} ${optimization})
   if(EXISTS "${kernel_cache}")
     message(FATAL_ERROR

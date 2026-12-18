@@ -52,7 +52,7 @@ string(REPLACE "\r\n" "\n" FSIM_CONTRACT_TEXT "${FSIM_CONTRACT_TEXT}")
 string(REPLACE "\r" "\n" FSIM_CONTRACT_TEXT "${FSIM_CONTRACT_TEXT}")
 string(SHA256 FSIM_CONTRACT_DIGEST "${FSIM_CONTRACT_TEXT}")
 set(FSIM_EXPECTED_DIGEST
-  "2d648918e8e85bd884de720047c405b4396f6d66097dca82b5b936be3ad48771")
+  "0006be9558b76fd70095a03c5e93882ad4cbcf0a63bfc3933c27e630e77aeb2f")
 if(NOT FSIM_CONTRACT_DIGEST STREQUAL FSIM_EXPECTED_DIGEST)
   message(FATAL_ERROR
     "incremental native contract digest changed: expected ${FSIM_EXPECTED_DIGEST}, got ${FSIM_CONTRACT_DIGEST}")
@@ -111,7 +111,7 @@ fsim_require_incremental_native_tokens("${FSIM_CODEC}"
 fsim_require_incremental_native_tokens("${FSIM_COMPILER}"
   "plugin_producer_fingerprint(settings, base, diagnostics)"
   "SystemC source or dependency changed during compilation"
-  "\"systemc.sqlite3\""
+  "\"systemc.objects\""
   "SystemC link inputs have incompatible toolchain identities"
   "\"SystemC plug-in compiler producer\""
   "unsupported_artifact_identity("

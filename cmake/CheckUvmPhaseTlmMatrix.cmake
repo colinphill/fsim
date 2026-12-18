@@ -293,7 +293,7 @@ foreach(FSIM_TOKEN IN ITEMS
     "compiled warm.fst"
     "debug debug.vcd"
     "TIMEOUT \"\${FSIM_STAGE_TIMEOUT_SECONDS}\""
-    "file(REMOVE \"\${FSIM_WORK_DIR}/\${optimization}/cache/static-kernel.sqlite3\")"
+    "file(REMOVE_RECURSE \"\${FSIM_WORK_DIR}/\${optimization}/cache/static-kernel.objects\")"
     "run_stage(elaborate \${common} \${optimization} --aot)"
     "if(NOT EXISTS \"\${kernel_cache}\")"
     "FSIM_STAGE_ENVIRONMENT FSIM_PROFILE_PHASES=1"

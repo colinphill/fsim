@@ -17,7 +17,7 @@ endfunction()
 set(FSIM_CONTRACT
   "${FSIM_SOURCE_DIR}/tests/feature_matrix/cache_corruption_isolation_contract.tsv")
 set(FSIM_EXPECTED_DIGEST
-  "e5eb39f78d06a26c1f2c0175ee723f48c4c33a77e76c7943e440d109392300a1")
+  "994537d7490dd7b22f08735123a81f7048b0028dea5b6ee9809766266be9eacb")
 fsim_normalized_text_sha256("${FSIM_CONTRACT}" FSIM_ACTUAL_DIGEST)
 if(NOT FSIM_ACTUAL_DIGEST STREQUAL FSIM_EXPECTED_DIGEST)
   message(FATAL_ERROR
@@ -84,12 +84,12 @@ endfunction()
 
 fsim_require_cache_tokens(src/compiler/object_cache.cpp
   "kMaximumCacheEntryBytes" "std::errc::file_too_large"
-  "payload_checksum_matches" "BEGIN IMMEDIATE" "ON CONFLICT(key)"
-  "PRAGMA incremental_vacuum" "the file is not an fsim cache")
+  "Xxh64::digest" "atomic_replace_file" "kEntryMagic" "kMarkerText"
+  "kAbandonedTemporaryAge" "is never written to")
 fsim_require_cache_tokens(tests/compiler/cache_test.cpp
   "illegal_byte_sequence" "maximum_cache_entry_bytes"
   "std::launch::async" "read_only" "uppercase_key" "foreign_database"
-  "older_database" "objects.sqlite3")
+  "older_database" "root / \"objects\"")
 fsim_require_cache_tokens(CMakeLists.txt
   "FSIM_BUILD_CONFIGURATION=\"$<CONFIG>\"")
 # The v4 kernel's native code is keyed by its generator's identity: build
