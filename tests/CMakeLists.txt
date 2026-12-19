@@ -7190,6 +7190,23 @@ if(TARGET fsim)
     set_tests_properties(fsim.compliance.bf_vhdl_thread_procedure_waits.late_cached PROPERTIES
       LABELS "application;compliance"
       TIMEOUT 300)
+    # Two-state generated code that installs after three bytecode runs of
+    # one member (synchronously, so at a fixed run): those runs leave X
+    # planes in registers the code then reads; the marks are checked again
+    # after each bytecode run (R55-P1; R57-P2: the default lane catches the
+    # old build only when the lazy compile is slow enough).
+    add_test(
+      NAME fsim.compliance.bf_vhdl_two_state_code_after_kernel_bytecode_run.lazy_after_three
+      COMMAND "${CMAKE_COMMAND}"
+        "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+        "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/bf_vhdl_two_state_code_after_kernel_bytecode_run.vhd"
+        "-DFSIM_ENGINE=v4"
+        "-DFSIM_ENGINES=v4"
+        -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
+    set_tests_properties(fsim.compliance.bf_vhdl_two_state_code_after_kernel_bytecode_run.lazy_after_three PROPERTIES
+      LABELS "application;compliance"
+      TIMEOUT 300
+      ENVIRONMENT "FSIM_STATIC_KERNEL_LAZY_RUNS=3;FSIM_STATIC_KERNEL_SYNC_LAZY=1")
     # A heap object's field read loads only the field's words, in generated
     # code from the first activation (window_wide_reads).
     add_test(
