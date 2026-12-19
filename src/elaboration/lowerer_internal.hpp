@@ -6516,6 +6516,11 @@ private:
     void publish_hir_container_element_path(
         const HirContainerElementBinding& element,
         const HirLoweredContainerElement& path);
+    // Reads the containers of a lowered path again, at the index values it
+    // has: something between may have written them.
+    void reload_hir_container_element_path(
+        const HirContainerElementBinding& element,
+        const HirLoweredContainerElement& path);
     struct HirAggregateElementTarget {
         runtime::simir::ContainerRegisterId output { };
         RegisterId index { };

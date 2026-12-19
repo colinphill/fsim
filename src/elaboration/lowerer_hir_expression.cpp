@@ -12318,6 +12318,26 @@ Lowerer::lower_hir_container_element_path(
     }
 }
 
+void Lowerer::reload_hir_container_element_path(
+    const HirContainerElementBinding& element,
+    const HirLoweredContainerElement& path)
+{
+    if (!element.local) {
+        process_.operations.emplace_back(ReadContainerObject {
+            path.root, ContainerRef::direct(element.object) });
+    }
+    for (std::size_t level = 0U; level < path.parents.size(); ++level) {
+        const auto& parent = path.parents[level];
+        ContainerElementRead read {
+            level + 1U < path.parents.size() ? path.parents[level + 1U].container
+                                             : path.container,
+            parent.container, parent.index, parent.signed_index, { },
+        };
+        read.string_index = parent.string_index;
+        process_.operations.emplace_back(std::move(read));
+    }
+}
+
 void Lowerer::publish_hir_container_element_path(
     const HirContainerElementBinding& element,
     const HirLoweredContainerElement& path)

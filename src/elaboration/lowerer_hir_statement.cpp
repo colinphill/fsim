@@ -29013,6 +29013,36 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             hir_source_span(container_call.source));
                         return true;
                     }
+                }
+                // The method changes the string its arguments leave, so the
+                // string is read after them: an argument's function may
+                // write it, or another element of its array (6.16, 13.4.1).
+                const auto arguments_begin = process_.operations.size();
+                const auto read_string = [&]() -> bool {
+                    if (!element_string) {
+                        string_target = lower_hir_string_expression(
+                            container_call.operands.front());
+                        return string_target.has_value();
+                    }
+                    // Operations that only move values between registers or
+                    // read signals leave the array as it was read.
+                    const bool unchanged = std::all_of(
+                        process_.operations.begin()
+                            + static_cast<std::ptrdiff_t>(arguments_begin),
+                        process_.operations.end(), [](const auto& operation) {
+                            using namespace runtime::simir;
+                            return operation_holds<LoadConstant>(operation)
+                                || operation_holds<CopyRegister>(operation)
+                                || operation_holds<ReadSignal>(operation)
+                                || operation_holds<Binary>(operation)
+                                || operation_holds<UnaryNot>(operation)
+                                || operation_holds<Extract>(operation)
+                                || operation_holds<Concatenate>(operation);
+                        });
+                    if (!unchanged) {
+                        reload_hir_container_element_path(
+                            *string_element, *element_path);
+                    }
                     string_target = allocate_string_register();
                     ContainerStringRead current;
                     current.destination = *string_target;
@@ -29023,15 +29053,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         || element_path->type->signed_indices;
                     current.string_index = element_path->type->string_indices;
                     process_.operations.emplace_back(std::move(current));
-                } else {
-                    string_target = lower_hir_string_expression(
-                        container_call.operands.front());
-                }
+                    return true;
+                };
                 const auto first_width
                     = call_method == Method::realtoa ? 64U : 32U;
                 auto first = lower_hir_expression(
                     container_call.operands[1], first_width);
-                if (!string_target || !first) {
+                if (!first) {
                     report(
                         "FSIM-ELAB-SVSTRING-018",
                         call_method == Method::realtoa
@@ -29048,7 +29076,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         hir_expression_signed(container_call.operands[1]));
                 }
                 StringMethod method;
-                method.source = *string_target;
                 method.first = *first;
                 if (call_method == Method::putc) {
                     auto character = lower_hir_expression(
@@ -29081,6 +29108,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         ? StringMethodOperator::bintoa
                         : StringMethodOperator::realtoa;
                 }
+                if (!read_string()) {
+                    report(
+                        "FSIM-ELAB-SVSTRING-018",
+                        "mutating string methods require a direct writable "
+                        "string object",
+                        hir_source_span(container_call.source));
+                    return true;
+                }
+                method.source = *string_target;
                 process_.operations.emplace_back(method);
                 if (property_string) {
                     return lower_hir_class_string_property_write(
