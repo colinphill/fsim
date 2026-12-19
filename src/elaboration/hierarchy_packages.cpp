@@ -25570,6 +25570,87 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 }
             }
         }
+        // An unconstrained array formal associated in whole with a part of
+        // an object (`r.f`) takes that part's index ranges (IEEE 1076-2008
+        // 6.5.6.3, 6.5.7.1), as the formal of a whole object does through
+        // the object's own signal (R54-F2).
+        if (formal_signal_type && formal_signal_type->vhdl_array
+            && actual_hir_type && actual_hir_type->vhdl_array
+            && formal_signal_type->vhdl_array->unconstrained
+            && !actual_hir_type->vhdl_array->unconstrained
+            && actual_hir_type->vhdl_array->flat_width
+            && actual_hir_type->vhdl_array->dimensions.size()
+                == formal_signal_type->vhdl_array->dimensions.size()
+            && *actual_hir_type->vhdl_array->flat_width
+                <= std::numeric_limits<std::uint32_t>::max()) {
+            const auto& formal_array = *formal_signal_type->vhdl_array;
+            const auto& actual_array = *actual_hir_type->vhdl_array;
+            bool same_elements = true;
+            for (std::size_t index = 0U;
+                index < formal_array.dimensions.size(); ++index) {
+                const auto& formal_dimension = formal_array.dimensions[index];
+                const auto& actual_dimension = actual_array.dimensions[index];
+                // Ranges the formal's subtype gives stay its own; an
+                // element whose layout the formal fixes must be the
+                // actual's.
+                const auto same_range = [](const auto& left,
+                                            const auto& right) {
+                    return left.has_value() == right.has_value()
+                        && (!left
+                            || (left->left == right->left
+                                && left->right == right->right
+                                && left->descending == right->descending));
+                };
+                if ((!formal_dimension.unconstrained
+                        && !same_range(formal_dimension.range,
+                            actual_dimension.range))
+                    || !actual_dimension.range
+                    || actual_dimension.unconstrained
+                    || (formal_dimension.stride != 0U
+                        && formal_dimension.stride
+                            != actual_dimension.stride)) {
+                    same_elements = false;
+                    break;
+                }
+            }
+            if (same_elements) {
+                auto effective_array
+                    = std::make_shared<VhdlArrayMetadata>(formal_array);
+                for (std::size_t index = 0U;
+                    index < effective_array->dimensions.size(); ++index) {
+                    auto& dimension = effective_array->dimensions[index];
+                    const auto& actual_dimension
+                        = actual_array.dimensions[index];
+                    dimension.range = actual_dimension.range;
+                    dimension.null = actual_dimension.null;
+                    dimension.stride = actual_dimension.stride;
+                    dimension.unconstrained = false;
+                }
+                if (formal_array.dimensions.front().stride == 0U) {
+                    effective_array->element_types
+                        = actual_array.element_types;
+                }
+                effective_array->unconstrained = false;
+                effective_array->flat_width = actual_array.flat_width;
+                const auto& range = *actual_array.dimensions.front().range;
+                const bool scalar_one_bit_element
+                    = effective_array->dimensions.size() == 1U
+                    && effective_array->dimensions.front().stride == 1U
+                    && effective_array->element_types.size() == 1U
+                    && !effective_array->element_types.front().vhdl_array
+                    && effective_array->element_types.front()
+                           .packed_members.empty()
+                    && effective_array->element_types.front().width()
+                        == std::optional<std::uint64_t> { 1U };
+                if (scalar_one_bit_element) {
+                    formal_signal_type->packed_range = frontend::PackedRange {
+                        range.left, range.right, range.descending,
+                    };
+                }
+                width = static_cast<std::size_t>(*actual_array.flat_width);
+                formal_signal_type->vhdl_array = std::move(effective_array);
+            }
+        }
         if (formal_signal_type
             && formal_signal_type->domain != frontend::ValueDomain::Unknown) {
             domain = formal_signal_type->domain;
