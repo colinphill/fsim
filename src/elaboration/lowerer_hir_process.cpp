@@ -3044,6 +3044,76 @@ bool Lowerer::initialize_hir_declarations(
                     && !capture_scalar_subtype_range(*formal)) {
                     return init_failed(__LINE__);
                 }
+                // An enumeration range known only when the declaration is
+                // elaborated gives the formal's implicit initial value
+                // (6.4.2.3, 14.6 b) 5)); it is not captured yet, and the
+                // base type's LEFT would be a wrong value (R59-3).
+                if (formal && formal->vhdl != nullptr
+                    && formal->vhdl->direction == semantic::vhdl::Direction::output
+                    && formal->vhdl->object_class != semantic::vhdl::ObjectClass::signal
+                    && formal->vhdl->subtype) {
+                    const auto range = std::ranges::find_if(
+                        formal->vhdl->subtype->constraints,
+                        [](const semantic::vhdl::RangeConstraint& candidate) {
+                            return candidate.kind == semantic::vhdl::RangeKind::integer
+                                || candidate.kind == semantic::vhdl::RangeKind::discrete
+                                || candidate.kind == semantic::vhdl::RangeKind::enumeration;
+                        });
+                    const auto effective = range != formal->vhdl->subtype->constraints.end()
+                            && !(range->left && range->right)
+                        ? hir_effective_vhdl_subtype(*formal->vhdl->subtype)
+                        : std::nullopt;
+                    if (effective
+                        && effective->domain != semantic::vhdl::ValueDomain::integer
+                        && !hir_vhdl_subtype_is_real(*effective)
+                        && hir_vhdl_captured_scalar_range(range->source) == nullptr
+                        && [&] {
+                               // A range naming a formal of the same
+                               // procedure is the call's (2019, R58-2b),
+                               // evaluated in its prologue.
+                               std::vector<semantic::ExpressionId> pending;
+                               for (const auto bound :
+                                   { range->left_expression, range->right_expression }) {
+                                   if (bound) {
+                                       pending.push_back(*bound);
+                                   }
+                               }
+                               std::set<std::uint32_t> seen;
+                               while (!pending.empty()) {
+                                   const auto id = pending.back();
+                                   pending.pop_back();
+                                   if (!seen.insert(id.value()).second) {
+                                       continue;
+                                   }
+                                   const auto node = specialized_hir_unit_->find_expression(id);
+                                   if (!node || node->vhdl == nullptr) {
+                                       continue;
+                                   }
+                                   const auto& written = *node->vhdl;
+                                   for (const auto named : { written.referenced_name
+                                                && written.referenced_name->selected
+                                            ? std::optional { *written.referenced_name->selected }
+                                            : std::nullopt,
+                                            written.resolved_declaration }) {
+                                       if (named && formals.contains(named->value())) {
+                                           return false;
+                                       }
+                                   }
+                                   pending.insert(pending.end(), written.operands.begin(),
+                                       written.operands.end());
+                               }
+                               return true;
+                           }()) {
+                        report("FSIM-ELAB-HIR-001",
+                            "cannot evaluate the dynamic enumeration range of VHDL "
+                            "out formal '" + formal->vhdl->name
+                                + "' when its procedure is elaborated",
+                            hir_source_span(range->source.valid()
+                                    ? range->source
+                                    : formal->vhdl->source));
+                        return init_failed(__LINE__);
+                    }
+                }
             }
             // A nested subprogram owns no storage of the activation.
             continue;
