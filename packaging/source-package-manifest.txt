@@ -2474,6 +2474,7 @@ tests/fixtures/compliance/bf_vhdl_bit_short_circuit_and_null_index_write.vhd
 tests/fixtures/compliance/bf_vhdl_boolean_nand_nor_short_circuit.vhd
 tests/fixtures/compliance/bf_vhdl_call_result_enumeration_bound_image.vhd
 tests/fixtures/compliance/bf_vhdl_call_result_null_slice_equality.vhd
+tests/fixtures/compliance/bf_vhdl_call_result_relations.vhd
 tests/fixtures/compliance/bf_vhdl_call_result_runtime_slice_other_length.vhd
 tests/fixtures/compliance/bf_vhdl_composite_by_reference.vhd
 tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
@@ -2556,6 +2557,7 @@ tests/fixtures/compliance/bf_vhdl_recursive_signal_param_wait.vhd
 tests/fixtures/compliance/bf_vhdl_recursive_swap_wide_in.vhd
 tests/fixtures/compliance/bf_vhdl_relation_of_runtime_range_slices.vhd
 tests/fixtures/compliance/bf_vhdl_results_to_interpreted_caller.vhd
+tests/fixtures/compliance/bf_vhdl_runtime_length_values.vhd
 tests/fixtures/compliance/bf_vhdl_runtime_range_slice_equality_of_other_length.vhd
 tests/fixtures/compliance/bf_vhdl_scalar_array_logical_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd

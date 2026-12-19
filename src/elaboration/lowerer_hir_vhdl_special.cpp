@@ -3107,8 +3107,11 @@ void Lowerer::load_hir_vhdl_protected_caches(
                 frontend::SystemVerilogScalarKind::None,
                 subtype ? &*subtype : nullptr);
         } else if (subtype) {
+            // (As for a composite's element, nothing else here gives a
+            // STD_ULOGIC value its 'U', STD_ULOGIC'LEFT: depth 1.
+            // IEEE 1076-2008 6.4.2.4; KF-1215-4, KF-1217-31.)
             if (const auto initial = hir_vhdl_default_value(
-                    *subtype, width, 0U, true)) {
+                    *subtype, width, 1U, true)) {
                 value = load_constant(*initial,
                     vhdl_value_domain(subtype->domain));
             }
@@ -3708,19 +3711,10 @@ Lowerer::hir_vhdl_environment_directory_member(
             suffix)) {
         return std::nullopt;
     }
-    auto declaration = hir_referenced_declaration(name_id);
-    if (!declaration
-        || !is_hir_vhdl_environment_directory(*declaration)) {
-        const auto base = std::string_view { name->vhdl->text }.substr(
-            0U, name->vhdl->text.size() - suffix.size());
-        semantic::vhdl::Name reference;
-        reference.spelling = base;
-        reference.canonical = base;
-        reference.source = name->vhdl->source;
-        declaration = hir_resolver()
-                          .resolve_vhdl(reference, name->vhdl->scope)
-                          .unique();
-    }
+    // Analysis stored what the name refers to; another record's element of
+    // the same name (`r.name.all`) is no DIRECTORY member, and its prefix is
+    // never looked up by its spelling (gate BD2 K3).
+    const auto declaration = hir_referenced_declaration(name_id);
     return declaration
             && is_hir_vhdl_environment_directory(*declaration)
         ? declaration : std::nullopt;

@@ -15845,13 +15845,22 @@ bool Lowerer::lower_hir_statement_unsuspended(
                            && subtype->domain
                            == semantic::vhdl::ValueDomain::string;
                    }();
+            // Any other value whose range only its evaluation gives: a call
+            // whose unconstrained result has the bounds of the value it
+            // returns, or an operation of such values (4.2.1, 9.2.5;
+            // KF-1219-1).
+            const auto shaped_profile = shaped_value != nullptr
+                ? std::optional { shaped_value->profile }
+                : !others_only && !text_value
+                ? hir_vhdl_shaped_relation_profile(*value)
+                : std::nullopt;
             const bool element_source = others_only || text_value
-                || (shaped_value != nullptr
-                    && shaped_value->profile.members.empty()
-                    && shaped_value->profile.inner.empty()
-                    && shaped_value->profile.outer_rank == 0U
+                || (shaped_profile
+                    && shaped_profile->members.empty()
+                    && shaped_profile->inner.empty()
+                    && shaped_profile->outer_rank == 0U
                     && std::ranges::count_if(
-                           shaped_value->profile.constraints,
+                           shaped_profile->constraints,
                            [](const semantic::vhdl::RangeConstraint& range) {
                                return range.kind
                                    == semantic::vhdl::RangeKind::array_index;
@@ -15899,7 +15908,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     <= std::numeric_limits<std::uint32_t>::max()
                 && (others_only
                     || (text_value ? target_slice->element_width == 8U
-                                   : shaped_value->profile.element_width
+                                   : shaped_profile->element_width
                                        == target_slice->element_width))) {
                 using runtime::simir::BinaryOperator;
                 const auto local_width = binding->width;
@@ -15938,12 +15947,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     process_.operations[check] = Branch { same, matched,
                         mismatch, UnknownBranchPolicy::when_false };
                 } else if (!others_only) {
-                    const auto bound
-                        = bind_hir_vhdl_shaped(*shaped_value, span);
-                    if (!bound) {
-                        return assignment_rejected(__LINE__);
+                    if (shaped_value != nullptr) {
+                        const auto bound
+                            = bind_hir_vhdl_shaped(*shaped_value, span);
+                        if (!bound) {
+                            return assignment_rejected(__LINE__);
+                        }
+                        source_container = bound->local.container;
+                    } else {
+                        const auto evaluated
+                            = lower_hir_vhdl_shaped_container(*value, span);
+                        if (!evaluated) {
+                            return assignment_rejected(__LINE__);
+                        }
+                        source_container = evaluated->first;
                     }
-                    source_container = bound->local.container;
                     const auto query = [&](const VhdlShapedAttribute attribute) {
                         const auto destination = allocate_register(
                             64U, frontend::ValueDomain::Integer);
@@ -16055,10 +16073,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     // A STRING element is a CHARACTER code (16.3).
                     element = allocate_register(
                         target_slice->element_width,
-                        shaped_value->profile.element_domain
+                        shaped_profile->element_domain
                                 == frontend::ValueDomain::String
                             ? frontend::ValueDomain::Bit2
-                            : shaped_value->profile.element_domain);
+                            : shaped_profile->element_domain);
                     VhdlShaped read;
                     read.operation = VhdlShapedOperation::element_read;
                     read.target = *source_container;

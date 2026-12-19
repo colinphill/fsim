@@ -1993,6 +1993,14 @@ private:
     // a qualified one, or a concatenation with one (9.2.5).
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
+    // An operand of a predefined relation whose length only run time gives:
+    // hir_vhdl_shaped_value_profile, or the call of a function whose
+    // unconstrained one-dimensional result (not STRING, which compares as
+    // text) has the bounds of the value it returns (4.2.1;
+    // hir_vhdl_shaped_call_profile) and no static width (KF-1219-3: such a
+    // call took a guessed width, a false length error).
+    [[nodiscard]] std::optional<HirVhdlShapedProfile>
+    hir_vhdl_shaped_relation_profile(semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
     compute_hir_vhdl_shaped_value_profile(semantic::ExpressionId expression) const;
     // hir_vhdl_shaped_value_profile and hir_vhdl_shaped_runtime_value of the

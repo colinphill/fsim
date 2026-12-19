@@ -1859,7 +1859,13 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_shaped_image(
     const auto dynamic_slice = call
         ? std::nullopt
         : hir_vhdl_shaped_dynamic_slice(expression_id);
-    if (!call && !dynamic_slice && !hir_vhdl_shaped_active()) {
+    // Any other value whose length only run time gives, such as a
+    // concatenation with such a call (`f(n) & "Z"`, 9.2.5; KF-1219-4).
+    const auto runtime_value = [&] {
+        return !characters && hir_vhdl_shaped_runtime_value(expression_id)
+            && !hir_expression_width(expression_id, hir_process_scope_);
+    };
+    if (!call && !dynamic_slice && !hir_vhdl_shaped_active() && !runtime_value()) {
         return std::nullopt;
     }
     const auto expression = specialized_hir_unit_->find_expression(
@@ -2337,8 +2343,8 @@ Lowerer::lower_hir_vhdl_shaped_expression(
             && !hir_vhdl_shaped_dynamic_slice_relation_operand(operands[1], operands[0])) {
             return std::nullopt;
         }
-        const bool lhs_shaped = hir_vhdl_shaped_value_profile(operands[0]).has_value();
-        const bool rhs_shaped = hir_vhdl_shaped_value_profile(operands[1]).has_value();
+        const bool lhs_shaped = hir_vhdl_shaped_relation_profile(operands[0]).has_value();
+        const bool rhs_shaped = hir_vhdl_shaped_relation_profile(operands[1]).has_value();
         // Two slices whose ranges only run time gives, of objects of static
         // length (`v(x'RANGE) = w(y'RANGE)`, 8.5): each its own index range
         // and elements, equal when their lengths and elements are (9.2.3;
@@ -2517,7 +2523,7 @@ Lowerer::lower_hir_vhdl_shaped_expression(
             // A STRING whose length only its value gives, held as text: the
             // two STRING values are compared as their texts (9.2.3).
             if (!(lhs_shaped && rhs_shaped)
-                && hir_vhdl_shaped_value_profile(shaped)->element_domain
+                && hir_vhdl_shaped_relation_profile(shaped)->element_domain
                     == frontend::ValueDomain::String
                 && !hir_vhdl_shaped_sized_value(other)) {
                 return std::nullopt;
@@ -4713,8 +4719,8 @@ std::optional<std::optional<RegisterId>> Lowerer::lower_hir_vhdl_shaped_ordering
 {
     using frontend::ValueDomain;
     const auto& operands = comparison.operands;
-    const auto lhs_profile = hir_vhdl_shaped_value_profile(operands[0]);
-    const auto rhs_profile = hir_vhdl_shaped_value_profile(operands[1]);
+    const auto lhs_profile = hir_vhdl_shaped_relation_profile(operands[0]);
+    const auto rhs_profile = hir_vhdl_shaped_relation_profile(operands[1]);
     // A slice whose range only run time gives, of an object of static
     // length (8.5), is ordered as its own elements (KF-1217-80).
     const auto lhs_slice = lhs_profile
@@ -5048,6 +5054,25 @@ Lowerer::hir_vhdl_shaped_value_profile(
     auto result = compute_hir_vhdl_shaped_value_profile(expression_id);
     memo.profiles.insert_or_assign(key, result);
     return result;
+}
+
+std::optional<Lowerer::HirVhdlShapedProfile>
+Lowerer::hir_vhdl_shaped_relation_profile(
+    const semantic::ExpressionId expression_id) const
+{
+    if (auto profile = hir_vhdl_shaped_value_profile(expression_id)) {
+        return profile;
+    }
+    if (hir_expression_width(expression_id, hir_process_scope_)) {
+        return std::nullopt;
+    }
+    auto call = hir_vhdl_shaped_call_profile(expression_id);
+    if (!call || call->constraints.size() != 1U || call->outer_rank != 0U
+        || !call->members.empty() || call->element_width == 0U
+        || call->element_domain == frontend::ValueDomain::String) {
+        return std::nullopt;
+    }
+    return call;
 }
 
 std::optional<Lowerer::HirVhdlShapedProfile>
@@ -6416,6 +6441,11 @@ Lowerer::hir_vhdl_shaped_logic_conversion(
         if (auto converted = hir_vhdl_shaped_conversion(operand)) {
             operand_profile = std::move(converted->second);
         }
+    }
+    // A slice whose bounds only run time gives of an object of static
+    // length (`to_x01(u(0 to len - 1))`, 8.5; KF-1219-5).
+    if (!operand_profile) {
+        operand_profile = hir_vhdl_shaped_dynamic_slice(operand);
     }
     const auto one_dimensional = [](const HirVhdlShapedProfile& profile) {
         return profile.constraints.size() == 1U && profile.outer_rank == 0U
@@ -8574,6 +8604,30 @@ bool Lowerer::compute_hir_vhdl_shaped_runtime_value(
             || (hir_vhdl_shaped_runtime_value(operand)
                 && hir_vhdl_shaped_value_profile(operand).has_value());
     };
+    // A predefined relation with the call of a function whose unconstrained
+    // result has the bounds of the value it returns (4.2.1), against any
+    // value of its type (9.2.3; KF-1219-3: the call took a guessed width).
+    // So has an operation of such values, or of slices whose bounds only run
+    // time gives (`to_x01(u(0 to len - 1)) = "01"`, KF-1219-5).
+    const auto call_operand = [&](const semantic::ExpressionId operand) {
+        if (!hir_vhdl_shaped_value_profile(operand)) {
+            return hir_vhdl_shaped_relation_profile(operand).has_value();
+        }
+        return hir_vhdl_shaped_runtime_value(operand)
+            && !hir_expression_width(operand, hir_process_scope_);
+    };
+    if (source.kind == semantic::vhdl::ExpressionKind::binary
+        && source.operands.size() == 2U
+        && support::is_relational(source.operator_symbol)
+        && (call_operand(source.operands[0]) || call_operand(source.operands[1]))) {
+        using Operation = semantic::vhdl::PredefinedOperation;
+        const auto operation = predefined_array_operation(source);
+        if (operation == Operation::lt || operation == Operation::le
+            || operation == Operation::gt || operation == Operation::ge
+            || hir_vhdl_predefined_equality(source)) {
+            return true;
+        }
+    }
     if (source.kind == semantic::vhdl::ExpressionKind::binary
         && source.operands.size() == 2U
         && support::is_relational(source.operator_symbol)
