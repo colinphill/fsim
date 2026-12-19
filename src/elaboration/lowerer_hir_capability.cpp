@@ -26559,6 +26559,15 @@ std::optional<double> Lowerer::hir_vhdl_constant_real(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
+    // What this fold leaves (a generic's actual, 6.5.6.2; a conversion
+    // `REAL(n)`, 9.3.6; IEEE.MATH_REAL) is the specialization's static REAL
+    // evaluation, which also applies only predefined operators (R57-P3).
+    if (depth == 0U) {
+        if (const auto folded = hir_vhdl_constant_real(expression, 1U)) {
+            return folded;
+        }
+        return specialized_hir_unit_->evaluate_vhdl_real_expression(expression);
+    }
     const auto node = specialized_hir_unit_->find_expression(expression);
     if (!node || node->vhdl == nullptr) {
         return std::nullopt;
