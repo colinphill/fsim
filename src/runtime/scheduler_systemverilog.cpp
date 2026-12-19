@@ -22,14 +22,15 @@ void Scheduler::Impl::enqueue_systemverilog_at(
                 phase = SchedulerPhase::re_update;
         }
         order_nonblocking_region_entry(phase, entry);
-        push_entry(current->systemverilog.queues[phase_index(phase)],
+        push_entry(bucket_queue(current->systemverilog, phase_index(phase)),
             std::move(entry));
         if (executing && phase == *executing)
             ++current_phase_revision;
         return;
     }
     order_nonblocking_region_entry(phase, entry);
-    push_entry(future_slot_at(time).systemverilog.queues[phase_index(phase)],
+    push_entry(bucket_queue(future_slot_at(time).systemverilog,
+                   phase_index(phase)),
         std::move(entry));
 }
 
@@ -54,9 +55,13 @@ void Scheduler::Impl::order_nonblocking_region_entry(
 bool Scheduler::Impl::begin_systemverilog_batch(bool include_postponed)
 {
     auto& slot = *current;
+    if (slot.systemverilog.held == 0U)
+        return false;
     const auto count = include_postponed ? phase_count : phase_count - 1;
     for (std::size_t index = 0; index < count; ++index) {
-        auto& pending = slot.systemverilog.queues[index];
+        if (!slot.systemverilog.holds(index))
+            continue;
+        auto& pending = (*slot.systemverilog.queues)[index];
         if (pending.empty()) {
             pending.clear_consumed();
             continue;
@@ -402,8 +407,8 @@ Scheduler::reserve_systemverilog_group_batch_impl(
     if (!target_round)
         return { };
 
-    auto& pending = impl_->current->systemverilog.queues[
-        static_cast<std::size_t>(SchedulerPhase::active)];
+    auto& pending = impl_->bucket_queue(impl_->current->systemverilog,
+        static_cast<std::size_t>(SchedulerPhase::active));
     if (pending.prepared) {
         return { };
     }
@@ -560,8 +565,8 @@ bool Scheduler::commit_systemverilog_group_batch_reservation(
     auto* const queue = impl_->active_systemverilog_group_batch_queue;
     auto* const ticket = impl_->active_systemverilog_group_batch_ticket;
     if (queue == nullptr || ticket == nullptr
-        || queue != &impl_->current->systemverilog.queues[
-            static_cast<std::size_t>(SchedulerPhase::active)]
+        || queue != impl_->current->systemverilog.find(
+            static_cast<std::size_t>(SchedulerPhase::active))
         || queue->prepared
         || !ticket->active || !ticket->readiness_owned
         || ticket->compact
@@ -713,8 +718,8 @@ bool Scheduler::commit_systemverilog_compact_group_batch_reservation(
     auto* const queue = impl_->active_systemverilog_group_batch_queue;
     auto* const ticket = impl_->active_systemverilog_group_batch_ticket;
     if (queue == nullptr || ticket == nullptr
-        || queue != &impl_->current->systemverilog.queues[
-            static_cast<std::size_t>(SchedulerPhase::active)]
+        || queue != impl_->current->systemverilog.find(
+            static_cast<std::size_t>(SchedulerPhase::active))
         || queue->prepared || !ticket->active || !ticket->readiness_owned
         || ticket->group_key != impl_->active_systemverilog_group_batch_key
         || ticket->count
@@ -847,9 +852,10 @@ Scheduler::systemverilog_group_batch_target_round(
         || !impl_->active_systemverilog_group_batch_ticket->active) {
         return std::nullopt;
     }
-    auto* const pending = &impl_->current->systemverilog.queues[
-        static_cast<std::size_t>(SchedulerPhase::active)];
-    if (impl_->active_systemverilog_group_batch_queue != pending
+    auto* const pending = impl_->current->systemverilog.find(
+        static_cast<std::size_t>(SchedulerPhase::active));
+    if (pending == nullptr
+        || impl_->active_systemverilog_group_batch_queue != pending
         || pending->prepared) {
         return std::nullopt;
     }
@@ -1059,9 +1065,9 @@ bool Scheduler::systemverilog_active_work_pending() const noexcept
             || *running == SchedulerPhase::inactive)
         && !slot.systemverilog_running.empty())
         return true;
-    return !slot.systemverilog.queues[phase_index(SchedulerPhase::active)].empty()
-        || !slot.systemverilog.queues[phase_index(SchedulerPhase::inactive)]
-                .empty();
+    return !slot.systemverilog.queue_empty(phase_index(SchedulerPhase::active))
+        || !slot.systemverilog.queue_empty(
+            phase_index(SchedulerPhase::inactive));
 }
 
 bool Scheduler::systemverilog_nonblocking_work_pending() const noexcept
@@ -1075,7 +1081,7 @@ bool Scheduler::systemverilog_nonblocking_work_pending() const noexcept
         : SchedulerPhase::update;
     if (running && *running == region && !slot.systemverilog_running.empty())
         return true;
-    return !slot.systemverilog.queues[phase_index(region)].empty();
+    return !slot.systemverilog.queue_empty(phase_index(region));
 }
 
 bool Scheduler::systemverilog_active_region_pending() const noexcept
@@ -1087,7 +1093,7 @@ bool Scheduler::systemverilog_active_region_pending() const noexcept
     if (running && *running == SchedulerPhase::active
         && !slot.systemverilog_running.empty())
         return true;
-    return !slot.systemverilog.queues[phase_index(SchedulerPhase::active)].empty();
+    return !slot.systemverilog.queue_empty(phase_index(SchedulerPhase::active));
 }
 
 bool Scheduler::systemverilog_running_active_ahead(
@@ -1154,7 +1160,7 @@ bool Scheduler::systemverilog_work_pending() const noexcept
         return true;
     for (std::size_t index = 0; index < phase_index(SchedulerPhase::postponed);
          ++index) {
-        if (!slot.systemverilog.queues[index].empty())
+        if (!slot.systemverilog.queue_empty(index))
             return true;
     }
     return false;

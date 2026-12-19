@@ -499,6 +499,8 @@ namespace scheduler_detail {
         bool has_cancelable { };
         BatchTicket* dispatching_ticket { };
         std::size_t dispatching_ticket_count { };
+        // The member next() returns of a compact ticket being dispatched;
+        // written there before each use.
         Entry compact_dispatch_scratch;
         std::size_t reserved_entries_capacity { };
         std::size_t reserved_insertions_capacity { };
@@ -529,6 +531,20 @@ namespace scheduler_detail {
             std::swap(reserved_entries_capacity, other.reserved_entries_capacity);
             std::swap(reserved_insertions_capacity,
                 other.reserved_insertions_capacity);
+        }
+
+        // In the state of a default-constructed queue apart from storage
+        // capacity and the dispatch scratch (rewritten before any use):
+        // nothing queued, dispatched or reserved.
+        [[nodiscard]] bool pristine() const noexcept
+        {
+            return entries.empty() && current_insertions.empty()
+                && cursor == 0U && pushes_since_compaction == 0U
+                && !needs_sort && !prepared && !has_cancelable
+                && dispatching_ticket == nullptr
+                && dispatching_ticket_count == 0U
+                && reserved_entries_capacity == 0U
+                && reserved_insertions_capacity == 0U;
         }
 
         struct CompactionResult {
@@ -1313,42 +1329,95 @@ namespace scheduler_detail {
         }
     };
 
+    using PhaseQueues = std::array<WorkQueue, phase_count>;
+
+    // The queues of one region set (generic or SystemVerilog) of a time slot
+    // or delta, one per phase. They are held by pointer and only once a task
+    // enters one (Scheduler::Impl::bucket_queue), so handing a delta's or a
+    // slot's queues on is one pointer exchange, and a region a design never
+    // uses costs nothing per slot. Without queues every phase is empty.
     struct Bucket {
-        std::array<WorkQueue, phase_count> queues;
+        std::unique_ptr<PhaseQueues> queues;
+        // The phases whose queue may hold work: set when a queue is handed
+        // out (Scheduler::Impl::bucket_queue), cleared when recycling finds
+        // it pristine. The queue of a phase not set is empty and untouched.
+        std::uint8_t held { };
+        static_assert(phase_count <= 8U);
+
+        [[nodiscard]] bool holds(const std::size_t index) const noexcept
+        {
+            return ((held >> index) & 1U) != 0U;
+        }
+
+        [[nodiscard]] WorkQueue* find(const std::size_t index) noexcept
+        {
+            return holds(index) ? &(*queues)[index] : nullptr;
+        }
+
+        [[nodiscard]] const WorkQueue* find(
+            const std::size_t index) const noexcept
+        {
+            return holds(index) ? &(*queues)[index] : nullptr;
+        }
+
+        [[nodiscard]] bool queue_empty(const std::size_t index) const noexcept
+        {
+            return !holds(index) || (*queues)[index].empty();
+        }
 
         void swap(Bucket& other) noexcept
         {
-            for (std::size_t index = 0; index < phase_count; ++index)
-                queues[index].swap(other.queues[index]);
+            queues.swap(other.queues);
+            std::swap(held, other.held);
+        }
+
+        template<typename Visit>
+        void for_each_held(Visit&& visit)
+        {
+            for (std::size_t index = 0U; index < phase_count; ++index) {
+                if (holds(index))
+                    visit((*queues)[index]);
+            }
+        }
+
+        template<typename Visit>
+        void for_each_held(Visit&& visit) const
+        {
+            for (std::size_t index = 0U; index < phase_count; ++index) {
+                if (holds(index))
+                    visit((*queues)[index]);
+            }
         }
 
         [[nodiscard]] std::size_t compact_cancelled() noexcept
         {
             std::size_t retained = 0;
-            for (auto& queue : queues) {
+            for_each_held([&](WorkQueue& queue) {
                 queue.compact();
                 retained += queue.entries.size()
                     + queue.current_insertions.size();
-            }
+            });
             return retained;
         }
 
         [[nodiscard]] bool empty() const noexcept
         {
-            return std::all_of(queues.begin(), queues.end(),
-                [](const WorkQueue& queue) { return queue.empty(); });
+            for (std::size_t index = 0U; index < phase_count; ++index) {
+                if (!queue_empty(index))
+                    return false;
+            }
+            return true;
         }
 
         void cancel_pending() noexcept
         {
-            for (auto& queue : queues)
-                queue.cancel_pending();
+            for_each_held([](WorkQueue& queue) { queue.cancel_pending(); });
         }
 
         void clear_discarded() noexcept
         {
-            for (auto& queue : queues)
-                queue.clear_discarded();
+            for_each_held([](WorkQueue& queue) { queue.clear_discarded(); });
+            held = 0U;
         }
     };
 
@@ -1398,6 +1467,74 @@ namespace scheduler_detail {
         std::optional<SchedulerPhase> last_systemverilog_phase;
         WorkQueue end_of_slot;
         bool executing_end_of_slot { };
+    };
+
+    // The time slot being executed. Its storage outlives the slot, so a time
+    // step does not construct and destroy its queues; emplace() starts the
+    // next slot in it (Scheduler::Impl::load_next_slot).
+    class CurrentSlotHolder {
+    public:
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return active_;
+        }
+        [[nodiscard]] CurrentSlot* operator->() noexcept { return slot_.get(); }
+        [[nodiscard]] const CurrentSlot* operator->() const noexcept
+        {
+            return slot_.get();
+        }
+        [[nodiscard]] CurrentSlot& operator*() noexcept { return *slot_; }
+        [[nodiscard]] const CurrentSlot& operator*() const noexcept
+        {
+            return *slot_;
+        }
+
+        // Starts a slot in the kept storage: its state as constructed, its
+        // queues (empty, recycled with the previous slot) kept or, if one is
+        // not pristine, replaced.
+        CurrentSlot& emplace()
+        {
+            if (!slot_) {
+                slot_ = std::make_unique<CurrentSlot>();
+            } else {
+                auto& slot = *slot_;
+                slot.time = { };
+                slot.delta = { };
+                slot.phase = { };
+                slot.systemverilog_phase.reset();
+                slot.systemverilog_round = { };
+                slot.last_systemverilog_phase.reset();
+                slot.executing_end_of_slot = false;
+                for (auto* const queue :
+                    { &slot.systemverilog_running, &slot.end_of_slot }) {
+                    if (!queue->pristine())
+                        *queue = WorkQueue { };
+                }
+                for (auto* const bucket :
+                    { &slot.current, &slot.next_delta, &slot.systemverilog }) {
+                    bucket->queues.reset();
+                    bucket->held = 0U;
+                }
+            }
+            active_ = true;
+            return *slot_;
+        }
+
+        // Ends the slot; its queues must have been recycled.
+        void reset() noexcept { active_ = false; }
+
+        // Ends the slot and hands its storage over (discarding).
+        [[nodiscard]] std::unique_ptr<CurrentSlot> take() noexcept
+        {
+            if (!active_)
+                return nullptr;
+            active_ = false;
+            return std::move(slot_);
+        }
+
+    private:
+        std::unique_ptr<CurrentSlot> slot_;
+        bool active_ { };
     };
 
     [[nodiscard]] inline std::string delta_error_message(SimulationTick time,
@@ -1471,7 +1608,13 @@ struct Scheduler::Impl {
     using FutureMap = std::map<SimulationTick, FutureSlot>;
     FutureMap future;
     FutureMap::node_type reusable_future_node;
-    std::optional<CurrentSlot> current;
+    CurrentSlotHolder current;
+    // The queue a phase without queued work runs (Scheduler::run): empty.
+    WorkQueue empty_phase_queue;
+    // Phase queues of buckets that emptied, for the next bucket that needs
+    // queues (bucket_queue, release_bucket_queues).
+    static constexpr std::size_t spare_phase_queues_limit = 64U;
+    std::vector<std::unique_ptr<PhaseQueues>> spare_phase_queues;
     SimulationTick now { };
     // Simulation cycles started (a plain increment per time slot and delta).
     std::uint64_t cycles { };
@@ -1501,8 +1644,11 @@ struct Scheduler::Impl {
     SlotStartHook slot_start_hook;
     using SlotStartHookEntry
         = std::pair<SlotStartHookToken, std::shared_ptr<const SlotStartHook>>;
+    // Observers run by index; one removed while they run is kept, with
+    // token 0, until they have all run (end_slot_start).
     std::vector<SlotStartHookEntry> slot_start_hooks;
-    std::vector<std::shared_ptr<const SlotStartHook>> slot_start_hook_snapshot;
+    bool in_slot_start { };
+    bool slot_start_hooks_removed { };
     SlotStartHookToken next_slot_start_hook_token { 1U };
     void* runtime_slot_quiet_context { };
     RuntimeSlotQuietHook runtime_slot_quiet_hook { };
@@ -1515,8 +1661,13 @@ struct Scheduler::Impl {
     std::shared_ptr<const SafePointHook> safe_point_hook;
     using SafePointHookEntry
         = std::pair<SafePointHookToken, std::shared_ptr<const SafePointHook>>;
+    // As slot_start_hooks: an observer removed at a safe point is kept with
+    // token 0, and a replaced safe_point_hook in retired_safe_point_hooks,
+    // until the safe point ends (end_safe_point), so no hook is destroyed
+    // while it runs and none is copied per safe point.
     std::vector<SafePointHookEntry> safe_point_hooks;
-    std::vector<std::shared_ptr<const SafePointHook>> safe_point_hook_snapshot;
+    std::vector<std::shared_ptr<const SafePointHook>> retired_safe_point_hooks;
+    bool safe_point_hooks_removed { };
     SafePointHookToken next_safe_point_hook_token { 1U };
     struct DiscardHookEntry {
         DiscardHookToken token { };
@@ -1692,10 +1843,10 @@ struct Scheduler::Impl {
         if (phase_index(phase) >= phase_count)
             return nullptr;
         if (current && current->time == time) {
-            return &current->systemverilog.queues[phase_index(phase)];
+            return &bucket_queue(current->systemverilog, phase_index(phase));
         }
-        return &future_slot_at(time)
-                    .systemverilog.queues[phase_index(phase)];
+        return &bucket_queue(future_slot_at(time).systemverilog,
+            phase_index(phase));
     }
 
     [[nodiscard]] std::size_t systemverilog_readiness_ticket_capacity()
@@ -1868,8 +2019,11 @@ struct Scheduler::Impl {
         };
         const auto bucket_has_ticket_reference =
             [&queue_has_ticket_reference](const Bucket& bucket) {
-                return std::ranges::any_of(bucket.queues,
-                    queue_has_ticket_reference);
+                bool found = false;
+                bucket.for_each_held([&](const WorkQueue& queue) {
+                    found = found || queue_has_ticket_reference(queue);
+                });
+                return found;
             };
         if (current
             && (bucket_has_ticket_reference(current->current)
@@ -2042,8 +2196,8 @@ struct Scheduler::Impl {
         if (active_systemverilog_group_batch_new_ticket
             && queue != nullptr && current
             && current->time == now
-            && queue == &current->systemverilog.queues[
-                phase_index(SchedulerPhase::active)]
+            && queue == current->systemverilog.find(
+                phase_index(SchedulerPhase::active))
             && queue->reserved_entries_capacity != 0U) {
             --queue->reserved_entries_capacity;
         }
@@ -2165,10 +2319,101 @@ struct Scheduler::Impl {
         available_queue_storage_slots[available_queue_storage_count++] = slot;
     }
 
+    // The queue of phase `index` of `bucket`, giving the bucket queues
+    // (spare ones first) if it has none.
+    [[nodiscard]] WorkQueue& bucket_queue(
+        Bucket& bucket, const std::size_t index)
+    {
+        if (!bucket.queues) {
+            // Reserved to the limit once, so release_bucket_queues never
+            // allocates.
+            if (spare_phase_queues.capacity() < spare_phase_queues_limit)
+                spare_phase_queues.reserve(spare_phase_queues_limit);
+            if (!spare_phase_queues.empty()) {
+                bucket.queues = std::move(spare_phase_queues.back());
+                spare_phase_queues.pop_back();
+            } else {
+                bucket.queues = std::make_unique<PhaseQueues>();
+            }
+        }
+        bucket.held = static_cast<std::uint8_t>(
+            bucket.held | (1U << index));
+        return (*bucket.queues)[index];
+    }
+
+    // An emptied bucket's queues go back to the spare ones; a bucket whose
+    // queues are not all pristine keeps them.
+    void release_bucket_queues(Bucket& bucket) noexcept
+    {
+        if (!bucket.queues || bucket.held != 0U) {
+            return;
+        }
+        if (spare_phase_queues.size() < spare_phase_queues_limit) {
+            // Reserved to the limit (bucket_queue): no allocation.
+            spare_phase_queues.push_back(std::move(bucket.queues));
+        } else {
+            bucket.queues.reset();
+        }
+    }
+
+    // Releases the observers removed (token 0) while they ran, one at a
+    // time and each after it left the list: a hook's destructor may add or
+    // remove hooks.
+    template<typename Entry>
+    static void release_removed_hooks(std::vector<Entry>& hooks) noexcept
+    {
+        while (true) {
+            const auto found = std::ranges::find_if(hooks,
+                [](const Entry& entry) { return entry.first == 0U; });
+            if (found == hooks.end())
+                return;
+            auto hook = std::move(found->second);
+            hooks.erase(found);
+            hook.reset();
+        }
+    }
+
+    // Ends a safe point: the hooks removed or replaced during it are
+    // released.
+    void end_safe_point() noexcept
+    {
+        in_safe_point = false;
+        if (safe_point_hooks_removed) {
+            safe_point_hooks_removed = false;
+            release_removed_hooks(safe_point_hooks);
+        }
+        while (!retired_safe_point_hooks.empty()) {
+            auto hook = std::move(retired_safe_point_hooks.back());
+            retired_safe_point_hooks.pop_back();
+            hook.reset();
+        }
+    }
+
+    // Ends the slot-start observers' run (as end_safe_point).
+    void end_slot_start() noexcept
+    {
+        in_slot_start = false;
+        if (slot_start_hooks_removed) {
+            slot_start_hooks_removed = false;
+            release_removed_hooks(slot_start_hooks);
+        }
+    }
+
     void recycle_bucket(Bucket& bucket) noexcept
     {
-        for (auto& queue : bucket.queues)
+        if (!bucket.queues)
+            return;
+        for (std::size_t index = 0U; index < phase_count; ++index) {
+            if (!bucket.holds(index))
+                continue;
+            auto& queue = (*bucket.queues)[index];
             recycle_queue_storage(queue);
+            if (queue.pristine()) {
+                bucket.held = static_cast<std::uint8_t>(
+                    bucket.held & ~(1U << index));
+            }
+        }
+        release_bucket_queues(bucket);
     }
 
     void recycle_future_slot(FutureSlot& slot) noexcept
@@ -2276,8 +2521,7 @@ struct Scheduler::Impl {
         discarding = true;
         release_active_systemverilog_group_batch_reservation();
         clear_batch_scratch();
-        auto discarded_current = std::move(current);
-        current.reset();
+        auto discarded_current = current.take();
         std::map<SimulationTick, FutureSlot> discarded_future;
         discarded_future.swap(future);
 
@@ -2454,13 +2698,13 @@ struct Scheduler::Impl {
         if (current && time == current->time) {
             const bool phase_finished = index < current->phase;
             auto& bucket = phase_finished ? current->next_delta : current->current;
-            push_entry(bucket.queues[index], std::move(entry));
+            push_entry(bucket_queue(bucket, index), std::move(entry));
             if (!phase_finished && index == current->phase) {
                 ++current_phase_revision;
             }
             return;
         }
-        push_entry(future_slot_at(time).generic.queues[index],
+        push_entry(bucket_queue(future_slot_at(time).generic, index),
             std::move(entry));
     }
 
@@ -2479,11 +2723,12 @@ struct Scheduler::Impl {
             throw std::invalid_argument("invalid scheduler phase");
         }
         if (current) {
-            push_entry(current->next_delta.queues[index], std::move(entry));
+            push_entry(bucket_queue(current->next_delta, index),
+                std::move(entry));
             return;
         }
         // Before a run begins, "next delta" means the initial delta at now.
-        push_entry(future_slot_at(now).generic.queues[index],
+        push_entry(bucket_queue(future_slot_at(now).generic, index),
             std::move(entry));
     }
 
@@ -2507,10 +2752,10 @@ struct Scheduler::Impl {
         if (!current) {
             return result;
         }
-        for (const auto& queue : current->next_delta.queues) {
+        current->next_delta.for_each_held([&](const WorkQueue& queue) {
             auto orders = queue.pending_orders();
             result.insert(result.end(), orders.begin(), orders.end());
-        }
+        });
         std::sort(result.begin(), result.end());
         result.erase(std::unique(result.begin(), result.end()), result.end());
         return result;

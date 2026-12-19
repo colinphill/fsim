@@ -21,6 +21,8 @@
 #include "fsim/runtime/systemverilog_scalar.hpp"
 #include "fsim/runtime/systemverilog_string.hpp"
 
+#include <boost/container/small_vector.hpp>
+
 #include <algorithm>
 #include <cxxabi.h>
 #include <cstdlib>
@@ -14344,28 +14346,24 @@ void Interpreter::Impl::StaticKernel::projected_edit(
     }
     const auto site_index = found->second;
     auto& site = projected_sites_[site_index];
-    // The elements' bit codes, element by element (bit 0 last in the string).
-    // A null element's (10.5.2.2) are its null code; a plain slot's bus null
-    // is its value, 'Z', the resolution of no sources (14.7.3.2).
-    std::vector<std::string> codes;
-    codes.reserve(elements.size());
-    for (const auto& element : elements) {
-        if (element.null == 2U || (element.null == 1U && slot.resolved)) {
-            codes.emplace_back(width,
-                static_cast<char>(element.null == 1U ? projected_null_bus
-                                                     : projected_null_register));
-            continue;
-        }
-        codes.push_back(element.value.promoted_to_logic9().to_msb_string());
-    }
+    // An element's code for a bit: its STD_ULOGIC character, or a null
+    // element's (10.5.2.2) null code; a plain slot's bus null is its value,
+    // 'Z', the resolution of no sources (14.7.3.2).
     const auto code_of = [&](const std::size_t element, const std::uint32_t bit) {
-        return static_cast<std::uint8_t>(codes[element][width - 1U - bit]);
+        const auto& value = elements[element];
+        if (value.null == 2U || (value.null == 1U && slot.resolved)) {
+            return value.null == 1U ? projected_null_bus : projected_null_register;
+        }
+        return static_cast<std::uint8_t>(to_char(value.value.get_logic9(bit)));
     };
     const auto first_time = now + first_delay;
     // Which old transactions an inertial assignment keeps: by element, or,
     // for a multi-bit VHDL scalar written whole, by the whole transaction
     // (10.5.2.2 compares value components of transactions, not of bits).
-    std::optional<std::vector<bool>> scalar_retained;
+    // Per transaction flags; inline for the few transactions a driver
+    // usually holds (no allocation per assignment).
+    using TransactionFlags = boost::container::small_vector<std::uint8_t, 8U>;
+    std::optional<TransactionFlags> scalar_retained;
     if (mode == ProjectedDelayMode::inertial && first == 0U && width == slot.width) {
         const auto scalar = impl_.vhdl_scalar_widths.find(signal);
         if (scalar != impl_.vhdl_scalar_widths.end() && scalar->second == width) {
@@ -14406,13 +14404,14 @@ void Interpreter::Impl::StaticKernel::projected_edit(
                     }
                     return true;
                 };
-                std::vector<bool> retained(old_count + 1U, true);
+                TransactionFlags retained(old_count + 1U, std::uint8_t { 1U });
                 for (std::size_t index = 0U; index < old_count; ++index) {
-                    retained[index] = site.bits[0][index].time < threshold;
+                    retained[index] = site.bits[0][index].time < threshold ? 1U : 0U;
                 }
                 for (std::size_t index = old_count; index-- > 0U;) {
-                    if (!retained[index] && retained[index + 1U] && equals_next(index)) {
-                        retained[index] = true;
+                    if (retained[index] == 0U && retained[index + 1U] != 0U
+                        && equals_next(index)) {
+                        retained[index] = 1U;
                     }
                 }
                 retained.pop_back();
@@ -14440,9 +14439,9 @@ void Interpreter::Impl::StaticKernel::projected_edit(
         // marked one of the same value is marked; 4) the transaction that
         // gives the driver its current value has already matured and is not
         // in the list; 5) the unmarked are deleted.
-        std::vector<bool> marked(list.size(), false);
+        TransactionFlags marked(list.size(), std::uint8_t { 0U });
         for (std::size_t index = old_count; index < list.size(); ++index) {
-            marked[index] = true;
+            marked[index] = 1U;
         }
         if (scalar_retained && scalar_retained->size() == old_count) {
             for (std::size_t index = 0U; index < old_count; ++index) {
@@ -14451,17 +14450,17 @@ void Interpreter::Impl::StaticKernel::projected_edit(
         } else {
             const auto threshold = first_time - rejection;
             for (std::size_t index = 0U; index < old_count; ++index) {
-                marked[index] = list[index].time < threshold;
+                marked[index] = list[index].time < threshold ? 1U : 0U;
             }
             for (std::size_t index = list.size() - 1U; index-- > 0U;) {
-                if (!marked[index] && marked[index + 1U]
+                if (marked[index] == 0U && marked[index + 1U] != 0U
                     && list[index].code == list[index + 1U].code) {
-                    marked[index] = true;
+                    marked[index] = 1U;
                 }
             }
         }
         for (std::size_t index = old_count; index-- > 0U;) {
-            if (!marked[index]) {
+            if (marked[index] == 0U) {
                 list.erase(list.begin() + static_cast<std::ptrdiff_t>(index));
             }
         }
@@ -14593,9 +14592,7 @@ void Interpreter::Impl::StaticKernel::projected_mature(
         };
         const auto low = bit;
         const auto kind = null_kind(next[low]);
-        std::string text;
         while (bit < width && next[bit] != 0U && null_kind(next[bit]) == kind) {
-            text.insert(text.begin(), static_cast<char>(next[bit]));
             ++bit;
         }
         // A watched signal's transaction that leaves the value as it is is
@@ -14615,11 +14612,19 @@ void Interpreter::Impl::StaticKernel::projected_mature(
         // precedes the event it may cause (IEEE 1076-2019 14.7.3.1, 16.2.4).
         history_transaction(site.slot, low, bit - low);
         if (kind != 0U) {
-            write_slot_null(site.slot, low, static_cast<std::uint32_t>(text.size()),
-                kind, site.member);
+            write_slot_null(site.slot, low, bit - low, kind, site.member);
         } else {
-            write_slot_immediate(site.slot, PackedLogic4::from_logic9_msb_string(text),
-                low, site.member, 0U);
+            // The run's values, bit `low` first.
+            PackedLogic4 value(bit - low, Logic4::zero);
+            for (auto at = low; at < bit; ++at) {
+                const auto parsed = parse_logic9(static_cast<char>(next[at]));
+                if (!parsed) {
+                    throw std::logic_error(
+                        "a projected transaction holds an invalid value code");
+                }
+                value.set_logic9(at - low, *parsed);
+            }
+            write_slot_immediate(site.slot, value, low, site.member, 0U);
         }
         follow_slot_update(site.slot);
 

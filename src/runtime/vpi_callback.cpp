@@ -160,6 +160,11 @@ struct SystemVerilogVpiCallbackManager::Impl {
     /// Callbacks that run when a slot at or after the given tick starts:
     /// cbNextSimTime and slot-start delays (IEEE 1800-2023 38.36.2).
     std::vector<std::pair<std::uint64_t, SimulationTick>> slot_start_waiting;
+    /// Whether slot_start_waiting has entries (set under the mutex), shared
+    /// with the slot-start hook: a slot with none waiting costs the hook one
+    /// load, not a lock.
+    std::shared_ptr<std::atomic_bool> slot_start_armed
+        = std::make_shared<std::atomic_bool>(false);
     mutable std::mutex mutex;
     /// Active registrations. A fired, failed or removed registration is
     /// retired: its record (and callable) is released and only its final
@@ -378,6 +383,8 @@ namespace {
                 due.push_back(entry.first);
                 return true;
             });
+            state->slot_start_armed->store(!state->slot_start_waiting.empty(),
+                std::memory_order_release);
         }
         std::ranges::sort(due);
         for (const auto id : due) {
@@ -531,7 +538,10 @@ SystemVerilogVpiCallbackManager::SystemVerilogVpiCallbackManager(
         impl_->observer = *observer;
     }
     impl_->slot_start_hook = scheduler.add_slot_start_hook(
-        [weak](Scheduler& owner) {
+        [weak, armed = impl_->slot_start_armed](Scheduler& owner) {
+            if (!armed->load(std::memory_order_acquire)) {
+                return;
+            }
             if (const auto state = weak.lock()) {
                 dispatch_slot_start(state, owner.now());
             }
@@ -729,6 +739,7 @@ SystemVerilogVpiCallbackManager::register_callback(
             || (registration.kind == SystemVerilogVpiCallbackKind::AfterDelay
                 && registration.at_slot_start && scheduled_delay != 0U)) {
             const auto now = impl_->scheduler->now();
+            impl_->slot_start_armed->store(true, std::memory_order_release);
             if (registration.kind == SystemVerilogVpiCallbackKind::NextTime) {
                 impl_->slot_start_waiting.emplace_back(id, now + 1U);
             } else {
@@ -839,6 +850,8 @@ SystemVerilogVpiCallbackManager::remove_callback(
         std::erase_if(impl_->slot_start_waiting, [&](const auto& entry) {
             return entry.first == handle.id;
         });
+        impl_->slot_start_armed->store(!impl_->slot_start_waiting.empty(),
+            std::memory_order_release);
     }
 
     if (timed_handle) {

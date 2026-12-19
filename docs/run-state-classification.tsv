@@ -30,6 +30,8 @@ sched.impl	available_queue_storage_count	W	allocator cache or spare buffer: hold
 sched.impl	future	C	pending events; saved as registered kinds (S1), an unregistered closure refuses the save
 sched.impl	reusable_future_node	W	allocator cache or spare buffer: holds capacity, never run state
 sched.impl	current	C	the time slot being run; at a save point its queues are saved as events (Scheduler::save_future) and the cycle counters in the scheduler state
+sched.impl	empty_phase_queue	W	a queue that stays empty, run for a phase without queued work (Scheduler::run): never run state
+sched.impl	spare_phase_queues	W	allocator cache or spare buffer: holds capacity, never run state
 sched.impl	now	P	simulation time and counters (IEEE 1076-2019 20.7: Tn is saved)
 sched.impl	cycles	P	simulation time and counters (IEEE 1076-2019 20.7: Tn is saved)
 sched.impl	callbacks	P	simulation time and counters (IEEE 1076-2019 20.7: Tn is saved)
@@ -55,13 +57,15 @@ sched.impl	stop	W	host stop request: cleared at run() entry (scheduler.cpp), rep
 sched.impl	cancel_slots	D	rebuilt by restore; owners rebind handles from cancel tags
 sched.impl	slot_start_hook	Cfg	hooks installed by the owner at startup
 sched.impl	slot_start_hooks	Cfg	hooks installed by the owner at startup
-sched.impl	slot_start_hook_snapshot	Cfg	hooks installed by the owner at startup
+sched.impl	in_slot_start	W	set while the slot-start observers run and cleared when they end (Scheduler::run, Impl::end_slot_start)
+sched.impl	slot_start_hooks_removed	W	set by a removal while the slot-start observers run, cleared when they end (Impl::end_slot_start)
 sched.impl	next_slot_start_hook_token	Cfg	hooks installed by the owner at startup
 sched.impl	runtime_slot_quiet_context	Cfg	hooks installed by the owner at startup
 sched.impl	runtime_slot_quiet_hook	Cfg	hooks installed by the owner at startup
 sched.impl	safe_point_hook	Cfg	hooks installed by the owner at startup
 sched.impl	safe_point_hooks	Cfg	hooks installed by the owner at startup
-sched.impl	safe_point_hook_snapshot	Cfg	hooks installed by the owner at startup
+sched.impl	retired_safe_point_hooks	W	hooks replaced during a safe point, released when it ends (Impl::end_safe_point)
+sched.impl	safe_point_hooks_removed	W	set by a removal during a safe point, cleared when it ends (Impl::end_safe_point)
 sched.impl	next_safe_point_hook_token	Cfg	hooks installed by the owner at startup
 sched.impl	discard_hooks	Cfg	hooks installed by the owner at startup
 sched.impl	next_discard_hook_token	Cfg	hooks installed by the owner at startup
@@ -2067,6 +2071,7 @@ foreign.vpi_callbacks	time_service	Cfg	wiring
 foreign.vpi_callbacks	prepare_observation	Cfg	observation hook installed by the simulation setup
 foreign.vpi_callbacks	slot_start_hook	Cfg	wiring
 foreign.vpi_callbacks	slot_start_waiting	C	the waiting cbNextSimTime and slot-start delay registrations: records of the callbacks, dropped with them at a restart (owner decision 5), like records
+foreign.vpi_callbacks	slot_start_armed	D	whether slot_start_waiting has entries, kept with every change of it; set with none waiting it only costs the hook one dispatch
 foreign.vpi_callbacks	mutex	Cfg	wiring
 foreign.vpi_callbacks	records	C	delayed callbacks (cbAfterDelay, synchronization, end of time slot) are foreign-callback closures (S2): the save drops and counts them (owner decision 5)
 foreign.vpi_callbacks	retired_status	P	id counters

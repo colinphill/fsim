@@ -341,8 +341,8 @@ Scheduler::next_current_order_key() const
         throw std::logic_error(
             "next current order key requires an ordinary scheduler callback");
     }
-    auto& queue = impl_->current->current.queues[impl_->current->phase];
-    const auto* const next = queue.next();
+    auto* const queue = impl_->current->current.find(impl_->current->phase);
+    const auto* const next = queue == nullptr ? nullptr : queue->next();
     return next == nullptr
         ? std::nullopt
         : std::optional<SchedulerOrderKey> {
@@ -481,7 +481,7 @@ bool Scheduler::has_pending_activity_now() const noexcept
     const auto postponed = static_cast<std::size_t>(SchedulerPhase::postponed);
     const auto active = [&](const Bucket& bucket) {
         for (std::size_t phase = 0U; phase < phase_count; ++phase) {
-            if (phase != postponed && !bucket.queues[phase].empty()) {
+            if (phase != postponed && !bucket.queue_empty(phase)) {
                 return true;
             }
         }
@@ -553,6 +553,10 @@ void Scheduler::set_safe_point_hook(SafePointHook hook)
     }
     auto previous = std::move(impl_->safe_point_hook);
     impl_->safe_point_hook = std::move(replacement);
+    if (impl_->in_safe_point && previous) {
+        // It may be the hook running: released when the safe point ends.
+        impl_->retired_safe_point_hooks.push_back(std::move(previous));
+    }
     previous.reset();
 }
 
@@ -582,6 +586,12 @@ void Scheduler::remove_safe_point_hook(const SafePointHookToken token) noexcept
         impl_->safe_point_hooks.end(),
         [token](const auto& entry) { return entry.first == token; });
     if (found == impl_->safe_point_hooks.end()) {
+        return;
+    }
+    if (impl_->in_safe_point) {
+        // It may be running: released when the safe point ends.
+        found->first = 0U;
+        impl_->safe_point_hooks_removed = true;
         return;
     }
     auto removed = std::move(found->second);
@@ -649,6 +659,12 @@ void Scheduler::remove_slot_start_hook(const SlotStartHookToken token) noexcept
         impl_->slot_start_hooks.end(),
         [token](const auto& entry) { return entry.first == token; });
     if (found == impl_->slot_start_hooks.end()) {
+        return;
+    }
+    if (impl_->in_slot_start) {
+        // It may be running: released when the observers have run.
+        found->first = 0U;
+        impl_->slot_start_hooks_removed = true;
         return;
     }
     auto removed = std::move(found->second);

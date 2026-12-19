@@ -431,7 +431,9 @@ struct SaveCollector {
         const SchedulerSavedRegion region)
     {
         for (std::size_t phase = 0U; phase < phase_count; ++phase) {
-            queue(bucket.queues[phase], time, region,
+            if (!bucket.holds(phase))
+                continue;
+            queue((*bucket.queues)[phase], time, region,
                 static_cast<SchedulerPhase>(phase));
         }
     }
@@ -673,10 +675,11 @@ SchedulerRestoreResult Scheduler::restore_future(
         WorkQueue* queue = nullptr;
         switch (saved.region) {
         case SchedulerSavedRegion::generic:
-            queue = &slot.generic.queues[phase_index(saved.phase)];
+            queue = &impl.bucket_queue(slot.generic, phase_index(saved.phase));
             break;
         case SchedulerSavedRegion::systemverilog:
-            queue = &slot.systemverilog.queues[phase_index(saved.phase)];
+            queue = &impl.bucket_queue(
+                slot.systemverilog, phase_index(saved.phase));
             break;
         case SchedulerSavedRegion::end_of_slot:
             queue = &slot.end_of_slot;

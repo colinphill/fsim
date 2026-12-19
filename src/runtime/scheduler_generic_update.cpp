@@ -82,8 +82,8 @@ bool Scheduler::schedule_generic_next_delta_readiness_member(
         return false;
     }
 
-    auto& queue = impl_->current->next_delta.queues[
-        phase_index(SchedulerPhase::active)];
+    auto& queue = impl_->bucket_queue(impl_->current->next_delta,
+        phase_index(SchedulerPhase::active));
     if (queue.prepared || queue.dispatching_ticket != nullptr)
         return false;
 

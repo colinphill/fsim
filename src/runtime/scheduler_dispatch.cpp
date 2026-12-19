@@ -93,21 +93,21 @@ RunResult Scheduler::run(std::optional<SimulationTick> until)
                 impl_->slot_start_hook(*this);
             }
             if (!impl_->slot_start_hooks.empty()) {
-                auto& snapshot = impl_->slot_start_hook_snapshot;
-                snapshot.clear();
-                for (const auto& [token, hook] : impl_->slot_start_hooks) {
-                    (void)token;
-                    snapshot.push_back(hook);
+                // The observers present now run, by index: one added by an
+                // observer waits for the next slot, one removed stays (token
+                // 0) until they have all run.
+                struct SlotStartEnd {
+                    Impl& impl;
+                    ~SlotStartEnd() { impl.end_slot_start(); }
+                };
+                const auto observers = impl_->slot_start_hooks.size();
+                impl_->in_slot_start = true;
+                const SlotStartEnd end { *impl_ };
+                for (std::size_t index = 0U; index < observers; ++index) {
+                    const auto* const hook
+                        = impl_->slot_start_hooks[index].second.get();
+                    (*hook)(*this);
                 }
-                try {
-                    for (const auto& hook : snapshot) {
-                        (*hook)(*this);
-                    }
-                } catch (...) {
-                    snapshot.clear();
-                    throw;
-                }
-                snapshot.clear();
             }
         }
 
@@ -181,8 +181,12 @@ RunResult Scheduler::run(std::optional<SimulationTick> until)
             }
         }
         slot.executing_end_of_slot = end_of_slot;
+        auto* const phase_queue = systemverilog || end_of_slot
+            ? nullptr : slot.current.find(slot.phase);
         auto& queue = systemverilog ? slot.systemverilog_running
-            : end_of_slot ? slot.end_of_slot : slot.current.queues[slot.phase];
+            : end_of_slot ? slot.end_of_slot
+            : phase_queue != nullptr ? *phase_queue
+                                     : impl_->empty_phase_queue;
         const auto phase = systemverilog ? *slot.systemverilog_phase
             : end_of_slot ? SchedulerPhase::postponed
                           : static_cast<SchedulerPhase>(slot.phase);
@@ -708,37 +712,28 @@ RunResult Scheduler::run(std::optional<SimulationTick> until)
             ++slot.phase;
         slot.executing_end_of_slot = false;
         if (impl_->safe_point_hook || !impl_->safe_point_hooks.empty()) {
-            const auto safe_point_hook = impl_->safe_point_hook;
-            auto& safe_point_hook_snapshot
-                = impl_->safe_point_hook_snapshot;
-            safe_point_hook_snapshot.clear();
-            if (safe_point_hook_snapshot.capacity()
-                < impl_->safe_point_hooks.size()) {
-                safe_point_hook_snapshot.reserve(
-                    impl_->safe_point_hooks.size());
-            }
-            for (const auto& [token, hook] : impl_->safe_point_hooks) {
-                (void)token;
-                safe_point_hook_snapshot.push_back(hook);
-            }
+            // The hooks present now run, by index and without copies: one
+            // added waits for the next safe point, one removed or replaced
+            // is kept until this one ends (Impl::end_safe_point).
+            struct SafePointEnd {
+                Impl& impl;
+                ~SafePointEnd() { impl.end_safe_point(); }
+            };
+            const auto* const safe_point_hook = impl_->safe_point_hook.get();
+            const auto observers = impl_->safe_point_hooks.size();
             // Advance the phase cursor before exposing the safe point. A callback
             // that schedules into the just-completed phase must enter the next
             // delta rather than an already-consumed queue.
             impl_->in_safe_point = true;
-            try {
-                if (safe_point_hook) {
-                    (*safe_point_hook)(*this, phase);
-                }
-                for (const auto& hook : safe_point_hook_snapshot) {
-                    (*hook)(*this, phase);
-                }
-            } catch (...) {
-                safe_point_hook_snapshot.clear();
-                impl_->in_safe_point = false;
-                throw;
+            const SafePointEnd end { *impl_ };
+            if (safe_point_hook) {
+                (*safe_point_hook)(*this, phase);
             }
-            safe_point_hook_snapshot.clear();
-            impl_->in_safe_point = false;
+            for (std::size_t index = 0U; index < observers; ++index) {
+                const auto* const hook
+                    = impl_->safe_point_hooks[index].second.get();
+                (*hook)(*this, phase);
+            }
         }
     }
 }
