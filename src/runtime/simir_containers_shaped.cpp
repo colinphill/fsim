@@ -1547,10 +1547,17 @@ void execute_container_operation(const VhdlShaped& operation,
         if (operation.operation == VhdlShapedOperation::equal) {
             const auto& other = access.read_container(operation.target);
             require_shaped(id, pc, other);
-            same = source.shape.size() == other.shape.size()
+            // The dimensions both record: one object may record its
+            // elements' index range as a further dimension and another,
+            // of the same type, not (a formal of unconstrained elements;
+            // R61-P4: equal values compared unequal). Equal lengths of the
+            // array's own dimensions and equal widths then give equal
+            // element lengths.
+            same = source.shape.empty() == other.shape.empty()
                 && source.elements.front().width()
                     == other.elements.front().width();
-            for (std::size_t dimension { }; same && dimension < source.shape.size();
+            const auto common = std::min(source.shape.size(), other.shape.size());
+            for (std::size_t dimension { }; same && dimension < common;
                  ++dimension) {
                 same = shape_length(source.shape[dimension])
                     == shape_length(other.shape[dimension]);
