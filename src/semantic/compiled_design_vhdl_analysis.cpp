@@ -301,6 +301,9 @@ public:
         // 14.4.1: no signal is read by an expression of a declarative item
         // elaborated with the design hierarchy, on the typed expressions.
         check_elaboration_signal_reads(analyzed);
+        // 6.5.6.1 (VHDL-2008 and earlier): no object of a port or parameter
+        // interface list is named in another declaration of that list.
+        check_interface_list_self_references(analyzed);
         // An error of the generic map bindings (FSIM-VHDL-INST-004/005)
         // fails the analysis as any other.
         return !failed_;
@@ -1332,6 +1335,120 @@ public:
             profile.remove_prefix(comma + 1U);
         }
         return false;
+    }
+
+    /// IEEE 1076-2008 6.5.6.1 (1076-1993 4.3.2.1): a name that denotes an
+    /// interface object of a port or parameter interface list shall not
+    /// appear in any interface declaration of that list except to declare
+    /// it (`procedure X (Y1, Y2: INTEGER; Y3: INTEGER range Y1 to Y2)` and
+    /// `port (P1: STRING; P2: STRING(P1'RANGE))` are illegal). VHDL-2019
+    /// (6.5.6.1) permits it. A generic list keeps its own rule (its names
+    /// may appear). Reports FSIM-VHDL-NAME-012.
+    void check_interface_list_self_references(const std::vector<UnitId>& units)
+    {
+        std::unordered_set<std::uint32_t> reported;
+        const auto check_list = [&](const std::vector<DeclarationId>& list) {
+            if (list.size() < 2U) {
+                return;
+            }
+            std::unordered_set<std::uint32_t> members;
+            for (const auto id : list) {
+                members.insert(id.value());
+            }
+            for (const auto id : list) {
+                const auto view = design_.find_declaration(id);
+                if (!view || view->vhdl == nullptr) {
+                    continue;
+                }
+                const auto& declaration = *view->vhdl;
+                if (edition_of(regions_, declaration.scope) >= 2019U) {
+                    return;
+                }
+                const auto visit = [&](const auto& self, const ExpressionId expression,
+                                       const std::size_t depth) -> void {
+                    const auto node = design_.find_expression(expression);
+                    if (!node || node->vhdl == nullptr || depth > 256U) {
+                        return;
+                    }
+                    const auto& e = *node->vhdl;
+                    if (e.referenced_name && e.referenced_name->selected) {
+                        const auto named = *e.referenced_name->selected;
+                        if (named != id && members.contains(named.value())
+                            && reported.insert(e.id.value()).second) {
+                            const auto denoted = design_.find_declaration(named);
+                            const auto name = denoted && denoted->vhdl != nullptr
+                                ? denoted->vhdl->name
+                                : e.text;
+                            error("FSIM-VHDL-NAME-012",
+                                "VHDL interface object '" + name
+                                    + "' is named in the declaration of '" + declaration.name
+                                    + "' of the same interface list; before VHDL-2019 a port "
+                                      "or parameter interface list may not name its own "
+                                      "objects (IEEE 1076-2008 6.5.6.1)",
+                                e.source);
+                        }
+                    }
+                    for (const auto operand : e.operands) {
+                        self(self, operand, depth + 1U);
+                    }
+                    for (const auto& association : e.associations) {
+                        self(self, association.value, depth + 1U);
+                        for (const auto choice : association.choices) {
+                            self(self, choice, depth + 1U);
+                        }
+                    }
+                };
+                const auto check = [&](const std::optional<ExpressionId>& expression) {
+                    if (expression) {
+                        visit(visit, *expression, 0U);
+                    }
+                };
+                if (declaration.subtype) {
+                    const auto& indication = *declaration.subtype;
+                    check(indication.predefined_attribute_dimension);
+                    for (const auto& range : indication.constraints) {
+                        check(range.left_expression);
+                        check(range.right_expression);
+                    }
+                    for (const auto& element : indication.element_constraints) {
+                        for (const auto& range : element.constraints) {
+                            check(range.left_expression);
+                            check(range.right_expression);
+                        }
+                    }
+                }
+                check(declaration.initializer);
+            }
+        };
+        const auto& table = design_.vhdl_hir;
+        for (const auto unit_id : units) {
+            const auto unit = design_.find_unit(unit_id);
+            if (!unit || unit->vhdl == nullptr
+                || unit->vhdl->standard_package_form != support::VhdlStandardPackageForm::none
+                || !unit->vhdl->standard_package_revision.empty()) {
+                continue;
+            }
+            const auto* const items = design_.vhdl_unit_items(unit_id);
+            if (items == nullptr) {
+                continue;
+            }
+            // The ports of one interface list share its region.
+            std::map<std::uint32_t, std::vector<DeclarationId>> port_lists;
+            for (const auto position : items->declarations) {
+                const auto& declaration = table.declarations()[position];
+                if (declaration.instance_origin || regions_.instance_copy(declaration.scope)) {
+                    continue;
+                }
+                if (declaration.callable) {
+                    check_list(declaration.callable->formals);
+                } else if (declaration.form == vhdl::DeclarationForm::port) {
+                    port_lists[declaration.scope.value()].push_back(declaration.id);
+                }
+            }
+            for (const auto& [scope, list] : port_lists) {
+                check_list(list);
+            }
+        }
     }
 
     void check_elaboration_signal_reads(const std::vector<UnitId>& units)
