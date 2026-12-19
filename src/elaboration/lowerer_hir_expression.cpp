@@ -3564,14 +3564,26 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_captured_scalar_attribute(
                        || (!left && !right && !low && !high))) {
         return std::nullopt;
     }
-    const auto prefix = hir_referenced_declaration(
-        expression->vhdl->operands.front());
+    // The prefix: a subtype, an object (`o'LOW`, the bounds of its
+    // subtype, 16.2.2), or `o'SUBTYPE` of one (16.2.2).
+    auto prefix_expression = expression->vhdl->operands.front();
+    if (const auto written = specialized_hir_unit_->find_expression(prefix_expression);
+        written && written->vhdl != nullptr
+        && written->vhdl->kind == semantic::vhdl::ExpressionKind::call
+        && written->vhdl->predefined_attribute == Attribute::subtype
+        && written->vhdl->operands.size() == 1U) {
+        prefix_expression = written->vhdl->operands.front();
+    }
+    const auto prefix = hir_referenced_declaration(prefix_expression);
     const auto declaration = prefix
         ? specialized_hir_unit_->find_declaration(*prefix)
         : std::nullopt;
-    if (!declaration || declaration->vhdl == nullptr
-        || declaration->vhdl->form != semantic::vhdl::DeclarationForm::subtype
-        || !declaration->vhdl->subtype) {
+    if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->subtype
+        || (declaration->vhdl->form != semantic::vhdl::DeclarationForm::subtype
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::variable
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::signal
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::port)) {
         return std::nullopt;
     }
     // The range capture_scalar_subtype_range took when the subtype
