@@ -15105,6 +15105,27 @@ Lowerer::hir_runtime_binding(
                 result.integer_range = effective
                     ? vhdl_integer_range(*effective)
                     : std::nullopt;
+                // An enumeration subtype (BIT, BOOLEAN and CHARACTER ones
+                // too) keeps its range as literal positions, as a
+                // signal's enumeration_range does: the object's initial
+                // value and every value assigned to it must belong to it
+                // (IEEE 1076-2008 10.6.2.1, 14.7.3.4; R61-P1: a variable
+                // or formal of `col range red to green` took `blue`).
+                if (!result.integer_range && effective
+                    && (result.domain == frontend::ValueDomain::Bit2
+                        || result.domain == frontend::ValueDomain::Boolean)
+                    && hir_vhdl_enumeration_subtype(*effective)) {
+                    const auto found = std::ranges::find_if(effective->constraints,
+                        [](const semantic::vhdl::RangeConstraint& constraint) {
+                            return constraint.kind != semantic::vhdl::RangeKind::array_index
+                                && constraint.left && constraint.right;
+                        });
+                    if (found != effective->constraints.end()) {
+                        result.integer_range = frontend::IntegerRange {
+                            *found->left, *found->right, found->descending,
+                        };
+                    }
+                }
                 if (effective && result.width == 1U
                     && result.domain == frontend::ValueDomain::Logic9) {
                     result.logic9_range = hir_vhdl_logic9_range(*effective);

@@ -18130,8 +18130,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
         };
         if (!target_is_selected && !member_width && binding->integer_range
             && (binding->domain == frontend::ValueDomain::Integer
-                || (binding->domain == frontend::ValueDomain::Bit2
-                    && vhdl_enumeration_target))) {
+                || ((binding->domain == frontend::ValueDomain::Bit2
+                        || binding->domain == frontend::ValueDomain::Boolean)
+                    && (vhdl_enumeration_target
+                        || (target_declaration && target_declaration->vhdl != nullptr
+                            && target_declaration->vhdl->subtype
+                            && hir_vhdl_enumeration_subtype(
+                                *target_declaration->vhdl->subtype)))))) {
             process_.operations.emplace_back(IntegerCheck {
                 *lowered,
                 std::min(binding->integer_range->left,
@@ -33580,6 +33585,46 @@ std::optional<semantic::TypeId> Lowerer::hir_vhdl_enumeration_root(
         type_id = definition.base.type_mark.target;
     }
     return std::nullopt;
+}
+
+bool Lowerer::hir_vhdl_enumeration_subtype(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    using Provided = semantic::vhdl::ProvidedType;
+    const auto standard_enumeration = [](const Provided provided) {
+        switch (provided) {
+        case Provided::boolean:
+        case Provided::bit:
+        case Provided::character:
+        case Provided::severity_level:
+        case Provided::file_open_kind:
+        case Provided::file_open_status:
+        case Provided::range_direction:
+            return true;
+        default:
+            return false;
+        }
+    };
+    if (hir_vhdl_enumeration_root(subtype) || standard_enumeration(subtype.provided_type)) {
+        return true;
+    }
+    // A subtype declared of a STANDARD enumeration (`subtype lc is
+    // character range 'a' to 'z'`), through its chain.
+    auto type_id = subtype.type_mark.target;
+    std::unordered_set<std::uint32_t> visited;
+    while (type_id.valid() && visited.insert(type_id.value()).second) {
+        const auto type = specialized_hir_unit_->find_type(type_id);
+        if (!type || type->vhdl == nullptr
+            || (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                && type->vhdl->form != semantic::vhdl::TypeForm::alias)) {
+            return false;
+        }
+        if (standard_enumeration(type->vhdl->base.provided_type)) {
+            return true;
+        }
+        type_id = type->vhdl->base.type_mark.target;
+    }
+    return false;
 }
 
 bool Lowerer::hir_vhdl_evaluated_before_run(

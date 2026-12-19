@@ -1595,6 +1595,11 @@ private:
     // aliases.
     [[nodiscard]] std::optional<semantic::TypeId> hir_vhdl_enumeration_root(
         const semantic::vhdl::SubtypeIndication& subtype) const;
+    // Whether a VHDL subtype is of an enumeration type: a declared one, or
+    // STANDARD's BOOLEAN, BIT, CHARACTER, SEVERITY_LEVEL, FILE_OPEN_KIND,
+    // FILE_OPEN_STATUS or RANGE_DIRECTION, directly or through subtypes.
+    [[nodiscard]] bool hir_vhdl_enumeration_subtype(
+        const semantic::vhdl::SubtypeIndication& subtype) const;
     // One arm of a case statement, as FSM coverage reads it.
     struct HirCoverageFsmArm {
         std::span<const semantic::ExpressionId> choices;
