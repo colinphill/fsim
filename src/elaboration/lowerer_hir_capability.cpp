@@ -7668,6 +7668,21 @@ bool Lowerer::hir_expression_signed(
             return true;
         }
     }
+    // A VHDL slice is of its prefix's type (IEEE 1076-2008 8.5): a slice
+    // of a SIGNED is SIGNED (R49-P1: TO_INTEGER(s(1 downto 0)) took the
+    // unsigned value).
+    if (const auto slice = specialized_hir_unit_->find_expression(
+            expression_id);
+        slice && slice->vhdl != nullptr && !slice->vhdl->operands.empty()
+        && (slice->vhdl->kind == semantic::vhdl::ExpressionKind::slice
+            || (slice->vhdl->kind == semantic::vhdl::ExpressionKind::index
+                && slice->vhdl->interpretation
+                    == semantic::vhdl::Interpretation::slice))) {
+        const auto prefix = hir_vhdl_expression_subtype(slice->vhdl->operands.front());
+        if (prefix && native_signed_subtype(*specialized_hir_unit_, *prefix)) {
+            return true;
+        }
+    }
     // A member of a function's result has the member's signedness (7.2,
     // 11.8.1).
     if (const auto call_result = hir_call_result_selection(expression_id)) {
