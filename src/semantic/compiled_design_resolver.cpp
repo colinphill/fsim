@@ -13,6 +13,7 @@
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
+#include "fsim/support/vhdl_operator.hpp"
 #include "fsim/support/vhdl_time.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
 #include "resolution_memo.hpp"
@@ -4746,16 +4747,256 @@ const std::vector<std::string>& iteration_variant_names(
             self(self, region.nested);
         }
     };
-    if (const auto owner = design.find_unit(unit.unit());
-        owner && owner->vhdl != nullptr) {
+    const auto owner = design.find_unit(unit.unit());
+    if (owner && owner->vhdl != nullptr) {
         collect(collect, owner->vhdl->generates);
     }
+    // The declarations and types nested inside those bodies (a process's
+    // or a subprogram's constant initialized from the generate parameter),
+    // gathered once per family by the body each lies in.
+    bool nested_known { };
+    {
+        detail::SharedCacheLock lock { family.mutex };
+        nested_known = family.iterative_body_names.has_value();
+    }
+    if (!nested_known) {
+        std::unordered_map<std::uint32_t, std::vector<std::string>> bodies;
+        std::unordered_set<std::uint32_t> body_scopes;
+        const auto gather = [&](const auto& self,
+                                const std::vector<vhdl::GenerateRegion>&
+                                    regions) -> void {
+            for (const auto& region : regions) {
+                if (region.kind == vhdl::GenerateKind::iterative
+                    && region.scope.valid()) {
+                    body_scopes.insert(region.scope.value());
+                }
+                self(self, region.nested);
+            }
+        };
+        if (owner && owner->vhdl != nullptr) {
+            gather(gather, owner->vhdl->generates);
+        }
+        // The body a scope lies in (the innermost iterative body around
+        // it), or none.
+        const auto body_of = [&](ScopeId scope) -> std::optional<std::uint32_t> {
+            for (std::size_t steps { }; steps < scopes.size(); ++steps) {
+                if (!scope.valid() || scope.value() >= scopes.size()
+                    || scopes[scope.value()].id != scope
+                    || scopes[scope.value()].unit != unit.unit()) {
+                    return std::nullopt;
+                }
+                if (body_scopes.contains(scope.value())) {
+                    return scope.value();
+                }
+                if (!scopes[scope.value()].parent) {
+                    return std::nullopt;
+                }
+                scope = *scopes[scope.value()].parent;
+            }
+            return std::nullopt;
+        };
+        // Every body a declaration in `scope` is inside of (a nested body
+        // lies in its outer bodies too).
+        const auto record = [&](ScopeId scope, const std::string& name) {
+            for (auto body = body_of(scope); body;) {
+                bodies[*body].push_back(name);
+                const auto parent = scopes[*body].parent;
+                body = parent ? body_of(*parent) : std::nullopt;
+            }
+        };
+        // An object (a constant, variable, signal or file, a formal of a
+        // subprogram) or a subtype has a value or subtype of its iteration
+        // only when its subtype indication or initial value reads one; an
+        // enumeration literal never does. Every other declaration (a
+        // subprogram, whose body may read the generate parameter, an
+        // operator symbol's included; a type; an alias) counts as variant.
+        std::vector<std::pair<std::string, const vhdl::Declaration*>> objects;
+        std::vector<std::string> variant_base;
+        for (const auto& identity : unit.specialization().hierarchy_identities) {
+            variant_base.push_back(identity.name);
+        }
+        const auto base_regions = [&](const auto& self,
+                                      const std::vector<vhdl::GenerateRegion>&
+                                          regions) -> void {
+            for (const auto& region : regions) {
+                if (region.kind == vhdl::GenerateKind::iterative) {
+                    variant_base.push_back(region.iterator);
+                    for (const auto id : region.declarations) {
+                        if (const auto declaration = unit.find_declaration(id);
+                            declaration && declaration->vhdl != nullptr) {
+                            variant_base.push_back(declaration->vhdl->name);
+                        }
+                    }
+                }
+                self(self, region.nested);
+            }
+        };
+        if (!body_scopes.empty()) {
+            if (owner && owner->vhdl != nullptr) {
+                base_regions(base_regions, owner->vhdl->generates);
+            }
+            for (const auto& declaration : design.semantics.declarations()) {
+                if (declaration.name.empty() || !body_of(declaration.scope)) {
+                    continue;
+                }
+                const auto found = unit.find_declaration(declaration.id);
+                const auto* vhdl_declaration
+                    = found ? found->vhdl : nullptr;
+                const auto form = vhdl_declaration != nullptr
+                    ? std::optional { vhdl_declaration->form }
+                    : std::nullopt;
+                if (form == vhdl::DeclarationForm::enumeration_literal) {
+                    continue;
+                }
+                if (form == vhdl::DeclarationForm::constant
+                    || form == vhdl::DeclarationForm::variable
+                    || form == vhdl::DeclarationForm::signal
+                    || form == vhdl::DeclarationForm::file
+                    || form == vhdl::DeclarationForm::subtype) {
+                    objects.emplace_back(declaration.name, vhdl_declaration);
+                    continue;
+                }
+                variant_base.push_back(declaration.name);
+                record(declaration.scope, declaration.name);
+            }
+        }
+        const auto subtype_variant = [&](const vhdl::SubtypeIndication& input,
+                                         const std::span<const std::string> names) {
+            const auto spelled = [&](const std::string_view text) {
+                return spelling_iteration_variant(text, names);
+            };
+            const auto expression = [&](const std::optional<ExpressionId>& id) {
+                return id
+                    && !vhdl_expression_iteration_independent(unit, *id, names);
+            };
+            const auto range = [&](const vhdl::RangeConstraint& constraint) {
+                return expression(constraint.left_expression)
+                    || expression(constraint.right_expression);
+            };
+            return spelled(input.type_mark.spelling)
+                || spelled(input.resolution_function.spelling)
+                || spelled(input.resolution_function.canonical)
+                || expression(input.predefined_attribute_dimension)
+                || std::ranges::any_of(input.constraints, range)
+                || std::ranges::any_of(input.element_constraints,
+                    [&](const vhdl::ElementConstraint& element) {
+                        return std::ranges::any_of(element.constraints, range);
+                    });
+        };
+        // Objects reading a variant name are variant, and so are those
+        // reading them (`constant d : integer := c * 2;`), to a fixpoint.
+        // The checks take the names sorted (operator designators first):
+        // a round's finds join them when it ends.
+        const auto sort_names = [](std::vector<std::string>& list) {
+            for (auto& name : list) {
+                for (auto& letter : name) {
+                    letter = static_cast<char>(
+                        std::tolower(static_cast<unsigned char>(letter)));
+                }
+            }
+            std::ranges::sort(list);
+            list.erase(std::ranges::unique(list).begin(), list.end());
+        };
+        sort_names(variant_base);
+        std::vector<bool> taken(objects.size());
+        std::vector<std::string> found;
+        for (bool grew = !objects.empty(); grew;) {
+            grew = false;
+            for (std::size_t index { }; index < objects.size(); ++index) {
+                if (taken[index]) {
+                    continue;
+                }
+                const auto& declaration = *objects[index].second;
+                const auto reads = [&](const std::optional<ExpressionId>& id) {
+                    return id
+                        && !vhdl_expression_iteration_independent(
+                            unit, *id, variant_base);
+                };
+                if ((declaration.subtype
+                        && subtype_variant(*declaration.subtype, variant_base))
+                    || reads(declaration.initializer)
+                    || reads(declaration.file_open_kind)) {
+                    taken[index] = true;
+                    found.push_back(objects[index].first);
+                    record(declaration.scope, objects[index].first);
+                    grew = true;
+                }
+            }
+            variant_base.insert(variant_base.end(), found.begin(), found.end());
+            found.clear();
+            sort_names(variant_base);
+        }
+        detail::SharedCacheLock lock { family.mutex };
+        if (!family.iterative_body_names) {
+            family.iterative_body_names = std::move(bodies);
+        }
+    }
+    {
+        detail::SharedCacheLock lock { family.mutex };
+        const auto& bodies = *family.iterative_body_names;
+        const auto append = [&](const auto& self,
+                                const std::vector<vhdl::GenerateRegion>&
+                                    regions) -> void {
+            for (const auto& region : regions) {
+                if (region.kind == vhdl::GenerateKind::iterative
+                    && within(region.scope, use_scope)) {
+                    if (const auto found = bodies.find(region.scope.value());
+                        found != bodies.end()) {
+                        names.insert(names.end(), found->second.begin(),
+                            found->second.end());
+                    }
+                }
+                self(self, region.nested);
+            }
+        };
+        if (owner && owner->vhdl != nullptr) {
+            append(append, owner->vhdl->generates);
+        }
+    }
+    // Lower case and sorted (spelling_iteration_variant searches them).
+    for (auto& name : names) {
+        for (auto& letter : name) {
+            letter = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(letter)));
+        }
+    }
+    std::ranges::sort(names);
+    names.erase(std::ranges::unique(names).begin(), names.end());
     // A list once recorded never changes, so callers may keep it.
     detail::SharedCacheLock lock { family.mutex };
     return family.iteration_variant_names
         .try_emplace(use_scope.value(), std::move(names))
         .first->second;
 }
+
+namespace {
+
+// An operator designator among sorted variant names (`+`, `"+"`, `"mod"`):
+// its symbol, or none for an identifier. Every name that starts below 'A'
+// (a quote or an operator character) sorts before the identifiers, so a
+// caller stops at the first name that does not (`operator_names_end`). A
+// character literal (`'0'`) is no operator.
+[[nodiscard]] std::optional<std::string_view> operator_designator(
+    const std::string_view name) noexcept
+{
+    if (name.empty() || name.front() == '\'') {
+        return std::nullopt;
+    }
+    auto symbol = name;
+    if (symbol.size() >= 2U && symbol.front() == '"' && symbol.back() == '"') {
+        symbol = symbol.substr(1U, symbol.size() - 2U);
+    } else if (name.front() >= 'A') {
+        return std::nullopt;
+    }
+    return symbol.empty() ? std::nullopt : std::optional { symbol };
+}
+
+[[nodiscard]] bool operator_names_end(const std::string& name) noexcept
+{
+    return !name.empty() && name.front() >= 'A';
+}
+
+} // namespace
 
 bool spelling_iteration_variant(const std::string_view text,
     const std::span<const std::string> names)
@@ -4766,6 +5007,19 @@ bool spelling_iteration_variant(const std::string_view text,
     if (text.find('\\') != std::string_view::npos) {
         return true;
     }
+    // An operator symbol (`"+"`, a function's designator) is no identifier
+    // token: the text names it wherever the symbol appears. Names are
+    // sorted, operator designators first.
+    for (const auto& name : names) {
+        if (operator_names_end(name)) {
+            break;
+        }
+        const auto symbol = operator_designator(name);
+        if (symbol && text.find(*symbol) != std::string_view::npos) {
+            return true;
+        }
+    }
+    std::string lowered;
     std::size_t index { };
     while (index < text.size()) {
         const auto character = static_cast<unsigned char>(text[index]);
@@ -4779,10 +5033,17 @@ bool spelling_iteration_variant(const std::string_view text,
                 || text[index] == '_')) {
             ++index;
         }
-        const auto token = text.substr(begin, index - begin);
-        if (std::ranges::any_of(names, [&](const std::string& name) {
-                return support::equal_ignoring_ascii_case(name, token);
-            })) {
+        // Names are lower case and sorted: a basic identifier's token
+        // finds its name by search (15.4.2: case is not significant).
+        lowered.assign(text.substr(begin, index - begin));
+        for (auto& letter : lowered) {
+            letter = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(letter)));
+        }
+        if (std::ranges::binary_search(names, lowered,
+                [](const std::string_view left, const std::string_view right) {
+                    return left < right;
+                })) {
             return true;
         }
     }
@@ -4805,7 +5066,29 @@ bool vhdl_expression_iteration_independent(const SpecializedHirUnit& unit,
         return support::with_stack([&] { return vhdl_expression_iteration_independent(
             unit, operand, names, depth + 1U); });
     };
-    return !spelling_iteration_variant(value.text, names)
+    // An operator applied in operator notation (`9 - 1`) names the
+    // function its symbol designates (IEEE 1076-2008 4.5.2, 9.2).
+    const auto operator_variant = [&] {
+        if (value.operator_symbol == support::VhdlOperator::none) {
+            return false;
+        }
+        const auto symbol = support::vhdl_operator_text(value.operator_symbol);
+        for (const auto& name : names) {
+            // An alphabetic operator spelled without quotes (`mod`) is an
+            // identifier token, found by the spelling check.
+            if (operator_names_end(name)) {
+                break;
+            }
+            const auto designator = operator_designator(name);
+            if (designator
+                && support::equal_ignoring_ascii_case(*designator, symbol)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return !operator_variant()
+        && !spelling_iteration_variant(value.text, names)
         && (!value.referenced_name
             || (!spelling_iteration_variant(
                     value.referenced_name->spelling, names)

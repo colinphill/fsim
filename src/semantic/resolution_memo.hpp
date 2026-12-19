@@ -40,6 +40,12 @@ struct ResolutionMemo {
     /// resolution there can see which iteration it is in.
     std::unordered_map<std::uint32_t, std::vector<std::string>>
         iteration_variant_names;
+    /// In a family memo: by the scope of each iterative generate body of
+    /// the unit, the names of the declarations nested in it whose value or
+    /// subtype can differ between iterations (a process's constant
+    /// initialized from the generate parameter; iteration_variant_names).
+    std::optional<std::unordered_map<std::uint32_t, std::vector<std::string>>>
+        iterative_body_names;
 
     struct EffectiveSubtype {
         ScopeId scope;
@@ -131,8 +137,12 @@ struct ResolutionMemo {
 
 /// The spellings through which a resolution at `use_scope` in a generate
 /// iteration of `family` can see which iteration it is in: every generate
-/// parameter, and every declaration of the iterative generate bodies around
-/// `use_scope` (IEEE 1076-2008 11.8, 14.5.3). A declaration outside those
+/// parameter, every declaration of the iterative generate bodies around
+/// `use_scope`, and the declarations nested deeper in them (in a process,
+/// subprogram or block) whose value or subtype can differ between
+/// iterations: an object whose subtype or initial value reads such a name,
+/// and every subprogram, type, subtype and alias (IEEE 1076-2008 11.8,
+/// 14.5.3). A declaration outside those
 /// bodies cannot name one inside them, and names resolve by spelling, so a
 /// resolution none of whose identifiers is spelled like these reads the same
 /// in every iteration.
@@ -141,7 +151,10 @@ struct ResolutionMemo {
     ResolutionMemo& family);
 
 /// Whether an identifier token of `text` is spelled like one of `names`
-/// (ignoring case); an extended identifier always is.
+/// (ignoring case), or the text holds one of their operator designators;
+/// an extended identifier always is. `names` is in lower case and sorted
+/// (operator designators, which start below 'A', come first), as
+/// iteration_variant_names returns it.
 [[nodiscard]] bool spelling_iteration_variant(
     std::string_view text, std::span<const std::string> names);
 
