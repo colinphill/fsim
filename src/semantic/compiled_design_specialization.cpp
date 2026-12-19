@@ -14885,6 +14885,14 @@ private:
                 range = concrete_range(
                     *definition->array_dimensions[index].constraint);
             }
+            // An object's own index range whose bounds do not fold (`la :
+            // ia(c to '1')`, c a formal) leaves the attribute unknown: it is
+            // not its index subtype's (R62-2: la'LEFT folded to BIT'LEFT, an
+            // out formal ranged by it started at '0').
+            if (!range && index < subtype->constraints.size()
+                && subtype->constraints[index].kind == vhdl::RangeKind::array_index) {
+                return std::nullopt;
+            }
         } else if (subtype != nullptr) {
             const auto constraint = std::ranges::find_if(
                 subtype->constraints,
