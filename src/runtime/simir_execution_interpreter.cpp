@@ -1180,10 +1180,12 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, Extract>) {
             try {
-                get_register(process, op.destination) = extract_value(
-                    get_register(process, op.source),
-                    op.offset,
-                    op.width);
+                // A part of a value holds its own kind: an INTEGER element of
+                // a record with a std_logic element is no nine-value word
+                // (the record's register keeps nine values, R56-P1).
+                get_register(process, op.destination) = coerce_value_kind(
+                    extract_value(get_register(process, op.source), op.offset, op.width),
+                    register_value_kind(process, op.destination));
             } catch (const std::invalid_argument& error) {
                 fail(process, error.what());
             }
@@ -1191,12 +1193,12 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
         } else if constexpr (std::is_same_v<OperationType, DynamicExtract>) {
             const auto& source = get_register(process, op.source);
             try {
-                get_register(process, op.destination) = extract_value(
-                    source,
-                    dynamic_index_offset(
-                        get_register(process, op.selection.index),
-                        op.selection),
-                    1);
+                get_register(process, op.destination) = coerce_value_kind(
+                    extract_value(source,
+                        dynamic_index_offset(
+                            get_register(process, op.selection.index), op.selection),
+                        1),
+                    register_value_kind(process, op.destination));
             } catch (const std::invalid_argument& error) {
                 if (op.selection.strict) {
                     fail(process, error.what());
@@ -1205,13 +1207,13 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 if (source.is_logic9()) {
                     invalid = invalid.promoted_to_logic9();
                 }
-                get_register(process, op.destination) =
-                    std::move(invalid);
+                get_register(process, op.destination) = coerce_value_kind(
+                    std::move(invalid), register_value_kind(process, op.destination));
             }
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, DynamicPartSelect>) {
             try {
-                get_register(process, op.destination) = dynamic_part_select_value(
+                get_register(process, op.destination) = coerce_value_kind(dynamic_part_select_value(
                     get_register(process, op.source),
                     get_register(process, op.base),
                     op.left,
@@ -1220,7 +1222,8 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                     op.width,
                     op.increasing,
                     op.source_descending,
-                    op.two_state);
+                    op.two_state),
+                    register_value_kind(process, op.destination));
             } catch (const std::invalid_argument& error) {
                 fail(process, error.what());
             }
