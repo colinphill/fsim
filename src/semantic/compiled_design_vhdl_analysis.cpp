@@ -1412,6 +1412,10 @@ public:
                       "(IEEE 1076-2019 14.4.1)",
                 at.source);
         };
+        // The formals of the subprogram whose interface list is checked: a
+        // formal may name an earlier one of its list (6.5.6.1), whose value
+        // is the call's.
+        std::unordered_set<std::uint32_t> own_formals;
         // `read`: the node's value is used (false for the prefix of an
         // attribute of reads_no_value, and the prefixes within it).
         const auto visit = [&](const auto& self, const ExpressionId id, const bool read,
@@ -1448,7 +1452,8 @@ public:
             // The object a name, an indexed name kept as a call of the
             // object's name, or a selected name denotes (8.1, 8.3, 8.4).
             if ((e.kind == Kind::name || (e.kind == Kind::call && e.marker == Marker::none))
-                && e.referenced_name && e.referenced_name->selected && read) {
+                && e.referenced_name && e.referenced_name->selected && read
+                && !own_formals.contains(e.referenced_name->selected->value())) {
                 const auto object = read_object(*e.referenced_name->selected);
                 if (object == ElaborationRead::signal
                     || (object == ElaborationRead::shared_variable
@@ -1499,7 +1504,8 @@ public:
         };
         // Whether `declaration` is elaborated with the design hierarchy: in
         // the declarative part of a unit, block, generate or process, not
-        // in a subprogram's (its formals' region included) nor in a
+        // in a subprogram's (its formals' region included: they are checked
+        // with the subprogram's declaration) nor in a
         // protected type body's (5.6.3) nor a component declaration's (a
         // template, 2019 14.4.2.9), and no generic-mapped copy (4.9: its
         // template is checked).
@@ -1557,6 +1563,25 @@ public:
                 case Form::attribute_specification:
                     if (declaration.attribute) {
                         check(declaration.attribute->value);
+                    }
+                    break;
+                case Form::function:
+                case Form::procedure:
+                    // Elaborating a subprogram declaration elaborates the
+                    // subtype indication of each formal (14.4.2.1); a
+                    // default expression is evaluated by a call (4.2.2.2).
+                    if (declaration.callable) {
+                        own_formals.clear();
+                        for (const auto formal : declaration.callable->formals) {
+                            own_formals.insert(formal.value());
+                        }
+                        for (const auto formal : declaration.callable->formals) {
+                            const auto view = design_.find_declaration(formal);
+                            if (view && view->vhdl != nullptr && view->vhdl->subtype) {
+                                check_indication(*view->vhdl->subtype);
+                            }
+                        }
+                        own_formals.clear();
                     }
                     break;
                 default:

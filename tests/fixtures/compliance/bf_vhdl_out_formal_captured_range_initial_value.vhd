@@ -11,7 +11,6 @@ end entity;
 
 architecture sim of bf_vhdl_out_formal_captured_range_initial_value is
   type iv is array (natural range <>) of integer;
-  signal top_bound : integer := 9;
 
   function named(a, b : integer) return integer is
     subtype loc is integer range a to b;
@@ -59,7 +58,10 @@ begin
     wait;
   end process;
 
-  signal_bound : process
+  -- A process variable read when the process's declarations are
+  -- elaborated (a signal there would be FSIM-VHDL-ELAB-001, 14.4.1).
+  variable_bound : process
+    variable top_bound : integer := 9;
     variable o : integer := 0;
     procedure q(n : integer; f : out integer range top_bound downto 1) is
     begin
@@ -67,7 +69,7 @@ begin
     end procedure;
   begin
     q(0, o);
-    assert o = 9 report "signal-bound out formal = " & integer'image(o) severity failure;
+    assert o = 9 report "variable-bound out formal = " & integer'image(o) severity failure;
     wait;
   end process;
 end architecture;
