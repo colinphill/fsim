@@ -34005,47 +34005,12 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         }
     }
 
-    // Check each input value after all formals have registers, so inline
-    // bounds can read earlier formals. Reload by stable frame index after
-    // lowering a bound expression, which may append another callable frame.
     const auto entry_formal_count
         = hir_callable_frames_[callable_index].formals.size();
-    for (std::size_t index = 0U; index < entry_formal_count; ++index) {
-        const auto direction
-            = hir_callable_frames_[callable_index].directions[index];
-        if (direction != frontend::PortDirection::Input
-            && direction != frontend::PortDirection::Inout) {
-            continue;
-        }
-        const auto formal
-            = hir_callable_frames_[callable_index].formals[index];
-        const auto check_formal = [&](const semantic::DeclarationId formal_id) {
-            const auto record
-                = specialized_hir_unit_->find_declaration(formal_id);
-            return !record || record->vhdl == nullptr
-                || hir_callable_frames_[callable_index].signal_formals
-                    .contains(formal_id.value())
-                || hir_callable_frames_[callable_index].vhdl_shaped_formals
-                    .contains(formal_id.value())
-                || emit_hir_callable_scalar_range_check(
-                    formal_id,
-                    hir_callable_frames_[callable_index].scope,
-                    hir_callable_frames_[callable_index].arguments[index]);
-        };
-        const auto has_profile
-            = hir_callable_frames_[callable_index].profile_formals.size()
-            == entry_formal_count;
-        const auto profile = has_profile
-            ? hir_callable_frames_[callable_index].profile_formals[index]
-            : formal;
-        // The declaration spec owns the formal subtype constraint. The body
-        // formal is only a conformant alias and must not evaluate the same
-        // dynamic range expression a second time.
-        if (!check_formal(profile)) {
-            restore_context();
-            return false;
-        }
-    }
+    // The registers of the activation from here on: a recursive call saves
+    // and restores them (invocation_registers), the captured formal ranges
+    // below included (R60-2).
+    const auto packed_begin = next_register_;
     // A formal whose range names an earlier formal (IEEE 1076-2019
     // 6.5.6.1; VHDL-2008 forbids it, FSIM-VHDL-NAME-012) has the range each
     // call's formals give: its bounds are evaluated on entry, in the order
@@ -34176,6 +34141,46 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         }
         if (output) {
             process_.operations.emplace_back(CopyRegister { destination, *left });
+        }
+    }
+    // Check each input value after all formals have registers and the
+    // formals' ranges are captured, so inline bounds can read earlier
+    // formals and are evaluated once per call (R60-3b). Reload by stable frame index after
+    // lowering a bound expression, which may append another callable frame.
+    for (std::size_t index = 0U; index < entry_formal_count; ++index) {
+        const auto direction
+            = hir_callable_frames_[callable_index].directions[index];
+        if (direction != frontend::PortDirection::Input
+            && direction != frontend::PortDirection::Inout) {
+            continue;
+        }
+        const auto formal
+            = hir_callable_frames_[callable_index].formals[index];
+        const auto check_formal = [&](const semantic::DeclarationId formal_id) {
+            const auto record
+                = specialized_hir_unit_->find_declaration(formal_id);
+            return !record || record->vhdl == nullptr
+                || hir_callable_frames_[callable_index].signal_formals
+                    .contains(formal_id.value())
+                || hir_callable_frames_[callable_index].vhdl_shaped_formals
+                    .contains(formal_id.value())
+                || emit_hir_callable_scalar_range_check(
+                    formal_id,
+                    hir_callable_frames_[callable_index].scope,
+                    hir_callable_frames_[callable_index].arguments[index]);
+        };
+        const auto has_profile
+            = hir_callable_frames_[callable_index].profile_formals.size()
+            == entry_formal_count;
+        const auto profile = has_profile
+            ? hir_callable_frames_[callable_index].profile_formals[index]
+            : formal;
+        // The declaration spec owns the formal subtype constraint. The body
+        // formal is only a conformant alias and must not evaluate the same
+        // dynamic range expression a second time.
+        if (!check_formal(profile)) {
+            restore_context();
+            return false;
         }
     }
     // An out LINE formal is passed by copy (a scalar, 4.2.2.1) and starts
@@ -34472,7 +34477,6 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             variables.push_back(child);
         }
     }
-    const auto packed_begin = next_register_;
     const auto string_begin = next_string_register_;
     const auto container_begin = next_container_register_;
     // A method's local declarations may read the object's private
