@@ -34145,6 +34145,43 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         }
         process_.operations.emplace_back(CopyRegister { destination, *left });
     }
+    // An out LINE formal is passed by copy (a scalar, 4.2.2.1) and starts
+    // at LINE's leftmost value, null (6.4.2.3, 14.6 b) 5)): the call copied
+    // in the actual's (R57-P5).
+    for (std::size_t index = 0U; index < entry_formal_count; ++index) {
+        const auto& frame = hir_callable_frames_[callable_index];
+        if (index >= frame.argument_is_string.size()
+            || index >= frame.string_arguments.size()
+            || !frame.argument_is_string[index]) {
+            continue;
+        }
+        // The declared mode: the frame holds a LINE formal's string as
+        // copied in whatever its mode.
+        const auto declared = specialized_hir_unit_->find_declaration(
+            frame.profile_formals.size() == entry_formal_count
+                ? frame.profile_formals[index]
+                : frame.formals[index]);
+        if (!declared || declared->vhdl == nullptr
+            || declared->vhdl->direction != semantic::vhdl::Direction::output
+            || declared->vhdl->object_class == semantic::vhdl::ObjectClass::signal) {
+            continue;
+        }
+        const auto line = hir_vhdl_line_bounds_.find(frame.string_arguments[index]);
+        if (line == hir_vhdl_line_bounds_.end()) {
+            continue;
+        }
+        const auto bounds = line->second;
+        process_.operations.emplace_back(
+            LoadStringConstant { frame.string_arguments[index], { } });
+        process_.operations.emplace_back(CopyRegister { bounds.left,
+            load_integer(1, 32U, frontend::ValueDomain::Integer) });
+        process_.operations.emplace_back(CopyRegister { bounds.descending,
+            load_integer(0, 1U, frontend::ValueDomain::Bit2) });
+        if (bounds.handle) {
+            process_.operations.emplace_back(CopyRegister { *bounds.handle,
+                load_constant(unsigned_value(0U, 32U), frontend::ValueDomain::Bit2) });
+        }
+    }
     initial_frame = &hir_callable_frames_[callable_index];
 
     // A foreign subprogram's declarative part and body are neither
