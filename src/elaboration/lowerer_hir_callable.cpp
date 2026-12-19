@@ -34207,6 +34207,31 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         const bool vhdl_subtype = record->vhdl != nullptr
             && record->vhdl->form
                 == semantic::vhdl::DeclarationForm::subtype;
+        // A record or array type whose element subtype has a scalar range
+        // known only when the declaration is elaborated (14.4.2): its
+        // range is captured in order (R57-P4).
+        if (record->vhdl != nullptr
+            && record->vhdl->form == semantic::vhdl::DeclarationForm::type
+            && record->vhdl->declared_type) {
+            const auto type = specialized_hir_unit_->find_type(*record->vhdl->declared_type);
+            const auto dynamic = [](const semantic::vhdl::SubtypeIndication& subtype) {
+                return std::ranges::any_of(subtype.constraints,
+                    [](const semantic::vhdl::RangeConstraint& range) {
+                        return (range.kind == semantic::vhdl::RangeKind::integer
+                                   || range.kind == semantic::vhdl::RangeKind::discrete)
+                            && !(range.left && range.right);
+                    });
+            };
+            if (type && type->vhdl != nullptr
+                && ((type->vhdl->element_subtype && dynamic(*type->vhdl->element_subtype))
+                    || std::ranges::any_of(type->vhdl->record_elements,
+                        [&](const semantic::vhdl::RecordElement& field) {
+                            return dynamic(field.subtype);
+                        }))) {
+                variables.push_back(child);
+                continue;
+            }
+        }
         // A nested procedure's out variable formals' subtypes are
         // elaborated with its declaration, in order (IEEE 1076-2008 14.4.2):
         // a range known only then gives the formal's implicit initial value

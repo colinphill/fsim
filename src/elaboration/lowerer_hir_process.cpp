@@ -2382,8 +2382,13 @@ bool Lowerer::initialize_hir_declarations(
     // indication of a variable or constant declaration (`variable v :
     // integer range 0 to hi`, IEEE 1076-2008 6.3, 6.4.2.4): bounds known
     // only when the declaration is elaborated are evaluated then.
+    // `element`: a subtype indication of an element of the record or array
+    // type `declaration` declares (its range is elaborated with the type
+    // declaration, IEEE 1076-2008 14.4.2; R57-P4); none for the
+    // declaration's own subtype.
     const auto capture_scalar_subtype_range = [&](
-        const semantic::CompiledDeclarationView& declaration) {
+        const semantic::CompiledDeclarationView& declaration,
+        const semantic::vhdl::SubtypeIndication* const element = nullptr) {
         using Form = semantic::vhdl::DeclarationForm;
         // An out variable formal of a nested procedure: its subtype is
         // elaborated with the procedure's declaration (IEEE 1076-2008
@@ -2393,12 +2398,14 @@ bool Lowerer::initialize_hir_declarations(
             && declaration.vhdl->direction == semantic::vhdl::Direction::output
             && declaration.vhdl->object_class != semantic::vhdl::ObjectClass::signal;
         if (declaration.vhdl == nullptr
-            || (declaration.vhdl->form != Form::subtype
-                && declaration.vhdl->form != Form::variable
-                && declaration.vhdl->form != Form::constant && !out_formal)
-            || !declaration.vhdl->subtype) {
+            || (element == nullptr
+                && ((declaration.vhdl->form != Form::subtype
+                        && declaration.vhdl->form != Form::variable
+                        && declaration.vhdl->form != Form::constant && !out_formal)
+                    || !declaration.vhdl->subtype))) {
             return true;
         }
+        const auto& indicated = element != nullptr ? *element : *declaration.vhdl->subtype;
         // A loop parameter's range is the loop's (10.10), evaluated by
         // the loop.
         if (declaration.vhdl->form == Form::constant) {
@@ -2412,13 +2419,13 @@ bool Lowerer::initialize_hir_declarations(
             }
         }
         const auto scalar_range = std::ranges::find_if(
-            declaration.vhdl->subtype->constraints,
+            indicated.constraints,
             [](const semantic::vhdl::RangeConstraint& range) {
                 return range.kind == semantic::vhdl::RangeKind::integer
                     || range.kind == semantic::vhdl::RangeKind::discrete;
             });
         if (scalar_range
-                == declaration.vhdl->subtype->constraints.end()
+                == indicated.constraints.end()
             || (scalar_range->left && scalar_range->right)) {
             return true;
         }
@@ -2428,11 +2435,11 @@ bool Lowerer::initialize_hir_declarations(
         const auto saved_process_scope = hir_process_scope_;
         hir_process_scope_ = typed_range_scope;
         const auto effective_subtype = hir_effective_vhdl_subtype(
-            *declaration.vhdl->subtype);
+            indicated);
         hir_process_scope_ = saved_process_scope;
 
         const bool real_subtype
-            = hir_vhdl_subtype_is_real(*declaration.vhdl->subtype)
+            = hir_vhdl_subtype_is_real(indicated)
             || (effective_subtype
                 && hir_vhdl_subtype_is_real(*effective_subtype));
         const bool integer_subtype = effective_subtype
@@ -2938,12 +2945,96 @@ bool Lowerer::initialize_hir_declarations(
         if (!capture_scalar_subtype_range(*declaration)) {
             return init_failed(__LINE__);
         }
+        // Whether `indicated`, written in `owner`'s declaration, has a range
+        // that a declaration-time capture serves: an INTEGER or REAL range
+        // (the ranges an implicit default reads) with a bound known only at
+        // run time that names none of `formals` (a range naming another
+        // formal of the same procedure is the call's, IEEE 1076-2019 6.5.2;
+        // R58-1, R58-2). Any other range is left as it was.
+        const auto captures_at_declaration = [&](
+            const semantic::vhdl::SubtypeIndication& indicated,
+            const std::set<std::uint32_t>& formals) {
+            const auto range = std::ranges::find_if(indicated.constraints,
+                [](const semantic::vhdl::RangeConstraint& candidate) {
+                    return candidate.kind == semantic::vhdl::RangeKind::integer
+                        || candidate.kind == semantic::vhdl::RangeKind::discrete;
+                });
+            if (range == indicated.constraints.end() || (range->left && range->right)) {
+                return false;
+            }
+            const auto effective = hir_effective_vhdl_subtype(indicated);
+            if (!effective
+                || (effective->domain != semantic::vhdl::ValueDomain::integer
+                    && !hir_vhdl_subtype_is_real(*effective))) {
+                return false;
+            }
+            std::vector<semantic::ExpressionId> pending;
+            for (const auto bound : { range->left_expression, range->right_expression }) {
+                if (bound) {
+                    pending.push_back(*bound);
+                }
+            }
+            std::set<std::uint32_t> seen;
+            while (!pending.empty()) {
+                const auto id = pending.back();
+                pending.pop_back();
+                if (!seen.insert(id.value()).second) {
+                    continue;
+                }
+                const auto node = specialized_hir_unit_->find_expression(id);
+                if (!node || node->vhdl == nullptr) {
+                    return false;
+                }
+                const auto& expression = *node->vhdl;
+                for (const auto named : { expression.referenced_name
+                             && expression.referenced_name->selected
+                         ? std::optional { *expression.referenced_name->selected }
+                         : std::nullopt,
+                         expression.resolved_declaration }) {
+                    if (named && formals.contains(named->value())) {
+                        return false;
+                    }
+                }
+                pending.insert(pending.end(), expression.operands.begin(),
+                    expression.operands.end());
+            }
+            return true;
+        };
+        // A record or array type declared here: its element subtypes'
+        // ranges are elaborated with it (14.4.2, R57-P4).
+        if (declaration->vhdl != nullptr
+            && declaration->vhdl->form == semantic::vhdl::DeclarationForm::type
+            && declaration->vhdl->declared_type) {
+            if (const auto type = specialized_hir_unit_->find_type(
+                    *declaration->vhdl->declared_type);
+                type && type->vhdl != nullptr) {
+                if (type->vhdl->element_subtype
+                    && captures_at_declaration(*type->vhdl->element_subtype, { })
+                    && !capture_scalar_subtype_range(*declaration,
+                        &*type->vhdl->element_subtype)) {
+                    return init_failed(__LINE__);
+                }
+                for (const auto& field : type->vhdl->record_elements) {
+                    if (captures_at_declaration(field.subtype, { })
+                        && !capture_scalar_subtype_range(*declaration, &field.subtype)) {
+                        return init_failed(__LINE__);
+                    }
+                }
+            }
+        }
         if (declaration->vhdl != nullptr
             && declaration->vhdl->form == semantic::vhdl::DeclarationForm::procedure) {
+            std::set<std::uint32_t> formals;
+            for (const auto child : declaration->vhdl->children) {
+                formals.insert(child.value());
+            }
             for (const auto child : declaration->vhdl->children) {
                 const auto formal = specialized_hir_unit_->find_declaration(child);
                 if (formal && formal->vhdl != nullptr
                     && formal->vhdl->direction == semantic::vhdl::Direction::output
+                    && formal->vhdl->object_class != semantic::vhdl::ObjectClass::signal
+                    && formal->vhdl->subtype
+                    && captures_at_declaration(*formal->vhdl->subtype, formals)
                     && !capture_scalar_subtype_range(*formal)) {
                     return init_failed(__LINE__);
                 }
@@ -4521,6 +4612,156 @@ void Lowerer::load_hir_formal_default(const semantic::DeclarationId formal,
     process_.operations.emplace_back(LoadConstant { destination, initial.value });
 }
 
+std::optional<RegisterId> Lowerer::hir_vhdl_captured_composite_default(
+    const semantic::vhdl::SubtypeIndication& declared, const std::size_t width,
+    const frontend::ValueDomain domain,
+    const std::optional<PackedLogic4>& static_default, const std::size_t depth)
+{
+    if (width == 0U || depth > 64U || hir_vhdl_captured_scalar_ranges_.size() == 0U
+        || specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto effective = hir_effective_vhdl_subtype(declared);
+    const auto& subtype = effective ? *effective : declared;
+    const auto* definition = semantic::vhdl_base_type_definition(
+        *specialized_hir_unit_, subtype.type_mark.target);
+    const bool record = definition != nullptr
+        && definition->form == semantic::vhdl::TypeForm::record;
+    const bool array = definition != nullptr
+        && definition->form == semantic::vhdl::TypeForm::array
+        && definition->element_subtype;
+    if (!record && !array) {
+        // A scalar subelement: its captured left bound, if its range was
+        // captured (an INTEGER or REAL range, as for a scalar object).
+        if (depth == 0U) {
+            return std::nullopt;
+        }
+        const bool real = width == 64U && hir_vhdl_subtype_is_real(subtype);
+        if (!real && subtype.domain != semantic::vhdl::ValueDomain::integer) {
+            return std::nullopt;
+        }
+        for (const auto& constraint : subtype.constraints) {
+            if ((constraint.kind != semantic::vhdl::RangeKind::integer
+                    && constraint.kind != semantic::vhdl::RangeKind::discrete)
+                || !constraint.source.valid()) {
+                continue;
+            }
+            const auto* captured = hir_vhdl_captured_scalar_range(constraint.source);
+            if (captured == nullptr || captured->real != real) {
+                continue;
+            }
+            auto left = captured->left;
+            if (register_width(left) != width) {
+                left = resize_register(left, width, true);
+            }
+            return left;
+        }
+        return std::nullopt;
+    }
+    // The parts with a captured left bound, at their offsets (leftmost
+    // element in the high bits, as hir_vhdl_default_value lays them out).
+    std::vector<std::pair<std::size_t, RegisterId>> parts;
+    // A subelement whose own default does not fold starts at zero here
+    // unless its range was captured.
+    PackedLogic4 base = static_default ? *static_default : PackedLogic4 { width, Logic4::zero };
+    if (record) {
+        auto offset = width;
+        for (const auto& element : definition->record_elements) {
+            auto element_subtype = semantic::vhdl::constrained_element_subtype(
+                subtype, element);
+            const auto declared_element = element_subtype;
+            if (auto resolved = hir_effective_vhdl_subtype(element_subtype)) {
+                element_subtype = std::move(*resolved);
+            }
+            const auto element_width = vhdl_subtype_width(element_subtype);
+            if (!element_width || *element_width > offset) {
+                return std::nullopt;
+            }
+            offset -= *element_width;
+            if (*element_width == 0U) {
+                continue;
+            }
+            if (!static_default) {
+                if (const auto own = support::with_stack([&] {
+                        return hir_vhdl_default_value(
+                            declared_element, *element_width, depth + 1U, true); });
+                    own && own->width() >= *element_width) {
+                    base.insert_bits(own->width() == *element_width
+                            ? *own
+                            : own->extract_bits(0U, *element_width),
+                        offset);
+                }
+            }
+            const std::optional<PackedLogic4> part_default
+                = base.extract_bits(offset, *element_width);
+            if (const auto part = support::with_stack([&] {
+                    return hir_vhdl_captured_composite_default(declared_element,
+                        *element_width, domain, part_default, depth + 1U); })) {
+                parts.emplace_back(offset, *part);
+            }
+        }
+    } else {
+        auto element_subtype = semantic::vhdl::constrained_element_subtype(
+            subtype, "", *definition->element_subtype);
+        if (auto resolved = hir_effective_vhdl_subtype(element_subtype)) {
+            element_subtype = std::move(*resolved);
+        }
+        const auto element_width = vhdl_subtype_width(element_subtype);
+        if (!element_width || *element_width == 0U || width % *element_width != 0U) {
+            return std::nullopt;
+        }
+        const std::optional<PackedLogic4> element_default = static_default
+            ? std::optional { static_default->extract_bits(0U, *element_width) }
+            : hir_vhdl_default_value(element_subtype, *element_width, depth + 1U, true);
+        const auto element = support::with_stack([&] {
+            return hir_vhdl_captured_composite_default(element_subtype, *element_width,
+                domain, element_default, depth + 1U); });
+        if (!element) {
+            return std::nullopt;
+        }
+        // Every element starts at the same value: doubling runs.
+        auto run = *element;
+        auto run_width = *element_width;
+        std::optional<RegisterId> whole;
+        std::size_t whole_width { };
+        for (auto remaining = width / *element_width;;) {
+            if ((remaining & 1U) != 0U) {
+                if (!whole) {
+                    whole = run;
+                    whole_width = run_width;
+                } else {
+                    const auto joined = allocate_register(whole_width + run_width,
+                        register_domain(*whole));
+                    process_.operations.emplace_back(Concatenate { joined,
+                        { *whole, run }, static_cast<std::uint32_t>(whole_width + run_width) });
+                    whole = joined;
+                    whole_width += run_width;
+                }
+            }
+            remaining >>= 1U;
+            if (remaining == 0U) {
+                break;
+            }
+            const auto doubled = allocate_register(run_width * 2U, register_domain(run));
+            process_.operations.emplace_back(Concatenate { doubled, { run, run },
+                static_cast<std::uint32_t>(run_width * 2U) });
+            run = doubled;
+            run_width *= 2U;
+        }
+        parts.emplace_back(0U, *whole);
+    }
+    if (parts.empty()) {
+        return std::nullopt;
+    }
+    const auto result = allocate_register(width, domain);
+    process_.operations.emplace_back(LoadConstant { result, base });
+    for (const auto& [offset, part] : parts) {
+        process_.operations.emplace_back(Insert { result, result, part,
+            static_cast<std::uint32_t>(offset) });
+    }
+    return result;
+}
+
 Lowerer::HirVhdlImplicitDefault Lowerer::hir_vhdl_implicit_default(
     const semantic::CompiledDeclarationView& declaration,
     const HirRuntimeBinding& binding,
@@ -4709,6 +4950,14 @@ Lowerer::HirVhdlImplicitDefault Lowerer::hir_vhdl_implicit_default(
         result.value = integer_value(*vhdl_enumeration_default, binding.width);
     } else {
         result.value = default_hir_value(binding.width, binding.domain, binding.integer_range);
+    }
+    // A composite with a subelement whose range was captured at run time
+    // (an element of `subtype r is integer range lo to hi`, R57-P4).
+    if (!result.captured && declaration.vhdl != nullptr && declaration.vhdl->subtype
+        && !initializer && !vhdl_file && binding.width != 0U) {
+        result.captured = hir_vhdl_captured_composite_default(
+            *declaration.vhdl->subtype, binding.width, binding.domain,
+            vhdl_composite_default);
     }
     if (literals != nullptr) {
         *literals = std::move(enumeration_literals);

@@ -7448,6 +7448,16 @@ private:
         const semantic::CompiledDeclarationView& declaration,
         const HirRuntimeBinding& binding,
         std::vector<std::string>* literals = nullptr);
+    // The default of a composite `subtype` (`width` bits, `domain`) some of
+    // whose scalar subelements have an INTEGER or REAL range captured at
+    // run time: `static_default` (or, without one, each element's own
+    // static default) with each such subelement at its captured left bound
+    // (6.4.2.3, R57-P4); nullopt when no subelement has one.
+    [[nodiscard]] std::optional<RegisterId> hir_vhdl_captured_composite_default(
+        const semantic::vhdl::SubtypeIndication& subtype, std::size_t width,
+        frontend::ValueDomain domain,
+        const std::optional<PackedLogic4>& static_default,
+        std::size_t depth = 0U);
     // The default value of a VHDL record, array or REAL subtype (IEEE
     // 1076-2008 6.4.2.3); other scalars return nullopt unless `scalar`.
     [[nodiscard]] std::optional<PackedLogic4> hir_vhdl_default_value(
