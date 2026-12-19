@@ -10161,6 +10161,111 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# Nested procedures that read and write their enclosing procedure's
+# variables by up-level reference (IEEE 1076-2019 4.2.1, 12.1), one with an
+# out formal whose actual is such a variable (4.2.2.2: the formal's value is
+# copied back last). The kernel passes the up-level variables as copies of
+# the invocation (copy_windows), so with every caller compiled from the start
+# each nested call runs directly from generated code, none through the
+# helper or the bytecode (the values are nvc 1.23.1's).
+add_test(
+  NAME fsim.application.inline-ops-program-calls-windows
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_windows
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0\;FSIM_PROFILE_KERNEL=1"
+    -DFSIM_REQUIRE_DIRECT_PROGRAM_CALLS=1
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# A function reading an INTEGER field of an array of records whose other
+# fields hold 'U' (IEEE 1076-2019 4.2.1, 6.4.2.2): its two-state code reads
+# the array with its X planes, so with every caller compiled from the start
+# each call runs directly from generated code, none through the helper or
+# the bytecode (the values are nvc 1.23.1's).
+add_test(
+  NAME fsim.application.inline-ops-program-calls-unknown-fields
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_unknown_fields
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0\;FSIM_PROFILE_KERNEL=1"
+    -DFSIM_REQUIRE_DIRECT_PROGRAM_CALLS=1
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# Two-state functions that branch on 'U', 'X', 'Z', 0 and 1 fields of an
+# array of records (IEEE 1076-2019 9.2.3, 16.7): a run reading an unknown
+# field hands the read to the full code, so every call returns the value
+# the field gives, on every lane (the values are nvc 1.23.1's).
+add_test(
+  NAME fsim.application.inline-ops-program-calls-unknown-values
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_unknown_values
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# Functions applying each kind of operation (equality, relation, addition,
+# conversion, reduction, shift, index, logical, slice, record copy,
+# matching equality) to STD_LOGIC_VECTOR fields holding 'U', 'X', 'Z' and
+# 0/1 of an array of records (IEEE 1076-2019 9.2, 16.7, 16.8): two-state
+# code reading an unknown hands over, so every lane gives nvc 1.23.1's
+# values.
+add_test(
+  NAME fsim.application.inline-ops-program-calls-unknown-ops
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_unknown_ops
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# ?= of wide STD_LOGIC_VECTOR array elements with a 'U' operand in two-state
+# code (IEEE 1076-2019 9.2.3): the result's 'U' survives the hand-over to the
+# full code, as nvc 1.23.1 prints it (audit 12-19 of the registers_known
+# relaxation: X before the fix).
+add_test(
+  NAME fsim.application.inline-ops-program-calls-match-unknown
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_match_unknown
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# Procedures nested in a package procedure that reach its variables only as
+# operands of STD.ENV operations (IEEE 1076-2019 16.5: DIR_DELETEDIR's
+# status, TO_STRING of a TIME_RECORD, TIME_TO_SECONDS, SECONDS_TO_TIME):
+# each call reads and writes them as nvc 1.23.1 does (audit 12-19: copying
+# only the windows the operations' register lists name lost these).
+add_test(
+  NAME fsim.application.inline-ops-program-calls-windows-env
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=program_calls_windows_env
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2019
+    "-DFSIM_KERNEL_ENV=FSIM_STATIC_KERNEL_LAZY_RUNS=0"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 # Whole-array reductions and equality of fixed-size arrays beyond the dense
 # storage budget (sparse: stored elements, the background's run counts, the
 # dense bit-plane image; IEEE 1800-2023 7.4, 7.12.3, 7.12.4, 11.4.5) in
@@ -10577,6 +10682,12 @@ set_tests_properties(
   fsim.application.inline-ops-module-function-specializations
   fsim.application.inline-ops-program-calls-hot
   fsim.application.inline-ops-program-calls-marks
+  fsim.application.inline-ops-program-calls-windows
+  fsim.application.inline-ops-program-calls-unknown-fields
+  fsim.application.inline-ops-program-calls-unknown-values
+  fsim.application.inline-ops-program-calls-unknown-ops
+  fsim.application.inline-ops-program-calls-match-unknown
+  fsim.application.inline-ops-program-calls-windows-env
   fsim.application.inline-ops-sparse-containers
   fsim.application.inline-ops-class-properties
   fsim.application.inline-ops-nested-reduction

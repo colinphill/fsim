@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+calls remove status_no_directory
+calls stamp 1971-02-05T00:00:00.000
+calls seconds 10
+calls time 2500000000000000 fs
+calls other 2
+calls remove status_no_directory
+calls stamp 1971-02-05T00:00:00.00
+calls seconds 9
+calls time 2500000000000000 fs
+calls other 2

@@ -5046,8 +5046,8 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
     // The program member run_activation_body would activate.
     const auto callee_index = invocation_callee(member_index, pc, operation);
     const auto& caller = members_[member_index];
-    // A site runs lean when its program member runs no driving, contextual
-    // or windowed activation and takes no container slots, and every copy is
+    // A site runs lean when its program member runs no driving or contextual
+    // activation and takes no container slots, and every copy is
     // a narrow packed register pair of one width and kind (direct_word), a
     // container both members hold natively or a string register (copied by
     // value); the rest of run_activation_body is then the activation's
@@ -5060,9 +5060,9 @@ Interpreter::Impl::StaticKernel::lean_invocation(const std::uint32_t member_inde
         : operation.callee < subprogram_drives_.size()
                 && subprogram_drives_[operation.callee] != 0U
             ? "driving"
-        : !impl_.subprograms[operation.callee]
-                || !impl_.subprograms[operation.callee]->windows.empty()
-            ? "windows"
+        // A windowed program's windows are copies of the invocation
+        // (copy_windows), planned below as every other copy.
+        : !impl_.subprograms[operation.callee] ? "no_program"
         : nullptr;
     bool lean = refused == nullptr;
     if (lean) {
@@ -5325,13 +5325,6 @@ void Interpreter::Impl::StaticKernel::plan_program_site(const std::uint32_t call
     const auto& lean = lean_invocation(caller_index, inst.x, operation);
     if (!lean.lean || lean.callee >= members_.size()) {
         site.state = 2U;
-        if (profile_ && lean.refused != nullptr && std::string_view { lean.refused } == "windows") {
-            const auto callee = invocation_callee(caller_index, inst.x, operation);
-            const auto text = std::string { "windows callee=" }
-                + (callee < profile_names_.size() ? profile_names_[callee] : std::string { "?" });
-            refuse(text.c_str());
-            return;
-        }
         refuse(lean.refused != nullptr ? lean.refused : "not_lean");
         return;
     }
@@ -5943,6 +5936,15 @@ bool Interpreter::Impl::StaticKernel::invoke_lean(CompiledBody& body,
             ++profile_counts_["invoke_general container_format"];
         }
         return false;
+    }
+    // A windowed program's activation (window_activations counts them on
+    // every kernel path: here, the general path and generated code's
+    // direct calls).
+    if (profile_ && resume == nullptr && callee.subprogram != no_slot
+        && callee.subprogram < impl_.subprograms.size()
+        && impl_.subprograms[callee.subprogram]
+        && !impl_.subprograms[callee.subprogram]->windows.empty()) {
+        ++profile_window_activations_;
     }
     // The out-copies whose headers swapped in (containers_back).
     std::array<std::uint8_t, 16> swapped_back { };

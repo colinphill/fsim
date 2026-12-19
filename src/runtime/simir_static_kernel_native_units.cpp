@@ -312,10 +312,60 @@ bool Interpreter::Impl::StaticKernel::registers_known(
             *unknown = 0U;
         }
     }
-    for (std::size_t reg = registers; reg < body.registers.size(); ++reg) {
-        known = known && body.registers[reg].b == 0U;
+    if (!known) {
+        // (The loop above clears every dead register's planes, so it runs
+        // to the end; the rest only reads.)
+        return false;
     }
-    return known;
+    // The words past them: the narrow registers' shadow words, then each
+    // wide register's chunks (and, with wide_unknown_flag, its mask
+    // chunks). Two-state code reads a wide register with its X plane and
+    // 'U' mask ('U' is X in the word) and hands any instruction whose
+    // narrow result would hold X or 'U' to the full code (the code
+    // generator's store_register guard), so the value chunks' X planes and
+    // the 'U' masks may hold unknowns: a formal array of records with 'U'
+    // in a field the program never reads keeps its two-state code. Two-state
+    // code tracks no weak values, so every weak mask word must be zero, as
+    // every other word's X plane.
+    std::size_t next = registers;
+    const auto check_to = [&](const std::size_t end) {
+        for (; next < end; ++next) {
+            if (body.registers[next].b != 0U) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // (compile_body gives the wide registers their storage in register
+    // order, so the bases ascend.)
+    for (std::uint32_t reg = 0U; reg < body.wide_base.size(); ++reg) {
+        const auto entry = body.wide_base[reg];
+        if (entry == 0U) {
+            continue;
+        }
+        const std::size_t base = entry & ~wide_unknown_flag;
+        const bool masks = (entry & wide_unknown_flag) != 0U;
+        const std::size_t chunks = reg < body.register_widths.size()
+            ? wide_chunks(body.register_widths[reg]) : 0U;
+        if (chunks == 0U || base < next
+            || base + (masks ? 2U : 1U) * chunks > body.registers.size()) {
+            // (Not the layout compile_body builds: every word is checked.)
+            next = registers;
+            return check_to(body.registers.size());
+        }
+        if (!check_to(base)) {
+            return false;
+        }
+        next = base + chunks;
+        if (masks) {
+            // The mask chunks' a words are 'U' masks, their b words weak
+            // masks.
+            if (!check_to(next + chunks)) {
+                return false;
+            }
+        }
+    }
+    return check_to(body.registers.size());
 }
 
 namespace {

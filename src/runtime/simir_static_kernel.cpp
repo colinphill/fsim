@@ -3283,7 +3283,24 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << profile_contextual_generic_
               << " container_slot_activations="
               << profile_container_slot_activations_
-              << " window_activations=" << profile_window_activations_ << '\n';
+              << " window_activations=" << [&] {
+                     // Windowed programs' activations on every kernel path:
+                     // the general and lean paths count as they run, generated
+                     // code's direct calls by site.
+                     auto count = profile_window_activations_;
+                     for (const auto& row : program_site_storage_) {
+                         for (const auto& site : row) {
+                             const auto callee = site.member < members_.size()
+                                 ? members_[site.member].subprogram : no_slot;
+                             if (callee != no_slot && callee < impl_.subprograms.size()
+                                 && impl_.subprograms[callee]
+                                 && !impl_.subprograms[callee]->windows.empty()) {
+                                 count += site.direct_calls;
+                             }
+                         }
+                     }
+                     return count;
+                 }() << '\n';
     std::cerr << "fsim-kernel: two_state_runs=" << profile_two_state_runs_
               << " full_registers_unknown=" << profile_full_registers_unknown_
               << " full_two_state_off=" << profile_full_two_state_off_
@@ -12607,6 +12624,17 @@ bool Interpreter::Impl::StaticKernel::activate()
             run_hosted_initializers();
         }
         initialize();
+        // Two-state members whose registers hold known values once the
+        // kernel is initialized may run their two-state code from their
+        // first run or call (a program call from generated code reads the
+        // flag: StaticKernelProgramSite::registers_known); every later
+        // write of an X or 'U' value clears it.
+        for (auto& member : members_) {
+            if (member.compiled && member.native.two_state && !member.registers_known
+                && !member.two_state_off) {
+                member.registers_known = registers_known(*member.compiled);
+            }
+        }
     } else {
         (void)scan_inputs();
     }

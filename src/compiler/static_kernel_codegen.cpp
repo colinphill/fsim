@@ -14743,9 +14743,12 @@ private:
                 }
             }
             if (!wide) {
-                store_register(inst.d, result);
+                // The 'U' mask before the store: two-state code hands an
+                // element part holding 'U' over to the full code with it
+                // (store_register), so the part stays 'U' there, not X.
                 last_unknown_ = unknown;
                 last_weak_ = four && weak_mode() ? weak : nullptr;
+                store_register(inst.d, result);
                 return;
             }
             builder_.CreateStore(result.a, dynamic_chunk_address(inst.d, constant(chunk), 0U));
@@ -19404,13 +19407,15 @@ private:
             }
             auto* indeterminate = builder_.CreateOr(uninitialized,
                 builder_.CreateICmpNE(meta, zero));
+            // The 'U' mask of the result (unknown_after), as for the narrow
+            // matching equality; set before the store, which in two-state
+            // code hands a 'U' result over to the full code with this mask
+            // (store_register), so it stays 'U' there, not X.
+            last_unknown_ = builder_.CreateZExt(
+                builder_.CreateAnd(uninitialized, builder_.CreateNot(mismatch)), i64_);
             store_register(inst.d,
                 select(mismatch, Pair { constant(0U), constant(0U) },
                     select(indeterminate, x_value(1U), Pair { constant(1U), constant(0U) })));
-            // The 'U' mask of the result (unknown_after), as for the narrow
-            // matching equality.
-            last_unknown_ = builder_.CreateZExt(
-                builder_.CreateAnd(uninitialized, builder_.CreateNot(mismatch)), i64_);
             return;
         }
         }
@@ -21594,11 +21599,12 @@ private:
             });
             auto* mismatch = seen[0];
             auto* indeterminate = builder_.CreateOr(seen[1], seen[2]);
+            // (The 'U' mask before the store, as emit_wide_binary's.)
+            last_unknown_ = builder_.CreateZExt(
+                builder_.CreateAnd(seen[1], builder_.CreateNot(mismatch)), i64_);
             store_register(inst.d,
                 select(mismatch, Pair { constant(0U), constant(0U) },
                     select(indeterminate, x_value(1U), Pair { constant(1U), constant(0U) })));
-            last_unknown_ = builder_.CreateZExt(
-                builder_.CreateAnd(seen[1], builder_.CreateNot(mismatch)), i64_);
             return;
         }
         }
