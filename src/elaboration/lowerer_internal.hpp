@@ -7428,6 +7428,26 @@ private:
         bool string { };
         std::optional<ContainerType> container;
     };
+    // The implicit initial value of a VHDL object declared without an
+    // initial value, or of an out variable formal (IEEE 1076-2008 6.4.2.3,
+    // 14.6 b) 5)): its subtype's leftmost value, each subelement's for a
+    // composite. `captured`: an INTEGER or REAL subtype's left bound its
+    // declaration's elaboration captured, read at run time; else `value`.
+    struct HirVhdlImplicitDefault {
+        std::optional<RegisterId> captured;
+        PackedLogic4 value;
+    };
+    // Loads the initial value of a callable formal its call passes no value
+    // in (`destination`, the frame register): a VHDL out variable formal's
+    // implicit initial value (14.6 b) 5)); the result variable's default
+    // otherwise. Read in the formal's own unit.
+    void load_hir_formal_default(semantic::DeclarationId formal,
+        const HirRuntimeBinding& binding, RegisterId destination);
+    // `literals`: the enumeration literals of the subtype's type, if any.
+    [[nodiscard]] HirVhdlImplicitDefault hir_vhdl_implicit_default(
+        const semantic::CompiledDeclarationView& declaration,
+        const HirRuntimeBinding& binding,
+        std::vector<std::string>* literals = nullptr);
     // The default value of a VHDL record, array or REAL subtype (IEEE
     // 1076-2008 6.4.2.3); other scalars return nullopt unless `scalar`.
     [[nodiscard]] std::optional<PackedLogic4> hir_vhdl_default_value(

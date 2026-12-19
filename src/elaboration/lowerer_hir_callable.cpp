@@ -26669,19 +26669,14 @@ Lowerer::lower_hir_function_call_value(
             process_.operations.emplace_back(LoadConstant {
                 frame.arguments[index], PackedLogic4(1U, Logic4::zero) });
         } else {
-            const auto formal = [&] {
-                const HirUnitSwap swap { *this, frame.callee_unit };
-                return hir_callable_formal_binding(
-                    formals[index], *scope, (*actuals)[index],
-                    hir_process_scope_);
-            }();
+            const HirUnitSwap swap { *this, frame.callee_unit };
+            const auto formal = hir_callable_formal_binding(
+                formals[index], *scope, (*actuals)[index],
+                hir_process_scope_);
             if (!formal) {
                 return std::nullopt;
             }
-            process_.operations.emplace_back(LoadConstant {
-                frame.arguments[index],
-                callable_default_value(formal->width, formal->domain),
-            });
+            load_hir_formal_default(formals[index], *formal, frame.arguments[index]);
         }
     }
     store_hir_vhdl_string_formal_bounds(*string_bounds);
@@ -29714,19 +29709,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
                     frame.arguments[index], *lowered_actuals[index] });
             }
         } else {
-            const auto formal = [&] {
-                const HirUnitSwap swap { *this, frame.callee_unit };
-                return hir_callable_formal_binding(
-                    formals[index], *scope, (*actuals)[index],
-                    hir_process_scope_);
-            }();
+            const HirUnitSwap swap { *this, frame.callee_unit };
+            const auto formal = hir_callable_formal_binding(
+                formals[index], *scope, (*actuals)[index],
+                hir_process_scope_);
             if (!formal) {
                 return std::nullopt;
             }
-            process_.operations.emplace_back(LoadConstant {
-                frame.arguments[index],
-                callable_default_value(formal->width, formal->domain),
-            });
+            load_hir_formal_default(formals[index], *formal, frame.arguments[index]);
         }
     }
     store_hir_vhdl_string_formal_bounds(*string_bounds);
@@ -31845,10 +31835,7 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
         if (!formal) {
             return procedure_rejected(__LINE__);
         }
-        process_.operations.emplace_back(LoadConstant {
-            frame.arguments[index],
-            callable_default_value(formal->width, formal->domain),
-        });
+        load_hir_formal_default(formals[index], *formal, frame.arguments[index]);
     }
     store_hir_vhdl_string_formal_bounds(*string_bounds);
     if (frame.vhdl_protected_receiver) {

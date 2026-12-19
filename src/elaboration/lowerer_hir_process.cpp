@@ -3992,12 +3992,14 @@ bool Lowerer::initialize_hir_declarations(
         std::optional<semantic::ExpressionId> initializer;
         std::optional<semantic::ExpressionId> file_open_kind;
         std::vector<std::string> enumeration_literals;
-        std::optional<std::int64_t> vhdl_enumeration_default;
         std::optional<semantic::vhdl::SubtypeIndication>
             vhdl_effective_subtype;
         std::optional<semantic::vhdl::SubtypeIndication>
             vhdl_initializer_subtype;
         bool vhdl_file { };
+        // (A SystemVerilog declaration's, or a VHDL one's without a subtype.)
+        HirVhdlImplicitDefault implicit_default { std::nullopt,
+            default_hir_value(binding->width, binding->domain, binding->integer_range) };
         if (declaration->systemverilog != nullptr) {
             const auto& input = *declaration->systemverilog;
             source = input.source;
@@ -4022,104 +4024,8 @@ bool Lowerer::initialize_hir_declarations(
                 if (input.initializer) {
                     vhdl_initializer_subtype = effective;
                 }
-                auto type_id = effective
-                        && effective->type_mark.target.valid()
-                    ? effective->type_mark.target
-                    : input.subtype->type_mark.target;
-                std::unordered_set<std::uint32_t> visited;
-                while (type_id.valid()
-                    && visited.insert(type_id.value()).second) {
-                    const auto type
-                        = specialized_hir_unit_->find_type(type_id);
-                    if (!type || type->vhdl == nullptr) {
-                        break;
-                    }
-                    // STD_ULOGIC values are Logic9, not enumeration
-                    // ordinals: their default ('U', or a subtype's left
-                    // bound) is the Logic9 default (IEEE 1076-2019 16.7).
-                    if (semantic::vhdl_native_logic9(
-                            *specialized_hir_unit_, type_id)) {
-                        break;
-                    }
-                    if (!type->vhdl->enumeration_literals.empty()) {
-                        enumeration_literals.reserve(
-                            type->vhdl->enumeration_literals.size());
-                        for (const auto& literal :
-                            type->vhdl->enumeration_literals) {
-                            enumeration_literals.push_back(
-                                literal.spelling);
-                        }
-                        vhdl_enumeration_default = 0;
-                        if (effective && !effective->constraints.empty()) {
-                            const auto& constraint
-                                = effective->constraints.front();
-                            // A character or identifier literal bound
-                            // (`range '0' to '1'`) names its position in
-                            // the enumeration type (IEEE 1076-2008 5.2.2).
-                            std::optional<std::int64_t> left;
-                            if (constraint.left_expression) {
-                                left = hir_resolver()
-                                           .vhdl_enumeration_literal_ordinal(
-                                               type_id,
-                                               *constraint.left_expression);
-                            }
-                            if (!left) {
-                                left = constraint.left;
-                            }
-                            if (!left && constraint.left_expression) {
-                                left = specialized_hir_unit_
-                                           ->evaluate_integral_expression(
-                                               *constraint.left_expression);
-                            }
-                            if (left) {
-                                vhdl_enumeration_default = *left;
-                            }
-                        }
-                        break;
-                    }
-                    const auto type_declaration
-                        = specialized_hir_unit_->find_declaration(
-                            type->vhdl->declaration);
-                    if (!type_declaration
-                        || type_declaration->vhdl == nullptr
-                        || !type_declaration->vhdl->subtype) {
-                        break;
-                    }
-                    // CHARACTER is an enumeration type whose literals are
-                    // the character literals, in code order (IEEE 1076-2008
-                    // 16.3): a subtype starts at its range's left bound.
-                    if (!type_declaration->vhdl->subtype->type_mark.target
-                             .valid()
-                        && type_declaration->vhdl->subtype->provided_type
-                            == semantic::vhdl::ProvidedType::character
-                        && effective && !effective->constraints.empty()) {
-                        const auto& constraint
-                            = effective->constraints.front();
-                        const auto literal = constraint.left_expression
-                            ? specialized_hir_unit_->find_expression(
-                                  *constraint.left_expression)
-                            : std::nullopt;
-                        if (constraint.left) {
-                            vhdl_enumeration_default = constraint.left;
-                        } else if (literal && literal->vhdl != nullptr
-                            && literal->vhdl->kind
-                                == semantic::vhdl::ExpressionKind::
-                                    logic_literal
-                            && literal->vhdl->text.size() == 3U
-                            && literal->vhdl->text.front() == '\'') {
-                            vhdl_enumeration_default
-                                = static_cast<unsigned char>(
-                                    literal->vhdl->text[1]);
-                        }
-                        break;
-                    }
-                    if (!type_declaration->vhdl->subtype->type_mark.target
-                             .valid()) {
-                        break;
-                    }
-                    type_id = type_declaration->vhdl->subtype
-                                  ->type_mark.target;
-                }
+                implicit_default = hir_vhdl_implicit_default(
+                    *declaration, *binding, &enumeration_literals);
             }
         }
         const auto existing = hir_local_registers_.find(
@@ -4136,67 +4042,9 @@ bool Lowerer::initialize_hir_declarations(
             hir_local_registers_.emplace(
                 declaration_id.value(), destination);
         }
-        const auto vhdl_captured_scalar_default = [&]()
-            -> std::optional<RegisterId> {
-            if (declaration->vhdl == nullptr
-                || declaration->vhdl->form
-                    != semantic::vhdl::DeclarationForm::variable
-                || !declaration->vhdl->subtype || initializer
-                || !vhdl_effective_subtype) {
-                return std::nullopt;
-            }
-            // An INTEGER subtype, or a REAL one (a 64-bit REAL value), whose
-            // range its declaration's elaboration captured starts at its
-            // left bound (6.4.2.3).
-            const bool integer_local
-                = binding->domain == frontend::ValueDomain::Integer
-                && vhdl_effective_subtype->domain
-                    == semantic::vhdl::ValueDomain::integer;
-            const bool real_local = binding->width == 64U
-                && is_two_state_domain(binding->domain)
-                && hir_vhdl_subtype_is_real(*vhdl_effective_subtype);
-            if (!integer_local && !real_local) {
-                return std::nullopt;
-            }
-            for (const auto& constraint :
-                vhdl_effective_subtype->constraints) {
-                if ((constraint.kind
-                        != semantic::vhdl::RangeKind::integer
-                    && constraint.kind
-                        != semantic::vhdl::RangeKind::discrete)
-                    || !constraint.source.valid()) {
-                    continue;
-                }
-                const auto* captured
-                    = hir_vhdl_captured_scalar_range(constraint.source);
-                if (captured != nullptr && captured->real == real_local) {
-                    return captured->left;
-                }
-            }
-            return std::nullopt;
-        }();
-        // A STD_ULOGIC or CHARACTER subtype with a range starts at its left
-        // bound, found along the subtype chain (X01 at 'X', IEEE 1076-2008
-        // 6.4.2.3).
-        const bool vhdl_bounded_scalar = binding->domain
-                == frontend::ValueDomain::Logic9
-            || (vhdl_effective_subtype
-                && (vhdl_effective_subtype->provided_type
-                        == semantic::vhdl::ProvidedType::character
-                    || (vhdl_effective_subtype->type_mark.target.valid()
-                        && hir_vhdl_predefined_character_subtype(
-                            *vhdl_effective_subtype,
-                            declaration->vhdl != nullptr
-                                ? declaration->vhdl->scope
-                                : hir_process_scope_))));
-        const auto vhdl_composite_default = declaration->vhdl != nullptr
-                && declaration->vhdl->subtype && !initializer && !vhdl_file
-            ? hir_vhdl_default_value(*declaration->vhdl->subtype,
-                  binding->width, 0U, vhdl_bounded_scalar)
-            : std::nullopt;
         if (!retained_static && binding->width != 0U
-            && vhdl_captured_scalar_default) {
-            auto initial = *vhdl_captured_scalar_default;
+            && implicit_default.captured) {
+            auto initial = *implicit_default.captured;
             if (register_domain(initial) != binding->domain
                 && !(is_two_state_domain(register_domain(initial))
                     && is_two_state_domain(binding->domain))) {
@@ -4207,19 +4055,9 @@ bool Lowerer::initialize_hir_declarations(
             }
             process_.operations.emplace_back(CopyRegister {
                 destination, initial });
-        } else if (!retained_static && binding->width != 0U
-            && vhdl_composite_default) {
-            process_.operations.emplace_back(LoadConstant {
-                destination, *vhdl_composite_default });
         } else if (!retained_static && binding->width != 0U) {
             process_.operations.emplace_back(LoadConstant {
-                destination,
-                vhdl_enumeration_default
-                    ? integer_value(
-                          *vhdl_enumeration_default, binding->width)
-                    : default_hir_value(
-                          binding->width, binding->domain,
-                          binding->integer_range) });
+                destination, implicit_default.value });
         }
         // Each activation of an automatic event declaration creates its
         // own event (IEEE 1800-2017 15.5, 6.21).
@@ -4629,6 +4467,225 @@ bool Lowerer::initialize_hir_declarations(
         }
     }
     return true;
+}
+
+void Lowerer::load_hir_formal_default(const semantic::DeclarationId formal,
+    const HirRuntimeBinding& binding, const RegisterId destination)
+{
+    const auto declaration = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_declaration(formal)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr
+        || declaration->vhdl->direction != semantic::vhdl::Direction::output
+        || !declaration->vhdl->subtype || binding.width == 0U) {
+        process_.operations.emplace_back(LoadConstant {
+            destination, callable_default_value(binding.width, binding.domain) });
+        return;
+    }
+    // A scalar passes by copy (IEEE 1076-2008 4.2.2.1): the formal starts at
+    // its subtype's leftmost value, copied back if the body assigns
+    // nothing. (A composite may pass by reference; its copy starts at its
+    // subelements' defaults too.)
+    const auto initial = hir_vhdl_implicit_default(*declaration, binding);
+    if (initial.captured
+        && (register_domain(*initial.captured) == binding.domain
+            || (is_two_state_domain(register_domain(*initial.captured))
+                && is_two_state_domain(binding.domain)))) {
+        auto value = *initial.captured;
+        if (register_width(value) != binding.width) {
+            value = resize_register(value, binding.width, true);
+        }
+        process_.operations.emplace_back(CopyRegister { destination, value });
+        return;
+    }
+    process_.operations.emplace_back(LoadConstant { destination, initial.value });
+}
+
+Lowerer::HirVhdlImplicitDefault Lowerer::hir_vhdl_implicit_default(
+    const semantic::CompiledDeclarationView& declaration,
+    const HirRuntimeBinding& binding,
+    std::vector<std::string>* const literals)
+{
+    HirVhdlImplicitDefault result;
+    std::vector<std::string> enumeration_literals;
+    std::optional<std::int64_t> vhdl_enumeration_default;
+    std::optional<semantic::vhdl::SubtypeIndication> vhdl_effective_subtype;
+    const auto& input = *declaration.vhdl;
+    const auto initializer = input.initializer;
+    const bool vhdl_file = input.form == semantic::vhdl::DeclarationForm::file
+        || input.object_class == semantic::vhdl::ObjectClass::file;
+    if (input.subtype) {
+        const auto effective = hir_effective_vhdl_subtype(*input.subtype);
+        vhdl_effective_subtype = effective;
+        auto type_id = effective
+                && effective->type_mark.target.valid()
+            ? effective->type_mark.target
+            : input.subtype->type_mark.target;
+        std::unordered_set<std::uint32_t> visited;
+        while (type_id.valid()
+            && visited.insert(type_id.value()).second) {
+            const auto type
+                = specialized_hir_unit_->find_type(type_id);
+            if (!type || type->vhdl == nullptr) {
+                break;
+            }
+            // STD_ULOGIC values are Logic9, not enumeration
+            // ordinals: their default ('U', or a subtype's left
+            // bound) is the Logic9 default (IEEE 1076-2019 16.7).
+            if (semantic::vhdl_native_logic9(
+                    *specialized_hir_unit_, type_id)) {
+                break;
+            }
+            if (!type->vhdl->enumeration_literals.empty()) {
+                enumeration_literals.reserve(
+                    type->vhdl->enumeration_literals.size());
+                for (const auto& literal :
+                    type->vhdl->enumeration_literals) {
+                    enumeration_literals.push_back(
+                        literal.spelling);
+                }
+                vhdl_enumeration_default = 0;
+                if (effective && !effective->constraints.empty()) {
+                    const auto& constraint
+                        = effective->constraints.front();
+                    // A character or identifier literal bound
+                    // (`range '0' to '1'`) names its position in
+                    // the enumeration type (IEEE 1076-2008 5.2.2).
+                    std::optional<std::int64_t> left;
+                    if (constraint.left_expression) {
+                        left = hir_resolver()
+                                   .vhdl_enumeration_literal_ordinal(
+                                       type_id,
+                                       *constraint.left_expression);
+                    }
+                    if (!left) {
+                        left = constraint.left;
+                    }
+                    if (!left && constraint.left_expression) {
+                        left = specialized_hir_unit_
+                                   ->evaluate_integral_expression(
+                                       *constraint.left_expression);
+                    }
+                    if (left) {
+                        vhdl_enumeration_default = *left;
+                    }
+                }
+                break;
+            }
+            const auto type_declaration
+                = specialized_hir_unit_->find_declaration(
+                    type->vhdl->declaration);
+            if (!type_declaration
+                || type_declaration->vhdl == nullptr
+                || !type_declaration->vhdl->subtype) {
+                break;
+            }
+            // CHARACTER is an enumeration type whose literals are
+            // the character literals, in code order (IEEE 1076-2008
+            // 16.3): a subtype starts at its range's left bound.
+            if (!type_declaration->vhdl->subtype->type_mark.target
+                     .valid()
+                && type_declaration->vhdl->subtype->provided_type
+                    == semantic::vhdl::ProvidedType::character
+                && effective && !effective->constraints.empty()) {
+                const auto& constraint
+                    = effective->constraints.front();
+                const auto literal = constraint.left_expression
+                    ? specialized_hir_unit_->find_expression(
+                          *constraint.left_expression)
+                    : std::nullopt;
+                if (constraint.left) {
+                    vhdl_enumeration_default = constraint.left;
+                } else if (literal && literal->vhdl != nullptr
+                    && literal->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::
+                            logic_literal
+                    && literal->vhdl->text.size() == 3U
+                    && literal->vhdl->text.front() == '\'') {
+                    vhdl_enumeration_default
+                        = static_cast<unsigned char>(
+                            literal->vhdl->text[1]);
+                }
+                break;
+            }
+            if (!type_declaration->vhdl->subtype->type_mark.target
+                     .valid()) {
+                break;
+            }
+            type_id = type_declaration->vhdl->subtype
+                          ->type_mark.target;
+        }
+    }
+    const auto vhdl_captured_scalar_default = [&]()
+        -> std::optional<RegisterId> {
+        if (declaration.vhdl == nullptr
+            || declaration.vhdl->form
+                != semantic::vhdl::DeclarationForm::variable
+            || !declaration.vhdl->subtype || initializer
+            || !vhdl_effective_subtype) {
+            return std::nullopt;
+        }
+        // An INTEGER subtype, or a REAL one (a 64-bit REAL value), whose
+        // range its declaration's elaboration captured starts at its
+        // left bound (6.4.2.3).
+        const bool integer_local
+            = binding.domain == frontend::ValueDomain::Integer
+            && vhdl_effective_subtype->domain
+                == semantic::vhdl::ValueDomain::integer;
+        const bool real_local = binding.width == 64U
+            && is_two_state_domain(binding.domain)
+            && hir_vhdl_subtype_is_real(*vhdl_effective_subtype);
+        if (!integer_local && !real_local) {
+            return std::nullopt;
+        }
+        for (const auto& constraint :
+            vhdl_effective_subtype->constraints) {
+            if ((constraint.kind
+                    != semantic::vhdl::RangeKind::integer
+                && constraint.kind
+                    != semantic::vhdl::RangeKind::discrete)
+                || !constraint.source.valid()) {
+                continue;
+            }
+            const auto* captured
+                = hir_vhdl_captured_scalar_range(constraint.source);
+            if (captured != nullptr && captured->real == real_local) {
+                return captured->left;
+            }
+        }
+        return std::nullopt;
+    }();
+    // A STD_ULOGIC or CHARACTER subtype with a range starts at its left
+    // bound, found along the subtype chain (X01 at 'X', IEEE 1076-2008
+    // 6.4.2.3).
+    const bool vhdl_bounded_scalar = binding.domain
+            == frontend::ValueDomain::Logic9
+        || (vhdl_effective_subtype
+            && (vhdl_effective_subtype->provided_type
+                    == semantic::vhdl::ProvidedType::character
+                || (vhdl_effective_subtype->type_mark.target.valid()
+                    && hir_vhdl_predefined_character_subtype(
+                        *vhdl_effective_subtype,
+                        declaration.vhdl != nullptr
+                            ? declaration.vhdl->scope
+                            : hir_process_scope_))));
+    const auto vhdl_composite_default = declaration.vhdl != nullptr
+            && declaration.vhdl->subtype && !initializer && !vhdl_file
+        ? hir_vhdl_default_value(*declaration.vhdl->subtype,
+              binding.width, 0U, vhdl_bounded_scalar)
+        : std::nullopt;
+    result.captured = vhdl_captured_scalar_default;
+    if (vhdl_composite_default) {
+        result.value = *vhdl_composite_default;
+    } else if (vhdl_enumeration_default) {
+        result.value = integer_value(*vhdl_enumeration_default, binding.width);
+    } else {
+        result.value = default_hir_value(binding.width, binding.domain, binding.integer_range);
+    }
+    if (literals != nullptr) {
+        *literals = std::move(enumeration_literals);
+    }
+    return result;
 }
 
 std::optional<Process> Lowerer::lower_hir_process(
