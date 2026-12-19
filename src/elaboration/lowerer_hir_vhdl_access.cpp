@@ -2360,8 +2360,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                 const auto value = lower_hir_expression(*bound,
                     hir_expression_width(*bound, hir_process_scope_)
                         .value_or(32U));
-                return value
-                    ? std::optional { resize_register(*value, 64U, true) }
+                // An enumeration bound is its position, unsigned (audit r50
+                // S2: `new arr(lo to hi)` with BIT bounds had length 0).
+                // STD_ULOGIC bounds stay refused when used (audit r51 F1).
+                const auto position = value
+                        && (register_domain(*value) == frontend::ValueDomain::Bit2
+                            || register_domain(*value) == frontend::ValueDomain::Boolean)
+                    ? discrete_position_register(*value)
+                    : value;
+                return position
+                    ? std::optional { resize_register(*position, 64U, true) }
                     : std::nullopt;
             };
             const auto& range = *dynamic_qualified_range;

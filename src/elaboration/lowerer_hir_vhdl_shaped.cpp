@@ -7097,7 +7097,14 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
         if (source) {
             const auto width = hir_expression_width(
                 *source, hir_process_scope_).value_or(32U);
-            return lower_hir_expression(*source, width);
+            // An enumeration bound is its position, unsigned (audit r50 S2:
+            // `new arr(lo to hi)` with BIT bounds '0' and '1' had length 0).
+            const auto value = lower_hir_expression(*source, width);
+            // STD_ULOGIC bounds stay refused when used (audit r51 F1).
+            return value && (register_domain(*value) == frontend::ValueDomain::Bit2
+                       || register_domain(*value) == frontend::ValueDomain::Boolean)
+                ? discrete_position_register(*value)
+                : value;
         }
         return std::nullopt;
     };
