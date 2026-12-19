@@ -29335,6 +29335,12 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                             choice_expression->vhdl->operands.front());
                         const auto right = hir_constant_integer(
                             choice_expression->vhdl->operands.back());
+                        // A range whose length is not known here has no
+                        // width here: one element would be a wrong length
+                        // (9.3.3.3; R58-P1).
+                        if (!left || !right) {
+                            return std::nullopt;
+                        }
                         if (left && right) {
                             const bool descending
                                 = choice_expression->vhdl->range_direction
@@ -29358,6 +29364,36 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                                 choice_count = static_cast<std::size_t>(
                                     distance + 1U);
                             }
+                        }
+                    }
+                    // `x'RANGE` (or 'REVERSE_RANGE) as a choice: one element
+                    // for every value of x's index range (9.3.3.1, 16.2.3),
+                    // or no width here when that range is not known here
+                    // (R58-P1).
+                    if (choice_expression && choice_expression->vhdl != nullptr
+                        && choice_expression->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::call
+                        && hir_attribute_is(*choice_expression->vhdl,
+                            Attribute::range, Attribute::reverse_range)) {
+                        range_choice = true;
+                        const auto attribute
+                            = hir_vhdl_attribute_profile(choice_id, process_scope);
+                        if (!attribute || !attribute->discrete_range) {
+                            return std::nullopt;
+                        }
+                        const auto& bounds = *attribute->discrete_range;
+                        if (bounds.descending ? bounds.left < bounds.right
+                                              : bounds.left > bounds.right) {
+                            choice_count = 0U;
+                        } else {
+                            const auto distance
+                                = index_distance(bounds.left, bounds.right);
+                            if (distance == std::numeric_limits<std::uint64_t>::max()
+                                || distance + 1U
+                                    > std::numeric_limits<std::size_t>::max()) {
+                                return std::nullopt;
+                            }
+                            choice_count = static_cast<std::size_t>(distance + 1U);
                         }
                     }
                     const bool matching_array_slice

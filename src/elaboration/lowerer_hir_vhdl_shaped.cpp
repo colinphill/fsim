@@ -5041,8 +5041,9 @@ Lowerer::compute_hir_vhdl_shaped_value_profile(
         const auto choice = specialized_hir_unit_->find_expression(
             source.associations.front().choices.front());
         if (choice && choice->vhdl != nullptr
-            && choice->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-            && choice->vhdl->operands.size() == 2U) {
+            && ((choice->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                    && choice->vhdl->operands.size() == 2U)
+                || hir_vhdl_shaped_range_choice_prefix(*choice->vhdl))) {
             return hir_vhdl_shaped_context_profile_;
         }
     }
@@ -5246,6 +5247,16 @@ Lowerer::lower_hir_vhdl_shaped_container(
             ? specialized_hir_unit_->find_expression(
                   source.associations.front().choices.front())
             : std::nullopt;
+        // `(x'range => e)`: x's index range, read now (R58-P1).
+        if (choice && choice->vhdl != nullptr
+            && hir_vhdl_shaped_range_choice_prefix(*choice->vhdl)) {
+            const auto container
+                = lower_hir_vhdl_shaped_range_aggregate(expression_id, *profile);
+            if (!container) {
+                return std::nullopt;
+            }
+            return std::pair { *container, std::move(*profile) };
+        }
         if (!choice || choice->vhdl == nullptr
             || choice->vhdl->operands.size() != 2U) {
             return std::nullopt;
@@ -5928,10 +5939,11 @@ Lowerer::hir_vhdl_shaped_range_aggregate_profile(
     const auto choice
         = specialized_hir_unit_->find_expression(association.choices.front());
     if (!choice || choice->vhdl == nullptr
-        || choice->vhdl->kind != semantic::vhdl::ExpressionKind::binary
-        || choice->vhdl->range_direction
-            == semantic::vhdl::WrittenRangeDirection::none
-        || choice->vhdl->operands.size() != 2U) {
+        || ((choice->vhdl->kind != semantic::vhdl::ExpressionKind::binary
+                || choice->vhdl->range_direction
+                    == semantic::vhdl::WrittenRangeDirection::none
+                || choice->vhdl->operands.size() != 2U)
+            && !hir_vhdl_shaped_range_choice_prefix(*choice->vhdl))) {
         return std::nullopt;
     }
     const auto subtype = hir_vhdl_expression_subtype(expression_id);
@@ -5956,10 +5968,28 @@ bool Lowerer::hir_vhdl_shaped_range_aggregate(
     const auto choice = specialized_hir_unit_->find_expression(
         expression->vhdl->associations.front().choices.front());
     return choice && choice->vhdl != nullptr
-        && choice->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-        && choice->vhdl->range_direction
-            != semantic::vhdl::WrittenRangeDirection::none
-        && choice->vhdl->operands.size() == 2U;
+        && ((choice->vhdl->kind == semantic::vhdl::ExpressionKind::binary
+                && choice->vhdl->range_direction
+                    != semantic::vhdl::WrittenRangeDirection::none
+                && choice->vhdl->operands.size() == 2U)
+            || hir_vhdl_shaped_range_choice_prefix(*choice->vhdl));
+}
+
+std::optional<semantic::ExpressionId> Lowerer::hir_vhdl_shaped_range_choice_prefix(
+    const semantic::vhdl::Expression& choice) const
+{
+    if (choice.kind != semantic::vhdl::ExpressionKind::call
+        || (choice.predefined_attribute != semantic::vhdl::PredefinedAttribute::range
+            && choice.predefined_attribute
+                != semantic::vhdl::PredefinedAttribute::reverse_range)
+        || choice.operands.size() != 1U) {
+        return std::nullopt;
+    }
+    const auto profile = hir_vhdl_shaped_value_profile(choice.operands.front());
+    if (!profile || profile->constraints.size() != 1U || profile->outer_rank != 0U) {
+        return std::nullopt;
+    }
+    return choice.operands.front();
 }
 
 std::optional<ContainerRegisterId>
@@ -5978,6 +6008,73 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
     const auto& association = aggregate.associations.front();
     const auto& choice = *specialized_hir_unit_
         ->find_expression(association.choices.front())->vhdl;
+    if (const auto prefix = hir_vhdl_shaped_range_choice_prefix(choice)) {
+        // x'RANGE: x's bounds and direction, read now (16.2.3); 'REVERSE_RANGE
+        // the other way round.
+        const auto source = lower_hir_vhdl_shaped_container(
+            *prefix, hir_source_span(aggregate.source));
+        if (!source) {
+            return std::nullopt;
+        }
+        const auto width = static_cast<std::size_t>(
+            frontend::vhdl_predefined_integer_storage_width(vhdl_integer_standard()));
+        const auto query = [&](const VhdlShapedAttribute attribute) {
+            const auto destination = allocate_register(
+                attribute == VhdlShapedAttribute::ascending ? 1U : width,
+                attribute == VhdlShapedAttribute::ascending
+                    ? frontend::ValueDomain::Boolean
+                    : frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::query, { }, source->first, destination, { },
+                { }, { }, 0U, attribute,
+                static_cast<std::uint32_t>(register_width(destination)), { } });
+            return destination;
+        };
+        const bool reverse = choice.predefined_attribute
+            == semantic::vhdl::PredefinedAttribute::reverse_range;
+        const auto left = query(VhdlShapedAttribute::left);
+        const auto right = query(VhdlShapedAttribute::right);
+        const auto ascending = query(VhdlShapedAttribute::ascending);
+        auto element = lower_hir_expression(association.value, profile.element_width);
+        if (!element) {
+            return std::nullopt;
+        }
+        if (register_width(*element) != profile.element_width) {
+            element = resize_register(
+                *element, profile.element_width, profile.element_signed);
+        }
+        const auto container = allocate_container_register(profile.type);
+        const auto create = [&](const bool descending) {
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::create,
+                container,
+                { },
+                *element,
+                reverse ? std::vector<RegisterId> { right, left }
+                        : std::vector<RegisterId> { left, right },
+                { static_cast<std::uint8_t>(descending ? 1U : 0U) },
+                profile.type,
+                0U,
+                VhdlShapedAttribute::length,
+                0U,
+                { },
+            });
+        };
+        // Created ascending or descending as x's direction read says.
+        const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Jump { });
+        const auto ascending_arm = static_cast<InstructionIndex>(process_.operations.size());
+        create(reverse);
+        const auto join = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Jump { });
+        const auto descending_arm = static_cast<InstructionIndex>(process_.operations.size());
+        create(!reverse);
+        const auto end = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations[branch] = Branch { ascending, ascending_arm, descending_arm,
+            UnknownBranchPolicy::when_false };
+        process_.operations[join] = Jump { end };
+        return container;
+    }
     std::vector<RegisterId> bounds;
     for (const auto bound : choice.operands) {
         const auto bound_width = hir_expression_width(

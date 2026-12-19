@@ -2190,6 +2190,12 @@ private:
     [[nodiscard]] std::optional<ContainerRegisterId>
     lower_hir_vhdl_shaped_range_aggregate(semantic::ExpressionId expression,
         const HirVhdlShapedProfile& profile);
+    // The prefix x of a choice `x'RANGE` (or 'REVERSE_RANGE) of a
+    // one-dimensional x whose bounds are known only at run time (16.2.3):
+    // such an aggregate's index range is x's, read when it is evaluated
+    // (9.3.3.3; R58-P1). nullopt for any other choice.
+    [[nodiscard]] std::optional<semantic::ExpressionId>
+    hir_vhdl_shaped_range_choice_prefix(const semantic::vhdl::Expression& choice) const;
     [[nodiscard]] bool hir_vhdl_shaped_reducible(
         semantic::ExpressionId operand) const;
     // The unary logical operators (reductions, IEEE 1076-2008 9.2.2) of such
