@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_callable_legality.hpp"
 
+#include "fsim/semantic/vhdl_native_identity.hpp"
+
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,7 +27,15 @@ namespace {
         case Kind::boolean_literal:
             return semantic::vhdl::ValueDomain::boolean;
         case Kind::logic_literal:
-            return semantic::vhdl::ValueDomain::bit2;
+            // A character literal is a value of the enumeration type its
+            // context gives it (9.3.2): STD_ULOGIC's '1' is a Logic9 value
+            // (R62-5: an architecture function's `cin : std_ulogic := '1'`
+            // was rejected).
+            return semantic::vhdl_intrinsic_enumeration_of(
+                       specialization, expression->vhdl->type)
+                    == support::VhdlIntrinsicEnumeration::std_ulogic
+                ? semantic::vhdl::ValueDomain::logic9
+                : semantic::vhdl::ValueDomain::bit2;
         case Kind::string_literal:
             return semantic::vhdl::ValueDomain::string;
         default:

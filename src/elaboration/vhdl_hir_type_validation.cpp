@@ -2520,9 +2520,22 @@ private:
             return;
         }
         const auto& constraint = subtype.constraints.front();
-        const auto left = bound(
+        // An enumeration bound is its literal's position in the type
+        // (5.2.2.1): '0' of STD_ULOGIC is 2, never its BIT value 0, against
+        // a base profile of positions (R62-5: `my01 range '0' to '1'` of
+        // `std_ulogic range 'X' to '1'` was rejected).
+        const auto enumeration_bound = [&](const std::optional<std::int64_t> value,
+                                           const std::optional<semantic::ExpressionId> expression) {
+            if (base.kind == ProfileKind::enumeration && expression) {
+                if (const auto ordinal = enumeration_index_value(subtype, *expression)) {
+                    return ordinal;
+                }
+            }
+            return bound(value, expression);
+        };
+        const auto left = enumeration_bound(
             constraint.left, constraint.left_expression);
-        const auto right = bound(
+        const auto right = enumeration_bound(
             constraint.right, constraint.right_expression);
         if (!left || !right || !base.minimum || !base.maximum) {
             return;
