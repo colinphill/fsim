@@ -34046,6 +34046,105 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             return false;
         }
     }
+    // An out variable formal whose range names an earlier formal (IEEE
+    // 1076-2019 6.5.6.1; VHDL-2008 forbids it, FSIM-VHDL-NAME-012) starts
+    // at that range's left bound, which each call's formals give (6.4.2.3,
+    // 14.6 b) 5); R58-2b): the call loads it before the formals exist.
+    for (std::size_t index = 0U; index < entry_formal_count; ++index) {
+        if (hir_callable_frames_[callable_index].directions[index]
+            != frontend::PortDirection::Output) {
+            continue;
+        }
+        const auto formal = hir_callable_frames_[callable_index].formals[index];
+        const auto profile
+            = hir_callable_frames_[callable_index].profile_formals.size()
+                == entry_formal_count
+            ? hir_callable_frames_[callable_index].profile_formals[index]
+            : formal;
+        const auto record = specialized_hir_unit_->find_declaration(profile);
+        if (!record || record->vhdl == nullptr || !record->vhdl->subtype
+            || record->vhdl->object_class == semantic::vhdl::ObjectClass::signal
+            || hir_callable_frames_[callable_index].signal_formals.contains(formal.value())
+            || hir_callable_frames_[callable_index].vhdl_shaped_formals.contains(
+                formal.value())) {
+            continue;
+        }
+        const auto range = std::ranges::find_if(record->vhdl->subtype->constraints,
+            [](const semantic::vhdl::RangeConstraint& constraint) {
+                return constraint.kind == semantic::vhdl::RangeKind::integer
+                    || constraint.kind == semantic::vhdl::RangeKind::discrete
+                    || constraint.kind == semantic::vhdl::RangeKind::enumeration;
+            });
+        if (range == record->vhdl->subtype->constraints.end()
+            || (range->left && range->right)) {
+            continue;
+        }
+        std::unordered_set<std::uint32_t> formals;
+        for (const auto candidate : hir_callable_frames_[callable_index].formals) {
+            formals.insert(candidate.value());
+        }
+        for (const auto candidate : hir_callable_frames_[callable_index].profile_formals) {
+            formals.insert(candidate.value());
+        }
+        const auto names_formal = [&](const auto& self, const semantic::ExpressionId id,
+                                      const std::size_t depth) -> bool {
+            const auto node = specialized_hir_unit_->find_expression(id);
+            if (!node || node->vhdl == nullptr || depth > 256U) {
+                return false;
+            }
+            const auto& e = *node->vhdl;
+            if (e.referenced_name && e.referenced_name->selected
+                && formals.contains(e.referenced_name->selected->value())) {
+                return true;
+            }
+            return std::ranges::any_of(e.operands, [&](const semantic::ExpressionId operand) {
+                return self(self, operand, depth + 1U);
+            });
+        };
+        if (!(range->left_expression
+                && names_formal(names_formal, *range->left_expression, 0U))
+            && !(range->right_expression
+                && names_formal(names_formal, *range->right_expression, 0U))) {
+            continue;
+        }
+        const auto destination = hir_callable_frames_[callable_index].arguments[index];
+        const auto width = register_width(destination);
+        const auto domain = register_domain(destination);
+        if (width == 0U || width > 64U) {
+            continue;
+        }
+        const auto saved_process_scope = hir_process_scope_;
+        if (const auto bound = range->left_expression
+                ? specialized_hir_unit_->find_expression(*range->left_expression)
+                : std::nullopt;
+            bound && bound->vhdl != nullptr && bound->vhdl->scope.valid()) {
+            hir_process_scope_ = bound->vhdl->scope;
+        } else if (record->vhdl->scope.valid()) {
+            hir_process_scope_ = record->vhdl->scope;
+        }
+        auto left = range->left
+            ? std::optional<RegisterId> { load_integer(*range->left, width, domain) }
+            : range->left_expression
+            ? lower_hir_expression(*range->left_expression, width)
+            : std::nullopt;
+        hir_process_scope_ = saved_process_scope;
+        if (!left
+            || !(register_domain(*left) == domain
+                || (is_two_state_domain(register_domain(*left))
+                    && is_two_state_domain(domain)))) {
+            report("FSIM-ELAB-HIR-001",
+                "cannot lower the left bound of the range of VHDL out formal '"
+                    + record->vhdl->name + "', which names another formal, for its "
+                    "implicit initial value",
+                hir_source_span(record->vhdl->source));
+            restore_context();
+            return false;
+        }
+        if (register_width(*left) != width) {
+            left = resize_register(*left, width, true);
+        }
+        process_.operations.emplace_back(CopyRegister { destination, *left });
+    }
     initial_frame = &hir_callable_frames_[callable_index];
 
     // A foreign subprogram's declarative part and body are neither
