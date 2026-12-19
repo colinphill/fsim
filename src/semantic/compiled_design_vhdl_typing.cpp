@@ -5364,6 +5364,52 @@ private:
         return result;
     }
 
+    /// Makes condition node `id` the application of the condition operator
+    /// to it (IEEE 1076-2008 9.2.9: `?? c`, the operator a non-BOOLEAN
+    /// condition is converted by): the node becomes the unary operator
+    /// node, keeping its identity (what refers to the condition refers to
+    /// the conversion), and its former contents move to a new operand node.
+    void apply_condition_operator(const ExpressionId id)
+    {
+        auto& table = design_.vhdl_hir.mutable_expressions();
+        const auto slot = expression_index_.at(id.value());
+        auto operand = table[slot];
+        operand.origin = design_.semantics.add_origin(
+            OriginKind::parsed, operand.source, operand.origin, "VHDL implicit condition operator");
+        operand.id = design_.semantics.add_expression_identity(
+            operand.scope, operand.source, operand.origin);
+        if (const auto copied = copied_scopes_.find(id.value()); copied != copied_scopes_.end()) {
+            copied_scopes_.emplace(operand.id.value(), copied->second);
+        }
+        Expression applied;
+        applied.id = id;
+        applied.scope = operand.scope;
+        applied.source = operand.source;
+        applied.origin = table[slot].origin;
+        applied.kind = vhdl::ExpressionKind::unary;
+        applied.operator_symbol = support::VhdlOperator::condition;
+        applied.text = "??";
+        applied.operands = { operand.id };
+        // The operator's designator, as the HIR builder names a written
+        // operator (its call is the declaration typing selects, 12.5).
+        vhdl::Name designator;
+        designator.spelling = "??";
+        designator.canonical = support::canonical_vhdl_spelling(designator.spelling);
+        designator.symbol = support::vhdl_symbol(designator.spelling);
+        designator.source = applied.source;
+        applied.referenced_name = std::move(designator);
+        // The operand's interpretations stay its own; the operator node's
+        // are computed again.
+        if (const auto found = interpretations_.find(id.value()); found != interpretations_.end()) {
+            interpretations_.emplace(operand.id.value(), found->second);
+            interpretations_.erase(found);
+        }
+        table[slot] = std::move(applied);
+        expression_index_.emplace(operand.id.value(), table.size());
+        table.push_back(std::move(operand));
+        design_.vhdl_hir.note_structure_changed();
+    }
+
     /// The named entities the analyzed prefix `name` of attribute name
     /// `written` denotes (7.2, 8.6): its declarations (several only for
     /// overloaded subprograms or enumeration literals, which the signature
@@ -6003,6 +6049,32 @@ private:
                     trace_typing(support::TraceChannel::vhdl_typing, e->source,
                         "condition '" + shown(*e) + "' is converted by ?? from "
                             + types_.describe(converted.front()) + " (9.2.9)");
+                }
+                // A declared ?? (not BIT's predefined one, nor STD_ULOGIC's
+                // of STD_LOGIC_1164, which the tool implements natively,
+                // 16.7): the condition is its call, `?? c` (9.2.9), typed as
+                // written.
+                const bool declared = std::ranges::any_of(
+                    overloads(symbol, scope_of(*e), e->source, nullptr),
+                    [&](const Profile& profile) {
+                        const auto* const declaration = profile.source
+                                == Profile::Source::declaration
+                            ? design_.vhdl_hir.find_declaration(profile.declaration)
+                            : nullptr;
+                        return declaration != nullptr
+                            && vhdl_native_of(*declaration) == nullptr
+                            && profile.parameters.size() == 1U
+                            && profile.parameters.front() == converted.front()
+                            && profile.result == expected;
+                    });
+                if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                        std::string { "condition's ?? is " }
+                            + (declared ? "declared: the node becomes `?? c`" : "predefined"));
+                }
+                if (declared) {
+                    apply_condition_operator(id);
+                    return select(id, expected, false);
                 }
                 return select(id, converted.front(), false);
             }

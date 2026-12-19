@@ -2490,6 +2490,7 @@ tests/fixtures/compliance/bf_vhdl_generic_range_slice_length.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_far_window.vhd
 tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
+tests/fixtures/compliance/bf_vhdl_implicit_condition_declared_operator.vhd
 tests/fixtures/compliance/bf_vhdl_justify_repeated.vhd
 tests/fixtures/compliance/bf_vhdl_line_actual_inout_string_formal.vhd
 tests/fixtures/compliance/bf_vhdl_line_dereference_constant_after_deallocate.vhd
