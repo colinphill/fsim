@@ -1346,7 +1346,9 @@ public:
     /// may appear). Reports FSIM-VHDL-NAME-012.
     void check_interface_list_self_references(const std::vector<UnitId>& units)
     {
-        std::unordered_set<std::uint32_t> reported;
+        // One report per written name: `a'RANGE` gives a range whose two
+        // bound expressions both name `a` at the same place (R59-9).
+        std::unordered_set<std::uint64_t> reported;
         const auto check_list = [&](const std::vector<DeclarationId>& list) {
             if (list.size() < 2U) {
                 return;
@@ -1373,8 +1375,11 @@ public:
                     const auto& e = *node->vhdl;
                     if (e.referenced_name && e.referenced_name->selected) {
                         const auto named = *e.referenced_name->selected;
+                        const auto key = e.source.valid()
+                            ? (std::uint64_t { named.value() } << 32U) | e.source.value()
+                            : (std::uint64_t { 1U } << 63U) | e.id.value();
                         if (named != id && members.contains(named.value())
-                            && reported.insert(e.id.value()).second) {
+                            && reported.insert(key).second) {
                             const auto denoted = design_.find_declaration(named);
                             const auto name = denoted && denoted->vhdl != nullptr
                                 ? denoted->vhdl->name
