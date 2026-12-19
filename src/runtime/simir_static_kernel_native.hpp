@@ -1019,6 +1019,15 @@ struct StaticKernelTemplate {
     /// Two-state code appends the instructions it may continue at; the full
     /// code of the same template accepts them as entries (in `reserved`).
     std::vector<std::uint32_t>* resume_points { };
+    /// The registers code outside a run may read after it ends, sorted: the
+    /// results an invocation of a program member copies back (its out
+    /// copies and windows, IEEE 1076-2008 4.2.2.2), and a process member's
+    /// variables, which persist between its activations (IEEE 1076-2008
+    /// 10.5.2, 14.7.4; a VHPI program reads them, IEEE 1076-2019 22.5.2).
+    /// Two-state code keeps the other registers it writes before reading
+    /// them in each run on its own stack (run-local registers, closure item
+    /// 2); null: not known, every register stays in the register file.
+    const std::vector<std::uint32_t>* post_run_reads { };
     /// Code for an observed member: the write flushes before each statement
     /// (CompiledBody::statement_starts, `fsim_sk_flush_writes`) and the VHDL
     /// variable-store reports (CompiledBody::variable_stores,

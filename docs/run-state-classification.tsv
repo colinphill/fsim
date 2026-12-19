@@ -913,6 +913,7 @@ kernel.impl	lazy_templates_	D	derived from the artifact or rebuilt after restore
 kernel.impl	full_templates_	D	derived from the artifact or rebuilt after restore
 kernel.impl	template_codes_	D	derived from the artifact or rebuilt after restore
 kernel.impl	continuations_	D	derived from the artifact or rebuilt after restore
+kernel.impl	post_run_reads_	D	derived from the artifact or rebuilt after restore
 kernel.impl	lazy_pending_	P	kernel dynamic state (S5)
 kernel.impl	activation_actuals_	W	per-depth vectors cleared before every activation (run_activation_body)
 kernel.impl	activation_results_	W	per-depth vectors cleared before every use (collect_activation_results)

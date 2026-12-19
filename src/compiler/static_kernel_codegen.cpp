@@ -33,8 +33,10 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -5343,6 +5345,12 @@ private:
 /// chunk_entry_bit in `reserved` and returns chunk_continue; the dispatcher
 /// calls the chunk holding it.
 constexpr std::uint32_t chunk_continue = 0x434F4E54U;
+/// A function attribute marking code with run-local stack slots
+/// (FunctionEmitter::run_locals_), which the cold and warm pipelines leave
+/// in memory: the fast register allocator spills a phi on both sides of
+/// every block edge, a slot once per access (closure item 2: x.vhd's loop
+/// 29 instructions per iteration as slots, 36 promoted).
+constexpr const char* run_locals_attribute = "fsim-run-locals";
 constexpr std::uint32_t chunk_entry_bit = 0x80000000U;
 
 [[nodiscard]] std::size_t chunk_size_limit()
@@ -5427,7 +5435,8 @@ public:
         const detail::CompiledBody& body,
         const bool local_registers, const bool optimizing, const bool flush_locals,
         const bool two_state, std::vector<std::uint32_t>* const resume_points,
-        const bool vhdl, const bool observer_hooks)
+        const bool vhdl, const bool observer_hooks,
+        const std::vector<std::uint32_t>* const post_run_reads = nullptr)
         : context_(module.getContext())
         , module_(module)
         , function_(function)
@@ -5445,10 +5454,30 @@ public:
         , resume_points_(resume_points)
         , vhdl_(vhdl)
         , observer_hooks_(observer_hooks)
+        , post_run_reads_(post_run_reads)
     {
         if (resume_points_ != nullptr) {
             resume_seen_.insert(resume_points_->begin(), resume_points_->end());
         }
+        // FSIM_STATIC_KERNEL_RUN_LOCALS=0: two-state code keeps every
+        // register in the register file (measurement).
+        static const bool run_locals_off = [] {
+            const char* text = std::getenv("FSIM_STATIC_KERNEL_RUN_LOCALS");
+            return text != nullptr && std::string_view { text } == "0";
+        }();
+        run_locals_ = two_state_ && !observer_hooks_ && post_run_reads_ != nullptr
+            && !run_locals_off;
+        if (run_locals_) {
+            local_registers_ = true;
+        }
+    }
+
+    /// Whether the code keeps run-local registers (see run_locals_): its
+    /// functions take no sroa below the optimizing tier.
+    [[nodiscard]] bool run_locals() const noexcept
+    {
+        return run_locals_ && std::ranges::any_of(local_,
+            [](const llvm::Value* slot) { return slot != nullptr; });
     }
 
     void outline_stores(const bool outline)
@@ -5561,6 +5590,11 @@ public:
         out_ = builder_.CreateAlloca(i64_, constant(4U), "out");
         plan_local_registers();
         for (std::size_t reg = 0U; reg < local_.size(); ++reg) {
+            if (local_[reg] != nullptr && run_locals_) {
+                // One word, no initial value (see run_locals_).
+                local_[reg] = builder_.CreateAlloca(i64_, nullptr, "r");
+                continue;
+            }
             if (local_[reg] != nullptr) {
                 local_[reg] = builder_.CreateAlloca(
                     llvm::ArrayType::get(i64_, 2U), nullptr, "r");
@@ -5721,13 +5755,40 @@ public:
         // continue from the register file:
         // local registers go there first. (Other SystemVerilog failures only
         // report errors.)
-        if (flush_exits()) {
+        // (Run-local registers: each exit stored those read after it.)
+        if (flush_exits() && !run_locals_) {
             flush_local_registers();
         }
         // (Aliased formals too: the code that continues reads own storage.)
         materialize_aliases();
         builder_.CreateRet(llvm::ConstantInt::get(i32_, 1U));
         aliases_.clear();
+        promote_single_definitions();
+    }
+
+    /// Run-local registers written by one instruction become SSA values:
+    /// the definition dominates every read (it is defined wherever read),
+    /// so promotion inserts no phis but where an instruction stores its
+    /// result on more than one inner path. The others stay stack slots
+    /// (the cold pipeline runs no sroa on such functions).
+    void promote_single_definitions()
+    {
+        if (!run_locals_ || single_definitions_.empty()) {
+            return;
+        }
+        std::vector<llvm::AllocaInst*> promote;
+        promote.reserve(single_definitions_.size());
+        for (const auto reg : single_definitions_) {
+            auto* slot = llvm::dyn_cast_or_null<llvm::AllocaInst>(local_[reg]);
+            if (slot != nullptr && llvm::isAllocaPromotable(slot)) {
+                promote.push_back(slot);
+            }
+        }
+        if (promote.empty()) {
+            return;
+        }
+        llvm::DominatorTree tree(function_);
+        llvm::PromoteMemToReg(promote, tree);
     }
 
     // ---- Aliased formals (CompiledBody::alias_slots, closure audit 1(a)) ----
@@ -5814,9 +5875,13 @@ public:
         return flush_locals_ || body_.call_stack_base != 0U;
     }
 
-    /// Stores every local register to the register file.
+    /// Stores every local register to the register file (run-local ones
+    /// are dead after a run and stored at exits: none).
     void flush_local_registers()
     {
+        if (run_locals_) {
+            return;
+        }
         for (std::size_t reg = 0U; reg < local_.size(); ++reg) {
             if (local_[reg] == nullptr) {
                 continue;
@@ -5849,6 +5914,13 @@ private:
         const std::uint32_t reg)
     {
         if (reg < local_.size() && local_[reg] != nullptr) {
+            if (run_locals_) {
+                // The X plane stays in the register file: two-state code
+                // writes it only where the full code continues
+                // (guard_known).
+                return { local_[reg], builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                                          static_cast<std::uint64_t>(reg) * 2U + 1U) };
+            }
             return { builder_.CreateConstInBoundsGEP1_64(i64_, local_[reg], 0U),
                 builder_.CreateConstInBoundsGEP1_64(i64_, local_[reg], 1U) };
         }
@@ -5880,10 +5952,14 @@ private:
         // Unoptimized code spills every value live across a block boundary,
         // so a body whose loops run around calls or suspensions keeps its
         // registers in the frame unless the optimizing backend compiles it.
+        // Run-local registers (run_locals_) need none of these: an exit
+        // stores what the code that continues reads, a normal exit nothing.
         if (!local_registers_ || disabled
-            || (resume_points_ != nullptr && !resume_points_->empty())
-            || (!optimizing_
-                && (!body_.resume_entries.empty() || body_.call_stack_base != 0U))) {
+            || (!run_locals_
+                && ((resume_points_ != nullptr && !resume_points_->empty())
+                    || (!optimizing_
+                        && (!body_.resume_entries.empty()
+                            || body_.call_stack_base != 0U))))) {
             return;
         }
         const auto size = static_cast<std::uint32_t>(body_.code.size());
@@ -6359,9 +6435,149 @@ private:
             if (test(written, reg) && !test(live_in, reg) && !test(pinned, reg)
                 && reg < body_.register_widths.size()
                 && body_.register_widths[reg] <= 64U && (two_state_ || !tracked(reg))
-                && (body_.shadow_base == 0U || reg < body_.shadow_base)) {
+                && (body_.shadow_base == 0U || reg < body_.shadow_base)
+                && (!run_locals_
+                    || !std::ranges::binary_search(*post_run_reads_, reg))) {
                 // Placeholder; emit() creates the slot.
                 local_[reg] = registers_;
+            }
+        }
+        if (!run_locals_) {
+            return;
+        }
+        // Run-local registers: a compact index each, then the registers each
+        // exit stores (defined there and read by the code that continues),
+        // from must-defined sets and backward liveness over the same blocks.
+        std::vector<std::uint32_t> index_of(count, std::numeric_limits<std::uint32_t>::max());
+        std::vector<std::uint32_t> run_local;
+        for (std::uint32_t reg = 0U; reg < count; ++reg) {
+            if (local_[reg] != nullptr) {
+                index_of[reg] = static_cast<std::uint32_t>(run_local.size());
+                run_local.push_back(reg);
+            }
+        }
+        if (run_local.empty()) {
+            return;
+        }
+        const auto lwords = (run_local.size() + 63U) / 64U;
+        // (Live sets by instruction: a body too large for them keeps its
+        // registers in the register file.)
+        constexpr std::size_t live_words_limit = std::size_t { 1 } << 21U;
+        if (static_cast<std::size_t>(size + 1U) * lwords > live_words_limit) {
+            std::ranges::fill(local_, nullptr);
+            return;
+        }
+        const auto lset = [&](Bits& bits, const std::uint32_t reg, const bool value) {
+            const auto index = index_of[reg];
+            if (index == std::numeric_limits<std::uint32_t>::max()) {
+                return;
+            }
+            const auto bit = std::uint64_t { 1 } << (index % 64U);
+            bits[index / 64U] = value ? (bits[index / 64U] | bit) : (bits[index / 64U] & ~bit);
+        };
+        // Backward liveness: live_at[at] holds what is read from `at` on
+        // before being written (live_at[size]: nothing, after the run).
+        std::vector<std::uint64_t> live_at((static_cast<std::size_t>(size) + 1U) * lwords, 0U);
+        const auto live_of = [&](const std::uint32_t at) {
+            return std::span<std::uint64_t> { live_at.data() + static_cast<std::size_t>(at) * lwords,
+                lwords };
+        };
+        Bits live(lwords, 0U);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto block = blocks; block-- > 0U;) {
+                std::ranges::fill(live, 0U);
+                for (const auto successor : successors[block]) {
+                    if (successor == exit_block) {
+                        continue;
+                    }
+                    const auto in_successor = live_of(block_begin[successor]);
+                    for (std::size_t word = 0U; word < lwords; ++word) {
+                        live[word] |= in_successor[word];
+                    }
+                }
+                for (auto at = block_end(block); at-- > block_begin[block];) {
+                    const auto& inst = body_.code[at];
+                    bool writes = false;
+                    (void)operands(inst, writes);
+                    if (writes && inst.d < count) {
+                        lset(live, inst.d, false);
+                    }
+                    for (const auto reg : reads) {
+                        if (reg < count) {
+                            lset(live, reg, true);
+                        }
+                    }
+                    auto target = live_of(at);
+                    if (!std::ranges::equal(target, live)) {
+                        std::ranges::copy(live, target.begin());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Forward: must-defined at each instruction; the exit sets.
+        exit_begin_.assign(static_cast<std::size_t>(size) + 1U, 0U);
+        after_begin_.assign(static_cast<std::size_t>(size) + 1U, 0U);
+        exit_registers_.clear();
+        after_registers_.clear();
+        std::vector<std::uint32_t> definitions(run_local.size(), 0U);
+        Bits defined(lwords, 0U);
+        for (std::uint32_t block = 0U; block < blocks; ++block) {
+            if (reached[block] != 0U) {
+                std::ranges::fill(defined, 0U);
+                for (std::size_t index = 0U; index < run_local.size(); ++index) {
+                    if (test(in[block], run_local[index])) {
+                        defined[index / 64U] |= std::uint64_t { 1 } << (index % 64U);
+                    }
+                }
+            }
+            for (auto at = block_begin[block]; at < block_end(block); ++at) {
+                exit_begin_[at] = static_cast<std::uint32_t>(exit_registers_.size());
+                after_begin_[at] = static_cast<std::uint32_t>(after_registers_.size());
+                const auto& inst = body_.code[at];
+                bool writes = false;
+                (void)operands(inst, writes);
+                if (writes && inst.d < count && index_of[inst.d] != std::numeric_limits<std::uint32_t>::max()) {
+                    ++definitions[index_of[inst.d]];
+                }
+                if (reached[block] == 0U) {
+                    continue;
+                }
+                // A deoptimization inside an inline shaped operation resumes
+                // at its load (shaped_resume).
+                const auto resume = inst.op == KOp::shaped
+                        && (inst.flags & detail::shaped_inline) != 0U
+                    ? std::min(detail::shaped_resume(inst), size) : at;
+                const auto here = live_of(at);
+                const auto there = live_of(resume);
+                for (std::size_t index = 0U; index < run_local.size(); ++index) {
+                    const auto word = index / 64U;
+                    const auto bit = std::uint64_t { 1 } << (index % 64U);
+                    if ((defined[word] & bit) != 0U
+                        && ((here[word] | there[word]) & bit) != 0U) {
+                        exit_registers_.push_back(run_local[index]);
+                    }
+                }
+                if (writes && inst.d < count) {
+                    lset(defined, inst.d, true);
+                }
+                const auto next = live_of(at + 1U);
+                for (std::size_t index = 0U; index < run_local.size(); ++index) {
+                    const auto word = index / 64U;
+                    const auto bit = std::uint64_t { 1 } << (index % 64U);
+                    if ((defined[word] & bit) != 0U && (next[word] & bit) != 0U) {
+                        after_registers_.push_back(run_local[index]);
+                    }
+                }
+            }
+        }
+        exit_begin_[size] = static_cast<std::uint32_t>(exit_registers_.size());
+        after_begin_[size] = static_cast<std::uint32_t>(after_registers_.size());
+        single_definitions_.clear();
+        for (std::size_t index = 0U; index < run_local.size(); ++index) {
+            if (definitions[index] == 1U) {
+                single_definitions_.push_back(run_local[index]);
             }
         }
     }
@@ -6426,7 +6642,7 @@ private:
             // value with either completes the instruction on the reference
             // path. A 'U' mask comes only from a load (last_unknown_).
             builder_.CreateStore(value.a, base);
-            if (reg < local_.size() && local_[reg] != nullptr) {
+            if (reg < local_.size() && local_[reg] != nullptr && !run_locals_) {
                 builder_.CreateStore(constant(0U), high);
             }
             llvm::Value* unknown = tracked(reg) && last_unknown_ != nullptr
@@ -6513,7 +6729,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, next);
+            failure_target(), next);
         builder_.SetInsertPoint(next);
         spine_.insert(next);
     }
@@ -6546,7 +6762,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, next);
+            failure_target(), next);
         builder_.SetInsertPoint(next);
         spine_.insert(next);
     }
@@ -6598,7 +6814,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, checked);
+            failure_target(), checked);
         builder_.SetInsertPoint(checked);
         if (two_state_) {
             auto* full = llvm::BasicBlock::Create(context_, "variable_unknown", &function_);
@@ -6647,7 +6863,54 @@ private:
             frame_field(44U));
         builder_.CreateStore(llvm::ConstantInt::get(i32_, 4U),
             frame_field(40U));
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(continue_target());
+    }
+
+    /// The block an exit inside the current instruction branches to: the
+    /// failure block, which returns to the kernel, after storing the
+    /// run-local registers the code that continues at the instruction (the
+    /// full code, the reference evaluator) reads.
+    [[nodiscard]] llvm::BasicBlock* failure_target()
+    {
+        return exit_target(false);
+    }
+
+    /// As failure_target, for an exit after the instruction completed
+    /// (continue_in_full_code).
+    [[nodiscard]] llvm::BasicBlock* continue_target()
+    {
+        return exit_target(true);
+    }
+
+    [[nodiscard]] llvm::BasicBlock* exit_target(const bool after)
+    {
+        const auto& begin = after ? after_begin_ : exit_begin_;
+        if (!run_locals_ || static_cast<std::size_t>(at_) + 1U >= begin.size()) {
+            return failure_block_;
+        }
+        const auto& registers = after ? after_registers_ : exit_registers_;
+        if (begin[at_] == begin[at_ + 1U]) {
+            return failure_block_;
+        }
+        if (exit_at_ != at_) {
+            exit_at_ = at_;
+            exit_block_ = nullptr;
+            after_block_ = nullptr;
+        }
+        auto*& block = after ? after_block_ : exit_block_;
+        if (block == nullptr) {
+            block = llvm::BasicBlock::Create(context_, after ? "store_after" : "store_live",
+                &function_);
+            llvm::IRBuilder<> store(block);
+            for (auto index = begin[at_]; index < begin[at_ + 1U]; ++index) {
+                const auto reg = registers[index];
+                store.CreateStore(store.CreateLoad(i64_, local_[reg]),
+                    store.CreateConstInBoundsGEP1_64(i64_, registers_,
+                        static_cast<std::uint64_t>(reg) * 2U));
+            }
+            store.CreateBr(failure_block_);
+        }
+        return block;
     }
 
     /// A shared program's invocation (REPLAN C1 B1): with a planned site
@@ -8150,7 +8413,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         auto* failed = builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U));
         auto* next = llvm::BasicBlock::Create(context_, "ok", &function_);
-        builder_.CreateCondBr(failed, failure_block_, next);
+        builder_.CreateCondBr(failed, failure_target(), next);
         builder_.SetInsertPoint(next);
         // Helpers may write slots; slot loads must not be reused across them.
     }
@@ -10023,7 +10286,7 @@ private:
                 builder_.CreateOr(builder_.CreateZExt(error, i64_),
                     constant(std::uint64_t { inst.sub } << 32U)),
                 constant(inst.imm_a) });
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
         store_register(inst.d, { value, constant(0U) });
     }
@@ -12280,7 +12543,7 @@ private:
                     { ptr_, i32_, i64_, i64_ }, false);
                 builder_.CreateCall(type, helper_symbol("fsim_sk_dyn_stream_wide", type),
                     { frame_, llvm::ConstantInt::get(i32_, at), size, constant(inst.imm_b) });
-                builder_.CreateBr(failure_block_);
+                builder_.CreateBr(failure_target());
                 builder_.SetInsertPoint(next);
             }
             store_register(inst.d, stream_gather(bits, constant(0U), size, inst.imm_b));
@@ -15135,7 +15398,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, done);
+            failure_target(), done);
     }
 
     /// A write through a dynamic index (imm_a: the slot's words per plane,
@@ -15402,7 +15665,7 @@ private:
                         builder_.CreateSelect(builder_.CreateAnd(known, in_range),
                             llvm::ConstantInt::get(i32_, 4U),
                             llvm::ConstantInt::get(i32_, 3U)) });
-                builder_.CreateBr(failure_block_);
+                builder_.CreateBr(failure_target());
                 builder_.SetInsertPoint(next);
             }
         }
@@ -16175,7 +16438,7 @@ private:
         builder_.CreateCall(type, callee,
             { frame_, llvm::ConstantInt::get(i32_, at),
                 llvm::ConstantInt::get(i32_, 2U) });
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
     }
 
@@ -16636,7 +16899,7 @@ private:
         builder_.CreateCall(type, callee,
             { frame_, llvm::ConstantInt::get(i32_, at),
                 llvm::ConstantInt::get(i32_, 2U) });
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
     }
 
@@ -16661,7 +16924,7 @@ private:
         auto* callee = helper_symbol("fsim_sk_fail", type);
         builder_.CreateCall(type, callee,
             { frame_, llvm::ConstantInt::get(i32_, at), reason });
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
     }
 
@@ -17857,7 +18120,7 @@ private:
             { frame_, llvm::ConstantInt::get(i32_, at),
                 builder_.CreateSelect(builder_.CreateAnd(known, in_range),
                     llvm::ConstantInt::get(i32_, 4U), llvm::ConstantInt::get(i32_, 3U)) });
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
         last_unknown_ = selected_unknown;
         return bit;
@@ -18186,7 +18449,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -18273,7 +18536,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -19791,7 +20054,7 @@ private:
         auto* status = fetch.CreateLoad(i32_,
             fetch.CreateConstInBoundsGEP1_64(i8_, frame_, 40U));
         fetch.CreateCondBr(fetch.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, rest);
+            failure_target(), rest);
         if (current) {
             builder_.SetInsertPoint(rest);
         }
@@ -22826,7 +23089,7 @@ private:
                 auto* status = builder_.CreateLoad(i32_, frame_field(40U));
                 builder_.CreateCondBr(
                     builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-                    failure_block_, checked);
+                    failure_target(), checked);
                 builder_.SetInsertPoint(checked);
                 builder_.CreateCondBr(
                     builder_.CreateICmpNE(due, llvm::ConstantInt::get(i32_, 0U)),
@@ -23096,7 +23359,7 @@ private:
                 builder_.CreateCall(type, callee,
                     { frame_, llvm::ConstantInt::get(i32_, at),
                         llvm::ConstantInt::get(i32_, 1U) });
-                builder_.CreateBr(failure_block_);
+                builder_.CreateBr(failure_target());
             }
             break;
         }
@@ -23793,7 +24056,7 @@ private:
             builder_.CreateICmpEQ(header, constant(save.identity)), fast, slow);
         builder_.SetInsertPoint(slow);
         call_effect(at, Pair { depth, constant(0U) }, zero_pair(), zero_pair(), 2U);
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(fast);
         copy_frame_items(save, base, false);
         for (auto item = save.item_begin; item < save.item_end; ++item) {
@@ -23835,7 +24098,7 @@ private:
         builder_.CreateBr(fast);
         builder_.SetInsertPoint(slow);
         call_effect(at, pointer, zero_pair(), zero_pair(), 2U);
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(fast);
         auto* entries = builder_.CreateLoad(ptr_, stack);
         builder_.CreateStore(constant(inst.imm_a),
@@ -23875,7 +24138,7 @@ private:
         builder_.SetInsertPoint(slow);
         // The helper reports the reference failure for this return.
         call_effect(at, pointer, zero_pair(), zero_pair(), 2U);
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
     }
 
     void emit_call(const KInst& inst, const std::uint32_t at)
@@ -23902,7 +24165,7 @@ private:
         builder_.CreateCondBr(ok, fast, slow);
         builder_.SetInsertPoint(slow);
         call_effect(at, pointer, zero_pair(), zero_pair(), 2U);
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(fast);
         auto* entry = builder_.CreateAdd(depth, constant(inst.y));
         builder_.CreateStore(constant(inst.imm_a), register_word(entry, 0U));
@@ -23931,7 +24194,7 @@ private:
             builder_.SetInsertPoint(invalid);
             call_effect(at, Pair { constant(1U), constant(0U) }, zero_pair(),
                 zero_pair(), 2U);
-            builder_.CreateBr(failure_block_);
+            builder_.CreateBr(failure_target());
             return;
         }
         if ((inst.flags & detail::flag_linear) != 0U) {
@@ -23970,7 +24233,7 @@ private:
         builder_.SetInsertPoint(slow);
         // The helper reports the reference failure for this return.
         call_effect(at, pointer, zero_pair(), zero_pair(), 2U);
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
     }
 
     [[nodiscard]] Pair insert(const Pair target, const Pair source,
@@ -24075,7 +24338,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -24221,7 +24484,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -24309,7 +24572,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -25034,7 +25297,7 @@ private:
         auto* status = builder_.CreateLoad(i32_, frame_field(40U));
         builder_.CreateCondBr(
             builder_.CreateICmpNE(status, llvm::ConstantInt::get(i32_, 0U)),
-            failure_block_, after);
+            failure_target(), after);
         builder_.SetInsertPoint(after);
     }
 
@@ -25094,7 +25357,7 @@ private:
         builder_.CreateStore(llvm::ConstantInt::get(i32_, continue_point(0U)),
             frame_field(44U));
         builder_.CreateStore(llvm::ConstantInt::get(i32_, 4U), frame_field(40U));
-        builder_.CreateBr(failure_block_);
+        builder_.CreateBr(failure_target());
         builder_.SetInsertPoint(next);
     }
 
@@ -25109,6 +25372,34 @@ private:
     bool vhdl_ { };
     /// StaticKernelTemplate::observer_hooks.
     bool observer_hooks_ { };
+    /// StaticKernelTemplate::post_run_reads.
+    const std::vector<std::uint32_t>* post_run_reads_ { };
+    /// Run-local registers (closure item 2, two-state code): a register
+    /// every run writes before reading it and nothing reads after the run
+    /// (post_run_reads) lives on the function's stack, one word (two-state
+    /// code has no X plane), with no initial value. Registers written once
+    /// become SSA values (promote_single_definitions); the others stay
+    /// stack slots, which the fast register allocator handles better than
+    /// phis. No exit flushes them all: each exit stores the ones the code
+    /// that continues reads (failure_target, continue_target), which are
+    /// defined there; a normal exit stores none.
+    bool run_locals_ { };
+    /// By instruction (CSR, size + 1 offsets): the run-local registers
+    /// defined before it and read from it on (or from its deoptimization's
+    /// resume position), which an exit inside it stores; and those defined
+    /// after it and read from the next instruction on, which an exit that
+    /// continues after it (continue_in_full_code) stores.
+    std::vector<std::uint32_t> exit_begin_;
+    std::vector<std::uint32_t> exit_registers_;
+    std::vector<std::uint32_t> after_begin_;
+    std::vector<std::uint32_t> after_registers_;
+    /// Run-local registers written by exactly one instruction.
+    std::vector<std::uint32_t> single_definitions_;
+    /// The current instruction's exit blocks (failure_target,
+    /// continue_target), at exit_at_.
+    llvm::BasicBlock* exit_block_ { };
+    llvm::BasicBlock* after_block_ { };
+    std::uint32_t exit_at_ { std::numeric_limits<std::uint32_t>::max() };
     std::uint32_t at_ { };
     llvm::Value* guarded_unknown_ { };
     /// Per register: its local slot, or null when it lives in the frame.
@@ -26015,7 +26306,7 @@ private:
                 templates[index].vhdl,
                 templates[index].two_state,
                 templates[index].resume_points, templates[index].vhdl,
-                templates[index].observer_hooks);
+                templates[index].observer_hooks, templates[index].post_run_reads);
             if (starts != nullptr) {
                 emitter.chunk(*starts, part);
             }
@@ -26035,6 +26326,11 @@ private:
             emitter.outline_stores(outline_size != 0U && tier == 0U
                 && templates[index].body->code.size() >= outline_size);
             emitter.emit();
+            // Run-local stack slots stay slots below the optimizing tier
+            // (the pipeline below).
+            if (emitter.run_locals() && tier != 2U) {
+                target.addFnAttr(run_locals_attribute);
+            }
             };
             const auto starts = body_chunks(*templates[index].body);
             if (starts.empty()) {
@@ -26133,13 +26429,47 @@ private:
             const char* custom = std::getenv(tier == 2U
                     && std::getenv("FSIM_STATIC_KERNEL_HOT_PIPELINE") != nullptr
                 ? "FSIM_STATIC_KERNEL_HOT_PIPELINE" : "FSIM_STATIC_KERNEL_PIPELINE");
-            if (auto error = builder.parsePassPipeline(pipeline,
-                    custom != nullptr  ? custom
-                        : tier != 0U   ? "function(sroa,early-cse,dse,simplifycfg)"
-                                       : "function(sroa,simplifycfg)")) {
-                throw std::runtime_error(error_text(std::move(error)));
+            const bool slots = custom == nullptr && tier != 2U
+                && std::ranges::any_of(*module, [](const llvm::Function& function) {
+                       return function.hasFnAttribute(run_locals_attribute);
+                   });
+            if (!slots) {
+                if (auto error = builder.parsePassPipeline(pipeline,
+                        custom != nullptr  ? custom
+                            : tier != 0U   ? "function(sroa,early-cse,dse,simplifycfg)"
+                                           : "function(sroa,simplifycfg)")) {
+                    throw std::runtime_error(error_text(std::move(error)));
+                }
+                pipeline.run(*module, module_analyses);
+            } else {
+                // Functions with run-local slots (run_locals_attribute) take
+                // the same passes but sroa, which would make them phis; cold
+                // ones fold what promotion left (a constant register's
+                // truncation and extension: x.vhd's loop 56.5 -> 49.5
+                // instructions per iteration, closure item 2).
+                llvm::FunctionPassManager promoting;
+                llvm::FunctionPassManager keeping;
+                if (auto error = builder.parsePassPipeline(promoting,
+                        tier != 0U ? "sroa,early-cse,dse,simplifycfg" : "sroa,simplifycfg")) {
+                    throw std::runtime_error(error_text(std::move(error)));
+                }
+                if (auto error = builder.parsePassPipeline(keeping,
+                        tier != 0U ? "early-cse,dse,simplifycfg" : "instsimplify,simplifycfg")) {
+                    throw std::runtime_error(error_text(std::move(error)));
+                }
+                for (auto& function : *module) {
+                    if (function.isDeclaration()) {
+                        continue;
+                    }
+                    const bool keep = function.hasFnAttribute(run_locals_attribute);
+                    if (keep) {
+                        function.removeFnAttr(run_locals_attribute);
+                    }
+                    const auto preserved = (keep ? keeping : promoting).run(function,
+                        function_analyses);
+                    function_analyses.invalidate(function, preserved);
+                }
             }
-            pipeline.run(*module, module_analyses);
         }
         // simplifycfg merges branch conditions into i1 selects with a
         // constant arm, which the fast instruction selector cannot select:
@@ -26598,6 +26928,13 @@ private:
             append_all(*code.resume_points);
         } else {
             append(std::size_t { 0 });
+        }
+        // (Two-state code keeps run-local registers by them.)
+        if (code.two_state && code.post_run_reads != nullptr) {
+            append(std::uint8_t { 1 });
+            append_all(*code.post_run_reads);
+        } else {
+            append(std::uint8_t { 0 });
         }
         append(body.code.size());
         for (const auto& inst : body.code) {

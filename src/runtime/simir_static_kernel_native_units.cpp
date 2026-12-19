@@ -2139,6 +2139,8 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     std::vector<std::uint8_t> template_partition(templates_.size(), 0U);
     std::vector<std::uint8_t> template_program(templates_.size(), 0U);
     std::vector<std::uint8_t> template_vhdl(templates_.size(), 0U);
+    std::vector<std::vector<std::uint32_t>> results;
+    std::vector<std::uint8_t> is_program_member;
     // Templates whose every unit is a program member specialized on
     // constant arguments (R7 S7): 1 such, 2 another unit seen.
     std::vector<std::uint8_t> template_copy(templates_.size(), 0U);
@@ -2177,6 +2179,9 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             }
         }
         std::vector<std::vector<std::uint32_t>> callees(members_.size());
+        // Per program member: the registers its invocations read after it
+        // runs (post_run_reads_).
+        results.assign(members_.size(), { });
         Operation scratch;
         for (std::uint32_t index = 0U; index < members_.size(); ++index) {
             const auto& member = members_[index];
@@ -2201,6 +2206,25 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                 }
                 if (callee < members_.size() && callee != index) {
                     list.push_back(callee);
+                }
+                // What the invocation reads after the callee's run: the
+                // registers it copies back and the callee's windows
+                // (copy_windows makes them copies too).
+                if (callee < members_.size()) {
+                    auto& reads = results[callee];
+                    for (const auto& copy : invoke->copies) {
+                        if (copy.out && copy.kind == SubprogramRegisterKind::packed) {
+                            reads.push_back(copy.callee);
+                        }
+                    }
+                    if (invoke->callee < impl_.subprograms.size()
+                        && impl_.subprograms[invoke->callee] != nullptr) {
+                        for (const auto& window : impl_.subprograms[invoke->callee]->windows) {
+                            if (window.kind == SubprogramRegisterKind::packed) {
+                                reads.push_back(window.reg);
+                            }
+                        }
+                    }
                 }
             };
             if (member.operations_source != nullptr) {
@@ -2246,6 +2270,7 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                     callees[program].end());
             }
         }
+        is_program_member = is_program;
         for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
             const auto member = units[unit].member;
             if (member != no_slot && is_program[member] != 0U && invokers[member] > 1U) {
@@ -2371,6 +2396,31 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
         if (templates[index].two_state) {
             templates[index].resume_points = &continuations_[index];
         }
+    }
+    // The registers read after a template's runs (run-local registers,
+    // closure item 2): a program member's invocations read their results,
+    // anything else may read a member's variables (VHPI) between its
+    // activations. A partition or group unit has none.
+    post_run_reads_.assign(templates.size(), { });
+    for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
+        auto& reads = post_run_reads_[template_of_unit[unit]];
+        const auto member = units[unit].member;
+        if (member != no_slot && member < is_program_member.size()
+            && is_program_member[member] != 0U) {
+            reads.insert(reads.end(), results[member].begin(), results[member].end());
+        } else if (member != no_slot) {
+            for (const auto reg : templates_[template_of_unit[unit]]->variable_stores) {
+                if (reg != no_variable_store) {
+                    reads.push_back(reg);
+                }
+            }
+        }
+    }
+    for (std::size_t index = 0U; index < templates.size(); ++index) {
+        auto& reads = post_run_reads_[index];
+        std::ranges::sort(reads);
+        reads.erase(std::ranges::unique(reads).begin(), reads.end());
+        templates[index].post_run_reads = &reads;
     }
     template_codes_ = templates;
     StaticKernelNativeHelpers helpers;

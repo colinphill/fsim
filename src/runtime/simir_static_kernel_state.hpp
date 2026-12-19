@@ -5762,6 +5762,10 @@ private:
     /// Per template: the instructions its full code continues two-state
     /// code at (StaticKernelTemplate::resume_points); sized once.
     std::vector<std::vector<std::uint32_t>> continuations_;
+    /// Per template: the registers read after its runs
+    /// (StaticKernelTemplate::post_run_reads); sized once, with
+    /// continuations_.
+    std::vector<std::vector<std::uint32_t>> post_run_reads_;
     std::vector<std::uint32_t> lazy_pending_;
     /// Tiered like nvc (BF, owner 12-05): lazy templates are compiled on a
     /// thread of their own while the kernel goes on interpreting them, and

@@ -124,7 +124,7 @@ inline void append_sva_plan(std::string& text,
 {
     std::string identity;
     for (const char* name : { "FSIM_STATIC_KERNEL_LOCAL_REGISTERS",
-             "FSIM_STATIC_KERNEL_VHDL_LOCALS",
+             "FSIM_STATIC_KERNEL_VHDL_LOCALS", "FSIM_STATIC_KERNEL_RUN_LOCALS",
              "FSIM_STATIC_KERNEL_OPT_MAX_SIZE",
              "FSIM_STATIC_KERNEL_OPT_MIN_SIZE", "FSIM_STATIC_KERNEL_OPT_FULL",
              "FSIM_STATIC_KERNEL_OPT_LEVEL",
@@ -305,6 +305,11 @@ inline void append_sva_plan(std::string& text,
     }
     if (!code.two_state && code.resume_points != nullptr) {
         append_all(*code.resume_points);
+    }
+    // (Two-state code keeps run-local registers by them.)
+    if (code.two_state && code.post_run_reads != nullptr) {
+        append(std::uint8_t { 1 });
+        append_all(*code.post_run_reads);
     }
     flush();
     static constexpr char digits[] = "0123456789abcdef";
