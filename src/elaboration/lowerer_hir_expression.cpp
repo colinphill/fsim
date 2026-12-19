@@ -6992,10 +6992,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             range.kind = semantic::vhdl::RangeKind::array_index;
             range.left = named->left;
             range.right = named->right;
-            range.descending = false;
-            if (formal_slice_descending(aggregate).value_or(false)) {
+            range.descending = named->descending && !named->null_range();
+            // (A formal shaped by one slice takes that slice's direction.)
+            if (formal_slice_descending(aggregate).value_or(range.descending)
+                != range.descending) {
                 std::swap(*range.left, *range.right);
-                range.descending = true;
+                range.descending = !range.descending;
             }
             effective->constraints.push_back(range);
             effective->unconstrained = false;
@@ -8391,8 +8393,13 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
         if (!bounds) {
             return std::nullopt;
         }
-        const std::optional<std::int64_t> low = bounds->left;
-        const std::optional<std::int64_t> high = bounds->right;
+        // The smallest and the largest choice: a type with a descending
+        // index subtype has its bounds the other way round (9.3.3.3).
+        const bool from_high = bounds->descending && !bounds->null_range();
+        const std::optional<std::int64_t> low
+            = from_high ? bounds->right : bounds->left;
+        const std::optional<std::int64_t> high
+            = from_high ? bounds->left : bounds->right;
         const auto distance = index_distance(*low, *high);
         if (distance == std::numeric_limits<std::uint64_t>::max()
             || distance + 1U > std::numeric_limits<std::size_t>::max()) {
@@ -8859,6 +8866,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             semantic::vhdl::RangeConstraint materialized;
             materialized.left = named->left;
             materialized.right = named->right;
+            materialized.descending = named->descending && !named->null_range();
             resolved_range = std::move(materialized);
             range = &*resolved_range;
         } else if (element_count != 0U
@@ -8992,6 +9000,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             semantic::vhdl::RangeConstraint materialized;
             materialized.left = named->left;
             materialized.right = named->right;
+            materialized.descending = named->descending && !named->null_range();
             resolved_range = std::move(materialized);
             range = &*resolved_range;
         }

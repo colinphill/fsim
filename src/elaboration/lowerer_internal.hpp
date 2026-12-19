@@ -1700,6 +1700,11 @@ private:
         std::int64_t left { };
         std::int64_t right { };
         bool descending { };
+        // A range with no value (IEEE 1076-2008 5.2.1).
+        [[nodiscard]] bool null_range() const noexcept
+        {
+            return descending ? left < right : left > right;
+        }
     };
     struct HirVhdlFunctionResultShape {
         std::size_t width { };

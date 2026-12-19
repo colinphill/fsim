@@ -4912,9 +4912,11 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
                 return association.positional();
             })) {
         const auto bounds = hir_vhdl_named_aggregate_bounds(*value->vhdl);
-        if (!bounds || bounds->left > bounds->right) {
+        if (!bounds || bounds->null_range()) {
             return std::nullopt;
         }
+        const auto low = std::min(bounds->left, bounds->right);
+        const auto high = std::max(bounds->left, bounds->right);
         const auto distance = index_distance(bounds->left, bounds->right);
         if (distance >= static_cast<std::uint64_t>(
                 std::numeric_limits<std::int64_t>::max())) {
@@ -4957,9 +4959,8 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
         if (proven_width != nullptr) {
             *proven_width = count * open->element_width;
         }
-        return descending
-            ? HirPackedRange { bounds->right, bounds->left, true }
-            : HirPackedRange { bounds->left, bounds->right, false };
+        return descending ? HirPackedRange { high, low, true }
+                          : HirPackedRange { low, high, false };
     }
     const auto positional_aggregate = value->vhdl->kind == Kind::aggregate
         && std::ranges::all_of(value->vhdl->associations,
