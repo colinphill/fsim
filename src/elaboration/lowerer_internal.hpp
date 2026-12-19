@@ -1605,6 +1605,9 @@ private:
     // hir_constant_integer gives such a name's BIT encoding, 1).
     [[nodiscard]] std::optional<std::int64_t> hir_vhdl_logic9_position(
         semantic::ExpressionId expression) const;
+    // Whether a value of a VHDL type has a scalar part of STD_ULOGIC or a
+    // subtype of it (16.7): through subtypes, array and record elements.
+    [[nodiscard]] bool hir_vhdl_type_holds_logic9(semantic::TypeId type) const;
     // One arm of a case statement, as FSM coverage reads it.
     struct HirCoverageFsmArm {
         std::span<const semantic::ExpressionId> choices;

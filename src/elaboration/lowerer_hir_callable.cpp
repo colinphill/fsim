@@ -17630,6 +17630,24 @@ std::optional<Lowerer::HirCallableType> Lowerer::hir_callable_type(
             && *standard_storage_domain != frontend::ValueDomain::String) {
             result.domain = *standard_storage_domain;
             result.signed_value = false;
+        } else if (composite && result.domain == frontend::ValueDomain::Unknown
+            && subtype->domain == semantic::vhdl::ValueDomain::unknown
+            && definition && definition->vhdl != nullptr
+            && (definition->vhdl->form == semantic::vhdl::TypeForm::array
+                || definition->vhdl->form == semantic::vhdl::TypeForm::record)) {
+            // Its base's domain when known; Logic9 when a scalar of a
+            // nine-valued type is part of the value (R63-1: a function's
+            // array of STD_LOGIC_VECTOR result was two-state, `c := f(x)`
+            // stored XX01 for UXLH); otherwise two-state as before (a
+            // record of INTEGER or BIT elements holds no other value).
+            const auto base = vhdl_value_domain(definition->vhdl->base.domain);
+            result.domain = callable_scalar_domain(base)
+                    && base != frontend::ValueDomain::Integer
+                ? base
+                : hir_vhdl_type_holds_logic9(definition->vhdl->id)
+                ? frontend::ValueDomain::Logic9
+                : frontend::ValueDomain::Bit2;
+            result.signed_value = false;
         } else if (composite
             && (!callable_scalar_domain(result.domain)
                 || (result.domain == frontend::ValueDomain::Integer
@@ -17646,6 +17664,51 @@ std::optional<Lowerer::HirCallableType> Lowerer::hir_callable_type(
         return std::nullopt;
     }
     return result;
+}
+
+bool Lowerer::hir_vhdl_type_holds_logic9(const semantic::TypeId type_id) const
+{
+    // Whether a value of the type has a scalar part of a nine-valued type
+    // (IEEE.STD_LOGIC_1164's STD_ULOGIC or a subtype of it, 16.7): through
+    // subtypes, array elements and record elements.
+    std::unordered_set<std::uint32_t> visiting;
+    const auto holds = [&](const auto& self, const semantic::TypeId id) -> bool {
+        if (!id.valid() || !visiting.insert(id.value()).second) {
+            return false;
+        }
+        if (semantic::vhdl_native_logic9(*specialized_hir_unit_, id)) {
+            return true;
+        }
+        const auto type = specialized_hir_unit_->find_type(id);
+        if (!type || type->vhdl == nullptr) {
+            return false;
+        }
+        const auto& definition = *type->vhdl;
+        const auto part = [&](const semantic::vhdl::SubtypeIndication& subtype) {
+            const auto effective = hir_effective_vhdl_subtype(subtype);
+            if (effective
+                && effective->domain == semantic::vhdl::ValueDomain::logic9) {
+                return true;
+            }
+            const auto target = effective && effective->type_mark.target.valid()
+                ? effective->type_mark.target
+                : subtype.type_mark.target;
+            return self(self, target);
+        };
+        switch (definition.form) {
+        case semantic::vhdl::TypeForm::subtype:
+        case semantic::vhdl::TypeForm::alias:
+            return part(definition.base);
+        case semantic::vhdl::TypeForm::array:
+            return definition.element_subtype && part(*definition.element_subtype);
+        case semantic::vhdl::TypeForm::record:
+            return std::ranges::any_of(definition.record_elements,
+                [&](const auto& element) { return part(element.subtype); });
+        default:
+            return false;
+        }
+    };
+    return holds(holds, type_id);
 }
 
 bool Lowerer::hir_active_callable_formal(
