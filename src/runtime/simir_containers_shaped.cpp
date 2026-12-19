@@ -1532,6 +1532,17 @@ void execute_container_operation(const VhdlShaped& operation,
     case VhdlShapedOperation::equal_packed: {
         const auto& source = access.read_container(operation.source);
         require_shaped(id, pc, source);
+        // Equal values, whichever form holds them: a Logic9 payload and a
+        // Logic4 one of the same STD_ULOGIC values compare equal (9.2.3;
+        // R60-4: a filled array of STD_LOGIC_VECTOR compared unequal to
+        // the same values copied from an actual).
+        const auto same_values = [](const PackedLogic4& left, const PackedLogic4& right) {
+            if (left.is_logic9() == right.is_logic9()) {
+                return left == right;
+            }
+            return left.is_logic9() ? left == right.promoted_to_logic9()
+                                    : left.promoted_to_logic9() == right;
+        };
         bool same { };
         if (operation.operation == VhdlShapedOperation::equal) {
             const auto& other = access.read_container(operation.target);
@@ -1546,14 +1557,14 @@ void execute_container_operation(const VhdlShaped& operation,
             }
             same = same
                 && (source.elements.front().width() == 0U
-                    || source.elements.front() == other.elements.front());
+                    || same_values(source.elements.front(), other.elements.front()));
         } else {
             if (operation.operands.size() != 1U) {
                 container_error(id, pc, "malformed VHDL array comparison");
             }
             const auto& value = access.read(operation.operands.front());
             same = source.elements.front().width() == value.width()
-                && (value.width() == 0U || source.elements.front() == value);
+                && (value.width() == 0U || same_values(source.elements.front(), value));
         }
         access.write(operation.value,
             PackedLogic4::from_aval_bval(1U, same ? 1U : 0U, 0U));
