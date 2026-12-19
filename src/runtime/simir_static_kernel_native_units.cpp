@@ -196,6 +196,15 @@ void Interpreter::Impl::StaticKernel::run_compiled(const std::uint32_t member_in
             }
         }
         execute(*member.compiled, member_index);
+        if (member.native.two_state) {
+            // Two-state code writes register values only: every register
+            // must hold no X plane or 'U' mask when it runs. A bytecode run
+            // (before the lazy code installs) writes them, after the
+            // prologue's check said known: check again (R55-P1, a
+            // non-live register's X plane from a 'U' actual reached a
+            // program call's in-copy).
+            member.registers_known = registers_known(*member.compiled);
+        }
     };
     if (member.native.entry != nullptr
         && (!member.native.two_state

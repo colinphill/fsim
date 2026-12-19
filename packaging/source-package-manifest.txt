@@ -2574,6 +2574,7 @@ tests/fixtures/compliance/bf_vhdl_textio_read_heap_field.vhd
 tests/fixtures/compliance/bf_vhdl_textio_read_string_slice.vhd
 tests/fixtures/compliance/bf_vhdl_textio_write_control_character.vhd
 tests/fixtures/compliance/bf_vhdl_thread_procedure_waits.vhd
+tests/fixtures/compliance/bf_vhdl_two_state_code_after_kernel_bytecode_run.vhd
 tests/fixtures/compliance/bf_vhdl_two_state_copy_unwritten_formals.vhd
 tests/fixtures/compliance/bf_vhdl_two_state_unknown_arguments.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_alias_runtime_slice_relations.vhd
