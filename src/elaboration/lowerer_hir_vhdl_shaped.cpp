@@ -1390,6 +1390,66 @@ Lowerer::hir_vhdl_shaped_enumeration_bound(
     return std::nullopt;
 }
 
+std::optional<semantic::vhdl::SubtypeIndication>
+Lowerer::hir_vhdl_array_index_enumeration_subtype(
+    const semantic::ExpressionId prefix, const std::size_t dimension) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    std::optional<semantic::TypeId> target;
+    if (const auto subtype = hir_vhdl_expression_subtype(prefix)) {
+        target = subtype->type_mark.target;
+    } else if (const auto callee = hir_referenced_declaration(prefix)) {
+        // A call's result: its function's return type (4.2.1).
+        if (const auto declaration = specialized_hir_unit_->find_declaration(*callee);
+            declaration && declaration->vhdl != nullptr && declaration->vhdl->callable
+            && declaration->vhdl->callable->function
+            && declaration->vhdl->callable->return_type) {
+            target = declaration->vhdl->callable->return_type->type_mark.target;
+        }
+    }
+    const auto* const definition = target
+        ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, *target)
+        : nullptr;
+    if (definition == nullptr || definition->form != semantic::vhdl::TypeForm::array
+        || dimension >= definition->array_dimensions.size()) {
+        return std::nullopt;
+    }
+    const auto& index = definition->array_dimensions[dimension].index_subtype;
+    std::optional<semantic::vhdl::SubtypeIndication> indicated;
+    if (index.selected) {
+        if (const auto mark = specialized_hir_unit_->find_declaration(*index.selected);
+            mark && mark->vhdl != nullptr && mark->vhdl->subtype) {
+            indicated = *mark->vhdl->subtype;
+        }
+    } else if (index.standard != support::StandardDeclaration::none) {
+        indicated = semantic::vhdl::standard_subtype(index.standard);
+    }
+    auto effective = indicated ? hir_effective_vhdl_subtype(*indicated) : std::nullopt;
+    if (!effective) {
+        return std::nullopt;
+    }
+    const auto domain = vhdl_value_domain(effective->domain);
+    if (domain != frontend::ValueDomain::Bit2 && domain != frontend::ValueDomain::Boolean) {
+        return std::nullopt;
+    }
+    return effective;
+}
+
+std::optional<std::pair<frontend::ValueDomain, std::size_t>>
+Lowerer::hir_vhdl_call_result_enumeration_bound(
+    const semantic::ExpressionId call, const std::size_t dimension) const
+{
+    const auto index = hir_vhdl_array_index_enumeration_subtype(call, dimension);
+    if (!index || !index->executable_width || *index->executable_width == 0U
+        || *index->executable_width >= 64U) {
+        return std::nullopt;
+    }
+    return std::pair { vhdl_value_domain(index->domain),
+        static_cast<std::size_t>(*index->executable_width) };
+}
+
 std::optional<Lowerer::HirVhdlShapedAttributeUse>
 Lowerer::hir_vhdl_shaped_attribute(
     const semantic::ExpressionId expression_id) const
@@ -2084,6 +2144,12 @@ std::optional<std::size_t> Lowerer::hir_vhdl_shaped_width(
             : std::nullopt;
         use && (!use->dimension || hir_constant_integer(*use->dimension) == 1)
         && hir_vhdl_shaped_call_profile(use->call)) {
+        if (const auto bound = use->attribute != VhdlShapedAttribute::ascending
+                    && use->attribute != VhdlShapedAttribute::length
+                ? hir_vhdl_call_result_enumeration_bound(use->call, 0U)
+                : std::nullopt) {
+            return bound->second;
+        }
         return use->attribute == VhdlShapedAttribute::ascending
             ? 1U
             : static_cast<std::size_t>(
@@ -2159,6 +2225,12 @@ std::optional<frontend::ValueDomain> Lowerer::hir_vhdl_shaped_domain(
             : std::nullopt;
         use && (!use->dimension || hir_constant_integer(*use->dimension) == 1)
         && hir_vhdl_shaped_call_profile(use->call)) {
+        if (const auto bound = use->attribute != VhdlShapedAttribute::ascending
+                    && use->attribute != VhdlShapedAttribute::length
+                ? hir_vhdl_call_result_enumeration_bound(use->call, 0U)
+                : std::nullopt) {
+            return bound->first;
+        }
         return use->attribute == VhdlShapedAttribute::ascending
             ? frontend::ValueDomain::Boolean
             : frontend::ValueDomain::Integer;

@@ -228,6 +228,22 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         if (!container) {
             return std::optional<RegisterId> { };
         }
+        // A bound of an enumeration index is a value of the index type, of
+        // its width (16.2.3; audit r50 S1: `bit'image(f(x)'left)` printed 32
+        // digits): its position queried, then narrowed.
+        if (const auto enumeration = profile
+                    && *attribute != VhdlShapedAttribute::ascending
+                    && *attribute != VhdlShapedAttribute::length
+                ? hir_vhdl_call_result_enumeration_bound(source.operands.front(), *selected)
+                : std::nullopt) {
+            const auto position = query(*container, *attribute, *selected, 64U);
+            const auto value = allocate_register(enumeration->second, enumeration->first);
+            process_.operations.emplace_back(CopyRegister { value,
+                resize_register(position, enumeration->second, false) });
+            return std::optional { expected_width != 0U && expected_width != enumeration->second
+                    ? resize_register(value, expected_width, false)
+                    : value };
+        }
         const auto width = expected_width != 0U ? expected_width
             : static_cast<std::size_t>(
                   frontend::vhdl_predefined_integer_storage_width(

@@ -1891,6 +1891,18 @@ private:
     [[nodiscard]] std::optional<std::pair<frontend::ValueDomain, std::size_t>>
     hir_vhdl_shaped_enumeration_bound(
         semantic::ExpressionId expression_id, const HirVhdlShapedAttributeUse& use) const;
+    // The register domain and width of a 'LEFT/'RIGHT/'LOW/'HIGH of a call
+    // result (`f(x)'left`) whose array type's index type, at `dimension`
+    // (0-based), is an enumeration type: a value of that type (16.2.3).
+    [[nodiscard]] std::optional<std::pair<frontend::ValueDomain, std::size_t>>
+    hir_vhdl_call_result_enumeration_bound(
+        semantic::ExpressionId call, std::size_t dimension) const;
+    // The index subtype at `dimension` (0-based) of the array type of
+    // `prefix` (an object's or a call result's), when it is an enumeration
+    // subtype: the type of the prefix's bounds (16.2.3).
+    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
+    hir_vhdl_array_index_enumeration_subtype(
+        semantic::ExpressionId prefix, std::size_t dimension) const;
     // `element` constrained by the element constraints along `owner`'s
     // subtype chain (`t(open)(7 downto 0)`, IEEE 1076-2008 5.3.2.2), the
     // outermost taking precedence.

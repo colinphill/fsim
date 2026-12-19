@@ -32935,6 +32935,19 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             && attribute->scalar_subtype) {
             return attribute->scalar_subtype;
         }
+        // A bound of an array whose ranges only run time gives (a shaped
+        // object, a call result) is a value of its index type (16.2.3):
+        // that type, for an enumeration index (R48-P2: to_string printed
+        // the position's bits).
+        const auto dimension = source.operands.size() == 2U
+            ? hir_constant_integer(source.operands[1])
+            : std::optional<std::int64_t> { 1 };
+        if (dimension && *dimension >= 1) {
+            if (const auto index = hir_vhdl_array_index_enumeration_subtype(
+                    source.operands.front(), static_cast<std::size_t>(*dimension - 1))) {
+                return index;
+            }
+        }
     }
     if (source.kind == semantic::vhdl::ExpressionKind::call
         && hir_attribute_is(source, Attribute::left, Attribute::right)
