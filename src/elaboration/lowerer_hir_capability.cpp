@@ -33017,13 +33017,16 @@ Lowerer::compute_hir_vhdl_expression_subtype(
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
+    // With its dimension argument too (`x'HIGH(2)`, 16.2.3; R60-P4: the
+    // enumeration bound of dimension 2 printed as its position's bits).
     const bool array_scalar_bound_attribute
         = source.kind == semantic::vhdl::ExpressionKind::call
         && hir_scalar_bound_attribute(source)
-        && source.operands.size() == 1U;
+        && (source.operands.size() == 1U || source.operands.size() == 2U);
     if (array_scalar_bound_attribute) {
-        const auto attribute = hir_vhdl_attribute_profile(
-            expression_id, source.scope);
+        const auto attribute = source.operands.size() == 1U
+            ? hir_vhdl_attribute_profile(expression_id, source.scope)
+            : std::nullopt;
         if (attribute && attribute->array_prefix
             && attribute->scalar_subtype) {
             return attribute->scalar_subtype;
