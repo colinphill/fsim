@@ -3060,13 +3060,34 @@ bool Lowerer::initialize_hir_declarations(
                                 || candidate.kind == semantic::vhdl::RangeKind::enumeration;
                         });
                     const auto effective = range != formal->vhdl->subtype->constraints.end()
-                            && !(range->left && range->right)
                         ? hir_effective_vhdl_subtype(*formal->vhdl->subtype)
                         : std::nullopt;
+                    // The left bound the implicit default folds (a literal,
+                    // a generic, a constant: hir_vhdl_implicit_default's
+                    // three ways); only a bound none of them folds is the
+                    // activation's (R60-1).
+                    const auto folded_left = [&]() -> bool {
+                        if (!effective || effective->constraints.empty()) {
+                            return true;
+                        }
+                        const auto& constraint = effective->constraints.front();
+                        if (constraint.left || !constraint.left_expression) {
+                            return true;
+                        }
+                        if (effective->type_mark.target.valid()
+                            && hir_resolver().vhdl_enumeration_literal_ordinal(
+                                effective->type_mark.target, *constraint.left_expression)) {
+                            return true;
+                        }
+                        return specialized_hir_unit_->evaluate_integral_expression(
+                                   *constraint.left_expression)
+                            .has_value();
+                    };
                     if (effective
                         && effective->domain != semantic::vhdl::ValueDomain::integer
                         && !hir_vhdl_subtype_is_real(*effective)
                         && hir_vhdl_captured_scalar_range(range->source) == nullptr
+                        && !folded_left()
                         && [&] {
                                // A range naming a formal of the same
                                // procedure is the call's (2019, R58-2b),
