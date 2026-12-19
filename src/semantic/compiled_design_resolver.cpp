@@ -4703,7 +4703,13 @@ const std::vector<std::string>& iteration_variant_names(
     std::vector<std::string> names;
     const auto& design = unit.design();
     const auto& scopes = design.semantics.scopes();
+    // A resolution without a use scope (a subtype resolved outside any
+    // declarative region it names) may read any iterative body of the
+    // unit: every body counts as around it.
     const auto within = [&](const ScopeId outer, ScopeId inner) {
+        if (!inner.valid()) {
+            return true;
+        }
         for (std::size_t steps { }; steps < scopes.size(); ++steps) {
             if (inner == outer) {
                 return true;
