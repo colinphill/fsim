@@ -2555,6 +2555,7 @@ tests/fixtures/compliance/bf_vhdl_record_nine_valued_default.vhd
 tests/fixtures/compliance/bf_vhdl_recursive_signal_param_wait.vhd
 tests/fixtures/compliance/bf_vhdl_recursive_swap_wide_in.vhd
 tests/fixtures/compliance/bf_vhdl_relation_of_runtime_range_slices.vhd
+tests/fixtures/compliance/bf_vhdl_results_to_interpreted_caller.vhd
 tests/fixtures/compliance/bf_vhdl_runtime_range_slice_equality_of_other_length.vhd
 tests/fixtures/compliance/bf_vhdl_scalar_array_logical_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_shaped_alias_dynamic_slice_compare.vhd
@@ -2610,6 +2611,7 @@ tests/fixtures/compliance/bf_vhdl_unassigned_out_line_formal_is_null.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_alias_runtime_slice_relations.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_port_record_element_actual.vhd
 tests/fixtures/compliance/bf_vhdl_unconstrained_wide_element_reads.vhd
+tests/fixtures/compliance/bf_vhdl_update_program_results.vhd
 tests/fixtures/compliance/bf_vhdl_value_sized_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_view_element_position.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd

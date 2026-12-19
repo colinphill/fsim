@@ -2199,7 +2199,6 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     std::vector<std::uint8_t> template_program(templates_.size(), 0U);
     std::vector<std::uint8_t> template_vhdl(templates_.size(), 0U);
     std::vector<std::vector<std::uint32_t>> results;
-    std::vector<std::uint8_t> is_program_member;
     // Templates whose every unit is a program member specialized on
     // constant arguments (R7 S7): 1 such, 2 another unit seen.
     std::vector<std::uint8_t> template_copy(templates_.size(), 0U);
@@ -2238,15 +2237,16 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             }
         }
         std::vector<std::vector<std::uint32_t>> callees(members_.size());
-        // Per program member: the registers its invocations read after it
-        // runs (post_run_reads_).
-        results.assign(members_.size(), { });
+        // Per subprogram: the registers its invocations read after it runs
+        // (post_run_reads_), whoever invokes it: a member that is not
+        // compiled (its operations run on the kernel's own tier) reads its
+        // callee's results from the register file too, and an invocation may
+        // run any member of the subprogram (the shared one, one specialized
+        // on constants or on its objects; KF-1219-13).
+        std::vector<std::vector<std::uint32_t>> subprogram_reads(impl_.subprograms.size());
         Operation scratch;
         for (std::uint32_t index = 0U; index < members_.size(); ++index) {
             const auto& member = members_[index];
-            if (!member.compiled) {
-                continue;
-            }
             auto& list = callees[index];
             const auto add = [&](const Operation& operation, const std::size_t at) {
                 const auto* invoke = operation_get_if<InvokeSubprogram>(&operation);
@@ -2263,25 +2263,17 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                         callee = found->second;
                     }
                 }
-                if (callee < members_.size() && callee != index) {
+                if (member.compiled && callee < members_.size() && callee != index) {
                     list.push_back(callee);
                 }
                 // What the invocation reads after the callee's run: the
                 // registers it copies back and the callee's windows
                 // (copy_windows makes them copies too).
-                if (callee < members_.size()) {
-                    auto& reads = results[callee];
+                if (invoke->callee < subprogram_reads.size()) {
+                    auto& reads = subprogram_reads[invoke->callee];
                     for (const auto& copy : invoke->copies) {
                         if (copy.out && copy.kind == SubprogramRegisterKind::packed) {
                             reads.push_back(copy.callee);
-                        }
-                    }
-                    if (invoke->callee < impl_.subprograms.size()
-                        && impl_.subprograms[invoke->callee] != nullptr) {
-                        for (const auto& window : impl_.subprograms[invoke->callee]->windows) {
-                            if (window.kind == SubprogramRegisterKind::packed) {
-                                reads.push_back(window.reg);
-                            }
                         }
                     }
                 }
@@ -2307,6 +2299,24 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
             const auto duplicates = std::ranges::unique(list);
             list.erase(duplicates.begin(), duplicates.end());
         }
+        for (std::size_t id = 0U; id < subprogram_reads.size(); ++id) {
+            auto& reads = subprogram_reads[id];
+            if (impl_.subprograms[id] != nullptr) {
+                for (const auto& window : impl_.subprograms[id]->windows) {
+                    if (window.kind == SubprogramRegisterKind::packed) {
+                        reads.push_back(window.reg);
+                    }
+                }
+            }
+            std::ranges::sort(reads);
+            reads.erase(std::ranges::unique(reads).begin(), reads.end());
+        }
+        results.assign(members_.size(), { });
+        for (std::uint32_t index = 0U; index < members_.size(); ++index) {
+            if (const auto id = members_[index].subprogram; id < subprogram_reads.size()) {
+                results[index] = subprogram_reads[id];
+            }
+        }
         std::vector<std::size_t> invokers(members_.size(), 0U);
         std::vector<std::uint32_t> reached(members_.size(), no_slot);
         std::vector<std::uint32_t> pending;
@@ -2329,7 +2339,6 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
                     callees[program].end());
             }
         }
-        is_program_member = is_program;
         for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
             const auto member = units[unit].member;
             if (member != no_slot && is_program[member] != 0U && invokers[member] > 1U) {
@@ -2459,13 +2468,55 @@ void Interpreter::Impl::StaticKernel::build_native(StaticKernelCodegen& codegen)
     // The registers read after a template's runs (run-local registers,
     // closure item 2): a program member's invocations read their results,
     // anything else may read a member's variables (VHPI) between its
-    // activations. A partition or group unit has none.
+    // activations. A partition or group unit has none. The update commit
+    // reads the result of a resolution function, a port conversion or a
+    // driving value from its program's output register (run_resolver, IEEE
+    // 1076-2019 14.7.3.2; KF-1219-12).
+    std::vector<std::vector<std::uint32_t>> resolver_outputs(members_.size());
+    {
+        const auto output_of = [&](const ProcessId process, const RegisterId output) {
+            if (const auto found = resolver_members_.find(process);
+                found != resolver_members_.end()
+                && found->second < resolver_outputs.size()) {
+                resolver_outputs[found->second].push_back(output);
+            }
+        };
+        for (const auto& [signal, resolver] : impl_.vhdl_resolvers) {
+            static_cast<void>(signal);
+            output_of(resolver.process, resolver.output);
+            for (const auto& variant : resolver.variants) {
+                output_of(variant.process, variant.output);
+            }
+            if (resolver.driving_resolver) {
+                output_of(resolver.driving_resolver->process,
+                    resolver.driving_resolver->output);
+            }
+        }
+        for (const auto& [signal, drivers] : impl_.vhdl_conversion_drivers) {
+            static_cast<void>(signal);
+            for (const auto& driver : drivers) {
+                output_of(driver.program, driver.output);
+            }
+        }
+        // (The kernel took these out of the host's tables.)
+        for (const auto& wire : wires_) {
+            output_of(wire.convert, wire.convert_output);
+        }
+        for (const auto& [slot, program] : split_programs_) {
+            static_cast<void>(slot);
+            output_of(program.process, program.output);
+        }
+    }
     post_run_reads_.assign(templates.size(), { });
     for (std::size_t unit = 0U; unit < template_of_unit.size(); ++unit) {
         auto& reads = post_run_reads_[template_of_unit[unit]];
         const auto member = units[unit].member;
-        if (member != no_slot && member < is_program_member.size()
-            && is_program_member[member] != 0U) {
+        if (member != no_slot && member < resolver_outputs.size()) {
+            reads.insert(reads.end(), resolver_outputs[member].begin(),
+                resolver_outputs[member].end());
+        }
+        if (member != no_slot && member < results.size()
+            && members_[member].subprogram != no_slot) {
             reads.insert(reads.end(), results[member].begin(), results[member].end());
         } else if (member != no_slot) {
             for (const auto reg : templates_[template_of_unit[unit]]->variable_stores) {
