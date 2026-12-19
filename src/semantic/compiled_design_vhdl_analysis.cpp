@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
-#include "fsim/support/vhdl_standard_enumeration.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 
 #include "compiled_design_vhdl_analysis_internal.hpp"
@@ -813,75 +812,10 @@ public:
             // object), whether or not a bound folds (audit r46 F1: a folded
             // enumeration bound sent `barr(lo to true)` down the integer
             // path).
-            // A view whose bounds both fold is remapped on the folded
-            // positions, as any static view (audit r47 A2: `charr('b' to
-            // 'c')` of an inout formal was refused on the enumeration path).
-            // So is a view whose bounds are literals (`charr('b' to 'c')`,
-            // `barr(false to true)`): the lowering names its elements.
-            // A natively provided STD.STANDARD enumeration index type
-            // (SEVERITY_LEVEL, FILE_OPEN_KIND, ...): its literals have no
-            // retained declaration; one is known by the type's literal list
-            // (audit r48 A2r).
-            const auto* const index_mark = view_range != nullptr
-                ? enumeration_index_mark(*viewed->view, 0U)
-                : nullptr;
-            const auto* const provided = index_mark != nullptr
-                ? support::vhdl_standard_enumeration_of(
-                      semantic::vhdl::standard_base_type(index_mark->standard))
-                : nullptr;
-            const auto literal_bound = [&](const std::optional<std::int64_t> folded,
-                                           const std::optional<ExpressionId> written) {
-                if (folded) {
-                    return true;
-                }
-                const auto bound = written ? node_of(*written) : std::nullopt;
-                if (bound && provided != nullptr && bound->kind == vhdl::ExpressionKind::name
-                    && bound->referenced_name && bound->referenced_name->analyzed
-                    && !bound->referenced_name->selected
-                    && bound->referenced_name->overloads.empty()
-                    && bound->referenced_name->selected_parts == 0U
-                    && support::vhdl_standard_enumeration_position(*provided, bound->text)) {
-                    return true;
-                }
-                return bound
-                    && (bound->kind == vhdl::ExpressionKind::boolean_literal
-                        || bound->kind == vhdl::ExpressionKind::logic_literal
-                        || bound->kind == vhdl::ExpressionKind::integer_literal
-                        || (bound->kind == vhdl::ExpressionKind::name
-                            && (bound->text.starts_with('\'')
-                                || [&] {
-                                       // As invariant_bound finds one (STANDARD's
-                                       // identifier literals included, audit r48 A2r).
-                                       const auto* const declaration
-                                           = bound->referenced_name
-                                               && bound->referenced_name->selected
-                                           ? hir.find_declaration(
-                                                 *bound->referenced_name->selected)
-                                           : nullptr;
-                                       return declaration != nullptr
-                                           && declaration->form
-                                               == vhdl::DeclarationForm::enumeration_literal;
-                                   }())));
-            };
-            // A signal's view keeps the enumeration path, whose remap reads
-            // both directions (audit r48 F1: `charr('b' downto 'a')` of a
-            // signal read the object's elements mirrored on the integer path).
-            const auto viewed_signal = [&] {
-                const vhdl::Name* name = viewed->object;
-                if (name == nullptr && viewed->part) {
-                    const auto part_node = node_of(*viewed->part);
-                    name = part_node && part_node->referenced_name
-                        ? &*part_node->referenced_name : nullptr;
-                }
-                const auto* const declared = name != nullptr ? analyzed_selection(*name) : nullptr;
-                return declared == nullptr || declared->form == vhdl::DeclarationForm::signal
-                    || declared->object_class == vhdl::ObjectClass::signal;
-            };
-            const bool static_view = view_range != nullptr
-                && literal_bound(view_range->left, view_range->left_expression)
-                && literal_bound(view_range->right, view_range->right_expression)
-                && ((view_range->left && view_range->right) || !viewed_signal());
-            const auto* const enumeration_mark = view_range != nullptr && !static_view
+            // Literal bounds too (audit r49: a view left to the lowering as
+            // a rename read a signal's, a constant's or a shared variable's
+            // elements mirrored).
+            const auto* const enumeration_mark = view_range != nullptr
                 ? enumeration_index_mark(*viewed->view, 0U)
                 : nullptr;
             if (view_range == nullptr

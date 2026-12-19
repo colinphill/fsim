@@ -1322,67 +1322,70 @@ Lowerer::hir_vhdl_shaped_enumeration_bound(
     if (use.local == nullptr) {
         return std::nullopt;
     }
-    // BIT and BOOLEAN bounds only: one bit, read without sign either way. A
-    // wider enumeration keeps its position in an INTEGER register (a value
-    // narrowed to its own width would be read back signed).
+    // The type of a bound the index constraint writes (a value of the index
+    // type; positions are widened without sign where they index,
+    // hir_vhdl_shaped_position).
+    if (use.dimension < use.local->profile.constraints.size()) {
+        const auto& range = use.local->profile.constraints[use.dimension];
+        for (const auto& written : { range.left_expression, range.right_expression }) {
+            if (!written) {
+                continue;
+            }
+            const auto domain = hir_expression_domain(*written, hir_process_scope_);
+            const auto width = hir_expression_width(*written, hir_process_scope_);
+            if (domain && width && *width != 0U && *width < 64U
+                && (*domain == frontend::ValueDomain::Bit2
+                    || *domain == frontend::ValueDomain::Boolean)) {
+                return std::pair { *domain, *width };
+            }
+        }
+    }
+    // Else the index subtype of the array type the object is declared with
+    // (5.3.2.1; an unconstrained formal, a `t'range` constraint): BIT,
+    // BOOLEAN, CHARACTER or a subtype of one.
     const auto layout = [](const support::StandardDeclaration row)
         -> std::optional<std::pair<frontend::ValueDomain, std::size_t>> {
-        if (row == support::StandardDeclaration::bit) {
+        switch (row) {
+        case support::StandardDeclaration::bit:
             return std::pair { frontend::ValueDomain::Bit2, std::size_t { 1 } };
-        }
-        if (row == support::StandardDeclaration::boolean) {
+        case support::StandardDeclaration::boolean:
             return std::pair { frontend::ValueDomain::Boolean, std::size_t { 1 } };
+        case support::StandardDeclaration::character:
+            return std::pair { frontend::ValueDomain::Bit2, std::size_t { 8 } };
+        default:
+            return std::nullopt;
         }
-        return std::nullopt;
     };
-    // The index subtype of the array type the object is declared with
-    // (5.3.2.1), through subtypes and aliases.
     auto array_type = use.local->profile.subtype.type_mark.target;
     std::unordered_set<std::uint32_t> visited;
     while (array_type.valid() && visited.insert(array_type.value()).second) {
         const auto type = specialized_hir_unit_->find_type(array_type);
         if (!type || type->vhdl == nullptr) {
-            break;
+            return std::nullopt;
         }
         if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
-            if (use.dimension >= type->vhdl->array_dimensions.size()) {
+            if (use.dimension >= type->vhdl->array_dimensions.size()
+                || type->vhdl->array_dimensions[use.dimension].implied_index_subtype) {
                 return std::nullopt;
             }
-            const auto& dimension = type->vhdl->array_dimensions[use.dimension];
-            if (dimension.implied_index_subtype) {
-                break;
-            }
-            const auto& index = dimension.index_subtype;
+            const auto& index = type->vhdl->array_dimensions[use.dimension].index_subtype;
             if (index.standard != support::StandardDeclaration::none) {
                 return layout(semantic::vhdl::standard_base_type(index.standard));
             }
+            // A declared subtype of one (`subtype sb is bit`).
             const auto declaration = index.selected
                 ? specialized_hir_unit_->find_declaration(*index.selected)
                 : std::nullopt;
-            if (declaration && declaration->vhdl != nullptr && declaration->vhdl->subtype
-                && !declaration->vhdl->declared_type) {
+            if (declaration && declaration->vhdl != nullptr && declaration->vhdl->subtype) {
                 return layout(hir_vhdl_standard_type(*declaration->vhdl->subtype));
             }
             return std::nullopt;
         }
         if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
             && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
-            break;
+            return std::nullopt;
         }
         array_type = type->vhdl->base.type_mark.target;
-    }
-    // Otherwise the type of a bound the index constraint writes.
-    if (use.dimension >= use.local->profile.constraints.size()) {
-        return std::nullopt;
-    }
-    const auto& range = use.local->profile.constraints[use.dimension];
-    for (const auto& written : { range.left_expression, range.right_expression }) {
-        const auto subtype = written ? hir_vhdl_expression_subtype(*written) : std::nullopt;
-        if (subtype) {
-            if (const auto found = layout(hir_vhdl_standard_type(*subtype))) {
-                return found;
-            }
-        }
     }
     return std::nullopt;
 }

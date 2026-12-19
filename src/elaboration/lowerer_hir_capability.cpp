@@ -9186,10 +9186,16 @@ bool Lowerer::hir_vhdl_enumeration_index(
         return true;
     }
     const auto subtype = hir_vhdl_expression_subtype(index);
+    // And the enumerations STD.STANDARD provides without a retained
+    // definition (SEVERITY_LEVEL, FILE_OPEN_KIND, FILE_OPEN_STATUS, ...), by
+    // the row the subtype's mark stores (audit r49: `w(s)` with a
+    // SEVERITY_LEVEL variable on an inout formal was refused).
     return subtype
-        && vhdl_enumeration_definition(
-               *specialized_hir_unit_, subtype->type_mark.target)
-        != nullptr;
+        && (vhdl_enumeration_definition(
+                *specialized_hir_unit_, subtype->type_mark.target)
+                != nullptr
+            || support::vhdl_standard_enumeration_of(hir_vhdl_standard_type(*subtype))
+                != nullptr);
 }
 
 bool Lowerer::hir_vhdl_position_index(
@@ -21241,6 +21247,16 @@ Lowerer::hir_vhdl_attribute_profile(
                     -> std::optional<semantic::vhdl::SubtypeIndication> {
                     using Row = support::StandardDeclaration;
                     const auto row = index_name.standard;
+                    // An enumeration type of STD.STANDARD (BOOLEAN, BIT,
+                    // CHARACTER, SEVERITY_LEVEL, FILE_OPEN_KIND, ...): its
+                    // provided subtype (KF-1218-45: 'LEFT of a CHARACTER-
+                    // indexed array was refused, and with it every
+                    // enumeration view of an inout or signal formal).
+                    if (row == Row::boolean || row == Row::bit || row == Row::character
+                        || support::vhdl_standard_enumeration_of(row) != nullptr) {
+                        return resolver.effective_vhdl_subtype(
+                            semantic::vhdl::standard_subtype(row), index_scope);
+                    }
                     if (row != Row::integer && row != Row::natural
                         && row != Row::positive) {
                         return std::nullopt;
@@ -22585,6 +22601,24 @@ Lowerer::hir_vhdl_attribute_profile(
                     if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
                         if (type->vhdl->array_dimensions.size() == 1U) {
                             const auto& index = type->vhdl->array_dimensions.front().index_subtype;
+                            // A STD.STANDARD index type (CHARACTER, BOOLEAN,
+                            // BIT, SEVERITY_LEVEL) has no retained
+                            // declaration: the same STANDARD type as the
+                            // attribute's prefix (audit r49: `character'pos
+                            // (w'left)` of an inout formal was refused, and
+                            // with it every view remap of one).
+                            if (index.standard != support::StandardDeclaration::none
+                                && !source.operands.empty()) {
+                                const auto prefix_subtype
+                                    = hir_vhdl_type_actual(source.operands.front());
+                                if (prefix_subtype
+                                    && hir_vhdl_standard_type(*prefix_subtype)
+                                        == semantic::vhdl::standard_base_type(index.standard)) {
+                                    value_root = enumeration->id;
+                                    contextual_enumeration_attribute = true;
+                                }
+                                break;
+                            }
                             const auto index_declaration = index.selected
                                 ? specialized_hir_unit_->find_declaration(*index.selected)
                                 : std::nullopt;

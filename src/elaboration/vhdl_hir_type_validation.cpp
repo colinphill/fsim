@@ -8572,7 +8572,14 @@ private:
                     || declaration->vhdl->form == Form::file
                     || declaration->vhdl->form == Form::alias)
                 && dynamically_elaborated(*declaration->vhdl)) {
-                return true;
+                // A subprogram constant whose own initial value names no
+                // such object has the same value at every call (audit r49
+                // reg/q46_v_k4: `constant k0 := G; constant k := k0`).
+                if (declaration->vhdl->form != Form::constant
+                    || !declaration->vhdl->initializer
+                    || names_dynamic_object(*declaration->vhdl->initializer, depth + 1U)) {
+                    return true;
+                }
             }
         }
         return std::ranges::any_of(e.operands,

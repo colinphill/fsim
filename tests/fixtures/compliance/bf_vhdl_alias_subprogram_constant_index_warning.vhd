@@ -37,6 +37,14 @@ architecture sim of bf_vhdl_alias_subprogram_constant_index_warning is
   begin
     return x;
   end function;
+  -- A constant initialized from another such constant (9.4.3).
+  function by_chain(v : bit_vector(7 downto 0)) return bit is
+    constant c0 : integer := G;
+    constant c : integer := c0 + 1;
+    alias x : bit is v(c);
+  begin
+    return x;
+  end function;
   function by_call(v : bit_vector(7 downto 0)) return bit is
     constant c : integer := id(7);
     alias x : bit is v(c);
@@ -51,6 +59,7 @@ begin
     assert by_deferred(v) = '1' report "by_deferred" severity failure;
     assert by_architecture(v) = '1' report "by_architecture" severity failure;
     assert by_call(v) = '1' report "by_call" severity failure;
+    assert by_chain(v) = '1' report "by_chain" severity failure;
     report "PASS";
     wait;
   end process;
