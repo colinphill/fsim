@@ -12597,6 +12597,7 @@ bool Interpreter::Impl::StaticKernel::activate()
         }
     } timer { *this, activation_started };
     warp_time_.reset();
+    warp_stopped_ = false;
     nonblocking_committed_ = false;
     yield_requested_ = false;
     if (profile_) {
@@ -15186,6 +15187,8 @@ std::uint64_t Interpreter::Impl::current_delta() const noexcept
         if (const auto warped = static_kernel->warped_delta()) {
             return *warped;
         }
+        return std::max(scheduler.delta(),
+            static_kernel->stopped_warp_delta(scheduler.now()));
     }
     return scheduler.delta();
 }

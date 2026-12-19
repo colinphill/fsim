@@ -5414,6 +5414,8 @@ tests/fixtures/vhdl/file_open_kind_static/file_open_kind_static.expected
 tests/fixtures/vhdl/file_open_kind_static/file_open_kind_static.expected.license
 tests/fixtures/vhdl/file_open_kind_static/file_open_kind_static.vhd
 tests/fixtures/vhdl/file_open_kind_static/run_file_open_kind_static.cmake
+tests/fixtures/vhdl/final_delta/final_delta.vhd
+tests/fixtures/vhdl/final_delta/run_final_delta.cmake
 tests/fixtures/vhdl/generic_type_operators/classified_generic_operators.expected
 tests/fixtures/vhdl/generic_type_operators/classified_generic_operators.expected.license
 tests/fixtures/vhdl/generic_type_operators/classified_generic_operators.vhd

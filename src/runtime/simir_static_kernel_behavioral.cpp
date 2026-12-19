@@ -14774,6 +14774,7 @@ void Interpreter::Impl::StaticKernel::net_delay_mature(
 
 void Interpreter::Impl::StaticKernel::schedule_stop_at(const SimulationTick time)
 {
+    warp_stopped_ = true;
     struct KernelStopTask {
         Interpreter::Impl* owner { };
     };

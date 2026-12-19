@@ -11004,6 +11004,19 @@ set_tests_properties(fsim.application.vhdl-protected-field-read PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
   TIMEOUT 600)
 
+# The time and delta cycle the end of a run reports when the kernel ran the
+# last time step itself.
+add_test(
+  NAME fsim.application.vhdl-final-delta
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/final_delta/run_final_delta.cmake"
+)
+set_tests_properties(fsim.application.vhdl-final-delta PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 300)
+
 # Module-level fixed-size arrays of strings (IEEE 1800-2023 6.16, 7.4.6),
 # held as kernel storage: writes, copies, patterns and indexes outside the
 # bounds, with the generated code checked by LLVM's verifier.

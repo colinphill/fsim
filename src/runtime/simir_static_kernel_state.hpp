@@ -741,6 +741,15 @@ public:
         return activating_ && warp_time_ ? std::optional { warp_delta_ }
                                          : std::nullopt;
     }
+    /// The delta cycle of time step `time` in which the design stopped the
+    /// run, when the kernel ran that step ahead of the scheduler (which then
+    /// reaches it without running its deltas: schedule_stop_at); else 0.
+    [[nodiscard]] std::uint64_t stopped_warp_delta(
+        const SimulationTick time) const noexcept
+    {
+        return !activating_ && warp_stopped_ && warp_time_ && *warp_time_ == time
+            ? warp_delta_ : 0U;
+    }
     /// A SystemVerilog kernel's first member that starts a delta late
     /// (Member::start_late): Interpreter::start queues the late activation
     /// (queue_late_start) at that process's place among the late starters.
@@ -4744,6 +4753,8 @@ private:
     /// warped step; a VHDL one begins with its update phase (delta 0) and
     /// runs its processes from delta 1 (activate_vhdl_warp).
     std::uint64_t warp_delta_ { };
+    /// The last activation stopped the run in warp_time_ (schedule_stop_at).
+    bool warp_stopped_ { };
     std::uint64_t profile_warps_ { };
     /// The kernel's time: a warped step's while the activation that warped
     /// runs; the scheduler's otherwise (a task the host runs after the warp,

@@ -4820,6 +4820,10 @@ try {
     impl_->simulator_status.reset();
     start();
     auto ordinary = impl_->scheduler.run(until);
+    if (ordinary.status == RunStatus::stopped) {
+        // In a time step the kernel ran ahead, the delta that stopped.
+        ordinary.delta = std::max(ordinary.delta, impl_->current_delta());
+    }
     ordinary.simulator_status = impl_->simulator_status;
     const bool design_stop = ordinary.status == RunStatus::stopped
         && impl_->stopped_by_design;
@@ -4903,7 +4907,7 @@ try {
     RunResult result {
         RunStatus::stopped,
         impl_->scheduler.now(),
-        impl_->scheduler.delta(),
+        impl_->current_delta(),
         0,
         std::nullopt,
     };
