@@ -1813,9 +1813,15 @@ void expand_hir_vhdl_local_package_variables(
         std::vector<semantic::DeclarationId> members;
         for (const auto child : package->children) {
             const auto member = unit.find_declaration(child);
+            // Its subtypes, types and procedures too: a range they give that
+            // is known only when the package is elaborated is captured then,
+            // in order (14.4.2; R58-P2).
             if (member && member->vhdl != nullptr
                 && ((member->vhdl->form == Form::variable
                         && !member->vhdl->shared)
+                    || member->vhdl->form == Form::subtype
+                    || member->vhdl->form == Form::type
+                    || member->vhdl->form == Form::procedure
                     || package_form(member->vhdl->form))) {
                 members.push_back(child);
             }
