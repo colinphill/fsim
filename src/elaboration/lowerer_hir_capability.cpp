@@ -7260,6 +7260,12 @@ Lowerer::HirVhdlRuntimeStringBounds Lowerer::hir_vhdl_runtime_string_bounds(
         bounds.line_prefix = prefix;
         return bounds;
     }
+    // The text a mirror's method returns is indexed from 1; the mirror its
+    // name begins with has no index range.
+    if (is_hir_vhdl_reflection_string_expression(prefix)) {
+        return hir_vhdl_runtime_string_bounds(
+            std::optional<semantic::vhdl::SubtypeIndication> { });
+    }
     // An alias with a subtype indication views the string with its own
     // index range (6.6.2 c) 2), d)).
     if (hir_vhdl_alias_target_expression(prefix)) {
@@ -7515,6 +7521,11 @@ bool Lowerer::hir_vhdl_runtime_string_range(
         // Static bounds keep their declared values; only a runtime-sized
         // string takes them from its length.
         && [&] {
+               // The text a mirror's method returns: only run time gives its
+               // length, whatever subtype its name's first object has.
+               if (is_hir_vhdl_reflection_string_expression(prefix)) {
+                   return true;
+               }
                const auto subtype = hir_vhdl_expression_subtype(prefix);
                if (!subtype || subtype->constraints.empty()) {
                    return true;
@@ -20538,6 +20549,15 @@ Lowerer::hir_vhdl_attribute_profile(
                 false,
             };
         }
+        // A mirror's method called without actuals (`st.get_type_class`) is a
+        // function call (IEEE 1076-2019 9.3.4, 16.12): the mirror its name
+        // begins with is not the prefix, and the result has no stored subtype.
+        if (prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && (is_hir_vhdl_reflection_expression(source.operands.front())
+                || is_hir_vhdl_reflection_string_expression(
+                    source.operands.front()))) {
+            return no_prefix();
+        }
         if (!declaration || declaration->vhdl == nullptr) {
             const auto predefined = materialize_fixed_array_type_prefix(
                 hir_vhdl_type_actual(source.operands.front()));
@@ -27375,7 +27395,9 @@ bool Lowerer::hir_vhdl_runtime_string_prefix(const semantic::ExpressionId prefix
             || access_dereference->vhdl->kind
                 == semantic::vhdl::ExpressionKind::name)) {
         if (vhdl_standard_string_call(*access_dereference->vhdl)
-            || hir_vhdl_native_callee(prefix) != nullptr) {
+            || hir_vhdl_native_callee(prefix) != nullptr
+            // A mirror's method returning STRING (IEEE 1076-2019 16.12).
+            || is_hir_vhdl_reflection_string_expression(prefix)) {
             return true;
         }
     }
