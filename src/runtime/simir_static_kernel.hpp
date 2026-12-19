@@ -983,8 +983,11 @@ inline void static_kernel_container_operands(
 /// Whether KOp::shaped runs `operation` on kernel rank-1 VHDL arrays with
 /// run-time index ranges held as bit planes (REPLAN R7 S1): a VhdlShaped
 /// create, query, element_read or element_write of one index, to_packed,
-/// to_result or from_packed, or a CopyContainerRegister, every container
-/// register it names one the kernel may hold so. `shaped_type(id)` is the
+/// to_result or from_packed, an assign, a slice into a new value or an
+/// equality between two such arrays of one type, or a slice into a value of
+/// at most 64 bits (closure audit item 8), or a
+/// CopyContainerRegister, every container register it names one the kernel
+/// may hold so. `shaped_type(id)` is the
 /// type of container register `id` when it may (native_shaped_type), else
 /// null. Any other operation naming such a register keeps it in the
 /// reference's format (plan_reference_containers).
@@ -1020,6 +1023,18 @@ template <typename ShapedType>
         return shaped_type(op->source) != nullptr && op->width != 0U;
     case Shaped::from_packed:
         return shaped_type(op->target) != nullptr;
+    case Shaped::assign:
+    case Shaped::equal:
+    case Shaped::slice: {
+        const ContainerType* const to = shaped_type(op->target);
+        const ContainerType* const from = shaped_type(op->source);
+        return to != nullptr && from != nullptr && *to == *from
+            && (op->operation != Shaped::slice
+                || (op->operands.size() == 2U && op->directions.size() == 1U));
+    }
+    case Shaped::slice_read:
+        return shaped_type(op->source) != nullptr && op->operands.size() == 2U
+            && op->directions.size() == 1U && op->width != 0U && op->width <= 64U;
     default:
         return false;
     }

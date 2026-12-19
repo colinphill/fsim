@@ -10303,6 +10303,25 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# A protected type of a package with STRING, LINE and access-to-STRING
+# fields that a clocked process updates and another reads after zero-delay
+# handshakes: values and times as the interpreter (and nvc) give them while
+# the kernel, which owns the fields, runs the delta cycles and the time
+# steps itself (I6-2-P1, owner 12-19).
+add_test(
+  NAME fsim.application.inline-ops-delta-warp-protected
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=delta_warp_protected
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_PROFILE_KERNEL=1"
+    -DFSIM_MIN_DELTA_WARPS=1000
+    -DFSIM_MIN_TIME_WARPS=3000
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 # Two zero-delay assignments that feed each other never settle: with the
 # kernel beginning the delta cycles itself the run still ends with the
 # delta-cycle limit's error at the time the loop started, after the report
@@ -10744,6 +10763,7 @@ set_tests_properties(
   fsim.application.inline-ops-delta-warp-chain
   fsim.application.inline-ops-delta-warp-clock
   fsim.application.inline-ops-delta-warp-limit
+  fsim.application.inline-ops-delta-warp-protected
   fsim.application.inline-ops-sparse-containers
   fsim.application.inline-ops-class-properties
   fsim.application.inline-ops-nested-reduction
@@ -10967,6 +10987,46 @@ add_test(
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/protected_in_place/run_protected_in_place.cmake"
 )
 set_tests_properties(fsim.application.vhdl-protected-in-place PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
+# One field of one element of a protected object's private array of
+# records: the kernel reads it from the object's storage, fused with the
+# element part select (closure audit item 1(c)).
+add_test(
+  NAME fsim.application.vhdl-protected-field-read
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/protected_field_read/run_protected_field_read.cmake"
+)
+set_tests_properties(fsim.application.vhdl-protected-field-read PROPERTIES
+  LABELS "application;vhdl;static-kernel;positive"
+  TIMEOUT 600)
+
+# Module-level fixed-size arrays of strings (IEEE 1800-2023 6.16, 7.4.6),
+# held as kernel storage: writes, copies, patterns and indexes outside the
+# bounds, with the generated code checked by LLVM's verifier.
+add_test(
+  NAME fsim.application.sv-fixed-string-arrays
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/fixed_string_arrays/run_fixed_string_arrays.cmake"
+)
+set_tests_properties(fsim.application.sv-fixed-string-arrays PROPERTIES
+  LABELS "application;systemverilog;static-kernel;positive"
+  TIMEOUT 600)
+# Slices and whole-array assignments of arrays with run-time index ranges
+# run on the kernel's own arrays (closure audit item 8).
+add_test(
+  NAME fsim.application.vhdl-shaped-native
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/shaped_native/run_shaped_native.cmake"
+)
+set_tests_properties(fsim.application.vhdl-shaped-native PROPERTIES
   LABELS "application;vhdl;static-kernel;positive"
   TIMEOUT 600)
 

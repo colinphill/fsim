@@ -3106,7 +3106,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     // delay (the default inertial rejection, 10.5.2.1).
     [[nodiscard]] static SimulationTick projected_rejection(
         SimulationTick rejection,
-        const std::vector<ProjectedWaveformValue>& elements);
+        std::span<const ProjectedWaveformValue> elements);
 
     [[nodiscard]] std::string& get_string_register(
         ProcessState& process,

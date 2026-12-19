@@ -2512,7 +2512,7 @@ SimulationTick Interpreter::Impl::projected_element_delay(
 
 SimulationTick Interpreter::Impl::projected_rejection(
     const SimulationTick rejection,
-    const std::vector<ProjectedWaveformValue>& elements)
+    std::span<const ProjectedWaveformValue> elements)
 {
     if (rejection != std::numeric_limits<SimulationTick>::max()) {
         return rejection;

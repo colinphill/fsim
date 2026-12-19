@@ -2157,6 +2157,7 @@ kernel.impl	touched_containers_	W	elision analysis cache (member_touched_contain
 kernel.impl	round_trip_mutex_	W	lock of the elision analysis while members compile in parallel; never run state
 kernel.impl	elided_round_trips_	Prof	profile counters
 kernel.impl	in_place_parts_	Prof	profile counters
+kernel.impl	fused_field_reads_	Prof	profile counters
 kernel.impl	windowed_reads_	Prof	profile counters
 kernel.impl	profile_pcs_	Prof	profile counters
 kernel.impl	profile_pc_counts_	Prof	profile counters

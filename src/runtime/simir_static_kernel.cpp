@@ -531,6 +531,24 @@ Interpreter::Impl::StaticKernel::StaticKernel(
     // say) is staged on the host and matures in the host's regions of its
     // time step: the kernel is not closed.
     bool host_written = false;
+    // The objects the kernel holds: its containers and its shared values
+    // (build_references, share_slot_bound_program_heaps; I6-2-B2: a
+    // protected type's access heap; owner 12-19, the kernel owns them). A
+    // shared value an observer follows later goes back to the host
+    // (watch_dynamic_object), with external observation, which keeps the
+    // warps off (application_simulation).
+    const auto host_object = [&](const ContainerObjectId object) {
+        return (object >= container_of_object_.size()
+                   || container_of_object_[object] == no_container)
+            && reference_of(object) == no_container;
+    };
+    // A program member that binds its slots per activation reads and writes
+    // the objects its invocations pass: those decide, not the slot.
+    const auto activation_slot = [](const Member& member, const ContainerRef ref) {
+        return ref.is_slot() && member.subprogram != no_slot && !member.fixed_containers;
+    };
+    bool slot_access = false;
+    bool host_passed = false;
     if (restored_host_scan_) {
         host_written = restored_host_scan_->host_written;
         host_delayed_writes_ = restored_host_scan_->host_delayed_writes;
@@ -654,25 +672,37 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         host_written = true;
                     } else if constexpr (std::is_same_v<T, ReadContainerObject>) {
                         // A host object read into a reference-format register.
-                        host_written = host_written
-                            || (member.dynamic_container(op.destination)
-                                && (member_object(member, op.object) >= container_of_object_.size()
-                                    || container_of_object_[member_object(member, op.object)] == no_container));
+                        if (member.dynamic_container(op.destination)) {
+                            if (activation_slot(member, op.object)) {
+                                slot_access = true;
+                            } else {
+                                host_written = host_written
+                                    || host_object(member_object(member, op.object));
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, InvokeSubprogram>) {
+                        for (const auto ref : op.containers) {
+                            host_passed = host_passed
+                                || (!activation_slot(member, ref)
+                                    && host_object(member_object(member, ref)));
+                        }
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectElement>) {
                         // An element write of a host object.
                         host_written = host_written
-                            || (!member.vhdl
-                                && (op.object >= container_of_object_.size()
-                                    || container_of_object_[op.object] == no_container));
+                            || (!member.vhdl && host_object(op.object));
                     } else if constexpr (std::is_same_v<T, WriteContainerObjectString>) {
                         // A string element write of a host object.
                         host_written = host_written || !member.vhdl;
                     } else if constexpr (std::is_same_v<T, WriteContainerObject>) {
                         // A host object written from a reference-format register.
-                        host_written = host_written
-                            || (member.dynamic_container(op.source)
-                                && (member_object(member, op.object) >= container_of_object_.size()
-                                    || container_of_object_[member_object(member, op.object)] == no_container));
+                        if (member.dynamic_container(op.source)) {
+                            if (activation_slot(member, op.object)) {
+                                slot_access = true;
+                            } else {
+                                host_written = host_written
+                                    || host_object(member_object(member, op.object));
+                            }
+                        }
                     } else if constexpr (std::is_same_v<T, FileReadLine>
                         || std::is_same_v<T, FileErrorStatus>) {
                         // A text read into a signal (commit_driver).
@@ -694,6 +724,7 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                 update_writers_.push_back(member_index);
             }
         }
+        host_written = host_written || (slot_access && host_passed);
         record_host_scan({ host_written, host_delayed_writes_, vhdl_host_cycles_ },
             update_writers_);
     }
@@ -742,8 +773,13 @@ Interpreter::Impl::StaticKernel::StaticKernel(
             return !member.vhdl
                 && (member.phase != SchedulerPhase::active || waits_region(member));
         });
+    // Every process of the design is a member (program members, which run
+    // in their callers' activations, are not processes: I6-2-B1, a package
+    // function's program member left every such design unclosed).
+    const auto process_members = static_cast<std::size_t>(std::ranges::count_if(members_,
+        [](const Member& member) { return member.subprogram == no_slot; }));
     closed_ = !host_boundary_ && !has_hosted_ && !host_written && !regions
-        && !vhdl_host_cycles_ && impl_.processes.size() == members_.size();
+        && !vhdl_host_cycles_ && impl_.processes.size() == process_members;
     region_members_ = std::ranges::any_of(members_, [](const Member& member) {
         return member.phase != SchedulerPhase::active;
     });
@@ -3415,6 +3451,7 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
                   << " tuple_members=" << tuple_members_
                   << " elided_round_trips=" << elided_round_trips_
                   << " in_place_parts=" << in_place_parts_
+                  << " fused_field_reads=" << fused_field_reads_
                   << " windowed_reads=" << windowed_reads_ << '\n';
         {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> wide(
@@ -7610,7 +7647,7 @@ bool Interpreter::Impl::StaticKernel::deliver_host_write(const std::uint32_t mem
 
 void Interpreter::Impl::StaticKernel::write_host_projected(
     const std::uint32_t member, const SignalId signal,
-    const std::vector<ProjectedWaveformValue>& elements,
+    std::span<const ProjectedWaveformValue> elements,
     const std::optional<std::size_t> offset, const SimulationTick rejection,
     const ProjectedDelayMode mode)
 {
@@ -7625,7 +7662,8 @@ void Interpreter::Impl::StaticKernel::write_host_projected(
     // more work yields to the host, and the update wakes the signal's
     // kernel readers in its delta, so no further activation is needed.
     impl_.schedule_projected_waveform(members_[member].process, signal,
-        elements, offset, rejection, mode);
+        std::vector<ProjectedWaveformValue>(elements.begin(), elements.end()),
+        offset, rejection, mode);
 }
 
 namespace {

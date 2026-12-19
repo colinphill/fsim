@@ -477,6 +477,17 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         kernel_dynamic_known = true;
         kernel_dynamic_objects.assign(container_objects_.size(), 0U);
         bool any = false;
+        // Fixed string arrays one of whose elements a string object aliases
+        // (a SystemVerilog string port connected to an element, IEEE
+        // 1800-2017 23.3.3.5): that object is the element's storage in the
+        // host's element vector.
+        std::vector<std::uint8_t> string_aliased(container_objects_.size(), 0U);
+        for (const auto& string_object : string_objects_) {
+            if (string_object.element_alias
+                && string_object.element_alias->object < string_aliased.size()) {
+                string_aliased[string_object.element_alias->object] = 1U;
+            }
+        }
         for (std::size_t object = 0U; object < container_objects_.size(); ++object) {
             const auto& value = container_objects_[object];
             // A change signal a process reads is the implicit event of a
@@ -486,12 +497,14 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                 && *value.change_signal < signal_count
                 && !graph_signals[*value.change_signal].readers.empty();
             const bool arena = static_kernel_arena_container_type(value.initial_value.type);
-            // A fixed-size array of strings of the design stays on the host:
-            // its element aliases are string variables the kernel reaches in
-            // the host's element vector (StaticKernelStringCell).
+            // A fixed-size array of strings an element of which a string
+            // object aliases stays on the host. Others (a VHDL STRING or
+            // LINE variable of a protected type, one element held as its
+            // text: I6-2-P1, owner 12-19) are kernel text storage.
             const auto& object_type = value.initial_value.type;
             const auto* const type_reason = object_type.fixed
                     && object_type.element_kind == ContainerElementKind::String
+                    && string_aliased[object] != 0U
                 ? "dynamic_containers:type:fixed_string_object"
                 : static_kernel_detail::native_dynamic_type_reason(object_type);
             if (!value.slice_alias && !watched && !arena && type_reason == nullptr) {
@@ -1930,8 +1943,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         // Registers an element write targets.
         std::set<ContainerRegisterId> written_containers;
         // Registers element values move through (ContainerRead destinations,
-        // ContainerWrite sources).
-        std::set<RegisterId> element_registers;
+        // ContainerWrite sources), with the container each moves to or from.
+        std::set<std::pair<ContainerRegisterId, RegisterId>> element_registers;
         // Whole-register copies (CopyContainerRegister) between arrays of
         // one shape, and whether the next operation writes the destination
         // back to the memory it is bound to.
@@ -2052,7 +2065,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         return;
                     }
                     private_containers.insert(value.source);
-                    element_registers.insert(value.destination);
+                    element_registers.emplace(value.source, value.destination);
                 } else if constexpr (std::is_same_v<T, ContainerWrite>) {
                     if (is_dynamic(value.target)) {
                         return;
@@ -2063,7 +2076,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                     }
                     private_containers.insert(value.target);
                     written_containers.insert(value.target);
-                    element_registers.insert(value.source);
+                    element_registers.emplace(value.target, value.source);
                 } else if constexpr (std::is_same_v<T, CopyContainerRegister>) {
                     if (is_dynamic(value.destination)) {
                         // Both are (the copy connects them), of one type.
@@ -2163,10 +2176,20 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
         }
         if (vhdl) {
-            // Kernel arrays hold two-plane (Logic4) elements: a VHDL array of
-            // std_logic values (IEEE 1076-2019 16.7) keeps its nine-value
-            // elements on the host, as do arrays with run-time ranges.
-            for (const auto reg : element_registers) {
+            // A kernel array whose type has nine-valued elements (IEEE
+            // 1076-2019 16.7) holds them with their 'U' and weak masks at any
+            // width (ContainerType::logic9_elements,
+            // StaticKernel::Container::element_planes; I6-2-B3); one of
+            // another type holds two-plane (Logic4) elements, so nine-valued
+            // ones stay on the host, as do arrays with run-time ranges.
+            const auto four_planes = [](const ContainerType& type) {
+                return type.logic9_elements && type.element_width >= 1U
+                    && static_kernel_arena_container_type(type);
+            };
+            for (const auto& [container, reg] : element_registers) {
+                if (container < types.size() && four_planes(types[container])) {
+                    continue;
+                }
                 if (process_layout_detail::ProcessLayoutAccess::copy_at_or(
                         view.register_value_kinds(), reg, ValueKind::logic4)
                     != ValueKind::logic4) {
@@ -2179,11 +2202,14 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                         return "container_value_kind";
                     }
                     const auto& value = container_objects_[object].initial_value;
+                    const bool nine_valued = four_planes(value.type)
+                        && id < types.size() && four_planes(types[id]);
                     if (value.type.vhdl_shaped
-                        || std::ranges::any_of(value.elements,
-                            [](const runtime::PackedLogic4& element) {
-                                return element.is_logic9();
-                            })) {
+                        || (!nine_valued
+                            && std::ranges::any_of(value.elements,
+                                [](const runtime::PackedLogic4& element) {
+                                    return element.is_logic9();
+                                }))) {
                         return "container_value_kind";
                     }
                 }

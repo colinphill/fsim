@@ -3470,6 +3470,126 @@ bool Interpreter::Impl::StaticKernel::execute_shaped(CompiledBody& body,
         }
         return false;
     }
+    case VhdlShapedOperation::assign: {
+        // target keeps its bounds; its payload := source's, of equal length
+        // (IEEE 1076-2008 10.6.2.1; simir_containers_shaped's assign, which
+        // reports a length mismatch).
+        auto& target = header(op.target);
+        const auto& source = header(op.source);
+        if (!shaped(source) || !shaped(target) || source.size != target.size
+            || source.element_width != target.element_width) {
+            deoptimize();
+        }
+        if (&target != &source) {
+            // Equal sizes: the target's planes already hold the payload.
+            const auto bits = source.size * source.element_width;
+            for (std::uint64_t done = 0U; done < bits; done += 64U) {
+                const auto width = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    64U, bits - done));
+                set_shaped_bits(target, done, width, shaped_bits(source, done, width));
+            }
+            set_logic9(target, (source.flags & dynamic_shaped_logic9_flag) != 0U);
+        }
+        return false;
+    }
+    case VhdlShapedOperation::equal: {
+        // value := equal lengths and equal STD_ULOGIC (or other) elements
+        // (IEEE 1076-2008 9.2.3; simir_containers_shaped's equal, whose
+        // Logic9 and Logic4 payloads of the same values compare equal: the
+        // words with their 'U' and weak masks are the values).
+        const auto& source = header(op.source);
+        const auto& other = header(op.target);
+        if (!shaped(source) || !shaped(other)
+            || source.element_width != other.element_width) {
+            deoptimize();
+        }
+        bool same = source.size == other.size;
+        const auto bits = source.size * source.element_width;
+        for (std::uint64_t done = 0U; same && done < bits; done += 64U) {
+            const auto width = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                64U, bits - done));
+            const auto left = shaped_bits(source, done, width);
+            const auto right = shaped_bits(other, done, width);
+            same = left.value.a == right.value.a && left.value.b == right.value.b
+                && left.unknown == right.unknown && left.weak == right.weak;
+        }
+        return store(op.value, kw::UWord { { same ? 1U : 0U, 0U }, 0U, 0U });
+    }
+    case VhdlShapedOperation::slice_read: {
+        // value := source(first to/downto last) of `width` bits (8.5;
+        // slice_place): a direction, a bound or a length the reference
+        // reports runs the reference's operation.
+        const auto& source = header(op.source);
+        if (!shaped(source) || op.operands.size() != 2U || op.directions.size() != 1U
+            || op.width == 0U || op.width > 64U || width_of(op.value) != op.width) {
+            deoptimize();
+        }
+        const auto first = index_of(op.operands[0]);
+        const auto last = index_of(op.operands[1]);
+        const bool down = op.directions[0] != 0U;
+        if (down != descending(source) || (down ? first < last : first > last)) {
+            deoptimize();
+        }
+        const std::uint64_t count = (down
+                ? static_cast<std::uint64_t>(first) - static_cast<std::uint64_t>(last)
+                : static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first))
+            + 1U;
+        if (count > 64U || count * source.element_width != op.width) {
+            deoptimize();
+        }
+        static_cast<void>(element_offset(source, first));
+        const auto offset = element_offset(source, last);
+        return store(op.value, shaped_bits(source, offset, op.width));
+    }
+    case VhdlShapedOperation::slice: {
+        // target := source(first to/downto last), a new value with the
+        // slice's range (8.5; slice_place). A direction that differs from
+        // the source's, a bound outside its range and a null slice run the
+        // reference's operation.
+        const auto& source = header(op.source);
+        auto& target = header(op.target);
+        if (!shaped(source) || &target == &source || op.operands.size() != 2U
+            || op.directions.size() != 1U
+            || target.element_width != source.element_width) {
+            deoptimize();
+        }
+        const auto first = index_of(op.operands[0]);
+        const auto last = index_of(op.operands[1]);
+        const bool down = op.directions[0] != 0U;
+        if (down != descending(source) || (down ? first < last : first > last)) {
+            deoptimize();
+        }
+        const std::uint64_t count = (down
+                ? static_cast<std::uint64_t>(first) - static_cast<std::uint64_t>(last)
+                : static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first))
+            + 1U;
+        // The slice's elements: from its rightmost (the least significant
+        // bits) up.
+        static_cast<void>(element_offset(source, first));
+        const auto offset = element_offset(source, last);
+        const auto words = shaped_plane_words(target, count);
+        if (!words) {
+            deoptimize();
+        }
+        try {
+            reserve_shaped(target, *words);
+        } catch (const std::bad_alloc&) {
+            deoptimize();
+        }
+        const auto bits = count * source.element_width;
+        for (std::uint64_t done = 0U; done < bits; done += 64U) {
+            const auto width = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                64U, bits - done));
+            set_shaped_bits(target, done, width, shaped_bits(source, offset + done, width));
+        }
+        target.size = count;
+        target.left = first;
+        target.right = last;
+        target.flags = (target.flags & ~dynamic_shaped_descending_flag)
+            | dynamic_shaped_set_flag | (down ? dynamic_shaped_descending_flag : 0U);
+        set_logic9(target, (source.flags & dynamic_shaped_logic9_flag) != 0U);
+        return false;
+    }
     case VhdlShapedOperation::to_packed:
     case VhdlShapedOperation::to_result: {
         const auto& source = header(op.source);

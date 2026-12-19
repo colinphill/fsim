@@ -2759,7 +2759,7 @@ private:
     /// A VHDL signal assignment to a host signal: the member's driver of it
     /// is the host's projected driver (IEEE 1076-2019 10.5.2.2, 14.7.2).
     void write_host_projected(std::uint32_t member, SignalId signal,
-        const std::vector<ProjectedWaveformValue>& elements,
+        std::span<const ProjectedWaveformValue> elements,
         std::optional<std::size_t> offset, SimulationTick rejection,
         ProjectedDelayMode mode);
 
@@ -3701,6 +3701,9 @@ private:
     /// elide_container_round_trips): loads gone, part selects and inserts
     /// on the element.
     std::size_t in_place_parts_ { };
+    /// Of them, wide part selects fused with the narrow field extract that
+    /// alone reads their result: one read of the field from the element.
+    std::size_t fused_field_reads_ { };
     /// The callee registers the out copies of the invocations of program
     /// `id` read after it returns (results, out and inout formals), sorted
     /// (add_subprogram_members).
@@ -4638,14 +4641,14 @@ private:
     /// reference replay must not make it.
     [[nodiscard]] bool shadow_projected(SignalId signal,
         std::optional<std::uint32_t> offset,
-        const std::vector<ProjectedWaveformValue>& elements,
+        std::span<const ProjectedWaveformValue> elements,
         SimulationTick rejection, ProjectedDelayMode mode);
     void projected_write(std::uint32_t member, std::uint32_t pc, SignalId signal,
-        const std::vector<ProjectedWaveformValue>& elements,
+        std::span<const ProjectedWaveformValue> elements,
         std::optional<std::uint32_t> offset, SimulationTick rejection,
         ProjectedDelayMode mode);
     void projected_edit(std::uint32_t member, std::uint32_t pc, SignalId signal,
-        const std::vector<ProjectedWaveformValue>& elements,
+        std::span<const ProjectedWaveformValue> elements,
         std::optional<std::uint32_t> offset, SimulationTick rejection,
         ProjectedDelayMode mode);
     /// The zero-delay first element of a projected assignment: a Pending

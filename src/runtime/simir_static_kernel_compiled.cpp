@@ -2346,6 +2346,8 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
     // gives the register the element (elided_loads): wherever the reference
     // evaluator reads it, it equals the element.
     std::size_t placed_parts = 0U;
+    // Of them, wide selects fused with the field extract after them.
+    std::size_t fused_fields = 0U;
     // FSIM_STATIC_KERNEL_KEEP_ELEMENT_COPIES (diagnostic): no element in
     // place.
     static const bool keep_copies
@@ -2606,6 +2608,95 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
             insert_keeps.clear();
             solve();
         }
+        // Fused field reads (closure audit item 1(c)): a wide in-place
+        // select whose result only the next instruction reads, a narrow
+        // field extract, reads the field straight from the element. The
+        // select's result register is then never written; nothing reads it
+        // but the extract, and nothing enters at the extract (no jump,
+        // resume or call return lands there), so a deopt at the select
+        // resumes the reference evaluator at the select, which runs both.
+        // (By instruction: 1, an instruction other than its predecessor's
+        // fall-through enters it. By register: its references.)
+        std::vector<std::uint8_t> entered;
+        std::unordered_map<std::uint32_t, std::uint32_t> references;
+        const bool fusing = !debug_points_ && !stepped && !frames
+            && std::ranges::any_of(candidates, [&](const auto& entry) {
+                   return std::ranges::any_of(entry.second.selects, [&](const auto at) {
+                       return body.code[at].op == KOp::wide_alu;
+                   });
+               });
+        if (fusing) {
+            entered.assign(size + 1U, 0U);
+            const auto enter = [&](const std::uint32_t at) {
+                entered[std::min(at, size)] = 1U;
+            };
+            enter(body.entry);
+            for (const auto resume : body.resume_entries) {
+                enter(resume);
+            }
+            for (std::uint32_t at = 0U; at < size; ++at) {
+                const auto& inst = body.code[at];
+                if (inst.op == KOp::call) {
+                    enter(inst.d);
+                }
+                kinst_flow(inst, at, body, operations, member.body_end, use, def, also, next);
+                for (const auto target : next) {
+                    if (target != at + 1U) {
+                        enter(target);
+                    }
+                }
+                const auto count = [&](const std::uint32_t reg) { ++references[reg]; };
+                for (const auto reg : use) {
+                    count(reg);
+                }
+                if (def) {
+                    count(*def);
+                }
+                if (also) {
+                    count(*also);
+                }
+                if ((operation_indexed(inst) || inst.op == KOp::suspend)
+                    && inst.x < operations.size()) {
+                    complete_reads.clear();
+                    std::optional<RegisterId> one;
+                    complete_operation_registers(operations[inst.x], complete_reads, one);
+                    for (const auto reg : complete_reads) {
+                        count(named(inst.y + reg));
+                    }
+                    if (one) {
+                        count(named(inst.y + *one));
+                    }
+                }
+            }
+        }
+        // The extract instruction `at + 1` fused into the wide select `at`
+        // (KOp::extract sub 3 of the select's result, a field of at most 64
+        // bits), or none.
+        const auto fused_extract = [&](const std::uint32_t at) -> const KInst* {
+            const auto& select = body.code[at];
+            if (!fusing || select.op != KOp::wide_alu || at + 1U >= size
+                || entered[at + 1U] != 0U) {
+                return nullptr;
+            }
+            const auto& extract = body.code[at + 1U];
+            if (extract.op != KOp::extract || extract.sub != 3U || extract.x != select.d
+                || extract.d == select.d || extract.width == 0U || extract.width > 64U
+                || extract.offset > select.width
+                || extract.width > select.width - extract.offset
+                // (imm_b: the source's chunks.)
+                || static_cast<std::uint32_t>(extract.imm_b) != wide_chunks(select.width)
+                || extract.d >= body.register_widths.size()
+                || body.register_widths[extract.d] != extract.width) {
+                return nullptr;
+            }
+            // Only the select writes its result and only the extract reads it.
+            const auto found = references.find(select.d);
+            if (found == references.end() || found->second != 2U
+                || (outs != nullptr && std::ranges::find(*outs, select.d) != outs->end())) {
+                return nullptr;
+            }
+            return &extract;
+        };
         for (const auto& [reg, candidate] : candidates) {
             const auto element_width = static_cast<std::uint32_t>(
                 containers_[candidate.container].type.element_width);
@@ -2636,7 +2727,36 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
                                                        : 0U)
                     | ((flags & flag_two_state) != 0U ? static_kernel_detail::mem_part_two_state
                                                       : 0U);
-                if (inst.op == KOp::wide_alu) {
+                if (const auto* extract = fused_extract(at)) {
+                    // The field alone: the part's index range moved so that
+                    // result bit j is the select's bit F + j (F the field's
+                    // offset). dynamic_part_select_value's result bit i
+                    // names the index R + i (descending) or R - i, R the
+                    // base plus c(width); with the bounds shifted by s, the
+                    // field's bit j names the select's index for bit F + j:
+                    // s = c(W) - c(P) - F (descending), c(W) - c(P) + F.
+                    const bool increasing = (flags & flag_increasing) != 0U;
+                    const bool descending = (flags & flag_descending) != 0U;
+                    const auto corner = [&](const std::uint32_t width) -> std::int64_t {
+                        const auto edge = static_cast<std::int64_t>(width) - 1;
+                        return increasing ? (descending ? 0 : edge) : (descending ? -edge : 0);
+                    };
+                    const auto field = static_cast<std::int64_t>(extract->offset);
+                    const auto shift = corner(extract->width) - corner(inst.width)
+                        + (descending ? -field : field);
+                    auto part = body.parts[static_cast<std::size_t>(inst.imm_b)];
+                    part.left += shift;
+                    part.right += shift;
+                    part.width = extract->width;
+                    read.d = extract->d;
+                    read.offset = extract->width;
+                    read.z = inst.y;
+                    read.aux = static_cast<std::uint32_t>(body.parts.size()) + 1U;
+                    body.parts.push_back(part);
+                    body.code[at + 1U] = KInst { };
+                    body.code[at + 1U].op = KOp::nop;
+                    ++fused_fields;
+                } else if (inst.op == KOp::wide_alu) {
                     // A wide result (d its chunks, with masks the read
                     // clears).
                     read.z = inst.y;
@@ -2680,6 +2800,7 @@ void Interpreter::Impl::StaticKernel::elide_container_round_trips(
         }
     }
     in_place_parts_ += placed_parts;
+    fused_field_reads_ += fused_fields;
     std::vector<std::uint32_t> elided_writes;
     for (std::uint32_t at = 0U; at < size; ++at) {
         if (!in[at]) {

@@ -14157,7 +14157,9 @@ void Interpreter::Impl::StaticKernel::projected_operation(
 {
     SignalId signal { };
     std::optional<std::uint32_t> offset;
-    std::vector<ProjectedWaveformValue> elements;
+    // Inline for the one or two elements an assignment usually has (no
+    // allocation per assignment).
+    boost::container::small_vector<ProjectedWaveformValue, 2U> elements;
     SimulationTick rejection { };
     auto mode = ProjectedDelayMode::inertial;
     const auto dynamic_offset = [&](const DynamicIndex& selection) {
@@ -14193,7 +14195,8 @@ void Interpreter::Impl::StaticKernel::projected_operation(
                                              : read(element.source)),
                     element.null });
             }
-            rejection = Impl::projected_rejection(op.rejection, elements);
+            rejection = Impl::projected_rejection(op.rejection,
+                std::span<const ProjectedWaveformValue> { elements.data(), elements.size() });
             if constexpr (std::is_same_v<T, WriteProjectedWaveformSlice>) {
                 offset = static_cast<std::uint32_t>(op.offset);
             } else if constexpr (std::is_same_v<T, WriteProjectedWaveformDynamicSlice>) {
@@ -14210,12 +14213,14 @@ void Interpreter::Impl::StaticKernel::projected_operation(
             signal = member.bound_signals[found->second];
         }
     }
-    projected_write(member_index, pc, signal, elements, offset, rejection, mode);
+    projected_write(member_index, pc, signal,
+        std::span<const ProjectedWaveformValue> { elements.data(), elements.size() },
+        offset, rejection, mode);
 }
 
 bool Interpreter::Impl::StaticKernel::shadow_projected(const SignalId signal,
     const std::optional<std::uint32_t> offset,
-    const std::vector<ProjectedWaveformValue>& elements,
+    std::span<const ProjectedWaveformValue> elements,
     const SimulationTick rejection, const ProjectedDelayMode mode)
 {
     // A projected assignment edits the driver's waveform and schedules its
@@ -14252,7 +14257,7 @@ bool Interpreter::Impl::StaticKernel::shadow_projected(const SignalId signal,
 
 void Interpreter::Impl::StaticKernel::projected_write(
     const std::uint32_t member_index, const std::uint32_t pc, const SignalId signal,
-    const std::vector<ProjectedWaveformValue>& elements,
+    std::span<const ProjectedWaveformValue> elements,
     const std::optional<std::uint32_t> offset, const SimulationTick rejection,
     const ProjectedDelayMode mode)
 {
@@ -14299,7 +14304,7 @@ void Interpreter::Impl::StaticKernel::projected_write(
 
 void Interpreter::Impl::StaticKernel::projected_edit(
     const std::uint32_t member_index, const std::uint32_t pc, const SignalId signal,
-    const std::vector<ProjectedWaveformValue>& elements,
+    std::span<const ProjectedWaveformValue> elements,
     const std::optional<std::uint32_t> offset, const SimulationTick rejection,
     const ProjectedDelayMode mode)
 {
@@ -14589,8 +14594,9 @@ void Interpreter::Impl::StaticKernel::projected_mature(
 {
     auto& site = projected_sites_[site_index];
     const auto width = static_cast<std::uint32_t>(site.bits.size());
-    // The new value of each bit that has a transaction at or before now.
-    std::vector<std::uint8_t> next(width, std::uint8_t { 0U });
+    // The new value of each bit that has a transaction at or before now
+    // (inline for the narrow drivers most sites are).
+    boost::container::small_vector<std::uint8_t, 64U> next(width, std::uint8_t { 0U });
     for (std::uint32_t bit = 0U; bit < width; ++bit) {
         auto& list = site.bits[bit];
         std::size_t matured { };
@@ -14635,6 +14641,32 @@ void Interpreter::Impl::StaticKernel::projected_mature(
         history_transaction(site.slot, low, bit - low);
         if (kind != 0U) {
             write_slot_null(site.slot, low, bit - low, kind, site.member);
+        } else if (!slot.resolved && bit - low <= 64U && bit <= slot.width) {
+            // The run's Logic9 codes (Logic9's values) as code planes, stored
+            // as compiled word stores are (store_slot_word): no packed value
+            // per transaction. (write_slot_immediate's own steps: the
+            // writer, the store, a change against the state before.)
+            const auto run = bit - low;
+            std::array<std::uint64_t, 4U> planes {};
+            for (auto at = low; at < bit; ++at) {
+                const auto parsed = parse_logic9(static_cast<char>(next[at]));
+                if (!parsed) {
+                    throw std::logic_error(
+                        "a projected transaction holds an invalid value code");
+                }
+                const auto code = static_cast<std::uint8_t>(*parsed);
+                for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
+                    planes[plane] |= static_cast<std::uint64_t>((code >> plane) & 1U)
+                        << (at - low);
+                }
+            }
+            const auto word = kernel_word::logic9_uword(
+                planes[0], planes[1], planes[2], planes[3], run);
+            last_writer_[site.slot] = member_process_[site.member];
+            store_slot_word(site.slot, word.value, low, run, word.unknown, word.weak);
+            if (!std::equal(before.begin(), before.end(), arena_.begin() + slot.offset)) {
+                slot_changed(site.slot, 0U, before.data());
+            }
         } else {
             // The run's values, bit `low` first.
             PackedLogic4 value(bit - low, Logic4::zero);
@@ -14673,7 +14705,7 @@ void Interpreter::Impl::StaticKernel::follow_slot_update(const std::uint32_t slo
     // The formals wired to the slot, and those converted from it, take its
     // new value in the same update phase (IEEE 1076-2019 14.7.3.3); wires
     // chain.
-    std::vector<std::uint32_t> updated { slot_index };
+    boost::container::small_vector<std::uint32_t, 8U> updated { slot_index };
     for (std::size_t at = 0U; at < updated.size(); ++at) {
         const auto slot = updated[at];
         if (slot < slot_wires_.size()) {
