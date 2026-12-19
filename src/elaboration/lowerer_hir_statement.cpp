@@ -28942,8 +28942,29 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     && receiver && receiver->systemverilog != nullptr
                     && hir_expression_is_string(
                         container_call.operands.front(), hir_process_scope_);
+                // An element of an unpacked array, queue or associative
+                // array of strings (6.16, 7.4): its value is changed in a
+                // copy that is stored back, its indices evaluated once.
+                const auto string_element = receiver
+                        && receiver->systemverilog != nullptr && !property_string
+                        && receiver->systemverilog->kind
+                            == semantic::sv::ExpressionKind::index
+                    ? hir_container_element_binding(
+                          container_call.operands.front())
+                    : std::nullopt;
+                const bool element_string = string_element
+                    && string_element->selected_type != nullptr
+                    && string_element->selected_type->element_kind
+                        == ContainerElementKind::String;
+                if (element_string && string_element->read_only) {
+                    report(
+                        "FSIM-ELAB-SVPORT-009",
+                        "an input container port is read-only",
+                        hir_source_span(receiver->systemverilog->source));
+                    return true;
+                }
                 if (!receiver || receiver->systemverilog == nullptr
-                    || (!property_string
+                    || (!property_string && !element_string
                         && (receiver->systemverilog->kind
                                 != semantic::sv::ExpressionKind::name
                             || !binding))) {
@@ -28971,8 +28992,41 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         hir_source_span(container_call.source));
                     return true;
                 }
-                const auto string_target = lower_hir_string_expression(
-                    container_call.operands.front());
+                std::optional<HirLoweredContainerElement> element_path;
+                std::optional<RegisterId> element_index;
+                std::optional<StringRegisterId> string_target;
+                if (element_string) {
+                    element_path = lower_hir_container_element_path(*string_element);
+                    if (element_path) {
+                        auto selected_element = *string_element;
+                        selected_element.type = element_path->type;
+                        selected_element.selected_type = element_path->type;
+                        selected_element.indices = element_path->indices;
+                        element_index = lower_hir_container_element_index(
+                            selected_element);
+                    }
+                    if (!element_index) {
+                        report(
+                            "FSIM-ELAB-SVSTRING-018",
+                            "mutating string method requires a selectable "
+                            "string array element",
+                            hir_source_span(container_call.source));
+                        return true;
+                    }
+                    string_target = allocate_string_register();
+                    ContainerStringRead current;
+                    current.destination = *string_target;
+                    current.source = element_path->container;
+                    current.index = *element_index;
+                    current.linear_index = element_path->indices.size() > 1U;
+                    current.signed_index = current.linear_index
+                        || element_path->type->signed_indices;
+                    current.string_index = element_path->type->string_indices;
+                    process_.operations.emplace_back(std::move(current));
+                } else {
+                    string_target = lower_hir_string_expression(
+                        container_call.operands.front());
+                }
                 const auto first_width
                     = call_method == Method::realtoa ? 64U : 32U;
                 auto first = lower_hir_expression(
@@ -29031,6 +29085,20 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (property_string) {
                     return lower_hir_class_string_property_write(
                         container_call.operands.front(), *string_target);
+                }
+                if (element_string) {
+                    process_.operations.emplace_back(ContainerStringWrite {
+                        element_path->container,
+                        *element_index,
+                        *string_target,
+                        element_path->indices.size() > 1U
+                            || element_path->type->signed_indices,
+                        element_path->indices.size() > 1U,
+                        element_path->type->string_indices,
+                        { },
+                    });
+                    publish_hir_container_element_path(*string_element, *element_path);
+                    return true;
                 }
                 if (binding->object) {
                     process_.operations.emplace_back(WriteStringObject {
