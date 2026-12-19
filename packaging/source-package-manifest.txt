@@ -2520,6 +2520,7 @@ tests/fixtures/compliance/bf_vhdl_null_named_range_slice_direction.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_aggregate.vhd
 tests/fixtures/compliance/bf_vhdl_null_range_string_signal.vhd
 tests/fixtures/compliance/bf_vhdl_null_slice_other_direction.vhd
+tests/fixtures/compliance/bf_vhdl_numeric_port_record_element_actual.vhd
 tests/fixtures/compliance/bf_vhdl_numeric_scalar_logical_runtime_slice_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_numeric_std_logical_runtime_slice_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_one_value_actual.vhd

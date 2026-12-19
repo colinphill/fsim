@@ -25659,6 +25659,40 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 width = static_cast<std::size_t>(*actual_array.flat_width);
                 formal_signal_type->vhdl_array = std::move(effective_array);
             }
+        } else if (formal_signal_type && !formal_signal_type->vhdl_array
+            && formal_signal_type->packed_members.empty()
+            && (formal_signal_type->domain == frontend::ValueDomain::Logic9
+                || formal_signal_type->domain == frontend::ValueDomain::Bit2)
+            && formal_declaration.subtype->constraints.empty()
+            && actual_hir_type && actual_hir_type->packed_members.empty()) {
+            // A NUMERIC_STD or NUMERIC_BIT UNSIGNED or SIGNED formal (a
+            // native one-bit vector, no array metadata) associated in whole
+            // with a part of an object takes that part's index range too
+            // (6.5.6.3, 6.5.7.1; R59-6: such a port had length 1). The part
+            // is such a vector itself (its packed range) or a one-dimensional
+            // array of one-bit elements.
+            std::optional<frontend::PackedRange> part;
+            if (const auto& array = actual_hir_type->vhdl_array;
+                array && !array->unconstrained && array->flat_width
+                && array->dimensions.size() == 1U
+                && array->dimensions.front().range
+                && !array->dimensions.front().null
+                && array->dimensions.front().stride == 1U
+                && *array->flat_width != 0U
+                && *array->flat_width - 1U
+                    == support::index_distance(array->dimensions.front().range->left,
+                        array->dimensions.front().range->right)) {
+                const auto& range = *array->dimensions.front().range;
+                part = frontend::PackedRange { range.left, range.right, range.descending };
+            } else if (!actual_hir_type->vhdl_array && actual_hir_type->packed_range
+                && actual_hir_type->domain == formal_signal_type->domain) {
+                part = actual_hir_type->packed_range;
+            }
+            if (part && part->width() != 0U
+                && part->width() <= std::numeric_limits<std::uint32_t>::max()) {
+                formal_signal_type->packed_range = *part;
+                width = static_cast<std::size_t>(part->width());
+            }
         }
         if (formal_signal_type
             && formal_signal_type->domain != frontend::ValueDomain::Unknown) {
