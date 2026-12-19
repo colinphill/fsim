@@ -9279,6 +9279,10 @@ private:
         const auto [ordinal, valid]
             = dyn_declared_ordinal(inst, at, false, dyn_load(header, dyn_size));
         auto* file = dyn_header(inst.z);
+        // Both branches of a read store to the string register: its address
+        // is computed before they part (an out-of-range read stored through
+        // the in-range branch's, undefined there: KF-1219-10).
+        auto* target = writing ? nullptr : str_object(file, inst.offset);
         auto* inside = llvm::BasicBlock::Create(context_, "dyn_text_in", &function_);
         auto* outside = llvm::BasicBlock::Create(context_, "dyn_text_out", &function_);
         auto* done = llvm::BasicBlock::Create(context_, "dyn_text_done", &function_);
@@ -9292,7 +9296,6 @@ private:
             builder_.SetInsertPoint(done);
             return;
         }
-        auto* target = str_object(file, inst.offset);
         auto* slot = dyn_element_address(header, ordinal);
         auto* size = builder_.CreateAnd(
             builder_.CreateLoad(i64_, builder_.CreateConstInBoundsGEP1_64(i64_, slot, 1U)),
