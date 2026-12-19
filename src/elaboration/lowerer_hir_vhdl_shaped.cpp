@@ -6069,9 +6069,11 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
     const semantic::ExpressionId expression_id,
     const HirVhdlShapedProfile& profile)
 {
+    // An element that is itself an array of static shape (`inner`) is one
+    // packed element value, as in the others-choice fill (R59-1).
     if (!hir_vhdl_shaped_range_aggregate(expression_id)
         || profile.constraints.size() != 1U || profile.outer_rank != 0U
-        || !profile.members.empty() || !profile.inner.empty()
+        || !profile.members.empty()
         || profile.element_width == 0U) {
         return std::nullopt;
     }
