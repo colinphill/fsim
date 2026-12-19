@@ -7141,17 +7141,21 @@ if(TARGET fsim)
     # Generated code keeping VHDL bodies' registers in LLVM locals (opt-in):
     # a projected write's helper reads the registers its operation names
     # from the register file (KF-1218-36).
+    # The setting is part of the command, so it is no copy of
+    # fsim.application.vhdl_logic9 (CheckCTestCommandUniqueness).
     if(FSIM_MERGE_APPLICATION_TESTS)
-      set(fsim_logic9_locals_command fsim_application_tests_2 vhdl_logic9)
+      set(fsim_logic9_locals_target fsim_application_tests_2)
+      set(fsim_logic9_locals_arguments vhdl_logic9)
     else()
-      set(fsim_logic9_locals_command fsim_vhdl_logic9_application_tests)
+      set(fsim_logic9_locals_target fsim_vhdl_logic9_application_tests)
+      set(fsim_logic9_locals_arguments)
     endif()
     add_test(
       NAME fsim.application.vhdl_logic9.vhdl_locals
-      COMMAND ${fsim_logic9_locals_command})
+      COMMAND "${CMAKE_COMMAND}" -E env FSIM_STATIC_KERNEL_VHDL_LOCALS=1
+        $<TARGET_FILE:${fsim_logic9_locals_target}> ${fsim_logic9_locals_arguments})
     set_tests_properties(fsim.application.vhdl_logic9.vhdl_locals PROPERTIES
-      LABELS "fast;vhdl;logic9;resolution;llvm"
-      ENVIRONMENT "FSIM_STATIC_KERNEL_VHDL_LOCALS=1")
+      LABELS "fast;vhdl;logic9;resolution;llvm")
     add_test(
       NAME fsim.compliance.bf_protected_array_kept.forced_deopt
       COMMAND "${CMAKE_COMMAND}"

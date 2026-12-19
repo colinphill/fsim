@@ -26201,7 +26201,10 @@ private:
             const std::scoped_lock lock { dump_names };
             auto path = stem;
             path += ".ll";
-            for (std::size_t copy = 2U; std::filesystem::exists(path); ++copy) {
+            std::error_code taken;
+            for (std::size_t copy = 2U;
+                support::native_fs::exists(support::native_fs::status(path, taken));
+                ++copy) {
                 path = stem;
                 path += "-" + std::to_string(copy) + ".ll";
             }

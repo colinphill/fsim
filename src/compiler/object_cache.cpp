@@ -182,7 +182,7 @@ struct LockOwner {
     }
 #else
     const int descriptor =
-        ::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        ::open(support::path_for_native_io(marker).c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (descriptor < 0) {
         error = std::error_code{errno, std::generic_category()};
         return false;
@@ -722,7 +722,7 @@ bool ObjectCache::open_connection(const bool create, std::error_code& error) con
     const auto& root = connection.path;
     std::error_code status;
     const auto root_status = support::native_fs::status(root, status);
-    if (!std::filesystem::exists(root_status)) {
+    if (!support::native_fs::exists(root_status)) {
         if (!create) {
             error = std::make_error_code(std::errc::no_such_file_or_directory);
             return false;
@@ -733,7 +733,7 @@ bool ObjectCache::open_connection(const bool create, std::error_code& error) con
             error = std::make_error_code(std::errc::io_error);
             return false;
         }
-    } else if (!std::filesystem::is_directory(root_status)) {
+    } else if (!support::native_fs::is_directory(root_status)) {
         // A file that is not a cache directory is never written to.
         error = std::make_error_code(std::errc::illegal_byte_sequence);
         return false;

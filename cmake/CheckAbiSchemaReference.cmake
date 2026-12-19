@@ -99,7 +99,7 @@ foreach(FSIM_TOKEN IN ITEMS
     "DesignIR 7"
     "FSIMHPT1"
     "state/hierarchy-paths.bin"
-    "cache schema 1"
+    "fsim object cache 1"
     "There is no supported in-place migration command"
     "intentionally provides no fallback reader")
   string(FIND "${FSIM_REFERENCE_TEXT}" "${FSIM_TOKEN}" FSIM_OFFSET)
