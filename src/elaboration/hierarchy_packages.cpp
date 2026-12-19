@@ -6711,6 +6711,15 @@ provided_type_of_stored_identity(
         } else if (const auto code = compiled_vhdl_character_bound(
                        specialization, std::nullopt, expression)) {
             left = static_cast<char>(*code);
+        } else if (expression) {
+            // A generic or a constant (`range g to '-'`): its position in
+            // STD_ULOGIC, as the specialization folds it (R62-3: such a
+            // signal started at 'U' whatever the value).
+            if (const auto position = specialization.evaluate_vhdl_position(*expression);
+                position && *position >= 0
+                && static_cast<std::size_t>(*position) < literals.size()) {
+                left = literals[static_cast<std::size_t>(*position)];
+            }
         }
         if (!left || literals.find(*left) == std::string_view::npos) {
             return std::nullopt;

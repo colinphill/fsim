@@ -3685,6 +3685,63 @@ bool Lowerer::hir_calls_user_function(
     return calls(calls, expression_id);
 }
 
+std::optional<std::int64_t> Lowerer::hir_vhdl_logic9_position(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto node = specialized_hir_unit_->find_expression(expression_id);
+    if (!node || node->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto& written = *node->vhdl;
+    // Only a STD_ULOGIC (or STD_LOGIC) value: a BIT or CHARACTER bound
+    // keeps its own position.
+    if (semantic::vhdl_intrinsic_enumeration_of(*specialized_hir_unit_, written.type)
+        != support::VhdlIntrinsicEnumeration::std_ulogic) {
+        return std::nullopt;
+    }
+    if (written.kind == semantic::vhdl::ExpressionKind::logic_literal) {
+        return support::vhdl_intrinsic_enumeration_position(
+            support::VhdlIntrinsicEnumeration::std_ulogic, written.text);
+    }
+    // A value the specialization folds (a generic whose actual is another
+    // instance's generic, R62-4): its position, which the integral fold
+    // gives as the BIT encoding of '0' and '1' and not at all otherwise.
+    // Before the actual expression: a forwarded actual names the parent's
+    // generic, which means nothing in this unit ('W' had no value).
+    if (const auto position = specialized_hir_unit_->evaluate_vhdl_position(expression_id);
+        position && *position >= 0 && *position <= 8) {
+        return position;
+    }
+    if (const auto actual = hir_generic_actual(expression_id)) {
+        return hir_vhdl_logic9_position(*actual);
+    }
+    if (written.kind != semantic::vhdl::ExpressionKind::name) {
+        // Another form (an attribute such as X01'LEFT, which it gives as
+        // its position): as before.
+        return hir_constant_integer(expression_id);
+    }
+    // A constant or generic constant named (`range g to 'H'`, g with no
+    // actual here): its initializer's position. A generic's declaration is
+    // only its referenced name's selection.
+    const auto denoted = written.resolved_declaration ? written.resolved_declaration
+        : written.referenced_name                     ? written.referenced_name->selected
+                                                      : std::nullopt;
+    const auto declaration = denoted
+        ? specialized_hir_unit_->find_declaration(*denoted)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr
+        || (declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
+            && declaration->vhdl->form != semantic::vhdl::DeclarationForm::generic_constant)
+        || !declaration->vhdl->initializer
+        || *declaration->vhdl->initializer == expression_id) {
+        return std::nullopt;
+    }
+    return hir_vhdl_logic9_position(*declaration->vhdl->initializer);
+}
+
 std::optional<std::int64_t> Lowerer::hir_constant_integer(
     const semantic::ExpressionId expression_id) const
 {
@@ -27029,7 +27086,7 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
         // constant): its value, folded as the integer and character
         // bounds are (audit r23 F6, r24 F1).
         if (!left && chain_left != nullptr && chain_left->left_expression) {
-            if (const auto position = hir_constant_integer(*chain_left->left_expression);
+            if (const auto position = hir_vhdl_logic9_position(*chain_left->left_expression);
                 position && *position >= 0
                 && static_cast<std::size_t>(*position) < literals.size()) {
                 left = literals[static_cast<std::size_t>(*position)];

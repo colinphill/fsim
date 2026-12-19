@@ -1600,6 +1600,11 @@ private:
     // FILE_OPEN_STATUS or RANGE_DIRECTION, directly or through subtypes.
     [[nodiscard]] bool hir_vhdl_enumeration_subtype(
         const semantic::vhdl::SubtypeIndication& subtype) const;
+    // The STD_ULOGIC position (16.7) of a bound of a STD_ULOGIC subtype: a
+    // literal, or a constant or generic naming one ('1' is 3; R62-1:
+    // hir_constant_integer gives such a name's BIT encoding, 1).
+    [[nodiscard]] std::optional<std::int64_t> hir_vhdl_logic9_position(
+        semantic::ExpressionId expression) const;
     // One arm of a case statement, as FSM coverage reads it.
     struct HirCoverageFsmArm {
         std::span<const semantic::ExpressionId> choices;
@@ -1650,6 +1655,13 @@ private:
         if (expression && hir_class_unit_parameter_expression(*expression)) {
             if (const auto value = hir_constant_integer(*expression)) {
                 return value;
+            }
+        }
+        // A STD_ULOGIC bound named (`range g to 'H'`) is its position, not
+        // the BIT encoding hir_constant_integer gives '0' and '1' (R62-1).
+        if (!folded && expression) {
+            if (const auto position = hir_vhdl_logic9_position(*expression)) {
+                return position;
             }
         }
         return folded ? folded
@@ -4124,7 +4136,13 @@ private:
                           } guard { hir_boundary_fallback_active_ };
                           hir_boundary_fallback_active_ = true;
                           ++hir_boundary_fallback_calls_;
-                          const auto value = hir_constant_integer(expression);
+                          // A STD_ULOGIC bound is its position, not the BIT
+                          // encoding of '0' and '1' (R62-1: a function's
+                          // local of `std_ulogic range g to '-'`).
+                          auto value = hir_vhdl_logic9_position(expression);
+                          if (!value) {
+                              value = hir_constant_integer(expression);
+                          }
                           if (value) {
                               ++hir_boundary_fallback_folds_;
                           }

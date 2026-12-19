@@ -5337,7 +5337,18 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                 && attribute->vhdl->text.starts_with('\'')) {
                 value = effective_->evaluate_vhdl_position(*residual);
             }
-            if (!value) {
+            // A STD_ULOGIC-valued name (`range g to 'H'`, g a generic or a
+            // constant): the integral evaluation encodes '0' and '1' as
+            // BIT values (0, 1), not as the positions 2 and 3 (16.7), and
+            // no other STD_ULOGIC value. Its bound is left to the
+            // lowering, which folds it as its position, as it already does
+            // for 'Z' ... '-' (R62-1: `range g to 'H'` with g = '1' started
+            // at 'X').
+            const auto named = find_expression(*design_, effective_, *residual);
+            const bool logic9_valued = named && named->vhdl != nullptr
+                && vhdl_intrinsic_enumeration_of(*effective_, named->vhdl->type)
+                    == support::VhdlIntrinsicEnumeration::std_ulogic;
+            if (!value && !logic9_valued) {
                 value = effective_->evaluate_integral_expression(*residual);
             }
         }

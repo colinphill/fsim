@@ -3085,7 +3085,8 @@ bool Lowerer::initialize_hir_declarations(
                         return specialized_hir_unit_->evaluate_integral_expression(
                                    *constraint.left_expression)
                                    .has_value()
-                            || hir_constant_integer(*constraint.left_expression).has_value();
+                            || hir_constant_integer(*constraint.left_expression).has_value()
+                            || hir_vhdl_logic9_position(*constraint.left_expression).has_value();
                     };
                     if (effective
                         && effective->domain != semantic::vhdl::ValueDomain::integer
