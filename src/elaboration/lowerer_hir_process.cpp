@@ -3079,9 +3079,13 @@ bool Lowerer::initialize_hir_declarations(
                                 effective->type_mark.target, *constraint.left_expression)) {
                             return true;
                         }
+                        // A STD_ULOGIC or CHARACTER bound that is a
+                        // generic or a constant folds as the default's
+                        // (hir_vhdl_default_value; R61-1).
                         return specialized_hir_unit_->evaluate_integral_expression(
                                    *constraint.left_expression)
-                            .has_value();
+                                   .has_value()
+                            || hir_constant_integer(*constraint.left_expression).has_value();
                     };
                     if (effective
                         && effective->domain != semantic::vhdl::ValueDomain::integer
