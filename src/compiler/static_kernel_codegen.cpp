@@ -6551,11 +6551,17 @@ private:
                     ? std::min(detail::shaped_resume(inst), size) : at;
                 const auto here = live_of(at);
                 const auto there = live_of(resume);
+                // A suspension's boundary may read its operation's registers
+                // from the register file (a wait's delay, a STOP status, a
+                // suspending program's actuals; KInst::imm_a), which no
+                // operand list names: it stores every run-local register
+                // defined there.
+                const bool suspension = inst.op == KOp::suspend && inst.imm_a != 0U;
                 for (std::size_t index = 0U; index < run_local.size(); ++index) {
                     const auto word = index / 64U;
                     const auto bit = std::uint64_t { 1 } << (index % 64U);
                     if ((defined[word] & bit) != 0U
-                        && ((here[word] | there[word]) & bit) != 0U) {
+                        && (suspension || ((here[word] | there[word]) & bit) != 0U)) {
                         exit_registers_.push_back(run_local[index]);
                     }
                 }
@@ -6880,6 +6886,23 @@ private:
     [[nodiscard]] llvm::BasicBlock* continue_target()
     {
         return exit_target(true);
+    }
+
+    /// Stores instruction `at`'s exit set (after: the set after it) of
+    /// run-local registers to the register file here.
+    void store_exit_registers(const std::uint32_t at, const bool after)
+    {
+        const auto& begin = after ? after_begin_ : exit_begin_;
+        if (static_cast<std::size_t>(at) + 1U >= begin.size()) {
+            return;
+        }
+        const auto& registers = after ? after_registers_ : exit_registers_;
+        for (auto index = begin[at]; index < begin[at + 1U]; ++index) {
+            const auto reg = registers[index];
+            builder_.CreateStore(builder_.CreateLoad(i64_, local_[reg]),
+                builder_.CreateConstInBoundsGEP1_64(i64_, registers_,
+                    static_cast<std::uint64_t>(reg) * 2U));
+        }
     }
 
     [[nodiscard]] llvm::BasicBlock* exit_target(const bool after)
@@ -7773,6 +7796,22 @@ private:
         return select(is_one, when_true, select(is_zero, when_false, merged));
     }
 
+    /// The signed comparison of two `width`-bit values held in i64 words:
+    /// 8, 16 and 32 bits compare in their own type (sign extension keeps
+    /// the signed order; one compare instead of two extensions and a compare
+    /// in unoptimized code, closure item 2), other widths sign-extended.
+    [[nodiscard]] llvm::Value* signed_compare(const llvm::CmpInst::Predicate predicate,
+        llvm::Value* left, llvm::Value* right, const std::uint32_t width)
+    {
+        if (width == 8U || width == 16U || width == 32U) {
+            auto* type = builder_.getIntNTy(width);
+            return builder_.CreateICmp(predicate, builder_.CreateTrunc(left, type),
+                builder_.CreateTrunc(right, type));
+        }
+        return builder_.CreateICmp(predicate, sign_extend(left, width),
+            sign_extend(right, width));
+    }
+
     [[nodiscard]] llvm::Value* sign_extend(llvm::Value* value,
         const std::uint32_t width)
     {
@@ -7931,20 +7970,16 @@ private:
                 scalar_bool(builder_.CreateICmpUGE(l.a, r.a)));
         case BinaryOperator::less_signed:
             return select(has_unknown, x_value(1U),
-                scalar_bool(builder_.CreateICmpSLT(sign_extend(l.a, width),
-                    sign_extend(r.a, width))));
+                scalar_bool(signed_compare(llvm::CmpInst::ICMP_SLT, l.a, r.a, width)));
         case BinaryOperator::less_equal_signed:
             return select(has_unknown, x_value(1U),
-                scalar_bool(builder_.CreateICmpSLE(sign_extend(l.a, width),
-                    sign_extend(r.a, width))));
+                scalar_bool(signed_compare(llvm::CmpInst::ICMP_SLE, l.a, r.a, width)));
         case BinaryOperator::greater_signed:
             return select(has_unknown, x_value(1U),
-                scalar_bool(builder_.CreateICmpSGT(sign_extend(l.a, width),
-                    sign_extend(r.a, width))));
+                scalar_bool(signed_compare(llvm::CmpInst::ICMP_SGT, l.a, r.a, width)));
         case BinaryOperator::greater_equal_signed:
             return select(has_unknown, x_value(1U),
-                scalar_bool(builder_.CreateICmpSGE(sign_extend(l.a, width),
-                    sign_extend(r.a, width))));
+                scalar_bool(signed_compare(llvm::CmpInst::ICMP_SGE, l.a, r.a, width)));
         case BinaryOperator::add_unsigned:
         case BinaryOperator::add_signed:
             return select(has_unknown, x_value(width),
@@ -10604,23 +10639,33 @@ private:
             auto* bits = builder_.CreateAnd(index.a, constant(mask));
             auto* size = str_size(object);
             // known_string_index: unknown, negative (signed) or out of range
-            // selects no byte.
-            llvm::Value* valid = builder_.CreateAnd(
-                builder_.CreateICmpEQ(builder_.CreateAnd(index.b, constant(mask)), constant(0U)),
-                builder_.CreateICmpULT(bits, size));
-            if ((inst.flags & detail::flag_signed) != 0U) {
+            // selects no byte. A read the check before it proves in range
+            // (imm_a) tests only that the index is known.
+            const bool proven = !replacing && inst.imm_a != 0U;
+            llvm::Value* valid = builder_.CreateICmpEQ(
+                builder_.CreateAnd(index.b, constant(mask)), constant(0U));
+            if (!proven) {
+                valid = builder_.CreateAnd(valid, builder_.CreateICmpULT(bits, size));
+            }
+            if (!proven && (inst.flags & detail::flag_signed) != 0U) {
                 valid = builder_.CreateAnd(valid,
                     builder_.CreateICmpEQ(
                         builder_.CreateAnd(bits, constant(std::uint64_t { 1 } << (inst.width - 1U))),
                         constant(0U)));
             }
             if (!replacing) {
-                store_register(inst.d, dyn_choose(valid, [&] {
+                const auto read = [&] {
                     return Pair { builder_.CreateZExt(builder_.CreateLoad(i8_,
                                       builder_.CreateInBoundsGEP(i8_, str_data(object), bits)),
                                       i64_),
                         constant(0U) };
-                }, { constant(0U), constant(0U) }));
+                };
+                // (Two-state code: a proven read of a known index loads the
+                // byte without a branch.)
+                const auto* always = llvm::dyn_cast<llvm::ConstantInt>(valid);
+                store_register(inst.d, always != nullptr && always->isOne()
+                        ? read()
+                        : dyn_choose(valid, read, { constant(0U), constant(0U) }));
                 break;
             }
             const auto byte = load_register(inst.x);
@@ -11573,13 +11618,28 @@ private:
         }
     }
 
+    /// The header of the kernel container bound at `binding_index` (a
+    /// queue's or dynamic array's StaticKernelDynamicContainer, a member's
+    /// string file): read once per run in the entry block, like the binding
+    /// itself. The container table (frame field 64) and its headers are
+    /// fixed from the kernel's build or restore on (build_container_info);
+    /// a run changes only what a header holds (closure item 2: a loop over a
+    /// STRING read the table and header again for every element).
     [[nodiscard]] llvm::Value* dyn_header(const std::uint32_t binding_index)
     {
-        auto* table = builder_.CreateLoad(ptr_, frame_field(64U));
-        auto* info = builder_.CreateInBoundsGEP(i8_, table,
-            builder_.CreateMul(builder_.CreateZExt(binding(binding_index, 0U), i64_),
-                constant(sizeof(runtime::simir::StaticKernelContainerInfo))));
-        return builder_.CreateLoad(ptr_, builder_.CreateConstInBoundsGEP1_64(i8_, info, 64U));
+        auto& header = container_headers_[binding_index];
+        if (header == nullptr) {
+            auto* index = binding(binding_index, 0U);
+            auto& builder = entry_builder();
+            auto* table = builder.CreateLoad(ptr_,
+                builder.CreateConstInBoundsGEP1_64(i8_, frame_, 64U));
+            auto* info = builder.CreateInBoundsGEP(i8_, table,
+                builder.CreateMul(builder.CreateZExt(index, i64_),
+                    llvm::ConstantInt::get(i64_,
+                        sizeof(runtime::simir::StaticKernelContainerInfo))));
+            header = builder.CreateLoad(ptr_, builder.CreateConstInBoundsGEP1_64(i8_, info, 64U));
+        }
+        return header;
     }
 
     [[nodiscard]] llvm::Value* dyn_address(llvm::Value* header, const std::uint64_t offset)
@@ -22330,8 +22390,13 @@ private:
             // operation's kind in `sub`).
             builder_.CreateStore(llvm::ConstantInt::get(i32_, inst.x),
                 frame_field(44U));
-            // The thread runner and the next run read the register file.
+            // The thread runner and the next run read the register file
+            // (run-local registers: the boundary reads those defined here,
+            // plan_local_registers).
             flush_local_registers();
+            if (run_locals_ && inst.imm_a != 0U) {
+                store_exit_registers(at, false);
+            }
             if (inst.aux == 1U) {
                 // (Its address only: nothing runs here. A program's caller
                 // takes the results or, other than at its return, settles
@@ -23892,15 +23957,32 @@ private:
         auto* m = constant(mask_of(width));
         auto* known = builder_.CreateICmpEQ(builder_.CreateAnd(x.b, m),
             constant(0U));
-        llvm::Value* value = nullptr;
-        if ((width == 32U || lower < 0) && width < 64U) {
-            value = sign_extend(x.a, width);
+        const auto upper = static_cast<std::int64_t>(inst.imm_b);
+        const bool narrow = width == 8U || width == 16U || width == 32U;
+        const auto narrow_minimum = narrow ? -(std::int64_t { 1 } << (width - 1U)) : 0;
+        const auto narrow_maximum = narrow ? (std::int64_t { 1 } << (width - 1U)) - 1 : 0;
+        llvm::Value* in_range = nullptr;
+        if ((width == 32U || lower < 0) && narrow && lower >= narrow_minimum
+            && lower <= narrow_maximum && upper >= narrow_minimum
+            && upper <= narrow_maximum) {
+            // Bounds of the value's own signed type: compared there
+            // (signed_compare).
+            auto* type = builder_.getIntNTy(width);
+            auto* value = builder_.CreateTrunc(x.a, type);
+            in_range = builder_.CreateAnd(
+                builder_.CreateICmpSGE(value, llvm::ConstantInt::getSigned(type, lower)),
+                builder_.CreateICmpSLE(value, llvm::ConstantInt::getSigned(type, upper)));
         } else {
-            value = low_bits(x.a, width);
+            llvm::Value* value = nullptr;
+            if ((width == 32U || lower < 0) && width < 64U) {
+                value = sign_extend(x.a, width);
+            } else {
+                value = low_bits(x.a, width);
+            }
+            in_range = builder_.CreateAnd(
+                builder_.CreateICmpSGE(value, constant(inst.imm_a)),
+                builder_.CreateICmpSLE(value, constant(inst.imm_b)));
         }
-        auto* in_range = builder_.CreateAnd(
-            builder_.CreateICmpSGE(value, constant(inst.imm_a)),
-            builder_.CreateICmpSLE(value, constant(inst.imm_b)));
         emit_checked(builder_.CreateAnd(known, in_range), at, x);
     }
 
@@ -25432,6 +25514,7 @@ private:
     /// Entry-block values: binding words by index * 2 + word, and slot
     /// pointers by binding index.
     std::unordered_map<std::uint64_t, llvm::Value*> binding_values_;
+    std::unordered_map<std::uint32_t, llvm::Value*> container_headers_;
     llvm::Value* write_marks_ { };
     llvm::Value* write_round_ { };
     std::unordered_map<std::uint32_t, llvm::Value*> slot_pointers_;
@@ -25497,8 +25580,22 @@ public:
         warm_machine_ = { warm_level == nullptr ? 0 : std::atoi(warm_level),
             warm_fast_isel != nullptr && std::string_view { warm_fast_isel } != "0" };
         warm_jit_ = make_jit(capture_, warm_machine_);
-        if (const char* limit = std::getenv("FSIM_STATIC_KERNEL_OPT_MAX_SIZE")) {
-            opt_max_size_ = static_cast<std::size_t>(std::strtoull(limit, nullptr, 10));
+        // Small loops: the optimizing backend (greedy register allocation,
+        // fast instruction selection) for a cold template of at most
+        // FSIM_STATIC_KERNEL_OPT_MAX_SIZE (64) instructions with a backward
+        // branch (0: none). The unoptimized backend spills every value live
+        // across a block boundary, and a small function's loop runs
+        // millions of times (closure item 2, owner Q-ITEM2-2: x.vhd's
+        // f_scalar 44.5 -> 26.5 instructions per iteration, nvc 26.4; UVVM
+        // pos_of_leftmost 34.0 -> 22.0 per character, nvc 22.3). Every
+        // small template instead (FSIM_STATIC_KERNEL_OPT_LOOPS=0) cost cr_fc's
+        // first run 0.26 s.
+        const char* limit = std::getenv("FSIM_STATIC_KERNEL_OPT_MAX_SIZE");
+        opt_max_size_ = limit == nullptr ? 64U
+                                         : static_cast<std::size_t>(std::strtoull(limit, nullptr, 10));
+        const char* loops = std::getenv("FSIM_STATIC_KERNEL_OPT_LOOPS");
+        opt_loops_only_ = loops == nullptr || std::string_view { loops } != "0";
+        if (opt_max_size_ != 0U) {
             const char* opt_level = std::getenv("FSIM_STATIC_KERNEL_OPT_LEVEL");
             opt_machine_ = { opt_level == nullptr ? 1 : std::atoi(opt_level), true };
             opt_jit_ = make_jit(capture_, opt_machine_);
@@ -25878,6 +25975,17 @@ public:
         }
         std::size_t instructions = 0U;
         std::array<double, 3> tier_ms { };
+        // A backward jump or branch.
+        const auto loops = [](const detail::CompiledBody& body) {
+            for (std::uint32_t at = 0U; at < body.code.size(); ++at) {
+                const auto& inst = body.code[at];
+                if ((inst.op == detail::KOp::jump && inst.d <= at)
+                    || (inst.op == detail::KOp::branch && (inst.y <= at || inst.z <= at))) {
+                    return true;
+                }
+            }
+            return false;
+        };
         const auto optimized = [&](const std::size_t index) {
             static const std::size_t opt_min_size = [] {
                 const char* text = std::getenv("FSIM_STATIC_KERNEL_OPT_MIN_SIZE");
@@ -25892,7 +26000,11 @@ public:
             return opt_jit_ && templates[index].tier == 0U && (opt_full || !full_code)
                 && templates[index].body->code.size() >= opt_min_size
                 && templates[index].body->code.size() <= opt_max_size_
-                && templates[index].body->resume_entries.empty();
+                && (!opt_loops_only_ || loops(*templates[index].body))
+                // (A program's body starts each activation at operation 0
+                // and suspends only at its end.)
+                && std::ranges::all_of(templates[index].body->resume_entries,
+                    [](const std::uint32_t entry) { return entry == 0U; });
         };
         for (const std::uint8_t tier : { std::uint8_t { 0U }, std::uint8_t { 1U }, std::uint8_t { 2U }, std::uint8_t { 3U } }) {
             std::vector<std::size_t> group;
@@ -25912,8 +26024,7 @@ public:
                         : tier == 2U ? hot_machine_
                         : tier == 1U ? warm_machine_
                                      : cold_machine_,
-                    templates, keys, group, entries,
-                    tier == 3U ? std::uint8_t { 1U } : tier, jobs);
+                    templates, keys, group, entries, tier, jobs);
                 tier_ms[std::min<std::uint8_t>(tier, 2U)] += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - group_started).count();
             }
@@ -26302,7 +26413,8 @@ private:
                                                const std::size_t part) {
             FunctionEmitter emitter(*module, target, *templates[index].body,
                 vhdl_locals || !templates[index].vhdl,
-                tier == 2U,
+                // (Tier 3: the optimized group of small templates.)
+                tier >= 2U,
                 templates[index].vhdl,
                 templates[index].two_state,
                 templates[index].resume_points, templates[index].vhdl,
@@ -26328,7 +26440,7 @@ private:
             emitter.emit();
             // Run-local stack slots stay slots below the optimizing tier
             // (the pipeline below).
-            if (emitter.run_locals() && tier != 2U) {
+            if (emitter.run_locals() && tier < 2U) {
                 target.addFnAttr(run_locals_attribute);
             }
             };
@@ -26429,7 +26541,7 @@ private:
             const char* custom = std::getenv(tier == 2U
                     && std::getenv("FSIM_STATIC_KERNEL_HOT_PIPELINE") != nullptr
                 ? "FSIM_STATIC_KERNEL_HOT_PIPELINE" : "FSIM_STATIC_KERNEL_PIPELINE");
-            const bool slots = custom == nullptr && tier != 2U
+            const bool slots = custom == nullptr && tier < 2U
                 && std::ranges::any_of(*module, [](const llvm::Function& function) {
                        return function.hasFnAttribute(run_locals_attribute);
                    });
@@ -26526,7 +26638,7 @@ private:
             const auto stem = std::filesystem::path { dump }
                 / ("static-kernel-" + std::to_string(generation_)
                     + (chunk != 0U ? "-" + std::to_string(chunk) : std::string { })
-                    + (tier == 2U ? "-hot" : tier == 1U ? "-warm" : "-cold"));
+                    + (tier == 3U ? "-opt" : tier == 2U ? "-hot" : tier == 1U ? "-warm" : "-cold"));
             static std::mutex dump_names;
             const std::scoped_lock lock { dump_names };
             auto path = stem;
@@ -26594,7 +26706,7 @@ private:
         // grow with the design; compile_group builds at most `jobs` at once.
         // The optimizing backend costs about twenty times as much per
         // instruction as the fast one.
-        const std::size_t unit = tier == 2U ? 256U : 4096U;
+        const std::size_t unit = tier >= 2U ? 256U : 4096U;
         std::size_t total = 0U;
         for (const auto index : group) {
             total += templates[index].body->code.size();
@@ -27358,6 +27470,7 @@ private:
     /// Threads a group compiles on.
     std::size_t jobs_ { 1U };
     std::size_t opt_max_size_ { };
+    bool opt_loops_only_ { true };
     std::size_t generation_ { };
 };
 

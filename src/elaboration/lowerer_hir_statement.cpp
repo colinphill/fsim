@@ -24079,8 +24079,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
 
             process_.operations.emplace_back(CopyRegister {
                 parameter_register, captured_initial });
-            const auto loop_start = static_cast<InstructionIndex>(
-                process_.operations.size());
             const auto active = allocate_register(
                 1U, frontend::ValueDomain::Boolean);
             process_.operations.emplace_back(Binary {
@@ -24144,7 +24142,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
             });
             process_.operations.emplace_back(CopyRegister {
                 parameter_register, next });
-            process_.operations.emplace_back(Jump { loop_start });
+            // Back to the body, not the entry test (active): the parameter
+            // was not the final bound, so its successor is within the range
+            // (the loop body cannot assign the parameter, IEEE 1076-2019
+            // 10.10), and the test runs once, on entry.
+            process_.operations.emplace_back(Jump { body });
 
             const auto end = static_cast<InstructionIndex>(
                 process_.operations.size());

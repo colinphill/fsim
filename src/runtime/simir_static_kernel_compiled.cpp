@@ -5455,6 +5455,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     body.register_widths.assign(width.begin(), width.end());
     body.containers = container_of_register;
     std::uint32_t translating = 0U;
+    // Per instruction from begin: a STRING element read its index check
+    // proves within the string (filled before the translation loop).
+    std::vector<std::uint8_t> index_proven;
     const auto narrow = [&](const RegisterId reg) -> std::uint32_t {
         if (reg >= register_count || width[reg] == 0U || width[reg] > 64U) {
             if (profile_) {
@@ -6853,6 +6856,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 (void)index(op.first, w(op.first) == 32U);
                 inst.d = narrow(op.destination);
                 inst.z = op.source;
+                inst.imm_a = translating >= begin && translating - begin < index_proven.size()
+                    ? index_proven[translating - begin]
+                    : 0U;
                 return true;
             case StringMethodOperator::putc:
                 if (!string(op.source) || !integer(op.first) || !integer(op.second)) {
@@ -8007,6 +8013,85 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
     }
     // Program calls in order: each one's site (KInst::z, REPLAN C1 B1).
     std::uint32_t program_calls = 0U;
+    index_proven.assign(end - begin, 0U);
+    {
+        // The element reads of a STRING the lowerer's index check guards
+        // (IEEE 1076-2008 8.4; lower_hir_expression's STRING element read):
+        //   at-5 StringLength L of S
+        //   at-4 Binary outside = F >=u L
+        //   at-3 Branch outside: to the failure report, else to at
+        //   at-1 Halt (no fall through)
+        //   at   StringMethod getc of S at F
+        // entered only through that branch, with no other entry at at-4 or
+        // at-3, so F < length(S) whenever F is known (an unknown F takes
+        // the read's edge by the branch's policy). Such a read needs no
+        // range test (KInst::imm_a, StrOp::index).
+        const auto& operations = member.operations();
+        const auto size = static_cast<std::uint32_t>(operations.size());
+        // Entries other than by falling through, saturated at 2.
+        std::vector<std::uint8_t> entries(size + 1U, 0U);
+        const auto enter = [&](const InstructionIndex target) {
+            if (target <= size && entries[target] < 2U) {
+                ++entries[target];
+            }
+        };
+        enter(member.body_begin);
+        for (std::uint32_t pc = 0U; pc < size; ++pc) {
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (std::is_same_v<T, Jump>) {
+                    enter(op.target);
+                } else if constexpr (std::is_same_v<T, Branch>) {
+                    enter(op.when_true);
+                    enter(op.when_false);
+                } else if constexpr (std::is_same_v<T, Call>) {
+                    enter(op.target);
+                    enter(op.return_target);
+                } else if constexpr (std::is_same_v<T, Fork>) {
+                    for (const auto branch : op.branches) {
+                        enter(branch);
+                    }
+                } else if constexpr (std::is_same_v<T, DisableBlock>) {
+                    enter(op.begin);
+                    enter(op.end);
+                }
+            }, operations[pc]);
+        }
+        const auto kept = [&](const std::uint32_t pc) {
+            return pc >= begin && pc < end && skip[pc] == 0U
+                && fused_away[pc - begin] == 0U && !fused_move[pc - begin];
+        };
+        for (std::uint32_t at = begin + 5U; at < end; ++at) {
+            const auto* read = operation_get_if<StringMethod>(&operations[at]);
+            if (read == nullptr || read->operation != StringMethodOperator::getc) {
+                continue;
+            }
+            const auto* length = operation_get_if<StringLength>(&operations[at - 5U]);
+            const auto* outside = operation_get_if<Binary>(&operations[at - 4U]);
+            const auto* branch = operation_get_if<Branch>(&operations[at - 3U]);
+            const auto* halt = operation_get_if<Halt>(&operations[at - 1U]);
+            if (length == nullptr || outside == nullptr || branch == nullptr
+                || halt == nullptr || !kept(at - 5U) || !kept(at - 4U)
+                || !kept(at - 3U) || !kept(at)) {
+                continue;
+            }
+            const auto index = read->first;
+            if (length->source != read->source || length->destination == index
+                || outside->operation != BinaryOperator::greater_equal_unsigned
+                || outside->lhs != index || outside->rhs != length->destination
+                || outside->destination == index
+                || outside->destination == length->destination
+                || branch->condition != outside->destination
+                || branch->when_false != at || branch->when_true == at
+                || entries[at] != 1U || entries[at - 3U] != 0U
+                || entries[at - 4U] != 0U || index >= register_count
+                || length->destination >= register_count || w(index) != 32U
+                || w(length->destination) != 32U) {
+                continue;
+            }
+            index_proven[at - begin] = 1U;
+        }
+    }
     for (std::uint32_t pc = begin; pc < end; ++pc) {
         translating = pc;
         KInst inst;
@@ -8345,6 +8430,9 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     inst.x = pc;
                     inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
                     inst.aux = 1U;
+                    inst.imm_a = std::is_same_v<T, Halt>
+                            || std::is_same_v<T, ReturnSubprogram>
+                        ? 0U : 1U;
                 } else if constexpr (std::is_same_v<T, Display>) {
                     // An attempt-start report (Display::inert) runs only
                     // once a library has bound cbAssertionStart: the
@@ -8617,6 +8705,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.x = pc;
                         inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
                         inst.aux = 1U;
+                        inst.imm_a = 1U;
                     } else {
                         inst.op = KOp::nop;
                     }
@@ -8760,6 +8849,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                         inst.x = pc;
                         inst.sub = static_cast<std::uint8_t>(operation_kind_of<T>);
                         inst.aux = 1U;
+                        inst.imm_a = 1U;
                     } else {
                         // A call of the program's compiled code
                         // (program_call, REPLAN R7 S5).

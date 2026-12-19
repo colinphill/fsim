@@ -240,7 +240,10 @@ enum class KOp : std::uint8_t {
     /// selection flags) and the write. flag_nba defers it to the NBA queue.
     wide_move,
     /// Behavioral threads: stop at SimIR operation x (a wait, fork, halt or
-    /// $finish) and return it to the thread runner.
+    /// $finish) and return it to the thread runner. imm_a 1: the boundary
+    /// reads the body's registers (a wait's delay, a STOP's status, a
+    /// suspending invocation's actuals, the debugger's view); 0: a halt or
+    /// a program's return, which read none but the program's results.
     suspend,
     /// Operation tier: runs SimIR operation x through the helper of its
     /// kind (sub, the operation ordinal; aux 1: a thread's step, with its
@@ -635,7 +638,9 @@ enum class StrOp : std::uint8_t {
     compare,
     /// d = string z's length (32 bits).
     length,
-    /// d = byte y of string z, 0 out of range (32 bits).
+    /// d = byte y of string z, 0 out of range (32 bits). imm_a 1: a known y
+    /// is below z's length (a check before the read proves it), so only an
+    /// unknown y selects no byte.
     index,
     /// Byte y of string offset = the low byte of register x (imm_a bits),
     /// unless y is out of range or the byte is zero. A byte with unknown
