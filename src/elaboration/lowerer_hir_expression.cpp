@@ -6277,7 +6277,25 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_named_aggregate_bounds(
     if (!low || !high) {
         return std::nullopt;
     }
-    return HirPackedRange { *low, *high, false };
+    // From the smallest to the largest choice, in the direction of the
+    // index subtype of the aggregate's base type (IEEE 1076-2008 9.3.3.3;
+    // R60-P1: `(s'range => '0')` of a type indexed by `integer range 15
+    // downto 0` came out ascending). STANDARD's array types are indexed by
+    // ascending subtypes.
+    bool descending = false;
+    if (aggregate.type.kind == semantic::vhdl::TypeIdentity::Kind::declared
+        && aggregate.type.declared.valid()) {
+        if (const auto index_subtype
+            = hir_vhdl_array_type_index_subtype(aggregate.type.declared, 0U)) {
+            const auto range = std::ranges::find_if(index_subtype->constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind != semantic::vhdl::RangeKind::array_index;
+                });
+            descending = range != index_subtype->constraints.end() && range->descending;
+        }
+    }
+    return descending ? HirPackedRange { *high, *low, true }
+                      : HirPackedRange { *low, *high, false };
 }
 
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
