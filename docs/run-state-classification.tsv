@@ -836,7 +836,10 @@ kernel.impl	host_boundary_	Cfg	kernel mode from the artifact or command line
 kernel.impl	time_warp_	S	save is refused while the kernel warps time
 kernel.impl	lazy_epoch_	P	kernel dynamic state (S5)
 kernel.impl	closed_	P	kernel dynamic state (S5)
+kernel.impl	region_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	warp_time_	W	step scratch assigned or cleared before use in the same step; stale content is dead
+kernel.impl	warp_delta_	W	step scratch assigned or cleared before use in the same step; stale content is dead
+kernel.impl	profile_delta_warps_	Prof	profile counters
 kernel.impl	profile_warps_	Prof	profile counters
 kernel.impl	written_inputs_	D	plan-derived scan list of the inputs some process writes (plus host-written ones, note_external_write); rebuilt with the plan, not pending work
 kernel.impl	scan_order_	D	derived from the artifact or rebuilt after restore

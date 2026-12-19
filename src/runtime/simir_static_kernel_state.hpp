@@ -736,6 +736,11 @@ public:
     {
         return activating_ ? warp_time_ : std::nullopt;
     }
+    [[nodiscard]] std::optional<std::uint64_t> warped_delta() const noexcept
+    {
+        return activating_ && warp_time_ ? std::optional { warp_delta_ }
+                                         : std::nullopt;
+    }
     /// A SystemVerilog kernel's first member that starts a delta late
     /// (Member::start_late): Interpreter::start queues the late activation
     /// (queue_late_start) at that process's place among the late starters.
@@ -4725,21 +4730,50 @@ private:
     std::uint64_t lazy_epoch_ { };
     /// No host process, output or host-written input.
     bool closed_ { };
+    /// A member runs outside the Active region (a VHDL postponed process):
+    /// its wakes join the host's region lists at the host's time, so the
+    /// kernel does not run time steps of its own (activate_vhdl_warp).
+    bool region_members_ { };
     static constexpr std::size_t max_warp_steps = 4096U;
     /// The time step the kernel runs when it advanced past the scheduler.
     std::optional<SimulationTick> warp_time_;
+    /// The delta cycle of warp_time_ the kernel runs: 0 for a SystemVerilog
+    /// warped step; a VHDL one begins with its update phase (delta 0) and
+    /// runs its processes from delta 1 (activate_vhdl_warp).
+    std::uint64_t warp_delta_ { };
     std::uint64_t profile_warps_ { };
+    /// The kernel's time: a warped step's while the activation that warped
+    /// runs; the scheduler's otherwise (a task the host runs after the warp,
+    /// vhdl_timer_due say, is at the scheduler's time, which the warp's
+    /// armed events keep ahead of the steps the kernel ran).
     [[nodiscard]] SimulationTick kernel_now() const noexcept
     {
-        return warp_time_ ? *warp_time_ : impl_.scheduler.now();
+        return activating_ && warp_time_ ? *warp_time_ : impl_.scheduler.now();
     }
-    /// The delta of kernel_now: a warped time step is the first delta of its
-    /// time slot.
+    /// The delta of kernel_now.
     [[nodiscard]] std::uint64_t kernel_delta() const noexcept
     {
-        return warp_time_ ? 0U : impl_.scheduler.delta();
+        return activating_ && warp_time_ ? warp_delta_ : impl_.scheduler.delta();
     }
     void activate_step();
+    /// Whether a closed VHDL kernel may run delta cycles and time steps
+    /// itself: nothing outside the kernel runs between them or observes
+    /// them (the time warp's conditions, activate).
+    [[nodiscard]] bool vhdl_warp_allowed() const noexcept;
+    /// Runs the kernel's next VHDL time steps itself (activate): each one
+    /// whose next event is the kernel's own VHDL timer, with nothing on the
+    /// host pending up to it.
+    void activate_vhdl_warp();
+    /// The earliest live VHDL timer (a thread's timeout or a projected
+    /// transaction), the lapsed ones ahead of it dropped.
+    [[nodiscard]] std::optional<SimulationTick> next_vhdl_timer();
+    /// The update phase of kernel_now (IEEE 1076-2019 14.7.5.3): the
+    /// projected transactions that reach their time mature.
+    void mature_projected_due();
+    /// Schedules a no-op host event at warp_time_ when the last warped step
+    /// left nothing scheduled, so the run completes at its last event's time.
+    void arm_warp_end();
+    std::uint64_t profile_delta_warps_ { };
     /// Whether the pending NBA commit must wait for the host's NBA region;
     /// arms the tasks that perform it: the commit at the batch's
     /// execution-order key (IEEE 1800-2023 4.6 b)) and the settling after

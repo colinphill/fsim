@@ -97,6 +97,8 @@ if("${FSIM_LANGUAGE}" STREQUAL "vhdl")
     set(report_regex "weak [^;\n]*")
   elseif("${FSIM_CASE}" MATCHES "^program_calls_")
     set(report_regex "calls [^;\n]*")
+  elseif("${FSIM_CASE}" MATCHES "^delta_warp_")
+    set(report_regex "warp [^;\n]*")
   else()
     set(report_regex "wide [^;\n]*")
   endif()
@@ -289,6 +291,37 @@ if(FSIM_REQUIRE_DIRECT_PROGRAM_CALLS)
       "${FSIM_CASE}: shared-program calls not as FSIM_REQUIRE_DIRECT_PROGRAM_CALLS="
       "${FSIM_REQUIRE_DIRECT_PROGRAM_CALLS} requires (direct="
       "${CMAKE_MATCH_1} helper=${CMAKE_MATCH_2} bytecode=${CMAKE_MATCH_3})\n"
+      "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
+  endif()
+endif()
+
+# FSIM_MIN_DELTA_WARPS, a count: the kernel run (with FSIM_PROFILE_KERNEL in
+# FSIM_KERNEL_ENV) began at least that many VHDL delta cycles itself (the
+# profile's delta_warps=, Scheduler::warp_delta) rather than through the
+# host's next delta.
+if(DEFINED FSIM_MIN_DELTA_WARPS)
+  set(delta_warps -1)
+  if("${kernel_stderr}" MATCHES "delta_warps=([0-9]+)")
+    set(delta_warps "${CMAKE_MATCH_1}")
+  endif()
+  if(delta_warps LESS FSIM_MIN_DELTA_WARPS)
+    message(FATAL_ERROR
+      "${FSIM_CASE}: the kernel began ${delta_warps} delta cycles itself, fewer than ${FSIM_MIN_DELTA_WARPS}\n"
+      "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
+  endif()
+endif()
+
+# FSIM_MIN_TIME_WARPS, a count: the kernel run (with FSIM_PROFILE_KERNEL in
+# FSIM_KERNEL_ENV) ran at least that many time steps itself (the profile's
+# warps=).
+if(DEFINED FSIM_MIN_TIME_WARPS)
+  set(time_warps -1)
+  if("${kernel_stderr}" MATCHES " warps=([0-9]+)")
+    set(time_warps "${CMAKE_MATCH_1}")
+  endif()
+  if(time_warps LESS FSIM_MIN_TIME_WARPS)
+    message(FATAL_ERROR
+      "${FSIM_CASE}: the kernel ran ${time_warps} time steps itself, fewer than ${FSIM_MIN_TIME_WARPS}\n"
       "stderr:\n${kernel_stderr}\nworkspace: ${case_dir}")
   endif()
 endif()

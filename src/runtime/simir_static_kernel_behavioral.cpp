@@ -13726,28 +13726,35 @@ void Interpreter::Impl::StaticKernel::collect_timers()
     }
 }
 
-void Interpreter::Impl::StaticKernel::arm_vhdl_timer()
+std::optional<SimulationTick> Interpreter::Impl::StaticKernel::next_vhdl_timer()
 {
     while (!vhdl_timers_.empty()) {
         const auto& top = vhdl_timers_.top();
         if (top.projected) {
             if (projected_timer_live(top)) {
-                break;
+                return top.time;
             }
             vhdl_timers_.pop();
             continue;
         }
         const auto& thread = threads_[top.thread];
         if (thread.alive && !thread.queued && thread.epoch == top.epoch) {
-            break;
+            return top.time;
         }
         vhdl_timers_.pop();
     }
-    if (vhdl_timers_.empty() || stopped_) {
+    return std::nullopt;
+}
+
+void Interpreter::Impl::StaticKernel::arm_vhdl_timer()
+{
+    const auto next = next_vhdl_timer();
+    if (!next || stopped_) {
         return;
     }
-    const auto time = vhdl_timers_.top().time;
-    if (time <= impl_.scheduler.now()) {
+    const auto time = *next;
+    // (The kernel's time: a warped step's timers up to it have run.)
+    if (time <= kernel_now()) {
         return;
     }
     // A task already pending at this time, or at an earlier one (which
@@ -13785,11 +13792,18 @@ void Interpreter::Impl::StaticKernel::arm_vhdl_timer()
 void Interpreter::Impl::StaticKernel::vhdl_timer_due(const SimulationTick time)
 {
     armed_vhdl_timers_.erase(time);
+    // The host's time step: a step the kernel warped to before is past.
+    warp_time_.reset();
     vhdl_timers_released_ = true;
     // The update phase of a new time begins a cycle: events and transactions
     // of the cycles before it are past (IEEE 1076-2019 16.2.4).
     begin_update_cycle();
     impl_.queue_next_delta(host_process_);
+    mature_projected_due();
+}
+
+void Interpreter::Impl::StaticKernel::mature_projected_due()
+{
     // The projected transactions that reach their time are this update phase's
     // (IEEE 1076-2019 14.7.5.3): the drivers' new values are written, and
     // published to the host's observers, here, before the delta in which the
@@ -13825,23 +13839,7 @@ void Interpreter::Impl::StaticKernel::arm_timer()
     }
     drop_lapsed_net_delay_timers();
     if (timers_.empty()) {
-        if (warp_time_ && *warp_time_ > impl_.scheduler.now()) {
-            // The last warped step ended the run: time must still reach it,
-            // so the run completes at the time of its last event.
-            struct KernelWarpEndTask {
-            };
-            const auto task = fsim::runtime::detail::make_scheduler_task_descriptor<
-                KernelWarpEndTask,
-                +[](Scheduler&, const KernelWarpEndTask&) { }>(
-                KernelWarpEndTask { });
-            // The kernel re-arms this event when it is restored (#128), so a save
-            // leaves it out; the first scheduling registers the kind.
-            static const bool registered_kind = (register_derived_scheduler_event_kind(
-                "kernel.warp_end", task.invoke), true);
-            static_cast<void>(registered_kind);
-            impl_.scheduler.schedule_internal_systemverilog_at(
-                *warp_time_, SchedulerPhase::active, host_process_, task);
-        }
+        arm_warp_end();
         return;
     }
     const auto time = timers_.top().time;
@@ -13871,6 +13869,28 @@ void Interpreter::Impl::StaticKernel::arm_timer()
     static_cast<void>(registered_kind);
     impl_.scheduler.schedule_internal_systemverilog_at(
         time, SchedulerPhase::active, host_process_, task);
+}
+
+void Interpreter::Impl::StaticKernel::arm_warp_end()
+{
+    if (!warp_time_ || *warp_time_ <= impl_.scheduler.now()) {
+        return;
+    }
+    // The last warped step ended the run: time must still reach it, so the
+    // run completes at the time of its last event.
+    struct KernelWarpEndTask {
+    };
+    const auto task = fsim::runtime::detail::make_scheduler_task_descriptor<
+        KernelWarpEndTask,
+        +[](Scheduler&, const KernelWarpEndTask&) { }>(
+        KernelWarpEndTask { });
+    // The kernel re-arms this event when it is restored (#128), so a save
+    // leaves it out; the first scheduling registers the kind.
+    static const bool registered_kind = (register_derived_scheduler_event_kind(
+        "kernel.warp_end", task.invoke), true);
+    static_cast<void>(registered_kind);
+    impl_.scheduler.schedule_internal_systemverilog_at(
+        *warp_time_, SchedulerPhase::active, host_process_, task);
 }
 
 std::optional<SimulationTick> Interpreter::Impl::StaticKernel::next_timer()

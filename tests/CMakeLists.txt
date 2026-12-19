@@ -10266,6 +10266,59 @@ add_test(
     -P
     "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
 )
+# A chain of zero-delay signal assignments and a counter that feeds back on
+# itself for 600 delta cycles (IEEE 1076-2008 14.7.5.3): 'EVENT, 'LAST_EVENT,
+# 'LAST_VALUE, 'STABLE, 'TRANSACTION and a postponed process see each delta
+# as the interpreter (and nvc 1.23.1) do while the kernel begins those delta
+# cycles itself (Scheduler::warp_delta, at least 600 of them).
+add_test(
+  NAME fsim.application.inline-ops-delta-warp-chain
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=delta_warp_chain
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_PROFILE_KERNEL=1"
+    -DFSIM_MIN_DELTA_WARPS=600
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# A clock, a counter, a transport-delayed copy and a process waiting on
+# them with conditions and timeouts (IEEE 1076-2008 10.2, 14.7.5): update
+# phases, deltas, 'LAST_EVENT across time steps, NOW through TEXTIO and
+# STD.ENV.FINISH mid-run as the interpreter (and nvc 1.23.1) give them while
+# the kernel runs the time steps itself (StaticKernel::activate_vhdl_warp,
+# at least 3000 of the run's 3999).
+add_test(
+  NAME fsim.application.inline-ops-delta-warp-clock
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=delta_warp_clock
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_KERNEL_ENV=FSIM_PROFILE_KERNEL=1"
+    -DFSIM_MIN_TIME_WARPS=3000
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
+# Two zero-delay assignments that feed each other never settle: with the
+# kernel beginning the delta cycles itself the run still ends with the
+# delta-cycle limit's error at the time the loop started, after the report
+# before it, in the interpreter, the kernel and the verified kernel.
+add_test(
+  NAME fsim.application.inline-ops-delta-warp-limit
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+    "-DFSIM_FIXTURE_DIR=${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops"
+    -DFSIM_CASE=delta_warp_limit
+    -DFSIM_LANGUAGE=vhdl
+    -DFSIM_STANDARD=2008
+    "-DFSIM_EXPECT_ERROR=FSIM-RUN-DELTA-0001.*tick 7000000;"
+    -P
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/inline_ops/run_inline_ops.cmake"
+)
 # Whole-array reductions and equality of fixed-size arrays beyond the dense
 # storage budget (sparse: stored elements, the background's run counts, the
 # dense bit-plane image; IEEE 1800-2023 7.4, 7.12.3, 7.12.4, 11.4.5) in
@@ -10688,6 +10741,9 @@ set_tests_properties(
   fsim.application.inline-ops-program-calls-unknown-ops
   fsim.application.inline-ops-program-calls-match-unknown
   fsim.application.inline-ops-program-calls-windows-env
+  fsim.application.inline-ops-delta-warp-chain
+  fsim.application.inline-ops-delta-warp-clock
+  fsim.application.inline-ops-delta-warp-limit
   fsim.application.inline-ops-sparse-containers
   fsim.application.inline-ops-class-properties
   fsim.application.inline-ops-nested-reduction

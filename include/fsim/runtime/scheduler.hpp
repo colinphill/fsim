@@ -802,6 +802,24 @@ public:
   /// 23.18).
   [[nodiscard]] std::uint64_t cycles() const noexcept;
   void note_warped_cycles(std::uint64_t count) noexcept;
+  /// Begins the next delta cycle of the current time slot from inside the
+  /// running task (the static kernel, which runs a VHDL kernel's deltas
+  /// itself): only when nothing else is pending in this slot (the postponed
+  /// region aside, which follows the last delta: IEEE 1076-2019 14.7.5.3), no
+  /// SystemVerilog batch or end-of-slot work is running, no stop is
+  /// requested and the delta stays clear of max_delta_cycles (the ordinary
+  /// advance reports an overrun). Returns whether the delta advanced.
+  [[nodiscard]] bool warp_delta() noexcept;
+  /// Whether the current time slot still holds work of any region, the
+  /// postponed region and end-of-slot work included (has_pending_activity_now
+  /// leaves those out): a task may run a later time step itself only when
+  /// this time step is done.
+  [[nodiscard]] bool has_pending_slot_work() const noexcept;
+  /// Raises the DeltaCycleLimitError the dispatch loop raises, for a time
+  /// step a task runs itself (the static kernel's warped VHDL step):
+  /// pending_orders name the work that would run in the next delta.
+  [[noreturn]] void throw_delta_limit(SimulationTick time,
+      std::vector<StableOrder> pending_orders) const;
   [[nodiscard]] std::optional<SchedulerPhase> current_phase() const noexcept;
   /// Monotonic identity changed whenever work enters the phase currently
   /// being executed. Batch executors use it to stop before crossing newly

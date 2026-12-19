@@ -2634,8 +2634,8 @@ Logic9 Interpreter::Impl::execute_vital_timing_check(
     const VitalTimingCheck& operation) {
   auto& state
       = get_process(process).cold().ensure_vital_state().timing[instruction];
-  const auto now = scheduler.now();
-  const auto delta = scheduler.delta();
+  const auto now = current_time();
+  const auto delta = current_delta();
   auto inputs = vital_timing_inputs(operation);
   if (operation.check_enabled_register) {
     // CheckEnabled as the process computed it for this call.
@@ -3882,8 +3882,8 @@ Interpreter::Impl::vital_wire_source_delays(const VitalDelay& operation) {
   const auto event = [&](const SignalId signal) {
     (void)get_signal(signal);
     const auto& stamp = signal_events[signal];
-    const bool now_event = stamp && stamp->first == scheduler.now()
-        && stamp->second == scheduler.delta();
+    const bool now_event = stamp && stamp->first == current_time()
+        && stamp->second == current_delta();
     return now_event
         && (!operation.wire->input_offset
             || sensitivity_range_changed(signal_last_values[signal],
@@ -3928,16 +3928,16 @@ void Interpreter::Impl::apply_vital_delay_step(
     const ProcessId process,
     const VitalDelay& operation,
     const VitalDelayStep& step) {
-  const auto now = scheduler.now();
+  const auto now = current_time();
   if (report_hook) {
     if (step.report) {
       report_hook(
           process, operation.message, operation.severity,
-          operation.source_location, now, scheduler.delta());
+          operation.source_location, now, current_delta());
     }
     for (const auto& message : step.messages) {
       report_hook(process, message.text, message.severity,
-          operation.source_location, now, scheduler.delta());
+          operation.source_location, now, current_delta());
     }
   }
   for (const auto& scheduled : step.waveforms) {
@@ -3967,7 +3967,7 @@ void Interpreter::Impl::execute_vital_delay(
   auto& state
       = get_process(process).cold().ensure_vital_state().delay[instruction];
   apply_vital_delay_step(process, operation,
-      step_vital_delay(operation, state, values, scheduler.now()));
+      step_vital_delay(operation, state, values, current_time()));
 }
 
 void Interpreter::Impl::execute_vital_delay_operation(
@@ -3981,7 +3981,7 @@ void Interpreter::Impl::execute_vital_delay_operation(
       [&](const RegisterId id) -> const PackedLogic4& {
         return get_register(process, id);
       },
-      scheduler.now());
+      current_time());
   apply_vital_delay_step(process_id, operation, step);
 }
 

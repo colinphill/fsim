@@ -5562,6 +5562,15 @@ tests/fixtures/vhdl/inline_ops/deep_frames.vhd
 tests/fixtures/vhdl/inline_ops/delayed_writes.expected
 tests/fixtures/vhdl/inline_ops/delayed_writes.expected.license
 tests/fixtures/vhdl/inline_ops/delayed_writes.sv
+tests/fixtures/vhdl/inline_ops/delta_warp_chain.expected
+tests/fixtures/vhdl/inline_ops/delta_warp_chain.expected.license
+tests/fixtures/vhdl/inline_ops/delta_warp_chain.vhd
+tests/fixtures/vhdl/inline_ops/delta_warp_clock.expected
+tests/fixtures/vhdl/inline_ops/delta_warp_clock.expected.license
+tests/fixtures/vhdl/inline_ops/delta_warp_clock.vhd
+tests/fixtures/vhdl/inline_ops/delta_warp_limit.expected
+tests/fixtures/vhdl/inline_ops/delta_warp_limit.expected.license
+tests/fixtures/vhdl/inline_ops/delta_warp_limit.vhd
 tests/fixtures/vhdl/inline_ops/design_containers.expected
 tests/fixtures/vhdl/inline_ops/design_containers.expected.license
 tests/fixtures/vhdl/inline_ops/design_containers.sv

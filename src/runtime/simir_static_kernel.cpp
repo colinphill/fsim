@@ -744,6 +744,9 @@ Interpreter::Impl::StaticKernel::StaticKernel(
         });
     closed_ = !host_boundary_ && !has_hosted_ && !host_written && !regions
         && !vhdl_host_cycles_ && impl_.processes.size() == members_.size();
+    region_members_ = std::ranges::any_of(members_, [](const Member& member) {
+        return member.phase != SchedulerPhase::active;
+    });
     // A user-resolved signal starts at the resolution of its drivers'
     // initial values (IEEE 1076-2019 14.7.5.2): one pass of its resolver,
     // in both blocks.
@@ -3283,6 +3286,7 @@ Interpreter::Impl::StaticKernel::~StaticKernel()
               << profile_contextual_generic_
               << " container_slot_activations="
               << profile_container_slot_activations_
+              << " delta_warps=" << profile_delta_warps_
               << " window_activations=" << [&] {
                      // Windowed programs' activations on every kernel path:
                      // the general and lean paths count as they run, generated
@@ -5848,7 +5852,8 @@ bool Interpreter::Impl::StaticKernel::copy_wire(const Wire& wire)
 
 void Interpreter::Impl::StaticKernel::begin_update_cycle() noexcept
 {
-    const auto key = std::pair { impl_.scheduler.now(), impl_.scheduler.delta() };
+    // The kernel's cycle: a warped step's are past the scheduler's.
+    const auto key = std::pair { kernel_now(), kernel_delta() };
     if (history_import_key_ == key) {
         history_import_key_.reset();
     } else {
@@ -12660,6 +12665,9 @@ bool Interpreter::Impl::StaticKernel::activate()
     activate_step();
     // An initialization that assigned nothing has no update to wait for.
     initialization_round_ = false;
+    if (vhdl_ && !mixed_) {
+        activate_vhdl_warp();
+    }
     // A closed kernel (no host process, output or host-written input) whose
     // next event is its own timer, with nothing else pending on the host up
     // to that time, runs its next time steps itself instead of handing each
@@ -12698,6 +12706,7 @@ bool Interpreter::Impl::StaticKernel::activate()
             break;
         }
         warp_time_ = *next;
+        warp_delta_ = 0U;
         impl_.scheduler.note_warped_cycles(1U);
         nonblocking_committed_ = false;
         if (profile_) {
@@ -12720,6 +12729,10 @@ bool Interpreter::Impl::StaticKernel::activate()
         // A member's projected transactions (IEEE 1076-2019 10.5.2.2) mature
         // through the same doorbell as a thread's wait.
         arm_vhdl_timer();
+    }
+    if (!behavioral_ && warp_time_ && !next_vhdl_timer()) {
+        // (A behavioral kernel's arm_timer does this.)
+        arm_warp_end();
     }
     // The initializing activation runs the time-zero Active work of the
     // processes it replaces (declaration initializers, continuous
@@ -12747,6 +12760,70 @@ bool Interpreter::Impl::StaticKernel::activate()
     return yield_requested_;
 }
 
+bool Interpreter::Impl::StaticKernel::vhdl_warp_allowed() const noexcept
+{
+    // As the time warp (activate): a closed VHDL kernel (no host process,
+    // output or host-written input) that nothing observes between steps,
+    // outside initialization and its first cycle; the host's pending work
+    // Scheduler::warp_delta and activate_vhdl_warp check.
+    return time_warp_ && closed_ && vhdl_ && !mixed_ && !has_hosted_
+        && !host_boundary_ && !stopped_ && !late_start_armed_
+        && !initial_update_pending_ && !initial_update_running_
+        && !initialization_round_ && !initial_commit_due_ && !host_active_staged_
+        && !nonblocking_deferred_ && impl_.vcd_begins_pending == 0U
+        && !impl_.signal_change_hook && !impl_.stored_signal_change_hook
+        && !impl_.scalar_signal_change_hook && !impl_.driver_change_hook
+        && !impl_.container_object_change_hook
+        && !impl_.container_element_change_hook && !impl_.execution_point_hook;
+}
+
+void Interpreter::Impl::StaticKernel::activate_vhdl_warp()
+{
+    // A closed VHDL kernel whose activation ended quiescent and whose next
+    // event is its own VHDL timer, with nothing else on the host at or
+    // before that time and nothing left in this time slot (its postponed
+    // region and end-of-slot work included: they belong to this time
+    // step), runs that time step itself: the update phase that matures the
+    // projected transactions due then and expires the waits (vhdl_timer_due,
+    // delta 0) and its delta cycles from delta 1 (IEEE 1076-2019 14.7.5.3).
+    // Time, deltas and cycles are the kernel's (kernel_now, kernel_delta,
+    // Scheduler::note_warped_cycles); the host sees the steps' effects only
+    // through the kernel's next armed event or arm_warp_end.
+    if (region_members_ || !timers_.empty()) {
+        return;
+    }
+    for (std::size_t step = 0U; step < max_warp_steps && vhdl_warp_allowed()
+         && !yield_requested_ && hosted_active_.empty()
+         && !(host_nba_staged_ && host_nba_time_ == impl_.scheduler.now());
+         ++step) {
+        const auto next = next_vhdl_timer();
+        if (!next) {
+            break;
+        }
+        const auto host_next = impl_.scheduler.next_pending_time();
+        if ((host_next && *host_next <= *next)
+            || impl_.scheduler.has_pending_slot_work()) {
+            break;
+        }
+        warp_time_ = *next;
+        warp_delta_ = 0U;
+        impl_.scheduler.note_warped_cycles(1U);
+        if (profile_) {
+            profile_warps_ += 1U;
+        }
+        if (unknown_census_.stride != 0U) {
+            sample_unknown_census();
+        }
+        vhdl_timers_released_ = true;
+        begin_update_cycle();
+        mature_projected_due();
+        // The processes the update phase resumes run in the next delta.
+        warp_delta_ = 1U;
+        impl_.scheduler.note_warped_cycles(1U);
+        activate_step();
+    }
+}
+
 void Interpreter::Impl::StaticKernel::activate_step()
 {
     const MtPhaseTimer timer { mt_stats_, 2U };
@@ -12760,8 +12837,10 @@ void Interpreter::Impl::StaticKernel::activate_step()
         activate_mixed();
         return;
     }
+    // VHDL deltas this activation ran itself (delta_warp_allowed).
+    std::size_t warped_deltas = 0U;
     for (std::size_t iteration = 0U;; ++iteration) {
-        if (iteration > edge_iteration_limit) {
+        if (iteration - warped_deltas > edge_iteration_limit) {
             fail(0U, 0U, "static kernel edge iteration limit exceeded");
         }
         settle();
@@ -12815,9 +12894,44 @@ void Interpreter::Impl::StaticKernel::activate_step()
                     || !trigger_queue_.empty()
                     || !vhdl_ready_threads_.empty()
                     || !hosted_active_.empty()) {
-                    // One round is one VHDL delta. Resume in the host's next
-                    // delta so host processes see and drive each delta at its
-                    // reference position.
+                    // One round is one VHDL delta. A closed kernel with
+                    // nothing else pending in this time slot begins the next
+                    // delta itself (its update cycle keys and signal history
+                    // read the scheduler's delta, which advances); otherwise
+                    // it resumes in the host's next delta so host processes
+                    // see and drive each delta at its reference position.
+                    // A time step the kernel warped to is past the
+                    // scheduler's: all its deltas run here (activate_vhdl_warp
+                    // checked the conditions before it began the step).
+                    if (warp_time_) {
+                        if (yield_requested_ || !hosted_active_.empty()) {
+                            // Host work inside a step the host has not
+                            // reached: activate_vhdl_warp's conditions rule
+                            // it out.
+                            fail(0U, 0U, "static kernel: a warped VHDL time "
+                                "step yields to the host");
+                        }
+                        if (warp_delta_ + 1U >= impl_.scheduler.max_delta_cycles()) {
+                            impl_.scheduler.throw_delta_limit(*warp_time_,
+                                { StableOrder { host_process_ } });
+                        }
+                        ++warp_delta_;
+                        impl_.scheduler.note_warped_cycles(1U);
+                        ++warped_deltas;
+                        if (profile_) {
+                            ++profile_delta_warps_;
+                        }
+                        continue;
+                    }
+                    if (!yield_requested_ && hosted_active_.empty()
+                        && warped_deltas < max_warp_steps && vhdl_warp_allowed()
+                        && impl_.scheduler.warp_delta()) {
+                        ++warped_deltas;
+                        if (profile_) {
+                            ++profile_delta_warps_;
+                        }
+                        continue;
+                    }
                     yield_requested_ = true;
                     break;
                 }
@@ -15029,9 +15143,11 @@ SimulationTick Interpreter::Impl::current_time() const noexcept
 
 std::uint64_t Interpreter::Impl::current_delta() const noexcept
 {
-    // A warped time step is the first delta of its time slot.
-    if (static_kernel && static_kernel->warped_now()) {
-        return 0U;
+    // The delta the kernel runs in its warped time step.
+    if (static_kernel) {
+        if (const auto warped = static_kernel->warped_delta()) {
+            return *warped;
+        }
     }
     return scheduler.delta();
 }

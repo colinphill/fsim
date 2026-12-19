@@ -535,6 +535,42 @@ void Scheduler::note_warped_cycles(const std::uint64_t count) noexcept
     impl_->cycles += count;
 }
 
+bool Scheduler::has_pending_slot_work() const noexcept
+{
+    if (!impl_->current) {
+        return false;
+    }
+    const auto& slot = *impl_->current;
+    return has_pending_activity_now() || !slot.current.empty()
+        || !slot.next_delta.empty() || !slot.end_of_slot.empty()
+        || slot.executing_end_of_slot;
+}
+
+void Scheduler::throw_delta_limit(const SimulationTick time,
+    std::vector<StableOrder> pending_orders) const
+{
+    throw DeltaCycleLimitError(time, impl_->options.max_delta_cycles,
+        std::move(pending_orders), impl_->recent_signals);
+}
+
+bool Scheduler::warp_delta() noexcept
+{
+    if (!impl_->in_run || !impl_->current
+        || impl_->stop.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    auto& slot = *impl_->current;
+    if (slot.systemverilog_phase || slot.executing_end_of_slot
+        || has_pending_activity_now()
+        || slot.delta + 2U >= impl_->options.max_delta_cycles) {
+        return false;
+    }
+    // As the dispatch loop's advance to the next delta (scheduler_dispatch).
+    ++slot.delta;
+    ++impl_->cycles;
+    return true;
+}
+
 std::optional<SchedulerPhase> Scheduler::current_phase() const noexcept
 {
     return impl_->executing_phase();

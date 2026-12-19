@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+warp n100 995000000 fs clk_last 0 fs q_last 0 fs
+warp late 998000000 fs '0' q_last 3000000 fs
+warp textio 999.234 ns
+warp wake 1005000000 fs n 101
+warp timeout 1007000000 fs n 101
+warp finish 19995000000 fs
