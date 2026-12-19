@@ -1391,6 +1391,30 @@ Lowerer::hir_vhdl_shaped_enumeration_bound(
 }
 
 std::optional<semantic::vhdl::SubtypeIndication>
+Lowerer::hir_vhdl_array_type_index_subtype(
+    const semantic::TypeId type, const std::size_t dimension) const
+{
+    const auto* const definition = specialized_hir_unit_ != nullptr
+        ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, type)
+        : nullptr;
+    if (definition == nullptr || definition->form != semantic::vhdl::TypeForm::array
+        || dimension >= definition->array_dimensions.size()) {
+        return std::nullopt;
+    }
+    const auto& index = definition->array_dimensions[dimension].index_subtype;
+    std::optional<semantic::vhdl::SubtypeIndication> indicated;
+    if (index.selected) {
+        if (const auto mark = specialized_hir_unit_->find_declaration(*index.selected);
+            mark && mark->vhdl != nullptr && mark->vhdl->subtype) {
+            indicated = *mark->vhdl->subtype;
+        }
+    } else if (index.standard != support::StandardDeclaration::none) {
+        indicated = semantic::vhdl::standard_subtype(index.standard);
+    }
+    return indicated ? hir_effective_vhdl_subtype(*indicated) : std::nullopt;
+}
+
+std::optional<semantic::vhdl::SubtypeIndication>
 Lowerer::hir_vhdl_array_index_enumeration_subtype(
     const semantic::ExpressionId prefix, const std::size_t dimension) const
 {
@@ -1409,24 +1433,9 @@ Lowerer::hir_vhdl_array_index_enumeration_subtype(
             target = declaration->vhdl->callable->return_type->type_mark.target;
         }
     }
-    const auto* const definition = target
-        ? semantic::vhdl_base_type_definition(*specialized_hir_unit_, *target)
-        : nullptr;
-    if (definition == nullptr || definition->form != semantic::vhdl::TypeForm::array
-        || dimension >= definition->array_dimensions.size()) {
-        return std::nullopt;
-    }
-    const auto& index = definition->array_dimensions[dimension].index_subtype;
-    std::optional<semantic::vhdl::SubtypeIndication> indicated;
-    if (index.selected) {
-        if (const auto mark = specialized_hir_unit_->find_declaration(*index.selected);
-            mark && mark->vhdl != nullptr && mark->vhdl->subtype) {
-            indicated = *mark->vhdl->subtype;
-        }
-    } else if (index.standard != support::StandardDeclaration::none) {
-        indicated = semantic::vhdl::standard_subtype(index.standard);
-    }
-    auto effective = indicated ? hir_effective_vhdl_subtype(*indicated) : std::nullopt;
+    auto effective = target
+        ? hir_vhdl_array_type_index_subtype(*target, dimension)
+        : std::nullopt;
     if (!effective) {
         return std::nullopt;
     }
@@ -6083,8 +6092,8 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
     const auto& choice = *specialized_hir_unit_
         ->find_expression(association.choices.front())->vhdl;
     if (const auto prefix = hir_vhdl_shaped_range_choice_prefix(choice)) {
-        // x'RANGE: x's bounds and direction, read now (16.2.3); 'REVERSE_RANGE
-        // the other way round.
+        // x'RANGE or x'REVERSE_RANGE: x's bounds, read now (16.2.3); both
+        // name the same values.
         const auto source = lower_hir_vhdl_shaped_container(
             *prefix, hir_source_span(aggregate.source));
         if (!source) {
@@ -6104,8 +6113,6 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
                 static_cast<std::uint32_t>(register_width(destination)), { } });
             return destination;
         };
-        const bool reverse = choice.predefined_attribute
-            == semantic::vhdl::PredefinedAttribute::reverse_range;
         const auto left = query(VhdlShapedAttribute::left);
         const auto right = query(VhdlShapedAttribute::right);
         const auto ascending = query(VhdlShapedAttribute::ascending);
@@ -6118,15 +6125,30 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
                 *element, profile.element_width, profile.element_signed);
         }
         const auto container = allocate_container_register(profile.type);
-        const auto create = [&](const bool descending) {
+        // The aggregate's index range runs in the direction of the index
+        // subtype of its base type, from the smallest to the largest choice
+        // (9.3.3.3; owner Q-R59-O1), whatever x's direction: x's direction,
+        // read now, only says which of its bounds is the smallest.
+        bool index_descending = false;
+        if (const auto index = hir_vhdl_array_type_index_subtype(
+                profile.subtype.type_mark.target, 0U)) {
+            const auto range = std::ranges::find_if(index->constraints,
+                [](const semantic::vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == semantic::vhdl::RangeKind::integer
+                        || constraint.kind == semantic::vhdl::RangeKind::discrete
+                        || constraint.kind == semantic::vhdl::RangeKind::enumeration;
+                });
+            index_descending = range != index->constraints.end() && range->descending;
+        }
+        const auto create_range = [&](const RegisterId low, const RegisterId high) {
             process_.operations.emplace_back(VhdlShaped {
                 VhdlShapedOperation::create,
                 container,
                 { },
                 *element,
-                reverse ? std::vector<RegisterId> { right, left }
-                        : std::vector<RegisterId> { left, right },
-                { static_cast<std::uint8_t>(descending ? 1U : 0U) },
+                index_descending ? std::vector<RegisterId> { high, low }
+                                 : std::vector<RegisterId> { low, high },
+                { static_cast<std::uint8_t>(index_descending ? 1U : 0U) },
                 profile.type,
                 0U,
                 VhdlShapedAttribute::length,
@@ -6134,15 +6156,14 @@ Lowerer::lower_hir_vhdl_shaped_range_aggregate(
                 { },
             });
         };
-        // Created ascending or descending as x's direction read says.
         const auto branch = static_cast<InstructionIndex>(process_.operations.size());
         process_.operations.emplace_back(Jump { });
         const auto ascending_arm = static_cast<InstructionIndex>(process_.operations.size());
-        create(reverse);
+        create_range(left, right);
         const auto join = static_cast<InstructionIndex>(process_.operations.size());
         process_.operations.emplace_back(Jump { });
         const auto descending_arm = static_cast<InstructionIndex>(process_.operations.size());
-        create(!reverse);
+        create_range(right, left);
         const auto end = static_cast<InstructionIndex>(process_.operations.size());
         process_.operations[branch] = Branch { ascending, ascending_arm, descending_arm,
             UnknownBranchPolicy::when_false };

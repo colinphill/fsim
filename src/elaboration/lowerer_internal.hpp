@@ -1900,6 +1900,10 @@ private:
     // The index subtype at `dimension` (0-based) of the array type of
     // `prefix` (an object's or a call result's), when it is an enumeration
     // subtype: the type of the prefix's bounds (16.2.3).
+    // The effective index subtype at `dimension` (0-based) of the base
+    // type of array type `type` (5.3.2.1).
+    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
+    hir_vhdl_array_type_index_subtype(semantic::TypeId type, std::size_t dimension) const;
     [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
     hir_vhdl_array_index_enumeration_subtype(
         semantic::ExpressionId prefix, std::size_t dimension) const;
