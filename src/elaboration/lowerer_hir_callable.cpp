@@ -34207,6 +34207,21 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
         const bool vhdl_subtype = record->vhdl != nullptr
             && record->vhdl->form
                 == semantic::vhdl::DeclarationForm::subtype;
+        // A nested procedure's out variable formals' subtypes are
+        // elaborated with its declaration, in order (IEEE 1076-2008 14.4.2):
+        // a range known only then gives the formal's implicit initial value
+        // at each call (14.6 b) 5), R57-P1).
+        if (record->vhdl != nullptr
+            && record->vhdl->form == semantic::vhdl::DeclarationForm::procedure
+            && std::ranges::any_of(record->vhdl->children,
+                [&](const semantic::DeclarationId formal) {
+                    const auto found = specialized_hir_unit_->find_declaration(formal);
+                    return found && found->vhdl != nullptr
+                        && found->vhdl->direction == semantic::vhdl::Direction::output;
+                })) {
+            variables.push_back(child);
+            continue;
+        }
         if (vhdl_subtype) {
             // A named scalar subtype may evaluate dynamic bounds when its
             // declarative region is elaborated. Keep it in declaration order

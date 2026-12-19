@@ -2385,10 +2385,17 @@ bool Lowerer::initialize_hir_declarations(
     const auto capture_scalar_subtype_range = [&](
         const semantic::CompiledDeclarationView& declaration) {
         using Form = semantic::vhdl::DeclarationForm;
+        // An out variable formal of a nested procedure: its subtype is
+        // elaborated with the procedure's declaration (IEEE 1076-2008
+        // 14.4.2), and its range gives the formal's implicit initial value
+        // at each call (14.6 b) 5), R57-P1).
+        const bool out_formal = declaration.vhdl != nullptr
+            && declaration.vhdl->direction == semantic::vhdl::Direction::output
+            && declaration.vhdl->object_class != semantic::vhdl::ObjectClass::signal;
         if (declaration.vhdl == nullptr
             || (declaration.vhdl->form != Form::subtype
                 && declaration.vhdl->form != Form::variable
-                && declaration.vhdl->form != Form::constant)
+                && declaration.vhdl->form != Form::constant && !out_formal)
             || !declaration.vhdl->subtype) {
             return true;
         }
@@ -2930,6 +2937,19 @@ bool Lowerer::initialize_hir_declarations(
         }
         if (!capture_scalar_subtype_range(*declaration)) {
             return init_failed(__LINE__);
+        }
+        if (declaration->vhdl != nullptr
+            && declaration->vhdl->form == semantic::vhdl::DeclarationForm::procedure) {
+            for (const auto child : declaration->vhdl->children) {
+                const auto formal = specialized_hir_unit_->find_declaration(child);
+                if (formal && formal->vhdl != nullptr
+                    && formal->vhdl->direction == semantic::vhdl::Direction::output
+                    && !capture_scalar_subtype_range(*formal)) {
+                    return init_failed(__LINE__);
+                }
+            }
+            // A nested subprogram owns no storage of the activation.
+            continue;
         }
         capture_string_left_bound(*declaration);
         capture_alias_view_bounds(declaration_id);
@@ -4618,9 +4638,17 @@ Lowerer::HirVhdlImplicitDefault Lowerer::hir_vhdl_implicit_default(
     }
     const auto vhdl_captured_scalar_default = [&]()
         -> std::optional<RegisterId> {
+        // A variable, or an out variable formal (its implicit initial
+        // value, IEEE 1076-2008 14.6 b) 5)): the formal's subtype range is
+        // the one its declaration's elaboration captured in the caller's
+        // activation (R57-P1).
+        const bool out_formal = declaration.vhdl != nullptr
+            && declaration.vhdl->direction == semantic::vhdl::Direction::output
+            && declaration.vhdl->object_class != semantic::vhdl::ObjectClass::signal;
         if (declaration.vhdl == nullptr
-            || declaration.vhdl->form
-                != semantic::vhdl::DeclarationForm::variable
+            || (declaration.vhdl->form
+                    != semantic::vhdl::DeclarationForm::variable
+                && !out_formal)
             || !declaration.vhdl->subtype || initializer
             || !vhdl_effective_subtype) {
             return std::nullopt;
