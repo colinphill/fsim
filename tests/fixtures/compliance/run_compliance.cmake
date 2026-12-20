@@ -30,6 +30,17 @@
 #
 # nowarn: the simulation prints no warning either (a fixture checking that
 # an engine-internal operation issues no diagnostic of its own).
+#
+# Several tops (top=a top=b ...): a topic file holding several self-checking
+# designs (owner decision 2026-12-20, test corpus consolidation). The file is
+# compiled once; each top is then elaborated and simulated in turn, in the
+# order listed, and must pass the checks above on its own (PASS, no error,
+# failure or fatal report; on gate lanes the same output on a second run).
+# Every top runs even after one fails; the test then fails naming each
+# failing top. Such a file takes no with=, before=, bind=, generic= or
+# expected-errors companion. FSIM_COMPLIANCE_OUTPUT_DIR (environment), when
+# set, receives each top's elaborate and simulate output as
+# <fixture>.<index>.out, for comparing a topic file with the tests it holds.
 
 # (IN_LIST below.)
 cmake_policy(SET CMP0057 NEW)
@@ -57,7 +68,7 @@ if(NOT DEFINED FSIM_ENGINE)
 endif()
 
 file(STRINGS "${FSIM_FIXTURE}" header LIMIT_COUNT 3)
-set(top "")
+set(tops "")
 set(standard "")
 set(language "")
 set(compatibility "")
@@ -73,7 +84,7 @@ foreach(line IN LISTS header)
     string(REPLACE " " ";" options "${options}")
     foreach(option IN LISTS options)
       if(option MATCHES "^top=(.+)$")
-        set(top "${CMAKE_MATCH_1}")
+        list(APPEND tops "${CMAKE_MATCH_1}")
       elseif(option MATCHES "^std=(.+)$")
         set(standard "${CMAKE_MATCH_1}")
       elseif(option MATCHES "^lang=(.+)$")
@@ -105,8 +116,19 @@ foreach(line IN LISTS header)
     endforeach()
   endif()
 endforeach()
-if(top STREQUAL "")
+list(LENGTH tops top_count)
+if(top_count EQUAL 0)
   message(FATAL_ERROR "${FSIM_FIXTURE} has no 'fsim: top=' header")
+endif()
+list(GET tops 0 top)
+get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
+get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
+if(top_count GREATER 1 AND (NOT with STREQUAL "" OR NOT before STREQUAL ""
+   OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""
+   OR EXISTS "${fixture_directory_check}/${fixture_stem_check}.expected-errors"))
+  message(FATAL_ERROR
+    "${FSIM_FIXTURE}: a file with several tops takes no with=, before=, "
+    "bind=, generic= or expected-errors companion")
 endif()
 
 get_filename_component(fixture_name "${FSIM_FIXTURE}" NAME_WE)
@@ -168,11 +190,16 @@ macro(prepare_design)
     run_step(compile-before ${before_args})
   endif()
   run_step(compile ${compile_args})
-  run_step(elaborate elaborate -q --no-aot --top "${top}" ${optimization}
-    ${generics})
-  # A report an elaboration-time evaluation issues (a signal's initial
-  # value, IEEE 1076-2008 14.4.2.5) prints in the elaborate step.
-  set(elaborate_output "${step_output}")
+  if(top_count EQUAL 1)
+    run_step(elaborate elaborate -q --no-aot --top "${top}" ${optimization}
+      ${generics})
+    # A report an elaboration-time evaluation issues (a signal's initial
+    # value, IEEE 1076-2008 14.4.2.5) prints in the elaborate step.
+    set(elaborate_output "${step_output}")
+  else()
+    # Several tops: each is elaborated in turn below.
+    set(elaborate_output "")
+  endif()
 endmacro()
 
 # The engines registered for this fixture (FSIM_ENGINES, comma-separated)
@@ -268,6 +295,70 @@ if(engine_count GREATER 1 AND FSIM_ENGINE IN_LIST engines)
 else()
   prepare_design()
 endif()
+if(top_count GREATER 1)
+  # Each top in turn: elaborate, simulate, the single-design checks; every
+  # top runs, and the failures are reported together.
+  function(run_top_step out_result out_output)
+    execute_process(
+      COMMAND "${FSIM_EXECUTABLE}" ${ARGN}
+      WORKING_DIRECTORY "${workspace}"
+      RESULT_VARIABLE result
+      OUTPUT_VARIABLE output
+      ERROR_VARIABLE output)
+    set(${out_result} "${result}" PARENT_SCOPE)
+    set(${out_output} "${output}" PARENT_SCOPE)
+  endfunction()
+  function(rerun_comparable text out)
+    string(REGEX REPLACE "(^|\n)(FSIM-PHASE|FSIM-PROFILE|fsim-profile:|fsim-kernel:)[^\n]*" ""
+      text "${text}")
+    set(${out} "${text}" PARENT_SCOPE)
+  endfunction()
+  set(failures "")
+  set(top_index 0)
+  foreach(each_top IN LISTS tops)
+    math(EXPR top_index "${top_index} + 1")
+    set(problem "")
+    run_top_step(result elaborated elaborate -q --no-aot --top "${each_top}"
+      ${optimization})
+    set(simulated "")
+    if(NOT result STREQUAL "0")
+      set(problem "elaborate failed (${result})")
+    else()
+      run_top_step(result simulated simulate --engine "${FSIM_ENGINE}")
+      if(NOT result STREQUAL "0")
+        set(problem "simulate failed (${result})")
+      elseif("${elaborated}${simulated}" MATCHES "(error|failure|fatal)\\[")
+        set(problem "reported an error")
+      elseif(no_warnings AND simulated MATCHES "warning\\[")
+        set(problem "printed a warning")
+      elseif(NOT simulated MATCHES "(^|\n|: )PASS(\r?\n|$)")
+        set(problem "did not print PASS")
+      elseif(DEFINED ENV{FSIM_TEST_RERUN} AND NOT "$ENV{FSIM_TEST_RERUN}" STREQUAL "0")
+        run_top_step(result again simulate --engine "${FSIM_ENGINE}")
+        rerun_comparable("${simulated}" first_comparable)
+        rerun_comparable("${again}" again_comparable)
+        if(NOT result STREQUAL "0" OR NOT first_comparable STREQUAL again_comparable)
+          set(problem "the second run printed something else:\n${again}")
+        endif()
+      endif()
+    endif()
+    if(DEFINED ENV{FSIM_COMPLIANCE_OUTPUT_DIR})
+      file(WRITE "$ENV{FSIM_COMPLIANCE_OUTPUT_DIR}/${fixture_name}.${top_index}.out"
+        "top=${each_top}\n--- elaborate\n${elaborated}--- simulate\n${simulated}")
+    endif()
+    if(NOT problem STREQUAL "")
+      string(APPEND failures
+        "\n== top ${top_index} ${each_top}: ${problem}\n${elaborated}${simulated}")
+    endif()
+  endforeach()
+  if(NOT failures STREQUAL "")
+    message(FATAL_ERROR
+      "${fixture_name}: tops failed:${failures}\nworkspace: ${workspace}")
+  endif()
+  fsim_test_workspace_cleanup()
+  return()
+endif()
+
 run_step(simulate simulate --engine "${FSIM_ENGINE}")
 set(unexpected_output "${step_output}")
 get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)

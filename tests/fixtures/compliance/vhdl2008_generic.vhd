@@ -1,0 +1,1220 @@
+-- fsim: top=be_r5_vhdl_generic_aggregate_actual_selection(a) top=be_r5_vhdl_generic_package_object_subtype(x) top=bf_vhdl_generic_range_slice_length(sim) top=d8_generic_default_composite(test) top=d8_generic_package_port_type(test) top=d8_generic_subprogram_overloaded_actual(test) top=d8_generic_type_result(test) top=vhdl_generic_elaborated_composite(sim) top=vhdl_generic_integer_array_generate(sim) top=generic_package_generic_values(sim) top=generic_package_protected_instances(sim) top=bf_vhdl_heap_field_far_window(sim) top=bf_vhdl_heap_fifo(sim) top=vhdl_hidden_true_implicit_conditions(sim) top=bf_vhdl_implicit_condition_declared_operator(sim) top=bf_vhdl_implicit_condition_operator top=m45_vhdl_two_incomplete_types(t) top=vhdl_index_constraint_open_element(test) top=individual_association(sim) top=be_r5_vhdl_inout_slice_actuals(a) std=2008
+-- SPDX-License-Identifier: Apache-2.0
+-- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+
+-- ==== be_r5_vhdl_generic_aggregate_actual_selection ====
+-- BE R5 (F-BE-R5-GENERIC-AGG-SELECT): a generic constant has the value of its
+-- actual, fixed when the generic is elaborated (IEEE 1076-2008 6.5.6.2,
+-- 14.3.2). Elements of a generic whose actual or default is an aggregate are
+-- selected by static and dynamic indices (8.4), element by element down to a
+-- scalar, in descending and ascending index ranges, for a default and for an
+-- actual of an instance. X_DSP48A1 names elements of 2304-element delay
+-- generics this way some 2000 times. An element of a constant, or of a
+-- generic's default, chosen by a discrete range choice (`8 to 9 => '1'`,
+-- 9.3.3.3) and named by a static index has that choice's value, not the
+-- `others` value (wrong '0' in 782f5494 and later for constants).
+-- Verified: nvc 1.23.1 PASS, Vivado xsim 2025.2.1 PASS.
+package be_r5_generic_agg_pkg is
+  type time_pair is array (0 to 1) of time;
+  type time_vector_pair_down is array (natural range <>) of time_pair;
+  subtype time_pairs is time_vector_pair_down(2303 downto 0);
+  type integer_up is array (1 to 300) of integer;
+end package;
+
+use work.be_r5_generic_agg_pkg.all;
+entity be_r5_generic_agg_cell is
+  generic (
+    g_down : time_pairs := (0 => (1 ps, 2 ps), 5 => (3 ps, 4 ps),
+                                       2303 => (11 ps, 12 ps),
+                                       others => (7 ps, 8 ps));
+    g_up : integer_up := (1 => 10, 2 => 20, others => -1);
+    g_bits : bit_vector(0 to 1199) := (17 => '1', 1100 to 1103 => '1',
+                                       others => '0'));
+  port (done : out boolean);
+end entity;
+
+architecture a of be_r5_generic_agg_cell is
+  constant c_up : bit_vector(0 to 15) := (3 => '1', 8 to 9 => '1',
+                                          others => '0');
+  constant c_down : bit_vector(15 downto 0) := (12 downto 10 => '1',
+                                                1 => '1', others => '0');
+  constant c_int : integer_up := (1 => 10, 100 to 102 => 7, others => -1);
+begin
+  process
+    variable bad : natural := 0;
+    variable s : time := 0 ps;
+    variable n : integer := 0;
+  begin
+    -- Static selections.
+    if g_down(0)(0) /= 1 ps or g_down(0)(1) /= 2 ps then bad := bad + 1; end if;
+    if g_down(5)(1) /= 4 ps then bad := bad + 1; end if;
+    if g_down(2303)(0) /= 11 ps then bad := bad + 1; end if;
+    if g_down((2303 - 0) - 48 * 2)(1) /= 8 ps then bad := bad + 1; end if;
+    if g_up(1) /= 10 or g_up(2) /= 20 or g_up(7) /= -1 then bad := bad + 1; end if;
+    if g_bits(17) /= '1' or g_bits(18) /= '0' or g_bits(1102) /= '1' then
+      bad := bad + 1;
+    end if;
+    if c_up(3) /= '1' or c_up(8) /= '1' or c_up(9) /= '1' or c_up(10) /= '0'
+       or c_up(7) /= '0' then
+      bad := bad + 1;
+    end if;
+    if c_down(12) /= '1' or c_down(11) /= '1' or c_down(10) /= '1'
+       or c_down(9) /= '0' or c_down(13) /= '0' or c_down(1) /= '1' then
+      bad := bad + 1;
+    end if;
+    if c_int(100) /= 7 or c_int(102) /= 7 or c_int(103) /= -1 or c_int(1) /= 10
+    then
+      bad := bad + 1;
+    end if;
+    -- Dynamic selections.
+    for i in g_down'range loop
+      s := s + g_down(i)(1);
+    end loop;
+    -- 2301 others (8 ps) + 2 ps + 4 ps + 12 ps.
+    if s /= 2301 * 8 ps + 18 ps then bad := bad + 1; end if;
+    for i in g_up'range loop
+      n := n + g_up(i);
+    end loop;
+    if n /= 10 + 20 - 298 then bad := bad + 1; end if;
+    n := 0;
+    for i in g_bits'range loop
+      if g_bits(i) = '1' then n := n + i; end if;
+    end loop;
+    if n /= 17 + 1100 + 1101 + 1102 + 1103 then bad := bad + 1; end if;
+    -- A slice of a selection, and the whole generic.
+    if g_bits(1100 to 1103) /= "1111" or g_down(5) /= (3 ps, 4 ps) then
+      bad := bad + 1;
+    end if;
+    assert bad = 0 report "FAIL cell " & integer'image(bad) severity failure;
+    done <= bad = 0;
+    wait;
+  end process;
+end architecture;
+
+entity be_r5_vhdl_generic_aggregate_actual_selection is
+end entity;
+
+architecture a of be_r5_vhdl_generic_aggregate_actual_selection is
+  signal d0, d1 : boolean := false;
+begin
+  dflt : entity work.be_r5_generic_agg_cell port map (done => d0);
+  actual : entity work.be_r5_generic_agg_cell
+    generic map (
+      g_down => (0 => (1 ps, 2 ps), 5 => (3 ps, 4 ps), 2303 => (11 ps, 12 ps),
+                 others => (7 ps, 8 ps)),
+      g_up => (1 => 10, 2 => 20, others => -1),
+      g_bits => (17 => '1', 1100 to 1103 => '1', others => '0'))
+    port map (done => d1);
+  process
+  begin
+    wait for 1 ns;
+    assert d0 report "FAIL default" severity failure;
+    assert d1 report "FAIL actual" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== be_r5_vhdl_generic_package_object_subtype ====
+-- IEEE 1076-2008 16.2.2, 4.9: in a generic package whose generic constant
+-- `init` is of the formal generic type t, `variable v : init'subtype` has
+-- the fully constrained subtype of the instance's `init` (UNSIGNED(4 downto
+-- 0) here). Vivado xsim 2025.2.1 and nvc 1.23.1 PASS.
+library ieee;
+use ieee.numeric_std.all;
+package be_r5_object_subtype_gp is
+  generic (type t; init : t; function "+" (l : t; r : integer) return t is <>);
+  function bump (n : integer) return t;
+end package;
+
+package body be_r5_object_subtype_gp is
+  function bump (n : integer) return t is
+    variable v : init'subtype := init;
+  begin
+    v := v + n;
+    return v;
+  end function;
+end package body;
+
+library ieee;
+use ieee.numeric_std.all;
+package be_r5_object_subtype_p5 is new work.be_r5_object_subtype_gp
+  generic map (t => unsigned, init => to_unsigned(1, 5));
+
+library ieee;
+use ieee.numeric_std.all;
+use work.be_r5_object_subtype_p5.all;
+entity be_r5_vhdl_generic_package_object_subtype is
+end entity;
+
+architecture x of be_r5_vhdl_generic_package_object_subtype is
+begin
+  process
+    variable us : unsigned(4 downto 0);
+  begin
+    us := bump(3);
+    assert us = to_unsigned(4, 5) report "FAIL " & to_string(us) severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_generic_range_slice_length ====
+-- A slice by a generic's range attribute (`c(g'RANGE)`, IEEE 1076-2008
+-- 8.5) has the length of that range (16.2.3). Folded where the generic is
+-- known, it was taken for an indexed name, so its 'LENGTH was its element
+-- type's: 9 for a STD_LOGIC_VECTOR prefix (STD_ULOGIC has nine values).
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity bf_vhdl_generic_range_slice_length is
+  generic (
+    g24 : std_logic_vector(2 to 4) := "0Z1";
+    gd : std_logic_vector(5 downto 3) := "01Z";
+    gb : bit_vector(6 to 7) := "01");
+end entity;
+
+architecture sim of bf_vhdl_generic_range_slice_length is
+  constant c8 : std_logic_vector(1 to 8) := "10XZ01UH";
+  constant u8 : std_ulogic_vector(1 to 8) := "10XZ01UH";
+  constant k : integer := c8(g24'range)'length;
+  signal s8 : std_logic_vector(1 to 8) := "10XZ01UH";
+begin
+  process
+    variable errors : natural := 0;
+    variable v8 : std_logic_vector(1 to 8) := "10XZ01UH";
+    variable n : integer;
+
+    procedure check(what : string; got, want : integer) is
+    begin
+      if got /= want then
+        report what & ": got " & integer'image(got) & ", expected "
+          & integer'image(want) severity error;
+        errors := errors + 1;
+      end if;
+    end procedure;
+  begin
+    n := c8(g24'range)'length;
+    check("constant slice length", n, 3);
+    check("constant declaration", k, 3);
+    check("variable slice length", v8(g24'range)'length, 3);
+    check("signal slice length", s8(g24'range)'length, 3);
+    check("std_ulogic_vector slice length", u8(g24'range)'length, 3);
+    check("reverse range length", c8(gd'reverse_range)'length, 3);
+    check("other generic's range length", c8(gb'range)'length, 2);
+    check("slice left", c8(g24'range)'left, 2);
+    check("slice right", c8(g24'range)'right, 4);
+    check("length plus one", c8(g24'range)'length + 1, 4);
+    if errors = 0 then
+      report "PASS";
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== d8_generic_default_composite ====
+-- IEEE 1076-2008 6.5.6.2, 14.4.2.1: a generic left unassociated takes its
+-- default; a record generic with a default is a constant object that
+-- an external name (8.7) reads.
+package d8_gdc_pkg is
+  type rec is record
+    a : integer;
+    b : bit_vector(1 downto 0);
+  end record;
+  constant rec_zero : rec := (a => 7, b => "10");
+end package;
+
+use work.d8_gdc_pkg.all;
+entity d8_gdc_unit is
+  generic (
+    param_rec : rec := rec_zero);
+end entity;
+architecture a of d8_gdc_unit is
+begin
+end architecture;
+
+use work.d8_gdc_pkg.all;
+entity d8_generic_default_composite is
+end entity;
+architecture test of d8_generic_default_composite is
+begin
+  u : entity work.d8_gdc_unit;
+  process
+    alias g is <<constant .d8_generic_default_composite.u.param_rec : rec>>;
+  begin
+    wait for 1 ns;
+    assert g.a = 7 and g.b = "10" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== d8_generic_package_port_type ====
+-- IEEE 1076-2008 6.5.5, 6.5.6.2: a port whose type is selected through an
+-- interface package (`pkg.t`) has the type of the instance bound at
+-- elaboration, so the actual of a port map is not typed by the template's
+-- type: the signal of the instance's own type is a legal actual.
+package d8_gp_template is
+    generic (type t);
+    type parts is (re, im);
+    type pair is array (parts) of t;
+end package;
+
+package d8_gp_int is new work.d8_gp_template generic map (t => integer);
+
+entity d8_gp_copy is
+    generic (package pkg is new work.d8_gp_template generic map (<>));
+    port (a : in pkg.pair; c : out pkg.pair);
+end entity;
+
+architecture arch of d8_gp_copy is
+begin
+    c <= a;
+end architecture;
+
+use work.d8_gp_int.all;
+entity d8_generic_package_port_type is
+end entity;
+
+architecture test of d8_generic_package_port_type is
+    signal x, y : work.d8_gp_int.pair := (3, 4);
+begin
+    u : entity work.d8_gp_copy
+        generic map (pkg => work.d8_gp_int)
+        port map (a => x, c => y);
+    process
+    begin
+        x <= (5, 6);
+        wait for 1 ns;
+        assert y(re) = 5 and y(im) = 6 severity failure;
+        report "PASS";
+        wait;
+    end process;
+end architecture;
+
+
+-- ==== d8_generic_subprogram_overloaded_actual ====
+-- IEEE 1076-2008 4.4, 6.5.7.2: the generic map of a subprogram instantiation
+-- associates `init` (of the generic type T) with a call of an overloaded
+-- function; `init'subtype` (16.2.2) then has the bounds of that value, and
+-- `sum` is called without actuals (9.3.4). nvc 1.23.1 PASS; Vivado xsim
+-- 2025.2.1 does not simulate subprogram instantiations (XSIM 43-4187).
+library ieee;
+use ieee.numeric_std.all;
+
+entity d8_generic_subprogram_overloaded_actual is
+end entity;
+
+architecture test of d8_generic_subprogram_overloaded_actual is
+  function generic_sum
+    generic (
+      type t;
+      init : t;
+      function "+" (l : t; r : integer) return t is <>)
+    return t
+  is
+    variable rv : init'subtype := init;
+  begin
+    for i in 1 to 3 loop
+      rv := rv + 1;
+    end loop;
+    return rv;
+  end function;
+
+  function sum is new generic_sum generic map (
+    t => ieee.numeric_std.unsigned,
+    init => ieee.numeric_std.to_unsigned(0, 4));
+begin
+  process
+    variable us : unsigned(3 downto 0);
+  begin
+    us := sum;
+    assert us = to_unsigned(3, 4) severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== d8_generic_type_result ====
+-- IEEE 1076-2008 4.7, 4.9, 6.5.3: functions whose result is a generic type
+-- of a package, and aggregates of such elements, are not typed before the
+-- instantiation.
+package d8_gen is
+    generic (type t; function mk (x : integer) return t);
+    function twice (x : integer) return t;
+    type tv is array (natural range <>) of t;
+    function pair (x : integer) return tv;
+end package;
+
+package body d8_gen is
+    function twice (x : integer) return t is
+    begin
+        return mk(x * 2);
+    end function;
+    function pair (x : integer) return tv is
+    begin
+        return (mk(x), mk(x + 1));
+    end function;
+end package body;
+
+entity d8_generic_type_result is
+end entity;
+
+architecture test of d8_generic_type_result is
+    function id (x : integer) return integer is
+    begin
+        return x;
+    end function;
+    package ints is new work.d8_gen generic map (t => integer, mk => id);
+    use ints.all;
+begin
+    process
+    begin
+        assert twice(3) = 6 severity failure;
+        assert pair(1)(1) = 2 severity failure;
+        report "PASS";
+        wait;
+    end process;
+end architecture;
+
+
+-- ==== vhdl_generic_elaborated_composite ====
+-- IEEE 1076-2008 6.5.6.2, 11.8, 14.4.2.1: the value of a generic constant is
+-- the value of its actual, whatever its composite type: BIT_VECTOR,
+-- STD_LOGIC_VECTOR, a record of INTEGER and BIT elements, an array of
+-- BOOLEAN. An element of such a generic is globally static, so it selects an
+-- if-generate branch of the instance and sizes an array there; a process
+-- reads the same values, and those of BOOLEAN_VECTOR and STRING generics.
+-- Values verified on Vivado xsim 2025.2.1.
+package vhdl_generic_elaborated_composite_pkg is
+  type rec is record
+    a : integer;
+    b : bit;
+  end record;
+  type bool_array is array (natural range <>) of boolean;
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vhdl_generic_elaborated_composite_pkg.all;
+
+entity vhdl_generic_elaborated_composite_cell is
+  generic (bv : bit_vector(0 to 3) := "0000";
+           sl : std_logic_vector(3 downto 0) := "0000";
+           r  : rec := (0, '0');
+           bo : boolean_vector(1 to 2) := (false, false);
+           st : string(1 to 3) := "aaa";
+           ba : bool_array(0 to 2) := (false, false, false));
+end entity;
+
+architecture sim of vhdl_generic_elaborated_composite_cell is
+  constant n : integer := r.a + 1;
+  signal v : bit_vector(1 to n);
+begin
+  g1 : if bv(1) = '1' and bv(0) = '0' and bv(3) = '1' generate
+    process begin report "bv ok"; wait; end process;
+  end generate;
+  g2 : if sl(2) = '1' and sl(0) = '0' and sl(3) = '0' generate
+    process begin report "sl ok"; wait; end process;
+  end generate;
+  g3 : if r.a = 7 and r.b = '1' generate
+    process begin report "r ok"; wait; end process;
+  end generate;
+  g4 : if ba(1) and not ba(0) and ba(2) generate
+    process begin report "ba ok"; wait; end process;
+  end generate;
+  process
+  begin
+    report "bv=" & to_string(bv) & " sl=" & to_string(sl)
+      & " r.a=" & integer'image(r.a) & " r.b=" & bit'image(r.b)
+      & " bo=" & boolean'image(bo(1)) & boolean'image(bo(2))
+      & " st=" & st & " ba=" & boolean'image(ba(0)) & boolean'image(ba(1))
+      & boolean'image(ba(2)) & " vlen=" & integer'image(v'length);
+    assert bv = "0101" and sl = "0100" and r.a = 7 and r.b = '1'
+      and bo = (false, true) and st = "xyz" and ba = (false, true, true)
+      and v'length = 8
+      report "FAIL generic values" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.vhdl_generic_elaborated_composite_pkg.all;
+
+entity vhdl_generic_elaborated_composite is
+end entity;
+
+architecture sim of vhdl_generic_elaborated_composite is
+begin
+  u : entity work.vhdl_generic_elaborated_composite_cell
+    generic map (bv => (0 => '0', 1 => '1', 2 => '0', 3 => '1'),
+                 sl => ('0', '1', '0', '0'),
+                 r => (a => 7, b => '1'),
+                 bo => (false, true),
+                 st => ('x', 'y', 'z'),
+                 ba => (false, true, true));
+end architecture;
+
+
+-- ==== vhdl_generic_integer_array_generate ====
+-- IEEE 1076-2008 6.5.6.2, 11.8 and 14.4.2.1: the value of a generic constant
+-- of an integer array type is the value of its actual; an element of it is
+-- globally static, so it can select an if-generate branch of the instance.
+-- Values confirmed on Vivado xsim 2025.2.1.
+package vhdl_generic_integer_array_generate_pkg is
+  type int_array is array (integer range <>) of integer;
+end package;
+
+use work.vhdl_generic_integer_array_generate_pkg.all;
+
+entity vhdl_generic_integer_array_generate_cell is
+  generic (i : int_array(1 to 3) := (10, 10, 10));
+end entity;
+
+architecture sim of vhdl_generic_integer_array_generate_cell is
+begin
+  good : if i(1) = -5 and i(2) = 6 and i(3) = 7 generate
+    process
+    begin
+      report "PASS";
+      wait;
+    end process;
+  end generate;
+  bad : if i(1) /= -5 or i(2) /= 6 or i(3) /= 7 generate
+    process
+    begin
+      report "FAIL generate branch" severity error;
+      wait;
+    end process;
+  end generate;
+end architecture;
+
+use work.vhdl_generic_integer_array_generate_pkg.all;
+
+entity vhdl_generic_integer_array_generate is
+end entity;
+
+architecture sim of vhdl_generic_integer_array_generate is
+begin
+  u : entity work.vhdl_generic_integer_array_generate_cell
+    generic map (i => (-5, 6, 7));
+end architecture;
+
+
+-- ==== vhdl_generic_package_generic_values ====
+-- IEEE 1076-2008 4.9 and 6.5.6.2: a generic package's declarations take the
+-- generic values of the instance they belong to: a record constant whose
+-- aggregate names a generic, a record constant whose element is sized by a
+-- generic, and a protected type's variable initialized from a generic; also
+-- when an entity's generic is mapped into the package instance.
+package scaled_pkg is
+  generic (n : integer);
+  type pair_t is record
+    a : integer;
+    b : integer;
+  end record;
+  constant pair : pair_t := (a => n, b => n + 5);
+  type sized_t is record
+    a : integer;
+    b : bit_vector(n downto 0);
+  end record;
+  constant sized : sized_t := (a => n + 3, b => (others => '1'));
+  type counter_t is protected
+    impure function get return integer;
+  end protected;
+  shared variable counter : counter_t;
+  impure function read_counter return integer;
+end package scaled_pkg;
+
+package body scaled_pkg is
+  type counter_t is protected body
+    variable value : integer := n * 10;
+    impure function get return integer is
+    begin
+      return value;
+    end function;
+  end protected body;
+
+  impure function read_counter return integer is
+  begin
+    return counter.get;
+  end function;
+end package body scaled_pkg;
+
+-- A package instance in an entity takes the generic values that entity's
+-- instance maps, so each instance of the entity has its own.
+entity generic_package_mapped is
+  generic (w : integer);
+end entity;
+
+architecture sim of generic_package_mapped is
+  package lo is new work.scaled_pkg generic map (n => w);
+  package hi is new work.scaled_pkg generic map (n => w + 1);
+begin
+  process
+  begin
+    assert lo.pair.a = w and hi.pair.b = w + 6
+      and lo.sized.a = w + 3 and hi.sized.a = w + 4
+      and lo.sized.b'length = w + 1 and hi.sized.b'length = w + 2
+      and lo.counter.get = w * 10 and hi.read_counter = (w + 1) * 10
+      report "FAIL mapped " & integer'image(w) & " "
+        & integer'image(lo.pair.a) & " " & integer'image(hi.pair.b) & " "
+        & integer'image(lo.sized.b'length) & " "
+        & integer'image(hi.read_counter)
+      severity error;
+    wait;
+  end process;
+end architecture;
+
+entity generic_package_generic_values is
+end entity;
+
+architecture sim of generic_package_generic_values is
+  package one is new work.scaled_pkg generic map (n => 1);
+  package two is new work.scaled_pkg generic map (n => 2);
+begin
+  mapped_2 : entity work.generic_package_mapped generic map (w => 2);
+  mapped_7 : entity work.generic_package_mapped generic map (w => 7);
+  process
+  begin
+    if one.pair.a = 1 and one.pair.b = 6
+      and two.pair.a = 2 and two.pair.b = 7
+      and one.sized.a = 4 and two.sized.a = 5
+      and one.sized.b'length = 2 and two.sized.b'length = 3
+      and one.counter.get = 10 and two.counter.get = 20
+      and one.read_counter = 10 and two.read_counter = 20 then
+      report "PASS";
+    else
+      report "FAIL " & integer'image(one.pair.a) & " "
+        & integer'image(two.pair.b) & " "
+        & integer'image(one.sized.a) & " "
+        & integer'image(two.sized.b'length) & " "
+        & integer'image(one.counter.get) & " "
+        & integer'image(two.counter.get) & " "
+        & integer'image(one.read_counter) & " "
+        & integer'image(two.read_counter);
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_generic_package_protected_instances ====
+-- IEEE 1076-2008 4.9 and 5.6.2: each instance of a generic package has its
+-- own protected shared variable, which the instance's subprograms reach by
+-- its simple name, also through a subprogram of the same package.
+package counter_pkg is
+  generic (start : integer);
+  type counter_t is protected
+    procedure set(x : integer);
+    procedure inc;
+    impure function get return integer;
+  end protected;
+  shared variable counter : counter_t;
+  procedure setup;
+  procedure bump;
+  procedure bump_twice;
+  impure function read return integer;
+end package;
+
+package body counter_pkg is
+  type counter_t is protected body
+    variable value : integer := 0;
+    procedure set(x : integer) is
+    begin
+      value := x;
+    end procedure;
+    procedure inc is
+    begin
+      value := value + 1;
+    end procedure;
+    impure function get return integer is
+    begin
+      return value;
+    end function;
+  end protected body;
+
+  procedure setup is
+  begin
+    counter.set(start);
+  end procedure;
+
+  procedure bump is
+  begin
+    counter.inc;
+  end procedure;
+
+  procedure bump_twice is
+  begin
+    bump;
+    bump;
+  end procedure;
+
+  impure function read return integer is
+  begin
+    return counter.get;
+  end function;
+end package body;
+
+entity generic_package_protected_instances is
+end entity;
+
+architecture sim of generic_package_protected_instances is
+  package first is new work.counter_pkg generic map (start => 10);
+  package second is new work.counter_pkg generic map (start => 20);
+begin
+  process
+  begin
+    first.setup;
+    second.setup;
+    first.bump_twice;
+    first.bump;
+    second.bump;
+    if first.counter.get = 13 and second.counter.get = 21
+      and first.read = 13 and second.read = 21 then
+      report "PASS";
+    else
+      report "FAIL first=" & integer'image(first.counter.get)
+        & "/" & integer'image(first.read)
+        & " second=" & integer'image(second.counter.get)
+        & "/" & integer'image(second.read) severity error;
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_heap_field_far_window ====
+-- IEEE 1076-2008 5.4.3, 8.3: fields read through an access value hold what
+-- was written, wherever they sit in the designated record. Here two fields
+-- lie more than 4 Mbit from the record's end (the kernel loads a field's
+-- words alone only within a 16-bit chunk window and must read such a field
+-- whole: audit r17 F1), one field near it.
+entity bf_vhdl_heap_field_far_window is
+end entity;
+
+architecture sim of bf_vhdl_heap_field_far_window is
+  type rec_t is record
+    a   : integer;
+    b   : integer;
+    pad : bit_vector(4194400 downto 0);
+    d   : integer;
+  end record;
+  type rec_ptr is access rec_t;
+  type ptr_arr is array (0 to 1) of rec_ptr;
+begin
+  process
+    variable ps : ptr_arr;
+    variable bad : natural := 0;
+    variable x : integer;
+  begin
+    for i in ps'range loop
+      ps(i) := new rec_t;
+      ps(i).a := i + 100;
+      ps(i).b := i + 200;
+      ps(i).d := i + 300;
+    end loop;
+    for round in 0 to 2 loop
+      for i in ps'range loop
+        x := ps(i).a;
+        if x /= i + 100 then
+          bad := bad + 1;
+        end if;
+        x := ps(i).b;
+        if x /= i + 200 then
+          bad := bad + 1;
+        end if;
+        x := ps(i).d;
+        if x /= i + 300 then
+          bad := bad + 1;
+        end if;
+      end loop;
+    end loop;
+    for i in ps'range loop
+      deallocate(ps(i));
+    end loop;
+    if bad = 0 then
+      report "PASS";
+    else
+      report "FAIL bad=" & integer'image(bad);
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_heap_fifo ====
+-- A protected FIFO of designated objects (IEEE 1076-2008 5.4.3 allocators,
+-- DEALLOCATE of the oldest; 5.6.2 protected types), as UVVM's generic
+-- queue keeps its entries: many objects allocated and freed in FIFO
+-- order, with wide payloads, keep their values and links across waits.
+entity bf_vhdl_heap_fifo is
+end entity;
+
+architecture sim of bf_vhdl_heap_fifo is
+  function payload_of(n : natural) return bit_vector is
+    variable v : bit_vector(199 downto 0) := (others => '0');
+  begin
+    for i in 0 to 199 loop
+      if (n + i) mod 3 = 0 or (n * 7 + i) mod 11 = 0 then
+        v(i) := '1';
+      end if;
+    end loop;
+    return v;
+  end function;
+
+  type t_fifo is protected
+    procedure push(id : natural);
+    impure function pop return natural;
+    impure function size return natural;
+  end protected;
+
+  type t_fifo is protected body
+    type t_node;
+    type t_node_ptr is access t_node;
+    type t_node is record
+      id      : natural;
+      payload : bit_vector(199 downto 0);
+      next_n  : t_node_ptr;
+    end record;
+    variable first : t_node_ptr := null;
+    variable last  : t_node_ptr := null;
+    variable count : natural := 0;
+    procedure push(id : natural) is
+    begin
+      if last = null then
+        last := new t_node'(id, payload_of(id), null);
+        first := last;
+      else
+        last.next_n := new t_node'(id, payload_of(id), null);
+        last := last.next_n;
+      end if;
+      count := count + 1;
+    end procedure;
+    impure function pop return natural is
+      variable old : t_node_ptr := first;
+      variable id  : natural;
+    begin
+      id := old.id;
+      assert old.payload = payload_of(id) report "wrong payload" severity failure;
+      first := old.next_n;
+      if first = null then
+        last := null;
+      end if;
+      deallocate(old);
+      count := count - 1;
+      return id;
+    end function;
+    impure function size return natural is
+    begin
+      return count;
+    end function;
+  end protected body;
+
+  shared variable fifo : t_fifo;
+  signal tick : bit := '0';
+begin
+  tick <= not tick after 1 ns when now < 400 ns;
+
+  process
+    variable next_id, expect, total : natural := 0;
+  begin
+    for round in 0 to 299 loop
+      wait on tick;
+      for k in 0 to 2 loop
+        fifo.push(next_id);
+        next_id := next_id + 1;
+      end loop;
+      if round > 20 then
+        for k in 0 to 1 + round mod 2 loop
+          exit when fifo.size = 0;
+          assert fifo.pop = expect report "wrong order" severity failure;
+          total := total + expect;
+          expect := expect + 1;
+        end loop;
+      end if;
+    end loop;
+    report "count=" & integer'image(fifo.size) & " total=" & integer'image(total);
+    while fifo.size /= 0 loop
+      assert fifo.pop = expect report "wrong tail order" severity failure;
+      expect := expect + 1;
+    end loop;
+    assert expect = next_id report "lost entries" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_hidden_true_implicit_conditions_20261127 ====
+-- IEEE 1076-2019 5.2.2.1, 12.3, 10.2, 10.10: TRUE is an identifier, so a
+-- signal named TRUE hides BOOLEAN's literal in the architecture, and the
+-- name TRUE written there denotes the signal. A loop statement without an
+-- iteration scheme and a wait statement without a condition clause write no
+-- identifier TRUE: the loop repeats until its EXIT, and the bare wait
+-- suspends forever, whatever the region declares. TRUE as the value of a
+-- record aggregate association with a choice list (9.3.3.2) denotes the
+-- signal too. Values confirmed on Vivado xsim 2025.2.1 (loop n=3,
+-- true=false, resumed=1 true=false, r.a=false r.b=false r.c=true).
+entity vhdl_hidden_true_implicit_conditions is
+end entity;
+
+architecture sim of vhdl_hidden_true_implicit_conditions is
+  signal true : boolean := false;
+  signal resumed : natural := 0;
+  signal loop_count : natural := 0;
+  signal first_read : boolean := false;
+  type flags_t is record
+    a, b, c : boolean;
+  end record;
+  signal r : flags_t := (others => false);
+begin
+  run : process
+    variable n : natural := 0;
+  begin
+    resumed <= resumed + 1;
+    loop
+      n := n + 1;
+      exit when n = 3;
+    end loop;
+    loop_count <= n;
+    first_read <= true;
+    r <= (a | b => true, c => not true);
+    wait;
+  end process;
+
+  toggle : process
+  begin
+    wait for 5 ns;
+    true <= not true;
+    wait for 5 ns;
+    true <= not true;
+    wait;
+  end process;
+
+  check : process
+    variable failures : natural := 0;
+  begin
+    wait for 20 ns;
+    if loop_count /= 3 then
+      report "plain loop ran " & integer'image(loop_count) & " times" severity error;
+      failures := failures + 1;
+    end if;
+    if first_read then
+      report "TRUE did not denote the signal" severity error;
+      failures := failures + 1;
+    end if;
+    if resumed /= 1 then
+      report "bare wait resumed: " & integer'image(resumed) severity error;
+      failures := failures + 1;
+    end if;
+    if true then
+      report "signal TRUE is not FALSE after two toggles" severity error;
+      failures := failures + 1;
+    end if;
+    if r.a or r.b or not r.c then
+      report "aggregate choice list: TRUE did not denote the signal" severity error;
+      failures := failures + 1;
+    end if;
+    if failures = 0 then
+      report "PASS";
+    else
+      report "FAIL " & integer'image(failures) severity error;
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_implicit_condition_declared_operator ====
+-- A condition that is not BOOLEAN is converted by the condition operator
+-- ?? visible where it is written (IEEE 1076-2008 9.2.9), a declared one
+-- included: if, elsif, while, exit/next when, assert and wait until
+-- conditions of an enumeration type call the ?? of the architecture, of
+-- a generate body or of the process.
+entity bf_vhdl_implicit_condition_declared_operator is end;
+architecture sim of bf_vhdl_implicit_condition_declared_operator is
+  type t is (ta, tb);
+  function "??"(x : t) return boolean is begin return x = ta; end;
+  signal sv : t := tb;
+begin
+  process
+    variable n : integer := 0;
+    variable v : t := tb;
+  begin
+    if ta then n := n + 1; end if;
+    if tb then n := n + 10; elsif ta then n := n + 100; end if;
+    while v loop n := n + 1000; exit; end loop;
+    v := ta;
+    for i in 1 to 3 loop
+      next when v;
+      n := n + 10000;
+    end loop;
+    assert ta report "assert ta fired" severity failure;
+    sv <= ta after 1 ns;
+    wait until sv;
+    assert n = 101 report "arch n=" & integer'image(n) severity failure;
+    report "PASS";
+    wait;
+  end process;
+  gg : for g in 2 to 5 generate
+    function "??"(x : t) return boolean is begin return g < 4; end;
+  begin
+    process
+      function "??"(x : t) return boolean is begin return g > 3; end;
+      variable n : integer := 0;
+    begin
+      if ta then n := 1; end if;
+      while tb loop n := n + 10; exit; end loop;
+      assert (g > 3 and n = 11) or (g <= 3 and n = 0)
+        report "g=" & integer'image(g) & " n=" & integer'image(n) severity failure;
+      wait;
+    end process;
+    process
+      variable n : integer := 0;
+    begin
+      if tb then n := 1; end if;
+      assert (g < 4 and n = 1) or (g >= 4 and n = 0)
+        report "outer g=" & integer'image(g) & " n=" & integer'image(n) severity failure;
+      wait;
+    end process;
+  end generate;
+end;
+
+
+-- ==== bf_vhdl_implicit_condition_operator ====
+-- The condition of a conditional assignment is converted by "??" when it is no BOOLEAN (IEEE 1076-2008 9.2.9, 10.5.3,
+-- 10.6.3).
+library ieee;
+use ieee.std_logic_1164.all;
+entity bf_vhdl_implicit_condition_operator is end entity;
+architecture sim of bf_vhdl_implicit_condition_operator is
+  signal o : integer;
+  signal c : std_logic := 'X';
+begin
+  o <= 1 when c else 0;
+  process
+    variable s : std_logic;
+    variable v : integer;
+  begin
+    for level in std_logic loop
+      s := level;
+      v := 1 when s else 0;
+      assert (v = 1) = (level = '1' or level = 'H') report std_logic'image(level) severity failure;
+      v := 1 when s else 2 when not s else 3;
+      case level is
+        when '1' | 'H' => assert v = 1 severity failure;
+        when '0' | 'L' => assert v = 2 severity failure;
+        when others => assert v = 3 report std_logic'image(level) severity failure;
+      end case;
+      c <= level;
+      wait for 1 ns;
+      assert (o = 1) = (level = '1' or level = 'H') report std_logic'image(level) severity failure;
+    end loop;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== m45_vhdl_two_incomplete_types ====
+-- IEEE 1076-2008 5.4.2: each incomplete type declaration of a region is
+-- completed by the full declaration of its name later in the region, two
+-- in a row too (a_t, then b_t, each designated by an access type declared
+-- between). F-K-V182: an m45 build reported b_t's full declaration as a
+-- duplicate (FSIM-VHDL-SEM-036) and the incomplete b_t as never completed
+-- (SEM-097). Vivado xsim 2025.2.1 passes every check.
+package m45_vhdl_two_incomplete_types_p is
+  type a_t;
+  type b_t;
+  type a_ptr is access a_t;
+  type b_ptr is access b_t;
+  type a_t is record
+    v : integer;
+    next_b : b_ptr;
+  end record;
+  type b_t is record
+    w : integer;
+    next_a : a_ptr;
+  end record;
+end package;
+use work.m45_vhdl_two_incomplete_types_p.all;
+entity m45_vhdl_two_incomplete_types is end entity;
+architecture t of m45_vhdl_two_incomplete_types is
+begin
+  process
+    variable a : a_ptr;
+    variable b : b_ptr;
+  begin
+    a := new a_t'(v => 1, next_b => null);
+    b := new b_t'(w => 2, next_a => a);
+    a.next_b := b;
+    assert a.next_b.next_a.v = 1 report "FAIL: a" severity failure;
+    assert a.next_b.w = 2 report "FAIL: b" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture t;
+
+
+-- ==== vhdl_index_constraint_open_element ====
+-- IEEE 1076-2008 5.3.2.2, 6.3: a partially constrained array subtype whose
+-- index is left open (`A2(open)(7 downto 0)`) takes an index constraint
+-- after its type mark; a range constraint is no index constraint. Expected
+-- values from the LRM; also run on Vivado xsim 2025.2.1 (prints PASS).
+entity vhdl_index_constraint_open_element is
+end entity;
+
+architecture test of vhdl_index_constraint_open_element is
+    type a2 is array (natural range <>) of bit_vector;
+    subtype x is a2(open)(7 downto 0);
+    subtype y is x(0 to 3);
+    type int is range 0 to 9;
+    subtype small is int range 0 to 3;
+    signal sy : y;
+begin
+    process
+    begin
+        assert sy'length = 4 and sy(0)'length = 8 severity failure;
+        assert small'high = 3 severity failure;
+        report "PASS";
+        wait;
+    end process;
+end architecture;
+
+
+-- ==== vhdl_individual_association ====
+-- IEEE 1076-2008 6.5.7.1: subelements of a record or array formal of mode
+-- in, out or inout associated individually; out actuals that are a record
+-- element or an element of a two-dimensional array; 8.3: expanded names
+-- whose prefix is an enclosing process, loop or the architecture.
+entity individual_association is
+end entity;
+
+architecture sim of individual_association is
+  type point is record
+    x : integer;
+    y : integer;
+  end record;
+  type matrix is array (1 to 2, 1 to 2) of integer;
+  type triple is array (0 to 2) of integer;
+  signal level : integer := 5;
+begin
+  check : process
+    procedure swap(p : inout point) is
+      variable t : integer;
+    begin
+      t := p.x;
+      p.x := p.y;
+      p.y := t;
+    end procedure;
+    procedure fill(m : out matrix) is
+    begin
+      m := ((1, 2), (3, 4));
+    end procedure;
+    procedure total(r : in triple; s : out integer) is
+    begin
+      s := r(0) + r(1) + r(2);
+    end procedure;
+    procedure set(v : out integer) is
+    begin
+      v := 9;
+    end procedure;
+    variable a, b : integer := 0;
+    variable q : point := (1, 2);
+    variable m : matrix := ((0, 0), (0, 0));
+    variable failures : natural := 0;
+  begin
+    a := 10;
+    b := 20;
+    swap(p.x => a, p.y => b);
+    if a /= 20 or b /= 10 then
+      failures := failures + 1;
+    end if;
+    fill(m(1, 1) => a, m(1, 2) => b, m(2, 1) => q.x, m(2, 2) => q.y);
+    if a /= 1 or b /= 2 or q /= (3, 4) then
+      failures := failures + 1;
+    end if;
+    total(r(0) => 1, r(1) => a, r(2) => 5, s => b);
+    if b /= 7 then
+      failures := failures + 1;
+    end if;
+    set(q.y);
+    set(m(2, 1));
+    if q /= (3, 9) or m /= ((0, 0), (9, 0)) then
+      failures := failures + 1;
+    end if;
+    outer : for i in 1 to 2 loop
+      check.a := outer.i;
+    end loop outer;
+    if check.a /= 2 or sim.level /= 5 then
+      failures := failures + 1;
+    end if;
+    if failures = 0 then
+      report "PASS";
+    else
+      report "FAIL count " & integer'image(failures) severity error;
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== be_r5_vhdl_inout_slice_actuals ====
+-- IEEE 1076-2008 6.5.7.1, 8.5: the actual of an inout formal may be a slice
+-- name, with bounds known only at run time (`x(k downto k)`) or of a selected
+-- element (`mem(i)(0 downto 0)`, `mem(2)(k * 2 + 1 downto k * 2)`); the value
+-- the formal leaves is written to those elements (Xilinx simprim
+-- X_RAMB16BWE's prcd_write_ram_col calls, gate BE R5). nvc 1.23.1 and Vivado
+-- xsim 2025.2.1 print PASS.
+library ieee;
+use ieee.std_logic_1164.all;
+entity be_r5_vhdl_inout_slice_actuals is
+end entity;
+architecture a of be_r5_vhdl_inout_slice_actuals is
+  type mem_t is array (3 downto 0) of std_logic_vector(0 downto 0);
+  type wide_t is array (0 to 3) of std_logic_vector(3 downto 0);
+  procedure wr(constant di : in std_logic_vector; variable m : inout std_logic_vector) is
+    alias mt : std_logic_vector(m'length - 1 downto 0) is m;
+    alias dt : std_logic_vector(di'length - 1 downto 0) is di;
+  begin
+    for n in 0 to di'length - 1 loop
+      mt(n) := dt(n) xor mt(n);
+    end loop;
+  end procedure;
+begin
+  process
+    variable mem : mem_t := (others => "0");
+    variable wide : wide_t := (others => "0101");
+    variable x : std_logic_vector(3 downto 0) := "0000";
+    variable y : std_logic_vector(0 to 7) := "00000000";
+    variable i, k : integer;
+  begin
+    i := 1; k := 2;
+    wr("1", x(k downto k));
+    assert x = "0100" report "FAIL x " & to_string(x) severity failure;
+    wr("1", mem(2)(0 downto 0));
+    wr("1", mem(i)(0 downto 0));
+    k := 0;
+    wr("1", mem(3)(k downto k));
+    wr("1", mem(i)((k * 1) + 1 - 1 downto k * 1));
+    assert mem(0) = "0" and mem(1) = "0" and mem(2) = "1" and mem(3) = "1"
+      report "FAIL mem" severity failure;
+    k := 1;
+    wr("11", wide(i)(k * 2 + 1 downto k * 2));
+    assert wide(1) = "1001" and wide(0) = "0101"
+      report "FAIL wide " & to_string(wide(1)) severity failure;
+    k := 5;
+    wr("11", y(k to k + 1));
+    assert y = "00000110" report "FAIL y " & to_string(y) severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;

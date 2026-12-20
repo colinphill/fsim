@@ -1,0 +1,1184 @@
+-- fsim: top=bf_vhdl_call_result_null_slice_equality(sim) top=bf_vhdl_call_result_relations(sim) top=bf_vhdl_call_result_runtime_slice_other_length(sim) top=bf_vhdl_case_open_selectors top=vhdl_case_choice_attribute_function_2008(sim) top=vhdl_case_choice_concatenation_2008(sim) top=vhdl_case_choice_locally_static(sim) top=vhdl_case_concatenation_choice(test) top=vhdl_character_array_context_batch57(sim) top=vhdl_character_literal_alias_context_batch56(sim) top=character_type(sim) top=e5_completion_links(test) top=q03_cfg top=v10_component_extended(t) top=k3_component_formal_order top=component_binding_bitvector_generic_batch56(sim) top=component_binding_character_generic_batch56(sim) top=component_binding_generic_dependent_default_batch56(sim) top=component_binding_generic_overlay_batch56(sim) top=component_composite_generic_default_batch57(sim) std=2008
+-- SPDX-License-Identifier: Apache-2.0
+-- Topic file: 20 self-checking designs, each run as its own top (run_compliance.cmake).
+
+-- ==== bf_vhdl_call_result_null_slice_equality ====
+-- A null slice, of a function's result with bounds only run time gives,
+-- equals another null array and no non-null one (9.2.3).
+entity bf_vhdl_call_result_null_slice_equality is end;
+architecture sim of bf_vhdl_call_result_null_slice_equality is
+  type iv is array (natural range <>) of integer;
+  constant c : iv(1 to 8) := (1, 2, 3, 4, 1, 2, 3, 0);
+  function id(s : iv) return iv is begin return s; end;
+begin
+  process
+    variable v : iv(1 to 8) := (1, 2, 3, 4, 1, 2, 3, 0);
+    variable k : integer := 1; variable m : integer := 3;
+  begin
+    assert id(v)(m to k) = c(3 to 2) report "null = null" severity failure;
+    assert not (id(v)(m to k) /= c(3 to 2)) report "null /= null" severity failure;
+    assert id(v)(k to m) /= c(3 to 2) report "non-null /= null" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_call_result_relations ====
+-- IEEE 1076-2008 4.2.1, 9.2.3: the result of a function whose return type
+-- is unconstrained has the bounds of the value it returns, and a
+-- predefined relation compares it with the other operand as it is: arrays
+-- of different lengths are unequal, with no error, and order
+-- lexicographically, a proper prefix before the longer array. The calls
+-- here return values of a length only their actuals give, on either side
+-- of =, /=, <, <=, > and >=, against slices with run-time bounds, values
+-- of static length and other calls, in a process and in a function body,
+-- for STD_LOGIC_VECTOR, BIT_VECTOR and INTEGER_VECTOR results
+-- (KF-1219-3: such a call took a guessed width, a false length error).
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity bf_vhdl_call_result_relations is
+end entity;
+
+architecture sim of bf_vhdl_call_result_relations is
+  function part(v : std_logic_vector; lo, hi : natural) return std_logic_vector is
+    variable r : std_logic_vector(1 to hi - lo + 1);
+  begin
+    r := v(v'left + lo to v'left + hi);
+    return r;
+  end function;
+
+  function bits(n, len : natural) return bit_vector is
+    variable r : bit_vector(len - 1 downto 0);
+    variable k : natural := n;
+  begin
+    for i in 0 to len - 1 loop
+      r(i) := bit'val(k mod 2);
+      k := k / 2;
+    end loop;
+    return r;
+  end function;
+
+  function ints(first, len : integer) return integer_vector is
+    variable r : integer_vector(0 to len - 1);
+  begin
+    for i in r'range loop
+      r(i) := first + i;
+    end loop;
+    return r;
+  end function;
+
+  -- Relations in a function body.
+  function same_part(v : std_logic_vector; lo, hi : natural;
+                     w : std_logic_vector) return boolean is
+  begin
+    return part(v, lo, hi) = w;
+  end function;
+
+  function before(a, b : natural; len_a, len_b : natural) return boolean is
+  begin
+    return bits(a, len_a) < bits(b, len_b);
+  end function;
+begin
+  process
+    variable u : std_logic_vector(0 to 9) := "01XZUWLH-0";
+    variable n : natural := 0;
+  begin
+    for lo in 0 to 9 loop
+      for len in 1 to 10 loop
+        exit when len > 10 - lo;
+        -- The call on either side, against a slice with run-time bounds.
+        assert part(u, lo, lo + len - 1) = u(lo to lo + len - 1)
+          report "part = slice " & integer'image(lo) & " " & integer'image(len)
+          severity failure;
+        assert u(lo to lo + len - 1) = part(u, lo, lo + len - 1)
+          report "slice = part" severity failure;
+        assert not (part(u, lo, lo + len - 1) /= u(lo to lo + len - 1))
+          report "part /= slice" severity failure;
+        -- Against a value of static length: equal only at length 2.
+        if part(u, lo, lo + len - 1) = "01" then
+          n := n + 1;
+        end if;
+        if "01" /= part(u, lo, lo + len - 1) then
+          n := n + 100;
+        end if;
+        -- Two calls of different lengths are unequal.
+        assert part(u, lo, lo + len - 1) /= part(u, 0, 10 - 1) or len = 10
+          report "part /= part" severity failure;
+        assert same_part(u, lo, lo + len - 1, u(lo to lo + len - 1))
+          report "same_part" severity failure;
+      end loop;
+    end loop;
+    -- "01" is u(0 to 1) only; 54 other (lo, len) pairs.
+    assert n = 1 + 100 * 54 report "count " & integer'image(n) severity failure;
+    -- Orderings: lexicographic, a proper prefix first.
+    assert bits(2, 3) < bits(3, 3) report "010 < 011" severity failure;
+    assert bits(1, 2) < bits(2, 3) report "01 < 010" severity failure;
+    assert not (bits(2, 3) < bits(1, 2)) report "not 010 < 01" severity failure;
+    assert bits(2, 3) > bits(1, 2) report "010 > 01" severity failure;
+    assert bits(5, 3) >= bits(5, 3) report "101 >= 101" severity failure;
+    assert bits(5, 3) <= "110" report "101 <= 110" severity failure;
+    assert "11" > bits(5, 3) report "11 > 101" severity failure;
+    assert "1" < bits(5, 3) report "1 < 101 (prefix)" severity failure;
+    assert before(1, 2, 2, 3) and not before(2, 1, 3, 2) report "before" severity failure;
+    -- INTEGER_VECTOR results.
+    assert ints(3, 4) = (3, 4, 5, 6) report "ints =" severity failure;
+    assert ints(3, 4) /= ints(3, 3) report "ints /= shorter" severity failure;
+    assert ints(3, 3) < ints(3, 4) report "ints prefix <" severity failure;
+    assert ints(4, 1) > ints(3, 4) report "ints >" severity failure;
+    -- Controls: a STRING result and two slices.
+    assert integer'image(42) & "" = "42" report "string control" severity failure;
+    assert u(2 to 4) = u(2 to 4) report "slice control" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_call_result_runtime_slice_other_length ====
+-- A slice with run-time bounds of a function's result compared with an
+-- array of another length is unequal, with no error (9.2.3), and orders
+-- element by element.
+entity bf_vhdl_call_result_runtime_slice_other_length is
+end entity;
+
+architecture sim of bf_vhdl_call_result_runtime_slice_other_length is
+  constant c2 : bit_vector(1 to 2) := "11";
+  constant c3 : bit_vector(1 to 3) := "111";
+  function mk(l, r : integer) return bit_vector is
+    variable a : bit_vector(l to r) := (others => '1');
+  begin
+    return a;
+  end function;
+begin
+  process
+    variable k : integer := 4;
+    variable m : integer := 6;
+    variable ok : boolean := true;
+    procedure check(cond : boolean; msg : string) is
+    begin
+      if not cond then
+        report "FAIL: " & msg severity error;
+        ok := false;
+      end if;
+    end procedure;
+  begin
+    check(not (mk(3, 10)(k to m) = c2), "= other length");
+    check(c2 /= mk(3, 10)(k to m), "/= other length");
+    check(mk(3, 10)(k to m) = c3, "= same length");
+    check(c2 < mk(3, 10)(k to m), "< proper prefix");
+    if ok then
+      report "PASS" severity note;
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== bf_vhdl_case_open_selectors ====
+-- A case expression of an array type whose subtype is not locally static
+-- (IEEE 1076-2008 10.9): its choices have one length, and the value's length
+-- is compared with it only when the statement runs.
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity bf_vhdl_case_open_selectors_leaf is
+  generic (name : string := "fast"; code : bit_vector := "10");
+  port (which : out natural; by_code : out natural);
+end entity;
+
+architecture rtl of bf_vhdl_case_open_selectors_leaf is
+begin
+  process
+  begin
+    case name is
+      when "fast" => which <= 1;
+      when "slow" => which <= 2;
+      when others => which <= 3;
+    end case;
+    case code is
+      when "01" => by_code <= 1;
+      when "10" => by_code <= 2;
+      when others => by_code <= 3;
+    end case;
+    wait;
+  end process;
+end architecture;
+
+entity bf_vhdl_case_open_selectors is end entity;
+
+library ieee;
+use ieee.std_logic_1164.all;
+
+architecture test of bf_vhdl_case_open_selectors is
+  signal a, b, c, d : natural;
+
+  function of_bits(v : bit_vector) return natural is
+  begin
+    case v is
+      when "01" => return 1;
+      when "10" | "11" => return 2;
+      when others => return 3;
+    end case;
+  end function;
+
+  function of_logic(v : std_logic_vector) return natural is
+  begin
+    case v is
+      when "0Z1" => return 1;
+      when "1--" => return 2;
+      when others => return 3;
+    end case;
+  end function;
+
+  function of_text(v : string) return natural is
+  begin
+    case v is
+      when "ab" => return 1;
+      when "cd" | "ef" => return 2;
+      when others => return 3;
+    end case;
+  end function;
+
+  function any_text(v : string) return natural is
+  begin
+    case v is
+      when others => return v'length;
+    end case;
+  end function;
+
+  -- A choice list for each width: only the arm that runs has to fit.
+  function by_width(v : bit_vector) return natural is
+  begin
+    if v'length = 2 then
+      case v is
+        when "11" => return 1;
+        when others => return 2;
+      end case;
+    else
+      case v is
+        when "111" => return 3;
+        when others => return 4;
+      end case;
+    end if;
+  end function;
+
+  function letters(first : natural) return string is
+    variable result : string(first to first + 1) := "cd";
+  begin
+    return result;
+  end function;
+
+  function of_call(first : natural) return natural is
+  begin
+    case letters(first) is
+      when "ab" => return 1;
+      when "cd" => return 2;
+      when others => return 3;
+    end case;
+  end function;
+begin
+  defaults : entity work.bf_vhdl_case_open_selectors_leaf port map (a, b);
+  given : entity work.bf_vhdl_case_open_selectors_leaf
+    generic map ("slow", "01") port map (c, d);
+
+  process
+    variable pair : bit_vector(5 downto 4) := "10";
+    variable text : string(3 to 4) := "ef";
+  begin
+    wait for 1 ns;
+    assert a = 1 and b = 2 report "default generics" severity failure;
+    assert c = 2 and d = 1 report "given generics" severity failure;
+    assert of_bits("01") = 1 report "bits 01" severity failure;
+    assert of_bits(pair) = 2 report "bits 10" severity failure;
+    assert of_bits("00") = 3 report "bits 00" severity failure;
+    assert of_logic("0Z1") = 1 report "logic 0Z1" severity failure;
+    assert of_logic("1--") = 2 report "logic 1--" severity failure;
+    assert of_logic("101") = 3 report "logic 101" severity failure;
+    assert of_text("ab") = 1 report "text ab" severity failure;
+    assert of_text(text) = 2 report "text ef" severity failure;
+    assert of_text("xy") = 3 report "text xy" severity failure;
+    assert any_text("") = 0 and any_text("abc") = 3 report "others alone" severity failure;
+    assert by_width("11") = 1 and by_width("10") = 2 report "width 2" severity failure;
+    assert by_width("111") = 3 and by_width("110") = 4 report "width 3" severity failure;
+    assert of_call(7) = 2 report "a call" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_case_choice_attribute_function_2008 ====
+-- IEEE 1076-1993 8.8, 7.4.1 e (2008 10.9, 9.4.2 f): a predefined attribute
+-- that is a function, whose prefix is a locally static subtype and whose
+-- actual parameter is locally static, is locally static, so T'POS(X),
+-- T'VAL(X), T'SUCC(X), T'PRED(X), T'LEFTOF(X) and T'RIGHTOF(X) of an
+-- enumeration or integer type with a literal actual are case choices.
+-- Expected values from the LRM; not verified on a commercial simulator.
+entity vhdl_case_choice_attribute_function_2008 is
+end entity;
+
+architecture sim of vhdl_case_choice_attribute_function_2008 is
+  type colour is (red, green, blue);
+  subtype small is integer range 0 to 9;
+
+  function by_pos(i : natural) return colour is
+  begin
+    case i is
+      when colour'pos(red) => return red;
+      when colour'pos(green) => return green;
+      when colour'pos(blue) => return blue;
+      when others => return red;
+    end case;
+  end function;
+
+  function by_val(c : colour) return natural is
+  begin
+    case c is
+      when colour'val(0) => return 10;
+      when colour'succ(red) => return 11;
+      when colour'rightof(green) => return 12;
+    end case;
+  end function;
+
+  function by_small(i : integer) return natural is
+  begin
+    case i is
+      when small'pred(3) => return 2;
+      when small'leftof(5) => return 4;
+      when small'val(7) => return 7;
+      when others => return 0;
+    end case;
+  end function;
+begin
+  process is
+  begin
+    assert by_pos(0) = red severity failure;
+    assert by_pos(2) = blue severity failure;
+    assert by_val(red) = 10 severity failure;
+    assert by_val(green) = 11 severity failure;
+    assert by_val(blue) = 12 severity failure;
+    assert by_small(2) = 2 severity failure;
+    assert by_small(4) = 4 severity failure;
+    assert by_small(7) = 7 severity failure;
+    assert by_small(5) = 0 severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_case_choice_concatenation_2008 ====
+-- IEEE 1076-2008 10.9, 9.4.2: an implicitly defined operator applied to
+-- locally static primaries is locally static whatever its operand types, so
+-- a constant initialized with "0" & "1" is a case choice (IEEE 1076-1993
+-- 7.4.1 requires scalar operands). Expected values from the LRM; not verified on a commercial
+-- simulator.
+entity vhdl_case_choice_concatenation_2008 is
+end entity;
+
+architecture sim of vhdl_case_choice_concatenation_2008 is
+  signal sel : bit_vector(1 downto 0) := "01";
+  constant c01 : bit_vector(1 downto 0) := "0" & "1";
+begin
+  process
+    variable hit : boolean := false;
+  begin
+    wait for 1 ns;
+    case sel is
+      when c01 => hit := true;
+      when others => null;
+    end case;
+    assert hit severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_case_choice_locally_static ====
+-- IEEE 1076-2008 10.9, 9.4.2: locally static case choices: a call of a
+-- NUMERIC_STD operation with locally static actuals (9.4.2 e), a constant of
+-- a locally static subtype (b), an enumeration literal (a), an expression of
+-- implicit operators (9.4.2), a range of such bounds, a string literal; in a
+-- case statement and a selected signal assignment. Expected values from the
+-- LRM; not verified on another simulator.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity vhdl_case_choice_locally_static is
+end entity;
+
+architecture sim of vhdl_case_choice_locally_static is
+  type color is (red, green, blue);
+  constant k : integer := 2;
+  constant ku : unsigned(3 downto 0) := "0011";
+  signal sel : signed(7 downto 0) := to_signed(3, 8);
+  signal u : unsigned(3 downto 0) := "0101";
+  signal c : color := green;
+  signal i : integer := 2;
+  signal o : integer;
+begin
+  with i select o <= 1 when k, 2 when k + 1 to 10, 0 when others;
+
+  process
+    variable hits : integer := 0;
+  begin
+    wait for 1 ns;
+    case sel is
+      when to_signed(3, 8) => hits := hits + 1;
+      when to_signed(-1, 8) => null;
+      when others => null;
+    end case;
+    case u is
+      when ku => null;
+      when "0101" => hits := hits + 1;
+      when others => null;
+    end case;
+    case c is
+      when red => null;
+      when green => hits := hits + 1;
+      when blue => null;
+    end case;
+    case i is
+      when k * 2 - 2 => hits := hits + 1;
+      when k + 1 to 10 => null;
+      when others => null;
+    end case;
+    assert hits = 4 report "hits " & integer'image(hits) severity failure;
+    assert o = 1 severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_case_concatenation_choice ====
+-- IEEE 1076-2008 10.9, 9.4.2: a case choice is a locally static expression of
+-- the selector's type; a concatenation of string literals (or of a character
+-- literal and a string literal) with the predefined "&" is locally static,
+-- for a BIT_VECTOR and for a STD_LOGIC_VECTOR selector. Expected values from
+-- the LRM; also run on Vivado xsim 2025.2.1 (prints PASS).
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity vhdl_case_concatenation_choice is
+end entity;
+
+architecture test of vhdl_case_concatenation_choice is
+begin
+    process
+        variable v : bit_vector(3 downto 0) := "0110";
+        variable u : std_logic_vector(3 downto 0) := "1001";
+        variable r, q : integer := 0;
+    begin
+        case v is
+            when "01" & "10" => r := 1;
+            when "11" & "11" => r := 2;
+            when '1' & "000" => r := 4;
+            when others => r := 3;
+        end case;
+        assert r = 1 severity failure;
+        v := "1000";
+        case v is
+            when "01" & "10" => r := 1;
+            when '1' & "000" => r := 4;
+            when others => r := 3;
+        end case;
+        assert r = 4 severity failure;
+        case u is
+            when "10" & "01" => q := 1;
+            when "11" & "11" => q := 2;
+            when others => q := 3;
+        end case;
+        assert q = 1 severity failure;
+        report "PASS";
+        wait;
+    end process;
+end architecture;
+
+
+-- ==== vhdl_character_array_context_batch57 ====
+
+package vhdl_character_array_context_batch57_types is
+  type character_array is array (natural range <>) of character;
+end package;
+
+use work.vhdl_character_array_context_batch57_types.all;
+entity vhdl_character_array_context_batch57 is
+end entity;
+
+architecture sim of vhdl_character_array_context_batch57 is
+  subtype character_triple is character_array(0 to 2);
+  function classify(value : character_array) return integer;
+  function make_characters return character_triple;
+
+  function classify(value : character_array) return integer is
+  begin
+    return value'length;
+  end function;
+
+  function make_characters return character_triple is
+  begin
+    return "abc";
+  end function;
+begin
+  check_context : process
+  begin
+    assert classify("abc") = 3
+      report "FAIL quoted literal did not resolve as a CHARACTER array"
+      severity failure;
+    assert classify("010") = 3
+      report "FAIL BIT-like text was sized as a packed BIT string"
+      severity failure;
+    assert classify(make_characters) = 3
+      report "FAIL parameterless function return lost its array profile"
+      severity failure;
+    assert false report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_character_literal_alias_context_batch56 ====
+-- Resolve CHARACTER through a subtype alias for scalar initializers while
+-- preserving the ordinal identity of a user enum that shadows CHARACTER.
+package vhdl_character_alias_context_pkg is
+  subtype st_character is character;
+  subtype scalar_character is st_character;
+  subtype index_t is integer range 1 to 4;
+  type character_array is array (index_t range <>) of st_character;
+  subtype character_array_4 is character_array(index_t);
+  constant character_z : scalar_character := 'Z';
+  constant character_a : scalar_character := 'A';
+  constant character_values : character_array_4 := (
+    character_array_4'left | character_array_4'right => character_z,
+    others => character_a);
+end package;
+
+entity vhdl_character_shadow_control_batch56 is
+end entity;
+
+architecture sim of vhdl_character_shadow_control_batch56 is
+  type character is ('a', 'c');
+  type shadow_index_array is array (character range <>) of integer;
+  subtype shadow_index_array_2 is shadow_index_array('a' to 'c');
+  constant shadow_values : shadow_index_array_2 := (10, 20);
+begin
+  process
+  begin
+    assert shadow_values'length = 2
+       and shadow_values('a') = 10 and shadow_values('c') = 20
+      report "user CHARACTER index bounds lost enumeration ordinals"
+      severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+entity vhdl_character_literal_alias_context_batch56 is
+end entity;
+
+use work.vhdl_character_alias_context_pkg.all;
+architecture sim of vhdl_character_literal_alias_context_batch56 is
+  subtype vests_index is integer range 1 to 8;
+  subtype vests_scalar_character is character;
+  type vests_character_array is array (vests_index range <>) of vests_scalar_character;
+  subtype vests_character_array_8 is vests_character_array(vests_index);
+  subtype vests_character_index is character range 'a' to 'd';
+  type vests_integer_by_character_alias is array (
+    vests_character_index range <>) of integer range 1 to integer'high;
+  constant vests_character_low : vests_scalar_character := vests_scalar_character'left;
+  constant vests_character_z : vests_scalar_character := 'Z';
+  constant vests_character_low_array : vests_character_array_8 :=
+    (others => vests_character_low);
+  constant vests_character_z_array : vests_character_array_8 :=
+    (vests_character_array_8'left | vests_character_array_8'right => vests_character_z,
+     others => vests_character_low);
+begin
+  process
+    constant local_unconstrained_copy : vests_character_array(vests_index) :=
+      vests_character_z_array;
+    variable local_constrained_copy : vests_character_array_8 :=
+      vests_character_z_array;
+  begin
+    assert local_unconstrained_copy(1) = 'Z' and
+           local_unconstrained_copy(8) = 'Z' and
+           local_constrained_copy(1) = 'Z' and
+           local_constrained_copy(8) = 'Z' and
+           local_constrained_copy(2) = character'val(0) and
+           local_unconstrained_copy(7) = character'val(0)
+      report "local CHARACTER alias aggregate lost its literal or bounds"
+      severity failure;
+    report "PASS";
+    wait;
+  end process;
+
+  process
+    variable local_character_indexed_values :
+      vests_integer_by_character_alias('a' to 'c');
+  begin
+    assert local_character_indexed_values'length = 3
+      report "CHARACTER subtype alias did not size its indexed array"
+      severity failure;
+    report "PASS";
+    wait;
+  end process;
+
+  process
+    variable character_copy : character_array_4 := character_values;
+  begin
+    assert character_copy(1) = 'Z' and character_copy(4) = 'Z'
+      report "predefined CHARACTER alias lost its position"
+      severity failure;
+    report "PASS";
+    wait;
+  end process;
+
+  shadow_control : entity work.vhdl_character_shadow_control_batch56(sim);
+end architecture;
+
+
+-- ==== vhdl_character_type ====
+-- IEEE 1076-2008 5.2.2.1 and 16.3: STD.STANDARD CHARACTER values, from
+-- graphic literals, non-graphic names (NUL, DEL, C128), and logic-looking
+-- literals ('0') whose context is CHARACTER; 9.2.5: concatenation with a
+-- null array operand.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity character_type is
+end entity;
+
+architecture sim of character_type is
+  type pair_t is record
+    tag   : character;
+    count : integer;
+  end record;
+  type chars_t is array (1 to 4) of character;
+  type booleans_t is array (integer range <>) of boolean;
+  subtype booleans_2_t is booleans_t(1 to 2);
+  subtype booleans_4_t is booleans_t(1 to 4);
+  subtype booleans_null_t is booleans_t(1 to 0);
+  type integers_t is array (integer range <>) of integer;
+  subtype integers_1_t is integers_t(1 to 1);
+  subtype integers_null_t is integers_t(4 to 3);
+
+  constant letter_c : character := 'C';
+  signal pair : pair_t;
+begin
+  process
+    variable failures : natural := 0;
+    procedure check(condition : boolean; name : string) is
+    begin
+      if not condition then
+        report "FAIL " & name severity error;
+        failures := failures + 1;
+      end if;
+    end procedure;
+
+    variable ch : character;
+    variable digit : character := '7';
+    variable chars : chars_t;
+    variable low : booleans_2_t := (true, false);
+    variable high : booleans_2_t := (false, true);
+    variable none : booleans_null_t;
+    variable all4 : booleans_4_t;
+    variable one : integers_1_t;
+    variable no_integers : integers_null_t;
+    variable count : integer := 41;
+    variable u : unsigned(7 downto 0) := x"10";
+  begin
+    ch := 'A';
+    check(ch = 'A' and ch /= 'a' and ch < 'B', "graphic literal");
+    check(character'pos(ch) = 65, "graphic position");
+    check(character'pos(letter_c) = 67, "constant initializer");
+    check(character'pos(digit) = 55, "digit initializer");
+    check(digit = '7' and digit > '0', "digit comparison");
+    ch := '0';
+    check(character'pos(ch) = 48, "logic-looking literal");
+    check(character'pos('1') = 49, "attribute argument");
+    chars(1) := NUL;
+    chars(2) := DEL;
+    chars(3) := C128;
+    chars(4) := 'z';
+    check(character'pos(chars(1)) = 0, "NUL");
+    check(character'pos(chars(2)) = 127, "DEL");
+    check(character'pos(chars(3)) = 128, "C128");
+    check(chars(4) = 'z', "array element");
+    check(character'pos(character'high) = 255, "CHARACTER'HIGH");
+    check(character'image(chars(4)) = "'z'", "image");
+    case ch is
+      when 'A' => check(false, "case 'A'");
+      when '0' => null;
+      when others => check(false, "case others");
+    end case;
+    pair.tag <= 'Q';
+    wait for 1 ns;
+    check(pair.tag = 'Q', "record signal element");
+
+    all4 := (low & high) & none;
+    check(all4 = (true, false, false, true), "right null operand");
+    all4 := none & (low & high);
+    check(all4 = (true, false, false, true), "left null operand");
+    one := no_integers & count;
+    check(one(1) = 41, "null array and element");
+
+    -- numeric_std widens a STD_ULOGIC operand; it is not a CHARACTER.
+    u := u + '1';
+    check(to_integer(u) = 17, "numeric_std std_ulogic operand");
+
+    if failures = 0 then
+      report "PASS";
+    else
+      report "FAIL count " & integer'image(failures) severity error;
+    end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== e5_completion_links ====
+-- IEEE 1076-2008 4.2.1, 4.10, 12.3: each subprogram declaration of an
+-- architecture and of a package body is completed by the body of its
+-- declarative part whose profile conforms, as analysis links them: two
+-- overloads declared ahead of their bodies, the bodies written in the other
+-- order. Vivado xsim 2025.2.1 accepts it and prints the same values:
+--   q(integer) 7, q(bit) '1', outer 42
+package e5_completion_links_pkg is
+  function outer return integer;
+end package;
+
+package body e5_completion_links_pkg is
+  function helper(x : integer) return integer;
+  function helper(x : bit) return integer;
+  function helper(x : bit) return integer is
+  begin
+    return 2;
+  end function;
+  function helper(x : integer) return integer is
+  begin
+    return x;
+  end function;
+  function outer return integer is
+  begin
+    return helper(40) + helper('0');
+  end function;
+end package body;
+
+entity e5_completion_links is
+end entity;
+
+architecture test of e5_completion_links is
+  procedure q(x : integer; r : out integer);
+  procedure q(x : bit; r : out bit);
+  procedure q(x : bit; r : out bit) is
+  begin
+    r := x;
+  end procedure;
+  procedure q(x : integer; r : out integer) is
+  begin
+    r := x + 6;
+  end procedure;
+begin
+  process
+    variable i : integer;
+    variable b : bit;
+  begin
+    q(1, i);
+    q('1', b);
+    report "q(integer) " & integer'image(i);
+    report "q(bit) " & bit'image(b);
+    report "outer " & integer'image(work.e5_completion_links_pkg.outer);
+    assert i = 7 and b = '1' and work.e5_completion_links_pkg.outer = 42
+      report "wrong completion" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== be_h6_q03_component_config ====
+-- IEEE 1076-2008 15.4.3, 3.4.3: an extended identifier is one identifier
+-- (it may contain '.', its case matters, it is distinct from every basic
+-- identifier): a component configuration naming an extended component. Gate BE H6 LRM-risk probe q03_component_config. Vivado xsim 2025.2.1 passes.
+entity q03_leaf is port (o : out integer); end entity;
+architecture a of q03_leaf is begin o <= 4; end architecture;
+entity q03_component_config is end entity;
+architecture t of q03_component_config is
+  component \C.x\ is port (o : out integer); end component;
+  signal s : integer := 0;
+begin
+  U1 : \C.x\ port map (o => s);
+  process begin wait for 1 ns; if s = 4 then report "PASS"; else report "FAIL s=" & integer'image(s); end if; wait; end process;
+end architecture;
+configuration q03_cfg of q03_component_config is
+  for t
+    for U1 : \C.x\ use entity work.q03_leaf(a); end for;
+  end for;
+end configuration;
+
+
+-- ==== be_h6_v10_component_extended ====
+-- IEEE 1076-2008 15.4.3, 7.3: extended entity, component, generic and port
+-- names through binding and configuration (gate BE H6 LRM-risk probe
+-- v10_component_extended; found E1, the linker split extended names at '.'). Vivado xsim
+-- 2025.2.1 passes.
+-- component with an extended name bound by default to the entity of the same name (7.3.3); extended formals (6.5.7)
+entity \Ext.C\ is generic (\g.1\ : integer := 0); port (\p.o\ : out integer); end entity;
+architecture a of \Ext.C\ is begin \p.o\ <= \g.1\ + 1; end architecture;
+entity v10_component_extended is end entity;
+architecture t of v10_component_extended is
+  component \Ext.C\ is generic (\g.1\ : integer := 0); port (\p.o\ : out integer); end component;
+  signal s : integer;
+begin
+  u : \Ext.C\ generic map (\g.1\ => 4) port map (\p.o\ => s);
+  process begin
+    wait for 1 ns;
+    if s = 5 then report "PASS"; else report "FAIL" severity error; end if;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== k3_component_formal_order ====
+-- IEEE 1076-2019 7.3.3, 6.5.7: the default binding associates each local
+-- generic and local port with the entity's formal of the same simple name,
+-- whatever their order: the component lists its generics and ports in
+-- another order than the entity, and positional maps of the instantiation
+-- follow the component's order.
+entity k3_cfo_leaf is
+  generic (OFFSET : integer := 0; SCALE : integer := 1);
+  port (a : in integer; b : in integer; y : out integer);
+end entity;
+
+architecture rtl of k3_cfo_leaf is
+begin
+  y <= (a - b) * SCALE + OFFSET;
+end architecture;
+
+entity k3_component_formal_order is
+end entity;
+
+architecture sim of k3_component_formal_order is
+  component k3_cfo_leaf is
+    generic (SCALE : integer := 1; OFFSET : integer := 0);
+    port (y : out integer; b : in integer; a : in integer);
+  end component;
+  signal result : integer;
+  signal minuend : integer := 7;
+  signal subtrahend : integer := 2;
+begin
+  u : component k3_cfo_leaf
+    generic map (3, 100)
+    port map (result, subtrahend, minuend);
+
+  check : process
+  begin
+    wait for 1 ns;
+    assert result = 115
+      report "FAIL: formals paired by position, not by name: "
+        & integer'image(result)
+      severity failure;
+    report "PASS";
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_component_binding_bitvector_generic_batch56 ====
+-- An unconstrained BIT_VECTOR generic actual remains a packed vector value.
+entity component_binding_bitvector_leaf_batch56 is
+  generic (vector_value : bit_vector);
+end entity;
+
+architecture rtl of component_binding_bitvector_leaf_batch56 is
+begin
+  check : process
+    type bit_vector_record_batch56 is record
+      value : bit_vector(0 to 31);
+    end record;
+    variable local_value : bit_vector(0 to 31) := vector_value;
+    variable record_value : bit_vector_record_batch56 :=
+      (value => vector_value);
+  begin
+    wait for 1 ns;
+    assert local_value = vector_value
+      report "FAIL: unconstrained generic differs from constrained local"
+      severity failure;
+    assert record_value.value = vector_value
+      report "FAIL: unconstrained generic differs from constrained record field"
+      severity failure;
+    assert vector_value /= B"0"
+      report "FAIL: unequal bit_vector extents compared equal"
+      severity failure;
+    assert vector_value = B"0101_0010_1001_0101_0010_1010_0101_0100"
+      report "FAIL: bit_vector generic actual changed during binding"
+      severity failure;
+    assert false report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+entity component_binding_bitvector_generic_batch56 is
+  generic (C11 : bit_vector := B"0011");
+end entity;
+
+architecture sim of component_binding_bitvector_generic_batch56 is
+  type bit_vector_record_default_batch56 is record
+    value : bit_vector(0 to 3);
+  end record;
+
+  component bitvector_component_batch56 is
+    generic (vector_value : bit_vector);
+  end component;
+
+  for instance : bitvector_component_batch56
+    use entity work.component_binding_bitvector_leaf_batch56(rtl);
+begin
+  instance : bitvector_component_batch56
+    generic map (B"0101_0010_1001_0101_0010_1010_0101_0100");
+
+  check_default_generic : process
+    variable local_default : bit_vector(0 to 3) := C11;
+    variable record_default : bit_vector_record_default_batch56 :=
+      (value => C11);
+  begin
+    assert C11 = B"0011"
+      report "FAIL: top-level unconstrained generic default changed"
+      severity failure;
+    assert local_default = C11
+      report "FAIL: default generic differs from constrained local"
+      severity failure;
+    assert record_default.value = C11
+      report "FAIL: default generic differs from constrained record field"
+      severity failure;
+    assert C11 /= B"00011"
+      report "FAIL: unequal default generic extents compared equal"
+      severity failure;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_component_binding_character_generic_batch56 ====
+-- A character literal is a locally static scalar generic actual.
+entity component_binding_character_leaf_batch56 is
+  generic (character_value : character := 'a');
+end entity;
+
+architecture rtl of component_binding_character_leaf_batch56 is
+begin
+  check : process
+  begin
+    wait for 1 ns;
+    assert character_value = '$'
+      report "FAIL: character generic binding changed the literal"
+      severity error;
+    assert false report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+entity component_binding_character_generic_batch56 is
+end entity;
+
+architecture sim of component_binding_character_generic_batch56 is
+  component character_component_batch56 is
+    generic (value : character);
+  end component;
+
+  for instance : character_component_batch56
+    use entity work.component_binding_character_leaf_batch56(rtl)
+      generic map (character_value => value);
+begin
+  instance : character_component_batch56
+    generic map ('$');
+end architecture;
+
+
+-- ==== vhdl_component_binding_generic_dependent_default_batch56 ====
+-- The later component generic default reads the earlier generic's value.
+entity component_binding_generic_dependent_default_leaf_batch56 is
+  generic (
+    seed_value : integer := 0;
+    doubled_value : integer := 0;
+    enabled_value : boolean := false
+  );
+  port (
+    seed_out : out integer;
+    doubled_out : out integer;
+    enabled_out : out boolean
+  );
+end entity;
+
+architecture rtl of component_binding_generic_dependent_default_leaf_batch56 is
+begin
+  seed_out <= seed_value;
+  doubled_out <= doubled_value;
+  enabled_out <= enabled_value;
+end architecture;
+
+entity component_binding_generic_dependent_default_batch56 is
+end entity;
+
+architecture sim of component_binding_generic_dependent_default_batch56 is
+  component dependent_generic_component_batch56 is
+    generic (
+      seed : integer := 2;
+      doubled : integer := seed + seed;
+      enabled : boolean := true
+    );
+    port (
+      seed_out : out integer;
+      doubled_out : out integer;
+      enabled_out : out boolean
+    );
+  end component;
+
+  signal default_seed : integer := 0;
+  signal default_doubled : integer := 0;
+  signal default_enabled : boolean := false;
+  signal override_seed : integer := 0;
+  signal override_doubled : integer := 0;
+  signal override_enabled : boolean := true;
+
+  for default_instance : dependent_generic_component_batch56
+    use entity work.component_binding_generic_dependent_default_leaf_batch56(rtl)
+      generic map (
+        seed_value => seed,
+        doubled_value => doubled,
+        enabled_value => enabled
+      );
+  for override_instance : dependent_generic_component_batch56
+    use entity work.component_binding_generic_dependent_default_leaf_batch56(rtl)
+      generic map (
+        seed_value => seed,
+        doubled_value => doubled,
+        enabled_value => enabled
+      );
+begin
+  default_instance : dependent_generic_component_batch56
+    port map (default_seed, default_doubled, default_enabled);
+
+  override_instance : dependent_generic_component_batch56
+    generic map (seed => 5, enabled => false)
+    port map (override_seed, override_doubled, override_enabled);
+
+  check : process
+  begin
+    wait for 1 ns;
+    assert default_seed = 2 and default_doubled = 4 and default_enabled
+      report "FAIL: dependent defaults did not use declaration-order values"
+      severity error;
+    assert override_seed = 5 and override_doubled = 10
+        and not override_enabled
+      report "FAIL: explicit integer/Boolean component actuals were ignored"
+      severity error;
+    assert false report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_component_binding_generic_overlay_batch56 ====
+-- IEEE 1076-2008 5.2.1.2: a component binding indication's generic map
+-- actual may use the component generic value, including its default.
+entity component_binding_generic_overlay_leaf_batch56 is
+  generic (g1 : integer := 9);
+  port (value_out : out integer);
+end entity;
+
+architecture rtl of component_binding_generic_overlay_leaf_batch56 is
+begin
+  value_out <= g1;
+end architecture;
+
+entity component_binding_generic_overlay_batch56 is
+end entity;
+
+architecture sim of component_binding_generic_overlay_batch56 is
+  component generic_binding_component_batch56 is
+    generic (g1 : integer := 2);
+    port (value_out : out integer);
+  end component;
+
+  signal default_value : integer := 0;
+  signal explicit_value : integer := 0;
+
+  for default_instance : generic_binding_component_batch56
+    use entity work.component_binding_generic_overlay_leaf_batch56(rtl)
+      generic map (g1 => g1 + g1);
+  for explicit_instance : generic_binding_component_batch56
+    use entity work.component_binding_generic_overlay_leaf_batch56(rtl)
+      generic map (g1 => g1 + g1);
+begin
+  default_instance : generic_binding_component_batch56
+    port map (default_value);
+  explicit_instance : generic_binding_component_batch56
+    generic map (g1 => 5)
+    port map (explicit_value);
+
+  check : process
+  begin
+    wait for 1 ns;
+    assert default_value = 4
+      report "FAIL: binding map did not use component generic default"
+      severity error;
+    assert explicit_value = 10
+      report "FAIL: binding map ignored explicit component generic actual"
+      severity error;
+    assert false report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+
+-- ==== vhdl_component_composite_generic_default_batch57 ====
+-- A component's omitted generic association supplies its locally static
+-- array-of-record default to the entity generic of the bound entity.
+package component_default_array_types_batch57 is
+  type info is record
+    field_1 : integer;
+    field_2 : real;
+  end record;
+  type stuff is array (integer range 1 to 2) of info;
+end package;
+
+use work.component_default_array_types_batch57.all;
+entity composite_default_array_leaf_batch57 is
+  generic (gB : stuff := ((99, 9.0), (88, 8.0)));
+end entity;
+
+use work.component_default_array_types_batch57.all;
+architecture rtl of composite_default_array_leaf_batch57 is
+begin
+  verify_default : process
+  begin
+    assert gB(1).field_1 = 11 and gB(1).field_2 = 1.25
+      and gB(2).field_1 = 22 and gB(2).field_2 = 2.5
+      report "FAIL composite component generic default was not passed"
+      severity failure;
+    assert gB = ((11, 1.25), (22, 2.5))
+      report "FAIL composite generic aggregate equality"
+      severity failure;
+    report "PASS" severity note;
+    wait;
+  end process;
+end architecture;
+
+entity component_composite_generic_default_batch57 is
+end entity;
+
+use work.component_default_array_types_batch57.all;
+architecture sim of component_composite_generic_default_batch57 is
+  component composite_default_array_leaf_batch57 is
+    generic (gB : stuff := ((11, 1.25), (22, 2.5)));
+  end component;
+  for child : composite_default_array_leaf_batch57
+    use entity work.composite_default_array_leaf_batch57(rtl);
+begin
+  child : composite_default_array_leaf_batch57;
+end architecture;

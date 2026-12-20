@@ -7228,6 +7228,21 @@ if(TARGET fsim)
         TIMEOUT 300)
     endforeach()
   endforeach()
+  # Guard of the several-tops mode of run_compliance.cmake (test corpus
+  # consolidation, owner 2026-12-20): a topic file whose first top prints no
+  # PASS and whose second reports an error fails, naming both tops.
+  add_test(
+    NAME fsim.compliance-runner-several-tops-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/two_tops_fail.vhd"
+      -DFSIM_ENGINE=interpreter
+      -DFSIM_ENGINES=interpreter
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
+  set_tests_properties(fsim.compliance-runner-several-tops-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "== top 1 ga: did not print PASS.*== top 2 gb: reported an error"
+    TIMEOUT 300)
   # The bytecode tier deoptimizes at the 12th write-back the kernel elided
   # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
   # fixture's second activation, after arr and cnt changed): the reference
