@@ -5035,6 +5035,8 @@ bool Lowerer::lower_hir_sensitivity_wait(
                     || hir_sensitivity_class_property(sensitivity,
                         hir_process_scope_)
                     || hir_local_string_event(sensitivity,
+                        hir_process_scope_)
+                    || hir_string_alias_event(sensitivity,
                         hir_process_scope_));
         });
     if (general == sensitivities.end() && !local_event && !guarded_events) {
@@ -5143,12 +5145,32 @@ bool Lowerer::lower_hir_sensitivity_wait(
         // An automatic string: the notifier wakes the wait, and the
         // value decides whether it changed in this activation.
         std::optional<StringRegisterId> string_local;
+        // An element's string port (its array's changes wake the wait) or a
+        // string expression: read again and compared.
+        std::optional<StringObjectId> string_object;
+        bool string_expression { };
         StringRegisterId string_baseline { };
         semantic::sv::EdgeKind edge { semantic::sv::EdgeKind::any };
         std::size_t width { };
         RegisterId baseline { };
         // The event's `iff` guard: it counts as fired only while this holds.
         std::optional<semantic::ExpressionId> guard;
+    };
+    // The current text of a string event.
+    const auto event_text = [&](const EventExpressionState& state)
+        -> std::optional<StringRegisterId> {
+        if (state.string_expression) {
+            return lower_hir_string_expression(*state.expression);
+        }
+        const auto text = allocate_string_register();
+        if (state.string_object) {
+            process_.operations.emplace_back(
+                ReadStringObject { text, *state.string_object });
+        } else {
+            process_.operations.emplace_back(
+                CopyStringRegister { text, *state.string_local });
+        }
+        return text;
     };
     std::vector<EventExpressionState> expressions;
     std::vector<SignalId> dependencies;
@@ -5161,7 +5183,28 @@ bool Lowerer::lower_hir_sensitivity_wait(
 
         std::optional<std::size_t> width;
         const auto dependency_start = dependencies.size();
-        if (state.expression) {
+        if (state.expression && sensitivity.edge == semantic::sv::EdgeKind::any
+            && hir_expression_is_string(*state.expression, hir_process_scope_)) {
+            state.string_expression = true;
+            width = 1U;
+            auto expression_dependencies = hir_signal_dependencies(
+                *state.expression, hir_process_scope_);
+            dependencies.insert(
+                dependencies.end(),
+                expression_dependencies.begin(),
+                expression_dependencies.end());
+            hir_local_event_notifiers(*state.expression, dependencies);
+        } else if (const auto alias = hir_string_alias_event(
+                       sensitivity, hir_process_scope_);
+            alias && sensitivity.edge == semantic::sv::EdgeKind::any) {
+            const auto notifier = string_storage_change_signal(*alias);
+            if (!notifier) {
+                return false;
+            }
+            state.string_object = *alias;
+            width = 1U;
+            dependencies.push_back(*notifier);
+        } else if (state.expression) {
             width = hir_expression_width(
                 *state.expression, hir_process_scope_);
             auto expression_dependencies = hir_signal_dependencies(
@@ -5247,6 +5290,17 @@ bool Lowerer::lower_hir_sensitivity_wait(
             return true;
         }
         state.width = *width;
+        if (state.string_object || state.string_expression) {
+            const auto text = event_text(state);
+            if (!text) {
+                return false;
+            }
+            state.string_baseline = allocate_string_register();
+            process_.operations.emplace_back(
+                CopyStringRegister { state.string_baseline, *text });
+            expressions.push_back(std::move(state));
+            continue;
+        }
         std::optional<RegisterId> baseline;
         if (state.class_property) {
             baseline = lower_hir_named_class_property(
@@ -5325,10 +5379,13 @@ bool Lowerer::lower_hir_sensitivity_wait(
     std::vector<RegisterId> matches;
     matches.reserve(expressions.size());
     for (auto& state : expressions) {
-        if (state.string_local) {
-            const auto current_text = allocate_string_register();
-            process_.operations.emplace_back(CopyStringRegister {
-                current_text, *state.string_local });
+        if (state.string_local || state.string_object
+            || state.string_expression) {
+            const auto text = event_text(state);
+            if (!text) {
+                return false;
+            }
+            const auto current_text = *text;
             const auto changed = allocate_register(
                 1U, frontend::ValueDomain::Bit2);
             process_.operations.emplace_back(CompareStrings {
@@ -32178,6 +32235,139 @@ bool Lowerer::hir_class_event_expression(
             *root_record->systemverilog->type, root_record->systemverilog->scope);
 }
 
+std::optional<SignalId> Lowerer::string_object_change_signal(
+    const runtime::simir::StringObjectId string)
+{
+    auto& object = design_.string_objects_[string];
+    if (object.change_signal) {
+        return object.change_signal;
+    }
+    if (design_.signals_.size() >= std::numeric_limits<SignalId>::max()) {
+        return std::nullopt;
+    }
+    guard_design_write();
+    const auto id = static_cast<SignalId>(design_.signals_.size());
+    const auto name = object.name + "$changed";
+    SignalInfo info;
+    info.id = id;
+    info.name = name;
+    info.width = 1U;
+    info.type_name = "bit";
+    info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
+    info.source_domain = frontend::ValueDomain::Bit2;
+    info.origin = support::GeneratedObjectOrigin::string_change;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), occurrence_); // gate BE H5
+    design_.signal_info_.push_back(std::move(info));
+    design_.signals_.push_back(Signal {
+        name,
+        PackedLogic4 { 1U, Logic4::zero },
+        ResolutionKind::none,
+        value_kind(frontend::ValueDomain::Bit2),
+    });
+    design_.signal_by_name_.emplace(name, id);
+    object.change_signal = id;
+    return id;
+}
+
+void Lowerer::record_string_object_dependencies(
+    const bool excludes_written)
+{
+    using runtime::simir::ReadStringObject;
+    using runtime::simir::WriteStringObject;
+    std::vector<runtime::simir::StringObjectId> read;
+    std::unordered_set<runtime::simir::StringObjectId> written;
+    std::unordered_set<runtime::simir::SubprogramId> visited;
+    std::vector<runtime::simir::SubprogramId> pending;
+    const auto scan = [&](const auto& operations) {
+        for (const auto& operation : operations) {
+            if (const auto* const load
+                = runtime::simir::operation_get_if<ReadStringObject>(&operation)) {
+                read.push_back(load->object);
+            } else if (const auto* const store
+                = runtime::simir::operation_get_if<WriteStringObject>(&operation)) {
+                written.insert(store->object);
+            } else if (const auto* const invoke = runtime::simir::operation_get_if<
+                           runtime::simir::InvokeSubprogram>(&operation);
+                invoke != nullptr && visited.insert(invoke->callee).second) {
+                pending.push_back(invoke->callee);
+            }
+        }
+    };
+    scan(process_.operations);
+    while (!pending.empty()) {
+        const auto program = pending.back();
+        pending.pop_back();
+        scan(design_.subprograms_[program].operations);
+    }
+    std::ranges::sort(read);
+    const auto repeated = std::ranges::unique(read);
+    read.erase(repeated.begin(), repeated.end());
+    for (const auto object : read) {
+        if (object >= design_.string_objects_.size()
+            || (excludes_written && written.contains(object))) {
+            continue;
+        }
+        // An element's alias changes with its array.
+        if (const auto& alias = design_.string_objects_[object].element_alias) {
+            record_container_object_dependency(alias->object);
+        } else if (const auto changed = string_object_change_signal(object)) {
+            record_implicit_signal_dependency(*changed);
+        }
+    }
+}
+
+std::optional<SignalId> Lowerer::container_change_signal(
+    const runtime::simir::ContainerObjectId object)
+{
+    // The signal an implicit event list would wait on, without adding it to
+    // this process's list.
+    const auto begin = implicit_signal_dependencies_.size();
+    record_container_object_dependency(object);
+    std::optional<SignalId> changed;
+    if (implicit_signal_dependencies_.size() == begin + 1U) {
+        changed = implicit_signal_dependencies_.back().signal;
+    }
+    implicit_signal_dependencies_.resize(begin);
+    return changed;
+}
+
+std::optional<SignalId> Lowerer::string_storage_change_signal(
+    const runtime::simir::StringObjectId string)
+{
+    const auto& alias = design_.string_objects_[string].element_alias;
+    return alias ? container_change_signal(alias->object)
+                 : string_object_change_signal(string);
+}
+
+bool Lowerer::fixed_string_array_object(
+    const HirContainerObjectBinding& binding)
+{
+    return !binding.local && binding.type != nullptr && binding.type->fixed
+        && binding.type->element_kind
+            == runtime::simir::ContainerElementKind::String;
+}
+
+std::optional<runtime::simir::StringObjectId> Lowerer::hir_string_alias_event(
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope) const
+{
+    if (sensitivity.expression) {
+        return std::nullopt;
+    }
+    const auto declaration = hir_sensitivity_variable(sensitivity, scope);
+    if (!declaration) {
+        return std::nullopt;
+    }
+    const auto text = hir_string_binding(*declaration, scope, true);
+    if (!text || !text->object
+        || *text->object >= design_.string_objects_.size()
+        || !design_.string_objects_[*text->object].element_alias) {
+        return std::nullopt;
+    }
+    return text->object;
+}
+
 std::optional<SignalId> Lowerer::hir_local_event_notifier(
     const semantic::DeclarationId declaration)
 {
@@ -32186,39 +32376,15 @@ std::optional<SignalId> Lowerer::hir_local_event_notifier(
     if (const auto text = hir_string_binding(
             declaration, hir_process_scope_, true);
         text && text->object
-        && *text->object < design_.string_objects_.size()
-        && !design_.string_objects_[*text->object].element_alias) {
-        auto& object = design_.string_objects_[*text->object];
-        if (object.change_signal) {
-            return object.change_signal;
-        }
-        if (design_.signals_.size()
-            >= std::numeric_limits<SignalId>::max()) {
-            return std::nullopt;
-        }
-        guard_design_write();
-        const auto id = static_cast<SignalId>(design_.signals_.size());
-        const auto name = object.name + "$changed";
-        SignalInfo info;
-        info.id = id;
-        info.name = name;
-        info.width = 1U;
-        info.type_name = "bit";
-        info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
-        info.source_domain = frontend::ValueDomain::Bit2;
-        info.origin = support::GeneratedObjectOrigin::string_change;
-        ElaboratedDesign::record_owner(design_.signal_owners_,
-            design_.signal_info_.size(), occurrence_); // gate BE H5
-        design_.signal_info_.push_back(std::move(info));
-        design_.signals_.push_back(Signal {
-            name,
-            PackedLogic4 { 1U, Logic4::zero },
-            ResolutionKind::none,
-            value_kind(frontend::ValueDomain::Bit2),
-        });
-        design_.signal_by_name_.emplace(name, id);
-        object.change_signal = id;
-        return id;
+        && *text->object < design_.string_objects_.size()) {
+        return string_storage_change_signal(*text->object);
+    }
+    // So does an array of strings: a port connected to one of its elements
+    // writes it.
+    if (const auto array
+        = hir_container_object_binding_for_declaration(declaration);
+        array && fixed_string_array_object(*array)) {
+        return container_change_signal(array->object);
     }
     const auto name = hierarchy_ + ".$local_event_"
         + std::to_string(declaration.value());
@@ -32366,7 +32532,9 @@ std::optional<SignalId> Lowerer::hir_change_notifier(
     // change, so waiting on that signal is waiting on a change.
     if (!declaration || !hir_local_event_waited(*declaration)
         || (!hir_string_binding(*declaration, scope, true)
-            && !hir_container_object_binding_for_declaration(*declaration))) {
+            && !hir_container_object_binding_for_declaration(*declaration))
+        // The array's change is not yet the element's.
+        || hir_string_alias_event(sensitivity, scope)) {
         return std::nullopt;
     }
     return hir_local_event_notifier(*declaration);
@@ -32823,6 +32991,18 @@ Lowerer::prepare_hir_change_notification(const semantic::ExpressionId target)
     const auto declaration = hir_target_declaration(target);
     if (!declaration || !hir_local_event_waited(*declaration)
         || !hir_change_notified_storage(*declaration)) {
+        return std::nullopt;
+    }
+    // A string object's store publishes its change itself
+    // (Interpreter::Impl::store_string_object).
+    if (const auto text = hir_string_binding(
+            *declaration, hir_process_scope_, true);
+        text && text->object) {
+        return std::nullopt;
+    }
+    if (const auto array
+        = hir_container_object_binding_for_declaration(*declaration);
+        array && fixed_string_array_object(*array)) {
         return std::nullopt;
     }
     const auto notifier = hir_local_event_notifier(*declaration);

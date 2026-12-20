@@ -946,15 +946,16 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                     process.id, SignalUpdateDomain::systemverilog_nba);
                 scheduler.schedule_systemverilog(origin.phase,
                     process.id,
-                    [this, object = op.object,
+                    [this, object = op.object, origin,
                         value = get_string_register(
                             process, op.source)](Scheduler&) {
-                        string_object_storage(object) = value;
+                        store_string_object(object, value, origin);
                     });
                 ++process.pc;
                 return;
             }
-            string_object_storage(op.object) = get_string_register(process, op.source);
+            store_string_object(op.object, get_string_register(process, op.source),
+                capture_signal_change_origin(process.id));
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, ConcatenateStrings>) {
             std::string result;

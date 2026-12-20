@@ -3464,6 +3464,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             host_touched[*value.change_signal] = 1U;
         }
     }
+    // A string variable is the host's storage: so is its change signal.
+    for (const auto& value : string_objects_) {
+        if (value.change_signal && *value.change_signal < signal_count) {
+            host_touched[*value.change_signal] = 1U;
+        }
+    }
     if (plan_profile) {
         std::set<std::pair<SignalId, std::string>> reported;
         for (const auto& blocked : blocked_by_process) {

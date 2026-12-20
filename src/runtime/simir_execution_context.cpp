@@ -354,7 +354,8 @@ void Interpreter::Impl::ExecutionContext::write_string_object(
         };
     }
     (void)systemverilog_string_length(value);
-    owner.string_object_storage(object) = value;
+    owner.store_string_object(
+        object, value, owner.capture_signal_change_origin(process));
 }
 
 [[nodiscard]] ContainerValue Interpreter::Impl::ExecutionContext::read_container_object(

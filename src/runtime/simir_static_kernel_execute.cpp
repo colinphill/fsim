@@ -868,8 +868,8 @@ void Interpreter::Impl::StaticKernel::execute_body(
             }
             if (static_cast<static_kernel_detail::StrOp>(inst.sub)
                 == static_kernel_detail::StrOp::write_object) {
-                impl_.string_object_storage(static_cast<StringObjectId>(inst.imm_a))
-                    = strings[inst.z].view();
+                store_string_object(member_index,
+                    static_cast<StringObjectId>(inst.imm_a), strings[inst.z].view());
                 break;
             }
             if (static_cast<static_kernel_detail::StrOp>(inst.sub)

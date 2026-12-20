@@ -3165,6 +3165,11 @@ private:
     /// `s <= v` of string variable `object` (IEEE 1800-2023 10.4.2, 4.9.4):
     /// the update waits in the NBA queue among the member's others, in
     /// execution order (4.6 b)).
+    // A member's blocking write of a string variable: its change reaches
+    // the waiters (Impl::store_string_object). A verification replay only
+    // stores: the compiled run published the change.
+    void store_string_object(std::uint32_t member, StringObjectId object,
+        std::string_view value);
     void queue_string_update(std::uint32_t member, StringObjectId object,
         std::string value);
     /// fsim_sk_str_nba: StrOp::write_object_nba of instruction `at`, the
@@ -5365,6 +5370,9 @@ private:
         std::vector<Pending> host_updates;
         /// The string registers the operation changed, as it left them.
         std::vector<std::pair<StringRegisterId, std::string>> strings;
+        /// The string variables it stored ($sscanf's and $fscanf's targets),
+        /// in order; the replay stores them too.
+        std::vector<std::pair<StringObjectId, std::string>> string_stores;
         /// An invocation's out container copies: the container registers
         /// they wrote, as it left them (the replay takes them, as its
         /// registers).
@@ -5420,6 +5428,7 @@ private:
         std::vector<std::string> pending_reads;
         std::vector<std::pair<SignalId, PackedLogic4>> pending_commits;
         std::vector<Pending> pending_host_updates;
+        std::vector<std::pair<StringObjectId, std::string>> pending_string_stores;
         /// The member's string registers before the generic operation.
         std::vector<KernelString> pending_strings;
         std::uint64_t pending_random { };

@@ -3122,6 +3122,13 @@ struct Interpreter::Impl : SchedulerBatchTask {
     [[nodiscard]] std::string& string_object_storage(StringObjectId id);
     [[nodiscard]] const std::string&
     string_object_storage(StringObjectId id) const;
+    // Stores a string variable's value. A change is an event (IEEE
+    // 1800-2023 9.4.2): it reaches the object's change signal, or for an
+    // element's alias the waiters of the array.
+    void store_string_object(StringObjectId id, std::string_view value,
+        const SignalChangeOrigin& origin);
+    // A change reaches a waiter; without one a store is only an assignment.
+    [[nodiscard]] bool string_object_watched(StringObjectId id) const;
 
     [[nodiscard]] ContainerValue& get_container_register(
         ProcessState& process, ContainerRegisterId id);
@@ -3437,6 +3444,8 @@ struct Interpreter::Impl : SchedulerBatchTask {
         [[nodiscard]] virtual PackedLogic4 handle(RegisterId id) = 0;
         // A packed signal target, written as commit_driver writes it.
         virtual void commit(SignalId signal, PackedLogic4 value) = 0;
+        // A string variable $sscanf or $fscanf assigns.
+        virtual void store_string_object(StringObjectId id, std::string_view value) = 0;
         // A container register or design memory ($fread's target), read
         // and written whole.
         [[nodiscard]] virtual ContainerValue container(ContainerRegisterId id) = 0;

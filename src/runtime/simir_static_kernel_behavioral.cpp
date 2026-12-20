@@ -7667,6 +7667,10 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
             kernel.members_[member].process);
         kernel.host_object_written();
     }
+    void store_string_object(const StringObjectId id, const std::string_view value) override
+    {
+        kernel.store_string_object(member, id, value);
+    }
     [[noreturn]] void fail(const std::string& message) override
     {
         kernel.fail(member, pc, message);
@@ -9441,7 +9445,8 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 queue_string_update(member_index, op.object,
                     string_register(op.source).str());
             } else {
-                impl_.string_object_storage(op.object) = string_register(op.source).view();
+                store_string_object(member_index, op.object,
+                    string_register(op.source).view());
             }
         } else if constexpr (std::is_same_v<T, LoadStringConstant>) {
             if (op.value.size() > maximum_string_bytes) {
@@ -11835,15 +11840,26 @@ std::optional<std::uint32_t> Interpreter::Impl::StaticKernel::run_behavioral_com
         verify_before->containers = native_container_values(member);
         verify_before->objects = native_object_values(member);
         verify_before->strings = member.strings;
+        const auto note_string_object = [&](const StringObjectId id) {
+            if (std::ranges::none_of(verify_before->string_objects,
+                    [&](const auto& entry) { return entry.first == id; })) {
+                verify_before->string_objects.emplace_back(
+                    id, impl_.string_object_storage(id));
+            }
+        };
         for (const auto& inst : body.code) {
             if (inst.op == KOp::str
                 && static_cast<static_kernel_detail::StrOp>(inst.sub)
                     == static_kernel_detail::StrOp::write_object) {
-                const auto id = static_cast<StringObjectId>(inst.imm_a);
-                if (std::ranges::none_of(verify_before->string_objects,
-                        [&](const auto& entry) { return entry.first == id; })) {
-                    verify_before->string_objects.emplace_back(
-                        id, impl_.string_object_storage(id));
+                note_string_object(static_cast<StringObjectId>(inst.imm_a));
+            }
+        }
+        for (const auto& operation : member.operations()) {
+            if (const auto* const scan = operation_get_if<FileScan>(&operation)) {
+                for (const auto& conversion : scan->conversions) {
+                    if (conversion.target.kind == InputScanTargetKind::string_object) {
+                        note_string_object(conversion.target.id);
+                    }
                 }
             }
         }
@@ -12458,6 +12474,9 @@ bool Interpreter::Impl::StaticKernel::replay_generic_record(
         // The host updates it queued, which the replay's
         // queue replaces the compiled run's with
         // (queue_host_update).
+        for (const auto& [object, value] : record.string_stores) {
+            impl_.string_object_storage(object) = value;
+        }
         for (const auto& update : record.host_updates) {
             push_generic_pending(update);
         }
@@ -12524,6 +12543,7 @@ void Interpreter::Impl::StaticKernel::shadow_note_reads(
     shadow_->pending_reads.clear();
     shadow_->pending_commits.clear();
     shadow_->pending_host_updates.clear();
+    shadow_->pending_string_stores.clear();
     shadow_->pending_strings = member.strings;
     shadow_->pending_random = *random_state_table()[member_index];
     shadow_->in_generic = true;
@@ -12548,6 +12568,8 @@ void Interpreter::Impl::StaticKernel::shadow_record_generic(
     shadow_->pending_commits.clear();
     record.host_updates = std::move(shadow_->pending_host_updates);
     shadow_->pending_host_updates.clear();
+    record.string_stores = std::move(shadow_->pending_string_stores);
+    shadow_->pending_string_stores.clear();
     shadow_->in_generic = false;
     for (std::size_t id = 0U; id < member.strings.size(); ++id) {
         if (id >= shadow_->pending_strings.size()

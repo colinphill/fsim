@@ -645,8 +645,10 @@ Interpreter::Impl::StaticKernel::StaticKernel(
                         host_written = true;
                     } else if constexpr (std::is_same_v<T, WriteStringObject>) {
                         // `s <= v` matures in the host's NBA region of the
-                        // host's time step: no time warp.
-                        host_written = host_written || op.nonblocking;
+                        // host's time step, and a watched string's change
+                        // signal is the host's: no time warp.
+                        host_written = host_written || op.nonblocking
+                            || impl_.string_object_watched(op.object);
                     } else if constexpr (std::is_same_v<T, Yield>) {
                         // A yield resumes in the host's next delta: no time
                         // warp.
@@ -8704,11 +8706,30 @@ void Interpreter::Impl::StaticKernel::queue_host_task(const std::uint32_t member
 void Interpreter::Impl::StaticKernel::queue_string_update(const std::uint32_t member,
     const StringObjectId object, std::string value)
 {
-    // A string variable has no events (6.16): the update only stores it.
+    // The update of a watched variable is an event where it lands (9.4.2).
+    const auto origin = impl_.capture_signal_change_origin(
+        members_[member].process, SignalUpdateDomain::systemverilog_nba);
     queue_host_task(member, running_process(member),
-        [owner = &impl_, object, value = std::move(value)](Scheduler&) {
-            owner->string_object_storage(object) = value;
-        });
+        [owner = &impl_, object, origin, value = std::move(value)](Scheduler&) {
+            owner->store_string_object(object, value, origin);
+        },
+        impl_.string_object_watched(object));
+}
+
+void Interpreter::Impl::StaticKernel::store_string_object(const std::uint32_t member,
+    const StringObjectId object, const std::string_view value)
+{
+    if (shadow_ != nullptr && !shadow_->reference && shadow_->in_generic) {
+        shadow_->pending_string_stores.emplace_back(object, value);
+    }
+    if ((shadow_ != nullptr && shadow_->reference)
+        || !impl_.string_object_watched(object)) {
+        impl_.string_object_storage(object) = value;
+        return;
+    }
+    impl_.store_string_object(object, value,
+        impl_.capture_signal_change_origin(members_[member].process));
+    host_object_written();
 }
 
 void Interpreter::Impl::StaticKernel::schedule_host_after(const std::uint32_t member,

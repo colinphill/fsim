@@ -1611,11 +1611,9 @@ std::uint32_t Interpreter::Impl::StaticKernel::native_string_object_store(
     auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
     kernel.note_native_helper(NativeHelper::string_object);
     try {
-        // The reference's blocking WriteStringObject: a string variable is
-        // storage with no events (IEEE 1800-2023 6.16), so the value is
-        // only stored.
-        kernel.impl_.string_object_storage(static_cast<StringObjectId>(object))
-            = KernelString::of(source).view();
+        // The reference's blocking WriteStringObject.
+        kernel.store_string_object(frame->member,
+            static_cast<StringObjectId>(object), KernelString::of(source).view());
         return 0U;
     } catch (const std::bad_alloc&) {
         native_fail(frame, at, static_kernel_detail::dyn_fail_first

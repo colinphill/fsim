@@ -5301,6 +5301,12 @@ std::optional<Process> Lowerer::lower_hir_process(
                             continue;
                         }
                     }
+                    // A string expression's value is compared.
+                    if (hir_expression_is_string(
+                            *sensitivity.expression, input.scope)) {
+                        dynamic_terms = true;
+                        break;
+                    }
                     // A class event is waited on through its event object
                     // (IEEE 1800-2017 15.5.2), by the leading event control.
                     if (sensitivities.size() == 1U
@@ -9833,6 +9839,8 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
     }
     bool wildcard_never_runs { };
     if (description.wildcard_sensitivity) {
+        record_string_object_dependencies(
+            description.excludes_written_dependencies);
         // Bits the block writes at static positions, by signal (zero width:
         // the whole signal). A dependency they cover is left out.
         std::unordered_map<SignalId,

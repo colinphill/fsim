@@ -1091,6 +1091,11 @@ struct Interpreter::Impl::ProcessFileStorage final : FileOperationStorage {
     {
         owner.write_container_object_value(id, value, state.id);
     }
+    void store_string_object(const StringObjectId id, const std::string_view value) override
+    {
+        owner.store_string_object(
+            id, value, owner.capture_signal_change_origin(state.id));
+    }
     [[noreturn]] void fail(const std::string& message) override
     {
         throw InterpreterError { state.id, state.pc, message };
@@ -1507,7 +1512,7 @@ void Interpreter::Impl::run_file(
             storage.text(target.id) = std::move(value.text);
             break;
         case InputScanTargetKind::string_object:
-            string_object_storage(target.id) = std::move(value.text);
+            storage.store_string_object(target.id, value.text);
             break;
         }
     }

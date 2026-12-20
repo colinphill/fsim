@@ -8638,6 +8638,25 @@ private:
     // element of one's event array; it is waited on through its handle.
     [[nodiscard]] bool hir_class_event_expression(
         semantic::ExpressionId expression) const;
+    // The signal each change of a string variable toggles, made on first use.
+    [[nodiscard]] std::optional<SignalId> string_object_change_signal(
+        runtime::simir::StringObjectId string);
+    // The signal a change of an array, or of a string's storage (its own or
+    // an array's element), toggles.
+    [[nodiscard]] std::optional<SignalId> container_change_signal(
+        runtime::simir::ContainerObjectId object);
+    [[nodiscard]] std::optional<SignalId> string_storage_change_signal(
+        runtime::simir::StringObjectId string);
+    [[nodiscard]] static bool fixed_string_array_object(
+        const HirContainerObjectBinding& binding);
+    // The string port an event names that is an element of an array.
+    [[nodiscard]] std::optional<runtime::simir::StringObjectId>
+    hir_string_alias_event(const semantic::sv::Sensitivity& sensitivity,
+        semantic::ScopeId scope) const;
+    // The string variables this process reads, itself or in a subprogram it
+    // invokes, join its implicit event list (IEEE 1800-2023 9.2.2.2.1,
+    // 10.3.2).
+    void record_string_object_dependencies(bool excludes_written);
     [[nodiscard]] std::optional<SignalId> hir_local_event_notifier(
         semantic::DeclarationId declaration);
     [[nodiscard]] std::optional<std::pair<semantic::DeclarationId, RegisterId>>

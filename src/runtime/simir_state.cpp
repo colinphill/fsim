@@ -976,6 +976,42 @@ Interpreter::Impl::resolve_frame_register(ProcessFrame& frame,
         .initial_value.string_elements[alias.ordinal];
 }
 
+bool Interpreter::Impl::string_object_watched(const StringObjectId id) const
+{
+    const auto& object = get_string_object(id);
+    if (!object.element_alias) {
+        return object.change_signal.has_value();
+    }
+    const auto array = object.element_alias->object;
+    return container_objects.at(array).change_signal.has_value()
+        || !container_dynamic_fanout.at(array).empty()
+        || static_cast<bool>(container_object_change_hook);
+}
+
+void Interpreter::Impl::store_string_object(const StringObjectId id,
+    const std::string_view value, const SignalChangeOrigin& origin)
+{
+    auto& storage = string_object_storage(id);
+    if (!string_object_watched(id)) {
+        storage = value;
+        return;
+    }
+    // A write of the same value is no event (IEEE 1800-2023 9.4.2).
+    if (storage == value) {
+        return;
+    }
+    storage = value;
+    const auto& object = string_objects[id];
+    if (object.element_alias) {
+        publish_container_object_change(object.element_alias->object, origin);
+        return;
+    }
+    auto toggled = get_signal(*object.change_signal).initial_value;
+    toggled.set(0U,
+        toggled.get(0U) == Logic4::one ? Logic4::zero : Logic4::one);
+    commit(*object.change_signal, std::move(toggled), origin);
+}
+
 [[nodiscard]] ContainerValue&
 Interpreter::Impl::get_container_register(
     ProcessState& process,
