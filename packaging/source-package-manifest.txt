@@ -2018,7 +2018,6 @@ tests/fixtures/compliance/analysis_errors/sv_analysis_errors.sv
 tests/fixtures/compliance/analysis_errors/sv_analysis_errors_2.sv
 tests/fixtures/compliance/analysis_errors/sv_analysis_errors_3.sv
 tests/fixtures/compliance/analysis_errors/sv_compile_stage_analysis_errors.sv
-tests/fixtures/compliance/analysis_errors/sv_compile_stage_analysis_errors_2.sv
 tests/fixtures/compliance/analysis_errors/sv_units_analysis_errors.sv
 tests/fixtures/compliance/analysis_errors/sv_units_analysis_errors_2.sv
 tests/fixtures/compliance/analysis_errors/sv_units_analysis_errors_3.sv
@@ -2028,7 +2027,6 @@ tests/fixtures/compliance/analysis_errors/vhdl1993_analysis_errors_3.vhd
 tests/fixtures/compliance/analysis_errors/vhdl1993_analysis_errors_4.vhd
 tests/fixtures/compliance/analysis_errors/vhdl1993_analysis_errors_5.vhd
 tests/fixtures/compliance/analysis_errors/vhdl1993_analysis_errors_6.vhd
-tests/fixtures/compliance/analysis_errors/vhdl1993_type_analysis_errors.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_10.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_2.vhd
@@ -2039,17 +2037,11 @@ tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_6.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_7.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_8.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_analysis_errors_9.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2008_compile_stage_analysis_errors.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2008_name_analysis_errors.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2008_type_analysis_errors.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2008_type_analysis_errors_2.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2008_type_analysis_errors_3.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2008_type_analysis_errors_4.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2019_analysis_errors.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2019_analysis_errors_2.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2019_analysis_errors_3.vhd
 tests/fixtures/compliance/analysis_errors/vhdl2019_analysis_errors_4.vhd
-tests/fixtures/compliance/analysis_errors/vhdl2019_type_analysis_errors.vhd
 tests/fixtures/compliance/analysis_errors/vhdl_elab_signal_read_port_function.vhd
 tests/fixtures/compliance/analysis_errors/vhdl_index_constraint_generic_type_package_actual.vhd
 tests/fixtures/compliance/analysis_errors/vhdl_index_constraint_generic_type_subprogram_actual.vhd

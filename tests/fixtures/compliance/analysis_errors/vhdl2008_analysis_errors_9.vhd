@@ -1,21 +1,81 @@
--- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=21-36
--- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=39-54
--- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=57-81
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=84-108
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=111-137
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=140-164
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=167-190
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=193-216
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=219-235
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=238-253
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=256-265
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=268-283
--- fsim-expect: FSIM-VHDL-NAME-001 std=2008 lines=286-300
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=303-327
--- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=330-339
--- fsim-expect: FSIM-VHDL-ATTR-002 std=2008 lines=342-363
+-- fsim-expect: FSIM-VHDL-NAME-009 std=2008 lines=24-39
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=42-60
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=63-78
+-- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=81-96
+-- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=99-114
+-- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008 lines=117-141
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=144-168
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=171-197
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=200-224
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=227-250
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=253-276
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=279-295
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=298-313
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=316-325
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=328-343
+-- fsim-expect: FSIM-VHDL-NAME-001 std=2008 lines=346-360
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=363-387
+-- fsim-expect: FSIM-VHDL-TYPE-001 std=2008 lines=390-399
+-- fsim-expect: FSIM-VHDL-ATTR-002 std=2008 lines=402-423
 -- SPDX-License-Identifier: Apache-2.0
--- Topic file: 16 analysis error cases, each checked on the reports within its lines= (run_analysis_error.cmake).
+-- Topic file: 19 analysis error cases, each checked on the reports within its lines= (run_analysis_error.cmake).
+
+-- ==== t63_record_lone_extended_element_basic_suffix ====
+-- IEEE 1076-2019 8.3, 15.4.3: the suffix f is a basic identifier and the
+-- record's only element \f\ an extended one; they are distinct, so r.f
+-- names no element of the record type. Vivado xsim 2025.2.1 rejects it too.
+-- Expected: FSIM-VHDL-NAME-009.
+-- fsim-standard: 2008
+entity t63 is
+end entity;
+architecture rtl of t63 is
+  type rec is record
+    \f\ : integer;
+  end record;
+  signal r : rec;
+  signal s : integer;
+begin
+  s <= r.f;
+end architecture;
+
+-- ==== t66_entity_name_hides_constant_in_architecture ====
+-- IEEE 1076-2008 12.2, 12.4 a): within a design unit the unit's simple name is
+-- a homograph whose immediate scope encloses the place (an architecture
+-- body's scope is the body; a primary unit's encloses its secondary units),
+-- so a potentially visible declaration of the same designator is not made
+-- directly visible. nvc 1.23.1 and Vivado xsim 2025.2.1 reject this unit.
+-- Expected: FSIM-VHDL-TYPE-001 (bar names the entity, not the constant).
+-- fsim-standard: 2008
+package t66_p is
+  attribute foo : boolean;
+  constant bar : integer := 5;
+  constant k : integer := 1;
+end package;
+use work.t66_p.all;
+entity bar is end entity;
+use work.t66_p.all;
+architecture a of bar is
+  constant c : integer := bar;
+begin
+end architecture;
+
+-- ==== t67_package_name_hides_constant ====
+-- IEEE 1076-2008 12.2, 12.4 a): within a design unit the unit's simple name is
+-- a homograph whose immediate scope encloses the place (an architecture
+-- body's scope is the body; a primary unit's encloses its secondary units),
+-- so a potentially visible declaration of the same designator is not made
+-- directly visible. nvc 1.23.1 and Vivado xsim 2025.2.1 reject this unit.
+-- Expected: FSIM-VHDL-TYPE-001 (k names the package, not the constant).
+-- fsim-standard: 2008
+package t67_p is
+  attribute foo : boolean;
+  constant bar : integer := 5;
+  constant k : integer := 1;
+end package;
+use work.t67_p.all;
+package k is
+  constant c : integer := k;
+end package;
 
 -- ==== vhdl_function_signal_formal_constant_actual_rejected_batch59 ====
 entity vhdl_function_signal_formal_constant_actual_rejected_batch59 is
