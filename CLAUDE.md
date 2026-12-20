@@ -19,6 +19,34 @@ These rules come from the project owner. They apply to every change, by people a
 - **A declaration used by one .cpp stays in that .cpp.**
 - **Format changes reject old artifacts** with a regenerate error; no migration paths.
 
+## Code size and structure
+
+- **Files stay reviewable.** A source file under `src/` or `include/fsim/` holds at most 5,000 lines. A file already
+  larger may shrink but never grow: its size is its ceiling, and ceilings are only lowered.
+- **New logic goes into a component with its own interface,** not into another `Lowerer` member function. The
+  number of `Lowerer` members may only go down.
+- **Code moves only to give it a real boundary.** Splitting a file without separating its responsibility adds
+  churn and removes no duplicate path; each move proves that no behavior changed.
+
+## Test corpus
+
+- **At most 1,000 VHDL/SystemVerilog test files** (the target; the existing tests are being consolidated). A new
+  regression check goes into the existing test file for its topic and language edition, as one more assertion whose
+  message names what it checks. A new file only for a new topic, or for a test whose purpose depends on the design's
+  structure (scheduling, grouping, kernel fast paths, save/restart, foreign interfaces).
+- Error tests share files too: several expected diagnostics per analysis or elaboration file; run-time error cases
+  selected by a generic or define in one file per topic.
+- Merging tests never loses coverage: every merged file must still fail on each build its original tests failed
+  on.
+
+## Code analysis
+
+- **Use the code index.** Find functions, callers, callees and definitions with the codebase-memory MCP tools
+  (`search_graph`, `trace_path`, `get_code_snippet`, `query_graph`), not by grepping files. Use text search only for
+  literal strings, comments and non-code files, or where the index reports a gap.
+- **Reindex after changes:** run `index_repository` (mode `fast`) after every batch of source edits, and after a
+  pull, rebase or worktree switch, before relying on the index again.
+
 ## Correctness
 
 - **Measure before fixing.** Confirm a cause with a probe, trace or profile; no "suspected" fixes. A fix that did
