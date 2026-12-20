@@ -3456,18 +3456,22 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // A container object the host keeps toggles its change signal when the
     // host commits a write to it, the implicit event a process waiting on
     // the object sees (IEEE 1800-2023 9.2.2.2.1): a host-written signal.
+    // No operation names it as its target, so it is a deposit: the kernel
+    // scans it again within the activation that wrote the object.
     for (std::size_t object = 0U; object < container_objects_.size(); ++object) {
         const auto& value = container_objects_[object];
         if (value.change_signal && *value.change_signal < signal_count
             && !kernel_dynamic(static_cast<ContainerObjectId>(object))
             && !static_kernel_arena_container_type(value.initial_value.type)) {
             host_touched[*value.change_signal] = 1U;
+            host_deposited[*value.change_signal] = 1U;
         }
     }
     // A string variable is the host's storage: so is its change signal.
     for (const auto& value : string_objects_) {
         if (value.change_signal && *value.change_signal < signal_count) {
             host_touched[*value.change_signal] = 1U;
+            host_deposited[*value.change_signal] = 1U;
         }
     }
     if (plan_profile) {
