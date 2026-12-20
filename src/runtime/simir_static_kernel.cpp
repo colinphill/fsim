@@ -6273,12 +6273,17 @@ void Interpreter::Impl::StaticKernel::history_event(
         // assigns, changed or not (16.2.4).
         const bool assigned = history.element && (record[0] & 2U) != 0U
             && record[3] == now && record[4] == now_cycle;
+        // Parts of one signal that change in the same cycle may arrive one
+        // after another: they are one event, and the last value is the one
+        // before the first of them.
+        const bool recorded = (record[0] & 1U) != 0U && record[1] == now
+            && record[2] == now_cycle;
         if (changed) {
             record[0] |= 1U;
             record[1] = now;
             record[2] = now_cycle;
         }
-        if (changed || assigned) {
+        if ((changed || assigned) && !recorded) {
             const auto& hidden = slots_[history.last_value_slot];
             for (std::uint32_t plane = 0U; plane < state.planes; ++plane) {
                 for (std::uint32_t done = 0U; done < history.width; done += 64U) {
