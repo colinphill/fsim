@@ -4701,6 +4701,14 @@ if(TARGET fsim_application)
     fsim_code_coverage_application_tests
     "fast;application;coverage;debug;interpreter;saturation;instance"
   )
+  add_test(
+    NAME fsim.coverage.run-counts
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_WORK_DIR=${PROJECT_BINARY_DIR}/tests/coverage-run-counts"
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckCoverageRunCounts.cmake")
+  set_tests_properties(fsim.coverage.run-counts
+    PROPERTIES LABELS "fast;coverage;systemverilog;static-kernel")
 
   add_executable(
     fsim_vpi_application_tests

@@ -3317,6 +3317,20 @@ private:
         std::uint32_t partition, std::uint32_t position);
     void build_partitions(
         const std::vector<std::vector<std::uint32_t>>& successors);
+    /// A range of one signal's bits: the kernel slot that holds them, or
+    /// slots_.size() plus the signal for a host signal.
+    struct SignalBits {
+        std::uint64_t place { };
+        std::uint64_t begin { };
+        std::uint64_t end { };
+    };
+    /// What each member's event list names, by member (the readers of the
+    /// slots and the inputs).
+    [[nodiscard]] std::vector<std::vector<SignalBits>> member_event_lists() const;
+    /// Why an activation that none of the member's own events caused could
+    /// show, or null when it cannot: see the definition.
+    [[nodiscard]] const char* extra_run_shows(const Member& member,
+        const std::vector<SignalBits>& event_list) const;
     void concatenate_members(CompiledBody& program,
         const std::vector<std::uint32_t>& members, bool take);
     /// FSIM_CYCLE_DRIVER (Phase 7 P3 driver v0): each SystemVerilog

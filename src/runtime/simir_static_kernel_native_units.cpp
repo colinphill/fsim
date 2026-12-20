@@ -4518,6 +4518,345 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
     }
 }
 
+std::vector<std::vector<Interpreter::Impl::StaticKernel::SignalBits>>
+Interpreter::Impl::StaticKernel::member_event_lists() const
+{
+    std::vector<std::vector<SignalBits>> lists(members_.size());
+    for (std::uint32_t slot = 0U; slot < slots_.size(); ++slot) {
+        for (const auto& reader : slots_[slot].readers) {
+            lists[reader.member].push_back({ slot, reader.offset,
+                reader.width == 0U ? slots_[slot].width
+                                   : std::uint64_t { reader.offset } + reader.width });
+        }
+    }
+    for (const auto& input : inputs_) {
+        const auto width = impl_.get_signal(input.signal).initial_value.width();
+        for (const auto& reader : input.readers) {
+            lists[reader.member].push_back({ slots_.size() + input.signal,
+                reader.offset,
+                reader.width == 0U ? width
+                                   : std::uint64_t { reader.offset } + reader.width });
+        }
+    }
+    return lists;
+}
+
+// A partition runs all of its members when any of them is triggered, and at
+// time zero when any of them starts there. A process runs only on its own
+// events (IEEE 1800-2023 9.4.2), so a member may join one only if a run none
+// of its events caused leaves everything as it was:
+//  - it runs at time zero of its own accord (a continuous assignment,
+//    always_comb, always_latch): an always block waits first, and its
+//    outputs keep their initial values until its first event;
+//  - its event list names every bit it reads from outside (`always @(a)
+//    y = b` keeps the b of the last event of a);
+//  - whatever it reads of its own outputs, and every register it reads, it
+//    has assigned earlier in the same run (`n = n + 1` counts its runs);
+//  - an array it writes has no other writer, which only always_comb and
+//    always_latch guarantee (9.2.2.2), and it does not read that array;
+//  - it counts nothing: code coverage reports how often a block ran.
+// What cannot be decided here counts as shown: the member then runs alone.
+const char* Interpreter::Impl::StaticKernel::extra_run_shows(
+    const Member& member, const std::vector<SignalBits>& event_list) const
+{
+    if (!member.run_at_start) {
+        return "waits_first";
+    }
+    using Bits = std::vector<SignalBits>;
+    // The parts of `bits` outside `set`.
+    const auto outside = [](Bits bits, const Bits& set) {
+        for (const auto& taken : set) {
+            Bits rest;
+            for (const auto& part : bits) {
+                if (part.place != taken.place || taken.end <= part.begin
+                    || part.end <= taken.begin) {
+                    rest.push_back(part);
+                    continue;
+                }
+                if (part.begin < taken.begin) {
+                    rest.push_back({ part.place, part.begin, taken.begin });
+                }
+                if (taken.end < part.end) {
+                    rest.push_back({ part.place, taken.end, part.end });
+                }
+            }
+            bits = std::move(rest);
+            if (bits.empty()) {
+                break;
+            }
+        }
+        return bits;
+    };
+    const auto common = [&](const Bits& left, const Bits& right) {
+        return outside(left, outside(left, right));
+    };
+    const auto signal_width = [&](const SignalId signal) -> std::uint64_t {
+        return impl_.get_signal(signal).initial_value.width();
+    };
+    // Bits [begin, end) of a signal, where the kernel or the host keeps them.
+    const auto add = [&](Bits& bits, const SignalId signal,
+                         const std::uint64_t begin, const std::uint64_t end) {
+        if (const auto family = family_of_signal_[signal]; family != no_slot) {
+            for (const auto& leaf : families_[family].leaves) {
+                const auto low = std::max<std::uint64_t>(begin, leaf.offset);
+                const auto high = std::min<std::uint64_t>(
+                    end, std::uint64_t { leaf.offset } + leaf.width);
+                if (low < high) {
+                    bits.push_back({ leaf.slot, low - leaf.offset, high - leaf.offset });
+                }
+            }
+        } else if (const auto slot = slot_of_signal_[signal]; slot != no_slot) {
+            bits.push_back({ slot, begin, end });
+        } else {
+            bits.push_back({ slots_.size() + signal, begin, end });
+        }
+    };
+    const auto& operations = member.operations();
+    const auto& widths = member.compiled->register_widths;
+    const auto width_of = [&](const RegisterId reg) -> std::uint64_t {
+        return reg < widths.size() ? widths[reg] : 0U;
+    };
+    // How the body uses each register: as a whole, or through static
+    // selections and copies into other registers (a copy selects all).
+    struct Selection {
+        RegisterId destination { };
+        std::uint64_t offset { };
+        std::uint64_t width { };
+    };
+    struct Use {
+        bool whole { };
+        std::vector<Selection> selections;
+    };
+    std::unordered_map<RegisterId, Use> uses;
+    std::unordered_map<ContainerRegisterId, ContainerObjectId> arrays;
+    std::vector<ContainerObjectId> arrays_written;
+    std::vector<RegisterId> reads;
+    std::optional<RegisterId> write;
+    for (auto pc = member.body_begin; pc < member.body_end; ++pc) {
+        const auto& operation = operations[pc];
+        if (const auto* extract = operation_get_if<Extract>(&operation)) {
+            uses[extract->source].selections.push_back(
+                { extract->destination, extract->offset, extract->width });
+        } else if (const auto* copy = operation_get_if<CopyRegister>(&operation)) {
+            uses[copy->source].selections.push_back({ copy->destination, 0U,
+                std::numeric_limits<std::uint64_t>::max() });
+        } else {
+            complete_operation_registers(operation, reads, write);
+            for (const auto reg : reads) {
+                uses[reg].whole = true;
+            }
+        }
+        if (operation_holds<CodeCoverageHit>(operation)) {
+            return "coverage";
+        }
+        if (const auto* array = operation_get_if<ReadContainerObject>(&operation)) {
+            if (array->object.is_slot()
+                || !arrays.emplace(array->destination, array->object.id()).second) {
+                return "array";
+            }
+        } else if (const auto* element
+                   = operation_get_if<WriteContainerObjectElement>(&operation)) {
+            arrays_written.push_back(element->object);
+        } else if (const auto* text
+                   = operation_get_if<WriteContainerObjectString>(&operation)) {
+            arrays_written.push_back(text->object);
+        }
+    }
+    if (!arrays_written.empty() && !member.after_procedures) {
+        return "array";
+    }
+    // Adds the bits of a signal read into `reg` that the body uses.
+    const auto add_used = [&](Bits& bits, const SignalId signal, const RegisterId reg) {
+        const auto width = signal_width(signal);
+        // The registers that hold bits of the signal, with those bits. A
+        // register written twice only adds uses.
+        struct Held {
+            RegisterId reg { };
+            std::uint64_t begin { };
+            std::uint64_t end { };
+            bool operator==(const Held&) const = default;
+        };
+        std::vector<Held> held { { reg, 0U, width } };
+        for (std::size_t at = 0U; at < held.size(); ++at) {
+            const auto part = held[at];
+            const auto found = uses.find(part.reg);
+            if (found == uses.end()) {
+                continue;
+            }
+            if (found->second.whole || held.size() > 256U) {
+                add(bits, signal, part.begin, part.end);
+                continue;
+            }
+            for (const auto& selection : found->second.selections) {
+                const auto size = part.end - part.begin;
+                if (selection.offset >= size) {
+                    continue;
+                }
+                const auto begin = part.begin + selection.offset;
+                const Held next { selection.destination, begin,
+                    begin + std::min(selection.width, size - selection.offset) };
+                if (std::ranges::find(held, next) == held.end()) {
+                    held.push_back(next);
+                }
+            }
+        }
+    };
+    // Adds what wakes a process that reads the array: the signal toggled at
+    // its changes, or the signals that hold its elements.
+    const auto add_array = [&](Bits& bits, const ContainerObjectId object) {
+        bool known = false;
+        const auto whole = [&](const SignalId signal) {
+            add(bits, signal, 0U, signal_width(signal));
+            known = true;
+        };
+        if (const auto signal = impl_.container_objects[object].change_signal) {
+            whole(*signal);
+        }
+        if (object < impl_.container_signal_aliases.size()
+            && impl_.container_signal_aliases[object]) {
+            whole(impl_.container_signal_aliases[object]->signal);
+        }
+        if (object < impl_.container_aggregate_signal_aliases.size()
+            && impl_.container_aggregate_signal_aliases[object]) {
+            whole(impl_.container_aggregate_signal_aliases[object]->signal);
+        }
+        if (object < impl_.container_element_signal_aliases.size()) {
+            for (const auto& alias : impl_.container_element_signal_aliases[object]) {
+                if (alias) {
+                    whole(alias->signal);
+                }
+            }
+        }
+        return known;
+    };
+    // What one operation reads and writes of signals. `assigned` takes only
+    // the bits a blocking assignment is sure to have set.
+    Bits written;
+    Bits assigned;
+    const auto add_writes = [&](const Operation& operation) {
+        visit_operation([&](const auto& op) {
+            using T = std::decay_t<decltype(op)>;
+            if constexpr (std::is_same_v<T, WriteBlocking>
+                || std::is_same_v<T, WriteUpdate>
+                || std::is_same_v<T, WriteBlockingSlice>
+                || std::is_same_v<T, WriteUpdateSlice>
+                || std::is_same_v<T, WriteBlockingDynamicSlice>
+                || std::is_same_v<T, WriteUpdateDynamicSlice>
+                || std::is_same_v<T, WriteBlockingDynamicPartSlice>
+                || std::is_same_v<T, WriteUpdateDynamicPartSlice>) {
+                const auto signal = op.signal.id();
+                const auto width = signal_width(signal);
+                std::uint64_t begin = 0U;
+                std::uint64_t end = width;
+                bool exact = true;
+                if constexpr (std::is_same_v<T, WriteBlockingSlice>
+                    || std::is_same_v<T, WriteUpdateSlice>) {
+                    const auto count = width_of(op.source);
+                    exact = count != 0U && op.offset + count <= width;
+                    if (exact) {
+                        begin = op.offset;
+                        end = op.offset + count;
+                    }
+                } else if constexpr (!std::is_same_v<T, WriteBlocking>
+                    && !std::is_same_v<T, WriteUpdate>) {
+                    exact = false;
+                }
+                add(written, signal, begin, end);
+                if constexpr (std::is_same_v<T, WriteBlocking>
+                    || std::is_same_v<T, WriteBlockingSlice>) {
+                    if (exact) {
+                        add(assigned, signal, begin, end);
+                    }
+                }
+            }
+        }, operation);
+    };
+    for (auto pc = member.body_begin; pc < member.body_end; ++pc) {
+        add_writes(operations[pc]);
+    }
+    for (const auto object : arrays_written) {
+        // An element a signal also holds is written through the array.
+        (void)add_array(written, object);
+    }
+    // One pass in program order: every jump goes forward (a body with a
+    // loop is not grouped), so each operation is met after all that can run
+    // before it.
+    struct Reached {
+        Bits bits;
+        std::unordered_set<RegisterId> registers;
+    };
+    std::map<std::uint32_t, Reached> incoming;
+    std::optional<Reached> now { Reached { } };
+    const auto meet = [&](Reached& into, const Reached& from) {
+        into.bits = common(into.bits, from.bits);
+        std::erase_if(into.registers,
+            [&](const RegisterId reg) { return !from.registers.contains(reg); });
+    };
+    bool backward = false;
+    const auto go = [&](const std::uint32_t from, const std::uint32_t target) {
+        backward = backward || target <= from;
+        if (const auto [at, fresh] = incoming.try_emplace(target, *now); !fresh) {
+            meet(at->second, *now);
+        }
+    };
+    for (auto pc = member.body_begin; pc < member.body_end; ++pc) {
+        if (const auto arrived = incoming.find(pc); arrived != incoming.end()) {
+            if (now) {
+                meet(*now, arrived->second);
+            } else {
+                now = std::move(arrived->second);
+            }
+            incoming.erase(arrived);
+        }
+        if (!now) {
+            continue;
+        }
+        const auto& operation = operations[pc];
+        complete_operation_registers(operation, reads, write);
+        if (!std::ranges::all_of(reads,
+                [&](const RegisterId reg) { return now->registers.contains(reg); })) {
+            return "own_value";
+        }
+        Bits wanted;
+        if (const auto* read = operation_get_if<ReadSignal>(&operation)) {
+            add_used(wanted, read->signal.id(), read->destination);
+        } else if (const auto* array = operation_get_if<ContainerRead>(&operation)) {
+            const auto object = arrays.find(array->source);
+            if (object == arrays.end()
+                || std::ranges::find(arrays_written, object->second)
+                    != arrays_written.end()
+                || !add_array(wanted, object->second)) {
+                return "array";
+            }
+        }
+        const auto own = common(wanted, written);
+        if (!outside(own, now->bits).empty()) {
+            return "own_value";
+        }
+        if (!outside(outside(wanted, own), event_list).empty()) {
+            return "event_list";
+        }
+        if (write) {
+            now->registers.insert(*write);
+        }
+        assigned.clear();
+        add_writes(operation);
+        now->bits.insert(now->bits.end(), assigned.begin(), assigned.end());
+        if (const auto* jump = operation_get_if<Jump>(&operation)) {
+            go(pc, jump->target);
+            now.reset();
+        } else if (const auto* branch = operation_get_if<Branch>(&operation)) {
+            go(pc, branch->when_true);
+            go(pc, branch->when_false);
+            now.reset();
+        }
+        if (backward) {
+            return "loop";
+        }
+    }
+    return nullptr;
+}
+
 void Interpreter::Impl::StaticKernel::build_partitions(
     const std::vector<std::vector<std::uint32_t>>& successors)
 {
@@ -4625,15 +4964,36 @@ void Interpreter::Impl::StaticKernel::build_partitions(
         return false;
     };
     // Group compiled combinational members by key.
+    std::vector<const char*> refused(members_.size(), "not_combinational");
+    {
+        const auto event_lists = member_event_lists();
+        support::parallel_for(members_.size(),
+            [&](const std::size_t, const std::size_t index) {
+                const auto& member = members_[index];
+                if (member.kind == StaticKernelMemberKind::combinational
+                    && !member.vhdl && member.compiled
+                    && member.partition_key != no_slot && on_cycle[index] == 0U
+                    && !member.wakes_itself && !loops(member)) {
+                    refused[index] = extra_run_shows(member, event_lists[index]);
+                }
+            }, 16U);
+    }
     std::map<std::uint32_t, std::vector<std::uint32_t>> groups;
     for (std::uint32_t index = 0U; index < members_.size(); ++index) {
-        const auto& member = members_[index];
-        if (member.kind == StaticKernelMemberKind::combinational && !member.vhdl
-            && member.compiled && member.partition_key != no_slot
-            && on_cycle[index] == 0U && !member.wakes_itself
-            && !loops(member)) {
-            groups[member.partition_key].push_back(index);
+        if (refused[index] == nullptr) {
+            groups[members_[index].partition_key].push_back(index);
         }
+    }
+    if (profile_) {
+        std::map<std::string_view, std::size_t> reasons;
+        for (const auto* reason : refused) {
+            ++reasons[reason == nullptr ? "grouped" : reason];
+        }
+        std::cerr << "fsim-kernel: partition candidates";
+        for (const auto& [reason, count] : reasons) {
+            std::cerr << ' ' << reason << '=' << count;
+        }
+        std::cerr << '\n';
     }
     // Split each group into its weakly connected components: a change then
     // runs only the cone it reaches. FSIM_STATIC_KERNEL_WHOLE_PARTITIONS

@@ -1799,6 +1799,7 @@ tests/artifact/coverage_report_projection_test.cpp
 tests/artifact/coverage_report_render_test.cpp
 tests/artifact/design_artifact_test.cpp
 tests/artifact/object_artifact_test.cpp
+tests/cmake/CheckCoverageRunCounts.cmake
 tests/cmake/CheckCurrentResourceDomainSelfTest.cmake
 tests/cmake/CheckGateMigrationNegativeProbes.cmake
 tests/cmake/CheckNativePathIoSelfTest.cmake
@@ -3355,6 +3356,7 @@ tests/fixtures/compliance/sv_block_labels_and_class_parameters.sv
 tests/fixtures/compliance/sv_block_typedef_patterns.sv
 tests/fixtures/compliance/sv_block_wildcard_import_event_shadow_batch58.sv
 tests/fixtures/compliance/sv_block_wildcard_import_scope_batch58.sv
+tests/fixtures/compliance/sv_blocks_run_on_own_events_only.sv
 tests/fixtures/compliance/sv_bounded_queue_function_conversion.sv
 tests/fixtures/compliance/sv_buffer_gates_z_input.sv
 tests/fixtures/compliance/sv_builtin_method_signed.sv
