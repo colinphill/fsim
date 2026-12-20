@@ -261,9 +261,9 @@ void test_random(
         reference.values[5].bval == 0
         && reference.values[5].aval >= 3
         && reference.values[5].aval <= 9);
-    assert(
-        reference.values[6].bval
-        == std::numeric_limits<std::uint32_t>::max());
+    // The limit is an int unsigned, so its unknown bits are 0, and the
+    // result is never unknown (IEEE 1800-2023 6.12.1, 18.13.2).
+    assert(reference.values[6].aval == 0 && reference.values[6].bval == 0);
     assert(reference.values[7] != reference.values[8]);
     assert(reference.values[9].aval == 1 && reference.values[9].bval == 0);
     assert(reference.values[10].aval <= 7 && reference.values[10].bval == 0);
