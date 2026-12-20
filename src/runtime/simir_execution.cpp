@@ -87,6 +87,11 @@ Interpreter::Impl::Impl(
 Interpreter::Impl::~Impl()
 {
     scheduler.remove_discard_hook(scheduler_discard_hook);
+    // An executor may read any part of this object when it goes (the static
+    // kernel's report reads the subprograms): before the members do.
+    for (auto& process : processes) {
+        process.executor.reset();
+    }
 }
 
 void Interpreter::Impl::run_stochastic_queue(VhdlApiStorage& storage,
