@@ -16882,6 +16882,10 @@ Lowerer::hir_sv_runtime_container_read_profile(
         if (reference.builtin == support::SystemVerilogBuiltinType::time) {
             return true;
         }
+        // An event's handle is always known; a missing element is null (6.17).
+        if (reference.builtin == support::SystemVerilogBuiltinType::event) {
+            return false;
+        }
         if (reference.target.target.valid()) {
             const auto type_id = reference.target.target;
             if (!visiting.insert(type_id.value()).second) {

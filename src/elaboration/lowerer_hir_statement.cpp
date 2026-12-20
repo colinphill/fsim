@@ -18729,10 +18729,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (first >= last) {
                     continue;
                 }
-                const auto bits = allocate_register(last - first, part.domain);
-                process_.operations.emplace_back(Extract {
-                    bits, *lowered, static_cast<std::uint32_t>(first - low),
-                    static_cast<std::uint32_t>(last - first) });
+                const auto bits = extract_member_value(*lowered,
+                    static_cast<std::uint32_t>(first - low),
+                    static_cast<std::uint32_t>(last - first), part.domain);
                 const auto offset = (part.signal_selection
                         ? part.signal_selection->offset
                         : std::size_t { })
@@ -22170,17 +22169,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 || *width > operand.width - *member_offset) {
                 return std::nullopt;
             }
-            const auto member_value = allocate_register(
-                *width,
+            const auto member_value = extract_member_value(operand.value,
+                static_cast<std::uint32_t>(*member_offset),
+                static_cast<std::uint32_t>(*width),
                 hir_systemverilog_type_four_state(*member)
                     ? frontend::ValueDomain::Logic4
                     : frontend::ValueDomain::Bit2);
-            process_.operations.emplace_back(Extract {
-                member_value,
-                operand.value,
-                static_cast<std::uint32_t>(*member_offset),
-                static_cast<std::uint32_t>(*width),
-            });
             return PatternOperand {
                 member_value,
                 *width,
@@ -22661,7 +22655,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         return LoweredChoice { make_false(), { } };
                     }
                     const auto actual_tag = allocate_register(
-                        tag_width, frontend::ValueDomain::Bit2);
+                        tag_width, register_domain(operand.value));
                     process_.operations.emplace_back(Extract {
                         actual_tag,
                         operand.value,

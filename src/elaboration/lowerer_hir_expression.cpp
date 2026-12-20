@@ -16899,16 +16899,17 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_read(
             1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(Binary {
             BinaryOperator::case_equal, selected, *handle, constant });
-        auto value = allocate_register(member.width, member.domain);
+        RegisterId value { };
         if (member.select_offset) {
             const auto whole = allocate_register(
-                design_.signal_info_[signal].width, member.domain);
+                design_.signal_info_[signal].width,
+                design_.signal_info_[signal].source_domain);
             process_.operations.emplace_back(ReadSignal {
                 whole, SignalRef::direct(signal), SignalReadKind::current });
-            process_.operations.emplace_back(Extract { value, whole,
-                *member.select_offset,
-                static_cast<std::uint32_t>(member.width) });
+            value = extract_member_value(whole, *member.select_offset,
+                static_cast<std::uint32_t>(member.width), member.domain);
         } else {
+            value = allocate_register(member.width, member.domain);
             process_.operations.emplace_back(ReadSignal {
                 value, SignalRef::direct(signal), SignalReadKind::current });
         }
@@ -21949,11 +21950,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             if (kind == SignalReadKind::past) {
                 emit_sampled_property_presence_check(
                     *sampled_property, destination);
-                const auto value = allocate_register(
-                    value_width, sampled_property->property.domain);
-                process_.operations.emplace_back(Extract { value,
-                    destination, 0U,
-                    static_cast<std::uint32_t>(value_width) });
+                const auto value = extract_member_value(destination, 0U,
+                    static_cast<std::uint32_t>(value_width),
+                    sampled_property->property.domain);
                 return expected_width != 0U && expected_width != value_width
                     ? resize_register(value, expected_width,
                           sampled_property->property.signed_value)
@@ -22810,12 +22809,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             element.indices.size() > 1U,
             element.type->string_indices,
         });
-        const auto destination = allocate_register(
-            member->width, element.domain);
-        process_.operations.emplace_back(runtime::simir::Extract {
-            destination, whole,
+        const auto destination = extract_member_value(whole,
             static_cast<std::uint32_t>(member->offset),
-            static_cast<std::uint32_t>(member->width) });
+            static_cast<std::uint32_t>(member->width), member->domain);
         result = expected_width != 0U && expected_width != member->width
             ? std::optional { resize_register(
                   destination, expected_width, member->signed_value) }
@@ -22888,14 +22884,8 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 SignalRef::direct(extract->signal),
                 runtime::simir::SignalReadKind::current,
             });
-            const auto destination = allocate_register(
-                extract->width, element->domain);
-            process_.operations.emplace_back(runtime::simir::Extract {
-                destination,
-                source_register,
-                extract->offset,
-                extract->width,
-            });
+            const auto destination = extract_member_value(source_register,
+                extract->offset, extract->width, element->domain);
             record_implicit_signal_dependency(
                 extract->signal, extract->offset, extract->width);
             result = expected_width != 0U
@@ -29163,7 +29153,7 @@ report(
             }
             const auto& tagged = *sv_member->tagged;
             const auto tag = allocate_register(
-                tagged.tag_width, frontend::ValueDomain::Bit2);
+                tagged.tag_width, register_domain(whole));
             process_.operations.emplace_back(Extract {
                 tag,
                 whole,
@@ -41368,14 +41358,10 @@ void Lowerer::refresh_hir_packed_update_target(HirPackedUpdateTarget& target)
         });
         target.captured = captured;
     } else if (target.constant_selection) {
-        const auto captured = allocate_register(target.width, target.domain);
-        process_.operations.emplace_back(Extract {
-            captured,
-            whole,
+        target.captured = extract_member_value(whole,
             static_cast<std::uint32_t>(target.constant_selection->offset),
             static_cast<std::uint32_t>(target.constant_selection->width),
-        });
-        target.captured = captured;
+            target.domain);
     } else {
         target.captured = whole;
     }
@@ -41567,13 +41553,9 @@ Lowerer::capture_hir_packed_update_target(
             dynamic_selection = runtime::simir::DynamicIndex {
                 *element_offset, object_left, 0, 0U, true };
         } else if (member) {
-            captured = allocate_register(member->width, member->domain);
-            process_.operations.emplace_back(Extract {
-                captured,
-                whole,
+            captured = extract_member_value(whole,
                 static_cast<std::uint32_t>(member->offset),
-                static_cast<std::uint32_t>(member->width),
-            });
+                static_cast<std::uint32_t>(member->width), member->domain);
             selection = HirConstantSelection {
                 member->offset, member->width };
         }
@@ -41704,14 +41686,13 @@ Lowerer::capture_hir_packed_update_target(
         process_.operations.emplace_back(ReadSignal {
             whole, *binding->signal });
     }
-    const auto captured = allocate_register(*width, domain);
+    const auto captured = constant_selection
+        ? extract_member_value(whole,
+              static_cast<std::uint32_t>(constant_selection->offset),
+              static_cast<std::uint32_t>(*width), domain)
+        : allocate_register(*width, domain);
     if (constant_selection) {
-        process_.operations.emplace_back(Extract {
-            captured,
-            whole,
-            static_cast<std::uint32_t>(constant_selection->offset),
-            static_cast<std::uint32_t>(*width),
-        });
+        // The selected bits are captured.
     } else if (index && dynamic_selection && *width > 1U) {
         // A multidimensional packed array element: dynamic_selection's
         // index register already holds the element's bit offset.
@@ -44650,11 +44631,10 @@ std::optional<StringRegisterId> Lowerer::lower_hir_text_value(
         ? *value
         : resize_register(*value, byte_count * 8U, false);
     for (std::size_t index = 0U; index < byte_count; ++index) {
-        const auto character = allocate_register(
-            8U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(Extract { character, padded,
-            static_cast<std::uint32_t>((byte_count - index - 1U) * 8U),
-            8U });
+        // A character is a two-state byte (6.16): x and z bits are 0.
+        const auto character = extract_member_value(padded,
+            static_cast<std::uint32_t>((byte_count - index - 1U) * 8U), 8U,
+            frontend::ValueDomain::Bit2);
         const auto nonzero = allocate_register(
             1U, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(Binary {
@@ -45141,9 +45121,8 @@ void Lowerer::emit_sampled_property_presence_check(
 {
     const auto& property = sampled.property;
     const auto value_width = static_cast<std::uint32_t>(property.width);
-    const auto present = allocate_register(1U, frontend::ValueDomain::Bit2);
-    process_.operations.emplace_back(
-        Extract { present, sample, value_width, 1U });
+    const auto present = extract_member_value(
+        sample, value_width, 1U, frontend::ValueDomain::Bit2);
     const auto branch
         = static_cast<InstructionIndex>(process_.operations.size());
     process_.operations.emplace_back(
@@ -45164,16 +45143,15 @@ RegisterId Lowerer::lower_hir_sampled_class_property_read(
 {
     const auto& property = sampled.property;
     const auto value_width = static_cast<std::uint32_t>(property.width);
-    const auto domain = property.domain == frontend::ValueDomain::Bit2
+    const auto domain = is_two_state_domain(property.domain)
         ? frontend::ValueDomain::Bit2
         : frontend::ValueDomain::Logic4;
     const auto sampled_word = allocate_register(value_width + 1U, domain);
     process_.operations.emplace_back(
         ReadSignal { sampled_word, SignalRef::direct(*sampled.signal), SignalReadKind::sampled });
     emit_sampled_property_presence_check(sampled, sampled_word);
-    const auto value = allocate_register(property.width, property.domain);
-    process_.operations.emplace_back(
-        Extract { value, sampled_word, 0U, value_width });
+    const auto value = extract_member_value(
+        sampled_word, 0U, value_width, property.domain);
     return expected_width != 0U && expected_width != property.width
         ? resize_register(value, expected_width, property.signed_value)
         : value;

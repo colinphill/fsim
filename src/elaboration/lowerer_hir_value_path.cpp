@@ -770,11 +770,10 @@ std::optional<RegisterId> Lowerer::lower_hir_call_result_selection(
         if (!whole || register_width(*whole) != selection.packed_width) {
             return std::nullopt;
         }
-        result = allocate_register(
-            selection.packed->width, selection.packed->domain);
-        process_.operations.emplace_back(Extract { *result, *whole,
+        result = extract_member_value(*whole,
             static_cast<std::uint32_t>(selection.packed->offset),
-            static_cast<std::uint32_t>(selection.packed->width) });
+            static_cast<std::uint32_t>(selection.packed->width),
+            selection.packed->domain);
         signed_value = selection.packed->signed_value;
     } else {
         const auto value = lower_hir_static_container_value(selection.call);

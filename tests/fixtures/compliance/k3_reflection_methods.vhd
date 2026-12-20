@@ -77,7 +77,7 @@ begin
     ev := vm.to_enumeration;
     assert ev.pos = 1 report "enumeration pos" severity failure;
     assert ev.image = "green" report "enumeration image" severity failure;
-    esm := ev.get_enumeration_subtype_mirror;
+    esm := ev.get_subtype_mirror;
     assert esm.simple_name = "colour_t" report "enumeration subtype" severity failure;
     report "PASS";
     wait;

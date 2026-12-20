@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <typeinfo>
 #include <functional>
 #include <cstdlib>
 #include <iostream>
@@ -521,6 +522,30 @@ void Lowerer::verify_two_state_writes() const
             }
         }, operation);
     }
+    // The operation checked, and what last wrote the value it reads.
+    std::size_t position { };
+    const auto mismatch = [&](const char* const what, const RegisterId source) {
+        std::string writers;
+        for (std::size_t index { }; index < process_.operations.size(); ++index) {
+            runtime::simir::visit_operation([&](const auto& op) {
+                if constexpr (requires { op.destination; }) {
+                    if constexpr (std::is_same_v<
+                                      std::decay_t<decltype(op.destination)>,
+                                      RegisterId>) {
+                        if (op.destination == source) {
+                            writers += ' ' + std::to_string(index) + ':'
+                                + typeid(op).name();
+                        }
+                    }
+                }
+            }, process_.operations[index]);
+        }
+        std::fprintf(stderr,
+            "%s: process '%s' operation %zu reads register %u, written by%s\n",
+            what, process_.name.c_str(), position,
+            static_cast<unsigned>(source), writers.c_str());
+        semantic::lookup_mismatch(what);
+    };
     const auto check = [&](const runtime::simir::ContainerType* type,
                            const std::span<const std::uint32_t> members,
                            const RegisterId source) {
@@ -533,8 +558,9 @@ void Lowerer::verify_two_state_writes() const
         }
         if (type->element_kind == runtime::simir::ContainerElementKind::Packed
             && type->two_state && four_state(source) && unknown[source] != 0U) {
-            semantic::lookup_mismatch(
-                "a four-state value stored in a two-state container element");
+            mismatch(
+                "a four-state value stored in a two-state container element",
+                source);
         }
     };
     const auto& types = process_.container_register_types;
@@ -545,18 +571,23 @@ void Lowerer::verify_two_state_writes() const
                 if (op.source < unknown.size() && op.destination < register_domains_.size()
                     && !four_state(op.destination) && four_state(op.source)
                     && unknown[op.source] != 0U) {
-                    semantic::lookup_mismatch(
-                        "a four-state value copied to a two-state register");
+                    mismatch(
+                        "a four-state value copied to a two-state register",
+                        op.source);
                 }
             } else if constexpr (std::is_same_v<T, Binary>) {
-                // A comparison of x gives x as well, except case equality.
+                // A comparison of x gives x as well, except case equality
+                // and the matching of casez and casex items, whose results
+                // are always known.
                 if (op.destination < register_domains_.size() && !four_state(op.destination)
                     && op.operation != BinaryOperator::case_equal
+                    && op.operation != BinaryOperator::casez_equal
+                    && op.operation != BinaryOperator::casex_equal
                     && ((op.lhs < unknown.size() && four_state(op.lhs) && unknown[op.lhs] != 0U)
                         || (op.rhs < unknown.size() && four_state(op.rhs)
                             && unknown[op.rhs] != 0U))) {
-                    semantic::lookup_mismatch(
-                        "a four-state operation with a two-state result");
+                    mismatch("a four-state operation with a two-state result",
+                        op.lhs);
                 }
             } else if constexpr (std::is_same_v<T, ContainerWrite>) {
                 check(&types[op.target], { }, op.source);
@@ -571,6 +602,7 @@ void Lowerer::verify_two_state_writes() const
                 }
             }
         }, operation);
+        ++position;
     }
 }
 
@@ -579,8 +611,9 @@ RegisterId Lowerer::extract_member_value(const RegisterId whole,
     const frontend::ValueDomain domain)
 {
     const auto whole_domain = register_domain(whole);
-    const bool to_two_state = is_two_state_domain(domain)
-        && !is_two_state_domain(whole_domain);
+    // The two-state types of VHDL have no unknown value to convert.
+    const bool to_two_state = language_ != frontend::Language::Vhdl2008
+        && is_two_state_domain(domain) && !is_two_state_domain(whole_domain);
     const auto extracted
         = allocate_register(width, to_two_state ? whole_domain : domain);
     process_.operations.emplace_back(Extract {

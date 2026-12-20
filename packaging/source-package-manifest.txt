@@ -2002,6 +2002,7 @@ tests/fixtures/compliance/analysis_errors/bf_case_loop_parameter_nonstatic_range
 tests/fixtures/compliance/analysis_errors/bf_others_assignment_unconstrained_formal.vhd
 tests/fixtures/compliance/analysis_errors/bf_vhdl_conversion_slice_prefix.vhd
 tests/fixtures/compliance/analysis_errors/bf_vhdl_element_index_subtype.vhd
+tests/fixtures/compliance/analysis_errors/bf_vhdl_mirror_unknown_method.vhd
 tests/fixtures/compliance/analysis_errors/bf_vhdl_standard_element_index_range.vhd
 tests/fixtures/compliance/analysis_errors/call_arity.vhd
 tests/fixtures/compliance/analysis_errors/case_variable_choice.vhd
@@ -2933,8 +2934,6 @@ tests/fixtures/compliance/elaboration_errors/bf_vhdl_alias_name_formal_attribute
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_alias_name_formal_index.vhd
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_guarded_signal_unresolved.vhd
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_matrix_actual_shape.vhd
-tests/fixtures/compliance/elaboration_errors/bf_vhdl_nested_out_formal_dynamic_enumeration_range.vhd
-tests/fixtures/compliance/elaboration_errors/bf_vhdl_nested_out_formal_runtime_attribute_range.vhd
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_pure_function_alias.vhd
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_pure_function_impure_call.vhd
 tests/fixtures/compliance/elaboration_errors/bf_vhdl_pure_function_initial.vhd
@@ -3604,6 +3603,7 @@ tests/fixtures/compliance/sv_sync_method_receivers.sv
 tests/fixtures/compliance/sv_task_copyout_signedness_batch56.sv
 tests/fixtures/compliance/sv_time_without_timescale.sv
 tests/fixtures/compliance/sv_two_state_container_writes.sv
+tests/fixtures/compliance/sv_two_state_member_reads.sv
 tests/fixtures/compliance/sv_two_state_results.sv
 tests/fixtures/compliance/sv_type_and_class_forms.sv
 tests/fixtures/compliance/sv_type_owner_context_specializations_batch57.sv

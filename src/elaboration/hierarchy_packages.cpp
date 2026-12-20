@@ -11809,9 +11809,24 @@ provided_type_of_stored_identity(
             const auto types = name_resolver.resolve_systemverilog_named_type(
                 reference.spelling, use_scope, false,
                 reference.source_order);
-            const auto classes = name_resolver.resolve_systemverilog_class(
+            auto classes = name_resolver.resolve_systemverilog_class(
                 reference.spelling, use_scope, false,
                 reference.source_order);
+            // A typedef completes the forward class declaration of its name
+            // in the same scope (6.18); one of another scope stays ambiguous.
+            const auto completed = types.candidates.size() == 1U
+                ? compiled.find_declaration(types.candidates.front())
+                : std::nullopt;
+            if (completed && completed->systemverilog != nullptr) {
+                std::erase_if(classes.candidates,
+                    [&](const semantic::sv::ClassDeclaration* candidate) {
+                        return candidate->forward_declaration
+                            && compiled.semantics.scopes()
+                                       .at(candidate->scope.value())
+                                       .parent
+                                == completed->systemverilog->scope;
+                    });
+            }
             const auto type_ambiguous
                 = types.status == semantic::CompiledResolutionStatus::ambiguous
                 || classes.status
@@ -14261,6 +14276,13 @@ provided_type_of_stored_identity(
                     ? std::optional { members->declaration }
                     : members->components.front().name.selected;
             }
+            // The text of an element's member (`a[i].m`) does not begin with
+            // the object's name: the first component's written name does.
+            const bool element = written.hierarchical
+                && std::ranges::any_of(written.hierarchical->components,
+                    [](const auto& component) {
+                        return !component.indices.empty();
+                    });
             if (semantic::lookup_verify_enabled()) {
                 const auto target_name = std::string_view { written.text };
                 const auto member_separator = target_name.find('.');
@@ -14269,13 +14291,17 @@ provided_type_of_stored_identity(
                           return candidate.systemverilog != nullptr
                               && candidate.systemverilog->type.has_value();
                       };
-                const auto old = member_separator == std::string_view::npos
+                const auto old = !element
+                        && member_separator == std::string_view::npos
                     ? std::nullopt
                     : semantic::CompiledDesignResolver {
                           compiled, unit.id, unit_specialized }
                           .resolve_systemverilog(
-                              semantic::sv::root_path(written,
-                                  target_name.substr(0U, member_separator)),
+                              element
+                                  ? semantic::sv::name_path(written
+                                        .hierarchical->components.front().name)
+                                  : semantic::sv::root_path(written,
+                                        target_name.substr(0U, member_separator)),
                               written.scope, typed_object, false)
                           .unique();
                 if (old != selected) {

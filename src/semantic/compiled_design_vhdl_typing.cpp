@@ -2432,6 +2432,20 @@ private:
                             }
                             if (result.list.empty()) {
                                 result.unmodeled = true;
+                                // A mirror has the methods of its protected
+                                // type of STD.REFLECTION and no others.
+                                if (type.kind == Type::Kind::served
+                                    && operations_.served_methods(
+                                                      type.served, parts[index])
+                                           .empty()) {
+                                    report_once(e.id.value(), "FSIM-VHDL-NAME-009",
+                                        "selected name '" + shown(e) + "': suffix "
+                                            + std::to_string(index + 1U)
+                                            + " is not the name of a method of the "
+                                              "mirror its prefix denotes "
+                                              "(IEEE 1076-2019 8.3, 16.12)",
+                                        e.source);
+                                }
                             }
                             return result;
                         }

@@ -3424,13 +3424,9 @@ std::optional<RegisterId> Lowerer::lower_hir_class_property_member(
     if (!whole || register_width(*whole) != member.profile.width) {
         return std::nullopt;
     }
-    const auto result = allocate_register(
-        member.member.width, member.member.domain);
-    process_.operations.emplace_back(Extract {
-        result, *whole,
+    return extract_member_value(*whole,
         static_cast<std::uint32_t>(member.member.offset),
-        static_cast<std::uint32_t>(member.member.width) });
-    return result;
+        static_cast<std::uint32_t>(member.member.width), member.member.domain);
 }
 
 bool Lowerer::lower_hir_class_property_member_write(
@@ -28128,8 +28124,7 @@ std::optional<RegisterId> Lowerer::emit_hir_dpi_call(
                     value = resize_register(
                         *value, actual.width, actual.signed_value);
                 }
-                process_.operations.emplace_back(CopyRegister {
-                    storage, *value });
+                emit_register_conversion(storage, *value);
             } else {
                 process_.operations.emplace_back(LoadConstant {
                     storage,
