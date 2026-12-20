@@ -5,6 +5,7 @@
 
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace fsim::elaboration {
 namespace {
@@ -82,6 +83,8 @@ namespace {
             const semantic::SpecializedHirUnit& specialization)
             : specialization_ { specialization }
         {
+            const auto unit = specialization.design().find_unit(specialization.unit());
+            purity_rules_ = !unit || unit->vhdl == nullptr || unit->vhdl->standard != "1987";
         }
 
         std::vector<Failure> validate(
@@ -109,7 +112,7 @@ namespace {
             const auto& source = *declaration->vhdl;
             if (source.callable && source.callable->defined) {
                 validate_defaults(source);
-                if (source.callable->function
+                if (purity_rules_ && source.callable->function
                     && source.callable->pure) {
                     validate_purity(source);
                 }
@@ -179,7 +182,7 @@ namespace {
             bool reads_signal { };
             std::string signal_name;
             // A variable declared outside the function: one of a region that
-            // contains it, or a shared one. No file either (4.3).
+            // contains it, or a shared one. No file at all (4.3).
             std::optional<std::string> outside;
             const auto declared_outside = [&](const semantic::vhdl::Declaration& object) {
                 if (formals.contains(object.id.value()) || object.callable) {
@@ -197,6 +200,9 @@ namespace {
                 return false;
             };
             bool calls_procedure { };
+            // A procedure declared in the function and called by it: the
+            // function is its parent, its signals are VHLEGAL-006's.
+            bool in_procedure { };
             std::unordered_set<std::uint32_t> statements;
             std::unordered_set<std::uint32_t> expressions;
             const auto inspect_expression = [&](
@@ -216,7 +222,13 @@ namespace {
                 const auto declaration = selected
                     ? specialization_.find_declaration(*selected)
                     : std::nullopt;
+                // An object alias is a reference to what it denotes (6.6.2).
                 if (declaration && declaration->vhdl != nullptr
+                    && declaration->vhdl->form == semantic::vhdl::DeclarationForm::alias
+                    && declaration->vhdl->initializer) {
+                    self(self, *declaration->vhdl->initializer);
+                }
+                if (!in_procedure && declaration && declaration->vhdl != nullptr
                     && !formals.contains(declaration->vhdl->id.value())
                     && (declaration->vhdl->form
                             == semantic::vhdl::DeclarationForm::signal
@@ -245,9 +257,12 @@ namespace {
                 const bool impure_method = method && method->vhdl != nullptr
                     && method->vhdl->callable && !method->vhdl->callable->pure;
                 if (declaration && declaration->vhdl != nullptr && !outside && !impure_method
-                    && (file || is_variable(*declaration->vhdl))
-                    && declared_outside(*declaration->vhdl)) {
-                    outside = (file ? "file '" : "variable '") + declaration->vhdl->name + "'";
+                    && (file || is_variable(*declaration->vhdl))) {
+                    const bool outer = declared_outside(*declaration->vhdl);
+                    if (file || outer) {
+                        outside = (file ? "file '" : "variable '") + declaration->vhdl->name
+                            + (outer ? "' declared outside it" : "'");
+                    }
                 }
                 for (std::size_t index { }; index < expression->vhdl->operands.size(); ++index) {
                     if (!names_bounds(*expression->vhdl, index)) {
@@ -262,6 +277,18 @@ namespace {
                     }
                 }
             };
+            // The initial values of a subprogram's own declarations.
+            const auto inspect_declarations = [&](const semantic::vhdl::Declaration& subprogram) {
+                for (const auto child : subprogram.children) {
+                    const auto local = specialization_.find_declaration(child);
+                    if (local && local->vhdl != nullptr && !local->vhdl->callable
+                        && local->vhdl->form != semantic::vhdl::DeclarationForm::alias
+                        && local->vhdl->initializer) {
+                        inspect_expression(inspect_expression, *local->vhdl->initializer);
+                    }
+                }
+            };
+            std::unordered_set<std::uint32_t> procedures;
             const auto inspect_statement = [&](
                                                const auto& self,
                                                const semantic::StatementId statement_id) -> void {
@@ -286,6 +313,17 @@ namespace {
                         && procedure_reads_outside_signal(
                             *procedure->vhdl)) {
                         calls_procedure = true;
+                    }
+                    if (procedure && procedure->vhdl != nullptr
+                        && procedure->vhdl->callable && function.nested_scope
+                        && procedure->vhdl->scope == *function.nested_scope
+                        && procedures.insert(procedure->vhdl->id.value()).second) {
+                        const bool enclosing = std::exchange(in_procedure, true);
+                        inspect_declarations(*procedure->vhdl);
+                        for (const auto nested : procedure->vhdl->statements) {
+                            self(self, nested);
+                        }
+                        in_procedure = enclosing;
                     }
                 }
                 const auto inspect_optional = [&](const auto expression) {
@@ -322,6 +360,7 @@ namespace {
                     }
                 }
             };
+            inspect_declarations(function);
             for (const auto statement : function.statements) {
                 inspect_statement(inspect_statement, statement);
             }
@@ -337,7 +376,7 @@ namespace {
                 failures_.push_back({
                     "FSIM-ELAB-VHLEGAL-010",
                     "pure VHDL function '" + function.name + "' references "
-                        + *outside + " declared outside it",
+                        + *outside,
                     function.source,
                 });
             }
@@ -453,6 +492,8 @@ namespace {
         }
 
         const semantic::SpecializedHirUnit& specialization_;
+        // VHDL-1987 has no pure functions; 1076-1993 introduced them.
+        bool purity_rules_ { true };
         std::unordered_set<std::uint32_t> visited_declarations_;
         std::unordered_map<std::uint32_t, bool> procedure_reads_;
         std::vector<Failure> failures_;
