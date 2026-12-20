@@ -34003,6 +34003,18 @@ report(
     if (!result) {
         return std::nullopt;
     }
+    // The quotient of two values of a physical type is a universal integer
+    // (IEEE 1076-2008 9.2.7) computed in their 64 bits; where the context
+    // needs an INTEGER its value belongs to that type (9.3.6).
+    if (expression->vhdl != nullptr && source.vhdl(VhdlOperator::divide)
+        && !vhdl_wide_integer_ && expected_width == 32U
+        && register_width(*result) == 64U
+        && register_domain(*result) == frontend::ValueDomain::Integer) {
+        process_.operations.emplace_back(IntegerCheck { *result,
+            std::numeric_limits<std::int32_t>::min(),
+            std::numeric_limits<std::int32_t>::max() });
+        result = resize_register(*result, 32U, true);
+    }
     if (vhdl_aggregate_length_matches) {
         const bool unequal = source.vhdl(VhdlOperator::ne);
         auto matches = *vhdl_aggregate_length_matches;
