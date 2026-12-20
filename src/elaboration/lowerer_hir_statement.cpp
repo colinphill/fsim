@@ -24022,14 +24022,17 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                       const std::optional<std::size_t> width,
                                       const std::optional<
                                           frontend::ValueDomain> domain) {
-                if (!width || *width == 0U || *width > parameter_width
-                    || !domain) {
+                if (!width || *width == 0U || !domain
+                    || (*width > parameter_width
+                        && *domain != frontend::ValueDomain::Integer)) {
                     return false;
                 }
                 // VHDL integer-domain values are signed integers (LRM
                 // 5.2.3) whatever signedness an operator tree reports.
+                // The quotient of two physical values is an integer held in
+                // 64 bits (9.2.7).
                 if (*domain == frontend::ValueDomain::Integer) {
-                    return *width == parameter_width;
+                    return *width == parameter_width || *width == 64U;
                 }
                 return (*domain == frontend::ValueDomain::Bit2
                            || *domain == frontend::ValueDomain::Boolean)
@@ -24056,13 +24059,26 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                          const std::size_t width,
                                          const frontend::ValueDomain domain)
                 -> std::optional<RegisterId> {
-                const auto value = lower_hir_expression(id, width);
-                if (!value || register_width(*value) != width
-                    || register_domain(*value) != domain) {
+                const auto value = lower_hir_expression(id,
+                    domain == frontend::ValueDomain::Integer
+                        ? parameter_width : width);
+                if (!value || register_domain(*value) != domain) {
                     return std::nullopt;
                 }
                 if (domain == frontend::ValueDomain::Integer) {
-                    return value;
+                    if (register_width(*value) == parameter_width) {
+                        return value;
+                    }
+                    if (register_width(*value) != 64U || parameter_width != 32U) {
+                        return std::nullopt;
+                    }
+                    process_.operations.emplace_back(IntegerCheck { *value,
+                        std::numeric_limits<std::int32_t>::min(),
+                        std::numeric_limits<std::int32_t>::max() });
+                    return resize_register(*value, parameter_width, true);
+                }
+                if (register_width(*value) != width) {
+                    return std::nullopt;
                 }
                 const auto widened = resize_register(
                     *value, parameter_width, false);

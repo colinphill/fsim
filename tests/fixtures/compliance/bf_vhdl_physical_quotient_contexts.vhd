@@ -16,6 +16,7 @@ begin
     variable s : span;
     variable v : integers;
     variable r : resistance := 9 kohm;
+    variable n : natural := 0;
   begin
     s := (low, high, (high - low + step) / step, step);
     assert s.count = 9 and s.step = 1 ns severity failure;
@@ -27,6 +28,13 @@ begin
     v(high / (4 ns)) := 7;
     assert v = (9, 4, 7) severity failure;
     assert 3 + (100 us / (1 fs)) / 100000 = 1000003 severity failure;
+    for i in 1 to high / step loop
+      n := n + i;
+    end loop;
+    for i in (high - low) / (2 ns) - 1 downto low / high loop
+      n := n + i;
+    end loop;
+    assert n = 51 severity failure;
     report "PASS";
     wait;
   end process;
