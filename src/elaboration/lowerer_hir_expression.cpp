@@ -30136,8 +30136,10 @@ report(
             source.operands[0], hir_process_scope_);
         const auto condition_width = hir_expression_width(
             source.operands[0], hir_process_scope_);
-        const auto vhdl_2019_logic_condition
-            = vhdl_standard_ == frontend::VhdlStandard::Vhdl2019
+        // The condition operator "??" is applied to a condition implicitly
+        // (IEEE 1076-2008 9.2.9).
+        const auto vhdl_logic_condition
+            = vhdl_standard_ >= frontend::VhdlStandard::Vhdl2008
             && condition_width == std::optional<std::size_t> { 1U }
             && condition_domain
             && (*condition_domain == frontend::ValueDomain::Bit2
@@ -30147,7 +30149,7 @@ report(
             && (!condition_domain
                 || *condition_domain
                     != frontend::ValueDomain::Boolean)
-            && !vhdl_2019_logic_condition) {
+            && !vhdl_logic_condition) {
             report(
                 "FSIM-ELAB-VHCOND-003",
                 "a VHDL conditional-expression condition must have type "
@@ -30302,7 +30304,7 @@ report(
                 lowered = converted;
             }
             return lowered;
-        } else if (vhdl_2019_logic_condition) {
+        } else if (vhdl_logic_condition) {
             const auto one = load_constant(
                 PackedLogic4(1U, Logic4::one), register_domain(*condition));
             const auto normalized = allocate_register(

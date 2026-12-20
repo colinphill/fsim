@@ -2400,7 +2400,7 @@ scheduler.
 | `FSIM-ELAB-VHVIEW-006` | error | A VHDL view-based association cannot materialize a bounded concrete packed-storage endpoint for every nested record and array leaf. |
 | `FSIM-ELAB-VHVIEW-007` | error | A VHDL assignment target overlaps an input leaf of the active instance's mode-view interface. |
 | `FSIM-ELAB-VHCOND-002` | error | VHDL conditional-expression results do not resolve to one surrounding common base type and width. |
-| `FSIM-ELAB-VHCOND-003` | error | A VHDL-2019 conditional-expression condition is not Boolean or an implicitly convertible scalar bit or standard-logic value. |
+| `FSIM-ELAB-VHCOND-003` | error | A VHDL conditional-expression condition is not Boolean or an implicitly convertible scalar bit or standard-logic value. |
 | `FSIM-ELAB-VHRESULT-001` | error | A VHDL-2019 function result subtype cannot obtain a compatible fully constrained array subtype from its immediate call context. |
 | `FSIM-ELAB-VHREFLECT-001` | error | A VHDL-2019 `reflect` attribute lacks a resolved type/object prefix or a compatible mirror result context. |
 | `FSIM-ELAB-VITAL-001` | error | A compiler-supplied VITAL constant is used without its exact concrete delay or map context. |
