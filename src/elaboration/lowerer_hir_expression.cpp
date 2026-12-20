@@ -2620,6 +2620,45 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_offset(
         : std::optional { resize_register(*offset, 32U, true) };
 }
 
+RegisterId Lowerer::lower_hir_vhdl_condition_operator(const RegisterId operand)
+{
+    const auto destination = allocate_register(
+        1U, frontend::ValueDomain::Boolean);
+    if (register_domain(operand)
+        == frontend::ValueDomain::Logic9) {
+        // STD_ULOGIC's ?? is TRUE only for '1' and 'H'
+        // (IEEE 1076-2008 16.7).
+        const auto is_one = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        const auto is_high = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, is_one, operand,
+            load_constant(
+                PackedLogic4::from_logic9_msb_string("1"),
+                frontend::ValueDomain::Logic9) });
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, is_high, operand,
+            load_constant(
+                PackedLogic4::from_logic9_msb_string("H"),
+                frontend::ValueDomain::Logic9) });
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_or, destination, is_one,
+            is_high });
+    } else {
+        const auto one = load_constant(
+            PackedLogic4(1U, Logic4::one),
+            register_domain(operand));
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal,
+            destination,
+            operand,
+            one,
+        });
+    }
+    return destination;
+}
+
 std::optional<DynamicPartIndex> Lowerer::lower_hir_vhdl_dynamic_slice(
     const semantic::ExpressionId expression_id,
     const std::size_t source_width,
@@ -30139,7 +30178,8 @@ report(
         // The condition operator "??" is applied to a condition implicitly
         // (IEEE 1076-2008 9.2.9).
         const auto vhdl_logic_condition
-            = vhdl_standard_ >= frontend::VhdlStandard::Vhdl2008
+            = expression->vhdl != nullptr
+            && vhdl_standard_ >= frontend::VhdlStandard::Vhdl2008
             && condition_width == std::optional<std::size_t> { 1U }
             && condition_domain
             && (*condition_domain == frontend::ValueDomain::Bit2
@@ -30305,20 +30345,7 @@ report(
             }
             return lowered;
         } else if (vhdl_logic_condition) {
-            const auto one = load_constant(
-                PackedLogic4(1U, Logic4::one), register_domain(*condition));
-            const auto normalized = allocate_register(
-                1U, frontend::ValueDomain::Boolean);
-            process_.operations.emplace_back(Binary {
-                register_domain(*condition)
-                        == frontend::ValueDomain::Logic9
-                    ? BinaryOperator::vhdl_match_equal
-                    : BinaryOperator::case_equal,
-                normalized,
-                *condition,
-                one,
-            });
-            condition = normalized;
+            condition = lower_hir_vhdl_condition_operator(*condition);
         }
         if (register_width(*condition) != 1U) {
             const auto inverted = allocate_register(
@@ -30741,41 +30768,7 @@ report(
                 if (register_width(*operand) != 1U) {
                     return std::nullopt;
                 }
-                const auto destination = allocate_register(
-                    1U, frontend::ValueDomain::Boolean);
-                if (register_domain(*operand)
-                    == frontend::ValueDomain::Logic9) {
-                    // STD_ULOGIC's ?? is TRUE only for '1' and 'H'
-                    // (IEEE 1076-2008 16.7).
-                    const auto is_one = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    const auto is_high = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(Binary {
-                        BinaryOperator::case_equal, is_one, *operand,
-                        load_constant(
-                            PackedLogic4::from_logic9_msb_string("1"),
-                            frontend::ValueDomain::Logic9) });
-                    process_.operations.emplace_back(Binary {
-                        BinaryOperator::case_equal, is_high, *operand,
-                        load_constant(
-                            PackedLogic4::from_logic9_msb_string("H"),
-                            frontend::ValueDomain::Logic9) });
-                    process_.operations.emplace_back(Binary {
-                        BinaryOperator::bit_or, destination, is_one,
-                        is_high });
-                } else {
-                    const auto one = load_constant(
-                        PackedLogic4(1U, Logic4::one),
-                        register_domain(*operand));
-                    process_.operations.emplace_back(Binary {
-                        BinaryOperator::case_equal,
-                        destination,
-                        *operand,
-                        one,
-                    });
-                }
-                result = destination;
+                result = lower_hir_vhdl_condition_operator(*operand);
             } else if (source.is(VhdlOperator::plus, "+")) {
                 result = *operand;
             } else if (source.vhdl(VhdlOperator::abs)

@@ -2496,6 +2496,15 @@ private:
     [[nodiscard]] std::optional<VhdlShaped> lower_hir_vhdl_shaped_slice(
         const HirVhdlShapedSlice& slice, VhdlShapedOperation operation);
     void emplace_hir_vhdl_shaped_slice(VhdlShaped operation);
+    // The condition operator "??" of a one-bit BIT, STD_ULOGIC or
+    // four-state value (IEEE 1076-2008 9.2.9, 16.7), a BOOLEAN.
+    [[nodiscard]] RegisterId lower_hir_vhdl_condition_operator(RegisterId operand);
+    // An aggregate without a length of its own (`(others => e)`) assigned
+    // to a slice takes the slice's index range (9.3.3.3): a value of that
+    // range, whose bounds `slice` holds.
+    [[nodiscard]] std::optional<ContainerRegisterId>
+    lower_hir_vhdl_shaped_slice_aggregate(const VhdlShaped& slice,
+        const HirVhdlShapedProfile& profile, semantic::ExpressionId value);
     // Assigns an aggregate of rows to `target`, an array whose element index
     // range is known only at run time (IEEE 1076-2008 9.3.3.3); none when the
     // aggregate has another form.
