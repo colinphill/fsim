@@ -7585,6 +7585,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                 static_cast<std::int64_t>(
                     expected_type->enumeration_literals.size() - 1U),
             });
+        } else if (!constrained_ordinal && !hir_vhdl_array_valued(value)) {
+            emit_hir_vhdl_element_subtype_check(
+                *lowered, *expected, value, runtime_source_location(aggregate_span));
         }
         return lowered;
     };
@@ -14503,6 +14506,28 @@ std::optional<RegisterId> Lowerer::lower_hir_expression(
             return lower_hir_expression(expression_id, expected_width,
                 scalar_context, vhdl_array_context);
         });
+    }
+    // The value of an assignment to an array or record element.
+    if (!hir_vhdl_element_values_.empty()) {
+        const auto found = std::ranges::find_if(hir_vhdl_element_values_,
+            [&](const HirVhdlElementValue& element) {
+                return !element.active && element.value == expression_id;
+            });
+        if (found != hir_vhdl_element_values_.end()) {
+            // A nested statement's values move the list's storage.
+            const auto position = found - hir_vhdl_element_values_.begin();
+            const auto subtype = found->subtype;
+            const auto location = found->location;
+            found->active = true;
+            const auto result = lower_hir_expression(expression_id,
+                expected_width, scalar_context, vhdl_array_context);
+            hir_vhdl_element_values_[static_cast<std::size_t>(position)].active = false;
+            if (result) {
+                emit_hir_vhdl_element_subtype_check(
+                    *result, *subtype, expression_id, location);
+            }
+            return result;
+        }
     }
     // An index or slice bound of an out or inout actual's name, evaluated
     // when the call associated it (IEEE 1076-2008 4.2.2.2, 14.6).
@@ -41893,6 +41918,7 @@ bool Lowerer::lower_hir_vhdl_aggregate_copy_out(
         }
         if (const auto target
             = capture_hir_packed_update_target(aggregate_id)) {
+            emit_hir_vhdl_written_value_check(aggregate_id, source);
             return write_hir_packed_update_target(*target, source);
         }
         return lower_hir_packed_copy_out(aggregate_id, source);
@@ -42310,6 +42336,12 @@ bool Lowerer::lower_hir_packed_copy_out(
         : std::nullopt;
     if (!expression) {
         return false;
+    }
+    // The value copied to an element belongs to the element's subtype (IEEE
+    // 1076-2008 4.2.2.2, 10.6.3).
+    if (const auto subtype = hir_vhdl_element_name_subtype(target)) {
+        emit_hir_vhdl_element_subtype_check(copied_source, *subtype, std::nullopt,
+            runtime_source_location(hir_source_span(expression->vhdl->source)));
     }
     if (expression->vhdl != nullptr && register_width(copied_source) == 8U) {
         if (const auto written = lower_hir_vhdl_string_element_write(

@@ -5928,6 +5928,41 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
         }
     }
+    // A scalar value given to an element belongs to the element's subtype
+    // (IEEE 1076-2008 10.5.2.1, 10.6.2.1); a whole object's own check
+    // follows its value below.
+    struct ElementValues {
+        std::vector<HirVhdlElementValue>& values;
+        std::size_t size;
+        explicit ElementValues(std::vector<HirVhdlElementValue>& list)
+            : values(list)
+            , size(list.size())
+        {
+        }
+        ElementValues(const ElementValues&) = delete;
+        ElementValues& operator=(const ElementValues&) = delete;
+        ~ElementValues() { values.resize(size); }
+    };
+    const ElementValues element_values { hir_vhdl_element_values_ };
+    if (statement->vhdl != nullptr && statement->vhdl->target) {
+        const auto& assignment = *statement->vhdl;
+        if (const auto subtype = hir_vhdl_element_name_subtype(*assignment.target)) {
+            const auto add = [&](const semantic::ExpressionId given) {
+                if (given.valid()) {
+                    hir_vhdl_element_values_.push_back({ given, subtype,
+                        runtime_source_location(span), false });
+                }
+            };
+            if (assignment.value) {
+                add(*assignment.value);
+            }
+            for (const auto& element : assignment.waveform) {
+                if (!assignment.value || element.value != *assignment.value) {
+                    add(element.value);
+                }
+            }
+        }
+    }
     // A CALL_PATH_VECTOR_PTR object holds the call path GET_CALL_PATH
     // builds (IEEE 1076-2019 16.5.6), not a handle into an access heap.
     if (is_hir_vhdl_environment_call_path_assignment(statement_id)) {

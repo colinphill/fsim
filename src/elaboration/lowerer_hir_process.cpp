@@ -7100,6 +7100,12 @@ bool Lowerer::lower_hir_output_actual_write(
     if (expression && hir_container_element_binding(target)) {
         return lower_hir_packed_copy_out(target, source);
     }
+    // The value copied to an element of the actual belongs to the element's
+    // subtype (IEEE 1076-2008 4.2.2.2).
+    if (const auto subtype = hir_vhdl_element_name_subtype(target)) {
+        emit_hir_vhdl_element_subtype_check(source, *subtype, std::nullopt,
+            runtime_source_location(hir_source_span(expression->vhdl->source)));
+    }
     // A stream of unpacked operands takes the output's bits in order; a
     // value wider than the operands supplies its leftmost bits (IEEE
     // 1800-2017 11.4.14.3, 23.3.3).

@@ -6884,6 +6884,23 @@ private:
     // `effective` when it is narrower than STD_ULOGIC; nullopt otherwise.
     [[nodiscard]] std::optional<frontend::IntegerRange> hir_vhdl_logic9_range(
         const semantic::vhdl::SubtypeIndication& effective) const;
+    // The subtype of the array or record element a VHDL name denotes; null
+    // for an aggregate, an array value and, unless `whole`, a whole object.
+    [[nodiscard]] std::shared_ptr<const semantic::vhdl::SubtypeIndication>
+    hir_vhdl_element_name_subtype(
+        semantic::ExpressionId name, bool whole = false) const;
+    // Checks `value` against the subtype of the scalar variable or element
+    // `name` denotes, which an out formal's value or an element of an
+    // aggregate target's value is written to (4.2.2.2, 10.6.2.1).
+    void emit_hir_vhdl_written_value_check(
+        semantic::ExpressionId name, RegisterId value);
+    // The check that a scalar value belongs to the subtype of the array or
+    // record element it is assigned to (IEEE 1076-2008 10.6.2.1, 10.5.2.1);
+    // none when the subtype of `written`, the value's expression, shows it.
+    void emit_hir_vhdl_element_subtype_check(RegisterId value,
+        const semantic::vhdl::SubtypeIndication& declared,
+        std::optional<semantic::ExpressionId> written,
+        const SourceLocation& location);
     // A run-time check that nine-value scalar `value` is one of the values
     // at positions `range` (5.2.2.1; failure is the subtype check failure,
     // reported at `location`).
@@ -10576,6 +10593,16 @@ private:
     // 4.2.2.2, 14.6): copy-in and copy-out lower them from these registers.
     // Keyed by ExpressionId value; entries live for one call.
     std::unordered_map<std::uint64_t, RegisterId> hir_vhdl_actual_operands_;
+    // The values the assignment being lowered gives an array or record
+    // element: lower_hir_expression checks each against the element's
+    // subtype, whichever path lowers it.
+    struct HirVhdlElementValue {
+        semantic::ExpressionId value;
+        std::shared_ptr<const semantic::vhdl::SubtypeIndication> subtype;
+        SourceLocation location;
+        bool active { };
+    };
+    std::vector<HirVhdlElementValue> hir_vhdl_element_values_;
     // Evaluates the index and slice-bound expressions of `name` (a name, an
     // indexed name or a slice name) into hir_vhdl_actual_operands_ and
     // appends their keys to `frozen`.

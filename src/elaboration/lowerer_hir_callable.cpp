@@ -26903,6 +26903,10 @@ Lowerer::lower_hir_function_call_value(
                 packed_copy_outs[index]
                     = convert_to_two_state(*packed_copy_outs[index]);
             }
+            if (packed_copy_out_targets[index]) {
+                emit_hir_vhdl_written_value_check(
+                    (*actuals)[index], *packed_copy_outs[index]);
+            }
             const auto copied = packed_copy_out_targets[index]
                 ? write_hir_packed_update_target(
                       *packed_copy_out_targets[index],
@@ -32210,6 +32214,9 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
                         : hir_source_span(statement->vhdl->source));
             }
         }
+        if (!aggregate_actual && copy_out_targets[index]) {
+            emit_hir_vhdl_written_value_check((*actuals)[index], copied_value);
+        }
         const auto copied = aggregate_actual
             ? lower_hir_vhdl_aggregate_copy_out((*actuals)[index],
                   *copy_out_values[index],
@@ -32855,6 +32862,158 @@ void Lowerer::emit_hir_vhdl_logic9_check(
         location,
         runtime::simir::RunTimeCheck::value_range,
     });
+}
+
+std::shared_ptr<const semantic::vhdl::SubtypeIndication>
+Lowerer::hir_vhdl_element_name_subtype(
+    const semantic::ExpressionId name, const bool whole) const
+{
+    const auto written = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(name)
+        : std::nullopt;
+    if (!written || written->vhdl == nullptr
+        || written->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        || (!whole && written->vhdl->kind == semantic::vhdl::ExpressionKind::name
+            && !hir_vhdl_member_selection(name))
+        || hir_vhdl_array_valued(name)) {
+        return nullptr;
+    }
+    return hir_vhdl_expression_subtype_ref(name);
+}
+
+void Lowerer::emit_hir_vhdl_written_value_check(
+    const semantic::ExpressionId name, const RegisterId value)
+{
+    if (const auto subtype = hir_vhdl_element_name_subtype(name, true)) {
+        const auto written = specialized_hir_unit_->find_expression(name);
+        emit_hir_vhdl_element_subtype_check(value, *subtype, std::nullopt,
+            runtime_source_location(hir_source_span(written->vhdl->source)));
+    }
+}
+
+void Lowerer::emit_hir_vhdl_element_subtype_check(const RegisterId value,
+    const semantic::vhdl::SubtypeIndication& declared,
+    const std::optional<semantic::ExpressionId> written,
+    const SourceLocation& location)
+{
+    using Domain = semantic::vhdl::ValueDomain;
+    const auto subtype = hir_effective_vhdl_subtype(declared);
+    const auto width = register_width(value);
+    if (!subtype || width == 0U || width > 64U) {
+        return;
+    }
+    const auto own = written ? hir_vhdl_expression_subtype_ref(*written) : nullptr;
+    const auto own_subtype = own != nullptr ? hir_effective_vhdl_subtype(*own) : std::nullopt;
+    if (subtype->domain == Domain::logic9) {
+        const auto positions = hir_vhdl_logic9_range(*subtype);
+        if (!positions || width != 1U) {
+            return;
+        }
+        if (own_subtype) {
+            if (const auto given = hir_vhdl_logic9_range(*own_subtype); given
+                && std::min(given->left, given->right)
+                    >= std::min(positions->left, positions->right)
+                && std::max(given->left, given->right)
+                    <= std::max(positions->left, positions->right)) {
+                return;
+            }
+        }
+        auto checked = value;
+        if (register_domain(value) != frontend::ValueDomain::Logic9) {
+            checked = allocate_register(1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(CopyRegister { checked, value });
+        }
+        emit_hir_vhdl_logic9_check(checked, *positions, location);
+        return;
+    }
+    if (const auto bounds = hir_vhdl_real_range(*subtype)) {
+        constexpr auto highest = std::numeric_limits<double>::max();
+        const auto given = own_subtype ? hir_vhdl_real_range(*own_subtype) : std::nullopt;
+        if (width != 64U || (bounds->first == -highest && bounds->second == highest)
+            || (given && given->first >= bounds->first && given->second <= bounds->second)) {
+            return;
+        }
+        // Infinities and NaN lie outside every REAL range.
+        const auto compare = [&](const runtime::SystemVerilogScalarBinaryOperator operation,
+                                 const double limit) {
+            const auto bound = load_constant(
+                unsigned_value(std::bit_cast<std::uint64_t>(limit), 64U),
+                frontend::ValueDomain::Bit2);
+            const auto result = allocate_register(1U, frontend::ValueDomain::Logic4);
+            process_.operations.emplace_back(SystemVerilogScalarBinary {
+                operation, result, value, bound,
+                frontend::SystemVerilogScalarKind::Real,
+                frontend::SystemVerilogScalarKind::Real,
+                frontend::SystemVerilogScalarKind::None });
+            return result;
+        };
+        const auto above = compare(
+            runtime::SystemVerilogScalarBinaryOperator::GreaterEqual, bounds->first);
+        const auto below = compare(
+            runtime::SystemVerilogScalarBinaryOperator::LessEqual, bounds->second);
+        const auto inside = allocate_register(1U, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_and, inside, above, below });
+        process_.operations.emplace_back(Assert { inside,
+            "VHDL value outside of the REAL subtype range of its element",
+            AssertionSeverity::failure, location,
+            runtime::simir::RunTimeCheck::value_range });
+        return;
+    }
+    if (subtype->domain != Domain::integer && subtype->domain != Domain::bit2
+        && subtype->domain != Domain::boolean) {
+        return;
+    }
+    // Low and high of a scalar subtype's static range; an inverted pair for
+    // a null one, which holds no value.
+    const auto static_range = [&](const semantic::vhdl::SubtypeIndication& indication)
+        -> std::optional<std::pair<std::int64_t, std::int64_t>> {
+        for (const auto& constraint : indication.constraints) {
+            if (constraint.kind != semantic::vhdl::RangeKind::integer
+                && constraint.kind != semantic::vhdl::RangeKind::discrete
+                && constraint.kind != semantic::vhdl::RangeKind::enumeration) {
+                continue;
+            }
+            if (constraint.null) {
+                return std::pair<std::int64_t, std::int64_t> { 1, 0 };
+            }
+            const auto left = hir_range_left(constraint);
+            const auto right = hir_range_right(constraint);
+            return left && right ? std::optional { std::minmax(*left, *right) }
+                                 : std::nullopt;
+        }
+        return std::nullopt;
+    };
+    const auto range = static_range(*subtype);
+    if (!range
+        || (range->first <= std::numeric_limits<std::int32_t>::min()
+            && range->second >= std::numeric_limits<std::int32_t>::max()
+            && width == 32U)) {
+        return;
+    }
+    if (range->first <= range->second) {
+        const auto given = own_subtype && own_subtype->domain == subtype->domain
+            ? static_range(*own_subtype) : std::nullopt;
+        if (given && given->first <= given->second
+            && given->first >= range->first && given->second <= range->second) {
+            return;
+        }
+        if (const auto constant = written ? hir_constant_integer(*written) : std::nullopt;
+            constant && *constant >= range->first && *constant <= range->second) {
+            return;
+        }
+    }
+    // A record of mixed kinds holds its elements as STD_ULOGIC values; the
+    // element's own value is checked.
+    auto checked = value;
+    const auto domain = vhdl_value_domain(subtype->domain);
+    if (!is_two_state_domain(register_domain(value))) {
+        checked = allocate_register(width, domain);
+        process_.operations.emplace_back(CopyRegister { checked, value });
+    }
+    process_.operations.emplace_back(IntegerCheck {
+        subtype->domain == Domain::integer ? checked : widen_enumeration_ordinal(checked),
+        range->first, range->second });
 }
 
 bool Lowerer::emit_hir_callable_scalar_range_check(
