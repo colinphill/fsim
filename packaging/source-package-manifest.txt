@@ -2513,6 +2513,7 @@ tests/fixtures/compliance/bf_vhdl_heap_field_walk.vhd
 tests/fixtures/compliance/bf_vhdl_heap_fifo.vhd
 tests/fixtures/compliance/bf_vhdl_implicit_condition_declared_operator.vhd
 tests/fixtures/compliance/bf_vhdl_justify_repeated.vhd
+tests/fixtures/compliance/bf_vhdl_last_event_time_values.vhd
 tests/fixtures/compliance/bf_vhdl_line_actual_inout_string_formal.vhd
 tests/fixtures/compliance/bf_vhdl_line_dereference_constant_after_deallocate.vhd
 tests/fixtures/compliance/bf_vhdl_line_dereference_result_bounds.vhd

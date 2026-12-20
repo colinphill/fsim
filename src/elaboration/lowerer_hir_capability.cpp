@@ -23119,11 +23119,13 @@ Lowerer::hir_vhdl_signal_attribute_profile(
     } else if (hir_attribute_is(source, Attribute::last_event)) {
         result.kind = HirVhdlSignalAttributeKind::last_event;
         result.width = 64U;
-        result.domain = frontend::ValueDomain::Bit2;
+        // Of type TIME (IEEE 1076-2008 16.2.4).
+        result.domain = frontend::ValueDomain::Integer;
     } else if (hir_attribute_is(source, Attribute::last_active)) {
         result.kind = HirVhdlSignalAttributeKind::last_active;
         result.width = 64U;
-        result.domain = frontend::ValueDomain::Bit2;
+        // Of type TIME (IEEE 1076-2008 16.2.4).
+        result.domain = frontend::ValueDomain::Integer;
     } else if (hir_attribute_is(source, Attribute::driving)) {
         result.kind = HirVhdlSignalAttributeKind::driving;
     } else if (hir_attribute_is(source, Attribute::driving_value)) {

@@ -5369,7 +5369,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     }
     case HirVhdlSignalAttributeKind::last_event: {
         const auto destination = allocate_register(
-            64U, frontend::ValueDomain::Bit2);
+            64U, frontend::ValueDomain::Integer);
         SignalLastEvent operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
@@ -5377,7 +5377,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
     }
     case HirVhdlSignalAttributeKind::last_active: {
         const auto destination = allocate_register(
-            64U, frontend::ValueDomain::Bit2);
+            64U, frontend::ValueDomain::Integer);
         SignalLastActive operation { destination, attribute->signal };
         operation.selection = runtime_selection;
         process_.operations.emplace_back(std::move(operation));
