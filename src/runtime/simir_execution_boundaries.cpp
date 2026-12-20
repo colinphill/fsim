@@ -2311,7 +2311,8 @@ void Interpreter::Impl::handle_boundary(
                 process.program().operations().debug_scope(actual_point.scope));
             return;
         }
-        clear_wait_timeout(process);
+        // A wait's deadline stays: a function its condition calls has
+        // statements too, and each wait drops the deadline of the one before.
         auto& cold = process.cold();
         // A frame or constructor point only informs the foreign observers:
         // the process stays at its last statement, as in the kernel.
