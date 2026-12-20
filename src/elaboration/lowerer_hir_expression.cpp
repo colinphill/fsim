@@ -36098,7 +36098,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_edge_predicate(
         ? std::optional { runtime::simir::SignalSelection {
               static_cast<std::uint32_t>(edge_member->offset), 1U } }
         : std::nullopt;
-    record_implicit_signal_dependency(signal);
+    record_implicit_signal_dependency(signal,
+        edge_selection ? edge_selection->offset : 0U,
+        edge_selection ? edge_selection->width : 0U);
     const auto event = allocate_register(
         1U, frontend::ValueDomain::Boolean);
     process_.operations.emplace_back(

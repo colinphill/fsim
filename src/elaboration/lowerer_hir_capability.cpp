@@ -22940,9 +22940,12 @@ Lowerer::hir_vhdl_signal_attribute_profile(
     if (const auto aliased = hir_vhdl_alias_target_expression(signal_prefix)) {
         signal_prefix = *aliased;
     }
+    // (A name 'EVENT can select in its signal's storage as the others do.)
+    const bool selected_event = hir_attribute_is(source, Attribute::event)
+        && hir_root_constant_selection(signal_prefix, process_scope).has_value();
     if (const auto prefix = specialized_hir_unit_->find_expression(
             signal_prefix);
-        hir_attribute_is(source, Attribute::event)
+        hir_attribute_is(source, Attribute::event) && !selected_event
         && prefix && prefix->vhdl != nullptr
         && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::index
         && prefix->vhdl->operands.size() == 2U
@@ -22966,10 +22969,11 @@ Lowerer::hir_vhdl_signal_attribute_profile(
                    signal_prefix);
                // Signal attributes of an indexed or sliced name apply to
                // its scalar subelements (IEEE 1076-2008 16.2.4).
-               hir_attribute_is(source, Attribute::driving,
-                   Attribute::driving_value, Attribute::last_value,
-                   Attribute::last_event, Attribute::last_active,
-                   Attribute::transaction, Attribute::delayed)
+               (selected_event
+                   || hir_attribute_is(source, Attribute::driving,
+                       Attribute::driving_value, Attribute::last_value,
+                       Attribute::last_event, Attribute::last_active,
+                       Attribute::transaction, Attribute::delayed))
                    && selected && selected->vhdl != nullptr
                    && (selected->vhdl->kind
                            == semantic::vhdl::ExpressionKind::index
