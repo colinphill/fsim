@@ -23027,7 +23027,8 @@ Lowerer::hir_vhdl_signal_attribute_profile(
                    || hir_attribute_is(source, Attribute::driving,
                        Attribute::driving_value, Attribute::last_value,
                        Attribute::last_event, Attribute::last_active,
-                       Attribute::transaction, Attribute::delayed))
+                       Attribute::transaction, Attribute::delayed,
+                       Attribute::stable, Attribute::quiet))
                    && selected && selected->vhdl != nullptr
                    && (selected->vhdl->kind
                            == semantic::vhdl::ExpressionKind::index

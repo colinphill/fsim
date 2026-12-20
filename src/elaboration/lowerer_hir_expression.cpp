@@ -4347,10 +4347,7 @@ Lowerer::hir_vhdl_implicit_state_attribute(
         || (attribute->kind != HirVhdlSignalAttributeKind::stable
             && attribute->kind != HirVhdlSignalAttributeKind::quiet)
         || attribute->implicit_prefix || attribute->delayed_prefix
-        || hir_signal_info_id(attribute->signal) >= design_.signal_info_.size()
-        || (attribute->selection
-            && attribute->selection->width
-                < design_.signal_info_[hir_signal_info_id(attribute->signal)].width)) {
+        || hir_signal_info_id(attribute->signal) >= design_.signal_info_.size()) {
         return std::nullopt;
     }
     return attribute;
@@ -4493,7 +4490,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_state_signal(
     return vhdl_implicit_signal_attribute(*hir_identity_signal(attribute.signal, "implicit signal"),
         attribute.kind == HirVhdlSignalAttributeKind::stable ? "stable"
                                                               : "quiet",
-        attribute.duration, span);
+        attribute.duration, span, attribute.selection);
 }
 
 std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
@@ -4513,9 +4510,9 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
     }
 
     const auto source_info = design_.signal_info_[source];
-    // Only S(i)'TRANSACTION keeps its element: it toggles on that
-    // element's transactions alone (IEEE 1076-2019 16.2.4).
-    const auto element = attribute == "transaction" && selection
+    // S(i)'TRANSACTION, S(i)'STABLE and S(i)'QUIET keep their element: they
+    // follow its events or transactions alone (IEEE 1076-2019 16.2.4).
+    const auto element = attribute != "delayed" && selection
         && selection->offset <= std::numeric_limits<std::uint32_t>::max()
         && selection->width != 0U
         && selection->width <= std::numeric_limits<std::uint32_t>::max()
@@ -4566,7 +4563,7 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         trigger = vhdl_implicit_signal_attribute(source,
             duration != 0U ? (stable ? "stable_timer" : "quiet_timer")
                            : (stable ? "stable_settle" : "quiet_settle"),
-            duration, span);
+            duration, span, element);
         if (!trigger) {
             return std::nullopt;
         }
@@ -4583,6 +4580,11 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         return std::nullopt;
     }
 
+    const auto element_part = element
+        ? std::optional { runtime::simir::SignalSelection {
+              static_cast<std::uint32_t>(element->offset),
+              static_cast<std::uint32_t>(element->width) } }
+        : std::nullopt;
     const auto derived = static_cast<SignalId>(design_.signals_.size());
     const auto boolean = attribute != "delayed";
     SignalInfo info;
@@ -4650,9 +4652,9 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         program.register_value_kinds.assign(
             program.register_count, ValueKind::logic4);
         if (stable) {
-            program.operations.emplace_back(SignalEvent { 0U, SignalRef::direct(source) });
+            program.operations.emplace_back(SignalEvent { 0U, SignalRef::direct(source), element_part });
         } else {
-            program.operations.emplace_back(SignalActive { 0U, SignalRef::direct(source) });
+            program.operations.emplace_back(SignalActive { 0U, SignalRef::direct(source), element_part });
         }
         program.operations.emplace_back(UnaryNot { 1U, 0U });
         RegisterId output = 1U;
@@ -4690,14 +4692,8 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         program.initialize = false;
         program.register_count = 4U;
         program.register_value_kinds.assign(4U, ValueKind::logic4);
-        SignalActive active { 0U, SignalRef::direct(source) };
-        if (element) {
-            active.selection = runtime::simir::SignalSelection {
-                static_cast<std::uint32_t>(element->offset),
-                static_cast<std::uint32_t>(element->width),
-            };
-        }
-        program.operations.emplace_back(std::move(active));
+        program.operations.emplace_back(SignalActive {
+            0U, SignalRef::direct(source), element_part });
         program.operations.emplace_back(ReadSignal { 1U, SignalRef::direct(derived) });
         program.operations.emplace_back(UnaryNot { 2U, 1U });
         program.operations.emplace_back(ConditionalSelect { 3U, 0U, 2U, 1U });
@@ -4731,6 +4727,12 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
             ? EdgeKind::transaction
             : EdgeKind::any,
     });
+    const bool on_transaction
+        = driver.static_sensitivity.front().edge == EdgeKind::transaction;
+    if (element_part && !on_transaction) {
+        driver.static_sensitivity.front().offset = element_part->offset;
+        driver.static_sensitivity.front().width = element_part->width;
+    }
     driver.driver_regions.push_back(Process::DriverRegion {
         derived,
         0U,
@@ -4739,6 +4741,15 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         true,
     });
 
+    // A transaction wakes the driver for the whole signal: one that leaves
+    // the element quiet changes nothing.
+    std::optional<std::size_t> quiet_branch;
+    if (element_part && on_transaction) {
+        driver.operations.emplace_back(SignalActive {
+            2U, SignalRef::direct(source), element_part });
+        quiet_branch = driver.operations.size();
+        driver.operations.emplace_back(Branch { });
+    }
     if (attribute == "stable_settle" || attribute == "quiet_settle") {
         // Toggles one delta cycle after each event (or transaction) on the
         // source, when S'STABLE(0) or S'QUIET(0) returns to TRUE.
@@ -4779,6 +4790,14 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
             0U,
             ProjectedDelayMode::transport,
         });
+    }
+    if (quiet_branch) {
+        driver.register_count = 3U;
+        driver.register_value_kinds.assign(3U, ValueKind::logic4);
+        driver.operations[*quiet_branch] = Branch { 2U,
+            static_cast<InstructionIndex>(*quiet_branch + 1U),
+            static_cast<InstructionIndex>(driver.operations.size()),
+            UnknownBranchPolicy::when_false };
     }
     driver.operations.emplace_back(WaitSensitivity { });
     driver.operations.emplace_back(Jump { 0U });
@@ -5208,7 +5227,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         -> std::optional<RegisterId> {
         const auto derived = vhdl_implicit_signal_attribute(
             *hir_identity_signal(attribute->signal, "implicit signal"), name, attribute->duration, span,
-            name == "transaction" ? attribute->selection : std::nullopt);
+            name == "delayed" ? std::nullopt : attribute->selection);
         if (!derived) {
             return std::nullopt;
         }
@@ -5233,7 +5252,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         if (attribute->duration != 0U) {
             const auto derived = vhdl_implicit_signal_attribute(
                 *hir_identity_signal(attribute->signal, "implicit signal"), stable ? "stable" : "quiet",
-                attribute->duration, span);
+                attribute->duration, span, attribute->selection);
             if (!derived) {
                 return std::nullopt;
             }
@@ -5249,12 +5268,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         // one delta after each event or transaction) reports.
         // The implicit signal itself is created with its settle signal.
         if (!vhdl_implicit_signal_attribute(*hir_identity_signal(attribute->signal, "implicit signal"),
-                stable ? "stable" : "quiet", 0U, span)) {
+                stable ? "stable" : "quiet", 0U, span, attribute->selection)) {
             return std::nullopt;
         }
         const auto settle = vhdl_implicit_signal_attribute(
             *hir_identity_signal(attribute->signal, "implicit signal"), stable ? "stable_settle" : "quiet_settle",
-            0U, span);
+            0U, span, attribute->selection);
         if (!settle) {
             return std::nullopt;
         }
@@ -5421,7 +5440,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             // The implicit signal is FALSE from the very cycle of the event
             // (or transaction) on S (IEEE 1076-2008 16.2.3, 14.7.3.4); its
             // driver only updates it one delta later.
-            record_implicit_signal_dependency(attribute->signal, 0U, 0U);
+            record_implicit_signal_dependency(attribute->signal,
+                runtime_selection ? runtime_selection->offset : 0U,
+                runtime_selection ? runtime_selection->width : 0U);
             const auto changed = allocate_register(
                 1U, frontend::ValueDomain::Boolean);
             if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
@@ -5443,43 +5464,14 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
                 resize_register(*derived, 1U, false), unchanged });
             return resize(destination);
         }
-        // S'STABLE(0) and S'QUIET(0) of a whole signal read the implicit
-        // signal itself, so a process woken by it reads the value that woke
-        // it, also when S changed in SystemVerilog work of the previous
-        // delta (IEEE 1076-2019 16.2.4, 14.7.4).
-        if (!attribute->selection) {
-            return read_derived(
-                attribute->kind == HirVhdlSignalAttributeKind::stable
-                    ? "stable"
-                    : "quiet");
-        }
-        // S(i)'STABLE(0) and S(i)'QUIET(0) are FALSE only in the cycle of
-        // an event or transaction on S(i) (IEEE 1076-2008 16.2.3); a settle
-        // signal makes a waiter sensitive to their return to TRUE.
-        if (!vhdl_implicit_signal_attribute(*hir_identity_signal(attribute->signal, "implicit signal"),
-                attribute->kind == HirVhdlSignalAttributeKind::stable
-                    ? "stable"
-                    : "quiet",
-                0U, span)) {
-            return std::nullopt;
-        }
-        record_implicit_signal_dependency(attribute->signal, 0U, 0U);
-        const auto changed = allocate_register(
-            1U, frontend::ValueDomain::Boolean);
-        if (attribute->kind == HirVhdlSignalAttributeKind::stable) {
-            SignalEvent operation { changed, attribute->signal };
-            operation.selection = runtime_selection;
-            process_.operations.emplace_back(std::move(operation));
-        } else {
-            SignalActive operation { changed, attribute->signal };
-            operation.selection = runtime_selection;
-            process_.operations.emplace_back(std::move(operation));
-        }
-        const auto destination = allocate_register(
-            1U, frontend::ValueDomain::Boolean);
-        process_.operations.emplace_back(UnaryNot {
-            destination, changed });
-        return resize(destination);
+        // S'STABLE(0) and S'QUIET(0) read the implicit signal itself, so a
+        // process woken by it reads the value that woke it, also when S
+        // changed in SystemVerilog work of the previous delta (IEEE
+        // 1076-2019 16.2.4, 14.7.4).
+        return read_derived(
+            attribute->kind == HirVhdlSignalAttributeKind::stable
+                ? "stable"
+                : "quiet");
     }
     case HirVhdlSignalAttributeKind::active: {
         const auto destination = allocate_register(

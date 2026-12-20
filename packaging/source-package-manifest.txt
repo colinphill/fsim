@@ -2499,6 +2499,7 @@ tests/fixtures/compliance/bf_vhdl_descending_index_aggregate_elements.vhd
 tests/fixtures/compliance/bf_vhdl_dynamic_member_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_element_event_sensitivity.vhd
 tests/fixtures/compliance/bf_vhdl_element_runtime_slice_assignment.vhd
+tests/fixtures/compliance/bf_vhdl_element_stable_quiet.vhd
 tests/fixtures/compliance/bf_vhdl_element_subtype_values.vhd
 tests/fixtures/compliance/bf_vhdl_enumeration_bounds_of_records_and_allocators.vhd
 tests/fixtures/compliance/bf_vhdl_enumeration_index_runtime_slice.vhd
