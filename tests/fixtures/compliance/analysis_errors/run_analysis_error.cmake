@@ -3,18 +3,22 @@
 # Analyzes invalid VHDL or SystemVerilog units with `fsim compile` and requires analysis to
 # fail with the diagnostic code each case of the fixture's header names:
 #
-#   -- fsim-expect: <code> [std=<standard>] [after=<file>] [once] [only] [lines=<first>-<last>]
+#   -- fsim-expect: <code> [std=<standard>] [after=<file>] [once] [only] [line=<n>] [lines=<first>-<last>]
+#   -- fsim-expect-text: <text>      (optional, belongs to the case above)
 #
 # With after=<file>, prerequisites/<file> is compiled first (it must be
 # accepted), so a unit analyzed after its primary unit is checked alone.
 # With once, the diagnostic must be reported exactly once. With only, it is
-# the one error reported: no second error follows from it.
+# the one error reported: no second error follows from it. With line=<n>, the
+# code is reported at line n of the file; with a text line, a report of the
+# case contains the text.
 #
 # A file of one case is checked on the whole output. A file of several cases
 # has one header line per case, each with lines=: the case's own lines of the
 # file. Each error report is the case's whose lines hold its position, and
 # each case is checked on its own reports as a file of one case is; an error
-# report outside every case's lines fails the file. All cases name one
+# report outside every case's lines fails the file; in such a file a fatal
+# report counts as an error report too. All cases name one
 # standard; after= is for a file of one case. A failing file names each
 # failing case.
 
@@ -42,12 +46,18 @@ set(case_count 0)
 set(standard_args "")
 foreach(header_pass RANGE 1 1000)
   next_header_line(line)
+  if(case_count GREATER 0 AND case_text_${case_count} STREQUAL ""
+      AND line MATCHES "fsim-expect-text: (.+)$")
+    set(case_text_${case_count} "${CMAKE_MATCH_1}")
+    continue()
+  endif()
   if(NOT line MATCHES "fsim-expect: ([A-Z0-9-]+)")
     break()
   endif()
   math(EXPR case_count "${case_count} + 1")
   set(case_code_${case_count} "${CMAKE_MATCH_1}")
   set(case_line_${case_count} "${line}")
+  set(case_text_${case_count} "")
   set(case_standard "")
   if(line MATCHES "std=([0-9]+)")
     set(case_standard --standard "${CMAKE_MATCH_1}")
@@ -120,15 +130,16 @@ endif()
 # codes (one list element per report). With one case, every report.
 foreach(case_index RANGE 1 ${case_count})
   set(case_errors_${case_index} "")
+  set(case_reports_${case_index} "")
 endforeach()
 set(outside "")
 string(REPLACE ";" "," output_lines "${output}")
 string(REPLACE "\n" ";" output_lines "${output_lines}")
 foreach(output_line IN LISTS output_lines)
-  if(NOT output_line MATCHES "error\\[([A-Z0-9-]+)\\]")
+  if(NOT output_line MATCHES "(error|fatal)\\[([A-Z0-9-]+)\\]")
     continue()
   endif()
-  set(code "${CMAKE_MATCH_1}")
+  set(code "${CMAKE_MATCH_2}")
   if(case_count EQUAL 1)
     continue()
   endif()
@@ -152,6 +163,7 @@ foreach(output_line IN LISTS output_lines)
     string(APPEND outside "\n${output_line}")
   else()
     list(APPEND case_errors_${owner} "${code}")
+    string(APPEND case_reports_${owner} "${output_line}\n")
   endif()
 endforeach()
 
@@ -186,6 +198,25 @@ foreach(case_index RANGE 1 ${case_count})
     set(problem "reported ${expected} ${expected_count} times, expected once")
   elseif(case_header MATCHES " only( |$)" AND NOT report_count EQUAL 1)
     set(problem "reported ${report_count} errors, expected only ${expected}")
+  endif()
+  if(case_count EQUAL 1)
+    set(case_reports "${output}")
+  else()
+    set(case_reports "${case_reports_${case_index}}")
+  endif()
+  if(problem STREQUAL "" AND case_header MATCHES " line=([0-9]+)( |$)")
+    set(expected_line "${CMAKE_MATCH_1}")
+    string(FIND "${case_reports}" "${fixture_file}:${expected_line}:" line_at)
+    if(line_at EQUAL -1 OR NOT case_reports MATCHES
+        "${fixture_name}\\${fixture_extension}:${expected_line}:[0-9]+: error\\[${expected}\\]")
+      set(problem "did not report ${expected} at line ${expected_line}")
+    endif()
+  endif()
+  if(problem STREQUAL "" AND NOT case_text_${case_index} STREQUAL "")
+    string(FIND "${case_reports}" "${case_text_${case_index}}" text_at)
+    if(text_at EQUAL -1)
+      set(problem "reported ${expected} without '${case_text_${case_index}}'")
+    endif()
   endif()
   if(NOT problem STREQUAL "")
     if(case_count EQUAL 1)

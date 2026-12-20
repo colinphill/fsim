@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Compiles one VHDL type-analysis fixture with the fsim CLI.
+# Compiles one VHDL type- or name-analysis fixture with the fsim CLI.
 #   FSIM_EXECUTABLE   built fsim command
 #   FSIM_FIXTURE      fixture file
 #   FSIM_STANDARD     VHDL standard for --standard (default 2008)
@@ -11,7 +11,7 @@ if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
 endif()
 if(NOT DEFINED FSIM_FIXTURE OR NOT EXISTS "${FSIM_FIXTURE}")
-  message(FATAL_ERROR "FSIM_FIXTURE must name a type-analysis fixture")
+  message(FATAL_ERROR "FSIM_FIXTURE must name a type- or name-analysis fixture")
 endif()
 if(NOT DEFINED FSIM_STANDARD)
   set(FSIM_STANDARD 2008)
