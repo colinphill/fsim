@@ -37,7 +37,8 @@
 # order listed, and must pass the checks above on its own (PASS, no error,
 # failure or fatal report; on gate lanes the same output on a second run).
 # Every top runs even after one fails; the test then fails naming each
-# failing top. Such a file takes no with=, before=, bind= or generic=. Its
+# failing top. Such a file takes no with=, bind= or generic=; its before=
+# file (compiled first, once) holds the prerequisites of all its tops. Its
 # expected-errors companion, if any, lists each top's expected reports after a
 # line [top=<top as in the header>]; each top's reports are accounted for as a
 # single design's are. FSIM_COMPLIANCE_OUTPUT_DIR (environment), when
@@ -125,10 +126,10 @@ endif()
 list(GET tops 0 top)
 get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
-if(top_count GREATER 1 AND (NOT with STREQUAL "" OR NOT before STREQUAL ""
+if(top_count GREATER 1 AND (NOT with STREQUAL ""
    OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""))
   message(FATAL_ERROR
-    "${FSIM_FIXTURE}: a file with several tops takes no with=, before=, "
+    "${FSIM_FIXTURE}: a file with several tops takes no with=, "
     "bind= or generic=")
 endif()
 

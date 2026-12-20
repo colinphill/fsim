@@ -1,0 +1,40 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compiled before vhdl1993_before_operator.vhd: the prerequisites of its tops, one section each.
+
+-- ==== d8_operator_alias_library_pkg.vhd.in ====
+-- Prerequisite of d8_operator_alias_library.vhd (compiled first).
+package d8_oal_arith is
+  function "+" (a, b : bit_vector) return bit_vector;
+end package;
+package body d8_oal_arith is
+  function "+" (a, b : bit_vector) return bit_vector is
+    variable result : bit_vector(a'length - 1 downto 0) := a;
+  begin
+    result(0) := a(a'right) xor b(b'right);
+    return result;
+  end function;
+end package body;
+package d8_oal_utils is
+  alias "+" is work.d8_oal_arith."+" [bit_vector, bit_vector return bit_vector];
+end package;
+
+-- ==== vhdl_reanalysis_first.vhd.in ====
+-- Compiled before vhdl_reanalysis.vhd into the same library. Its entity
+-- `counter` and package `limits` are analyzed again by that file.
+package limits is
+  constant maximum : natural := 3;
+end package;
+
+entity counter is
+  port (value : out natural);
+end entity;
+
+architecture first of counter is
+begin
+  value <= 1;
+end architecture;
+
+architecture second of counter is
+begin
+  value <= 2;
+end architecture;

@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Compiled before vhdl2008_before_uvvm.vhd: the prerequisites of its tops, one section each.
+
+-- ==== bf_context_reference_standard_arrays_ctx.vhd.in ====
+-- The context declaration of bf_context_reference_standard_arrays.vhd,
+-- compiled in its own compile first.
+context bf_context_reference_standard_arrays_ctx is
+  library ieee;
+  use ieee.std_logic_1164.all;
+end context;
+
+-- ==== bf_uvvm_type_alias_literals_pkg.vhd.in ====
+-- The types of bf_uvvm_type_alias_literals*.vhd, declared in another source
+-- than the aliases of them (UVVM: transaction_pkg.vhd and vvc_cmd_pkg.vhd).
+package bf_uvvm_type_alias_ops is
+  type t_op is (NO_OP, WRITE_OP, AWAIT_DONE);
+  type t_span is range 0 to 1000000
+    units
+      tick;
+      tock = 10 tick;
+    end units;
+end package;
+
+package bf_uvvm_type_alias_cmds is
+  type t_cmd is (NO_CMD, AWAIT_DONE);
+end package;
+
+-- ==== bf_uvvm_unit_name_other_compile_pkg.vhd.in ====
+-- The physical type of bf_uvvm_unit_name_other_compile.vhd, compiled in its
+-- own compile first.
+package bf_uvvm_unit_name_types is
+  type t_span is range 0 to 1000000
+    units
+      tick;
+      tock = 10 tick;
+      tack = 100 tick;
+    end units;
+end package;
