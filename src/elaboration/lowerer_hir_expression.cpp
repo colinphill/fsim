@@ -5278,6 +5278,22 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
             BinaryOperator::bit_xor, destination, current, previous });
         return resize(destination);
     }
+    // These denote no implicit signal, so their prefix is in the sensitivity
+    // set of a concurrent statement's process (IEEE 1076-2008 10.2).
+    switch (attribute->kind) {
+    case HirVhdlSignalAttributeKind::event:
+    case HirVhdlSignalAttributeKind::active:
+    case HirVhdlSignalAttributeKind::last_event:
+    case HirVhdlSignalAttributeKind::last_active:
+    case HirVhdlSignalAttributeKind::driving:
+    case HirVhdlSignalAttributeKind::driving_value:
+        record_implicit_signal_dependency(attribute->signal,
+            runtime_selection ? runtime_selection->offset : 0U,
+            runtime_selection ? runtime_selection->width : 0U);
+        break;
+    default:
+        break;
+    }
     switch (attribute->kind) {
     case HirVhdlSignalAttributeKind::event: {
         const auto destination = allocate_register(
