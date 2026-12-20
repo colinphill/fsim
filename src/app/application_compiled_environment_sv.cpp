@@ -3440,6 +3440,29 @@ private:
         expression.referenced_name = std::move(name);
     }
 
+    // The type the typedef names whose name `definition` gives on; invalid
+    // when that is no typedef (a class, or a name not known here).
+    [[nodiscard]] semantic::TypeId named_typedef(
+        const sv::TypeDefinition& definition) const
+    {
+        const auto own = design_.find_declaration(definition.declaration);
+        const auto* unit = own && own->systemverilog != nullptr
+            ? scope_unit(own->systemverilog->scope) : nullptr;
+        if (unit == nullptr) {
+            return { };
+        }
+        const semantic::CompiledDesignResolver resolver { design_, unit->id };
+        const auto named = resolver.resolve_systemverilog_named_type(
+            sv::type_target_path(definition.base), own->systemverilog->scope,
+            false, definition.base.source_order).unique();
+        const auto declaration = named ? design_.find_declaration(*named)
+                                       : std::nullopt;
+        return declaration && declaration->systemverilog != nullptr
+                && declaration->systemverilog->declared_type
+            ? *declaration->systemverilog->declared_type
+            : semantic::TypeId { };
+    }
+
     // Whether the typedef `id` can complete `typedef class t;`: an actual type
     // definition of another basic data type is an error (IEEE 1800-2017
     // 6.18). A name the typedef gives on is followed to its definition; one
@@ -3464,19 +3487,29 @@ private:
             }
             if (own.form == sv::TypeForm::class_handle
                 || own.form == sv::TypeForm::type_parameter
-                || own.form == sv::TypeForm::unresolved
-                || !own.base.class_identity.empty()) {
+                || own.form == sv::TypeForm::unresolved) {
+                return true;
+            }
+            // The typedef named is followed first: its own reference can
+            // carry the class of its elements (`typedef C a[2]; typedef a t;`).
+            auto target = own.base.target.target;
+            if (!target.valid() && own.base.names_type()) {
+                // A typedef whose own name is not bound yet.
+                target = named_typedef(own);
+            }
+            if (target.valid() && target != type) {
+                type = target;
+                continue;
+            }
+            // A class, or a specialization of one (`C#(T)`).
+            if (!own.base.class_identity.empty()) {
                 return true;
             }
             if (own.form != sv::TypeForm::alias
                 || sv::names_builtin_type(own.base)) {
                 return false;
             }
-            if (!own.base.target.target.valid()
-                || own.base.target.target == type) {
-                return own.base.names_type();
-            }
-            type = own.base.target.target;
+            return own.base.names_type();
         }
         return true;
     }

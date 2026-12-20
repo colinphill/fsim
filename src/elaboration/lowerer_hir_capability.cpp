@@ -4885,6 +4885,25 @@ Lowerer::hir_vhdl_unconstrained_constant_range(
             source_width.value_or(0U), process_scope, proven_width);
     }
     if (value->vhdl->kind == Kind::call) {
+        // MINIMUM and MAXIMUM of two strings return one of them, with its
+        // own index range, a null one included: MINIMUM the left one when
+        // it is the less, MAXIMUM the right one then (5.3.2.4).
+        if (const auto maximum = hir_vhdl_string_extremum(initializer)) {
+            const auto left = specialized_hir_unit_->evaluate_string_expression(
+                value->vhdl->operands[0]);
+            const auto right = specialized_hir_unit_->evaluate_string_expression(
+                value->vhdl->operands[1]);
+            if (left && right) {
+                const bool takes_right
+                    = (std::string_view { *left } < std::string_view { *right })
+                    == *maximum;
+                const auto shape = hir_vhdl_shape(
+                    value->vhdl->operands[takes_right ? 1U : 0U]);
+                if (shape && shape->complete() && shape->ranges.size() == 1U) {
+                    return shape->ranges.front();
+                }
+            }
+        }
         const auto constant = specialized_hir_unit_
             ->evaluate_vhdl_constant_expression(
                 initializer);
@@ -5308,6 +5327,13 @@ Lowerer::hir_vhdl_open_array_range(
         if (!element_bits || *element_bits == 0U) {
             return std::nullopt;
         }
+        // Rows whose own bounds are open (`array (natural range <>) of
+        // bit_vector`) have no length to count in: the width of such a
+        // STD.STANDARD array is one element's.
+        if (const auto rows = hir_vhdl_subtype_shape(*element, type_scope);
+            rows && !rows->ranges.empty() && !rows->complete()) {
+            return std::nullopt;
+        }
         element_width = *element_bits;
     } else if (array == nullptr) {
         if (standard_array_identity
@@ -5526,6 +5552,25 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
     if (const auto shape = hir_vhdl_function_result_shape(
             range_expression, process_scope)) {
         return shape->range;
+    }
+    // A constant set to MINIMUM or MAXIMUM of two strings has the range of
+    // the one returned, a null one too (5.3.2.4), which has no width.
+    if (expression->vhdl != nullptr
+        && expression->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
+        const auto declaration = hir_referenced_declaration(range_expression);
+        const auto object = declaration
+            ? specialized_hir_unit_->find_declaration(*declaration)
+            : std::nullopt;
+        if (object && object->vhdl != nullptr
+            && object->vhdl->form == semantic::vhdl::DeclarationForm::constant
+            && object->vhdl->initializer && object->vhdl->subtype
+            && object->vhdl->subtype->constraints.empty()
+            && hir_vhdl_string_extremum(*object->vhdl->initializer)) {
+            if (const auto range = hir_vhdl_unconstrained_constant_range(
+                    *object->vhdl, 0U, process_scope)) {
+                return range;
+            }
+        }
     }
     const auto width = hir_expression_width(expression_id, process_scope);
     if (!width || *width == 0U) {
@@ -7671,7 +7716,18 @@ bool Lowerer::hir_vhdl_runtime_string_range(
                }
                const auto subtype = hir_vhdl_expression_subtype(prefix);
                if (!subtype || subtype->constraints.empty()) {
-                   return true;
+                   // A constant set to MINIMUM or MAXIMUM of values known
+                   // here has the range of the one returned (5.3.2.4), a
+                   // null one included (hir_vhdl_unconstrained_constant_range).
+                   const auto declaration = hir_referenced_declaration(prefix);
+                   const auto object = declaration
+                       ? specialized_hir_unit_->find_declaration(*declaration)
+                       : std::nullopt;
+                   return !(object && object->vhdl != nullptr
+                       && object->vhdl->form == semantic::vhdl::DeclarationForm::constant
+                       && object->vhdl->initializer
+                       && hir_vhdl_string_extremum(*object->vhdl->initializer)
+                       && hir_expression_range(prefix, hir_process_scope_));
                }
                const auto& range = subtype->constraints.front();
                const auto bound = [&](const std::optional<std::int64_t> value,

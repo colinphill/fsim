@@ -2153,6 +2153,7 @@ tests/fixtures/compliance/analysis_errors/string_index_range.vhd
 tests/fixtures/compliance/analysis_errors/subprogram_instance_signature_none.vhd
 tests/fixtures/compliance/analysis_errors/sv_forward_class_completed_by_array.sv
 tests/fixtures/compliance/analysis_errors/sv_forward_class_completed_by_integer.sv
+tests/fixtures/compliance/analysis_errors/sv_forward_class_completed_through_typedef.sv
 tests/fixtures/compliance/analysis_errors/tc847_nested_component_block_architecture_mismatch_batch59.vhd
 tests/fixtures/compliance/analysis_errors/type_mark_bound.vhd
 tests/fixtures/compliance/analysis_errors/undeclared_choice.vhd
@@ -2505,6 +2506,7 @@ tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_chain_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_index_subtype_bounds.vhd
+tests/fixtures/compliance/bf_vhdl_concatenation_standard_rows.vhd
 tests/fixtures/compliance/bf_vhdl_concurrent_call_sensitivity.vhd
 tests/fixtures/compliance/bf_vhdl_constant_bound_std_ulogic_default.vhd
 tests/fixtures/compliance/bf_vhdl_constant_call_sensitivity.vhd
@@ -2524,6 +2526,7 @@ tests/fixtures/compliance/bf_vhdl_enumeration_index_runtime_slice.vhd
 tests/fixtures/compliance/bf_vhdl_enumeration_index_static_view_and_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_enumeration_subtype_assignments_in_range.vhd
 tests/fixtures/compliance/bf_vhdl_enumeration_view_direction_and_bound_index.vhd
+tests/fixtures/compliance/bf_vhdl_extremum_null_constants.vhd
 tests/fixtures/compliance/bf_vhdl_folded_call_deferred_actual_check.vhd
 tests/fixtures/compliance/bf_vhdl_force_out_driven_signal.vhd
 tests/fixtures/compliance/bf_vhdl_force_resolved_signals.vhd
