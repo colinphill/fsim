@@ -5640,6 +5640,10 @@ private:
         semantic::ExpressionId expression);
     [[nodiscard]] bool is_hir_vhdl_reflection_expression(
         semantic::ExpressionId expression) const;
+    // A mirror's method whose result is of type TYPE_CLASS (IEEE 1076-2019
+    // 16.12), held as its position.
+    [[nodiscard]] bool is_hir_vhdl_reflection_class_expression(
+        semantic::ExpressionId expression) const;
     // A mirror method returning BOOLEAN (ASCENDING, IS_NULL).
     [[nodiscard]] bool is_hir_vhdl_reflection_boolean_expression(
         semantic::ExpressionId expression) const;

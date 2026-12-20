@@ -23907,7 +23907,8 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
         }
     }
     if (hir_vhdl_standard_enumeration_literal(expression_id)
-        || hir_vhdl_reflection_class_literal(expression_id)) {
+        || hir_vhdl_reflection_class_literal(expression_id)
+        || is_hir_vhdl_reflection_class_expression(expression_id)) {
         return frontend::ValueDomain::Bit2;
     }
     if (is_hir_vhdl_environment_status_literal(expression_id)) {
@@ -28507,7 +28508,8 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
     if (hir_vhdl_standard_enumeration_literal(expression_id)) {
         return 2U;
     }
-    if (hir_vhdl_reflection_class_literal(expression_id)) {
+    if (hir_vhdl_reflection_class_literal(expression_id)
+        || is_hir_vhdl_reflection_class_expression(expression_id)) {
         return 4U;
     }
     if (is_hir_vhdl_environment_status_literal(expression_id)) {

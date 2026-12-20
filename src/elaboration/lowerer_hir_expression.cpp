@@ -22734,16 +22734,6 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
     } else if (is_hir_vhdl_vital_mux2(expression_id)) {
         result = lower_hir_vhdl_vital_mux2(
             expression_id, expected_width);
-    } else if (expression->vhdl != nullptr
-        && expression->vhdl->kind
-            == semantic::vhdl::ExpressionKind::call
-        && expression->vhdl->predefined_attribute
-            == semantic::vhdl::PredefinedAttribute::pos
-        && expression->vhdl->operands.size() == 2U
-        && is_hir_vhdl_reflection_expression(
-            expression->vhdl->operands.back())) {
-        result = lower_hir_expression(
-            expression->vhdl->operands.back(), expected_width);
     } else if (const auto value_prefix = hir_vhdl_value_attribute_prefix(
                    expression_id)) {
         // T'VALUE reads the value whose string representation is its

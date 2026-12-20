@@ -5273,6 +5273,21 @@ bool Lowerer::is_hir_vhdl_reflection_expression(
     return !reflection_string_operation(*method);
 }
 
+bool Lowerer::is_hir_vhdl_reflection_class_expression(
+    const semantic::ExpressionId expression_id) const
+{
+    if (!is_hir_vhdl_reflection_expression(expression_id)) {
+        return false;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    const auto* method = stored_reflection_method(*expression->vhdl);
+    using Member = support::VhdlReflectionMember;
+    return method != nullptr
+        && (method->result.served == Member::type_class
+            || method->result.served == Member::value_class);
+}
+
 bool Lowerer::is_hir_vhdl_reflection_boolean_expression(
     const semantic::ExpressionId expression_id) const
 {
