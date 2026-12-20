@@ -1991,6 +1991,73 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
     fsim.elaboration-text-matching-ratchet-self-test
     PROPERTIES LABELS "fast;structure;python;positive"
   )
+  # Owner rule 2026-12-20 (CLAUDE.md): source files stay reviewable; a file
+  # over 5,000 lines never grows and the Lowerer gains no members.
+  add_test(
+    NAME fsim.source-file-size-ratchet
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_source_file_sizes.py"
+      --root "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    fsim.source-file-size-ratchet
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  add_test(
+    NAME fsim.source-file-size-ratchet-self-test
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_source_file_sizes.py"
+      --self-test
+  )
+  set_tests_properties(
+    fsim.source-file-size-ratchet-self-test
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  # Owner rule 2026-12-20 (CLAUDE.md): at most 1,000 VHDL/SystemVerilog
+  # test files; the count only goes down while the tests are consolidated.
+  add_test(
+    NAME fsim.test-corpus-size-ratchet
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_test_corpus_size.py"
+      --root "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    fsim.test-corpus-size-ratchet
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  add_test(
+    NAME fsim.test-corpus-size-ratchet-self-test
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_test_corpus_size.py"
+      --self-test
+  )
+  set_tests_properties(
+    fsim.test-corpus-size-ratchet-self-test
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  # Owner rule 2026-12-20 (CLAUDE.md, one source of truth): the per-file
+  # counts of a fact's deciders (function definitions, raw rule reads, cited
+  # clauses) only go down until each fact has its single owner.
+  add_test(
+    NAME fsim.single-decider-ratchet
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_single_deciders.py"
+      --root "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    fsim.single-decider-ratchet
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  add_test(
+    NAME fsim.single-decider-ratchet-self-test
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_single_deciders.py"
+      --self-test
+  )
+  set_tests_properties(
+    fsim.single-decider-ratchet-self-test
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
   # Gate BD2 E7: what a VHDL operator does is decided from its stored
   # identity (Expression::operator_symbol) and typing's result
   # (applied_operator); the per-file counts of operator spelling compares
@@ -2539,6 +2606,23 @@ add_test(
 set_tests_properties(
   fsim.authored-license-inventory
   PROPERTIES LABELS "v3;license;source;package;positive;negative;fast"
+)
+# Guard: the license check covers every authored top-level file of the
+# package (cmake/FsimSourcePackage.cmake); with CLAUDE.md's notice read as
+# missing it must stop and name the file.
+add_test(
+  NAME fsim.authored-license-inventory-guard
+  COMMAND
+    "${CMAKE_COMMAND}"
+    "-DFSIM_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DFSIM_LICENSE_CORRUPT_PATH=CLAUDE.md"
+    -P "${PROJECT_SOURCE_DIR}/cmake/CheckAuthoredLicenseInventory.cmake"
+)
+set_tests_properties(
+  fsim.authored-license-inventory-guard
+  PROPERTIES
+    LABELS "v3;license;source;package;negative;fast"
+    PASS_REGULAR_EXPRESSION "lacks an approved SPDX notice: CLAUDE\\.md"
 )
 add_test(
   NAME fsim.v3-release-record

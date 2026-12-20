@@ -13,13 +13,27 @@ if(NOT EXISTS "${FSIM_MANIFEST}")
 endif()
 file(STRINGS "${FSIM_MANIFEST}" FSIM_PACKAGED_PATHS)
 
+# The authored part of the package: its top-level files and owned
+# directories (cmake/FsimSourcePackage.cmake) less those it does not write.
+include("${FSIM_SOURCE_DIR}/cmake/FsimSourcePackage.cmake")
+set(FSIM_AUTHORED_TOP_FILES ${FSIM_SOURCE_PACKAGE_TOP_FILES})
+set(FSIM_AUTHORED_ROOTS ${FSIM_SOURCE_PACKAGE_OWNED_ROOTS})
+list(REMOVE_ITEM FSIM_AUTHORED_TOP_FILES ${FSIM_SOURCE_PACKAGE_NOT_AUTHORED})
+list(REMOVE_ITEM FSIM_AUTHORED_ROOTS ${FSIM_SOURCE_PACKAGE_NOT_AUTHORED})
+
+# Guard (tests/CMakeLists.txt): FSIM_LICENSE_CORRUPT_PATH names one packaged
+# path whose notice is read as missing, to show the check fires.
 set(FSIM_AUTHORED_COUNT 0)
 foreach(FSIM_RELATIVE IN LISTS FSIM_PACKAGED_PATHS)
   if(FSIM_RELATIVE STREQUAL "" OR FSIM_RELATIVE MATCHES "^#")
     continue()
   endif()
-  if(NOT FSIM_RELATIVE MATCHES
-      "^(\\.github/|cmake/|docs/|examples/|include/|scripts/|src/|tests/|\\.clang-format$|\\.gitignore$|CMakeLists\\.txt$|CMakePresets\\.json$|README\\.md$)")
+  string(REGEX REPLACE "/.*$" "" FSIM_TOP_ENTRY "${FSIM_RELATIVE}")
+  if(FSIM_TOP_ENTRY STREQUAL FSIM_RELATIVE)
+    if(NOT FSIM_RELATIVE IN_LIST FSIM_AUTHORED_TOP_FILES)
+      continue()
+    endif()
+  elseif(NOT FSIM_TOP_ENTRY IN_LIST FSIM_AUTHORED_ROOTS)
     continue()
   endif()
   if(FSIM_RELATIVE MATCHES "^tests/fuzz/corpus/"
@@ -32,12 +46,18 @@ foreach(FSIM_RELATIVE IN LISTS FSIM_PACKAGED_PATHS)
     message(FATAL_ERROR "packaged authored file is missing: ${FSIM_RELATIVE}")
   endif()
   file(READ "${FSIM_FILE}" FSIM_PREFIX LIMIT 4096)
+  set(FSIM_CORRUPTED FALSE)
+  if(DEFINED FSIM_LICENSE_CORRUPT_PATH
+     AND FSIM_RELATIVE STREQUAL FSIM_LICENSE_CORRUPT_PATH)
+    set(FSIM_PREFIX "")
+    set(FSIM_CORRUPTED TRUE)
+  endif()
   string(FIND "${FSIM_PREFIX}" "SPDX-License-Identifier: Apache-2.0"
     FSIM_APACHE_OFFSET)
   if(FSIM_APACHE_OFFSET EQUAL -1)
     # Data files (golden outputs, benchmark tables) carry their notice in a
     # REUSE-style `.license` companion.
-    if(EXISTS "${FSIM_FILE}.license")
+    if(NOT FSIM_CORRUPTED AND EXISTS "${FSIM_FILE}.license")
       file(READ "${FSIM_FILE}.license" FSIM_COMPANION_LICENSE)
       if(FSIM_COMPANION_LICENSE STREQUAL
           "SPDX-License-Identifier: Apache-2.0\n")

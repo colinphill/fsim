@@ -9,7 +9,8 @@ These rules come from the project owner. They apply to every change, by people a
   a type's width, ...) is computed by one function or table, and every consumer asks it. Do not add a second path
   that covers some cases, or a second copy of a rule in another file. A fix goes into the single source of truth;
   if there is none, create it and delete the duplicates first. Before writing a fix, find every other place that
-  answers the same question.
+  answers the same question. `scripts/check_single_deciders.py` counts each fact's deciders per file; the counts only
+  go down.
 - **The standard decides.** IEEE 1076 (VHDL), IEEE 1800 (SystemVerilog) and the other standards' texts decide
   behavior, over what other simulators do. Read the text before matching another tool. No non-standard extensions.
 - **Most-correct option**, even when it is more work. Fix the root cause, never one case of it.
@@ -22,7 +23,8 @@ These rules come from the project owner. They apply to every change, by people a
 ## Code size and structure
 
 - **Files stay reviewable.** A source file under `src/` or `include/fsim/` holds at most 5,000 lines. A file already
-  larger may shrink but never grow: its size is its ceiling, and ceilings are only lowered.
+  larger may shrink but never grow: its size is its ceiling, and ceilings are only lowered
+  (`scripts/check_source_file_sizes.py`).
 - **New logic goes into a component with its own interface,** not into another member function of the elaboration
   `Lowerer` class (`src/elaboration/lowerer_internal.hpp`). The number of its members may only go down.
 - **Code moves only to give it a real boundary.** Splitting a file without separating its responsibility adds
@@ -34,6 +36,7 @@ These rules come from the project owner. They apply to every change, by people a
   regression check goes into the existing test file for its topic and language edition, as one more assertion whose
   message names what it checks. A new file only for a new topic, or for a test whose purpose depends on the design's
   structure (scheduling, grouping, kernel fast paths, save/restart, foreign interfaces).
+  `scripts/check_test_corpus_size.py` holds the count to a ceiling that only goes down.
 - Error tests share files too: several expected diagnostics per analysis or elaboration file; run-time error cases
   selected by a generic or define in one file per topic.
 - Merging existing tests into topic files is approved, as long as no coverage is lost: every merged check must fail

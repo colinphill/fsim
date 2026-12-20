@@ -1,5 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# The source package's top level: the one list of its files and of the
+# directories it owns. Every check of the package's contents reads these.
+set(FSIM_SOURCE_PACKAGE_TOP_FILES
+    .clang-format
+    .gitattributes
+    .gitignore
+    CLAUDE.md
+    CMakeLists.txt
+    CMakePresets.json
+    LICENSE
+    README.md)
+set(FSIM_SOURCE_PACKAGE_OWNED_ROOTS
+    .github
+    cmake
+    docs
+    examples
+    include
+    packaging
+    scripts
+    src
+    tests
+    third_party)
+# Top-level entries not written by the project, so not held to its notice:
+# the license text, the byte-identity attributes file, the packaging
+# records and vendored third-party code.
+set(FSIM_SOURCE_PACKAGE_NOT_AUTHORED
+    .gitattributes
+    LICENSE
+    packaging
+    third_party)
+
 function(fsim_source_package_is_excluded relative_path output_variable)
   set(FSIM_EXCLUDED FALSE)
   foreach(FSIM_RULE IN LISTS FSIM_SOURCE_PACKAGE_EXCLUSION_RULES)
@@ -84,26 +115,8 @@ function(fsim_collect_source_package_files source_dir output_variable)
   set(FSIM_SOURCE_PACKAGE_EXCLUSION_RULES
       "${FSIM_SOURCE_PACKAGE_EXCLUSION_RULES}")
 
-  set(FSIM_TOP_FILES
-      .clang-format
-      .gitattributes
-      .gitignore
-      CLAUDE.md
-      CMakeLists.txt
-      CMakePresets.json
-      LICENSE
-      README.md)
-  set(FSIM_OWNED_ROOTS
-      .github
-      cmake
-      docs
-      examples
-      include
-      packaging
-      scripts
-      src
-      tests
-      third_party)
+  set(FSIM_TOP_FILES ${FSIM_SOURCE_PACKAGE_TOP_FILES})
+  set(FSIM_OWNED_ROOTS ${FSIM_SOURCE_PACKAGE_OWNED_ROOTS})
 
   file(GLOB FSIM_TOP_ENTRIES RELATIVE "${source_dir}"
        "${source_dir}/*" "${source_dir}/.*")

@@ -668,6 +668,9 @@ scripts/check_elaboration_text_matching.py
 scripts/check_ieee_derived_sources.py
 scripts/check_installed_header_exports.py
 scripts/check_run_state_classification.py
+scripts/check_single_deciders.py
+scripts/check_source_file_sizes.py
+scripts/check_test_corpus_size.py
 scripts/check_vhdl_native_spellings.py
 scripts/check_vhdl_operator_spellings.py
 scripts/cocotb_exclusions.tsv
