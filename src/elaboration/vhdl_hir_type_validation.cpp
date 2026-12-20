@@ -10282,6 +10282,8 @@ private:
                 return true;
             }
             const auto allowed = *identity == Provided::bit_vector
+                    || *identity == Provided::numeric_bit_signed
+                    || *identity == Provided::numeric_bit_unsigned
                 ? std::string_view { "01" }
                 : (*identity == Provided::std_logic_vector
                       || *identity == Provided::std_ulogic_vector

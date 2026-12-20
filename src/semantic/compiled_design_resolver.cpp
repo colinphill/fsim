@@ -5660,6 +5660,7 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
         if (result.resolution_function.spelling.empty()
             && result.resolution_function.canonical.empty()) {
             result.resolution_function = inherited.resolution_function;
+            result.resolution_depth = inherited.resolution_depth;
         }
         if (result.builtin_type == vhdl::BuiltinTypeIdentity::none) {
             result.builtin_type = inherited.builtin_type;
