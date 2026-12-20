@@ -1774,8 +1774,14 @@ first_class_with_declaration_identity(
                 default: return std::nullopt;
                 }
             }
-            semantic::note_vhdl_unstored_reference(
-                "vhdl_predefined_intrinsic_enumeration", spelling, scope);
+            // A type of STD.REFLECTION has no declaration (note_vhdl_unstored_name).
+            if (current.written_type_mark) {
+                semantic::note_vhdl_unstored_name("vhdl_predefined_intrinsic_enumeration",
+                    *current.written_type_mark, scope);
+            } else {
+                semantic::note_vhdl_unstored_reference(
+                    "vhdl_predefined_intrinsic_enumeration", spelling, scope);
+            }
             // A mark without a stored result is not looked up by its
             // spelling (gate BD2 K3).
             return std::nullopt;

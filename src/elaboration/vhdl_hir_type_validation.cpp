@@ -1624,7 +1624,7 @@ private:
             }
             type = declaration->vhdl->declared_type;
         } else if (!index_name.spelling.empty()
-            && !index_name.analyzed) {
+            && !index_name.analyzed && !served_type_mark(index_name)) {
             const auto scope = type_declaration_scope(array);
             const auto spelling = index_name.text();
             semantic::note_vhdl_unstored_reference(

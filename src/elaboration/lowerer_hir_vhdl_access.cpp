@@ -2049,7 +2049,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
         const auto* rhs_type = null_literal(source.operands[1])
             ? nullptr : access_type(source.operands[1]);
         const auto* type = lhs_type != nullptr ? lhs_type : rhs_type;
-        if (type == nullptr || (lhs_type != nullptr && rhs_type != nullptr
+        // A mirror of STD.REFLECTION (2019 16.12): its access type has no
+        // declaration, and typing found one type for both operands (12.5).
+        const bool mirrors = type == nullptr
+            && std::ranges::any_of(source.operands, [&](const semantic::ExpressionId id) {
+                   const auto operand = specialized_hir_unit_->find_expression(id);
+                   return operand && operand->vhdl != nullptr
+                       && operand->vhdl->type.kind
+                           == semantic::vhdl::TypeIdentity::Kind::served;
+               });
+        if ((type == nullptr && !mirrors) || (lhs_type != nullptr && rhs_type != nullptr
                 && lhs_type->id != rhs_type->id)) {
             report(
                 "FSIM-ELAB-VHACCESS-019",
