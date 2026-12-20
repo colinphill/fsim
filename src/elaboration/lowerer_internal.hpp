@@ -10892,6 +10892,10 @@ private:
     std::vector<std::size_t> hir_body_dependencies_;
     void append_implicit_signal_dependency(
         const runtime::simir::Sensitivity& dependency, bool body);
+    // The signals a VHDL expression names although its value is constant
+    // (`f(s)`, f returning a literal): they stay in the sensitivity set
+    // (IEEE 1076-2008 10.2).
+    void record_folded_hir_dependencies(semantic::ExpressionId expression_id);
     // The signal a call associates with a signal formal of mode in or inout.
     void record_hir_signal_actual(const HirRuntimeBinding& actual);
     // Static storage of called tasks and functions. Their bodies' reads of

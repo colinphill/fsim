@@ -20920,6 +20920,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         packed->bits.size(), *domain);
                     process_.operations.emplace_back(LoadConstant {
                         destination, std::move(constant) });
+                    record_folded_hir_dependencies(expression_id);
                     return destination;
                 } catch (const std::invalid_argument&) {
                     // Unsupported or malformed packed values remain on the
@@ -21031,6 +21032,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                                             : frontend::ValueDomain::Bit2);
             const auto destination = load_constant(unsigned_value(
                     static_cast<std::uint64_t>(*value), *width), domain);
+            record_folded_hir_dependencies(expression_id);
             return destination;
         }
     }
@@ -29569,10 +29571,25 @@ report(
             return std::nullopt;
         }
         const auto dependency_begin = implicit_signal_dependencies_.size();
+        const auto slot_dependency_begin = hir_slot_reads_.size();
         const auto input = lower_hir_expression(
             source.operands.front(), *source_width);
         if (!input) {
             return std::nullopt;
+        }
+        // A static slice or element of a signal is the longest static
+        // prefix the statement waits on (IEEE 1076-2008 10.2).
+        if (constant_selection && expression->vhdl != nullptr
+            && (implicit_signal_dependencies_.size() != dependency_begin
+                || hir_slot_reads_.size() != slot_dependency_begin)) {
+            if (const auto selected = hir_dependency_part(
+                    expression_id, hir_process_scope_);
+                selected && selected->part) {
+                implicit_signal_dependencies_.resize(dependency_begin);
+                hir_slot_reads_.resize(slot_dependency_begin);
+                record_implicit_signal_dependency(selected->signal,
+                    selected->part->offset, selected->part->width);
+            }
         }
         if (constant_selection && expression->systemverilog != nullptr) {
             if (const auto selected = hir_static_signal_sensitivity(

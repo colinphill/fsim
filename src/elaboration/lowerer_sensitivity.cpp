@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_internal.hpp"
 
+#include "fsim/support/stack_growth.hpp"
+
 #include <limits>
 #include <stdexcept>
 
@@ -47,6 +49,51 @@ void Lowerer::record_hir_signal_actual(const HirRuntimeBinding& actual)
     for (const auto& part : actual.signal_parts) {
         record_hir_signal_actual(part);
     }
+}
+
+void Lowerer::record_folded_hir_dependencies(
+    const semantic::ExpressionId expression_id)
+{
+    using Attribute = semantic::vhdl::PredefinedAttribute;
+    using Kind = semantic::vhdl::ExpressionKind;
+    const auto visit = [&](const auto& self, const semantic::ExpressionId id,
+                           const bool whole) -> void {
+        const auto expression = specialized_hir_unit_->find_expression(id);
+        if (!expression || expression->vhdl == nullptr) {
+            return;
+        }
+        const auto& source = *expression->vhdl;
+        // The prefix of an attribute of its type or bounds (`s'length`) is
+        // not read: no event on it can change the value.
+        const bool bounds = source.predefined_attribute
+            && (*source.predefined_attribute <= Attribute::ascending
+                || *source.predefined_attribute == Attribute::element
+                || *source.predefined_attribute == Attribute::subtype);
+        const bool compound = source.kind == Kind::binary
+            || source.kind == Kind::unary || source.kind == Kind::aggregate
+            || (source.kind == Kind::call && !source.predefined_attribute);
+        if (!bounds && !compound) {
+            // A folded name is a constant's; a name within a folded
+            // expression can be a signal's.
+            if (!whole) {
+                for (const auto& entry :
+                    hir_signal_dependency_detail(id, hir_process_scope_)) {
+                    record_implicit_signal_dependency(entry.signal,
+                        entry.part ? entry.part->offset : 0U,
+                        entry.part ? entry.part->width : 0U);
+                }
+            }
+            return;
+        }
+        for (std::size_t index = bounds ? 1U : 0U;
+            index < source.operands.size(); ++index) {
+            support::with_stack([&] { self(self, source.operands[index], false); });
+        }
+        for (const auto& association : source.associations) {
+            support::with_stack([&] { self(self, association.value, false); });
+        }
+    };
+    visit(visit, expression_id, true);
 }
 
 void Lowerer::record_implicit_signal_dependency(
