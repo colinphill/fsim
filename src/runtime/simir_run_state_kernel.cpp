@@ -246,7 +246,9 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
         "running fork child's random stream");
     FSIM_RS_IDLE("kernel.impl", touched_);
     FSIM_RS_IDLE("kernel.impl", round_before_);
-    busy(!touched_.empty() || !round_before_.empty(), "round commit lists");
+    FSIM_RS_IDLE("kernel.impl", round_words_);
+    busy(!touched_.empty() || !round_before_.empty() || !round_words_.empty(),
+        "round commit lists");
     FSIM_RS_IDLE("kernel.impl", expanded_groups_);
     busy(!expanded_groups_.empty(), "expanded dispatch groups");
     FSIM_RS_IDLE("kernel.impl", buckets_);

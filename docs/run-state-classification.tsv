@@ -981,6 +981,7 @@ kernel.impl	random_live_	W	a running fork child's random state, copied in when i
 kernel.impl	random_live_thread_	S	no_slot for every member at every save point (no thread runs): the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	touched_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	round_before_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
+kernel.impl	round_words_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	write_storage_	W	backing store of a write queue, kept for its capacity; the queue's count (writes_, parked_writes_) is the state at rest and is checked
 kernel.impl	writes_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	profile_deopts_	Prof	profile counters

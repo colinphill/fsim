@@ -6806,12 +6806,7 @@ void Interpreter::Impl::StaticKernel::note_unchanged_transactions(
         if (!std::ranges::binary_search(transaction_slots_, slot_index)) {
             continue;
         }
-        const auto& commit = commit_slots_[slot_index];
-        const auto words = static_cast<std::size_t>(commit.planes) * commit.words;
-        const auto* const before = round_before_.data() + commit.before;
-        if (commit.touched
-            && !std::equal(before, before + words,
-                arena_.data() + commit.offset)) {
+        if (!commit_unchanged(commit_slots_[slot_index])) {
             continue;
         }
         if (std::ranges::find(noted, slot_index) == noted.end()) {
@@ -6823,6 +6818,115 @@ void Interpreter::Impl::StaticKernel::note_unchanged_transactions(
             SignalChangeOrigin { ProcessSchedulingDomain::generic,
                 SchedulerPhase::active });
     }
+}
+
+void Interpreter::Impl::StaticKernel::commit_touch(const std::uint32_t slot_index)
+{
+    auto& slot = commit_slots_[slot_index];
+    if (slot.touched == CommitTouch::none) {
+        slot.touched = CommitTouch::whole;
+        const auto words = static_cast<std::size_t>(slot.planes) * slot.words;
+        slot.before = static_cast<std::uint32_t>(round_before_.size());
+        const auto* current = arena_.data() + slot.offset;
+        // A few words: a loop, not a library call.
+        for (std::size_t word = 0U; word < words; ++word) {
+            round_before_.push_back(current[word]);
+        }
+        touched_.push_back(slot_index);
+    } else if (slot.touched == CommitTouch::words) {
+        commit_save_whole(slot);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::commit_save_whole(CommitSlot& slot)
+{
+    const auto at = round_before_.size();
+    const auto* const current = arena_.data() + slot.offset;
+    round_before_.insert(round_before_.end(), current,
+        current + static_cast<std::size_t>(slot.planes) * slot.words);
+    for (auto index = slot.before; index != static_kernel_detail::no_slot;
+         index = round_words_[index].next) {
+        const auto& saved = round_words_[index];
+        for (std::uint32_t plane = 0U; plane < slot.planes; ++plane) {
+            round_before_[at + static_cast<std::size_t>(plane) * slot.words + saved.word]
+                = saved.planes[plane];
+        }
+    }
+    slot.before = static_cast<std::uint32_t>(at);
+    slot.touched = CommitTouch::whole;
+}
+
+void Interpreter::Impl::StaticKernel::commit_touch_field(const std::uint32_t slot_index,
+    const std::uint32_t offset, const std::uint32_t width)
+{
+    // Below this size the whole value is as cheap to save as a word, and a
+    // round that writes more words than this saves the whole value.
+    constexpr std::uint32_t least_words = 8U;
+    constexpr std::uint32_t most_saved = 16U;
+    auto& slot = commit_slots_[slot_index];
+    if (slot.touched == CommitTouch::whole) {
+        return;
+    }
+    if (slot.words <= least_words || slot.resolved) {
+        commit_touch(slot_index);
+        return;
+    }
+    if (slot.touched == CommitTouch::none) {
+        slot.touched = CommitTouch::words;
+        slot.before = static_kernel_detail::no_slot;
+        touched_.push_back(slot_index);
+    }
+    const auto* const current = arena_.data() + slot.offset;
+    const auto last = (offset + width - 1U) / 64U;
+    for (auto word = offset / 64U; word <= last; ++word) {
+        std::uint32_t count { };
+        auto index = slot.before;
+        while (index != static_kernel_detail::no_slot && round_words_[index].word != word) {
+            index = round_words_[index].next;
+            ++count;
+        }
+        if (index != static_kernel_detail::no_slot) {
+            continue;
+        }
+        if (count == most_saved) {
+            commit_save_whole(slot);
+            return;
+        }
+        RoundWord saved { slot.before, word, { } };
+        for (std::uint32_t plane = 0U; plane < slot.planes; ++plane) {
+            saved.planes[plane] = current[static_cast<std::size_t>(plane) * slot.words + word];
+        }
+        slot.before = static_cast<std::uint32_t>(round_words_.size());
+        round_words_.push_back(saved);
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::commit_unchanged(const CommitSlot& slot) const
+{
+    const auto* const current = arena_.data() + slot.offset;
+    if (slot.touched == CommitTouch::words) {
+        for (auto index = slot.before; index != static_kernel_detail::no_slot;
+             index = round_words_[index].next) {
+            const auto& saved = round_words_[index];
+            for (std::uint32_t plane = 0U; plane < slot.planes; ++plane) {
+                if (saved.planes[plane]
+                    != current[static_cast<std::size_t>(plane) * slot.words + saved.word]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (slot.touched == CommitTouch::whole) {
+        const auto words = static_cast<std::size_t>(slot.planes) * slot.words;
+        const auto* const before = round_before_.data() + slot.before;
+        for (std::size_t word = 0U; word < words; ++word) {
+            if (before[word] != current[word]) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void Interpreter::Impl::StaticKernel::commit_writes()
@@ -6842,21 +6946,10 @@ void Interpreter::Impl::StaticKernel::commit_writes()
         }
     }
     const auto touch = [&](const std::uint32_t slot_index)
-        __attribute__((always_inline)) -> CommitSlot& {
-        auto& slot = commit_slots_[slot_index];
-        if (!slot.touched) {
-            slot.touched = true;
-            const auto words = static_cast<std::size_t>(slot.planes) * slot.words;
-            const auto at = round_before_.size();
-            slot.before = static_cast<std::uint32_t>(at);
-            const auto* current = arena_.data() + slot.offset;
-            // A few words: a loop, not a library call.
-            for (std::size_t word = 0U; word < words; ++word) {
-                round_before_.push_back(current[word]);
-            }
-            touched_.push_back(slot_index);
+        __attribute__((always_inline)) {
+        if (commit_slots_[slot_index].touched != CommitTouch::whole) {
+            commit_touch(slot_index);
         }
-        return slot;
     };
     const auto count = writes_.count;
     if (impl_.driver_transaction_hook) {
@@ -6911,7 +7004,8 @@ void Interpreter::Impl::StaticKernel::commit_writes()
             if (pending.tracks_writer) {
                 last_writer_[item.slot] = member_process_[item.member];
             }
-            if (!pending.touched && item.offset + item.width <= 64U) {
+            if (pending.touched == CommitTouch::none
+                && item.offset + item.width <= 64U) {
                 // Most assignments rewrite the value a signal already
                 // holds; one that leaves an untouched slot as it is needs
                 // neither its prior value saved nor a change check. (The
@@ -6939,7 +7033,10 @@ void Interpreter::Impl::StaticKernel::commit_writes()
                     }
                 }
             }
-            const auto& slot = touch(item.slot);
+            const auto& slot = pending;
+            if (slot.touched != CommitTouch::whole) {
+                commit_touch_field(item.slot, item.offset, item.width);
+            }
             if (item.offset + item.width <= 64U) {
                 // store_planes_word's narrow case, inline.
                 auto* const base = arena_.data() + slot.offset;
@@ -7167,15 +7264,24 @@ void Interpreter::Impl::StaticKernel::commit_writes()
     }
     for (const auto slot_index : touched_) {
         auto& slot = commit_slots_[slot_index];
-        slot.touched = false;
-        const auto words = static_cast<std::size_t>(slot.planes) * slot.words;
-        const auto* before = round_before_.data() + slot.before;
-        const auto* current = arena_.data() + slot.offset;
-        bool same = true;
-        for (std::size_t word = 0U; word < words && same; ++word) {
-            same = before[word] == current[word];
-        }
-        if (!same) {
+        const bool same = commit_unchanged(slot);
+        if (same) {
+            slot.touched = CommitTouch::none;
+        } else {
+            // A change of one word is reported as that field; anything else
+            // that reads the prior value gets all of it.
+            const bool one_word = slot.touched == CommitTouch::words
+                && round_words_[slot.before].next == static_kernel_detail::no_slot;
+            const bool history = slot_index < slot_history_.size()
+                && slot_history_[slot_index] != no_slot;
+            const bool general = slot_index >= slot_notify_.size()
+                || slot_notify_[slot_index].general;
+            if (slot.touched == CommitTouch::words
+                && (history || shadow_ != nullptr || worker_lane_ != nullptr
+                    || overrides_active_ != 0U || (general && !one_word))) {
+                commit_save_whole(slot);
+            }
+            const auto touched = std::exchange(slot.touched, CommitTouch::none);
             if (quiet_commit_) {
                 ++quiet_changes_;
                 if (slot_index < slot_history_.size()
@@ -7193,7 +7299,18 @@ void Interpreter::Impl::StaticKernel::commit_writes()
                           << " = " << slot_value(slot_index).to_msb_string()
                           << '\n';
             }
-            slot_changed(slot_index, 0U, before);
+            if (touched == CommitTouch::whole) {
+                slot_changed(slot_index, 0U, round_before_.data() + slot.before);
+            } else {
+                const auto& saved = round_words_[slot.before];
+                const auto* const current = arena_.data() + slot.offset + saved.word;
+                std::uint64_t changed { };
+                for (std::uint32_t plane = 0U; plane < slot.planes; ++plane) {
+                    changed |= saved.planes[plane]
+                        ^ current[static_cast<std::size_t>(plane) * slot.words];
+                }
+                slot_changed(slot_index, changed, nullptr, saved.word * 64U);
+            }
             if (!slot_conversions_.empty()) {
                 for (const auto member : slot_conversions_[slot_index]) {
                     if (conversion_queued_[member] == 0U) {
@@ -7210,6 +7327,7 @@ void Interpreter::Impl::StaticKernel::commit_writes()
     }
     touched_.clear();
     round_before_.clear();
+    round_words_.clear();
     if (!conversion_queue_.empty() && !running_conversions_) {
         run_conversions();
     }

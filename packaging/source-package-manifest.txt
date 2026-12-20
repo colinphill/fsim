@@ -2631,6 +2631,7 @@ tests/fixtures/compliance/bf_vhdl_unconstrained_wide_element_reads.vhd
 tests/fixtures/compliance/bf_vhdl_update_program_results.vhd
 tests/fixtures/compliance/bf_vhdl_value_sized_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_view_element_position.vhd
+tests/fixtures/compliance/bf_vhdl_wide_signal_element_commits.vhd
 tests/fixtures/compliance/d7_analysis_mode_legal.vhd
 tests/fixtures/compliance/d8_aggregate_unconstrained_rows.vhd
 tests/fixtures/compliance/d8_alias_element_slice.vhd

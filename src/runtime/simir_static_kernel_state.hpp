@@ -6209,6 +6209,13 @@ private:
     void debug_stop(std::uint32_t paused);
     std::vector<std::uint32_t> touched_;
     std::vector<std::uint64_t> round_before_;
+    /// A word of a wide slot before the round wrote it (commit_touch_field).
+    struct RoundWord {
+        std::uint32_t next { };
+        std::uint32_t word { };
+        std::array<std::uint64_t, 4U> planes { };
+    };
+    std::vector<RoundWord> round_words_;
     /// VHDL delta mode: the round's assignments (word writes and references
     /// to pending_generic_), in program order.
     std::vector<StaticKernelWrite> write_storage_;
@@ -6431,18 +6438,29 @@ private:
     /// What a VHDL round's commit needs of each slot, 16 bytes apiece so
     /// four share a cache line (commit_round touches nothing else for a
     /// slot that does not change).
+    enum class CommitTouch : std::uint8_t { none, whole, words };
     struct CommitSlot {
         std::uint32_t offset { };
-        /// Where the round saved the slot's prior value (round_before_), once
-        /// `touched`.
+        /// Where the round saved the slot's prior value: the whole value in
+        /// round_before_ (CommitTouch::whole), or the last of its saved words
+        /// in round_words_ (CommitTouch::words).
         std::uint32_t before { };
         std::uint32_t words { };
         std::uint8_t planes { };
-        bool touched { };
+        CommitTouch touched { CommitTouch::none };
         bool tracks_writer { };
         bool resolved { };
     };
     std::vector<CommitSlot> commit_slots_;
+    /// Saves the slot's value before the round's first write to it.
+    void commit_touch(std::uint32_t slot);
+    /// The same for a write of `width` bits at `offset`: a wide slot (a
+    /// memory held in a signal) saves the words written, not its value.
+    void commit_touch_field(std::uint32_t slot, std::uint32_t offset, std::uint32_t width);
+    /// Turns a slot's saved words into its whole prior value.
+    void commit_save_whole(CommitSlot& slot);
+    /// Whether the round left the slot's value as it was.
+    [[nodiscard]] bool commit_unchanged(const CommitSlot& slot) const;
     /// The source of `process` on a resolved slot (Slot::net_processes).
     [[nodiscard]] std::uint32_t net_source_index(std::uint32_t slot,
         ProcessId process) const;
