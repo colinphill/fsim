@@ -37,8 +37,10 @@
 # order listed, and must pass the checks above on its own (PASS, no error,
 # failure or fatal report; on gate lanes the same output on a second run).
 # Every top runs even after one fails; the test then fails naming each
-# failing top. Such a file takes no with=, before=, bind=, generic= or
-# expected-errors companion. FSIM_COMPLIANCE_OUTPUT_DIR (environment), when
+# failing top. Such a file takes no with=, before=, bind= or generic=. Its
+# expected-errors companion, if any, lists each top's expected reports after a
+# line [top=<top as in the header>]; each top's reports are accounted for as a
+# single design's are. FSIM_COMPLIANCE_OUTPUT_DIR (environment), when
 # set, receives each top's elaborate and simulate output as
 # <fixture>.<index>.out, for comparing a topic file with the tests it holds.
 
@@ -124,11 +126,10 @@ list(GET tops 0 top)
 get_filename_component(fixture_stem_check "${FSIM_FIXTURE}" NAME_WE)
 get_filename_component(fixture_directory_check "${FSIM_FIXTURE}" DIRECTORY)
 if(top_count GREATER 1 AND (NOT with STREQUAL "" OR NOT before STREQUAL ""
-   OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""
-   OR EXISTS "${fixture_directory_check}/${fixture_stem_check}.expected-errors"))
+   OR NOT bindings STREQUAL "" OR NOT generics STREQUAL ""))
   message(FATAL_ERROR
     "${FSIM_FIXTURE}: a file with several tops takes no with=, before=, "
-    "bind=, generic= or expected-errors companion")
+    "bind= or generic=")
 endif()
 
 get_filename_component(fixture_name "${FSIM_FIXTURE}" NAME_WE)
@@ -313,6 +314,32 @@ if(top_count GREATER 1)
       text "${text}")
     set(${out} "${text}" PARENT_SCOPE)
   endfunction()
+  # The companion's [top=...] sections: expected_<index> holds that top's lines.
+  set(several_expected_file
+    "${fixture_directory_check}/${fixture_stem_check}.expected-errors")
+  if(EXISTS "${several_expected_file}")
+    file(STRINGS "${several_expected_file}" several_expected_lines)
+    set(section "")
+    foreach(line IN LISTS several_expected_lines)
+      if(line STREQUAL "" OR line MATCHES "^#")
+        continue()
+      endif()
+      if(line MATCHES "^\\[top=(.+)\\]$")
+        list(FIND tops "${CMAKE_MATCH_1}" section)
+        if(section EQUAL -1)
+          message(FATAL_ERROR "${several_expected_file}: [top=${CMAKE_MATCH_1}] "
+            "names no top of ${fixture_name}")
+        endif()
+        math(EXPR section "${section} + 1")
+        continue()
+      endif()
+      if(section STREQUAL "")
+        message(FATAL_ERROR "${several_expected_file}: a line before the first "
+          "[top=...] section: ${line}")
+      endif()
+      list(APPEND expected_${section} "${line}")
+    endforeach()
+  endif()
   set(failures "")
   set(top_index 0)
   foreach(each_top IN LISTS tops)
@@ -325,9 +352,38 @@ if(top_count GREATER 1)
       set(problem "elaborate failed (${result})")
     else()
       run_top_step(result simulated simulate --engine "${FSIM_ENGINE}")
-      if(NOT result STREQUAL "0")
+      # Each listed report accounts for one printed report, from the
+      # simulation or else from the elaborate step.
+      set(remaining_simulated "${simulated}")
+      set(remaining_elaborated "${elaborated}")
+      foreach(expected IN LISTS expected_${top_index})
+        string(FIND "${remaining_simulated}" "${expected}" expected_at)
+        if(NOT expected_at EQUAL -1)
+          string(LENGTH "${expected}" expected_length)
+          math(EXPR expected_end "${expected_at} + ${expected_length}")
+          string(SUBSTRING "${remaining_simulated}" 0 ${expected_at} expected_before)
+          string(SUBSTRING "${remaining_simulated}" ${expected_end} -1 expected_after)
+          set(remaining_simulated "${expected_before}${expected_after}")
+          continue()
+        endif()
+        string(FIND "${remaining_elaborated}" "${expected}" expected_at)
+        if(NOT expected_at EQUAL -1)
+          string(LENGTH "${expected}" expected_length)
+          math(EXPR expected_end "${expected_at} + ${expected_length}")
+          string(SUBSTRING "${remaining_elaborated}" 0 ${expected_at} expected_before)
+          string(SUBSTRING "${remaining_elaborated}" ${expected_end} -1 expected_after)
+          set(remaining_elaborated "${expected_before}${expected_after}")
+          continue()
+        endif()
+        string(CONCAT problem "did not print the expected report (or printed "
+          "it fewer times than listed): ${expected}")
+        break()
+      endforeach()
+      if(NOT problem STREQUAL "")
+        # reported below
+      elseif(NOT result STREQUAL "0")
         set(problem "simulate failed (${result})")
-      elseif("${elaborated}${simulated}" MATCHES "(error|failure|fatal)\\[")
+      elseif("${remaining_elaborated}${remaining_simulated}" MATCHES "(error|failure|fatal)\\[")
         set(problem "reported an error")
       elseif(no_warnings AND simulated MATCHES "warning\\[")
         set(problem "printed a warning")

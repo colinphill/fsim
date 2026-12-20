@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Expected reports of the guard's tops (see two_tops_fail.vhd).
+[top=gc]
+18:17: error[FSIM-HDL-REPORT]: gc listed
+[top=gd]
+22:17: error[FSIM-HDL-REPORT]: gd never prints this

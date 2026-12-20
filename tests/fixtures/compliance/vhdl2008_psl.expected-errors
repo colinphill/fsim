@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+# Expected reports of the tops of vhdl2008_psl.vhd (run_compliance.cmake).
+[top=m45_vhdl_constant_initializer_reports(t)]
+# The elaboration-time reports of the two instances' constant initializers
+# and index bound (IEEE 1076-2008 14.4.2.1, 14.4.2.5, 10.3, 10.4): one note
+# per instance for each function, once however often the constant is read,
+# and one warning for the W = 4 instance. Vivado xsim 2025.2.1 prints none
+# of them (see the fixture's header).
+constant reports: make_mask ran
+constant reports: make_mask ran
+constant reports: twice ran
+constant reports: twice ran
+constant reports: last ran
+constant reports: last ran
+constant reports: make_mask n is four
+[top=m45_vhdl_elaboration_memo_reports(t)]
+# The elaboration-time reports of the four instances' initializers (IEEE
+# 1076-2008 14.4.2.5, 10.3, 10.4): one note per instance and one warning per
+# W = 4 instance. Vivado xsim 2025.2.1 prints none of them (see the
+# fixture's header).
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom W is four
+elaboration memo: init_rom W is four
+[top=e2_audit_fixed_arith_4f(test)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+200:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+201:63: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+201:84: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+203:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:remainder(ufixed) Division by zero
+206:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:remainder(ufixed) Division by zero
+209:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero
+210:63: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero
+210:84: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero
+[top=e2_audit_fixed_misc_14(audit)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+461:14: error[FSIM-HDL-REPORT]: NUMERIC_STD."?>": '-' found in compare string
+[top=e2_audit_fixed_misc_16(audit)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+715:15: error[FSIM-HDL-REPORT]: NUMERIC_STD."?>": '-' found in compare string
+[top=e2_audit_fixed_misc_22(audit)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+912:14: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:from_hstring: Bad string X.8
+[top=vhdl_fixed_null_truncation_reports_20261128(sim)]
+# Warnings the fixed_generic_pkg body issues (IEEE 1076-2019 G.4); each
+# must be printed (Vivado xsim 2025.2.1 prints the same lines).
+"?=": null detected, returning X
+"?/=": null detected, returning X
+"?<": null detected, returning X
+TO_UFIXED(REAL): vector truncated
+TO_SFIXED(REAL): vector truncated
+TO_UFIXED(NATURAL): vector truncated
+[top=e2_audit_float_13(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+1211:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+1217:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+[top=e2_audit_float_3(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+1476:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+1484:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+1492:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+[top=m44_numeric_zero_divisor(t)]
+# The reports of the NUMERIC_STD body's DIVMOD (IEEE 1076-2008 G.2) for a
+# zero divisor longer than the dividend: one "by zero" report and one
+# "internal error" report per '1' element of the dividend, for each of the
+# four divisions (exact lines, each listed as many times as it is printed:
+# the dividend 0101 has two '1' elements; run_compliance.cmake counts them).
+1777:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+1777:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1777:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1779:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+1779:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1779:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1789:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+1789:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1789:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1791:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+1791:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+1791:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+[top=be_vhdl_psl_next_at_run_end(a)]
+# IEEE 1850-2010 4.4.5, 6.2.1.3: last is '1' at the final sample (25 ns);
+# the strong next! and next_e! need a later cycle and fail at the end of
+# the run (run_compliance.cmake counts the lines). The weak forms (A1, A4)
+# hold.
+error[FSIM-HDL-REPORT]: A2 failed
+error[FSIM-HDL-REPORT]: A5 failed
+[top=be_vhdl_psl_sere_at_run_end(a)]
+# IEEE 1850-2010 6.1.2: a is '1' at the final sample (15 ns); the strong
+# SERE {a; b}! needs a later cycle and fails at the end of the run
+# (run_compliance.cmake counts the lines). The weak forms (W1-W4) hold.
+error[FSIM-HDL-REPORT]: S1 failed
+[top=m44_psl_typed_leaves(a)]
+# IEEE 1850-2010 7.1.1: the report Strings of the failing directives limit
+# (n = 2 at the third tick, 3 at the fourth) and call (n odd).
+error[FSIM-HDL-REPORT]: limit n=2
+error[FSIM-HDL-REPORT]: limit n=3
+error[FSIM-HDL-REPORT]: call n=1
+error[FSIM-HDL-REPORT]: call n=3
+[top=m44_psl_vunit_binding(a)]
+# IEEE 1850-2010 7.1.1, 7.2: the entity directive in instance u2 (req
+# without go at the second tick) and the entity-bound vunit directive in
+# both instances (go low at the third tick after req at the second).
+error[FSIM-HDL-REPORT]: entity_check failed
+error[FSIM-HDL-REPORT]: go missing in a1
+error[FSIM-HDL-REPORT]: go missing in a2
+[top=m45_psl_directive_attempts(a)]
+# IEEE 1850-2010 4.4.5, 6.2.1.6, 7.1.1: each failing directive reports
+# once (run_compliance.cmake counts the lines). A1 fails at 35 ns (b is
+# '0' the cycle after a), A2 at 55 ns (c holds), A3 at 25 ns (a without
+# b), A4 at the first cycle (b is '0'); A5 holds at the first cycle, the
+# only one it checks.
+error[FSIM-HDL-REPORT]: A1 failed
+error[FSIM-HDL-REPORT]: A2 failed
+error[FSIM-HDL-REPORT]: A3 failed
+error[FSIM-HDL-REPORT]: A4 failed
+[top=m45_psl_strong_operators(a)]
+# IEEE 1850-2010 6.2.1.3, 6.2.1.6, 6.1.2, 7.1.1: the failing directives'
+# report Strings. next_fails, next_e_fails and sere_fails fail at tick 3
+# (done and ack are '0'); until_fails at tick 4 (busy is '0' before
+# `ack and not done` ever holds); before_fails at tick 4 (ack holds in the
+# cycle done first does, and before! needs done strictly before);
+# eventually_open when the run ends (ack and req never hold together).
+error[FSIM-HDL-REPORT]: eventually_open
+error[FSIM-HDL-REPORT]: next_fails
+error[FSIM-HDL-REPORT]: next_e_fails
+error[FSIM-HDL-REPORT]: until_fails
+error[FSIM-HDL-REPORT]: before_fails
+error[FSIM-HDL-REPORT]: sere_fails
+[top=e2_audit_vital_25(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+2184:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the output portion of a Truth/State table.B
+2190:5: error[FSIM-HDL-REPORT]: VitalStateTable: Illegal symbol in the output portion of a Truth/State table./
+[top=e3_vital_state_table_length(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+2224:5: error[FSIM-HDL-REPORT]: VitalStateTable: Vector (array) lengths not equal. PreviousDataIn<DataIn
+[top=e3_vital_state_table_symbol(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+2268:5: error[FSIM-HDL-REPORT]: VitalStateTable: Illegal symbol in the input portion of a Truth/State table.Z
+2276:5: error[FSIM-HDL-REPORT]: VitalStateTable: Illegal symbol in the state portion of a State table.S
+[top=e3_vital_truth_table_symbol(t)]
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+2323:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+2325:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+2331:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+2337:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z

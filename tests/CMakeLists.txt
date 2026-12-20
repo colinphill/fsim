@@ -7241,7 +7241,8 @@ if(TARGET fsim)
       -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/run_compliance.cmake")
   set_tests_properties(fsim.compliance-runner-several-tops-guard PROPERTIES
     LABELS "application;compliance;negative"
-    PASS_REGULAR_EXPRESSION "== top 1 ga: did not print PASS.*== top 2 gb: reported an error"
+    PASS_REGULAR_EXPRESSION "== top 1 ga: did not print PASS.*== top 2 gb: reported an error.*== top 4 gd: did not print the expected report"
+    FAIL_REGULAR_EXPRESSION "== top 3 gc"
     TIMEOUT 300)
   # The bytecode tier deoptimizes at the 12th write-back the kernel elided
   # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
