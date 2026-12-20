@@ -1765,6 +1765,38 @@ Lowerer::hir_vhdl_initialized_object_subtype(
     const auto value = specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_expression(initializer)
         : std::nullopt;
+    // The element subtype of an array whose element bounds are open too.
+    const auto open_rows = [&]()
+        -> std::optional<semantic::vhdl::SubtypeIndication> {
+        const auto* base = specialized_hir_unit_ != nullptr
+                && declared.type_mark.target.valid()
+            ? semantic::vhdl_base_type_definition(
+                  *specialized_hir_unit_, declared.type_mark.target)
+            : nullptr;
+        if (base == nullptr || base->form != semantic::vhdl::TypeForm::array
+            || !base->element_subtype) {
+            return std::nullopt;
+        }
+        auto element = hir_vhdl_chain_element_subtype(
+            declared, *base->element_subtype);
+        const auto element_shape = hir_vhdl_subtype_shape(element, scope);
+        return element_shape && !element_shape->ranges.empty()
+                && !element_shape->complete()
+            ? std::optional { std::move(element) }
+            : std::nullopt;
+    };
+    // Its bounds as the aggregate's first row gives them (9.3.3.3).
+    const auto row_shape = [&]() -> std::optional<HirVhdlShape> {
+        const auto element = value->vhdl->associations.empty()
+            ? std::nullopt : open_rows();
+        const auto row = element
+            ? hir_vhdl_initialized_object_subtype(
+                  value->vhdl->associations.front().value, *element, scope)
+            : std::nullopt;
+        auto inferred = row ? hir_vhdl_subtype_shape(*row, scope)
+                            : std::nullopt;
+        return inferred && inferred->complete() ? inferred : std::nullopt;
+    };
     if ((!shape || !shape->complete()) && value && value->vhdl != nullptr
         && (value->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
             || value->vhdl->kind
@@ -1814,6 +1846,16 @@ Lowerer::hir_vhdl_initialized_object_subtype(
             inferred.form = semantic::vhdl::DeclarationForm::constant;
             inferred.subtype = declared;
             inferred.initializer = initializer;
+            // With the element subtype open too, the rows' own bounds give
+            // the element length the range is counted in.
+            if (aggregate) {
+                if (const auto rows = row_shape()) {
+                    append_constraints(inferred.subtype->element_constraints,
+                        { "" }, *rows);
+                    width = hir_vhdl_positional_aggregate_bits(
+                        initializer, *inferred.subtype, scope).value_or(*width);
+                }
+            }
             if (const auto range = hir_vhdl_unconstrained_constant_range(
                     inferred, *width, hir_process_scope_)) {
                 HirVhdlShape contextual;
@@ -1834,30 +1876,12 @@ Lowerer::hir_vhdl_initialized_object_subtype(
             [](const ElementConstraint& constraint) {
                 return constraint.path == std::vector<std::string> { "" };
             })
-        && declared.type_mark.target.valid()) {
-        const auto* base = semantic::vhdl_base_type_definition(
-            *specialized_hir_unit_, declared.type_mark.target);
-        if (base != nullptr && base->form == semantic::vhdl::TypeForm::array
-            && base->element_subtype) {
-            const auto element = hir_vhdl_chain_element_subtype(
-                declared, *base->element_subtype);
-            const auto element_shape = hir_vhdl_subtype_shape(element, scope);
-            if (element_shape && !element_shape->ranges.empty()
-                && !element_shape->complete()) {
-                const auto element_subtype
-                    = hir_vhdl_initialized_object_subtype(
-                        value->vhdl->associations.front().value, element,
-                        scope);
-                const auto inferred = element_subtype
-                    ? hir_vhdl_subtype_shape(*element_subtype, scope)
-                    : std::nullopt;
-                if (!inferred || !inferred->complete()) {
-                    return std::nullopt;
-                }
-                append_constraints(shape->element_constraints, { "" },
-                    *inferred);
-            }
+        && open_rows()) {
+        const auto rows = row_shape();
+        if (!rows) {
+            return std::nullopt;
         }
+        append_constraints(shape->element_constraints, { "" }, *rows);
     }
     auto subtype = declared;
     apply_hir_vhdl_shape(subtype, *shape, scope);

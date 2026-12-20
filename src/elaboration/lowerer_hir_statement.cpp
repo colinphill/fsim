@@ -6889,6 +6889,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 : std::nullopt;
             if (left && right
                 && (descending ? *left < *right : *left > *right)) {
+                if (const auto assigned = lower_hir_vhdl_null_slice_assignment(
+                        *value, hir_source_span(statement->vhdl->source))) {
+                    return *assigned || assignment_rejected(__LINE__);
+                }
                 if (effect_free_value(effect_free_value, *value, 0U)) {
                     return true;
                 }
@@ -33993,6 +33997,80 @@ bool Lowerer::hir_vhdl_evaluated_before_run(
         hir_vhdl_evaluated_owner_ = specialized_hir_unit_;
     }
     return hir_vhdl_evaluated_before_run_->contains(expression.value());
+}
+
+std::optional<bool> Lowerer::lower_hir_vhdl_null_slice_assignment(
+    const semantic::ExpressionId value, const frontend::SourceSpan& span)
+{
+    const auto node = specialized_hir_unit_->find_expression(value);
+    if (!node || node->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto mismatch = [&] {
+        lower_hir_vhdl_statement_failure(
+            "VHDL array length does not match its target's length", span,
+            runtime::simir::RunTimeCheck::length);
+    };
+    const bool others = node->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        && std::ranges::any_of(node->vhdl->associations,
+            [](const semantic::vhdl::AggregateAssociation& association) {
+                return association.choice_marker
+                    == support::ExpressionMarker::vhdl_others_choice;
+            });
+    const auto shape = hir_vhdl_shape(value);
+    // (OTHERS takes the slice's null bounds, 9.3.3.3.)
+    if (others || hir_vhdl_null_value(value) || (shape && shape->null())) {
+        return lower_hir_vhdl_discarded_value(value);
+    }
+    if (shape && shape->complete() && !shape->ranges.empty()) {
+        if (!lower_hir_vhdl_discarded_value(value)) {
+            return false;
+        }
+        mismatch();
+        return true;
+    }
+    // A length only run time gives.
+    const auto subtype = hir_vhdl_expression_subtype(value);
+    const auto length = allocate_register(64U, frontend::ValueDomain::Integer);
+    if (subtype && hir_vhdl_predefined_string_type(*subtype)) {
+        const auto text = lower_hir_string_expression(value);
+        if (!text) {
+            return false;
+        }
+        const auto characters
+            = allocate_register(32U, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(StringLength { characters, *text });
+        process_.operations.emplace_back(CopyRegister {
+            length, resize_register(characters, 64U, false) });
+    } else {
+        auto profile = hir_vhdl_shaped_call_profile(value);
+        if (!profile) {
+            profile = hir_vhdl_shaped_value_profile(value);
+        }
+        if (!profile || !profile->members.empty()) {
+            return std::nullopt;
+        }
+        const auto container
+            = lower_hir_vhdl_shaped_materialize(*profile, value, span);
+        if (!container) {
+            return false;
+        }
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, *container, length, { }, { },
+            { }, 0U, VhdlShapedAttribute::length, 64U, { } });
+    }
+    const auto empty = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary { BinaryOperator::case_equal, empty,
+        length, load_integer(0, 64U, frontend::ValueDomain::Integer) });
+    const auto check = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        empty, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto failure = static_cast<InstructionIndex>(process_.operations.size());
+    mismatch();
+    process_.operations[check] = Branch { empty,
+        static_cast<InstructionIndex>(process_.operations.size()), failure,
+        UnknownBranchPolicy::when_false };
+    return true;
 }
 
 void Lowerer::lower_hir_vhdl_statement_failure(std::string message,

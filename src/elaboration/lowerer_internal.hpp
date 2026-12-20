@@ -9505,6 +9505,12 @@ private:
     // architecture or package.
     [[nodiscard]] bool hir_vhdl_evaluated_before_run(
         semantic::ExpressionId expression) const;
+    // Assigns `value` to a null slice, which has no elements: the value is
+    // evaluated, and one with elements is a length error (IEEE 1076-2008
+    // 10.5.2.1, 10.6.2.1). None when the value's length is not known here
+    // and no container or string holds it; else whether it was lowered.
+    std::optional<bool> lower_hir_vhdl_null_slice_assignment(
+        semantic::ExpressionId value, const frontend::SourceSpan& span);
     // `Report` + `Halt` of a check that fails whenever the statement
     // executes, as the run-time length check reports it.
     void lower_hir_vhdl_statement_failure(std::string message,
