@@ -3458,6 +3458,10 @@ private:
                 return true;
             }
             const auto& own = *definition->systemverilog;
+            if (own.base.container_form
+                || !own.base.unpacked_dimensions.empty()) {
+                return false;
+            }
             if (own.form == sv::TypeForm::class_handle
                 || own.form == sv::TypeForm::type_parameter
                 || own.form == sv::TypeForm::unresolved
@@ -3465,9 +3469,7 @@ private:
                 return true;
             }
             if (own.form != sv::TypeForm::alias
-                || sv::names_builtin_type(own.base)
-                || own.base.container_form
-                || !own.base.unpacked_dimensions.empty()) {
+                || sv::names_builtin_type(own.base)) {
                 return false;
             }
             if (!own.base.target.target.valid()

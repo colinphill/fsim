@@ -1,7 +1,8 @@
 // fsim: top=sv_imported_union_member_writes std=2017
 // SPDX-License-Identifier: Apache-2.0
 // A delayed write to a member of an object an import makes visible (IEEE 1800-2017 26.3, 7.3, 9.4.5), an
-// element of an array of packed unions or structures.
+// element of an array of packed unions or structures. The lookup self-check (FSIM_VERIFY_LOOKUP_INDEXES=1)
+// stopped on these; a normal run was right before.
 package sv_imported_union_objects;
     typedef union packed { logic [7:0] whole; logic [1:0][3:0] halves; } cell_t;
     typedef struct packed { logic [3:0] high; logic [3:0] low; } pair_t;

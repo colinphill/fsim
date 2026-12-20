@@ -1399,7 +1399,11 @@ private:
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope) const;
     // Advanced by clear_hir_vhdl_query_caches (see hir_unit_cache_epoch).
-    mutable std::uint64_t hir_unit_cache_epoch_ { 1U };
+    mutable std::uint64_t hir_unit_cache_epoch_ { next_hir_unit_cache_epoch() };
+    // A value no lowerer has used: a derived parameter unit is entered by the
+    // lowerer that made it and by those of the shared programs lowered from
+    // it, whose callable frames have the same indices.
+    [[nodiscard]] static std::uint64_t next_hir_unit_cache_epoch() noexcept;
     // A query's width, or that it has none (a value whose bounds are known
     // only at run time), for the cache scope.
     mutable std::unordered_map<HirVhdlQueryKey, std::optional<std::size_t>,

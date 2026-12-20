@@ -46,6 +46,7 @@
 #include "scoped_bindings.hpp"
 
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -16418,6 +16419,12 @@ std::optional<std::int64_t> Lowerer::hir_pure_integral_attempt(
     return result;
 }
 
+std::uint64_t Lowerer::next_hir_unit_cache_epoch() noexcept
+{
+    static std::atomic<std::uint64_t> last { };
+    return last.fetch_add(1U, std::memory_order_relaxed) + 1U;
+}
+
 void Lowerer::clear_hir_vhdl_query_caches() const noexcept
 {
     hir_vhdl_expression_subtype_cache_.clear();
@@ -16429,7 +16436,7 @@ void Lowerer::clear_hir_vhdl_query_caches() const noexcept
     hir_vhdl_function_call_cache_entries_ = 0U;
     // Caches parked in derived parameter units hold entries keyed by the
     // same callable frame indices: they are dropped before their next use.
-    ++hir_unit_cache_epoch_;
+    hir_unit_cache_epoch_ = next_hir_unit_cache_epoch();
 }
 
 void Lowerer::clear_hir_pure_integral_attempt_cache() const noexcept

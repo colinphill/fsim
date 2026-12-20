@@ -40,6 +40,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/symbol.hpp"
@@ -91,6 +92,77 @@ using namespace elaboration_detail;
 using namespace hierarchy_sv_parameters_detail;
 
 namespace {
+
+// Verify mode: whether `selected` is the object that the import statements
+// from `scope` outward make visible as `name` (IEEE 1800-2023 26.3), read from
+// the statements and the packages' own declarations, not through the
+// resolver. An object no such import gives directly (exported by the imported
+// package from another one, 26.6, or of the compilation unit, 3.12.1) must
+// still be one a package declares with that name.
+bool imported_object_agrees(const semantic::CompiledDesign& compiled,
+    const std::string_view name, const semantic::ScopeId scope,
+    const std::optional<semantic::DeclarationId> selected)
+{
+    const auto& hir = compiled.systemverilog_hir;
+    const auto declared_by = [&](const semantic::sv::Unit& package) {
+        std::optional<semantic::DeclarationId> found;
+        for (const auto id : package.declarations) {
+            const auto declaration = compiled.find_declaration(id);
+            if (declaration && declaration->systemverilog != nullptr
+                && declaration->systemverilog->type
+                && declaration->systemverilog->name == name) {
+                found = id;
+            }
+        }
+        return found;
+    };
+    // The objects the imports of one kind in one scope give.
+    const auto given = [&](const std::span<const semantic::sv::Import> imports,
+                           const bool wildcard) {
+        std::vector<semantic::DeclarationId> objects;
+        for (const auto& import : imports) {
+            if (wildcard ? !import.wildcard
+                         : !import.member || import.member->spelling != name) {
+                continue;
+            }
+            for (const auto& unit : hir.units()) {
+                if (unit.kind != semantic::sv::UnitKind::package
+                    || unit.name != import.package.spelling) {
+                    continue;
+                }
+                if (const auto object = declared_by(unit)) {
+                    objects.push_back(*object);
+                }
+            }
+        }
+        return objects;
+    };
+    const auto& scopes = compiled.semantics.scopes();
+    std::optional<semantic::ScopeId> current = scope;
+    for (std::size_t depth { }; current && current->value() < scopes.size()
+         && depth <= scopes.size(); ++depth) {
+        for (const auto position :
+            compiled.systemverilog_import_statements_in_scope(*current)
+                .value_or(std::span<const std::uint32_t> { })) {
+            const auto& imports = hir.statements()[position].imports;
+            for (const bool wildcard : { false, true }) {
+                const auto objects = given(imports, wildcard);
+                if (!objects.empty()) {
+                    return selected
+                        && std::ranges::find(objects, *selected)
+                            != objects.end();
+                }
+            }
+        }
+        current = scopes[current->value()].parent;
+    }
+    return !selected
+        || std::ranges::any_of(hir.units(), [&](const semantic::sv::Unit& unit) {
+               return unit.kind == semantic::sv::UnitKind::package
+                   && declared_by(unit) == selected;
+           });
+}
+
 
 // The type a subtype indication's type mark denotes: the result compile-time
 // analysis stored for it (IEEE 1076-2019 12.3, 12.4), else the spelling
@@ -14326,6 +14398,27 @@ provided_type_of_stored_identity(
                         old ? "found" : "none");
                     semantic::lookup_mismatch("selected union write");
                 }
+                // The text is resolved as the imported object was: the
+                // import statements and package declarations are read too.
+                // (The guard test hands the check another declaration.)
+                auto imported = selected;
+                if (imported
+                    && semantic::lookup_corrupt_requested("imported-union-write")) {
+                    imported = semantic::DeclarationId::from_index(
+                        imported->value() + 1U);
+                }
+                if (written.hierarchical
+                    && written.hierarchical->start
+                        == semantic::sv::HierarchicalStart::upward
+                    && written.hierarchical->components.size() >= 2U
+                    && !imported_object_agrees(compiled,
+                        written.hierarchical->components.front().name.spelling,
+                        written.scope, imported)) {
+                    std::fprintf(stderr,
+                        "selected union write: '%s' is not the imported "
+                        "object\n", written.text.c_str());
+                    semantic::lookup_mismatch("selected union write: import");
+                }
             }
             if (!selected) {
                 continue;
@@ -17070,6 +17163,36 @@ provided_type_of_stored_identity(
         const semantic::ExpressionId id)
     {
         return vhdl_expression_calls_function(specialization, id, true);
+    }
+
+    // Whether an expression is a call of the predefined MINIMUM or MAXIMUM of
+    // two values of one array type: the value returned is one of them, with
+    // its own index range (IEEE 1076-2008 5.3.2.4).
+    bool vhdl_extremum_call(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::ExpressionId id)
+    {
+        const auto expression = specialization.find_expression(id);
+        if (!expression || expression->vhdl == nullptr
+            || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+            || expression->vhdl->operands.size() != 2U
+            || expression->vhdl->resolved_declaration) {
+            return false;
+        }
+        using Operation = semantic::vhdl::PredefinedOperation;
+        if (expression->vhdl->predefined_operation == Operation::minimum
+            || expression->vhdl->predefined_operation == Operation::maximum) {
+            return true;
+        }
+        const auto row = expression->vhdl->resolved_standard;
+        if (row == support::StandardDeclaration::none) {
+            return false;
+        }
+        static const auto minimum_symbol = support::vhdl_symbol("minimum");
+        static const auto maximum_symbol = support::vhdl_symbol("maximum");
+        const auto designator = support::vhdl_symbol(
+            semantic::vhdl_standard_catalog()[support::catalog_row(row)].name);
+        return designator == minimum_symbol || designator == maximum_symbol;
     }
 
     // The subtype a block port takes from a whole-signal actual: the
@@ -26856,6 +26979,7 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
         && subtype->domain == semantic::vhdl::ValueDomain::string;
     if (!subtype
         || (text
+            && !vhdl_extremum_call(specialization, *declaration.initializer)
             && (specialization.evaluate_string_expression(
                     *declaration.initializer)
                 || !vhdl_expression_calls_function(
@@ -33365,7 +33489,8 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             || !formal->vhdl->subtype || !binding.expression
             || names_object(names_object, *binding.expression, 0U)
             || (!without_call
-                && !calls_function(calls_function, *binding.expression, 0U))) {
+                && !calls_function(calls_function, *binding.expression, 0U)
+                && !vhdl_extremum_call(working_specialization, *binding.expression))) {
             return std::nullopt;
         }
         const auto declared = semantic::CompiledDesignResolver {
@@ -33401,7 +33526,8 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                           *callee->vhdl->callable->return_type, callee->vhdl->scope)
                 : std::nullopt;
             std::optional<std::pair<semantic::vhdl::RangeConstraint, PackedLogic4>> returned;
-            if (result_subtype && result_subtype->unconstrained) {
+            if ((result_subtype && result_subtype->unconstrained)
+                || vhdl_extremum_call(working_specialization, *binding.expression)) {
                 returned = evaluate_compiled_vhdl_call_result(working_specialization,
                     *binding.expression, std::string { evaluation->path }, signals,
                     read_only, containers);

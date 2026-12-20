@@ -2151,6 +2151,7 @@ tests/fixtures/compliance/analysis_errors/signal_as_type_mark.vhd
 tests/fixtures/compliance/analysis_errors/signed_factor.vhd
 tests/fixtures/compliance/analysis_errors/string_index_range.vhd
 tests/fixtures/compliance/analysis_errors/subprogram_instance_signature_none.vhd
+tests/fixtures/compliance/analysis_errors/sv_forward_class_completed_by_array.sv
 tests/fixtures/compliance/analysis_errors/sv_forward_class_completed_by_integer.sv
 tests/fixtures/compliance/analysis_errors/tc847_nested_component_block_architecture_mismatch_batch59.vhd
 tests/fixtures/compliance/analysis_errors/type_mark_bound.vhd
@@ -2557,6 +2558,7 @@ tests/fixtures/compliance/bf_vhdl_mirror_type_class_position.vhd
 tests/fixtures/compliance/bf_vhdl_mixed_shaped_program_copies.vhd
 tests/fixtures/compliance/bf_vhdl_named_aggregate_index_subtype_direction.vhd
 tests/fixtures/compliance/bf_vhdl_named_subtype_bounds.vhd
+tests/fixtures/compliance/bf_vhdl_nested_array_shapes_forwarded.vhd
 tests/fixtures/compliance/bf_vhdl_nested_member_dynamic_index.vhd
 tests/fixtures/compliance/bf_vhdl_nested_out_formal_logic_generic_range.vhd
 tests/fixtures/compliance/bf_vhdl_nested_out_formal_runtime_ranges.vhd
@@ -2674,6 +2676,7 @@ tests/fixtures/compliance/bf_vhdl_string_attribute_range_actual.vhd
 tests/fixtures/compliance/bf_vhdl_string_constant_copy_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_constant_initializer_range.vhd
 tests/fixtures/compliance/bf_vhdl_string_extremum_bounds.vhd
+tests/fixtures/compliance/bf_vhdl_string_extremum_result_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_element_write.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_range_local.vhd
 tests/fixtures/compliance/bf_vhdl_string_formal_slice_bounds.vhd
@@ -3496,6 +3499,7 @@ tests/fixtures/compliance/sv_hierarchical_real_generate_element.sv
 tests/fixtures/compliance/sv_hierarchical_references.sv
 tests/fixtures/compliance/sv_hierarchy_format_shared_instances.sv
 tests/fixtures/compliance/sv_imported_union_member_writes.sv
+tests/fixtures/compliance/sv_imported_union_write_forms.sv
 tests/fixtures/compliance/sv_inherited_class_typedefs.sv
 tests/fixtures/compliance/sv_instance_validation_specialized.sv
 tests/fixtures/compliance/sv_interface_class_types.sv

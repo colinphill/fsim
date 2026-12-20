@@ -4569,7 +4569,17 @@ void Lowerer::check_hir_vhdl_conversion_index_range(
     // An IEEE fixed- or floating-point value with a negative bound is still
     // accepted as the operand of a vector conversion, though 9.3.6 makes it
     // an error: not checked yet (tracker Q-FIXED-CONVERSION-TESTS).
+    // (Their subtypes too, by the native type of the mark.)
+    const auto* const native = operand_subtype.type_mark.target.valid()
+        ? semantic::vhdl_native_type_of(
+              *specialized_hir_unit_, operand_subtype.type_mark.target)
+        : nullptr;
+    const auto provided = native != nullptr
+        ? semantic::vhdl_native_provided_type(*native)
+        : semantic::vhdl::ProvidedType::none;
     if (hir_vhdl_fixed_subtype(operand_subtype)
+        || provided == semantic::vhdl::ProvidedType::ufixed
+        || provided == semantic::vhdl::ProvidedType::sfixed
         || hir_vhdl_float_subtype(operand_subtype)) {
         return;
     }
@@ -5049,6 +5059,11 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
         if (joined) {
             return 1;
         }
+        // MINIMUM and MAXIMUM return one of their operands (5.3.2.4), with
+        // its own index range: read at run time below.
+        if (hir_vhdl_string_extremum(id)) {
+            return std::nullopt;
+        }
         if (const auto subtype = hir_vhdl_expression_subtype(id)) {
             const auto range = std::ranges::find_if(subtype->constraints,
                 [](const semantic::vhdl::RangeConstraint& constraint) {
@@ -5145,6 +5160,24 @@ Lowerer::lower_hir_vhdl_shaped_string_value(
                 UnaryNot { ascending, *base->descending_register });
             return Result { text_in_direction(*text, base->left, ascending) };
         }
+    }
+    // The result of MINIMUM or MAXIMUM: its evaluation records the chosen
+    // operand's bounds (5.3.2.4).
+    if (!left && !concatenation && hir_vhdl_string_extremum(value_id)) {
+        const auto text = lower_hir_string_expression(value_id);
+        const auto base = text ? lower_hir_vhdl_string_actual_base(value_id)
+                               : std::nullopt;
+        if (!base) {
+            return Result { std::optional<ContainerRegisterId> { } };
+        }
+        if (!base->descending_register) {
+            return Result { lower_hir_vhdl_shaped_text(
+                profile, *text, base->left, base->descending) };
+        }
+        const auto ascending = allocate_register(1U, ValueDomain::Boolean);
+        process_.operations.emplace_back(
+            UnaryNot { ascending, *base->descending_register });
+        return Result { text_in_direction(*text, base->left, ascending) };
     }
     // A slice, written or by a range attribute (8.5), of a STRING whose
     // range only run time gives (a formal's, a shaped formal's, a slice's):

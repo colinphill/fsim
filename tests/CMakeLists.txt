@@ -145,6 +145,10 @@ fsim_add_verify_index_guard(sv-specializations sv-specializations
 fsim_add_verify_index_guard(sv-class-identity-by-scope
   sv-class-identity-by-scope "class identity by scope"
   "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(imported-union-write imported-union-write
+  "selected union write: import"
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/sv_imported_union_write_forms.sv"
+  sv_imported_union_write_forms)
 fsim_add_verify_index_guard(vhpi-hir-indexes vhpi-hir-indexes
   "application_vhpi_foreign.cpp:"
   "${PROJECT_SOURCE_DIR}/tests/fixtures/foreign/foreign_vhpi_model.vhd" top
