@@ -75,7 +75,7 @@ begin
         severity note;
     end loop;
     assert c = want severity failure;
-    report "ACCEPTED";
+    report "PASS";
     std.env.finish;
   end process;
 end architecture;

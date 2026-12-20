@@ -104,7 +104,7 @@ begin
     check("w(1)(0)'event", nested, 101);
     check("rising_edge(p.clk)", edge, 201);
     check("listed", listed, 1);
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

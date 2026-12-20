@@ -62,7 +62,7 @@ begin
       use_bytes((5 => x"123456", 6 => x"789abc", 7 => x"def012"), "563412BC9A7812F0DE");
       wait for 1 ns;
     end loop;
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

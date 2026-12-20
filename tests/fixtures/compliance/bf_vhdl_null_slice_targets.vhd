@@ -49,7 +49,7 @@ begin
     assert v = "10101" and t = "abc" severity failure;
     v := counted(v);
     assert v = "10101" and calls = 5 severity failure;
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

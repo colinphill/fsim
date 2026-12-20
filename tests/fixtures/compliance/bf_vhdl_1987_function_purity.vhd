@@ -17,7 +17,7 @@ begin
     assert f(1) = 10 severity failure;
     outer := 6;
     assert f(1) = 11 severity failure;
-    assert false report "ACCEPTED" severity note;
+    assert false report "PASS" severity note;
     wait;
   end process;
 end sim;

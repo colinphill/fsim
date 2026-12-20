@@ -62,7 +62,7 @@ begin
     check(hit(lo + 1, (0 => (lo, hi))), 0);
     check(hit(lo + 12, ((lo, hi), (hi, hi + 8))), 1);
     check(hit(lo + 99, ((lo, hi), (hi, hi + 8))), -1);
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

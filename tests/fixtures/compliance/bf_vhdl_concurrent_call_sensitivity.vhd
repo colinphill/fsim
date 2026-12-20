@@ -81,7 +81,7 @@ begin
         report "statement " & integer'image(i) & " ran " & integer'image(c.runs(i)) & " times, expected "
           & integer'image(expected(i)) severity error;
     end loop;
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

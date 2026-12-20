@@ -22,7 +22,7 @@ begin
     assert l.m = null and l.k = 4 report "null" severity failure;
     l.m := m;
     assert l.m /= null and l.m = m report "mirror" severity failure;
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;

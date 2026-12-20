@@ -70,7 +70,7 @@ begin
       integers((1 => 9), 9);
       wait for 1 ns;
     end loop;
-    report "ACCEPTED";
+    report "PASS";
     wait;
   end process;
 end architecture;
