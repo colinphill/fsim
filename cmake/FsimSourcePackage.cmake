@@ -88,6 +88,7 @@ function(fsim_collect_source_package_files source_dir output_variable)
       .clang-format
       .gitattributes
       .gitignore
+      CLAUDE.md
       CMakeLists.txt
       CMakePresets.json
       LICENSE

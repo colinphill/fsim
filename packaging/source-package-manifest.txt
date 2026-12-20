@@ -8,6 +8,7 @@
 .github/scripts/setup-msvc.ps1
 .github/workflows/ci.yml
 .gitignore
+CLAUDE.md
 CMakeLists.txt
 CMakePresets.json
 LICENSE
