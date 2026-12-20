@@ -5,6 +5,7 @@
 // elements and record elements below it. A shape is composed from the object
 // an expression names (its declared subtype, the actual a formal or port takes
 // its bounds from, an alias's object) and the selections applied to it.
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -1610,7 +1611,39 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
             result = hir_vhdl_subtype_shape(*array, scope);
             if (result && result->ranges.size() == 1U) {
                 result->ranges.front().reset();
-                for (const auto operand : source.operands) {
+                // (Only elements that are arrays or records have bounds of
+                // their own: asking every operand of a chain of strings at
+                // each level repeats the work of the levels below.)
+                const auto composite_elements = [&] {
+                    const auto* const definition
+                        = semantic::vhdl_base_type_definition(
+                            *specialized_hir_unit_, array->type_mark.target);
+                    if (definition == nullptr || !definition->element_subtype) {
+                        return definition != nullptr;
+                    }
+                    const auto& element = *definition->element_subtype;
+                    // (An array type of STD.STANDARD has no declaration.)
+                    const auto standard = element.written_type_mark
+                            && element.written_type_mark->standard
+                                != support::StandardDeclaration::none
+                        ? element.written_type_mark->standard
+                        : semantic::standard_declaration_of(element.provided_type)
+                              .value_or(support::StandardDeclaration::none);
+                    if (semantic::vhdl::standard_array_element(standard)
+                        != support::StandardDeclaration::none) {
+                        return true;
+                    }
+                    const auto* const base = element.type_mark.target.valid()
+                        ? semantic::vhdl_base_type_definition(
+                              *specialized_hir_unit_, element.type_mark.target)
+                        : nullptr;
+                    return base != nullptr
+                        && (base->form == semantic::vhdl::TypeForm::array
+                            || base->form == semantic::vhdl::TypeForm::record);
+                };
+                for (const auto operand : composite_elements()
+                         ? std::span<const semantic::ExpressionId> { source.operands }
+                         : std::span<const semantic::ExpressionId> { }) {
                     const auto operand_subtype
                         = hir_vhdl_concatenation_operand_subtype(operand);
                     const auto operand_shape = operand_subtype
@@ -1661,9 +1694,30 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     // 9.2.5): of a chain, the last.
     if (concatenation && result && result->ranges.size() == 1U
         && !result->ranges.front()) {
+        // The operands of the predefined "&"s below are asked themselves: an
+        // inner "&" would ask its own again at every level of the chain.
+        std::vector<semantic::ExpressionId> pending(
+            source.operands.rbegin(), source.operands.rend());
         std::optional<HirPackedRange> right;
-        const bool all_null = std::ranges::all_of(source.operands,
-            [&](const semantic::ExpressionId operand) {
+        bool all_null = true;
+        while (all_null && !pending.empty()) {
+            const auto operand = pending.back();
+            pending.pop_back();
+            if (const auto inner = specialized_hir_unit_->find_expression(operand);
+                inner && inner->vhdl != nullptr
+                && inner->vhdl->kind == Kind::binary
+                && inner->vhdl->operands.size() == 2U) {
+                const auto operation = semantic::vhdl::applied_operator(*inner->vhdl);
+                if (operation.application
+                        == semantic::vhdl::OperatorApplication::predefined
+                    && operation.operation
+                        == semantic::vhdl::PredefinedOperation::concatenate) {
+                    pending.insert(pending.end(), inner->vhdl->operands.rbegin(),
+                        inner->vhdl->operands.rend());
+                    continue;
+                }
+            }
+            all_null = [&] {
                 const auto shape = hir_vhdl_shape(operand);
                 if (!shape || shape->ranges.size() != 1U
                     || !shape->ranges.front() || !shape->null()) {
@@ -1671,7 +1725,8 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                 }
                 right = shape->ranges.front();
                 return true;
-            });
+            }();
+        }
         if (all_null && right) {
             result->ranges.front() = right;
         }

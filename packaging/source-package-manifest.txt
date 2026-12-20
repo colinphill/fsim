@@ -2502,6 +2502,7 @@ tests/fixtures/compliance/bf_vhdl_call_result_runtime_slice_other_length.vhd
 tests/fixtures/compliance/bf_vhdl_case_open_selectors.vhd
 tests/fixtures/compliance/bf_vhdl_composite_by_reference.vhd
 tests/fixtures/compliance/bf_vhdl_composite_parameter_copies.vhd
+tests/fixtures/compliance/bf_vhdl_concatenation_chain_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_constant_range.vhd
 tests/fixtures/compliance/bf_vhdl_concatenation_index_subtype_bounds.vhd
 tests/fixtures/compliance/bf_vhdl_concurrent_call_sensitivity.vhd
