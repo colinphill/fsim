@@ -34,7 +34,7 @@ begin
   begin
     u(0) <= '1' after 1 ns, 'Z' after 3 ns;
     u(3) <= '1' after 1 ns, 'W' after 3 ns;
-    u(2) <= 'L' after 2 ns;
+    u(2) <= 'L' after 3 ns;
     wait for 5 ns;
     assert e report "p'event in a concurrent assignment" severity failure;
     assert t_event = 3 ns and t_active = 3 ns and t_last_event = 3 ns and t_last_active = 3 ns
