@@ -8656,6 +8656,11 @@ Lowerer::hir_vhdl_shaped_dynamic_slice(
                                    : std::nullopt;
     auto profile = effective ? hir_vhdl_shaped_open_profile(*effective, false)
                              : std::nullopt;
+    // An array of open arrays whose object constrains the rows
+    // (`t(0 to 7)(7 downto 0)`, 5.3.2.2): each row is one element.
+    if (profile && profile->outer_rank != 0U) {
+        profile = hir_vhdl_shaped_profile(*effective, false, false, true);
+    }
     if (!profile || profile->constraints.size() != 1U
         || profile->outer_rank != 0U || !profile->members.empty()
         || profile->element_width == 0U

@@ -5417,7 +5417,19 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_range(
             [](const semantic::vhdl::RangeConstraint& candidate) {
                 return candidate.kind == semantic::vhdl::RangeKind::array_index;
             });
-        if (constraint == subtype->constraints.end() || constraint->null) {
+        // An element the record type leaves open has the range the object
+        // gives it (5.3.3): the shape service has it.
+        if (constraint == subtype->constraints.end()) {
+            if (!hir_vhdl_range_shapes_.insert(expression_id.value()).second) {
+                return std::nullopt;
+            }
+            const auto shape = hir_vhdl_shape(expression_id);
+            hir_vhdl_range_shapes_.erase(expression_id.value());
+            return shape && shape->ranges.size() == 1U
+                ? std::optional { shape->ranges.front() }
+                : std::nullopt;
+        }
+        if (constraint->null) {
             return std::nullopt;
         }
         const auto bound = [&](const std::optional<std::int64_t> value,

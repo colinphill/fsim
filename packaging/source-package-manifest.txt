@@ -2581,6 +2581,7 @@ tests/fixtures/compliance/bf_vhdl_read_string_element_length.vhd
 tests/fixtures/compliance/bf_vhdl_real_integer_array_conversion.vhd
 tests/fixtures/compliance/bf_vhdl_record_array_element_sensitivity.vhd
 tests/fixtures/compliance/bf_vhdl_record_element_assignment_function.vhd
+tests/fixtures/compliance/bf_vhdl_record_element_run_time_slices.vhd
 tests/fixtures/compliance/bf_vhdl_record_integer_element_beside_std_logic.vhd
 tests/fixtures/compliance/bf_vhdl_record_nine_valued_default.vhd
 tests/fixtures/compliance/bf_vhdl_record_of_mirrors.vhd
