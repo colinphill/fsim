@@ -2100,7 +2100,6 @@ tests/fixtures/compliance/run_compliance.cmake
 tests/fixtures/compliance/runtime_errors/m45_run_check_function_conditional_length.vhd
 tests/fixtures/compliance/runtime_errors/run_runtime_error.cmake
 tests/fixtures/compliance/runtime_errors/sv2017_runtime_errors.sv
-tests/fixtures/compliance/runtime_errors/sv2017_units_runtime_errors.sv
 tests/fixtures/compliance/runtime_errors/vhdl1993_runtime_errors.vhd
 tests/fixtures/compliance/runtime_errors/vhdl2008_runtime_errors.vhd
 tests/fixtures/compliance/runtime_errors/vhdl2008_runtime_errors_2.vhd
@@ -2119,7 +2118,6 @@ tests/fixtures/compliance/sv2017_task.sv
 tests/fixtures/compliance/sv2017_units.sv
 tests/fixtures/compliance/sv2017_units_2.sv
 tests/fixtures/compliance/sv2017_units_3.sv
-tests/fixtures/compliance/sv2023_string.sv
 tests/fixtures/compliance/sv2023_units.sv
 tests/fixtures/compliance/sv_before_class.sv
 tests/fixtures/compliance/sv_before_class_prerequisite.sv.in

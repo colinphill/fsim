@@ -4,12 +4,16 @@
 // fsim-expect-text: virtual interface member accessed through a null handle
 // fsim-expect-run: top=be_r5_sv_virtual_interface_null_method_call std=2017
 // fsim-expect-text: virtual interface method called through a null handle
+// fsim-expect-run: top=be_sv_sampled_class_property_time_zero_null std=2017
+// fsim-expect-text: null or stale SystemVerilog class handle
 // fsim-expect-run: top=sv_stream_unpack_partial_element std=2017
 // fsim-expect-text: a bit stream does not fill a whole number of elements of its variable-size target
+// fsim-expect-run: top=sv_sva_sampled_null_handle std=2017
+// fsim-expect-text: null or stale SystemVerilog class handle
 // fsim-expect-run: top=sv_typeless_mailbox_get_mismatch std=2017
 // fsim-expect-text: mailbox message type is not equivalent to the type of the message variable
 // SPDX-License-Identifier: Apache-2.0
-// Topic file: 5 run-time error designs, each run as its own case (run_runtime_error.cmake).
+// Topic file: 7 run-time error designs, each its own case (run_runtime_error.cmake).
 
 // ==== be_r5_sv_virtual_interface_null_clocking_wait ====
 // IEEE 1800-2023 25.9 and 14.13: waiting for a clocking block's event
@@ -80,6 +84,26 @@ module be_r5_sv_virtual_interface_null_method_call;
   end
 endmodule
 
+// ==== be_sv_sampled_class_property_time_zero_null ====
+// IEEE 1800-2023 16.5.1 and 8.4: at time 0 a sampled value is the default
+// sampled value, evaluated through the expression's variables. h is a static
+// variable no declaration assigns, so its default sampled value is null, and
+// $sampled(h.p) at time 0 reads a property through a null handle, which is
+// an error, although the initial procedure has already created the object.
+// (Vivado xsim 2025.2.1 also stops: "Accessing non-static members of a null
+// object is not allowed".)
+class C_c1;
+  int p;
+endclass
+module be_sv_sampled_class_property_time_zero_null;
+  C_c1 h;
+  initial begin
+    h = new;
+    $display("%0d", $sampled(h.p));
+  end
+endmodule
+`resetall
+
 // ==== sv_stream_unpack_partial_element ====
 // IEEE 1800-2023 11.4.14.4, 6.24.3: a variable-size target of a streaming
 // unpack is resized as in a cast to take the bits left; when those are not
@@ -97,6 +121,27 @@ module sv_stream_unpack_partial_element;
     $finish;
   end
 endmodule
+
+// ==== sv_sva_sampled_null_handle ====
+// IEEE 1800-2023 16.5.1, 8.4: $sampled(h.p) reads the property through the
+// object h holds in the Preponed region of its time slot. In the slot at 5,
+// h is null there (the process allocates its object later in the slot), so
+// the read goes through a null handle, a run-time error, although h holds an
+// object when the read runs.
+class C_c2;
+  int p;
+endclass
+
+module sv_sva_sampled_null_handle;
+  C_c2 h;
+  initial begin
+    #5;
+    h = new;
+    h.p = 1;
+    $display("sampled %0d", $sampled(h.p));
+  end
+endmodule
+`resetall
 
 // ==== sv_typeless_mailbox_get_mismatch ====
 // IEEE 1800-2023 15.4.5: a get from a typeless mailbox whose oldest message
