@@ -1026,6 +1026,12 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         call && call->type == profile.type) {
         return lower_hir_vhdl_shaped_call(value, *call);
     }
+    if (profile.outer_rank == 1U && profile.constraints.size() == 2U) {
+        if (const auto call = hir_vhdl_shaped_call_profile(value, true);
+            call && call->type == profile.type) {
+            return lower_hir_vhdl_shaped_call(value, *call);
+        }
+    }
     // `(l to r => e)` with bounds known only at run time, an element of a
     // record aggregate (9.3.3.3): the element's type is the profile's.
     if (source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
@@ -1044,6 +1050,10 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     // An array: another shaped value, or a packed one with its own ranges.
     if (hir_vhdl_shaped_value_profile(value)) {
         const auto shaped = lower_hir_vhdl_shaped_container(value, span);
+        if (shaped && hir_vhdl_shaped_packed_rows(profile, shaped->second)) {
+            return lower_hir_vhdl_shaped_open_packed_rows(
+                profile, shaped->first, shaped->second, span);
+        }
         if (!shaped || shaped->second.type != profile.type) {
             return std::nullopt;
         }

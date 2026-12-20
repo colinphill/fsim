@@ -2502,6 +2502,22 @@ private:
     std::optional<bool> lower_hir_vhdl_shaped_rows_aggregate(
         ContainerRegisterId target, const HirVhdlShapedProfile& profile,
         const semantic::vhdl::Expression& aggregate);
+    // Whether `rows` is an array of open one-dimensional arrays and `packed`
+    // the same array type with a static element index range, whose elements
+    // hold a whole row each.
+    [[nodiscard]] static bool hir_vhdl_shaped_packed_rows(
+        const HirVhdlShapedProfile& rows, const HirVhdlShapedProfile& packed);
+    // Assigns `source` to `target` row by row, by position, one of them an
+    // array of open rows (`rows`), the other of packed rows of `packed`: the
+    // lengths are checked first (IEEE 1076-2008 10.6.2.1).
+    void lower_hir_vhdl_shaped_packed_rows_copy(ContainerRegisterId target,
+        ContainerRegisterId source, ContainerRegisterId rows,
+        const HirVhdlShapedProfile& packed, const frontend::SourceSpan& span);
+    // The value of `source`, an array of packed rows, as an array of open
+    // rows of `profile`, with the same index ranges.
+    [[nodiscard]] ContainerRegisterId lower_hir_vhdl_shaped_open_packed_rows(
+        const HirVhdlShapedProfile& profile, ContainerRegisterId source,
+        const HirVhdlShapedProfile& packed, const frontend::SourceSpan& span);
     // `v(i) := s`, a one-dimensional row of run-time length of a shaped
     // array (an array of open arrays, or of elements whose index range is
     // known only at run time) from a shaped one-dimensional value: the
@@ -2560,7 +2576,8 @@ private:
     // result has the bounds of the returned value (IEEE 1076-2008 4.2.1),
     // so the call returns a shaped value.
     [[nodiscard]] std::optional<HirVhdlShapedProfile>
-    hir_vhdl_shaped_call_profile(semantic::ExpressionId expression) const;
+    hir_vhdl_shaped_call_profile(
+        semantic::ExpressionId expression, bool open_rows = false) const;
     // A type conversion to an unconstrained array type of a value whose
     // bounds are known only at run time (IEEE 1076-2008 9.3.6): its operand
     // and that operand's profile.

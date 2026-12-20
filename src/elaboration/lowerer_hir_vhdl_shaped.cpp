@@ -2893,6 +2893,22 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
         if (!bound) {
             return false;
         }
+        if (const auto& from = bound->local.profile;
+            hir_vhdl_shaped_packed_rows(from, profile)) {
+            lower_hir_vhdl_shaped_packed_rows_copy(target,
+                bound->local.container, bound->local.container, profile,
+                value && value->vhdl != nullptr
+                    ? hir_source_span(value->vhdl->source)
+                    : frontend::SourceSpan { });
+            return true;
+        } else if (hir_vhdl_shaped_packed_rows(profile, from)) {
+            lower_hir_vhdl_shaped_packed_rows_copy(target,
+                bound->local.container, target, from,
+                value && value->vhdl != nullptr
+                    ? hir_source_span(value->vhdl->source)
+                    : frontend::SourceSpan { });
+            return true;
+        }
         process_.operations.emplace_back(VhdlShaped {
             VhdlShapedOperation::assign,
             target,
@@ -2929,6 +2945,26 @@ bool Lowerer::lower_hir_vhdl_shaped_whole_assignment(
             0U,
             { },
         });
+        return true;
+    }
+    // A call whose result is an array of open rows.
+    if (const auto call = hir_vhdl_shaped_call_profile(value_id, true);
+        call && (call->type == profile.type
+            || hir_vhdl_shaped_packed_rows(*call, profile))) {
+        const auto source = lower_hir_vhdl_shaped_call(value_id, *call);
+        if (!source) {
+            return false;
+        }
+        if (call->type == profile.type) {
+            process_.operations.emplace_back(VhdlShaped {
+                VhdlShapedOperation::assign, target, *source, { }, { }, { },
+                { }, 0U, VhdlShapedAttribute::length, 0U, { } });
+        } else {
+            lower_hir_vhdl_shaped_packed_rows_copy(target, *source, *source,
+                profile, value && value->vhdl != nullptr
+                    ? hir_source_span(value->vhdl->source)
+                    : frontend::SourceSpan { });
+        }
         return true;
     }
     // An aggregate of rows (`(others => a)`, `(0 => a, 1 => b)`).
@@ -4721,6 +4757,153 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_open_rows(
         outer_more, outer_body, end, UnknownBranchPolicy::when_false };
     process_.operations[inner_branch] = Branch {
         inner_more, inner_body, outer_next, UnknownBranchPolicy::when_false };
+    return result;
+}
+
+bool Lowerer::hir_vhdl_shaped_packed_rows(
+    const HirVhdlShapedProfile& rows, const HirVhdlShapedProfile& packed)
+{
+    return rows.outer_rank == 1U && rows.constraints.size() == 2U
+        && rows.members.empty() && rows.inner.empty()
+        && packed.outer_rank == 0U && packed.constraints.size() == 1U
+        && packed.members.empty() && packed.inner.size() == 1U
+        && packed.leaf_width == rows.element_width;
+}
+
+void Lowerer::lower_hir_vhdl_shaped_packed_rows_copy(
+    const ContainerRegisterId target, const ContainerRegisterId source,
+    const ContainerRegisterId rows, const HirVhdlShapedProfile& packed,
+    const frontend::SourceSpan& span)
+{
+    using frontend::ValueDomain;
+    const auto binary = [&](const BinaryOperator operation, const RegisterId lhs,
+                            const RegisterId rhs, const std::size_t width,
+                            const ValueDomain domain) {
+        const auto destination = allocate_register(width, domain);
+        process_.operations.emplace_back(Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto query = [&](const ContainerRegisterId container,
+                           const std::uint32_t dimension,
+                           const VhdlShapedAttribute attribute) {
+        const auto destination = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, container, destination, { }, { },
+            { }, dimension, attribute, 64U, { } });
+        return destination;
+    };
+    const auto require = [&](const RegisterId lhs, const RegisterId rhs) {
+        const auto same = binary(
+            BinaryOperator::case_equal, lhs, rhs, 1U, ValueDomain::Bit2);
+        const auto check = static_cast<InstructionIndex>(process_.operations.size());
+        process_.operations.emplace_back(Branch {
+            same, 0U, 0U, UnknownBranchPolicy::when_false });
+        const auto mismatch = static_cast<InstructionIndex>(process_.operations.size());
+        lower_hir_vhdl_statement_failure(
+            "VHDL array length does not match its target's length", span,
+            runtime::simir::RunTimeCheck::length);
+        process_.operations[check] = Branch { same,
+            static_cast<InstructionIndex>(process_.operations.size()), mismatch,
+            UnknownBranchPolicy::when_false };
+    };
+    const auto zero = load_integer(0, 64U, ValueDomain::Integer);
+    const auto one = load_integer(1, 64U, ValueDomain::Integer);
+    const auto length = query(target, 0U, VhdlShapedAttribute::length);
+    require(query(source, 0U, VhdlShapedAttribute::length), length);
+    const auto bounds = [&](const ContainerRegisterId container) {
+        return std::pair { query(container, 0U, VhdlShapedAttribute::left),
+            binary(BinaryOperator::not_equal,
+                query(container, 0U, VhdlShapedAttribute::ascending), zero, 1U,
+                ValueDomain::Boolean) };
+    };
+    const auto to = bounds(target);
+    const auto from = bounds(source);
+    const auto row_length = query(rows, 1U, VhdlShapedAttribute::length);
+    const auto packed_length = load_integer(
+        static_cast<std::int64_t>(packed.element_width / packed.leaf_width), 64U,
+        ValueDomain::Integer);
+    const auto position = allocate_register(64U, ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister { position, zero });
+    const auto head = static_cast<InstructionIndex>(process_.operations.size());
+    const auto more = binary(BinaryOperator::less_signed, position, length, 1U,
+        ValueDomain::Boolean);
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        more, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto body = static_cast<InstructionIndex>(process_.operations.size());
+    // (Rows are compared only when there are some.)
+    require(row_length, packed_length);
+    const auto index_at = [&](const std::pair<RegisterId, RegisterId>& range) {
+        const auto index = allocate_register(64U, ValueDomain::Integer);
+        const auto up = binary(BinaryOperator::add_signed, range.first, position,
+            64U, ValueDomain::Integer);
+        const auto down = binary(BinaryOperator::subtract_signed, range.first,
+            position, 64U, ValueDomain::Integer);
+        process_.operations.emplace_back(
+            ConditionalSelect { index, range.second, up, down });
+        return index;
+    };
+    const auto row = allocate_register(packed.element_width, packed.element_domain);
+    process_.operations.emplace_back(VhdlShaped {
+        VhdlShapedOperation::element_read, source, source, row,
+        { index_at(from) }, { }, { }, 0U, VhdlShapedAttribute::length,
+        static_cast<std::uint32_t>(packed.element_width), { } });
+    process_.operations.emplace_back(VhdlShaped {
+        VhdlShapedOperation::element_write, target, target, row,
+        { index_at(to) }, { }, { }, 0U, VhdlShapedAttribute::length,
+        static_cast<std::uint32_t>(packed.element_width), { } });
+    process_.operations.emplace_back(CopyRegister { position,
+        binary(BinaryOperator::add_signed, position, one, 64U,
+            ValueDomain::Integer) });
+    process_.operations.emplace_back(Jump { head });
+    process_.operations[branch] = Branch { more, body,
+        static_cast<InstructionIndex>(process_.operations.size()),
+        UnknownBranchPolicy::when_false };
+}
+
+ContainerRegisterId Lowerer::lower_hir_vhdl_shaped_open_packed_rows(
+    const HirVhdlShapedProfile& profile, const ContainerRegisterId source,
+    const HirVhdlShapedProfile& packed, const frontend::SourceSpan& span)
+{
+    using frontend::ValueDomain;
+    const auto query = [&](const VhdlShapedAttribute attribute) {
+        const bool boolean = attribute == VhdlShapedAttribute::ascending;
+        const auto destination = allocate_register(boolean ? 1U : 64U,
+            boolean ? ValueDomain::Boolean : ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query, { }, source, destination, { }, { }, { },
+            0U, attribute, boolean ? 1U : 64U, { } });
+        return destination;
+    };
+    const auto& inner = packed.inner.front();
+    const std::vector<RegisterId> bounds { query(VhdlShapedAttribute::left),
+        query(VhdlShapedAttribute::right),
+        load_integer(inner.left, 64U, ValueDomain::Integer),
+        load_integer(inner.right, 64U, ValueDomain::Integer) };
+    const auto ascending = query(VhdlShapedAttribute::ascending);
+    const auto fill = load_constant(profile.element_default, profile.element_domain);
+    const auto result = allocate_container_register(profile.type);
+    // The outer direction is known only at run time: one creation for each.
+    const auto create = [&](const bool descending) {
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::create, result, { }, fill, bounds,
+            { static_cast<std::uint8_t>(descending ? 1U : 0U),
+                static_cast<std::uint8_t>(inner.descending ? 1U : 0U) },
+            profile.type, 0U, VhdlShapedAttribute::length, 0U, { } });
+    };
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch { });
+    const auto upward = static_cast<InstructionIndex>(process_.operations.size());
+    create(false);
+    const auto jump = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Jump { });
+    const auto downward = static_cast<InstructionIndex>(process_.operations.size());
+    create(true);
+    process_.operations[branch] = Branch { ascending, upward, downward,
+        UnknownBranchPolicy::when_false };
+    process_.operations[jump] = Jump {
+        static_cast<InstructionIndex>(process_.operations.size()) };
+    lower_hir_vhdl_shaped_packed_rows_copy(result, source, result, packed, span);
     return result;
 }
 

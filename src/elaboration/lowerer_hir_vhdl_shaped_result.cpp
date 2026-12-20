@@ -44,7 +44,7 @@ std::optional<VhdlShapedAttribute> shaped_attribute(
 
 std::optional<Lowerer::HirVhdlShapedProfile>
 Lowerer::hir_vhdl_shaped_call_profile(
-    const semantic::ExpressionId expression_id) const
+    const semantic::ExpressionId expression_id, const bool open_rows) const
 {
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
@@ -89,8 +89,10 @@ Lowerer::hir_vhdl_shaped_call_profile(
     }
     // A STRING result too has the bounds of the value returned (4.2.1).
     auto profile = hir_vhdl_shaped_open_profile(*declared, true);
-    if (!profile || profile->constraints.size() != 1U
-        || profile->outer_rank != 0U || !profile->members.empty()
+    // (With `open_rows`, an array of open one-dimensional arrays.)
+    if (!profile || profile->constraints.size() != (open_rows ? 2U : 1U)
+        || profile->outer_rank != (open_rows ? 1U : 0U)
+        || !profile->members.empty()
         || hir_vhdl_function_result_shape(
             expression_id, hir_process_scope_, resolution->body)) {
         return std::nullopt;
