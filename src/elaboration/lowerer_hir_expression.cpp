@@ -27600,6 +27600,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     = composite_definition->base.executable_width;
             }
         }
+        // The element subtypes of an array conversion's target and operand.
+        std::optional<std::pair<semantic::vhdl::SubtypeIndication,
+            semantic::vhdl::SubtypeIndication>>
+            converted_elements;
         if (!qualified_call) {
             // Integer and floating types are closely related (IEEE
             // 1076-2008 9.3.6); a floating operand rounds to the nearest
@@ -27998,8 +28002,30 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         = numeric_element(target_definition);
                     const auto operand_numeric
                         = numeric_element(operand_definition);
+                    // Each element of the result belongs to the target's
+                    // element subtype (9.3.6).
+                    if (target_definition->vhdl->element_subtype
+                        && operand_definition->vhdl->element_subtype) {
+                        converted_elements = std::pair {
+                            *target_definition->vhdl->element_subtype,
+                            *operand_definition->vhdl->element_subtype
+                        };
+                    }
                     if (target_numeric && operand_numeric
-                        && *target_numeric != *operand_numeric) {
+                        && *target_numeric == *operand_numeric) {
+                        // Integer types, and floating types, are closely
+                        // related to each other; elements of one size keep
+                        // their representation.
+                        const auto width_of = [&](const auto& definition) {
+                            return vhdl_subtype_width(hir_effective_vhdl_subtype(
+                                *definition->vhdl->element_subtype)
+                                    .value());
+                        };
+                        conversion_compatible = conversion_compatible
+                            && (*target_numeric
+                                || width_of(target_definition)
+                                    == width_of(operand_definition));
+                    } else if (target_numeric && operand_numeric) {
                         numeric_element_conversion = std::pair {
                             hir_effective_vhdl_subtype(*target_definition
                                     ->vhdl->element_subtype)
@@ -28279,6 +28305,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 std::min(runtime_range->left, runtime_range->right),
                 std::max(runtime_range->left, runtime_range->right),
             });
+        }
+        if (converted_elements) {
+            emit_hir_vhdl_array_elements_check(*lowered,
+                converted_elements->first, converted_elements->second,
+                runtime_source_location(
+                    hir_source_span(expression->vhdl->source)));
         }
         result = *lowered;
     } else if (expression->vhdl != nullptr

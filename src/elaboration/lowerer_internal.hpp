@@ -6901,6 +6901,26 @@ private:
         const semantic::vhdl::SubtypeIndication& declared,
         std::optional<semantic::ExpressionId> written,
         const SourceLocation& location);
+    // The static bounds a scalar of `width` bits is checked against for the
+    // element subtype `declared`; none when it has none, or when the
+    // subtype `given` of the value shows that it belongs to it.
+    struct HirVhdlElementBounds {
+        semantic::vhdl::ValueDomain domain { };
+        std::optional<frontend::IntegerRange> logic9;
+        std::optional<std::pair<double, double>> real;
+        std::pair<std::int64_t, std::int64_t> integer { };
+    };
+    [[nodiscard]] std::optional<HirVhdlElementBounds> hir_vhdl_element_bounds(
+        const semantic::vhdl::SubtypeIndication& declared,
+        const semantic::vhdl::SubtypeIndication* given, std::size_t width) const;
+    void emit_hir_vhdl_element_bounds_check(RegisterId value,
+        const HirVhdlElementBounds& bounds, const SourceLocation& location);
+    // The same check for each element of the packed array `value`, whose
+    // elements had the subtype `given` before a conversion (9.3.6).
+    void emit_hir_vhdl_array_elements_check(RegisterId value,
+        const semantic::vhdl::SubtypeIndication& declared,
+        const semantic::vhdl::SubtypeIndication& given,
+        const SourceLocation& location);
     // A run-time check that nine-value scalar `value` is one of the values
     // at positions `range` (5.2.2.1; failure is the subtype check failure,
     // reported at `location`).

@@ -32891,78 +32891,44 @@ void Lowerer::emit_hir_vhdl_written_value_check(
     }
 }
 
-void Lowerer::emit_hir_vhdl_element_subtype_check(const RegisterId value,
+std::optional<Lowerer::HirVhdlElementBounds> Lowerer::hir_vhdl_element_bounds(
     const semantic::vhdl::SubtypeIndication& declared,
-    const std::optional<semantic::ExpressionId> written,
-    const SourceLocation& location)
+    const semantic::vhdl::SubtypeIndication* const given, const std::size_t width) const
 {
     using Domain = semantic::vhdl::ValueDomain;
+    HirVhdlElementBounds result;
     const auto subtype = hir_effective_vhdl_subtype(declared);
-    const auto width = register_width(value);
     if (!subtype || width == 0U || width > 64U) {
-        return;
+        return std::nullopt;
     }
-    const auto own = written ? hir_vhdl_expression_subtype_ref(*written) : nullptr;
-    const auto own_subtype = own != nullptr ? hir_effective_vhdl_subtype(*own) : std::nullopt;
+    result.domain = subtype->domain;
+    const auto own = given != nullptr ? hir_effective_vhdl_subtype(*given) : std::nullopt;
     if (subtype->domain == Domain::logic9) {
-        const auto positions = hir_vhdl_logic9_range(*subtype);
-        if (!positions || width != 1U) {
-            return;
+        result.logic9 = hir_vhdl_logic9_range(*subtype);
+        const auto held = own ? hir_vhdl_logic9_range(*own) : std::nullopt;
+        if (!result.logic9 || width != 1U
+            || (held
+                && std::min(held->left, held->right)
+                    >= std::min(result.logic9->left, result.logic9->right)
+                && std::max(held->left, held->right)
+                    <= std::max(result.logic9->left, result.logic9->right))) {
+            return std::nullopt;
         }
-        if (own_subtype) {
-            if (const auto given = hir_vhdl_logic9_range(*own_subtype); given
-                && std::min(given->left, given->right)
-                    >= std::min(positions->left, positions->right)
-                && std::max(given->left, given->right)
-                    <= std::max(positions->left, positions->right)) {
-                return;
-            }
-        }
-        auto checked = value;
-        if (register_domain(value) != frontend::ValueDomain::Logic9) {
-            checked = allocate_register(1U, frontend::ValueDomain::Logic9);
-            process_.operations.emplace_back(CopyRegister { checked, value });
-        }
-        emit_hir_vhdl_logic9_check(checked, *positions, location);
-        return;
+        return result;
     }
     if (const auto bounds = hir_vhdl_real_range(*subtype)) {
         constexpr auto highest = std::numeric_limits<double>::max();
-        const auto given = own_subtype ? hir_vhdl_real_range(*own_subtype) : std::nullopt;
+        const auto held = own ? hir_vhdl_real_range(*own) : std::nullopt;
         if (width != 64U || (bounds->first == -highest && bounds->second == highest)
-            || (given && given->first >= bounds->first && given->second <= bounds->second)) {
-            return;
+            || (held && held->first >= bounds->first && held->second <= bounds->second)) {
+            return std::nullopt;
         }
-        // Infinities and NaN lie outside every REAL range.
-        const auto compare = [&](const runtime::SystemVerilogScalarBinaryOperator operation,
-                                 const double limit) {
-            const auto bound = load_constant(
-                unsigned_value(std::bit_cast<std::uint64_t>(limit), 64U),
-                frontend::ValueDomain::Bit2);
-            const auto result = allocate_register(1U, frontend::ValueDomain::Logic4);
-            process_.operations.emplace_back(SystemVerilogScalarBinary {
-                operation, result, value, bound,
-                frontend::SystemVerilogScalarKind::Real,
-                frontend::SystemVerilogScalarKind::Real,
-                frontend::SystemVerilogScalarKind::None });
-            return result;
-        };
-        const auto above = compare(
-            runtime::SystemVerilogScalarBinaryOperator::GreaterEqual, bounds->first);
-        const auto below = compare(
-            runtime::SystemVerilogScalarBinaryOperator::LessEqual, bounds->second);
-        const auto inside = allocate_register(1U, frontend::ValueDomain::Logic4);
-        process_.operations.emplace_back(Binary {
-            BinaryOperator::bit_and, inside, above, below });
-        process_.operations.emplace_back(Assert { inside,
-            "VHDL value outside of the REAL subtype range of its element",
-            AssertionSeverity::failure, location,
-            runtime::simir::RunTimeCheck::value_range });
-        return;
+        result.real = bounds;
+        return result;
     }
     if (subtype->domain != Domain::integer && subtype->domain != Domain::bit2
         && subtype->domain != Domain::boolean) {
-        return;
+        return std::nullopt;
     }
     // Low and high of a scalar subtype's static range; an inverted pair for
     // a null one, which holds no value.
@@ -32989,31 +32955,155 @@ void Lowerer::emit_hir_vhdl_element_subtype_check(const RegisterId value,
         || (range->first <= std::numeric_limits<std::int32_t>::min()
             && range->second >= std::numeric_limits<std::int32_t>::max()
             && width == 32U)) {
+        return std::nullopt;
+    }
+    if (const auto held = own && own->domain == subtype->domain
+            ? static_range(*own) : std::nullopt;
+        held && range->first <= range->second && held->first <= held->second
+        && held->first >= range->first && held->second <= range->second) {
+        return std::nullopt;
+    }
+    result.integer = *range;
+    return result;
+}
+
+void Lowerer::emit_hir_vhdl_element_subtype_check(const RegisterId value,
+    const semantic::vhdl::SubtypeIndication& declared,
+    const std::optional<semantic::ExpressionId> written,
+    const SourceLocation& location)
+{
+    const auto own = written ? hir_vhdl_expression_subtype_ref(*written) : nullptr;
+    const auto bounds = hir_vhdl_element_bounds(
+        declared, own.get(), register_width(value));
+    if (!bounds) {
         return;
     }
-    if (range->first <= range->second) {
-        const auto given = own_subtype && own_subtype->domain == subtype->domain
-            ? static_range(*own_subtype) : std::nullopt;
-        if (given && given->first <= given->second
-            && given->first >= range->first && given->second <= range->second) {
-            return;
+    if (const auto constant = written && !bounds->logic9 && !bounds->real
+            ? hir_constant_integer(*written) : std::nullopt;
+        constant && *constant >= bounds->integer.first
+        && *constant <= bounds->integer.second) {
+        return;
+    }
+    emit_hir_vhdl_element_bounds_check(value, *bounds, location);
+}
+
+void Lowerer::emit_hir_vhdl_element_bounds_check(const RegisterId value,
+    const HirVhdlElementBounds& bounds, const SourceLocation& location)
+{
+    if (bounds.logic9) {
+        auto checked = value;
+        if (register_domain(value) != frontend::ValueDomain::Logic9) {
+            checked = allocate_register(1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(CopyRegister { checked, value });
         }
-        if (const auto constant = written ? hir_constant_integer(*written) : std::nullopt;
-            constant && *constant >= range->first && *constant <= range->second) {
-            return;
-        }
+        emit_hir_vhdl_logic9_check(checked, *bounds.logic9, location);
+        return;
+    }
+    if (bounds.real) {
+        // Infinities and NaN lie outside every REAL range.
+        const auto compare = [&](const runtime::SystemVerilogScalarBinaryOperator operation,
+                                 const double limit) {
+            const auto bound = load_constant(
+                unsigned_value(std::bit_cast<std::uint64_t>(limit), 64U),
+                frontend::ValueDomain::Bit2);
+            const auto result = allocate_register(1U, frontend::ValueDomain::Logic4);
+            process_.operations.emplace_back(SystemVerilogScalarBinary {
+                operation, result, value, bound,
+                frontend::SystemVerilogScalarKind::Real,
+                frontend::SystemVerilogScalarKind::Real,
+                frontend::SystemVerilogScalarKind::None });
+            return result;
+        };
+        const auto above = compare(
+            runtime::SystemVerilogScalarBinaryOperator::GreaterEqual, bounds.real->first);
+        const auto below = compare(
+            runtime::SystemVerilogScalarBinaryOperator::LessEqual, bounds.real->second);
+        const auto inside = allocate_register(1U, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_and, inside, above, below });
+        process_.operations.emplace_back(Assert { inside,
+            "VHDL value outside of the REAL subtype range of its element",
+            AssertionSeverity::failure, location,
+            runtime::simir::RunTimeCheck::value_range });
+        return;
     }
     // A record of mixed kinds holds its elements as STD_ULOGIC values; the
     // element's own value is checked.
     auto checked = value;
-    const auto domain = vhdl_value_domain(subtype->domain);
     if (!is_two_state_domain(register_domain(value))) {
-        checked = allocate_register(width, domain);
+        checked = allocate_register(
+            register_width(value), vhdl_value_domain(bounds.domain));
         process_.operations.emplace_back(CopyRegister { checked, value });
     }
     process_.operations.emplace_back(IntegerCheck {
-        subtype->domain == Domain::integer ? checked : widen_enumeration_ordinal(checked),
-        range->first, range->second });
+        bounds.domain == semantic::vhdl::ValueDomain::integer
+            ? checked : widen_enumeration_ordinal(checked),
+        bounds.integer.first, bounds.integer.second });
+}
+
+void Lowerer::emit_hir_vhdl_array_elements_check(const RegisterId value,
+    const semantic::vhdl::SubtypeIndication& declared,
+    const semantic::vhdl::SubtypeIndication& given,
+    const SourceLocation& location)
+{
+    const auto subtype = hir_effective_vhdl_subtype(declared);
+    if (!subtype) {
+        return;
+    }
+    const bool real = hir_vhdl_subtype_is_real(*subtype);
+    const auto element_width = real ? std::optional<std::size_t> { 64U }
+                                    : vhdl_subtype_width(*subtype);
+    const auto width = register_width(value);
+    if (!element_width || *element_width == 0U || *element_width > 64U
+        || width < *element_width || width % *element_width != 0U) {
+        return;
+    }
+    const auto bounds = hir_vhdl_element_bounds(declared, &given, *element_width);
+    if (!bounds) {
+        return;
+    }
+    const auto domain = real ? frontend::ValueDomain::Bit2
+                             : vhdl_value_domain(subtype->domain);
+    const auto count = width / *element_width;
+    // Up to this count the elements are checked one after another, more of
+    // them in a loop.
+    constexpr std::size_t unrolled = 16U;
+    if (count <= unrolled) {
+        for (std::size_t index { }; index < count; ++index) {
+            const auto element = allocate_register(*element_width, domain);
+            process_.operations.emplace_back(Extract { element, value,
+                static_cast<std::uint32_t>((count - 1U - index) * *element_width),
+                static_cast<std::uint32_t>(*element_width) });
+            emit_hir_vhdl_element_bounds_check(element, *bounds, location);
+        }
+        return;
+    }
+    const auto integer = [&](const std::size_t number) {
+        return load_constant(unsigned_value(number, 32U), frontend::ValueDomain::Integer);
+    };
+    const auto counter = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(CopyRegister { counter, integer(0U) });
+    const auto step = integer(*element_width);
+    const auto limit = integer(width);
+    const auto loop = static_cast<InstructionIndex>(process_.operations.size());
+    const auto element = allocate_register(*element_width, domain);
+    // Bits are numbered from the value's least significant end: the last
+    // element is checked first.
+    process_.operations.emplace_back(DynamicPartSelect { element, value, counter,
+        static_cast<std::int64_t>(width - 1U), 0,
+        static_cast<std::uint32_t>(*element_width), true, true,
+        is_two_state_domain(register_domain(value)), 0U });
+    emit_hir_vhdl_element_bounds_check(element, *bounds, location);
+    const auto next = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::add, next, counter, step });
+    process_.operations.emplace_back(CopyRegister { counter, next });
+    const auto more = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::not_equal, more, counter, limit });
+    const auto end = static_cast<InstructionIndex>(process_.operations.size() + 1U);
+    process_.operations.emplace_back(Branch {
+        more, loop, end, UnknownBranchPolicy::when_false });
 }
 
 bool Lowerer::emit_hir_callable_scalar_range_check(
