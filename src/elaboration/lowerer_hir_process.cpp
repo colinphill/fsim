@@ -6165,6 +6165,7 @@ std::optional<Process> Lowerer::lower_hir_concurrent_statement(
     description.wildcard_sensitivity = true;
     description.require_wildcard_dependency = false;
     description.always_comb_or_latch = true;
+    description.excludes_body_dependencies = source->vhdl != nullptr;
     // A concurrent assertion is sensitive to the longest static prefix of
     // each signal name in it (IEEE 1076-2008 10.2, 11.5): a statically
     // selected element subscribes to its bits only.
@@ -6458,6 +6459,7 @@ std::optional<Process> Lowerer::lower_hir_input_actual(
         : source->vhdl->source;
     description.scope = scope;
     description.name = "port_actual_" + std::to_string(order);
+    description.excludes_body_dependencies = source->vhdl != nullptr;
     description.input_actual = expression;
     description.input_actual_destination = destination;
     description.input_actual_vhdl_context = std::move(vhdl_context);
@@ -7827,6 +7829,7 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
     process_ = Process { };
     generated_processes_.clear();
     implicit_signal_dependencies_.clear();
+    hir_body_dependencies_.clear();
     hierarchical_marks_.clear();
     implicit_sensitivity_process_ = description.implicit_sensitivity_list
         ? std::optional { hir_source_span(description.source) }
@@ -9896,8 +9899,15 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
             }
             return false;
         };
-        for (const auto dependency : implicit_signal_dependencies_) {
-            if (!covered(dependency)) {
+        auto body = hir_body_dependencies_.cbegin();
+        for (std::size_t index { }; index < implicit_signal_dependencies_.size(); ++index) {
+            const bool read_in_body = body != hir_body_dependencies_.cend() && *body == index;
+            if (read_in_body) {
+                ++body;
+            }
+            const auto& dependency = implicit_signal_dependencies_[index];
+            if (!(read_in_body && description.excludes_body_dependencies)
+                && !covered(dependency)) {
                 process_.static_sensitivity.push_back(dependency);
             }
         }

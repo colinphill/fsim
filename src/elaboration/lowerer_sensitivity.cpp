@@ -16,8 +16,37 @@ void Lowerer::record_implicit_signal_dependency(SignalId signal,
         && offset == 0U && width == design_.signal_info_[signal].width) {
         width = 0U;
     }
-    implicit_signal_dependencies_.push_back(
-        { signal, runtime::simir::EdgeKind::any, offset, width });
+    append_implicit_signal_dependency(
+        { signal, runtime::simir::EdgeKind::any, offset, width },
+        active_hir_callable_.has_value());
+}
+
+void Lowerer::append_implicit_signal_dependency(
+    const runtime::simir::Sensitivity& dependency, const bool body)
+{
+    // A caller may have cut the list short since.
+    while (!hir_body_dependencies_.empty()
+        && hir_body_dependencies_.back() >= implicit_signal_dependencies_.size()) {
+        hir_body_dependencies_.pop_back();
+    }
+    if (body) {
+        hir_body_dependencies_.push_back(implicit_signal_dependencies_.size());
+    }
+    implicit_signal_dependencies_.push_back(dependency);
+}
+
+void Lowerer::record_hir_signal_actual(const HirRuntimeBinding& actual)
+{
+    if (actual.signal) {
+        record_implicit_signal_dependency(*actual.signal,
+            actual.signal_selection
+                ? static_cast<std::uint32_t>(actual.signal_selection->offset) : 0U,
+            actual.signal_selection
+                ? static_cast<std::uint32_t>(actual.signal_selection->width) : 0U);
+    }
+    for (const auto& part : actual.signal_parts) {
+        record_hir_signal_actual(part);
+    }
 }
 
 void Lowerer::record_implicit_signal_dependency(

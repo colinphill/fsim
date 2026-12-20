@@ -1675,7 +1675,7 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
     // IEEE 1800-2023 9.2.2.2.1).
     const auto& record = design_.subprogram_records_[*program];
     for (const auto& read : record.reads) {
-        implicit_signal_dependencies_.push_back(read);
+        append_implicit_signal_dependency(read, true);
     }
     // What it reads of a slot, of the signal this call binds the slot to.
     if (record.signal_slots != 0U) {
@@ -1686,8 +1686,13 @@ std::optional<runtime::simir::SubprogramId> Lowerer::hir_shared_subprogram(
             };
         }
         for (const auto& [slot, read] : record.slot_reads) {
-            record_implicit_signal_dependency(
-                (*operands)[slot], read.offset, read.width);
+            if (const auto operand = (*operands)[slot]; operand.is_slot()) {
+                record_implicit_signal_dependency(operand, read.offset, read.width);
+            } else if (!hir_static_storage_signals_.contains(operand.id())) {
+                append_implicit_signal_dependency(
+                    { operand.id(), runtime::simir::EdgeKind::any,
+                        read.offset, read.width }, true);
+            }
         }
         // What it drives through a slot, this call drives of the signal it
         // binds the slot to (as the invoking process, IEEE 1076-2008

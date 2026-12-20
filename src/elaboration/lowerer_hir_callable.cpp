@@ -25899,6 +25899,7 @@ Lowerer::lower_hir_function_call_value(
             signal_actual_key.add(CallableKey::Part::signal_selection,
                 actual_selection->offset, actual_selection->width);
         }
+        record_hir_signal_actual(*binding);
         signal_actuals[index] = *binding;
     }
     // A protected-type formal denotes its actual object, as it does for a
@@ -30578,6 +30579,12 @@ bool Lowerer::lower_hir_vhdl_procedure_call_pass(
             signal_actual_key.add(CallableKey::Part::signal_selection,
                 binding->signal_selection->offset,
                 binding->signal_selection->width);
+        }
+        // In a process (all) too (11.3).
+        if (const auto direction = callable_direction(*formal);
+            direction == frontend::PortDirection::Input
+            || direction == frontend::PortDirection::Inout) {
+            record_hir_signal_actual(*binding);
         }
         signal_actuals[index] = std::move(binding);
     }

@@ -1510,6 +1510,11 @@ private:
         bool wait_before_first_execution { };
         bool concurrent_assertion { };
         bool vhdl_guarded_assignment { };
+        // The equivalent process of a VHDL concurrent statement or port map
+        // expression: the sensitivity set of 10.2 (IEEE 1076-2008), without
+        // what the bodies of called subprograms read (11.3 adds that for
+        // process (all) only).
+        bool excludes_body_dependencies { };
         // The process the simulation's UVM phase services call components
         // through: waits for a request and dispatches it (lower_uvm_api_dispatch).
         bool uvm_api_dispatch { };
@@ -10838,6 +10843,15 @@ private:
     hir_static_signal_sensitivity(semantic::ExpressionId expression,
         semantic::ScopeId process_scope);
     std::vector<runtime::simir::Sensitivity> implicit_signal_dependencies_;
+    // The positions in implicit_signal_dependencies_ of what a called
+    // subprogram's body reads, ascending (append_implicit_signal_dependency).
+    // A VHDL concurrent statement does not wait on them: a call gives it its
+    // actual designators only (IEEE 1076-2008 10.2).
+    std::vector<std::size_t> hir_body_dependencies_;
+    void append_implicit_signal_dependency(
+        const runtime::simir::Sensitivity& dependency, bool body);
+    // The signal a call associates with a signal formal of mode in or inout.
+    void record_hir_signal_actual(const HirRuntimeBinding& actual);
     // Static storage of called tasks and functions. Their bodies' reads of
     // it are not operands of the calling expression, so they add no
     // implicit sensitivity (IEEE 1800-2017 9.4.2.2, 10.3).
