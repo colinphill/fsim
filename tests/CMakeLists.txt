@@ -7269,6 +7269,17 @@ if(TARGET fsim)
     PASS_REGULAR_EXPRESSION "== case 2 eb: was accepted at elaboration.*== case 3 ec: reported FSIM-ELAB-VHARRAYSEL-003 without.*== case 4 ed: failed without error"
     FAIL_REGULAR_EXPRESSION "== case 1 ea"
     TIMEOUT 300)
+  add_test(
+    NAME fsim.analysis-error-runner-several-cases-guard
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/compliance_runner_guard/analysis_cases_fail.vhd"
+      -P "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/run_analysis_error.cmake")
+  set_tests_properties(fsim.analysis-error-runner-several-cases-guard PROPERTIES
+    LABELS "application;compliance;negative"
+    PASS_REGULAR_EXPRESSION "== case 2 FSIM-VHDL-TYPE-001: failed without.*== case 3 FSIM-VHDL-TYPE-001: reported 2 errors, expected only.*== error reports outside every case's lines"
+    FAIL_REGULAR_EXPRESSION "== case 1 "
+    TIMEOUT 300)
   # The bytecode tier deoptimizes at the 12th write-back the kernel elided
   # where it also elided loads (FSIM_STATIC_KERNEL_TEST_DEOPT=12, in the
   # fixture's second activation, after arr and cnt changed): the reference
