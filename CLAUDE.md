@@ -23,8 +23,8 @@ These rules come from the project owner. They apply to every change, by people a
 
 - **Files stay reviewable.** A source file under `src/` or `include/fsim/` holds at most 5,000 lines. A file already
   larger may shrink but never grow: its size is its ceiling, and ceilings are only lowered.
-- **New logic goes into a component with its own interface,** not into another `Lowerer` member function. The
-  number of `Lowerer` members may only go down.
+- **New logic goes into a component with its own interface,** not into another member function of the elaboration
+  `Lowerer` class (`src/elaboration/lowerer_internal.hpp`). The number of its members may only go down.
 - **Code moves only to give it a real boundary.** Splitting a file without separating its responsibility adds
   churn and removes no duplicate path; each move proves that no behavior changed.
 
@@ -36,14 +36,16 @@ These rules come from the project owner. They apply to every change, by people a
   structure (scheduling, grouping, kernel fast paths, save/restart, foreign interfaces).
 - Error tests share files too: several expected diagnostics per analysis or elaboration file; run-time error cases
   selected by a generic or define in one file per topic.
-- Merging tests never loses coverage: every merged file must still fail on each build its original tests failed
-  on.
+- Merging existing tests into topic files is approved, as long as no coverage is lost: every merged check must fail
+  when its assertion is broken, observe the same values as the original test, and still fail on each build the
+  original failed on. Changing what a test expects still needs the owner's approval.
 
 ## Code analysis
 
-- **Use the code index.** Find functions, callers, callees and definitions with the codebase-memory MCP tools
-  (`search_graph`, `trace_path`, `get_code_snippet`, `query_graph`), not by grepping files. Use text search only for
-  literal strings, comments and non-code files, or where the index reports a gap.
+- **Use the code index** (the codebase-memory MCP server, where it is set up). Find functions, callers, callees and
+  definitions with the codebase-memory MCP tools (`search_graph`, `trace_path`, `get_code_snippet`, `query_graph`),
+  not by grepping files. Use text search only for literal strings, comments and non-code files, or where the index
+  reports a gap.
 - **Reindex after changes:** run `index_repository` (mode `fast`) after every batch of source edits, and after a
   pull, rebase or worktree switch, before relying on the index again.
 
@@ -62,7 +64,8 @@ These rules come from the project owner. They apply to every change, by people a
 
 ## Tests
 
-- New tests are welcome. Editing an existing test needs the owner's approval.
+- New tests are welcome, as checks in their topic's file (see Test corpus). Editing what an existing test checks
+  needs the owner's approval.
 - A new fixture must fail on the build before the fix, where that applies; a fast-path fixture must fail with the
   fast path broken.
 - Tests and measurements run in fresh workspaces. Performance comparisons are interleaved A/B runs of installed
