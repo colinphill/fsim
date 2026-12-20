@@ -8834,6 +8834,17 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             return std::nullopt;
         }
         if (uniform_rows && *first_row_width != 0U) {
+            // Rows whose own elements have open bounds too take them from
+            // the first row (9.3.3.3): the width alone does not lay them out.
+            if (const auto open = hir_effective_vhdl_subtype(*element);
+                open_array_element && (!open || !vhdl_subtype_width(*open))) {
+                auto row = hir_vhdl_initialized_object_subtype(
+                    aggregate.associations.front().value, *element,
+                    aggregate.scope);
+                if (row && vhdl_subtype_width(*row) == first_row_width) {
+                    element = std::move(row);
+                }
+            }
             element->executable_width = *first_row_width;
             element_width = *first_row_width;
             // A sole non-static range choice takes its length from the
